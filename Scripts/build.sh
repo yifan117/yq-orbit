@@ -24,6 +24,7 @@ install -m 755 "$bin/Orbit" "$app/Contents/MacOS/Orbit"
 install -m 644 Resources/Info.plist "$app/Contents/Info.plist"
 plutil -insert OrbitBuildChannel -string "$channel" "$app/Contents/Info.plist"
 install -m 644 LICENSE "$app/Contents/Resources/Orbit-LICENSE.txt"
+install -m 644 TRADEMARKS.md "$app/Contents/Resources/Orbit-TRADEMARKS.md"
 install -m 644 Resources/Orbit.icns "$app/Contents/Resources/Orbit.icns"
 # The integration companion is opt-in at build time and never starts with Orbit.
 if [[ "${ORBIT_WITH_UTILITIES:-0}" == 1 ]]; then
@@ -41,6 +42,7 @@ if [[ "${ORBIT_WITH_UTILITIES:-0}" == 1 ]]; then
   ditto "$utility_app" "$app/Contents/Helpers/YQ Utilities.app"
   install -m 644 Resources/UtilitiesCatalog.json "$app/Contents/Resources/UtilitiesCatalog.json"
   install -m 644 Utilities/UPSTREAM.md "$app/Contents/Resources/YQ-Utilities-UPSTREAM.md"
+  install -m 644 Utilities/UPSTREAM-TRADEMARKS.md "$app/Contents/Resources/YQ-Utilities-UPSTREAM-TRADEMARKS.md"
   install -m 644 Utilities/LICENSE "$app/Contents/Resources/YQ-Utilities-LICENSE.txt"
 fi
 
