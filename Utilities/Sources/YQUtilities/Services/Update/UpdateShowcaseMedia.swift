@@ -20,8 +20,7 @@ enum UpdateShowcaseInfo {
            FileManager.default.fileExists(atPath: url.path) {
             return url
         }
-        let desktopDemo = URL(fileURLWithPath: "/Users/yqutilities/Desktop/demo.gif")
-        return FileManager.default.fileExists(atPath: desktopDemo.path) ? desktopDemo : nil
+        return nil
     }
 
     static var cacheDirectory: URL {
@@ -72,6 +71,8 @@ final class UpdateShowcaseMediaLoader: ObservableObject {
     private var session: URLSession?
 
     func load() {
+        // The managed companion does not download another project’s release showcase.
+        if AppInfo.managedByOrbit { state = .failed; return }
         if case .ready = state { return }
         if case .loading = state { return }
 

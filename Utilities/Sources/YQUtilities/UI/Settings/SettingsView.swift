@@ -636,49 +636,54 @@ struct UpdatesView: View {
 
     var body: some View {
         Section(l10n.s.updatesSection) {
-            Toggle(l10n.s.autoCheckToggle, isOn: $autoCheck)
-                .onChange(of: autoCheck) { _, value in
-                    UpdateService.shared.autoCheckEnabled = value
-                }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle(l10n.s.includeBetaUpdatesToggle, isOn: $includeBetas)
-                    .onChange(of: includeBetas) { _, value in
-                        UpdateService.shared.includeBetaUpdates = value
+            if AppInfo.managedByOrbit {
+                Label("Updates come with Orbit", systemImage: "arrow.triangle.2.circlepath")
+                SettingsCaptionText("YQ Utilities is included in Orbit’s signed updates. Manage automatic updates and check for new versions in Orbit’s Updates menu.")
+            } else {
+                Toggle(l10n.s.autoCheckToggle, isOn: $autoCheck)
+                    .onChange(of: autoCheck) { _, value in
+                        UpdateService.shared.autoCheckEnabled = value
                     }
-                SettingsCaptionText(l10n.s.includeBetaUpdatesCaption)
-            }
 
-            VStack(alignment: .leading, spacing: 4) {
-                let whatsNew = FeatureStrings.whatsNew(l10n.language)
-                Toggle(whatsNew.showPreviewToggle, isOn: $showReleaseNotesFirst)
-                if showWhatsNewAfter {
-                    SettingsCaptionText(whatsNew.showPreviewCaption)
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(l10n.s.includeBetaUpdatesToggle, isOn: $includeBetas)
+                        .onChange(of: includeBetas) { _, value in
+                            UpdateService.shared.includeBetaUpdates = value
+                        }
+                    SettingsCaptionText(l10n.s.includeBetaUpdatesCaption)
                 }
-            }
 
-            Toggle(l10n.s.releaseNotesOnUpdateToggle, isOn: $showWhatsNewAfter)
-
-            statusRow
-
-            HStack {
-                Button(l10n.s.checkNowButton) {
-                    updates.check(manual: true)
-                }
-                .disabled(isBusy)
-
-                if case .available = updates.state {
-                    Button(l10n.s.updateInstallButton) {
-                        appDelegate()?.showUpdatePreview()
+                VStack(alignment: .leading, spacing: 4) {
+                    let whatsNew = FeatureStrings.whatsNew(l10n.language)
+                    Toggle(whatsNew.showPreviewToggle, isOn: $showReleaseNotesFirst)
+                    if showWhatsNewAfter {
+                        SettingsCaptionText(whatsNew.showPreviewCaption)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
-            }
 
-            if let lastChecked = updates.lastChecked {
-                Text("\(l10n.s.updateLastChecked) \(Self.format(lastChecked))")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                Toggle(l10n.s.releaseNotesOnUpdateToggle, isOn: $showWhatsNewAfter)
+
+                statusRow
+
+                HStack {
+                    Button(l10n.s.checkNowButton) {
+                        updates.check(manual: true)
+                    }
+                    .disabled(isBusy)
+
+                    if case .available = updates.state {
+                        Button(l10n.s.updateInstallButton) {
+                            appDelegate()?.showUpdatePreview()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+
+                if let lastChecked = updates.lastChecked {
+                    Text("\(l10n.s.updateLastChecked) \(Self.format(lastChecked))")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
             }
         }
     }

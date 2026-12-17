@@ -27,7 +27,7 @@ install -m 644 LICENSE "$app/Contents/Resources/Orbit-LICENSE.txt"
 install -m 644 Resources/Orbit.icns "$app/Contents/Resources/Orbit.icns"
 # The integration companion is opt-in at build time and never starts with Orbit.
 if [[ "${ORBIT_WITH_UTILITIES:-0}" == 1 ]]; then
-  utility_app="Utilities/build/stage/YQ Utilities.app"
+  utility_app="${ORBIT_UTILITIES_APP:-Utilities/build/stage/YQ Utilities.app}"
   [[ -d "$utility_app" && -s Resources/UtilitiesCatalog.json ]] || {
     echo "Build YQ Utilities and export its catalog before packaging." >&2
     exit 1

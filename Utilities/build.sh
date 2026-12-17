@@ -664,11 +664,9 @@ fi
 echo "▸ Compiling ($BUILD_CONFIGURATION) against $(basename "$SDK")…"
 APP_SOURCES=(Sources/YQUtilities/**/*.swift)
 if (( ! DEV )); then
-    # A release starts from an empty build directory, so nothing an earlier
-    # build left behind (an old icon catalog, a staged bundle) can reach it.
-    # Only the compiler's incremental records stay: they rebuild whatever
-    # changed since, and a fresh checkout has none.
-    find build -mindepth 1 -maxdepth 1 ! -name objects -exec rm -rf {} + 2>/dev/null || true
+    # Assemble each release in a fresh temporary bundle. Keep compiler records
+    # and existing staged previews so a new build does not disturb an open app.
+    find build -mindepth 1 -maxdepth 1 ! -name objects ! -name stage ! -name stage.noindex -exec rm -rf {} + 2>/dev/null || true
 fi
 APP_OBJECT_DIR="build/objects/$EXECUTABLE"
 mkdir -p build "$APP_OBJECT_DIR"
@@ -960,7 +958,7 @@ if (( DEV )); then
 fi
 
 if (( !DEV || !INSTALL )); then
-    STAGE_DIRECTORY="build/stage"
+    STAGE_DIRECTORY="${YQ_STAGE_DIR:-build/stage}"
     (( DEV )) && STAGE_DIRECTORY="build/stage.noindex"
     mkdir -p "$STAGE_DIRECTORY"
     BUILD_STAGE="$STAGE_DIRECTORY/$APP_NAME.app"

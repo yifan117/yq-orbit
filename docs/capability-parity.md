@@ -120,9 +120,13 @@ Unreleased Orbit 0.2.5 Beta 15 · Build 24, with optional YQ Utilities 0.1.0-bet
 
 - Release build: passed, with no new Orbit compiler warnings.
 - Developer ID and nested signatures: verified for team `3DGB376AF8`.
-- Apple notarization: `6b73b951-1e30-47cd-bdfb-a80ce5582c53`, Accepted. Stapled ticket and Gatekeeper accepted.
-- ZIP: `.build/utilities-candidate/orbit-mac.zip` (about 34 MB compressed).
-- SHA-256: `0b422b788eb97c950d8e522a738c5c38a7f218335f7367a673c05ac8316e17d6`.
+- Apple notarization: `93f04ad2-f3f1-45f1-8f82-e09ab2fdeae1`, Accepted. Stapled ticket and Gatekeeper accepted.
+- ZIP: `.build/utilities-candidate-fixed/orbit-mac.zip` (about 34 MB compressed).
+- SHA-256: `4cfff0fa7cef3125787ad361e77e9ba187055e30d591d27666e721867b538954`.
 - Source-export secret scan: no findings after documenting a synthetic redaction-test token and the legacy public verification key.
 
 Passing tests and notarization do not replace the listed permission, hardware and provider field checks. All module implementations are copied into the candidate source; complete customer-facing feature parity is not yet claimed.
+
+### Final UI follow-up
+
+The managed companion now explains that Orbit owns updates instead of displaying independent update switches. The unused upstream showcase loader is disabled. The Orbit capability browser scrolls as a whole to stay accessible in compact panels. An alternate staging path preserves the preview the user is currently browsing. The final updates/settings rerun passed 2,816 assertions; the new candidate was independently signed, notarized, stapled and passed Gatekeeper and distribution-policy checks again.

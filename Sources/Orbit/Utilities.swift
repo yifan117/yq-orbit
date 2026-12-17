@@ -81,14 +81,14 @@ struct UtilitiesView: View {
     utilities.capabilities.filter { query.isEmpty || ($0.title + " " + $0.detail).localizedCaseInsensitiveContains(query) }
   }
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      Text("YQ Utilities").font(.headline)
-      Text("Optional tools from YQ Software Solutions. Choose what runs; permissions are requested separately.")
-        .font(.caption).foregroundStyle(secondaryInk)
-      Button("Open feature chooser") { utilities.open() }.buttonStyle(Chip())
-      if !utilities.error.isEmpty { Text(utilities.error).font(.caption).foregroundStyle(peach) }
-      TextField("Find a capability", text: $query).textFieldStyle(.roundedBorder)
-      ScrollView {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 10) {
+        Text("YQ Utilities").font(.headline)
+        Text("Optional tools from YQ Software Solutions. Choose what runs; permissions are requested separately.")
+          .font(.caption).foregroundStyle(secondaryInk)
+        Button("Open feature chooser") { utilities.open() }.buttonStyle(Chip())
+        if !utilities.error.isEmpty { Text(utilities.error).font(.caption).foregroundStyle(peach) }
+        TextField("Find a capability", text: $query).textFieldStyle(.roundedBorder)
         LazyVStack(alignment: .leading, spacing: 12) {
           ForEach(matches) { item in
             VStack(alignment: .leading, spacing: 3) {
@@ -101,9 +101,9 @@ struct UtilitiesView: View {
               .font(.caption).foregroundStyle(secondaryInk)
           }
         }
-      }
-      Text("Integration beta · Hosted sharing is unavailable. Local tools remain on your Mac.")
-        .font(.caption2).foregroundStyle(secondaryInk)
+        Text("Integration beta · Hosted sharing is unavailable. Local tools remain on your Mac.")
+          .font(.caption2).foregroundStyle(secondaryInk)
+      }.frame(maxWidth: .infinity, alignment: .leading)
     }
   }
 }

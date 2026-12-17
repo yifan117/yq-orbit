@@ -742,6 +742,9 @@
       "separate optional permissions",
       "hardware and provider field checks",
       "hosted sharing backend"
-    ]
+    ],
+    "finalUpdatesSettingsChecks": 2816,
+    "candidateSHA256": "4cfff0fa7cef3125787ad361e77e9ba187055e30d591d27666e721867b538954",
+    "notarizationSubmission": "93f04ad2-f3f1-45f1-8f82-e09ab2fdeae1"
   }
 }

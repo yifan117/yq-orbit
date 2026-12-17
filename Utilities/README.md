@@ -9,3 +9,5 @@ Permissions are optional and belong to this separate app identity. Enable only t
 Updates are delivered only through Orbit's signed bundle. Independent upstream update checks and downloads are disabled. Feedback opens the existing optional YQ-account suggestion flow. Hosted screenshot and recording links are unavailable until a separately reviewed YQ sharing service exists; local capture, recording and export remain available. No files are sent to the upstream maintainer.
 
 Hardware, peripheral and third-party provider coverage is recorded separately in the parity report. Passing deterministic tests does not prove those integrations work on every Mac.
+
+Set `YQ_STAGE_DIR` to an absolute alternate directory when building beside an open preview; packaging can select that bundle with `ORBIT_UTILITIES_APP`. Existing previews are retained while a fresh bundle is assembled.

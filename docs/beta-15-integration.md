@@ -9,3 +9,5 @@ The companion includes window and Dock tools, mouse and keyboard controls, app m
 Only one island is shown at a time when you enable the companion's alternative island. Orbit returns when that island is disabled or the companion quits. The companion receives updates with Orbit; it does not install releases from another project.
 
 This candidate has not been released to the public update feed. See [capability parity and validation](capability-parity.md) for the complete source comparison and remaining field checks.
+
+Managed-update controls explain that Orbit owns updates. The capability browser scrolls in compact panels.
