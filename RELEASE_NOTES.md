@@ -1,0 +1,451 @@
+# Orbit 0.2.4 Beta 14
+
+**Free open beta · Build 23 · 17 December 2026 · Apple silicon · macOS 14 or later**
+
+Orbit is now part of the free, open-source app suite from YQ Software Solutions.
+
+- Open the app without purchasing a licence, signing in or activating a Mac.
+- Receive signed updates with the same features available to everyone.
+- Explore the source and contribute suggestions on GitHub.
+- Support development optionally with US$5 once or US$5 per month through YQ Software Solutions.
+
+Earlier receipts and purchase records remain available. Contact support@getorbitmac.com about an earlier payment. Existing settings and macOS permissions are preserved.
+
+Music and Focus controls now adapt to the panel size. Shelf stays open while you move files between apps and closes when you use the caret.
+
+Download the signed, notarised build at https://getorbitmac.com/api/free-download.
+
+---
+
+# Unreleased
+
+- Music and Focus now adapt to the panel size. Use the diagonal arrows to choose a size or open Appearance. Large panels show playback controls in Focus and the timer in Music.
+- Spotify adds volume, mute, shuffle and repeat when available. The selected player stays connected as you resize.
+- Focus shows a countdown ring and the finish time when space allows. Add five minutes to a running or paused timer, or opt into automatic transitions between work and breaks.
+- Shelf stays open while you click in Finder and drag files. Click the up arrow beside the camera to close it. Other tabs still dismiss on outside clicks.
+
+# Orbit 0.2.3 Beta 13
+
+**Paid open beta · Build 22 · 15 December 2026 · Apple silicon · macOS 14 or later**
+
+### Work and break timers
+
+In **Focus**, choose a preset or use **Set** to pick any duration from 1 to 120 minutes. Choose **Break** for a separate timer of up to 60 minutes. Orbit remembers both durations on this Mac. Start each timer when you’re ready. Only completed Focus sessions count towards your streak.
+
+### AirDrop from Shelf
+
+Open the **…** menu beside a file in **Shelf** and choose **AirDrop…** to pick a recipient in macOS. Choose **Copy path** to paste the file’s location into another app.
+
+### Fixes
+
+- Pausing and resuming now preserves fractions of a second, even in the last second of a timer.
+- **Stats & stopwatch** now opens a separate window when you use it from a detached Focus panel.
+- Long countdowns use a shorter label beside the camera.
+
+### Get the update
+
+In Orbit, choose **Check for Updates…** from the Orbit menu. If you’re using Beta 11 or earlier, download the latest version from [your Orbit account](https://account.getorbitmac.com/#licence). The update is included with your licence for this Mac.
+
+---
+
+# Orbit 0.2.2 Beta 12
+
+**Paid open beta · Build 21 · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+Get Orbit from your [Orbit account](https://account.getorbitmac.com/#licence). A lifetime licence costs US$7.99 for one Mac, including future updates. Activation stays with that Mac. [Terms and refunds](https://getorbitmac.com/terms/)
+
+### Updates in the Orbit menu
+
+Orbit checks for updates daily after activation. When a new version is available, look for a small dot on the left side of the notch. Open the Orbit menu to review the update, or choose **Check for Updates…** at any time.
+
+To download updates in the background, choose **Updates → Install automatically on quit**. It’s off by default. With it enabled, Orbit waits for you to quit before installing. Prefer to check manually? Turn off **Check daily**.
+
+### Closing the notch
+
+Click the upward caret to close Orbit, even while your pointer is over the notch. To reopen it, click the notch or move away and hover again.
+
+### Updating from an earlier beta
+
+Apple has notarised this build. Upgrading from Beta 11 or earlier requires one manual installation. Your licence stays active on the same Mac.
+
+When switching from a locally signed beta, macOS may ask for Keychain access again. Confirm you’re opening the new copy of Orbit. If **Menu bar shortcuts** shows **Allow access…**, [refresh Orbit’s permission](README.md#sync-with-macos) to resume automatic icon placement.
+
+# Orbit 0.2.2 Beta 11
+
+**Release candidate · Build 19 · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+### A steadier notch
+
+When you move the pointer away, Orbit now folds back into the notch without briefly blinking. The controls stay in place until the panel finishes closing, even if you move the pointer back during the animation.
+
+### Sign-in emails
+
+Look for sign-in codes from **Orbit** at `orbit@getorbitmac.com`. Replies go to `support@getorbitmac.com`. Your account email and licence stay the same.
+
+# Orbit 0.2.2 Beta 10
+
+**Local activation preview · Build 18 · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+### One licence per Mac
+
+Orbit now shows the Mac you’re about to activate. Each US$7.99 lifetime licence stays with that Mac and includes future updates. Reinstalling on the same Mac is free. For another or replacement Mac, buy a separate licence from your Orbit account. You can see all your activated Macs under **Devices**.
+
+Activate online once, then use Orbit offline for up to seven days after each successful licence check. Signing out ends your session and keeps your licence linked to its original Mac.
+
+### Signing in
+
+Use ⌘V to paste the code from your email. If you enter an incorrect code, Orbit clears the field so you can try again without requesting a new email.
+
+This locally signed preview uses the customer activation flow. Public sales and downloads remain closed.
+
+# Orbit 0.2.2 Beta 9
+
+**Private beta · [Build 17](https://github.com/yifan117/Orbit/releases/tag/v0.2.2-beta.9) · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+### ZIP exports
+
+When you compress one file from Shelf, the ZIP now opens directly to that file. The name of the folder it came from stays private. Compressing a folder still keeps its name and contents together.
+
+### Updating
+
+Existing ZIPs stay as they are. To share a fresh copy, open Shelf, choose the ellipsis beside the original file and select **Create ZIP**.
+
+This private build is locally signed and hasn’t been notarised. You may need to [refresh menu bar access](https://github.com/yifan117/Orbit/blob/v0.2.2-beta.9/README.md#sync-with-macos) after updating. Public downloads and sales remain closed.
+
+[Changes since Beta 8](https://github.com/yifan117/Orbit/compare/v0.2.2-beta.8...v0.2.2-beta.9)
+
+---
+
+# Orbit 0.2.2 Beta 8
+
+**Private beta · [Build 16](https://github.com/yifan117/Orbit/releases/tag/v0.2.2-beta.8) · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+### More accurate readings
+
+**System stats** waits for a second reading before showing CPU and network activity. A dash means a reading is unavailable. A zero means Orbit measured no activity. **Devices** now tells you when macOS reports no battery levels.
+
+**AI usage** handles repeated message updates and alternative token field names without counting them twice. If a replacement import fails, Orbit clears the previous total for that provider. The other providers keep their totals.
+
+### Media fixes
+
+- Visualizer clears the last frame when you stop. If capture fails, you can start again from the same button.
+- Lyrics clears the previous lines when a different artist plays a song with the same title. If Orbit can’t read the selected file, it explains which format to choose.
+- Mirror returns to its start button when no camera is available.
+
+### Updating
+
+This private build is locally signed and hasn’t been notarised. After updating, you may need to [refresh menu bar access](https://github.com/yifan117/Orbit/blob/v0.2.2-beta.8/README.md#sync-with-macos). Sales and public downloads remain closed.
+
+[Changes since Beta 7](https://github.com/yifan117/Orbit/compare/v0.2.2-beta.7...v0.2.2-beta.8)
+
+---
+
+# Orbit 0.2.2 Beta 7
+
+**Private beta · [Build 15](https://github.com/yifan117/Orbit/releases/tag/v0.2.2-beta.7) · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+### Share an idea before you buy
+
+Anyone with a free YQ account can now [suggest a feature for Orbit](https://accounts.yqsoftwaresolutions.com/#suggestions). If you’re using the private beta, open **Tools → Suggestions** and sign in with the eight-digit code we send to your email.
+
+You can follow your requests in **My apps → Suggestions** on the web. We include your verified email with each suggestion so we can reply.
+
+### Updating
+
+Feedback access is separate from your Orbit licence. If you already own Orbit, your licence stays the same. Beta 6 users can send suggestions on the web or update to Beta 7 to use a free account in the app.
+
+This private build is locally signed and hasn’t been notarised. After updating, you may need to [refresh menu bar access](https://github.com/yifan117/Orbit/blob/v0.2.2-beta.7/README.md#sync-with-macos). Sales and public downloads remain closed.
+
+[Changes since Beta 6](https://github.com/yifan117/Orbit/compare/v0.2.2-beta.6...v0.2.2-beta.7)
+
+---
+
+# Orbit 0.2.2 Beta 6
+
+**Private beta · [Build 14](https://github.com/yifan117/Orbit/releases/tag/v0.2.2-beta.6) · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+### One YQ account
+
+You can now [create a free YQ account](https://accounts.yqsoftwaresolutions.com/) with your email address. Enter the eight-digit code within ten minutes. The same account will work across YQ apps, with a separate licence for each purchase.
+
+### Suggestions and devices
+
+- Open **Tools → Suggestions** to sign in with YQ. If you have an Orbit licence, you can send an idea and follow its status in **My apps and suggestions**.
+- Under **Devices** on the web, you can sign out a Mac or browser you no longer use. The change takes effect the next time that session contacts YQ.
+
+### Updating
+
+The private beta still runs without a purchase. Sales and public downloads remain closed. This build is not notarised. After updating, you may need to [refresh menu bar access](https://github.com/yifan117/Orbit/blob/v0.2.2-beta.6/README.md#sync-with-macos).
+
+[Changes since Beta 5](https://github.com/yifan117/Orbit/compare/v0.2.2-beta.5...v0.2.2-beta.6)
+
+---
+
+# Orbit 0.2.2 Beta 5
+
+**Private beta · [Build 13](https://github.com/yifan117/Orbit/releases/tag/v0.2.2-beta.5) · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+### Clipboard privacy
+
+If you use Clipboard history, Orbit now clears the list and pauses capture when the display sleeps or your session becomes inactive. When you return, Orbit skips anything copied during the pause. History is still off by default.
+
+### Account and file handling
+
+- Sign-in codes are masked. Signing out clears this Mac’s session even if the server is unreachable. An offline sign-out cannot confirm remote revocation.
+- Saved idle animations go through the same checks as new imports. If an older animation no longer loads, choose a vector animation with no external assets.
+- Orbit checks the opened file’s type and size before importing lyrics, animations or usage reports.
+
+### Updating
+
+This private beta runs without a purchase. Live account access and sales remain closed. You may need to reconnect your music player or [refresh menu bar access](https://github.com/yifan117/Orbit/blob/v0.2.2-beta.5/README.md#sync-with-macos) after updating.
+
+[Changes since Beta 4](https://github.com/yifan117/Orbit/compare/v0.2.2-beta.4...v0.2.2-beta.5)
+
+---
+
+# Orbit 0.2.2 Beta 4
+
+**Private beta · [Build 12](https://github.com/yifan117/Orbit/releases/tag/v0.2.2-beta.4) · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+### Choose what stays awake
+
+Open **Awake** and use **Keep display on** to choose how your Mac handles an idle screen. Leave it on for a presentation or turn it off to let the screen go dark during a long export.
+
+- The switch starts on. Orbit remembers your choice for the next session.
+- Change the setting while a timer is running. The Mac stays awake and the timer keeps its original end time.
+- The panel shows whether the display can sleep. Orbit checks its power requests when the display turns off or back on.
+
+### When a session ends
+
+Stop, manual sleep, closing the lid into sleep, shutdown and restarts still end Awake. A normal launch starts with Awake off. Screen locking follows your Mac’s settings.
+
+### Updating
+
+This local beta may require renewed approval for menu bar sync. See [Sync with macOS](https://github.com/yifan117/Orbit/blob/v0.2.2-beta.4/README.md#sync-with-macos) if prompted.
+
+[Changes since Beta 3](https://github.com/yifan117/Orbit/compare/v0.2.2-beta.3...v0.2.2-beta.4)
+
+---
+
+# Orbit 0.2.2 Beta 3
+
+**Private beta · [Build 11](https://github.com/yifan117/Orbit/releases/tag/v0.2.2-beta.3) · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+### Share an idea
+
+Find **Suggestions** at the bottom of Tools or press **Control–Option–K** and search for “feedback”. The new tile fits alongside all 24 existing tools. Drafts stay in memory when you switch tabs or detach the panel.
+
+### Account preview
+
+The [Orbit website](https://getorbit-mac.netlify.app/#suggestions) and Mac app now include a sign-in flow for buyers. When sales open, use your checkout email and a one-time code to verify your purchase. Suggestions will include your verified email so the team can reply.
+
+**Availability.** Live sign-in and delivery are pending mail and billing setup. You can continue using this private beta without a purchase.
+
+### Updating from Beta 2
+
+This local build may require fresh macOS approval for menu bar sync. Your saved placements are preserved. See [Sync with macOS](https://github.com/yifan117/Orbit/blob/v0.2.2-beta.3/README.md#sync-with-macos) if prompted.
+
+[Changes since Beta 2](https://github.com/yifan117/Orbit/compare/v0.2.2-beta.2...v0.2.2-beta.3)
+
+---
+
+# Orbit 0.2.2 Beta 2
+
+**Private beta · [Build 10](https://github.com/yifan117/Orbit/releases/tag/v0.2.2-beta.2) · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+### Keep Spotify connected
+
+Switch to Music and back to Spotify without pressing **Connect Spotify** again. Orbit restores your track and playback controls immediately, then checks the player for updates. Clicking the selected player again keeps the connection open.
+
+- **Disconnect** affects only the selected player. You can connect Spotify and Music independently.
+- Only the selected player updates while a Music or Lyrics panel is visible. Switching players never opens the other app automatically.
+- Orbit remembers connections in memory for the current session. Quitting Orbit clears them.
+
+### Updating from Beta 1
+
+This locally signed build may need fresh macOS approval for menu bar sync. If the shortcut editor shows **Allow access…** even with Orbit enabled, [refresh the installed copy’s permission](https://github.com/yifan117/Orbit/blob/v0.2.2-beta.2/README.md#sync-with-macos). Existing placements stay saved.
+
+[Changes since Beta 1](https://github.com/yifan117/Orbit/compare/v0.2.2-beta.1...v0.2.2-beta.2)
+
+---
+
+# Orbit 0.2.2 Beta 1
+
+**Private beta · [Build 9](https://github.com/yifan117/Orbit/releases/tag/v0.2.2-beta.1) · 14 December 2026 · macOS 14 or later · Apple silicon**
+
+### A quicker Shelf
+
+Drop a batch of files onto Shelf and Orbit adds them in one update. The counter shows how many of the 24 slots are in use. In a local test with all 24 slots full, opening Shelf took 10 ms of layout work on average, down from 36 ms. [See how we measured it](docs/qa-0.2.2-beta.1.md).
+
+### Improvements
+
+- **Smaller screens.** Orbit fits the notch panel, detached tabs and shortcut editor to the available space. Your preferred panel size returns when there’s room.
+- **Menu bar.** A clock marks each pending move. Hover over it to see the destination. The editor keeps the last confirmed placement until macOS accepts the change.
+- **Background activity.** Music and Lyrics share a refresh timer that stops when both views close. Optional Downloads and Desktop monitoring now responds to folder changes in the background.
+- **Tools.** Launcher, Snippets, Calendar and Reminders show how to get started when there’s nothing to display.
+
+### Fixes
+
+- Detached Tools keeps its own search and navigation when you switch tabs in the notch.
+- Prompter stops scrolling at the end of a note and can replay from the top.
+- Awake shows the end date for sessions that run past midnight.
+- System stats shows zero network traffic as 0 B/s and labels memory in GiB.
+
+### Before updating
+
+This beta is ad hoc signed for local testing. Developer ID signing and notarization are pending. If macOS blocks the download, use the [local build instructions](README.md#build-on-macos).
+
+An update can invalidate menu bar access even when the switch still looks enabled. Open the shortcut editor and choose **Allow access…**. On macOS 27, look for **Device Control and Data Access**. Earlier versions call it **Accessibility**. [Refresh Orbit’s approval](README.md#sync-with-macos), then review pending moves and choose **Sync now**.
+
+[Changes since 0.2.1](https://github.com/yifan117/Orbit/compare/v0.2.1...v0.2.2-beta.1)
+
+---
+
+# Orbit 0.2.1 · Permission handoff
+
+**Private preview · [Build 8](https://github.com/yifan117/Orbit/tree/v0.2.1) · 14 December 2026 · macOS 14 or later**
+
+### Menu bar permissions
+
+- **Allow access…** closes the drawer before opening System Settings. Repeated clicks no longer launch competing permission requests.
+- The editor checks the running copy of Orbit for permission changes. Select **Sync now** when ready to apply pending placements.
+- If an earlier build is still listed, **Show Orbit in Finder** identifies the installed copy. **Check again** verifies approval without opening another window.
+
+On macOS 27, look for **Device Control and Data Access** under **Privacy & Security**. Earlier versions use **Accessibility**. Local builds may need fresh approval after an update.
+
+---
+
+# Orbit 0.2.0 · Desktop tools
+
+**Private preview · [Build 7](https://github.com/yifan117/Orbit/tree/v0.2.0) · 14 December 2026 · macOS 14 or later**
+
+Open **Tools** or press **⌃⌥K** to search 24 utilities from the notch. Right-click a tab to keep it in a separate panel while you work.
+
+### Highlights
+
+- Pin apps, run Apple Shortcuts, jot down a note or scroll it as a teleprompter. Add reminders and check the next seven days on your calendar.
+- Keep files on Shelf across launches. Capture a selection, sample a colour, create a ZIP, convert images or export the first ten seconds of a video as a GIF.
+- Find copied text, file names and text recognised in images with optional clipboard history. Save reusable snippets and retrieve them by name.
+- Check a seven-day focus chart, start a stopwatch, switch audio outputs and see live CPU, memory and network activity.
+- Load timed lyrics, preview your camera, visualise system audio or open a local terminal. Resize the panel and customise the idle animation in **Tools → Appearance**.
+
+### Fixes
+
+- The overflow drawer now finishes opening reliably when a hover or click reverses a fade.
+
+### Before updating
+
+Shell sessions end when you leave the terminal. Detach the tool before starting a longer session. Notes, snippets and Shelf paths persist locally. Clipboard history and folder monitoring are off by default. You can clear clipboard history by switching it off.
+
+This build is signed for local testing. macOS may ask you to re-enable Accessibility for automatic menu bar placement. Device controls, call actions and alerts depend on hardware, permissions and the controls macOS exposes. See the [tools guide](docs/tools.md) for details.
+
+---
+
+# Orbit 0.1.5 · One home for each icon
+
+**Private preview · [Build 6](https://github.com/yifan117/Orbit/tree/v0.1.5) · 14 December 2026 · macOS**
+
+Each managed item now has two destinations. **Bar** shows the original menu bar icon, and **Overflow** hides it and keeps the shortcut in Orbit’s drawer.
+
+- Right-click a drawer icon and choose **Move to menu bar** to return it. The icon is set to visible even if it was hidden before Orbit managed it.
+- Choose **Return all to bar** to empty the drawer, or **Move all to overflow** to move everything into Orbit.
+- A pending change leaves the previous placement in place until macOS confirms the move. Interrupted moves can be retried with **Sync now**.
+- Existing Bar and Overflow choices carry over. Former Off entries are assigned to Bar and queued for confirmation.
+
+Automatic moves require Accessibility access. If macOS asks again after updating, enable Orbit under **System Settings → Privacy & Security → Accessibility**, reopen the editor and select **Sync now**. This preview remains ad hoc signed for local testing.
+
+---
+
+# Orbit 0.1.4 · Native menu bar sync
+
+**Private preview · [Build 5](https://github.com/yifan117/Orbit/tree/v0.1.4) · 14 December 2026 · macOS**
+
+Orbit can now coordinate its drawer with the visibility controls in **System Settings → Menu Bar**.
+
+- **Bar** uses the original menu bar icon when a matching switch is available.
+- **Overflow** hides that icon and keeps a shortcut in the drawer.
+- **Off** removes the shortcut and restores the visibility recorded before Orbit took over.
+- The editor lists pending changes and offers **Sync now** to retry them. If macOS hides the caret, you can still reach the editor through the Orbit menu at the notch.
+
+### Set up placement sync
+
+Select **Allow access…** in the editor, grant Orbit Accessibility access, then reopen the editor and choose **Sync now**. Without access, you can still arrange shortcuts and adjust original icons manually.
+
+Placement changes can open System Settings. Some apps do not expose a matching switch or may stop providing a menu while hidden. Visibility changes persist after Orbit quits. Select **Off** to release individual items before uninstalling.
+
+This preview is ad hoc signed for local testing. Menu Bar integration was developed against macOS 27.2.1.
+
+---
+
+# Orbit 0.1.3 · Caret controls
+
+**Private preview · [Build 4](https://github.com/yifan117/Orbit/tree/v0.1.3) · 14 December 2026 · macOS**
+
+The overflow drawer now responds across the full menu bar slot. A short hover previews the drawer. Click to keep it open and click again to close it.
+
+- Move between the caret and drawer without losing the preview. Leaving either surface briefly gives you time to reach the other.
+- Rapid clicks and interrupted fades cancel stale actions. Opening the shortcut editor keeps it open until you dismiss it.
+- Turn off **Open on hover** for click-only behavior. Orbit remembers your choice.
+- Select **Move pins to overflow** to free menu bar space without deleting shortcuts. Existing placements stay intact until you change them.
+- Reach **Menu bar shortcuts…** from the circular Orbit menu beside the camera, even if the system has hidden the caret.
+
+macOS manages its own overflow indicator. Orbit’s controls affect Orbit shortcuts. This preview remains ad hoc signed for local testing.
+
+---
+
+# Orbit 0.1.2 · Motion and tab transitions
+
+**Private preview · [Build 3](https://github.com/yifan117/Orbit/tree/v0.1.2) · 14 December 2026 · macOS**
+
+The notch now responds as soon as you hover, then opens smoothly from the camera strip. Move away or use the up arrow to watch the controls retract.
+
+- Slide between Music, Shelf, Focus and Awake in the direction of the selected tab. The selection highlight travels with you.
+- See a subtle highlight over tabs, timer presets and overflow shortcuts. The overflow drawer fades in and out.
+- Reopen the panel while it’s closing without waiting for the animation to finish.
+- Enable **Reduce motion** in macOS Accessibility settings for immediate transitions and static hover feedback.
+
+Animations run only during interaction. This release adds no background timers, dependencies or permission requests. The build remains ad hoc signed for local testing.
+
+---
+
+# Orbit 0.1.1 · Camera alignment
+
+**Private preview · [Build 2](https://github.com/yifan117/Orbit/tree/v0.1.1) · 14 December 2026 · macOS**
+
+Orbit now sits flush with the top edge of the display. The compact view wraps around the camera, freeing the space below the menu bar.
+
+- Hover over the notch or click either side to expand Orbit. Use the arrow on the right to collapse it.
+- See your Awake status at a glance. The pill sits to the left of the camera and the remaining time or ∞ appears to the right.
+- The panel stays centered on the camera as it expands. If you use Reduce Motion, the controls appear immediately.
+- On displays without a camera cutout, Orbit uses the top center of the menu bar.
+
+This update requires no additional permissions. Verified on a 14-inch MacBook Pro running macOS 27.2.1. The preview is ad hoc signed for local testing. External display placement has automated geometry coverage and still needs hardware testing.
+
+---
+
+# Orbit 0.1.0 · First macOS preview
+
+**Private preview · [Build 1](https://github.com/yifan117/Orbit/tree/v0.1.0) · 14 December 2026 · macOS**
+
+Orbit brings four everyday controls to the top of your Mac’s display. Hover over the notch to get started, or click beside it to keep the panel open.
+
+## Highlights
+
+- **Keep your Mac awake** for a preset interval, a custom duration up to 99 hours 59 minutes, or indefinitely. The pill indicator shows when a session is active. Your display can still turn off, and manual sleep, shutdown and update restarts remain available.
+- **Organize menu bar shortcuts** with individual Bar, Overflow and Off choices. Hover over the caret for quick access or click to keep the drawer open. When the drawer is empty, the caret stays available and shows “Nothing to show.”
+- **Run a focus timer** with four interval choices, pause and resume controls, and a completion sound. Focus runs independently of Awake.
+- **Control Music or Spotify** from the notch. Connect a player to see the current track, skip, pause or seek.
+- **Carry files between windows** with a temporary shelf for up to 24 files or folders. Quitting clears the shelf and preserves the originals.
+
+## First launch
+
+Orbit opens in the menu bar. Awake starts off. Select the pill tab, choose a duration and press **Start** when you need it. To arrange shortcuts, open the caret and choose the pencil.
+
+Automation is requested when connecting a music player. Accessibility is optional and only needed for **Prefer original status menus**. You can use regular app shortcuts without granting it.
+
+## Compatibility and known limitations
+
+- The deployment target is macOS 14. This preview was tested on Apple silicon running macOS 27.2.1.
+- Placement applies to Orbit shortcuts. Manage original icons in macOS or the owning app. If Orbit cannot open a compatible status menu, it opens the app instead.
+- Awake sessions end on sleep or quit and do not carry over to the next login. Closing the lid can still put the Mac to sleep.
+- This build is ad hoc signed for local testing. Developer ID signing and notarization are pending. Use the repository build instructions for a new installation.

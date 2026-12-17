@@ -1,0 +1,355 @@
+#if DEBUG
+  import AppKit
+
+  extension OrbitDelegate {
+    private func checkNotchDismissal() async {
+      let original = notchPointer
+      defer { notchPointer = original }
+      let caret = NSPoint(
+        x: notch.frame.midX + state.notchWidth / 2 + 13,
+        y: notch.frame.maxY - state.barHeight / 2)
+      notchPointer = { caret }
+      enterNotch()
+      try? await Task.sleep(for: .milliseconds(480))
+      precondition(state.expanded && hoverIsland)
+      // Deliver actual AppKit clicks to the hosting view without moving the system cursor.
+      func clickHeader() {
+        let point = notch.convertPoint(fromScreen: caret)
+        func event(_ type: NSEvent.EventType) -> NSEvent {
+          NSEvent.mouseEvent(
+            with: type, location: point, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: notch.windowNumber, context: nil, eventNumber: 1,
+            clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+        }
+        NSApp.postEvent(event(.leftMouseUp), atStart: true)
+        NSApp.sendEvent(event(.leftMouseDown))
+      }
+      clickHeader()
+      try? await Task.sleep(for: .milliseconds(350))
+      for _ in 0..<3 {
+        exitNotch()
+        enterNotch()
+      }
+      try? await Task.sleep(for: .milliseconds(520))
+      guard !state.expanded && !state.hovering && !state.panelMounted && !pinnedIsland else {
+        print("FAIL: stationary pointer reopened the notch after caret dismissal")
+        exit(1)
+      }
+      notchPointer = { NSPoint(x: caret.x, y: caret.y - 100) }
+      exitNotch()
+      notchPointer = { caret }
+      enterNotch()
+      try? await Task.sleep(for: .milliseconds(480))
+      precondition(state.expanded && hoverIsland)
+      // A drop can select Shelf while the hover dismissal is already pending.
+      let outside = NSPoint(x: caret.x, y: notch.frame.minY - 50)
+      notchPointer = { outside }
+      exitNotch()
+      state.select(.shelf, reduceMotion: true)
+      try? await Task.sleep(for: .milliseconds(520))
+      precondition(state.expanded && state.panelMounted, "Pointer exit closed Shelf")
+      dismissTransientPanels()
+      precondition(state.expanded, "Finder mouse-down closed Shelf")
+      notchPointer = { caret }
+      clickHeader()
+      try? await Task.sleep(for: .milliseconds(350))
+      guard !state.panelMounted else { print("FAIL: second caret click"); exit(1) }
+      clickHeader()
+      try? await Task.sleep(for: .milliseconds(350))
+      guard state.expanded && pinnedIsland else { print("FAIL: compact header click"); exit(1) }
+      dismissTransientPanels()
+      precondition(state.expanded && pinnedIsland, "Outside click closed pinned Shelf")
+      editFromNotch()
+      try? await Task.sleep(for: .milliseconds(350))
+      precondition(drawerOpen && state.expanded && !drawer.frame.intersects(notch.frame))
+      dismissTransientPanels()
+      precondition(!drawerOpen && state.expanded, "Drawer dismissal closed Shelf")
+      state.select(.awake, reduceMotion: true)
+      dismissTransientPanels()
+      try? await Task.sleep(for: .milliseconds(350))
+      precondition(!state.panelMounted, "Outside click failed after switching away from Shelf")
+      print("Passed caret dismissal, hover re-entry, Shelf persistence and outside clicks.")
+    }
+
+    // Simulate boundary crossings in Orbit only. No global cursor movements.
+    private func checkDrawer() async {
+      func wait(_ ms: Int = 230) async { try? await Task.sleep(for: .milliseconds(ms)) }
+      guard let button = status.button, let window = button.window
+      else { preconditionFailure("No status button") }
+      if let slot = caretFrame {
+        print("Caret slot", slot, "button", button.bounds)
+        precondition(slot.width >= button.bounds.width && slot.height >= button.bounds.height)
+        precondition(slot.contains(window.convertToScreen(button.convert(button.bounds, to: nil))))
+      } else {
+        print("System hid slot, verifying notch fallback")
+      }
+      func checkVisible(_ mode: DrawerInteraction.Mode) async {
+        // AppKit can defer its first animation frame during a cold launch.
+        for _ in 0..<10 {
+          if drawer.alphaValue > 0.98 { break }
+          await wait(20)
+        }
+        precondition(interaction.mode == mode)
+        precondition(
+          drawer.isVisible && drawer.alphaValue > 0.98 && !drawer.ignoresMouseEvents,
+          "Drawer \(mode), visible \(drawer.isVisible), alpha \(drawer.alphaValue), ignores events \(drawer.ignoresMouseEvents)"
+        )
+        precondition(drawer.frame.width > 48 && drawer.frame.height >= 42)
+        let anchor = caretFrame ?? notch.frame
+        precondition(drawer.frame.maxY <= anchor.minY + 1)
+        if caretFrame == nil { precondition(abs(drawer.frame.midX - notch.frame.midX) <= 1) }
+      }
+      func checkClosed() {
+        precondition(!drawer.isVisible && !drawerOpen && !shortcuts.editing)
+        precondition(interaction.pending == nil)
+      }
+      if shortcuts.openOnHover {
+        drawerEvent(.enterCaret)
+        drawerEvent(.leaveCaret)
+        await wait(320)
+        checkClosed()
+        drawerEvent(.enterCaret)
+        guard let dwell = interaction.pending else { preconditionFailure("No hover timer") }
+        resolveDrawerDelay(dwell, pointer: .caret)
+        await wait()
+        await checkVisible(.preview)
+        drawerEvent(.leaveCaret)
+        await wait(110)
+        drawerEvent(.enterDrawer)
+        await wait(410)
+        await checkVisible(.preview)
+        drawerEvent(.leaveDrawer)
+        drawerEvent(.enterCaret)
+        button.performClick(nil)
+        drawerEvent(.leaveCaret)
+        await wait(410)
+        await checkVisible(.pinned)
+        button.performClick(nil)
+        await wait(320)
+        checkClosed()
+        drawerEvent(.leaveCaret)
+      }
+      drawerEvent(.enterCaret)
+      button.performClick(nil)
+      await wait(320)
+      await checkVisible(.pinned)
+      let regularHeight = drawer.frame.height
+      shortcuts.edit()
+      await wait()
+      await checkVisible(.editor)
+      precondition(drawer.frame.height > 245 && drawer.frame.width >= 310)
+      shortcuts.done()
+      await wait()
+      await checkVisible(.pinned)
+      precondition(drawer.frame.height == regularHeight)
+      drawerEvent(.edit)
+      await wait()
+      closePanels()
+      drawerEvent(.click)
+      await wait()
+      await checkVisible(.pinned)
+      precondition(!shortcuts.editing && drawer.frame.height == regularHeight)
+      for _ in 0..<12 {
+        drawerEvent(.click)
+        await wait(25)
+        drawerEvent(.click)
+        await wait(25)
+      }
+      await wait()
+      await checkVisible(.pinned)
+      closePanels()
+      await wait()
+      checkClosed()
+      editFromNotch()
+      await wait()
+      await checkVisible(.editor)
+      precondition(abs(drawer.frame.midX - notch.frame.midX) <= 1)
+      closePanels()
+      await wait()
+      checkClosed()
+      print("Drawer hover, crossing, click, editor, reversal and rapid fade checks passed")
+    }
+
+    // Interactive desktop required. Do not touch a user's shortcut preferences.
+    // Exercise the visible, default-size controls through AppKit hit testing.
+    private func clickPanel(_ window: NSWindow, x: CGFloat, fromTop: CGFloat) async {
+      func event(_ type: NSEvent.EventType) -> NSEvent {
+        NSEvent.mouseEvent(with: type,
+          location: NSPoint(x: x, y: window.frame.height - fromTop),
+          modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+          windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+          clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+      }
+      NSApp.postEvent(event(.leftMouseUp), atStart: true)
+      NSApp.sendEvent(event(.leftMouseDown))
+      try? await Task.sleep(for: .milliseconds(140))
+    }
+
+    private func exerciseFocusControls() async {
+      func click(_ x: CGFloat, _ y: CGFloat) async {
+        await clickPanel(notch, x: x, fromTop: state.barHeight + y)
+      }
+      await click(343, 85) // custom
+      await click(264, 85) // plus
+      precondition(state.focusLength == 26, "Custom interval control did not respond")
+      await click(356, 85) // done
+      await click(105, 125)
+      precondition(state.focusEnd != nil, "Start focus")
+      await click(105, 125)
+      precondition(state.pausedSeconds != nil, "Pause")
+      await click(105, 125)
+      precondition(state.focusEnd != nil, "Resume")
+      await click(204, 125)
+      precondition(!state.intervalBusy && state.focusLeft == 1560, "Reset")
+      await click(311, 125)
+      precondition(state.onBreak, "Switch to break")
+      await click(122, 85)
+      precondition(state.intervalMinutes == 10)
+      await click(105, 125)
+      precondition(state.focusEnd != nil)
+      await click(204, 125)
+      await click(311, 125)
+      precondition(!state.onBreak && state.intervalMinutes == 26 && !state.intervalBusy)
+      print("Focus, custom time, pause, resume, reset and break clicks passed")
+    }
+
+    private func exerciseSharedControls() async {
+      func settle() async { try? await Task.sleep(for: .milliseconds(360)) }
+      func click(_ x: CGFloat, _ y: CGFloat) async {
+        await clickPanel(notch, x: x, fromTop: state.barHeight + y)
+      }
+      state.width = 760
+      state.height = 540
+      state.select(.music, reduceMotion: true)
+      state.selectInterval(minutes: 25)
+      await settle()
+      precondition(state.player.viewers.count == 1)
+      await click(675, 433)
+      precondition(state.focusEnd != nil, "Music timer start")
+      await click(88, 433)
+      await settle()
+      precondition(state.tab == .focus && state.player.viewers.count == 1)
+      await click(633, 302)
+      precondition(state.sessionMinutes == 30 && state.focusLength == 25, "Add five minutes")
+      await click(455, 302)
+      guard let seconds = state.pausedSeconds else { preconditionFailure("Pause from Focus") }
+      state.width = 560
+      state.height = 340
+      await settle()
+      precondition(state.pausedSeconds == seconds && state.player.viewers.isEmpty)
+      state.width = 760
+      state.height = 540
+      await settle()
+      await click(705, 302)
+      precondition(!state.intervalBusy && state.focusLeft == 1500, "Restore original duration")
+      await click(100, 433)
+      await settle()
+      precondition(state.tab == .music && state.player.viewers.count == 1)
+      state.width = 404
+      state.height = 215
+      state.select(.awake, reduceMotion: true)
+      await settle()
+      precondition(state.player.viewers.isEmpty)
+      print("Shared timer, player visibility, resizing and cross-tab clicks passed")
+    }
+
+    func smokeTest() async {
+      func settle() async { try? await Task.sleep(for: .milliseconds(350)) }
+      closePanels()
+      await settle()
+      precondition(
+        notch.isVisible && notch.frame.height == state.barHeight,
+        "Compact frame: \(notch.frame), bar \(state.barHeight)")
+      func checkAttachment() {
+        guard let screen else { preconditionFailure("No screen") }
+        let expected = NotchGeometry(screen: screen).frame(expanded: state.expanded)
+        let frame = notch.frame
+        print("Orbit frame", frame, "level", notch.level.rawValue, "screen", screen.frame)
+        precondition(frame.maxY == screen.frame.maxY)
+        precondition(abs(frame.midX - expected.midX) <= 0.5)
+        precondition(notch.level > .statusBar)
+      }
+      checkAttachment()
+      precondition(responds(to: NSSelectorFromString("mouseEntered:")))
+      precondition(responds(to: NSSelectorFromString("mouseExited:")))
+      state.hovering = true
+      try? await Task.sleep(for: .milliseconds(150))
+      toggleIsland()
+      await settle()
+      checkAttachment()
+      precondition(notch.frame.height == state.barHeight + NotchGeometry.bodyHeight)
+      for tab in [Tab.music, .focus, .awake] {
+        state.select(tab, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        await settle()
+        precondition(state.tab == tab && state.departingTab == nil)
+        if tab == .focus { await exerciseFocusControls() }
+        checkAttachment()
+      }
+      await exerciseSharedControls()
+      state.select(.tools, reduceMotion: true)
+      await settle()
+      precondition(
+        notch.frame.width >= 540 && notch.frame.height == state.barHeight + state.bodyHeight)
+      checkAttachment()
+      for item in Tool.allCases {
+        precondition(
+          NSImage(systemSymbolName: item.symbol, accessibilityDescription: nil) != nil,
+          item.rawValue)
+        state.tool = item
+        try? await Task.sleep(for: .milliseconds(110))
+      }
+      state.tool = nil
+      for tab in Tab.allCases {
+        desktop.detach(tab)
+        await settle()
+        precondition(desktop.detached.isVisible)
+        precondition(NSScreen.screens.contains { $0.visibleFrame.contains(desktop.detached.frame) })
+        if tab == .focus {
+          let panel = desktop.detached
+          let width = panel.frame.width
+          // Centre of the second line beside the timer in a 420 × 225 panel.
+          await clickPanel(panel, x: width * 0.63, fromTop: panel.frame.height * 0.40)
+          await settle()
+          precondition(panel.isVisible && panel.frame.width > width, "Detached stats navigation")
+          precondition(state.tool == nil && !state.expanded, "Stats leaked to the notch")
+          print("Detached Focus to Stats & stopwatch passed")
+        }
+        desktop.closeDetached()
+        precondition(!desktop.detached.isVisible && desktop.detached.contentView == nil)
+      }
+      desktop.palette()
+      await settle()
+      precondition(state.expanded && state.tab == .tools)
+      print("Tools pages, symbols, layout, popover and palette passed")
+      state.select(.shelf, reduceMotion: true)
+      precondition(state.tab == .shelf && state.departingTab == nil)
+      state.select(.awake, reduceMotion: true)
+      toggleIsland()
+      try? await Task.sleep(for: .milliseconds(60))
+      toggleIsland()
+      await settle()
+      precondition(state.expanded && state.panelMounted)
+      toggleIsland()
+      await settle()
+      precondition(!state.panelMounted && notch.frame.height == state.barHeight)
+      checkAttachment()
+      await checkNotchDismissal()
+      await checkDrawer()
+      state.choice = .indefinite
+      state.toggleAwake()
+      precondition(state.lease.heldBySystem && state.displayLease.heldBySystem)
+      state.setKeepDisplayOn(false)
+      displayChanged()
+      precondition(state.lease.heldBySystem && !state.displayLease.active)
+      state.setKeepDisplayOn(true)
+      // Deliver to this observer directly without posting a system sleep event.
+      suspend()
+      displayChanged()
+      precondition(!state.lease.active && !state.displayLease.active)
+      precondition(!drawer.isVisible && !state.expanded)
+      print("Passed panel, tab, interrupted close, drawer and sleep cancellation checks.")
+      NSApp.terminate(nil)
+    }
+  }
+#endif
