@@ -388,6 +388,25 @@ final class StatusItemController {
     /// glyph can also hide entirely while metrics render in the title (user
     /// option); the decision reads the button's actual title, so it must run
     /// AFTER refresh() writes it — refresh() calls this at its end.
+    private var orbitBarPlacement: Bool?
+
+    func applyOrbitBarPlacement() {
+        guard AppInfo.managedByOrbit else { return }
+        let orbit = "com.yifan117.Orbit" as CFString
+        let identifier = "com.yqsoftware.utilities"
+        CFPreferencesAppSynchronize(orbit)
+        let requested = CFPreferencesCopyAppValue("requestedPlacements" as CFString, orbit) as? [String: String]
+        let confirmed = CFPreferencesCopyAppValue("placements" as CFString, orbit) as? [String: String]
+        let placement = requested?[identifier] ?? confirmed?[identifier]
+        orbitBarPlacement = placement.map { $0 == "Bar" }
+        updateIconAppearance()
+        guard let visible = orbitBarPlacement, statusItem.isVisible == visible else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(["pid": ProcessInfo.processInfo.processIdentifier, "visible": visible],
+                     forKey: "orbitCaretPlacementApplied")
+        defaults.synchronize()
+    }
+
     private func updateIconAppearance() {
         guard let button = statusItem?.button else { return }
         let defaults = UserDefaults.standard
@@ -413,20 +432,22 @@ final class StatusItemController {
         // items, so hiding means the whole main item steps aside instead of
         // just its image (which is all that item has). With Dynamic Island
         // standing in, the item goes whenever it has no text of its own.
-        let mainItemHidden = (islandHides && button.attributedTitle.length == 0)
+        let automaticMainItemHidden = (islandHides && button.attributedTitle.length == 0)
             || MenuBarSpacingSupport.shouldHideMainStatusItem(
                 optionEnabled: optionEnabled,
                 separateMetrics: separateMetrics,
                 metricItemsShown: renderedMetricItemCount,
                 renderedTitleLength: button.attributedTitle.length,
                 mustShowForSignal: signal || keepAwakeSignal)
+        let mainItemHidden = orbitBarPlacement.map { !$0 } ?? automaticMainItemHidden
+        let hideGlyph = hidden && orbitBarPlacement != true
         mainItemHiddenByChoice = mainItemHidden
         let keepAwakeActive = KeepAwakeManager.shared.isActive
 
         // refresh() runs on every monitor tick and lands here; re-rendering
         // the same image every 2 seconds would be wasted composition, so the
         // image is only touched when some ingredient actually changed.
-        let stateKey = [String(hidden), String(mainItemHidden), String(updateAvailable),
+        let stateKey = [String(hideGlyph), String(mainItemHidden), String(updateAvailable),
                         String(keepAwakeActive), KeepAwakeIconTint.current.rawValue,
                         KeepAwakeActiveIcon.current.rawValue, BlackHoleGlyph.chosenSymbolName,
                         String(micBadgeActive)].joined(separator: "|")
@@ -435,7 +456,7 @@ final class StatusItemController {
 
         statusItem.isVisible = !mainItemHidden
 
-        guard !hidden else {
+        guard !hideGlyph else {
             // A non-nil image lets macOS apply the inactive-display appearance
             // to the title while keeping the glyph visually absent.
             button.image = Self.emptyStatusImage

@@ -163,6 +163,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         PanelLayout.resetCollapsedSectionsOnce(for: "2.15.1")
 
         statusController = StatusItemController()
+        if AppInfo.managedByOrbit {
+            DistributedNotificationCenter.default()
+                .publisher(for: Notification.Name("com.yifan117.Orbit.caretPlacementChanged"))
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.statusController.applyOrbitBarPlacement() }
+                .store(in: &cancellables)
+            statusController.applyOrbitBarPlacement()
+        }
         statusController.onLeftClick = { [weak self] in
             self?.captureStatusClick()
             self?.toggleMainPopover()

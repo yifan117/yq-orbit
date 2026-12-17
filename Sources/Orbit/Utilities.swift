@@ -62,6 +62,36 @@ struct UtilityCapability: Codable, Identifiable {
     alternativeIsland = active
     onIslandChange?(active)
   }
+  var caretPlacementCompanion: NSRunningApplication? {
+    guard let bundle,
+      Bundle(url: bundle)?.object(forInfoDictionaryKey: "OrbitCaretPlacementSupport") as? Bool == true
+    else { return nil }
+    return NSRunningApplication.runningApplications(withBundleIdentifier: Self.identifier)
+      .first { $0.bundleURL?.standardizedFileURL == bundle.standardizedFileURL }
+  }
+
+  func applyCaretPlacement(_ placement: Placement) async -> Bool {
+    guard let companion = caretPlacementCompanion, let bundle,
+      await Task.detached(priority: .userInitiated, operation: {
+        OrbitCompanionTrust.verify(bundle)
+      }).value, !Task.isCancelled else { return false }
+    CFPreferencesAppSynchronize("com.yifan117.Orbit" as CFString)
+    DistributedNotificationCenter.default().postNotificationName(
+      Notification.Name("com.yifan117.Orbit.caretPlacementChanged"), object: nil,
+      userInfo: nil, deliverImmediately: true)
+    let domain = Self.identifier as CFString
+    for _ in 0..<25 {
+      guard !Task.isCancelled, !companion.isTerminated else { return false }
+      CFPreferencesAppSynchronize(domain)
+      let state = CFPreferencesCopyAppValue("orbitCaretPlacementApplied" as CFString, domain)
+        as? [String: Any]
+      if state?["pid"] as? Int32 == companion.processIdentifier,
+        state?["visible"] as? Bool == (placement == .bar) { return true }
+      try? await Task.sleep(for: .milliseconds(80))
+    }
+    return false
+  }
+
   func open() { launch(route: "tools") }
   func openAudio() { launch(route: "audio") }
   private func launch(route: String) {

@@ -565,6 +565,7 @@ final class OrbitPanel: NSPanel {
       state.hovering = false
       let editing = interaction.mode == .editor
       if shortcuts.editing != editing { shortcuts.editing = editing }
+      if editing { shortcuts.discoverMenuBarApps() }
       drawer.ignoresMouseEvents = false
       positionDrawer()
       if !drawer.isVisible { drawer.alphaValue = 0 }

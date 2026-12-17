@@ -108,6 +108,70 @@ import Testing
     }
   }
 
+  @Test func lockedExtrasStayInBarDuringIndividualAndBulkMoves() {
+    isolated { prefs in
+      let model = Shortcuts(defaults: prefs)
+      let extras = Shortcut.menuExtras.map(\.item)
+      model.mergeMenuBarApps(extras + extras)
+      #expect(model.unavailableItems == Set(["clock", "controlCenter"]))
+      for item in extras { model.place(item, .overflow) }
+      model.movePinsToOverflow()
+      #expect(Set(model.pinned.map(\.id)) == Set(["clock", "controlCenter"]))
+      #expect(model.overflow.count == Shortcut.system.count + 2)
+      #expect(!model.canMove(to: .overflow))
+      #expect(model.journal.pending.isEmpty)
+    }
+  }
+
+  @Test func movableExtrasSurviveRestartAndRestoreWithoutDuplicates() {
+    isolated { prefs in
+      let model = Shortcuts(defaults: prefs)
+      let extras = Shortcut.menuExtras.map(\.item)
+      model.mergeMenuBarApps(extras)
+      for item in extras { model.place(item, .overflow) }
+      let restored = Shortcuts(defaults: prefs)
+      #expect(Set(restored.overflow.map(\.id)) == Set(["nowPlaying", "userSwitcher"]))
+      restored.mergeMenuBarApps(extras)
+      restored.clearDrawer()
+      restored.mergeMenuBarApps(extras)
+      #expect(restored.overflow.isEmpty)
+      #expect(restored.pinned.count == Shortcut.system.count + extras.count)
+      #expect(restored.journal.proxies.isEmpty)
+    }
+  }
+
+  @Test func discoveringNativeAppRemovesExistingProxy() {
+    isolated { prefs in
+      let model = Shortcuts(defaults: prefs)
+      let app = Shortcut(id: "test.status-item", name: "Status Item", symbol: "app",
+        url: URL(fileURLWithPath: "/Applications/Status Item.app"))
+      model.journal.request([app.id], .bar)
+      model.journal.finish(app.id, .bar, proxy: true)
+      #expect(model.shouldPin(app))
+
+      model.mergeMenuBarApps([app, app])
+
+      #expect(model.items.filter { $0.id == app.id }.count == 1)
+      #expect(!model.shouldPin(app))
+      #expect(model.journal.native.contains(app.id))
+      #expect(model.journal.pending.isEmpty)
+    }
+  }
+
+  @Test func discoveredAppRemainsInOverflowAfterItsStatusItemDisappears() {
+    isolated { prefs in
+      let model = Shortcuts(defaults: prefs)
+      let app = Shortcut(id: "test.status-item", name: "Status Item", symbol: "app",
+        url: URL(fileURLWithPath: "/Applications/Status Item.app"))
+      model.mergeMenuBarApps([app])
+      model.place(app, .overflow)
+      model.mergeMenuBarApps([])
+
+      #expect(model.overflow.contains(app))
+      #expect(prefs.stringArray(forKey: "apps") == [app.url!.path])
+    }
+  }
+
   @Test func upgradeKeepsOptionOneLayout() {
     isolated { prefs in
       let layout = ["battery": "Bar", "bluetooth": "Overflow", "wifi": "Bar",

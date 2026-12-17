@@ -5,7 +5,8 @@ import ApplicationServices
 // A missing, duplicated or disabled switch must never result in a guessed click.
 enum MenuBarSettings {
   static let pane = URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension")!
-  static let controlIDs = ["sound", "wifi", "battery", "bluetooth"]
+  static let requiredControlIDs = ["sound", "wifi", "battery", "bluetooth"]
+  static let controlIDs = requiredControlIDs + ["nowPlaying", "userSwitcher"]
 
   enum Lookup { case control(AXUIElement), absent, uncertain }
 
@@ -20,7 +21,9 @@ enum MenuBarSettings {
       }
       guard !apps.isEmpty, let url = item.url, url.isFileURL,
         Shortcut.application(at: url)?.id == item.id, item.name != "Orbit" else { return .uncertain }
-      guard let matches = apps[item.name] else { return .absent }
+      let labels = Set([item.name, url.deletingPathExtension().lastPathComponent])
+      let matches = labels.flatMap { apps[$0] ?? [] }
+      guard !matches.isEmpty else { return .absent }
       guard matches.count == 1 else { return .uncertain }
       return .control(matches[0])
     }
@@ -38,6 +41,35 @@ enum MenuBarSettings {
 
   private static func role(_ node: AXUIElement) -> String {
     read(node, kAXRoleAttribute) as? String ?? ""
+  }
+
+  nonisolated static func statusItems(pid: pid_t) -> [AXUIElement] {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.15)
+    guard let bar = read(app, kAXExtrasMenuBarAttribute),
+      CFGetTypeID(bar) == AXUIElementGetTypeID() else { return [] }
+    let items = children(bar as! AXUIElement)
+    guard items.allSatisfy({ item in
+      var owner: pid_t = 0
+      return AXUIElementGetPid(item, &owner) == .success && owner == pid
+    }) else { return [] }
+    return items
+  }
+
+  nonisolated static func hasStatusItem(pid: pid_t) -> Bool {
+    statusItems(pid: pid).contains { role($0) == kAXMenuBarItemRole }
+  }
+
+  nonisolated static func systemItems(pid: pid_t) -> Set<String> {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.15)
+    guard let bar = read(app, kAXExtrasMenuBarAttribute),
+      CFGetTypeID(bar) == AXUIElementGetTypeID() else { return [] }
+    let groups = children(bar as! AXUIElement)
+    return Set((groups + groups.flatMap(children)).compactMap { node in
+      guard role(node) == kAXMenuBarItemRole else { return nil }
+      return read(node, kAXIdentifierAttribute) as? String
+    })
   }
 
   static func value(_ node: AXUIElement) -> Bool? {
@@ -89,7 +121,7 @@ enum MenuBarSettings {
       }
       if switches["Orbit"]?.count == 1 { apps = switches }
     }
-    guard controls.count == controlIDs.count else { return nil }
+    guard requiredControlIDs.allSatisfy({ controls[$0] != nil }) else { return nil }
     return Pane(controls: controls, apps: apps)
   }
 

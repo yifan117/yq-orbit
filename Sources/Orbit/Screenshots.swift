@@ -32,6 +32,18 @@
         to: directory.appendingPathComponent(filename + ".png"))
       window.orderOut(nil)
     }
+    if CommandLine.arguments.contains("--caret-only") {
+      // Render the real drawer with isolated placements and only built-in items.
+      // Avoid enumerating running apps or changing the Mac's status bar.
+      shortcuts.mergeMenuBarApps(Shortcut.menuExtras.map(\.item))
+      for item in shortcuts.items {
+        shortcuts.place(item, ["sound", "bluetooth", "nowPlaying"].contains(item.id) ? .overflow : .bar)
+      }
+      capture(drawer, "caret-overflow")
+      shortcuts.editing = true
+      capture(drawer, "caret-editor")
+      return
+    }
     state.notchWidth = 185
     state.awake = Session(duration: .indefinite, started: Date())
     capture(island, "compact")

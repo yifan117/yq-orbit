@@ -2,7 +2,7 @@
 
 Free, open-source tools for your Mac’s notch. Control music, hold files between apps, run Focus and break timers, and keep a task awake. Install only on Apple silicon with macOS 14 or later.
 
-**0.2.6 Beta 16 · Build 28**
+**0.2.6 Beta 16.1 · Build 29**
 
 [Download the signed app](https://getorbitmac.com/api/free-download) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
@@ -26,6 +26,14 @@ brew install --cask yifan117/tap/orbit
 ```
 
 See [all installation options](https://getorbitmac.com/#install) and the [tap README](https://github.com/yifan117/homebrew-tap) for updates, uninstalling and existing manual installations. This is a publisher tap, separate from Homebrew’s central cask repository.
+
+## Menu bar fixes in Beta 16.1
+
+Click the caret and then the pencil. Orbit now finds more running menu bar apps, recognises additional macOS items and remembers what you move to Overflow. A lock means macOS does not offer a placement switch. [Read the patch notes](docs/releases/beta-16.1.md).
+
+<p><img src="docs/screenshots/caret-overflow.png" width="164" alt="Sound, Bluetooth and Now Playing in the drawer beside the edit button"></p>
+
+[See the menu bar editor](docs/screenshots/caret-editor.png)
 
 ## New in Beta 16
 

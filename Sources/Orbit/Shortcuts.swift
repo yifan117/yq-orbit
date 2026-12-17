@@ -1,7 +1,7 @@
 import ApplicationServices
 import SwiftUI
 
-struct Shortcut: Identifiable {
+struct Shortcut: Identifiable, Equatable, Sendable {
   let id: String
   let name: String
   let symbol: String
@@ -19,6 +19,18 @@ struct Shortcut: Identifiable {
     Shortcut(
       id: "battery", name: "Battery", symbol: "battery.75",
       url: URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension")),
+  ]
+
+  static let menuExtras: [(identifier: String, item: Shortcut)] = [
+    ("com.apple.menuextra.now-playing", Shortcut(
+      id: "nowPlaying", name: "Now Playing", symbol: "play.circle", url: MenuBarSettings.pane)),
+    ("com.apple.menuextra.user", Shortcut(
+      id: "userSwitcher", name: "Fast User Switching", symbol: "person.crop.circle",
+      url: MenuBarSettings.pane)),
+    ("com.apple.menuextra.controlcenter", Shortcut(
+      id: "controlCenter", name: "Control Centre", symbol: "switch.2", url: MenuBarSettings.pane)),
+    ("com.apple.menuextra.clock", Shortcut(
+      id: "clock", name: "Clock", symbol: "clock", url: MenuBarSettings.pane)),
   ]
 
   static func application(at url: URL) -> Shortcut? {
@@ -73,6 +85,9 @@ enum Placement: String, CaseIterable {
   @Published var journal: VisibilityJournal
   var syncEnabled = false
   var syncTask: Task<Void, Never>?
+  private var discoveryTask: Task<Void, Never>?
+  private var savedApps = [String]()
+  @Published private(set) var unavailableItems = Set<String>()
   var edit: () -> Void = {}
   var done: () -> Void = {}
   @Published private(set) var items = Shortcut.system
@@ -86,18 +101,101 @@ enum Placement: String, CaseIterable {
     self.accessGranted = trusted()
     self.defaults = defaults
     journal = VisibilityJournal(defaults)
+    items += Shortcut.menuExtras.map(\.item).filter { journal.placements[$0.id] != nil }
     openOnHover = defaults.object(forKey: "openOnHover") as? Bool ?? true
     useStatusMenus = defaults.bool(forKey: "preferStatusMenus")
     let apps =
       defaults.stringArray(forKey: "apps")
       ?? ["ChatGPT", "Raycast", "SoundSource", "Rectangle"].map { "/Applications/" + $0 + ".app" }
-    for path in apps.prefix(20) {
+    savedApps = apps
+    for path in apps {
       if let item = Shortcut.application(at: URL(fileURLWithPath: path)),
         !items.contains(where: { $0.id == item.id })
       {
         items.append(item)
       }
     }
+  }
+
+  var runningApps: [(pid_t, Shortcut)] {
+    NSWorkspace.shared.runningApplications.compactMap { app in
+      guard let url = app.bundleURL, var item = Shortcut.application(at: url) else { return nil }
+      if let name = app.localizedName, !name.isEmpty {
+        item = Shortcut(id: item.id, name: name, symbol: item.symbol, url: url)
+      }
+      return (app.processIdentifier, item)
+    }
+  }
+
+  func discoverMenuBarApps(sync: Bool = false) {
+    guard syncEnabled else { return }
+    discoveryTask?.cancel()
+    let companion = OrbitUtilities.shared.caretPlacementCompanion?.bundleURL
+      .flatMap(Shortcut.application(at:))
+    if let companion {
+      mergeMenuBarApps([companion], replace: false)
+      markUnavailable(companion, false)
+    }
+    guard refreshAccess() else {
+      if sync, companion != nil { syncAll() }
+      return
+    }
+    let candidates = runningApps
+    let menuAgent = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent")
+      .first { $0.bundleURL?.path.hasPrefix("/System/Library/") == true }?.processIdentifier
+    let scan = Task.detached(priority: .utility) {
+      let applications = candidates.compactMap { pid, item -> Shortcut? in
+        guard !Task.isCancelled, MenuBarSettings.hasStatusItem(pid: pid) else { return nil }
+        return item
+      }
+      let identifiers = menuAgent.map(MenuBarSettings.systemItems(pid:)) ?? []
+      return applications + Shortcut.menuExtras.compactMap {
+        identifiers.contains($0.identifier) ? $0.item : nil
+      }
+    }
+    discoveryTask = Task { [weak self] in
+      let discovered = await withTaskCancellationHandler {
+        await scan.value
+      } onCancel: { scan.cancel() }
+      guard let self, !Task.isCancelled, self.refreshAccess() else { return }
+      self.mergeMenuBarApps(discovered + [companion].compactMap { $0 })
+      if sync { self.syncAll() }
+    }
+  }
+
+  func mergeMenuBarApps(_ discovered: [Shortcut], replace: Bool = true) {
+    var updated = replace ? items.filter { item in
+      item.url?.isFileURL != true || savedApps.contains(item.url?.path ?? "")
+    } : items
+    let nativeIDs = Set(discovered.map(\.id))
+    for item in discovered where item.url == MenuBarSettings.pane
+      && !MenuBarSettings.controlIDs.contains(item.id)
+    {
+      markUnavailable(item, true)
+    }
+    for item in discovered {
+      if let index = updated.firstIndex(where: { $0.id == item.id && $0.url == item.url }) {
+        updated[index] = item
+      }
+    }
+    var seen = Set(updated.map(\.id))
+    updated += discovered.sorted {
+      $0.name.localizedStandardCompare($1.name) == .orderedAscending
+    }.filter { seen.insert($0.id).inserted }
+    if updated != items { items = updated }
+    if journal.markNative(nativeIDs) { changed() }
+  }
+
+  func markUnavailable(_ item: Shortcut, _ unavailable: Bool) {
+    guard unavailableItems.contains(item.id) != unavailable else { return }
+    if unavailable { unavailableItems.insert(item.id) }
+    else { unavailableItems.remove(item.id) }
+  }
+
+  private func remember(_ item: Shortcut) {
+    guard let url = item.url, url.isFileURL, !savedApps.contains(url.path) else { return }
+    savedApps.append(url.path)
+    defaults.set(savedApps, forKey: "apps")
   }
 
   var overflow: [Shortcut] { items.filter { placement($0) == .overflow } }
@@ -113,11 +211,15 @@ enum Placement: String, CaseIterable {
   func clearDrawer() { move(items, to: .bar) }
 
   func canMove(to target: Placement) -> Bool {
-    items.contains { journal.requested($0.id) != target }
+    items.contains { !unavailableItems.contains($0.id) && journal.requested($0.id) != target }
   }
 
   private func move(_ candidates: [Shortcut], to target: Placement) {
-    let ids = candidates.filter { journal.requested($0.id) != target }.map(\.id)
+    let moves = candidates.filter {
+      !unavailableItems.contains($0.id) && journal.requested($0.id) != target
+    }
+    moves.forEach(remember)
+    let ids = moves.map(\.id)
     guard !ids.isEmpty else { return }
     journal.request(ids, target)
     if syncEnabled {
@@ -138,8 +240,7 @@ enum Placement: String, CaseIterable {
     else { return }
     if !items.contains(where: { $0.id == item.id }) {
       items.append(item)
-      defaults.set(
-        items.compactMap { $0.url?.isFileURL == true ? $0.url?.path : nil }, forKey: "apps")
+      remember(item)
     }
     place(item, .overflow)
   }
@@ -151,25 +252,8 @@ enum Placement: String, CaseIterable {
       let app = NSRunningApplication.runningApplications(withBundleIdentifier: item.id)
         .first(where: { $0.bundleURL?.standardizedFileURL == url.standardizedFileURL })
     else { return false }
-    let target = AXUIElementCreateApplication(app.processIdentifier)
-    AXUIElementSetMessagingTimeout(target, 0.4)
-    var rawBar: CFTypeRef?
-    guard
-      AXUIElementCopyAttributeValue(target, kAXExtrasMenuBarAttribute as CFString, &rawBar)
-        == .success,
-      let rawBar, CFGetTypeID(rawBar) == AXUIElementGetTypeID()
-    else { return false }
-    let bar = rawBar as! AXUIElement
-    var rawItems: CFTypeRef?
-    guard
-      AXUIElementCopyAttributeValue(bar, kAXChildrenAttribute as CFString, &rawItems) == .success,
-      let children = rawItems as? [AXUIElement], children.count == 1,
-      let child = children.first
-    else { return false }
-    var owner: pid_t = 0
-    guard AXUIElementGetPid(child, &owner) == .success, owner == app.processIdentifier else {
-      return false
-    }
+    let children = MenuBarSettings.statusItems(pid: app.processIdentifier)
+    guard children.count == 1, let child = children.first else { return false }
     return AXUIElementPerformAction(child, kAXPressAction as CFString) == .success
   }
 
@@ -230,6 +314,11 @@ struct DrawerView: View {
                   Image(systemName: "clock").foregroundStyle(peach).help(
                     "Pending move to " + requested)
                 }
+                if model.unavailableItems.contains(item.id) {
+                  Image(systemName: "lock").foregroundStyle(secondaryInk)
+                    .help("macOS does not expose a visibility switch for this item.")
+                    .accessibilityLabel("Placement unavailable")
+                }
                 Spacer()
                 HStack(spacing: 1) {
                   ForEach(Placement.allCases, id: \.self) { destination in
@@ -246,7 +335,8 @@ struct DrawerView: View {
                           model.placement(item) == destination ? peach : secondaryInk
                         )
                         .contentShape(Rectangle())
-                    }.accessibilityLabel(item.name + " " + destination.rawValue)
+                    }.disabled(model.unavailableItems.contains(item.id))
+                      .accessibilityLabel(item.name + " " + destination.rawValue)
                       .accessibilityAddTraits(
                         model.placement(item) == destination ? .isSelected : [])
                   }
@@ -259,7 +349,7 @@ struct DrawerView: View {
             269, CGFloat(model.items.count) * 33, max(62, model.editorLimit - editorControlsHeight))
         )
         HStack {
-          Button("Add app…") { model.addApplication() }.disabled(model.items.count >= 24)
+          Button("Add app…") { model.addApplication() }
           Spacer()
           Button("Return all to bar") { model.clearDrawer() }.disabled(!model.canMove(to: .bar))
         }.foregroundStyle(peach)
@@ -283,7 +373,7 @@ struct DrawerView: View {
             if model.syncing {
               Text("Syncing…").foregroundStyle(secondaryInk)
             } else if model.accessGranted {
-              Button("Sync now", action: model.syncAll).foregroundStyle(peach)
+              Button("Sync now") { model.discoverMenuBarApps(sync: true) }.foregroundStyle(peach)
             } else {
               Button(
                 model.openingPrivacy ? "Opening…" : "Allow access…", action: model.requestAccess

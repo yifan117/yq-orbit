@@ -46,6 +46,14 @@ struct VisibilityJournal {
     pending[id].flatMap(Placement.init(rawValue:)) ?? placement(id)
   }
 
+  mutating func markNative(_ ids: Set<String>) -> Bool {
+    guard !ids.isSubset(of: native) || !ids.isDisjoint(with: proxies) else { return false }
+    native.formUnion(ids)
+    proxies.subtract(ids)
+    save()
+    return true
+  }
+
   mutating func request(_ ids: [String], _ target: Placement) {
     for id in ids { pending[id] = target.rawValue }
     defaults.set(pending, forKey: "requestedPlacements")
@@ -157,7 +165,9 @@ extension Shortcuts {
 
   func syncAll() {
     for target in Placement.allCases {
-      let ids = items.filter { journal.requested($0.id) == target }.map(\.id)
+      let ids = items.filter {
+        journal.placements[$0.id] != nil && journal.requested($0.id) == target
+      }.map(\.id)
       journal.request(ids, target)
     }
     startSync()
@@ -166,7 +176,10 @@ extension Shortcuts {
   func startSync() {
     guard syncEnabled else { return }
     syncTask?.cancel()
-    guard refreshAccess() else {
+    let hasAccess = refreshAccess()
+    let companionPending = journal.pending[OrbitUtilities.identifier] != nil
+      && OrbitUtilities.shared.caretPlacementCompanion != nil
+    guard hasAccess || companionPending else {
       syncing = false
       return
     }
@@ -181,17 +194,47 @@ extension Shortcuts {
   }
 
   private func applyPending() async {
-    guard refreshAccess() else { return }
+    let utilitiesID = OrbitUtilities.identifier
+    let companionRequested = journal.pending[utilitiesID] != nil
+    if companionRequested, OrbitUtilities.shared.caretPlacementCompanion != nil {
+      let target = journal.requested(utilitiesID)
+      if await OrbitUtilities.shared.applyCaretPlacement(target), !Task.isCancelled {
+        journal.finish(utilitiesID, target, proxy: false)
+        changed()
+      }
+    }
+    guard !Task.isCancelled, refreshAccess() else { return }
+    if companionRequested && !items.contains(where: {
+      $0.id != utilitiesID && journal.pending[$0.id] != nil
+    }) { return }
     if MenuBarSettings.settingsPID().flatMap({ MenuBarSettings.snapshot(pid: $0) }) == nil {
       NSWorkspace.shared.open(MenuBarSettings.pane)
     }
     for _ in 0..<16 {
       guard !Task.isCancelled, refreshAccess() else { return }
       if let pid = MenuBarSettings.settingsPID(), let pane = MenuBarSettings.snapshot(pid: pid) {
-        for item in items where journal.pending[item.id] != nil {
+        let visibleApps = runningApps.map { $0.1 }.filter { item in
+          if case .control(let node) = pane.lookup(item) {
+            return MenuBarSettings.value(node) == true
+          }
+          return false
+        }
+        mergeMenuBarApps(visibleApps, replace: false)
+        for item in items {
+          if item.id == utilitiesID, OrbitUtilities.shared.caretPlacementCompanion != nil {
+            markUnavailable(item, false)
+            continue
+          }
+          let lookup = pane.lookup(item)
+          if case .absent = lookup {
+            markUnavailable(item, journal.native.contains(item.id))
+          } else if case .control = lookup {
+            markUnavailable(item, false)
+          }
+          guard journal.pending[item.id] != nil else { continue }
           guard !Task.isCancelled, refreshAccess() else { return }
           let target = journal.requested(item.id)
-          switch pane.lookup(item) {
+          switch lookup {
           case .uncertain: continue
           case .absent:
             guard !journal.native.contains(item.id) else { continue }
