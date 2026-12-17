@@ -1,0 +1,750 @@
+{
+  "reviewed": "2026-12-17",
+  "upstream": "72f0b57494a87af5ddb699ee44ff2af1a16697eb",
+  "features": [
+    {
+      "id": "switcher",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Window switcher",
+      "group": "windowsDock"
+    },
+    {
+      "id": "dockPreview",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Dock Preview",
+      "group": "windowsDock"
+    },
+    {
+      "id": "dockClick",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Dock clicks",
+      "group": "windowsDock"
+    },
+    {
+      "id": "windowMaximizer",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Maximize windows",
+      "group": "windowsDock"
+    },
+    {
+      "id": "windowLayout",
+      "beta14": "Partial",
+      "nativeSource": "SystemTools.swift",
+      "note": "TileView: three tile actions",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Window layout",
+      "group": "windowsDock"
+    },
+    {
+      "id": "autoQuit",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Quit on close",
+      "group": "windowsDock"
+    },
+    {
+      "id": "spacesOrder",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Keep Spaces in a fixed order",
+      "group": "windowsDock"
+    },
+    {
+      "id": "scrollInverter",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Invert mouse scrolling",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "scrollHorizontal",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Scroll sideways while holding a key",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "scrollZoom",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Zoom",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "focusFollowsMouse",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Focus follows mouse",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "smoothScroll",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Smooth scrolling",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "linearScroll",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Linear scrolling",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "scrollSpeed",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Scroll faster while holding a key",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "mouseAcceleration",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Disable mouse acceleration",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "mouseNavigation",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Side buttons",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "mouseButtonShortcuts",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Mouse button shortcuts",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "middleClick",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Trackpad middle click",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "mouseClickDebounce",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Extra click filter",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "keyboardDebounce",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Debounce",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "textSnippets",
+      "beta14": "Partial",
+      "nativeSource": "Tools.swift",
+      "note": "Saved snippets; no automatic trigger expansion",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Text snippets",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "superKey",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Super key",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "quitWindowProtection",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Quit & close protection",
+      "group": "mouseKeyboard"
+    },
+    {
+      "id": "clipboardHistory",
+      "beta14": "Partial",
+      "nativeSource": "Clipboard.swift",
+      "note": "Local clipboard history; smaller content and retention controls",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Clipboard",
+      "group": "clipboardFiles"
+    },
+    {
+      "id": "pastePlain",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Paste as plain text",
+      "group": "clipboardFiles"
+    },
+    {
+      "id": "finderCutPaste",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Cut & paste",
+      "group": "clipboardFiles"
+    },
+    {
+      "id": "finderRename",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Rename shortcut",
+      "group": "clipboardFiles"
+    },
+    {
+      "id": "finderNewFile",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "New File",
+      "group": "clipboardFiles"
+    },
+    {
+      "id": "shelf",
+      "beta14": "Partial",
+      "nativeSource": "FileTools.swift",
+      "note": "Persistent file shelf; no near-pointer text/link shelf",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Shelf",
+      "group": "clipboardFiles"
+    },
+    {
+      "id": "urlCleaner",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Clean URL",
+      "group": "clipboardFiles"
+    },
+    {
+      "id": "diskImageInstaller",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Disk image installer",
+      "group": "clipboardFiles"
+    },
+    {
+      "id": "mixer",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Volume mixer",
+      "group": "sound"
+    },
+    {
+      "id": "soundOutputSwitcher",
+      "beta14": "Partial",
+      "nativeSource": "SystemTools.swift",
+      "note": "Select outputs; no global cycling shortcut",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Output switcher",
+      "group": "sound"
+    },
+    {
+      "id": "audioPriority",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Audio device priority",
+      "group": "sound"
+    },
+    {
+      "id": "micMute",
+      "beta14": "Partial",
+      "nativeSource": "SystemTools.swift",
+      "note": "Hardware mute controls; device support varies",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Mute microphone",
+      "group": "sound"
+    },
+    {
+      "id": "musicBlock",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Music app blocker",
+      "group": "sound"
+    },
+    {
+      "id": "keepAwake",
+      "beta14": "Partial",
+      "nativeSource": "Sessions.swift",
+      "note": "Timed/indefinite idle-sleep assertions; fewer conditions",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Keep awake",
+      "group": "energyDisplay"
+    },
+    {
+      "id": "brightness",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Displays",
+      "group": "energyDisplay"
+    },
+    {
+      "id": "extraBrightness",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Extra brightness",
+      "group": "energyDisplay"
+    },
+    {
+      "id": "bluetoothSleep",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Bluetooth on sleep",
+      "group": "energyDisplay"
+    },
+    {
+      "id": "quickLauncher",
+      "beta14": "Partial",
+      "nativeSource": "Productivity.swift",
+      "note": "App launcher; fewer palette actions",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Quick panel",
+      "group": "tools"
+    },
+    {
+      "id": "quickToggles",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Quick toggles",
+      "group": "tools"
+    },
+    {
+      "id": "quitApps",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Quit apps",
+      "group": "tools"
+    },
+    {
+      "id": "colorPicker",
+      "beta14": "Partial",
+      "nativeSource": "FileTools.swift",
+      "note": "Screen color sampling; fewer output formats",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Color picker",
+      "group": "tools"
+    },
+    {
+      "id": "screenOCR",
+      "beta14": "Partial",
+      "nativeSource": "Clipboard.swift",
+      "note": "Copied-image OCR; no shared area selector or QR shortcut",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Copy text from screen",
+      "group": "tools"
+    },
+    {
+      "id": "cleaningMode",
+      "beta14": "Partial",
+      "nativeSource": "Desktop.swift",
+      "note": "Keyboard cleaning mode",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Cleaning Mode",
+      "group": "tools"
+    },
+    {
+      "id": "mediaTools",
+      "beta14": "Partial",
+      "nativeSource": "MediaTools.swift",
+      "note": "Image conversion, GIF and ZIP workflows",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Media",
+      "group": "tools"
+    },
+    {
+      "id": "cleaner",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Cleaner",
+      "group": "tools"
+    },
+    {
+      "id": "uninstaller",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Uninstaller",
+      "group": "tools"
+    },
+    {
+      "id": "homebrew",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Homebrew",
+      "group": "tools"
+    },
+    {
+      "id": "appUpdates",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "App updates",
+      "group": "tools"
+    },
+    {
+      "id": "screenshot",
+      "beta14": "Partial",
+      "nativeSource": "FileTools.swift",
+      "note": "Area capture; no full annotation or recording editor",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Screenshot",
+      "group": "tools"
+    },
+    {
+      "id": "cameraPreview",
+      "beta14": "Present",
+      "nativeSource": "Productivity.swift",
+      "note": "Live mirror with explicit camera permission",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Camera preview",
+      "group": "tools"
+    },
+    {
+      "id": "radialMenu",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Radial menu",
+      "group": "tools"
+    },
+    {
+      "id": "scratchpad",
+      "beta14": "Partial",
+      "nativeSource": "Tools.swift",
+      "note": "Persistent note; no tabbed Markdown scratchpads",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Scratchpad",
+      "group": "tools"
+    },
+    {
+      "id": "commandBar",
+      "beta14": "Partial",
+      "nativeSource": "Tools.swift",
+      "note": "Search tools, tabs and snippets",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Command Bar",
+      "group": "tools"
+    },
+    {
+      "id": "screenRecorder",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Screen recording",
+      "group": "tools"
+    },
+    {
+      "id": "wallpaper",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Wallpaper",
+      "group": "tools"
+    },
+    {
+      "id": "killProcess",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Kill Process",
+      "group": "tools"
+    },
+    {
+      "id": "portManager",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Port Manager",
+      "group": "tools"
+    },
+    {
+      "id": "notch",
+      "beta14": "Present",
+      "nativeSource": "Island.swift",
+      "note": "Notch UI, detached panels and hover/click controls",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Dynamic Island",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchCalendar",
+      "beta14": "Partial",
+      "nativeSource": "Productivity.swift",
+      "note": "Upcoming events; no full month browser",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Calendar",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchNotifications",
+      "beta14": "Partial",
+      "nativeSource": "Alerts.swift",
+      "note": "Orbit-generated alerts; no complete system-notification bridge",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Notifications",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchGestures",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Dynamic Island Gestures",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchTimer",
+      "beta14": "Present",
+      "nativeSource": "Sessions.swift",
+      "note": "Focus, breaks and stopwatch",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Timer",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchAccessories",
+      "beta14": "Partial",
+      "nativeSource": "Alerts.swift",
+      "note": "Connection/battery alerts; device coverage varies",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Accessory alerts",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchLyrics",
+      "beta14": "Partial",
+      "nativeSource": "MediaTools.swift",
+      "note": "User-selected local LRC; no online lookup",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Lyrics",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchQueue",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Up next",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchLiveEqualizer",
+      "beta14": "Partial",
+      "nativeSource": "MediaTools.swift",
+      "note": "System-audio visualizer; provider source differs",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Bars follow the music",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchDownloads",
+      "beta14": "Partial",
+      "nativeSource": "FolderMonitor.swift",
+      "note": "Folder monitoring and optional Shelf additions",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Downloads",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchAgents",
+      "beta14": "Partial",
+      "nativeSource": "Usage.swift",
+      "note": "Local usage-file imports; no full live account/agent state",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "AI Agents",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchWatch",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Watch",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "notchMascot",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Companion",
+      "group": "dynamicIsland"
+    },
+    {
+      "id": "monitorCPU",
+      "beta14": "Partial",
+      "nativeSource": "SystemTools.swift",
+      "note": "CPU load; no full temperature/history detail",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "CPU",
+      "group": "monitor"
+    },
+    {
+      "id": "monitorGPU",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "GPU",
+      "group": "monitor"
+    },
+    {
+      "id": "monitorMemory",
+      "beta14": "Partial",
+      "nativeSource": "SystemTools.swift",
+      "note": "Memory use; fewer pressure/history controls",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Memory",
+      "group": "monitor"
+    },
+    {
+      "id": "monitorNetwork",
+      "beta14": "Partial",
+      "nativeSource": "SystemTools.swift",
+      "note": "Network rates; no speed test or full traffic history",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Network",
+      "group": "monitor"
+    },
+    {
+      "id": "monitorDisk",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Disks",
+      "group": "monitor"
+    },
+    {
+      "id": "monitorPower",
+      "beta14": "Partial",
+      "nativeSource": "SystemTools.swift",
+      "note": "Battery/device information; fewer sensors",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Power",
+      "group": "monitor"
+    },
+    {
+      "id": "connectedDevices",
+      "beta14": "Partial",
+      "nativeSource": "SystemTools.swift",
+      "note": "Devices view; fewer metrics",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Connected Devices",
+      "group": "monitor"
+    },
+    {
+      "id": "fanControl",
+      "beta14": "Missing",
+      "nativeSource": "",
+      "note": "No equivalent in Orbit Beta 14",
+      "companion": "Source imported; release build and catalogue verified; field validation pending",
+      "title": "Fan Control",
+      "group": "monitor"
+    }
+  ],
+  "validation": {
+    "orbitTests": 97,
+    "companionChecks": 148862,
+    "notarization": "Accepted",
+    "publicRelease": "Beta 14 unchanged",
+    "remaining": [
+      "interactive island handoff",
+      "separate optional permissions",
+      "hardware and provider field checks",
+      "hosted sharing backend"
+    ],
+    "finalUpdatesSettingsChecks": 2816,
+    "candidateSHA256": "4cfff0fa7cef3125787ad361e77e9ba187055e30d591d27666e721867b538954",
+    "notarizationSubmission": "93f04ad2-f3f1-45f1-8f82-e09ab2fdeae1"
+  }
+}

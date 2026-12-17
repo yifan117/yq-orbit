@@ -15,6 +15,12 @@ No purchase or account is required to run Orbit. Everyone receives the same feat
 
 If Orbit saves you time, you can support development with US$5 once or US$5 per month. Monthly contributions renew until cancelled. Supporting does not buy exclusive features or priority support. Business sponsorship is separate and agreed before payment.
 
+## Utilities integration candidate
+
+Branch `codex/utilities-parity` adds the optional [YQ Utilities](Utilities/README.md) companion. Its 81-module source catalog is mapped in [capability parity](docs/capability-parity.md). This is an unreleased Beta 15 candidate; the public feed remains Beta 14.
+
+Build `Utilities/` first, export `Utilities/build/YQUtilities --orbit-catalog > Resources/UtilitiesCatalog.json`, then run `ORBIT_WITH_UTILITIES=1 Scripts/build.sh`. Choose a signing identity explicitly as with any distribution build. The companion never starts with Orbit and requires separate optional macOS approvals.
+
 ## Build on a Mac
 
 Install Xcode Command Line Tools and use Swift 5.10 or newer.

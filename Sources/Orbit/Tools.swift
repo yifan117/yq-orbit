@@ -27,9 +27,11 @@ enum Tool: String, CaseIterable, Identifiable {
   case alerts = "Alerts"
   case appearance = "Appearance"
   case suggestions = "Suggestions"
+  case utilities = "YQ Utilities"
   var id: String { rawValue }
   var symbol: String {
     switch self {
+    case .utilities: "wrench.and.screwdriver"
     case .apps: "square.grid.2x2.fill"
     case .clipboard: "clipboard"
     case .notes: "note.text"
@@ -59,6 +61,7 @@ enum Tool: String, CaseIterable, Identifiable {
   }
   var keywords: String {
     switch self {
+    case .utilities: "mouse dock windows scroll mixer homebrew uninstaller cleaner ports fan monitor open source"
     case .files: "gif video heic png jpg pdf tiff zip unzip"
     case .clipboard: "ocr copy search"
     case .sound: "mute input output volume"
@@ -164,7 +167,9 @@ struct ToolsView: View {
           }
         }.padding(.horizontal, 12).frame(height: 34)
           .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
-        let matches = Tool.matches(search)
+        let matches = Tool.matches(search).filter {
+          $0 != .utilities || OrbitUtilities.shared.bundle != nil
+        }
         let tabMatches = tabs
         let keys = snippets
         ScrollView {
@@ -273,6 +278,7 @@ struct ToolsView: View {
     case .lyrics: LyricsView(player: state.player)
     case .spectrum: SpectrumView()
     case .usage: UsageView()
+    case .utilities: UtilitiesView()
     case .stats: StatsView()
     case .sound: AudioView()
     case .devices: DevicesView()

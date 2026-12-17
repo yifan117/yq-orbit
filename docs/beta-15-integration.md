@@ -1,0 +1,13 @@
+# Orbit Beta 15 · Utilities integration candidate
+
+Unreleased candidate · Build 24 · macOS 14 or later · Apple silicon
+
+Orbit can open the optional YQ Utilities feature chooser from Tools. The companion runs separately and starts no utilities until you choose them. Its settings and permissions are separate from Orbit. Closing Orbit does not silently uninstall or reset your choices.
+
+The companion includes window and Dock tools, mouse and keyboard controls, app management, extended audio controls, capture/editing tools, display controls and monitoring. Availability depends on your Mac, connected hardware, optional permissions and player/provider support. Hosted capture links are not available in this candidate.
+
+Only one island is shown at a time when you enable the companion's alternative island. Orbit returns when that island is disabled or the companion quits. The companion receives updates with Orbit; it does not install releases from another project.
+
+This candidate has not been released to the public update feed. See [capability parity and validation](capability-parity.md) for the complete source comparison and remaining field checks.
+
+Managed-update controls explain that Orbit owns updates. The capability browser scrolls in compact panels.
