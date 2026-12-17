@@ -3,6 +3,16 @@ import Combine
 import Sparkle
 import SwiftUI
 
+@MainActor protocol UpdateChecking: AnyObject {
+  var automaticallyChecksForUpdates: Bool { get }
+  var sessionInProgress: Bool { get }
+  var canCheckForUpdates: Bool { get }
+  func checkForUpdatesInBackground()
+  func checkForUpdates()
+}
+
+extension SPUUpdater: UpdateChecking {}
+
 /// The appcast is public. Only the signed release URL gets the download ticket.
 @MainActor
 final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
@@ -15,6 +25,17 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
   @Published private(set) var onQuit = false
   @Published private(set) var automatic = false
   @Published private(set) var checks = true
+  @Published private(set) var waitingForCheck = false
+  private var started = false
+
+  // Sparkle accepts an extra launch check only immediately after startup.
+  // Opening Tools, signing in or revisiting the menu must not start another one.
+  func checkAtLaunch(_ updater: UpdateChecking) {
+    guard !started else { return }
+    started = true
+    guard updater.automaticallyChecksForUpdates, !updater.sessionInProgress else { return }
+    updater.checkForUpdatesInBackground()
+  }
 
   func start() {
     #if !DEBUG && !ORBIT_PRIVATE_BETA
@@ -26,6 +47,7 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
       controller = standard
       standard.startUpdater()
       let updater = standard.updater
+      checkAtLaunch(updater)
       updater.publisher(for: \.automaticallyChecksForUpdates).removeDuplicates()
         .assign(to: &$checks)
       updater.publisher(for: \.automaticallyDownloadsUpdates).removeDuplicates()
@@ -34,7 +56,43 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
     #endif
   }
 
-  func checkNow() { controller?.checkForUpdates(nil) }
+  func checkNow() {
+    guard let updater = controller?.updater, !waitingForCheck else { return }
+    // Let the SwiftUI menu close before requesting keyboard focus. Orbit is an
+    // accessory app, so clicking its nonactivating panel need not activate it.
+    Task { @MainActor in
+      await presentCheck(updater, activate: { NSApp.activate(ignoringOtherApps: true) }) {
+        let alert = NSAlert()
+        alert.messageText = "Orbit can’t start another update check yet."
+        alert.informativeText = "An update may already be running. Try Check for Updates again in a moment."
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+      }
+    }
+  }
+
+  func presentCheck(
+    _ updater: UpdateChecking, attempts: Int = 50,
+    activate: () -> Void, blocked: () -> Void
+  ) async {
+    guard !waitingForCheck else { return }
+    waitingForCheck = true
+    defer { waitingForCheck = false }
+    // During a background lookup Sparkle temporarily rejects manual checks.
+    // A pending offer, on the other hand, can be brought forward immediately.
+    for _ in 0..<attempts {
+      if updater.canCheckForUpdates { break }
+      do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+    }
+    guard !Task.isCancelled else { return }
+    activate()
+    guard updater.canCheckForUpdates else { blocked(); return }
+    updater.checkForUpdates()
+  }
+
+  static func label(version: String, build: String) -> String {
+    version == build ? "build " + build : version + " (build " + build + ")"
+  }
 
   func setChecks(_ enabled: Bool) {
     guard let updater = controller?.updater else { return }
@@ -75,14 +133,14 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
   func standardUserDriverWillHandleShowingUpdate(
     _ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState
   ) {
-    if !handleShowingUpdate { ready = update.displayVersionString }
+    if !handleShowingUpdate { ready = Self.label(version: update.displayVersionString, build: update.versionString) }
   }
 
   func updater(
     _ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
     immediateInstallationBlock: @escaping () -> Void
   ) -> Bool {
-    ready = item.displayVersionString
+    ready = Self.label(version: item.displayVersionString, build: item.versionString)
     onQuit = true
     return false
   }

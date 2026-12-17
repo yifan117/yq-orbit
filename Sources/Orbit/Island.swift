@@ -140,7 +140,7 @@ struct IslandView: View {
         if state.panelMounted {
           Menu {
             if let version = updates.ready {
-              Button("Review Orbit \(version)…") { updates.checkNow() }
+              Button("Review Orbit \(version)…", systemImage: "arrow.down.circle.fill") { updates.checkNow() }
               if updates.onQuit { Text("Installs when you quit Orbit") }
               Divider()
             }
@@ -155,15 +155,17 @@ struct IslandView: View {
               Text(info)
             }
             if updates.enabled {
-              Button("Check for Updates…") { updates.checkNow() }
+              Button(updates.waitingForCheck ? "Checking for Updates…" : "Check for Updates…") {
+                updates.checkNow()
+              }.disabled(updates.waitingForCheck)
               Menu("Updates") {
                 Toggle(
-                  "Check daily", isOn: Binding(get: { updates.checks }, set: updates.setChecks))
+                  "Check on launch and daily", isOn: Binding(get: { updates.checks }, set: updates.setChecks))
                 Toggle(
                   "Install automatically on quit",
                   isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic))
                 if !updates.automatic && updates.checks {
-                  Text("Show a dot when an update is available")
+                  Text("Show a download badge when an update is available")
                 }
               }
             }
@@ -190,11 +192,15 @@ struct IslandView: View {
         .frame(width: NotchGeometry.wing - 4, height: state.barHeight)
         .background(Circle().fill(peach.opacity(preview ? 0.18 : 0)).padding(2))
         .overlay(alignment: .topTrailing) {
-          if updates.ready != nil {
-            Circle().fill(peach).frame(width: 5, height: 5)
-              .overlay(Circle().stroke(Color.black, lineWidth: 1))
-              .padding(.top, 3).padding(.trailing, 1).allowsHitTesting(false)
-              .accessibilityLabel("Update available")
+          if updates.waitingForCheck {
+            ProgressView().controlSize(.mini).background(.black, in: Circle())
+              .allowsHitTesting(false).accessibilityLabel("Checking for updates")
+          } else if let version = updates.ready {
+            Image(systemName: "arrow.down.circle.fill")
+              .font(.system(size: 12, weight: .bold))
+              .symbolRenderingMode(.palette).foregroundStyle(.black, peach)
+              .background(.black, in: Circle()).padding(.top, 1)
+              .allowsHitTesting(false).accessibilityLabel("Update available, Orbit " + version)
           }
         }
         .padding(.leading, 4)

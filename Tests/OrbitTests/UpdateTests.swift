@@ -42,3 +42,78 @@ import Testing
     #expect(!updates.enabled)
   }
 }
+
+@MainActor private final class UpdateProbe: UpdateChecking {
+  var automaticallyChecksForUpdates = true
+  var sessionInProgress = false
+  var canCheckForUpdates = true
+  var actions = [String]()
+  func checkForUpdatesInBackground() { actions.append("background") }
+  func checkForUpdates() { actions.append("manual") }
+}
+
+extension UpdateTests {
+  @Test func launchCheckHonoursOptOutAndExistingSession() {
+    for enabled in [true, false] {
+      for active in [true, false] {
+        let probe = UpdateProbe()
+        probe.automaticallyChecksForUpdates = enabled
+        probe.sessionInProgress = active
+        let updates = OrbitUpdates()
+        updates.checkAtLaunch(probe)
+        probe.sessionInProgress = false
+        probe.automaticallyChecksForUpdates = true
+        updates.checkAtLaunch(probe)
+        #expect(probe.actions == (enabled && !active ? ["background"] : []))
+        OrbitUpdates().checkAtLaunch(probe)
+        #expect(probe.actions.last == "background")
+      }
+    }
+  }
+
+  @Test func manualReviewFocusesPendingOfferWithAutomaticChecksOff() async {
+    let probe = UpdateProbe()
+    probe.automaticallyChecksForUpdates = false
+    probe.sessionInProgress = true
+    let updates = OrbitUpdates()
+    await updates.presentCheck(probe, activate: { probe.actions.append("focus") }) {
+      probe.actions.append("blocked")
+    }
+    #expect(probe.actions == ["focus", "manual"])
+    #expect(!updates.waitingForCheck)
+  }
+
+  @Test func unavailableCheckReportsInsteadOfFailingSilently() async {
+    let probe = UpdateProbe()
+    probe.canCheckForUpdates = false
+    let updates = OrbitUpdates()
+    await updates.presentCheck(probe, attempts: 0, activate: { probe.actions.append("focus") }) {
+      probe.actions.append("blocked")
+    }
+    #expect(probe.actions == ["focus", "blocked"])
+    #expect(!updates.waitingForCheck)
+  }
+
+  @Test func clickDuringLaunchWaitsAndCoalescesRequests() async {
+    let probe = UpdateProbe()
+    probe.canCheckForUpdates = false
+    let updates = OrbitUpdates()
+    let retry = Task { @MainActor in
+      await updates.presentCheck(probe, activate: { probe.actions.append("focus") }) {
+        probe.actions.append("blocked")
+      }
+    }
+    while !updates.waitingForCheck && probe.actions.isEmpty { await Task.yield() }
+    #expect(updates.waitingForCheck)
+    probe.canCheckForUpdates = true
+    await updates.presentCheck(probe, activate: { probe.actions.append("duplicate") }) {}
+    await retry.value
+    #expect(probe.actions == ["focus", "manual"])
+    #expect(!updates.waitingForCheck)
+  }
+
+  @Test func patchBuildsHaveDistinctReviewLabels() {
+    #expect(OrbitUpdates.label(version: "0.2.6", build: "29") == "0.2.6 (build 29)")
+    #expect(OrbitUpdates.label(version: "29", build: "29") == "build 29")
+  }
+}
