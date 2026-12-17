@@ -1,4 +1,4 @@
-name: Update Homebrew
+name: Update Homebrew and website
 on:
   release:
     types: [published]
@@ -55,12 +55,12 @@ jobs:
           ORBIT_VERSION: ${{ steps.release.outputs.version }}
         run: |
           git push --dry-run origin HEAD:main
-          if git diff --quiet -- Casks/orbit.rb; then
+          if git diff --quiet -- Casks/orbit.rb release.json; then
             echo 'Already current; installation, signing and tap write access verified.'
             exit 0
           fi
           git config user.name 'Yifan'
           git config user.email '100739814+yifan117@users.noreply.github.com'
-          git add Casks/orbit.rb
+          git add Casks/orbit.rb release.json
           git commit -m "Update Orbit cask to ${ORBIT_VERSION}"
           git push origin HEAD:main
