@@ -190,10 +190,11 @@
       func click(_ x: CGFloat, _ y: CGFloat) async {
         await clickPanel(notch, x: x, fromTop: state.barHeight + 51 + y)
       }
-      await click(343, 85) // custom
-      await click(264, 85) // plus
+      await click(331, 65) // one minute more
       precondition(state.focusLength == 26, "Custom interval control did not respond")
-      await click(356, 85) // done
+      await click(30, 65)
+      precondition(state.focusLength == 25, "One minute less")
+      await click(331, 65)
       await click(105, 125)
       precondition(state.focusEnd != nil, "Start focus")
       await click(105, 125)
@@ -204,7 +205,7 @@
       precondition(!state.intervalBusy && state.focusLeft == 1560, "Reset")
       await click(311, 125)
       precondition(state.onBreak, "Switch to break")
-      await click(122, 85)
+      await click(150, 95)
       precondition(state.intervalMinutes == 10)
       await click(105, 125)
       precondition(state.focusEnd != nil)
@@ -335,7 +336,11 @@
       updates.standardUserDriverWillFinishUpdateSession()
       updates.reviewProbe = nil
       await settle()
-      precondition(!state.updateAvailable && notch.frame == initial)
+      // The state change and the window resize land on separate run loop turns.
+      for _ in 0..<20 where state.updateAvailable || notch.frame != initial {
+        try? await Task.sleep(for: .milliseconds(25))
+      }
+      precondition(!state.updateAvailable && notch.frame == initial, "Update strip did not restore panel")
       print("Live offer, review click and panel restoration passed")
       for tab in [Tab.music, .focus, .awake] {
         state.select(tab, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
@@ -350,6 +355,23 @@
       precondition(
         notch.frame.width >= 540 && notch.frame.height == state.barHeight + state.bodyHeight)
       checkAttachment()
+      await clickPanel(notch, x: 438, fromTop: state.barHeight + 24)
+      await settle()
+      precondition(state.tool == .appearance, "Settings gear")
+      await clickPanel(notch, x: 308, fromTop: state.barHeight + 149)
+      precondition(OrbitHighlight.shared.choice == "Mint", "Mint highlight")
+      OrbitHighlight.shared.choose("Peach", in: nil)
+      await clickPanel(notch, x: 374, fromTop: state.barHeight + 113)
+      await settle()
+      precondition(state.tool == nil, "Edit My tools")
+      await clickPanel(notch, x: 85, fromTop: state.barHeight + 162)
+      precondition(!state.myTools.contains(.apps), "Remove from My tools")
+      await clickPanel(notch, x: 85, fromTop: state.barHeight + 162)
+      precondition(state.myTools.last == .apps, "Add to My tools")
+      await clickPanel(notch, x: 401, fromTop: state.barHeight + 121)
+      precondition(state.myTools == Tool.starterTools, "Restore tools")
+      await clickPanel(notch, x: 506, fromTop: state.barHeight + 121)
+      print("Settings, highlight, add, remove and restore My tools passed")
       for item in Tool.allCases {
         precondition(
           NSImage(systemSymbolName: item.symbol, accessibilityDescription: nil) != nil,
@@ -367,8 +389,13 @@
         if tab == .focus {
           let panel = desktop.detached
           let width = panel.frame.width
-          // Centre of the second line beside the timer in a 420 × 225 panel.
-          await clickPanel(panel, x: width * 0.63, fromTop: panel.frame.height * 0.40)
+          if let view = panel.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            try? bitmap.representation(using: .png, properties: [:])?.write(
+              to: URL(fileURLWithPath: ".build/layout-audit/detached-focus.png"))
+          }
+          // Centre of Stats & stopwatch with the slider and presets both visible.
+          await clickPanel(panel, x: width * 0.63, fromTop: panel.frame.height * 0.373)
           await settle()
           precondition(panel.isVisible && panel.frame.width > width, "Detached stats navigation")
           precondition(state.tool == nil && !state.expanded, "Stats leaked to the notch")

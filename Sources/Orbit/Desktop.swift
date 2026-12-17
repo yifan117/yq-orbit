@@ -28,8 +28,40 @@ struct IdleAnimation: View {
 struct AppearanceView: View {
   @ObservedObject var state: OrbitState
   @State var error = ""
+  var editTools: (() -> Void)? = nil
+  @ObservedObject private var updates = OrbitUpdates.shared
   var body: some View {
-    VStack(spacing: 12) {
+    ScrollView {
+      VStack(spacing: 9) {
+        HStack(spacing: 8) {
+          Button { QuickBarEditor.shared.show(state) } label: {
+            Label("Customise tabs", systemImage: "pin")
+          }.buttonStyle(Chip())
+          if let editTools {
+            Button(action: editTools) { Label("Edit My tools", systemImage: "square.grid.2x2") }
+              .buttonStyle(Chip())
+          }
+        }
+        HighlightPicker(state: state)
+        Divider()
+        appearance
+        if updates.enabled {
+          Divider()
+          HStack {
+            Button("Check for Updates…") { updates.checkNow() }.disabled(updates.waitingForCheck)
+              .foregroundStyle(peach)
+            Spacer()
+            Toggle("Check on launch and daily", isOn: Binding(get: { updates.checks }, set: updates.setChecks))
+          }
+          Toggle("Install automatically on quit", isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic))
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+      }.padding(.horizontal, 6).padding(.bottom, 8)
+    }
+  }
+
+  private var appearance: some View {
+    VStack(spacing: 8) {
       HStack {
         Text("Width · \(Int(state.width))").frame(width: 118, alignment: .leading)
         Slider(value: $state.width, in: 404...760, step: 2)
@@ -56,6 +88,7 @@ struct AppearanceView: View {
           state.preferences?.set(data, forKey: "idleData")
         }.buttonStyle(Chip())
         Button("Reset appearance") {
+          OrbitHighlight.shared.choose("Peach", in: state.preferences)
           state.idleData = nil
           state.preferences?.removeObject(forKey: "idleData")
           state.width = 404
@@ -64,7 +97,7 @@ struct AppearanceView: View {
           error = ""
         }.buttonStyle(Chip())
       }
-      Text(error).font(.caption)
+      if !error.isEmpty { Text(error).font(.caption) }
     }
   }
 }
@@ -258,7 +291,7 @@ struct TileView: View {
     let detail = tab == .tools ? state.tool : nil
     let content = VStack {
       HStack {
-        Label(detail?.rawValue ?? tab.rawValue, systemImage: detail?.symbol ?? tab.symbol)
+        Label(detail?.displayTitle ?? tab.rawValue, systemImage: detail?.symbol ?? tab.symbol)
           .foregroundStyle(peach)
         Spacer()
         Button("Close") { [weak self] in self?.closeDetached() }

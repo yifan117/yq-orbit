@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-let peach = Color(red: 1, green: 0.71, blue: 0.49)
+let brandPeach = Color(red: 1, green: 0.71, blue: 0.49)
 let panelBlack = Color(white: 0.022)
 let secondaryInk = Color(white: 0.70)
 
@@ -73,7 +73,7 @@ struct OrbitMenuMark: View {
     let logo = min(22, height - 2)
     HStack(spacing: 5) {
       ZStack {
-        Circle().fill(LinearGradient(colors: [Color(red: 1, green: 0.86, blue: 0.64), peach],
+        Circle().fill(LinearGradient(colors: [Color(red: 1, green: 0.86, blue: 0.64), brandPeach],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
           .frame(width: logo * 0.64, height: logo * 0.64)
         Ellipse().stroke(.white, lineWidth: 1.1)
@@ -91,7 +91,7 @@ struct OrbitMenuMark: View {
           ProgressView().controlSize(.mini).background(.black, in: Circle())
             .accessibilityLabel("Checking for updates")
         } else if available {
-          Circle().fill(peach).frame(width: 7, height: 7)
+          Circle().fill(brandPeach).frame(width: 7, height: 7)
             .overlay(Circle().stroke(Color(white: 0.145), lineWidth: 1.25))
             .padding(.trailing, 4).padding(.top, height < 25 ? -1 : 1)
         }
@@ -213,6 +213,8 @@ struct IslandView: View {
             }
             Button("Command palette     ⌃⌥K") { state.openTools(nil) }
             Button("Detach " + state.tab.rawValue) { state.detach(state.tab) }
+            Button("Settings…", systemImage: "gearshape") { state.openTools(.appearance) }
+              .keyboardShortcut(",")
             Button("Customize quick actions…") { QuickBarEditor.shared.show(state) }
             Button("Menu bar shortcuts…", action: editShortcuts)
             Button("Suggestions…", systemImage: Tool.suggestions.symbol) {
@@ -492,13 +494,10 @@ struct AwakeView: View {
 struct FocusView: View {
   @ObservedObject var state: OrbitState
   var openStats: (() -> Void)?
-  @State private var editing = false
-
-  private var presets: [Int] { state.intervalPresets }
   var body: some View {
-    VStack(spacing: 9) {
+    VStack(spacing: 5) {
       HStack(spacing: 8) {
-        Text(timeString(state.focusLeft)).monospacedDigit().font(.system(size: 36, weight: .medium))
+        Text(timeString(state.focusLeft)).monospacedDigit().font(.system(size: 33, weight: .medium))
         VStack(alignment: .leading, spacing: 3) {
           Label(state.onBreak ? "Break" : "Focus", systemImage: state.intervalSymbol)
             .font(.system(size: 12, weight: .semibold)).foregroundStyle(peach)
@@ -509,42 +508,23 @@ struct FocusView: View {
           }.font(.system(size: 11)).foregroundStyle(secondaryInk)
         }
       }
-      HStack(spacing: 6) {
-        if state.intervalBusy {
+      if state.intervalBusy {
+        HStack(spacing: 6) {
           Text("\(state.sessionMinutes) min").monospacedDigit()
           Button("+5 min") { state.extendInterval() }.buttonStyle(Chip()).frame(width: 72)
             .disabled(!state.canExtend)
           AutoAdvanceToggle(state: state)
-        } else if editing {
-          Button { state.selectInterval(minutes: state.intervalMinutes - 1) } label: {
-            Image(systemName: "minus")
-          }.buttonStyle(Chip()).frame(width: 32).accessibilityLabel("One minute less")
-            .disabled(state.intervalMinutes == 1)
-          Slider(value: Binding(
-            get: { Double(state.intervalMinutes) },
-            set: { state.selectInterval(minutes: Int($0.rounded())) }
-          ), in: 1...Double(state.intervalRange.upperBound), step: 1)
-            .tint(peach).accessibilityLabel("Minutes")
-          Button { state.selectInterval(minutes: state.intervalMinutes + 1) } label: {
-            Image(systemName: "plus")
-          }.buttonStyle(Chip()).frame(width: 32).accessibilityLabel("One minute more")
-            .disabled(state.intervalMinutes == state.intervalRange.upperBound)
-          Text("\(state.intervalMinutes)m").monospacedDigit().frame(width: 38)
-          Button("Done") { editing = false }.buttonStyle(Chip(selected: true)).frame(width: 56)
-        } else {
-          ForEach(presets, id: \.self) { length in
+        }.frame(height: 56)
+      } else {
+        DurationSlider(state: state)
+        HStack(spacing: 6) {
+          ForEach(state.intervalPresets, id: \.self) { length in
             Button("\(length)m") { state.selectInterval(minutes: length) }
               .buttonStyle(Chip(selected: state.intervalMinutes == length))
+              .accessibilityAddTraits(state.intervalMinutes == length ? .isSelected : [])
           }
-          let custom = !presets.contains(state.intervalMinutes)
-          Button {
-            editing = true
-          } label: {
-            Label(custom ? "\(state.intervalMinutes)m" : "Set", systemImage: "slider.horizontal.3")
-          }.buttonStyle(Chip(selected: custom)).frame(width: 80)
-            .accessibilityLabel("Custom duration").help("Set a custom duration")
-        }
-      }.frame(height: 30)
+        }.frame(height: 30)
+      }
       HStack(spacing: 6) {
         Button(state.timerAction) { state.toggleFocus() }.buttonStyle(Chip(selected: true))
         Button("Reset") { state.resetFocus() }.buttonStyle(Chip()).frame(width: 75)
@@ -561,8 +541,6 @@ struct FocusView: View {
           PanelSizeMenu(state: state, iconOnly: true).padding(.top, 12)
         }
       }
-      .onChange(of: state.intervalBusy) { _, _ in editing = false }
-      .onChange(of: state.onBreak) { _, _ in editing = false }
   }
 }
 

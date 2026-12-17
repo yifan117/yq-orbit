@@ -126,6 +126,29 @@
     }
     state.width = 404
     state.height = 215
+    state.tab = .tools
+    state.tool = .appearance
+    for name in OrbitHighlight.presets {
+      OrbitHighlight.shared.choose(name, in: nil)
+      capture("settings-" + name)
+    }
+    OrbitHighlight.shared.chooseCustom(.black, in: nil)
+    capture("settings-dark-custom")
+    OrbitHighlight.shared.choose("Peach", in: nil)
+    state.tool = nil
+    let savedTools = state.myTools
+    state.myTools = []
+    capture("tools-empty")
+    state.search = "notes"
+    capture("tools-hidden-result")
+    state.myTools = savedTools
+    state.search = ""
+    for (width, height) in [(760, 215), (404, 377), (560, 340), (404, 540), (760, 540), (404, 215)] {
+      state.width = CGFloat(width)
+      state.height = CGFloat(height)
+      state.tab = .focus
+      capture("duration-\(width)x\(height)")
+    }
     state.quickActionIDs = ["tab:audio", "tool:Clipboard", "tool:Quick notes", "tab:focus", "tab:tools"]
     state.tab = .audio
     capture("custom-bar-audio")

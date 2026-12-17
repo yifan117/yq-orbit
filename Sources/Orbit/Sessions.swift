@@ -201,6 +201,10 @@ func timeString(_ seconds: Int) -> String {
     didSet { preferences?.set(files.map(\.path), forKey: "shelfPaths") }
   }
   @Published var completions = [Date]()
+  @Published var myTools = Tool.starterTools {
+    didSet { preferences?.set(myTools.map(\.rawValue), forKey: "myTools") }
+  }
+
   @Published var quickActionIDs = QuickAction.defaults {
     didSet { preferences?.set(quickActionIDs, forKey: "quickActionIDs") }
   }
@@ -227,6 +231,7 @@ func timeString(_ seconds: Int) -> String {
   let workbench = Workbench()
   func restore(_ prefs: UserDefaults) {
     preferences = prefs
+    myTools = Tool.restoredTools(prefs.stringArray(forKey: "myTools"))
     quickActionIDs = prefs.stringArray(forKey: "quickActionIDs").map(QuickAction.sanitized) ?? QuickAction.defaults
     keepDisplayOn = prefs.object(forKey: "awakeKeepDisplayOn") as? Bool ?? true
     let work = prefs.integer(forKey: "focusMinutes")

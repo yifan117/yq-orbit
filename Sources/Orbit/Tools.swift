@@ -66,7 +66,7 @@ enum Tool: String, CaseIterable, Identifiable {
     case .keys: "keyboard"
     case .alerts: "bell"
     case .suggestions: "bubble.left.and.text.bubble.right"
-    case .appearance: "slider.horizontal.3"
+    case .appearance: "gearshape"
     }
   }
   var keywords: String {
@@ -86,7 +86,7 @@ enum Tool: String, CaseIterable, Identifiable {
     case .alerts: "downloads screenshot guard charge hud haptic api calls"
     case .keys: "knock caps lock clean"
     case .suggestions: "feedback sign in login account email support idea purchase"
-    case .appearance: "hide size lottie notch"
+    case .appearance: "settings highlight accent colour color hide size lottie notch"
     case .usage: "claude codex cursor copilot"
     case .capture: "screenshot"
     default: ""
@@ -139,6 +139,8 @@ struct ToolsView: View {
   var detached = false
   @State private var localTool: Tool?
   @State private var query = ""
+  @State private var showLibrary = false
+  @State private var editingTools = false
   var current: Tool? { detached ? localTool : state.tool }
   var search: String { detached ? query : state.search }
   @Environment(\.accessibilityReduceMotion) var reduceMotion
@@ -155,20 +157,28 @@ struct ToolsView: View {
               state.search = ""
             }
           } label: {
-            Label("All tools", systemImage: "chevron.left")
+            Label("Tools", systemImage: "chevron.left")
           }.foregroundStyle(peach)
           Spacer()
-          Label(tool.rawValue, systemImage: tool.symbol).font(.headline)
+          Label(tool.displayTitle, systemImage: tool.symbol).font(.headline)
           Spacer()
+          if tool != .appearance, let action = QuickAction.catalog.first(where: { $0.tool == tool }) {
+            PinControl(state: state, action: action)
+          }
           if !detached {
             Button {
               state.detach(.tools)
             } label: {
-              Image(systemName: "macwindow.badge.plus").frame(width: 64, alignment: .trailing)
+              Image(systemName: "macwindow.badge.plus").frame(width: 26, alignment: .trailing)
             }.help("Detach this tool")
           }
         }.frame(height: 24)
-        detail(tool).frame(maxWidth: .infinity, maxHeight: .infinity)
+        if tool == .appearance {
+          AppearanceView(state: state) {
+            if detached { localTool = nil; query = "" } else { state.tool = nil; state.search = "" }
+            editingTools = true
+          }
+        } else { detail(tool).frame(maxWidth: .infinity, maxHeight: .infinity) }
       } else {
         HStack {
           Image(systemName: "magnifyingglass").foregroundStyle(peach)
@@ -187,17 +197,53 @@ struct ToolsView: View {
           }
         }.padding(.horizontal, 12).frame(height: 34)
           .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
-        let matches = Tool.matches(search).filter {
-          $0 != .utilities || OrbitUtilities.shared.bundle != nil
-        }
+        let matches = availableTools
         let tabMatches = tabs
         let keys = snippets
+        if search.isEmpty || editingTools {
+          HStack(spacing: 8) {
+            if editingTools {
+              Text("Choose what appears in My tools").fontWeight(.medium)
+              Spacer()
+              Button("Restore defaults") { state.myTools = Tool.starterTools }
+              Button("Done") { editingTools = false; showLibrary = false; if detached { query = "" } else { state.search = "" } }.foregroundStyle(peach)
+            } else {
+              ForEach([false, true], id: \.self) { library in
+                Button(library ? "All tools" : "My tools") { showLibrary = library }
+                  .buttonStyle(Chip(selected: showLibrary == library)).frame(width: 85)
+              }
+              Spacer()
+              Button("Edit tools") { editingTools = true }.foregroundStyle(peach)
+              Button { QuickBarEditor.shared.show(state) } label: {
+                Label("Edit tabs", systemImage: "pin")
+              }.foregroundStyle(peach)
+            }
+          }.font(.system(size: 12)).frame(height: 30)
+        }
         ScrollView {
+          if search.isEmpty && matches.isEmpty {
+            Button("Add tools from the library") { editingTools = true }.foregroundStyle(peach).padding()
+          }
           LazyVGrid(
-            columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6
+            columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 7
           ) {
-            ForEach(search.isEmpty ? matches.filter { $0 != .suggestions } : matches) { tool in
-              tile(tool.rawValue, tool.symbol) { launch(tool) }
+            ForEach(matches) { tool in
+              if editingTools && Tool.library.contains(tool) {
+                let included = state.myTools.contains(tool)
+                tile(tool.displayTitle, included ? "checkmark.circle.fill" : "circle") {
+                  state.toggleTool(tool)
+                }.accessibilityAddTraits(included ? .isSelected : [])
+              } else {
+                HStack(spacing: 1) {
+                  tile(tool.displayTitle, tool.symbol) { launch(tool) }
+                  if let action = QuickAction.catalog.first(where: {
+                    tool == .sound ? $0.tab == .audio : $0.tool == tool
+                  }), tool != .appearance {
+                    PinControl(state: state, action: action, compact: true)
+                      .foregroundStyle(state.quickActionIDs.contains(action.id) ? peach : secondaryInk)
+                  }
+                }.background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+              }
             }
             ForEach(tabMatches, id: \.self) { tab in
               tile(tab.rawValue, tab.symbol) { showTab(tab) }
@@ -206,7 +252,7 @@ struct ToolsView: View {
               tile(key, "text.quote") { copySnippet(key) }
             }
           }
-          if search.isEmpty {
+          if search.isEmpty && !editingTools {
             Button { launch(.suggestions) } label: {
               HStack(spacing: 6) {
                 Image(systemName: Tool.suggestions.symbol).frame(width: 18).foregroundStyle(peach)
@@ -228,7 +274,7 @@ struct ToolsView: View {
             }.help("Support development on Buy Me a Coffee")
               .accessibilityHint("Opens Buy Me a Coffee in your browser")
           }
-          if matches.isEmpty && keys.isEmpty && tabMatches.isEmpty {
+          if !search.isEmpty && matches.isEmpty && keys.isEmpty && tabMatches.isEmpty {
             EmptyTool(
               symbol: "magnifyingglass", title: "No matches",
               detail: "Try a tool name, a tab or a snippet shortcut."
@@ -238,17 +284,23 @@ struct ToolsView: View {
       }
     }.font(.system(size: 13)).tint(peach)
       .onReceive(NotificationCenter.default.publisher(for: .orbitSearch)) { _ in
-        if !detached { searching = true }
+        if !detached { editingTools = false; searching = true }
       }
+  }
+  var availableTools: [Tool] {
+    let items = search.isEmpty ? (showLibrary || editingTools ? Tool.library : state.myTools)
+      : Tool.matches(search)
+    return items.filter { ($0 != .utilities || OrbitUtilities.shared.bundle != nil)
+      && (!editingTools || Tool.library.contains($0)) }
   }
   var tabs: [Tab] {
     Tab.allCases.filter {
-      !search.isEmpty && $0 != .tools
+      !editingTools && !search.isEmpty && $0 != .tools
         && $0.rawValue.localizedCaseInsensitiveContains(search)
     }
   }
   var snippets: [String] {
-    guard !search.isEmpty else { return [] }
+    guard !editingTools && !search.isEmpty else { return [] }
     return state.workbench.snippets.keys.filter {
       !search.isEmpty && $0.localizedCaseInsensitiveContains(search)
     }.sorted()
@@ -277,9 +329,11 @@ struct ToolsView: View {
   }
   func runFirst() {
     if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
-    if snippets.contains(search) {
+    if editingTools {
+      if let first = availableTools.first { state.toggleTool(first) }
+    } else if snippets.contains(search) {
       copySnippet(search)
-    } else if let first = Tool.matches(search).first {
+    } else if let first = availableTools.first {
       launch(first)
     } else if let first = tabs.first {
       showTab(first)

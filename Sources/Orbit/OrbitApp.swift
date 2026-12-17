@@ -258,6 +258,7 @@ final class OrbitPanel: NSPanel {
     #endif
     if !isSmokeTest {
       state.restore(.standard)
+      OrbitHighlight.shared.restore(.standard)
       // Only an explicit launch request can start a session. Never restore
       // one from preferences on login, wake, or a normal relaunch.
       if CommandLine.arguments.contains("--awake-indefinitely") {

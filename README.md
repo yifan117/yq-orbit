@@ -2,7 +2,7 @@
 
 Free, open-source tools for your Mac’s notch. Control music, hold files between apps, run Focus and break timers, and keep a task awake. Install only on Apple silicon with macOS 14 or later.
 
-**0.2.6 Beta 16.2 · Build 30**
+**0.2.7 Beta 17 · Build 31**
 
 [Download the signed app](https://getorbitmac.com/api/free-download) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
@@ -28,6 +28,12 @@ brew install --cask yifan117/tap/orbit
 ```
 
 See [all installation options](https://getorbitmac.com/#install) and the [tap README](https://github.com/yifan117/homebrew-tap) for updates, uninstalling and existing manual installations. This is a publisher tap, separate from Homebrew’s central cask repository.
+
+## Customise Orbit in Beta 17
+
+Open the **gear** beside the tabs to choose a highlight colour, resize the panel or configure updates. In **Tools → Edit tools**, choose your favourites. **All tools** and search still include the rest. Click a pin to add a tool as a tab. If the bar is full, choose the tab to replace. Drag to reorder in **Edit tabs**.
+
+Focus and Break show presets and the duration slider together. Use the minus and plus buttons for one-minute adjustments. [Read the Beta 17 notes](docs/releases/beta-17.md).
 
 ## Updates in Beta 16.2
 

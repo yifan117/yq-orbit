@@ -17,7 +17,7 @@ struct ControlLayout {
     return min(width * 0.39, available - 10)
   }
   var dialSize: CGFloat {
-    if stacked { return min(165, available - 130) }
+    if stacked { return min(165, available - 150) }
     return min(width * 0.41, available - 8)
   }
   var spacing: CGFloat { short ? 5 : (roomy ? 16 : 8) }
@@ -384,11 +384,30 @@ struct ExpandedMusic: View {
   }
 }
 
+struct DurationSlider: View {
+  @ObservedObject var state: OrbitState
+  var body: some View {
+    HStack(spacing: 5) {
+      Button { state.selectInterval(minutes: state.intervalMinutes - 1) } label: {
+        Image(systemName: "minus.circle").frame(width: 22, height: 22).contentShape(Rectangle())
+      }.accessibilityLabel("One minute less").disabled(state.intervalMinutes == 1)
+      Slider(value: Binding(get: { Double(state.sessionMinutes) },
+        set: { state.selectInterval(minutes: Int($0.rounded())) }),
+        in: 1...Double(state.intervalRange.upperBound), step: 1)
+        .tint(peach).accessibilityLabel("Minutes")
+      Button { state.selectInterval(minutes: state.intervalMinutes + 1) } label: {
+        Image(systemName: "plus.circle").frame(width: 22, height: 22).contentShape(Rectangle())
+      }.accessibilityLabel("One minute more")
+        .disabled(state.intervalMinutes >= state.intervalRange.upperBound)
+      Text("\(state.sessionMinutes)m").monospacedDigit().frame(width: 38, alignment: .trailing)
+    }.font(.system(size: 13)).foregroundStyle(secondaryInk).frame(height: 21)
+  }
+}
+
 struct ExpandedFocus: View {
   @ObservedObject var state: OrbitState
   let layout: ControlLayout
   @Environment(\.accessibilityReduceMotion) var reduceMotion
-  @State private var editing = false
 
   var body: some View {
     VStack(spacing: 12) {
@@ -455,10 +474,9 @@ struct ExpandedFocus: View {
   }
 
   private var controls: some View {
-    let h = layout.buttonHeight
-    let custom = !layout.stacked && layout.available >= 180
+    let h = layout.short ? CGFloat(24) : layout.buttonHeight
     let auto = !layout.stacked && layout.available >= 216
-    return VStack(spacing: layout.spacing) {
+    return VStack(spacing: layout.short ? 3 : layout.spacing) {
       HStack(spacing: 4) {
         ForEach([false, true], id: \.self) { rest in
           Button {
@@ -470,38 +488,15 @@ struct ExpandedFocus: View {
             .disabled(state.intervalBusy && state.onBreak != rest)
         }
       }
-      if !auto && state.intervalBusy {
-        AutoAdvanceToggle(state: state).frame(height: h)
-      } else if custom || !editing {
-        HStack(spacing: 6) {
+      if state.intervalBusy {
+        if !auto { AutoAdvanceToggle(state: state).frame(height: h) }
+        else {
           Presets(state: state, height: h)
-          if !custom {
-            Button {
-              editing = true
-            } label: {
-              Image(systemName: "slider.horizontal.3")
-            }
-            .buttonStyle(PanelButton(height: h)).frame(width: h)
-            .accessibilityLabel("Custom duration").help("Set a custom duration")
-          }
+          DurationSlider(state: state).disabled(true)
         }
-      }
-      if custom || (editing && !state.intervalBusy) {
-        HStack {
-          Slider(
-            value: Binding(
-              get: { Double(state.sessionMinutes) },
-              set: { state.selectInterval(minutes: Int($0.rounded())) }),
-            in: 1...Double(state.intervalRange.upperBound)
-          )
-          .tint(peach).accessibilityLabel("Minutes").disabled(state.intervalBusy)
-          Text("\(state.sessionMinutes) min").monospacedDigit().frame(
-            width: 54, alignment: .trailing)
-          if !custom {
-            Button("Done") { editing = false }.buttonStyle(PanelButton(selected: true, height: h))
-              .frame(width: 48)
-          }
-        }.font(.system(size: 12)).foregroundStyle(secondaryInk).frame(height: custom ? 22 : h)
+      } else {
+        Presets(state: state, height: h)
+        DurationSlider(state: state)
       }
       if auto {
         AutoAdvanceToggle(state: state).frame(maxWidth: .infinity, alignment: .trailing)
@@ -519,7 +514,5 @@ struct ExpandedFocus: View {
           .help("Reset timer").accessibilityLabel("Reset timer")
       }
     }.frame(maxWidth: 400)
-      .onChange(of: state.intervalBusy) { _, _ in editing = false }
-      .onChange(of: state.onBreak) { _, _ in editing = false }
   }
 }

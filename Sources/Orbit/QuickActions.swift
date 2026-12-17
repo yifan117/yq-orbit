@@ -7,7 +7,7 @@ struct QuickAction: Identifiable, Equatable {
   let id: String
   let tab: Tab
   let tool: Tool?
-  var title: String { tool?.rawValue ?? tab.rawValue }
+  var title: String { tool?.displayTitle ?? tab.rawValue }
   var symbol: String { tool?.symbol ?? tab.symbol }
   var opensPage: Bool { tool != .capture && tool != .color && tool != .files }
   static let maximum = 5
@@ -62,6 +62,7 @@ extension OrbitState {
   func isSelected(_ action: QuickAction) -> Bool {
     guard action.tab == tab else { return false }
     if let tool = action.tool { return tool == self.tool }
+    if tab == .tools && self.tool == .appearance { return false }
     return tab != .tools || !pinnedActions.contains { $0.tool != nil && $0.tool == self.tool }
   }
 }
@@ -72,20 +73,20 @@ struct QuickActionBar: View {
   @Namespace private var selection
 
   var body: some View {
-    HStack(spacing: 3) {
+    HStack(spacing: 1) {
       ForEach(state.pinnedActions) { action in
         Button { state.perform(action, reduceMotion: reduceMotion) } label: {
+          let active = state.isSelected(action) || (action.tab == .awake && state.awake != nil)
+          let icon = Image(systemName: action.symbol).foregroundStyle(active ? peach : secondaryInk)
           ViewThatFits(in: .horizontal) {
-            Label {
-              Text(action.title)
-            } icon: {
-              Image(systemName: action.symbol).foregroundStyle(
-                state.isSelected(action) || (action.tab == .awake && state.awake != nil) ? peach : secondaryInk)
-            }.lineLimit(1)
-            Image(systemName: action.symbol).foregroundStyle(
-              state.isSelected(action) || (action.tab == .awake && state.awake != nil) ? peach : secondaryInk)
+            HStack(spacing: 4) {
+              icon
+              Text(action.title).tracking(-0.18).lineLimit(1)
+            }.fixedSize()
+            icon
           }
-          .frame(maxWidth: .infinity, minHeight: 31)
+          .padding(.horizontal, 6)
+          .frame(height: 31)
           .foregroundStyle(state.isSelected(action) ? .white : secondaryInk)
           .background {
             if state.isSelected(action) {
@@ -114,6 +115,9 @@ struct QuickActionBar: View {
           Button("Customize quick actions…") { QuickBarEditor.shared.show(state) }
         }
       }
+      if state.pinnedActions.isEmpty {
+        Button("Pin tabs…") { QuickBarEditor.shared.show(state) }.foregroundStyle(peach)
+      }
       Menu {
         ForEach(QuickAction.catalog.filter { $0.tool == nil }) { action in
           Button { state.perform(action, reduceMotion: reduceMotion) } label: {
@@ -123,12 +127,17 @@ struct QuickActionBar: View {
         Divider()
         Button("Customize quick actions…") { QuickBarEditor.shared.show(state) }
       } label: {
-        Image(systemName: "ellipsis").frame(width: 28, height: 31).contentShape(Rectangle())
-          .foregroundStyle(state.pinnedActions.contains(where: state.isSelected) ? secondaryInk : peach)
+        Image(systemName: "ellipsis").frame(width: 21, height: 31).contentShape(Rectangle())
+          .foregroundStyle(state.pinnedActions.contains(where: state.isSelected) || (state.tab == .tools && state.tool == .appearance) ? secondaryInk : peach)
       }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         .accessibilityLabel("More tabs and customize quick actions")
+      Button { state.openTools(.appearance) } label: {
+        Image(systemName: "gearshape").font(.system(size: 14, weight: .medium))
+          .foregroundStyle(state.tab == .tools && state.tool == .appearance ? peach : secondaryInk)
+          .frame(width: 28, height: 31).contentShape(Rectangle()).orbitHover()
+      }.accessibilityLabel("Settings").help("Settings")
     }
-    .font(.system(size: 12, weight: .medium)).padding(4)
+    .font(.system(size: 11, weight: .medium)).padding(4)
     .background(.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 14))
   }
 }
@@ -164,7 +173,7 @@ struct QuickBarSettings: View {
         Spacer()
         Button("Done", action: close)
       }
-      Text("Pin up to five tabs or tools. Everything else stays available in More and Tools.")
+      Text("Pin up to five tabs or tools. Drag to reorder or choose Pin to replace a tab.")
         .font(.callout).foregroundStyle(.secondary)
       if state.pinnedActions.isEmpty { Text("No pinned actions. Use More to open a tab.").foregroundStyle(.secondary) }
       ForEach(state.pinnedActions) { action in
@@ -208,9 +217,7 @@ struct QuickBarSettings: View {
             HStack {
               Label(action.title, systemImage: action.symbol)
               Spacer()
-              Button("Pin") { state.pin(action) }
-                .disabled(state.quickActionIDs.count >= QuickAction.maximum)
-                .accessibilityLabel("Pin " + action.title)
+              PinControl(state: state, action: action)
             }
           }
         }.padding(.trailing, 4)
