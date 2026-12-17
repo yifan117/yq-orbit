@@ -2,18 +2,20 @@
 
 Free, open-source tools for your Mac’s notch. Control music, hold files between apps, run Focus and break timers, and keep a task awake. Install only on Apple silicon with macOS 14 or later.
 
-**0.2.4 Beta 14 · Build 23**
+**0.2.4 Beta 14.1 · Build 24**
 
-[Download the signed app](https://getorbitmac.com/api/free-download) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Support the suite](https://yqsoftwaresolutions.com/#support)
+[Download the signed app](https://getorbitmac.com/api/free-download) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
 <p><img src="docs/screenshots/music.png" width="48%" alt="Music controls"><img src="docs/screenshots/shelf.png" width="48%" alt="Shelf holding files"></p>
-<p><img src="docs/screenshots/focus.png" width="48%" alt="Focus timer"><img src="docs/screenshots/tools.png" width="48%" alt="Tools"></p>
+<p><img src="docs/screenshots/focus.png" width="48%" alt="Focus timer"><img src="docs/screenshots/tools-coffee.png" width="48%" alt="Tools"></p>
+
+Open Orbit’s menu or scroll below Suggestions in Tools to find **Buy me a coffee**. Support is optional and opens the public creator page.
 
 ## Free for everyone
 
 No purchase or account is required to run Orbit. Everyone receives the same features and updates. Accounts are optional for suggestions.
 
-If Orbit saves you time, you can support development with US$5 once or US$5 per month. Monthly contributions renew until cancelled. Supporters get priority support, and I give their feature suggestions extra consideration when planning updates. All app features and updates stay free for everyone. Manage or cancel future renewals online at https://getorbitmac.com/support/manage/. Business sponsorship is separate and agreed before payment.
+If Orbit saves you time, you can support development with US$5 once or US$5 per month. Monthly contributions renew until cancelled. Supporters get priority support, and I give their feature suggestions extra consideration when planning updates. All app features and updates stay free for everyone. Manage or cancel future renewals online at https://getorbitmac.com/support/manage/.
 
 ## Install
 

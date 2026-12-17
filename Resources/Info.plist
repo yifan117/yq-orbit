@@ -7,8 +7,8 @@
 <key>CFBundleIconFile</key><string>Orbit</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.2.4</string>
-<key>CFBundleVersion</key><string>23</string>
-<key>CFBundleGetInfoString</key><string>Orbit 0.2.4 Beta 14 (23)</string>
+<key>CFBundleVersion</key><string>24</string>
+<key>CFBundleGetInfoString</key><string>Orbit 0.2.4 Beta 14.1 (24)</string>
 <key>SUFeedURL</key><string>https://getorbitmac.com/updates/orbit.xml</string>
 <key>SUPublicEDKey</key><string>+t/Ywor9xPVoby+qA7mvvBCtRyUAAE3B7x50Qj/c1bE=</string>
 <key>SUEnableAutomaticChecks</key><true/>

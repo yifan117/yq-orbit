@@ -52,6 +52,11 @@
     capture(island, "shelf")
     state.tab = .tools
     capture(island, "tools")
+    state.width = 560
+    state.height = 540
+    capture(island, "tools-coffee")
+    state.width = 404
+    state.height = 215
     OrbitAccount.shared.draft = "Could I start a Focus timer by dropping a task onto the notch?"
     state.tool = .suggestions
     capture(island, "suggestions")

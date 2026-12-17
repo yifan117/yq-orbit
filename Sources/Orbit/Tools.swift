@@ -192,6 +192,16 @@ struct ToolsView: View {
               }.font(.system(size: 12)).padding(.horizontal, 8).frame(height: 30)
                 .background(.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 9)).orbitHover()
             }
+            Button(action: OrbitSupport.open) {
+              HStack(spacing: 6) {
+                Image(systemName: "cup.and.saucer").frame(width: 18).foregroundStyle(peach)
+                Text("Buy me a coffee").fontWeight(.medium)
+                Spacer()
+                Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(secondaryInk)
+              }.font(.system(size: 12)).padding(.horizontal, 8).frame(height: 30)
+                .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 9)).orbitHover()
+            }.help("Support development on Buy Me a Coffee")
+              .accessibilityHint("Opens Buy Me a Coffee in your browser")
           }
           if matches.isEmpty && keys.isEmpty && tabMatches.isEmpty {
             EmptyTool(
