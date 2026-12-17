@@ -24,6 +24,13 @@ digest=$(shasum -a 256 "$archive" | awk '{print $1}')
 size=$(stat -f %z "$archive")
 signature=$("$tools/sign_update" --account "$account" -p "$archive")
 "$tools/sign_update" --account "$account" --verify "$archive" "$signature"
+download="https://account.getorbitmac.com/v1/update.zip?sha256=$digest"
+if [[ -n "${ORBIT_RELEASE_TAG:-}" ]]; then
+  [[ "$ORBIT_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || exit 1
+  tag_version=${ORBIT_RELEASE_TAG#v}
+  [[ "$tag_version" == "$version" || "$tag_version" == "$version"-* ]] || exit 1
+  download="https://github.com/yifan117/yq-orbit/releases/download/$ORBIT_RELEASE_TAG/orbit-mac.zip"
+fi
 stage=$(mktemp -d "$output/appcast.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 cat > "$stage/orbit.xml" <<XML
@@ -37,7 +44,7 @@ cat > "$stage/orbit.xml" <<XML
       <sparkle:version>$build</sparkle:version>
       <sparkle:shortVersionString>$version</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>$minimum</sparkle:minimumSystemVersion>
-      <enclosure url="https://account.getorbitmac.com/v1/update.zip?sha256=$digest" length="$size" type="application/octet-stream" sparkle:edSignature="$signature" />
+      <enclosure url="$download" length="$size" type="application/octet-stream" sparkle:edSignature="$signature" />
     </item>
   </channel>
 </rss>

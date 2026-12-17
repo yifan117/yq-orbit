@@ -11,3 +11,6 @@ Only one island is shown at a time when you enable the companion's alternative i
 This candidate has not been released to the public update feed. See [capability parity and validation](capability-parity.md) for the complete source comparison and remaining field checks.
 
 Managed-update controls explain that Orbit owns updates. The capability browser scrolls in compact panels.
+
+
+Build sequencing: the next integration candidate uses build 25, after the Beta 14.1 support-link patch (build 24). Earlier validation in this document refers to the previous candidate artifact.

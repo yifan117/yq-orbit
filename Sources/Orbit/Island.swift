@@ -165,8 +165,8 @@ struct IslandView: View {
                 }
               }
             }
-            Button("Support YQ Software Solutions…") {
-              NSWorkspace.shared.open(URL(string: "https://yqsoftwaresolutions.com/#support")!)
+            Button(action: OrbitSupport.open) {
+              Label("Buy me a coffee…", systemImage: "cup.and.saucer")
             }
             Button("Source code…") {
               NSWorkspace.shared.open(URL(string: "https://github.com/yifan117/yq-orbit")!)

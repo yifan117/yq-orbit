@@ -130,3 +130,6 @@ Passing tests and notarization do not replace the listed permission, hardware an
 ### Final UI follow-up
 
 The managed companion now explains that Orbit owns updates instead of displaying independent update switches. The unused upstream showcase loader is disabled. The Orbit capability browser scrolls as a whole to stay accessible in compact panels. An alternate staging path preserves the preview the user is currently browsing. The final updates/settings rerun passed 2,816 assertions; the new candidate was independently signed, notarized, stapled and passed Gatekeeper and distribution-policy checks again.
+
+
+Build sequencing: the next integration candidate uses build 25, after the Beta 14.1 support-link patch (build 24). Earlier validation in this document refers to the previous candidate artifact.
