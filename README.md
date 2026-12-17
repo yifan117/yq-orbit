@@ -11,6 +11,8 @@ Free, open-source tools for your Mac’s notch. Control music, hold files betwee
 
 Open Orbit’s menu or scroll below Suggestions in Tools to find **Buy me a coffee**. Support is optional and opens the public creator page.
 
+To share feedback, expand the notch and choose **Orbit → Suggestions…**. You can also open **Tools → Suggestions**.
+
 ## Free for everyone
 
 No purchase or account is required to run Orbit. Everyone receives the same features and updates. Accounts are optional for suggestions.

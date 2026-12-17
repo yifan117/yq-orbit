@@ -211,10 +211,13 @@ struct IslandView: View {
               if updates.onQuit { Text("Installs when you quit Orbit") }
               Divider()
             }
-            Button("Command palette     ⌃⌥K", action: state.openPalette)
+            Button("Command palette     ⌃⌥K") { state.openTools(nil) }
             Button("Detach " + state.tab.rawValue) { state.detach(state.tab) }
             Button("Customize quick actions…") { QuickBarEditor.shared.show(state) }
             Button("Menu bar shortcuts…", action: editShortcuts)
+            Button("Suggestions…", systemImage: Tool.suggestions.symbol) {
+              state.openTools(.suggestions)
+            }
             Divider()
             if let info = Bundle.main.object(forInfoDictionaryKey: "CFBundleGetInfoString")
               as? String

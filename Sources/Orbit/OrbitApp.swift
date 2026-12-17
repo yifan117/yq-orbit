@@ -148,6 +148,7 @@ final class OrbitPanel: NSPanel {
       caretView = target
       track(target, name: "caret")
     }
+    state.openTools = { [weak self] tool in self?.desktop.palette(tool: tool) }
     let islandView = NSHostingView(
       rootView: IslandView(
         state: state, toggle: { [weak self] in self?.toggleIsland() },

@@ -169,7 +169,6 @@ struct TileView: View {
 
   func install() {
     state.notify = { [weak self] icon, text, url in self?.show(icon, text, url) }
-    state.openPalette = { [weak self] in self?.palette() }
     state.detach = { [weak self] tab in self?.detach(tab) }
     state.$maskNotch.sink { [weak self] value in
       self?.prefs.set(value, forKey: "maskNotch")
@@ -224,18 +223,25 @@ struct TileView: View {
     installAlerts()
   }
 
-  func palette() {
+  func palette(tool: Tool? = nil) {
     guard NSApp.modalWindow == nil, unlockTime == nil else { return }
-    app.closePanels()
+    // Keep the existing notch mounted when a menu selection opens a tool.
+    app.pendingOpen?.cancel()
+    app.pendingClose?.cancel()
+    app.closeDrawer()
+    state.hovering = false
+    app.hoverIsland = false
     app.pinnedIsland = true
     state.search = ""
-    state.tool = nil
+    state.tool = tool
     state.select(.tools, reduceMotion: true)
     state.expanded = true
     app.layout()
     app.notch.orderFrontRegardless()
     app.notch.makeKey()
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+    guard tool == nil else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+      guard let self, self.state.expanded, self.state.tab == .tools, self.state.tool == nil else { return }
       NotificationCenter.default.post(name: .orbitSearch, object: nil)
     }
   }

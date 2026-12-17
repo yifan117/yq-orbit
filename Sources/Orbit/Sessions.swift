@@ -219,7 +219,7 @@ func timeString(_ seconds: Int) -> String {
   var panelSize: CGSize {
     CGSize(width: ceil(bodyWidth * panelScale), height: ceil(contentHeight * panelScale))
   }
-  var openPalette: () -> Void = {}
+  var openTools: (Tool?) -> Void = { _ in }
   var detach: (Tab) -> Void = { _ in }
   var notify: (String, String, URL?) -> Void = { _, _, _ in }
   let colorSampler = NSColorSampler()

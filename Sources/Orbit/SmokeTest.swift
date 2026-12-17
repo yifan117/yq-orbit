@@ -377,9 +377,31 @@
         desktop.closeDetached()
         precondition(!desktop.detached.isVisible && desktop.detached.contentView == nil)
       }
-      desktop.palette()
+      let previousPins = state.quickActionIDs
+      state.quickActionIDs = ["tab:music"]
+      OrbitAccount.shared.draft = "Unsent feedback"
+      for tab in Tab.allCases {
+        state.select(tab, reduceMotion: true)
+        state.search = "previous search"
+        state.tool = .clock
+        state.expanded = true
+        let presentation = state.presentationID
+        pinnedIsland = false
+        hoverIsland = true
+        exitNotch()
+        state.openTools(.suggestions)
+        try? await Task.sleep(for: .milliseconds(470))
+        precondition(state.expanded && state.presentationID == presentation && pinnedIsland)
+        precondition(state.tab == .tools && state.tool == .suggestions && state.search.isEmpty)
+        precondition(OrbitAccount.shared.draft == "Unsent feedback")
+        precondition(state.quickActionIDs == ["tab:music"])
+      }
+      state.quickActionIDs = previousPins
+      OrbitAccount.shared.draft = ""
+      print("Suggestions from all tabs, hidden Tools, hover exit and draft retention passed")
+      state.openTools(nil)
       await settle()
-      precondition(state.expanded && state.tab == .tools)
+      precondition(state.expanded && state.tab == .tools && state.tool == nil)
       print("Tools pages, symbols, layout, popover and palette passed")
       state.select(.shelf, reduceMotion: true)
       precondition(state.tab == .shelf && state.departingTab == nil)
