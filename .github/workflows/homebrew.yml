@@ -46,6 +46,8 @@ jobs:
         env:
           ORBIT_VERSION: ${{ steps.release.outputs.version }}
           ORBIT_SHA256: ${{ steps.release.outputs.sha256 }}
+          ORBIT_INSTALLER_SHA256: ${{ steps.release.outputs.installer_sha256 }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/sync_release.py apply --version "$ORBIT_VERSION" --sha256 "$ORBIT_SHA256"
           bash scripts/verify_cask.sh "$ORBIT_VERSION"

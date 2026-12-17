@@ -19,7 +19,7 @@ If Orbit saves you time, you can support development with US$5 once or US$5 per 
 
 ## Install
 
-Download and unzip the [signed, notarised app](https://getorbitmac.com/api/free-download), then drag Orbit.app to Applications. Or install the same app through the publisher Homebrew tap:
+Download the [signed, notarised disk image](https://getorbitmac.com/api/free-download), open Orbit.dmg, then drag Orbit into the Applications shortcut in its window. Eject the disk image after copying and open Orbit from Applications. Browsers may require you to open the downloaded file manually. Or install the same app through the publisher Homebrew tap:
 
 ```sh
 brew install --cask yifan117/tap/orbit
@@ -51,7 +51,7 @@ The smoke check simulates UI actions and a sleep notification. It does not put t
 
 ## Releases
 
-Scripts/build.sh builds and signs the app. Set SIGN_IDENTITY to your own Developer ID identity and ORBIT_TEAM_ID to your Apple team. Scripts/notarize.sh uses your Keychain notary profile. Scripts/prepare-update.sh creates a signed Sparkle feed and ZIP after acceptance and stapling. Do not modify a signed feed. A local build never deploys a website.
+Run `bash Scripts/prepare-release.sh` with ORBIT_RELEASE_TAG, SIGN_IDENTITY and ORBIT_TEAM_ID set. It builds and signs the app, notarises and staples it using your Keychain notary profile, creates a signed and notarised drag-to-Applications DMG, and prepares the ZIP and signed Sparkle feed. DMG layout tools are pinned in Scripts/dmg-requirements.txt. Upload **Orbit.dmg**, **orbit-mac.zip** and **orbit.xml** to a draft release before publishing. The publisher verifies both packages contain the same signed app before updating website download metadata; Homebrew and Sparkle continue using the ZIP. Do not replace published assets or modify a signed feed. A local build never deploys a website.
 
 Official release signing keys are not included. Forks need their own identity and update feed.
 
