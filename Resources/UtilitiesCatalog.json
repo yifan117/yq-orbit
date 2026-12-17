@@ -1,0 +1,569 @@
+[
+  {
+    "detail" : "Switch apps and windows with previews",
+    "group" : "windowsDock",
+    "id" : "switcher",
+    "symbol" : "rectangle.on.rectangle",
+    "title" : "Window switcher"
+  },
+  {
+    "detail" : "Window previews when hovering the Dock",
+    "group" : "windowsDock",
+    "id" : "dockPreview",
+    "symbol" : "dock.rectangle",
+    "title" : "Dock Preview"
+  },
+  {
+    "detail" : "Click a Dock icon to minimize or cycle windows",
+    "group" : "windowsDock",
+    "id" : "dockClick",
+    "symbol" : "dock.arrow.down.rectangle",
+    "title" : "Dock clicks"
+  },
+  {
+    "detail" : "The green button maximizes instead of full screen",
+    "group" : "windowsDock",
+    "id" : "windowMaximizer",
+    "symbol" : "arrow.up.left.and.arrow.down.right",
+    "title" : "Maximize windows"
+  },
+  {
+    "detail" : "Arrange windows with shortcuts or edge snapping, then adjust them by dragging",
+    "group" : "windowsDock",
+    "id" : "windowLayout",
+    "symbol" : "rectangle.3.group",
+    "title" : "Window layout"
+  },
+  {
+    "detail" : "Quit apps when their last window closes",
+    "group" : "windowsDock",
+    "id" : "autoQuit",
+    "symbol" : "xmark.rectangle",
+    "title" : "Quit on close"
+  },
+  {
+    "detail" : "Stops macOS from rearranging Spaces by most recent use, so they stay in the order you set. Your previous setting returns when this is turned off. The Dock may restart once to apply the change.",
+    "group" : "windowsDock",
+    "id" : "spacesOrder",
+    "symbol" : "rectangle.split.3x1",
+    "title" : "Keep Spaces in a fixed order"
+  },
+  {
+    "detail" : "Invert the mouse wheel direction",
+    "group" : "mouseKeyboard",
+    "id" : "scrollInverter",
+    "symbol" : "arrow.up.arrow.down",
+    "title" : "Invert mouse scrolling"
+  },
+  {
+    "detail" : "Hold only the selected modifier to scroll the vertical mouse wheel horizontally. Other key combinations are unchanged.",
+    "group" : "mouseKeyboard",
+    "id" : "scrollHorizontal",
+    "symbol" : "arrow.triangle.swap",
+    "title" : "Scroll sideways while holding a key"
+  },
+  {
+    "detail" : "Pinch Zoom",
+    "group" : "mouseKeyboard",
+    "id" : "scrollZoom",
+    "symbol" : "plus.magnifyingglass",
+    "title" : "Zoom"
+  },
+  {
+    "detail" : "Focuses the window under the pointer.",
+    "group" : "mouseKeyboard",
+    "id" : "focusFollowsMouse",
+    "symbol" : "cursorarrow.and.square.on.square.dashed",
+    "title" : "Focus follows mouse"
+  },
+  {
+    "detail" : "Smooth, animated mouse scrolling",
+    "group" : "mouseKeyboard",
+    "id" : "smoothScroll",
+    "symbol" : "cursorarrow.motionlines",
+    "title" : "Smooth scrolling"
+  },
+  {
+    "detail" : "Every notch of the mouse wheel scrolls the same distance, no matter how fast it spins. The trackpad is not affected.",
+    "group" : "mouseKeyboard",
+    "id" : "linearScroll",
+    "symbol" : "arrow.up.and.down.text.horizontal",
+    "title" : "Linear scrolling"
+  },
+  {
+    "detail" : "Hold only the selected modifier while scrolling the mouse wheel to multiply scroll distance. The trackpad is not affected.",
+    "group" : "mouseKeyboard",
+    "id" : "scrollSpeed",
+    "symbol" : "gauge.with.dots.needle.67percent",
+    "title" : "Scroll faster while holding a key"
+  },
+  {
+    "detail" : "Removes pointer acceleration for connected mice. Your previous setting returns when this is turned off or YQUtilities quits.",
+    "group" : "mouseKeyboard",
+    "id" : "mouseAcceleration",
+    "symbol" : "cursorarrow.rays",
+    "title" : "Disable mouse acceleration"
+  },
+  {
+    "detail" : "Side mouse buttons go back and forward",
+    "group" : "mouseKeyboard",
+    "id" : "mouseNavigation",
+    "symbol" : "arrow.left.arrow.right",
+    "title" : "Side buttons"
+  },
+  {
+    "detail" : "Extra buttons and side-wheel directions press a key combination you choose.",
+    "group" : "mouseKeyboard",
+    "id" : "mouseButtonShortcuts",
+    "symbol" : "button.programmable",
+    "title" : "Mouse button shortcuts"
+  },
+  {
+    "detail" : "Three finger click acts as a middle click",
+    "group" : "mouseKeyboard",
+    "id" : "middleClick",
+    "symbol" : "hand.tap",
+    "title" : "Trackpad middle click"
+  },
+  {
+    "detail" : "Ignores rapid extra clicks from worn mouse buttons without slowing normal clicks.",
+    "group" : "mouseKeyboard",
+    "id" : "mouseClickDebounce",
+    "symbol" : "cursorarrow.click",
+    "title" : "Extra click filter"
+  },
+  {
+    "detail" : "Ignore accidental double key presses",
+    "group" : "mouseKeyboard",
+    "id" : "keyboardDebounce",
+    "symbol" : "keyboard",
+    "title" : "Debounce"
+  },
+  {
+    "detail" : "Short triggers expand into full text",
+    "group" : "mouseKeyboard",
+    "id" : "textSnippets",
+    "symbol" : "text.append",
+    "title" : "Text snippets"
+  },
+  {
+    "detail" : "Turns one key into the modifier combination you choose.",
+    "group" : "mouseKeyboard",
+    "id" : "superKey",
+    "symbol" : "capslock",
+    "title" : "Super key"
+  },
+  {
+    "detail" : "Protects ⌘Q and ⌘W from accidental presses",
+    "group" : "mouseKeyboard",
+    "id" : "quitWindowProtection",
+    "symbol" : "shield.lefthalf.filled",
+    "title" : "Quit & close protection"
+  },
+  {
+    "detail" : "Keep a local history of what you copy",
+    "group" : "clipboardFiles",
+    "id" : "clipboardHistory",
+    "symbol" : "doc.on.clipboard",
+    "title" : "Clipboard"
+  },
+  {
+    "detail" : "Paste text without formatting",
+    "group" : "clipboardFiles",
+    "id" : "pastePlain",
+    "symbol" : "doc.plaintext",
+    "title" : "Paste as plain text"
+  },
+  {
+    "detail" : "Cut and paste files in Finder",
+    "group" : "clipboardFiles",
+    "id" : "finderCutPaste",
+    "symbol" : "scissors",
+    "title" : "Cut & paste"
+  },
+  {
+    "detail" : "Rename the selected file or folder with a shortcut you choose.",
+    "group" : "clipboardFiles",
+    "id" : "finderRename",
+    "symbol" : "pencil",
+    "title" : "Rename shortcut"
+  },
+  {
+    "detail" : "Create documents from templates in Finder, including in iCloud Drive.",
+    "group" : "clipboardFiles",
+    "id" : "finderNewFile",
+    "symbol" : "doc.badge.plus",
+    "title" : "New File"
+  },
+  {
+    "detail" : "Drop files on the menu bar to hold them",
+    "group" : "clipboardFiles",
+    "id" : "shelf",
+    "symbol" : "tray.full",
+    "title" : "Shelf"
+  },
+  {
+    "detail" : "Copied links lose their tracking junk",
+    "group" : "clipboardFiles",
+    "id" : "urlCleaner",
+    "symbol" : "link",
+    "title" : "Clean URL"
+  },
+  {
+    "detail" : "Install the single app inside a disk image and clean up the download",
+    "group" : "clipboardFiles",
+    "id" : "diskImageInstaller",
+    "symbol" : "externaldrive.badge.plus",
+    "title" : "Disk image installer"
+  },
+  {
+    "detail" : "Per-app volume, pinning and custom order",
+    "group" : "sound",
+    "id" : "mixer",
+    "symbol" : "speaker.wave.2",
+    "title" : "Volume mixer"
+  },
+  {
+    "detail" : "Cycle sound outputs with a shortcut",
+    "group" : "sound",
+    "id" : "soundOutputSwitcher",
+    "symbol" : "hifispeaker",
+    "title" : "Output switcher"
+  },
+  {
+    "detail" : "Automatically use your preferred audio devices",
+    "group" : "sound",
+    "id" : "audioPriority",
+    "symbol" : "list.number",
+    "title" : "Audio device priority"
+  },
+  {
+    "detail" : "Mute the microphone from anywhere",
+    "group" : "sound",
+    "id" : "micMute",
+    "symbol" : "mic.slash",
+    "title" : "Mute microphone"
+  },
+  {
+    "detail" : "Block music launches from detected media keys",
+    "group" : "sound",
+    "id" : "musicBlock",
+    "symbol" : "music.note",
+    "title" : "Music app blocker"
+  },
+  {
+    "detail" : "Keep the Mac awake on demand",
+    "group" : "energyDisplay",
+    "id" : "keepAwake",
+    "symbol" : "moon.zzz.fill",
+    "title" : "Keep awake"
+  },
+  {
+    "detail" : "Brightness and power controls for every display",
+    "group" : "energyDisplay",
+    "id" : "brightness",
+    "symbol" : "display.2",
+    "title" : "Displays"
+  },
+  {
+    "detail" : "Extra brightness on XDR displays",
+    "group" : "energyDisplay",
+    "id" : "extraBrightness",
+    "symbol" : "sun.max.fill",
+    "title" : "Extra brightness"
+  },
+  {
+    "detail" : "Switches Bluetooth off while the Mac sleeps, so headphones in a bag stop connecting to it.",
+    "group" : "energyDisplay",
+    "id" : "bluetoothSleep",
+    "symbol" : "wave.3.right.circle",
+    "title" : "Bluetooth on sleep"
+  },
+  {
+    "detail" : "A floating panel with your favorite tools",
+    "group" : "tools",
+    "id" : "quickLauncher",
+    "symbol" : "wand.and.rays",
+    "title" : "Quick panel"
+  },
+  {
+    "detail" : "One-click actions like dark mode and Trash",
+    "group" : "tools",
+    "id" : "quickToggles",
+    "symbol" : "togglepower",
+    "title" : "Quick toggles"
+  },
+  {
+    "detail" : "Lists your open apps to quit one by one, all at once, or all but the one in front. Always shows the list before anything quits.",
+    "group" : "tools",
+    "id" : "quitApps",
+    "symbol" : "xmark.app",
+    "title" : "Quit apps"
+  },
+  {
+    "detail" : "Pick any color on screen",
+    "group" : "tools",
+    "id" : "colorPicker",
+    "symbol" : "eyedropper",
+    "title" : "Color picker"
+  },
+  {
+    "detail" : "Copy text or QR codes from anything on screen",
+    "group" : "tools",
+    "id" : "screenOCR",
+    "symbol" : "text.viewfinder",
+    "title" : "Copy text from screen"
+  },
+  {
+    "detail" : "Lock keyboard and screen for cleaning",
+    "group" : "tools",
+    "id" : "cleaningMode",
+    "symbol" : "bubbles.and.sparkles",
+    "title" : "Cleaning Mode"
+  },
+  {
+    "detail" : "Compress videos, images and GIFs",
+    "group" : "tools",
+    "id" : "mediaTools",
+    "symbol" : "photo.on.rectangle.angled",
+    "title" : "Media"
+  },
+  {
+    "detail" : "Clear caches and junk files",
+    "group" : "tools",
+    "id" : "cleaner",
+    "symbol" : "sparkles",
+    "title" : "Cleaner"
+  },
+  {
+    "detail" : "Remove apps and their leftovers",
+    "group" : "tools",
+    "id" : "uninstaller",
+    "symbol" : "trash",
+    "title" : "Uninstaller"
+  },
+  {
+    "detail" : "Keep Homebrew packages up to date",
+    "group" : "tools",
+    "id" : "homebrew",
+    "symbol" : "shippingbox",
+    "title" : "Homebrew"
+  },
+  {
+    "detail" : "Find and install updates for the apps you have",
+    "group" : "tools",
+    "id" : "appUpdates",
+    "symbol" : "arrow.down.app",
+    "title" : "App updates"
+  },
+  {
+    "detail" : "Captures an area, window or screen and annotates it",
+    "group" : "tools",
+    "id" : "screenshot",
+    "symbol" : "camera.viewfinder",
+    "title" : "Screenshot"
+  },
+  {
+    "detail" : "Opens a floating mirror with your camera",
+    "group" : "tools",
+    "id" : "cameraPreview",
+    "symbol" : "web.camera",
+    "title" : "Camera preview"
+  },
+  {
+    "detail" : "Opens a wheel of your favorite actions around the pointer",
+    "group" : "tools",
+    "id" : "radialMenu",
+    "symbol" : "circle.grid.cross",
+    "title" : "Radial menu"
+  },
+  {
+    "detail" : "Floating pads for short-lived notes",
+    "group" : "tools",
+    "id" : "scratchpad",
+    "symbol" : "note.text",
+    "title" : "Scratchpad"
+  },
+  {
+    "detail" : "One field that finds and runs everything the app does",
+    "group" : "tools",
+    "id" : "commandBar",
+    "symbol" : "command",
+    "title" : "Command Bar"
+  },
+  {
+    "detail" : "Records an area, window or screen and edits it afterwards",
+    "group" : "tools",
+    "id" : "screenRecorder",
+    "symbol" : "record.circle",
+    "title" : "Screen recording"
+  },
+  {
+    "detail" : "Pick a still wallpaper without opening System Settings",
+    "group" : "tools",
+    "id" : "wallpaper",
+    "symbol" : "photo.on.rectangle",
+    "title" : "Wallpaper"
+  },
+  {
+    "detail" : "Search running processes and force quit, restart, or kill process trees",
+    "group" : "tools",
+    "id" : "killProcess",
+    "symbol" : "xmark.octagon",
+    "title" : "Kill Process"
+  },
+  {
+    "detail" : "View active listening ports and, with Kill Process installed, terminate the processes using them",
+    "group" : "tools",
+    "id" : "portManager",
+    "symbol" : "network",
+    "title" : "Port Manager"
+  },
+  {
+    "detail" : "Your music, controls and everyday tools, together at the top of your screen. Optional. Turn it off to keep using the separate panels.",
+    "group" : "dynamicIsland",
+    "id" : "notch",
+    "symbol" : "macbook",
+    "title" : "Dynamic Island"
+  },
+  {
+    "detail" : "Browse the month and your upcoming appointments in the Dynamic Island.",
+    "group" : "dynamicIsland",
+    "id" : "notchCalendar",
+    "symbol" : "calendar",
+    "title" : "Calendar"
+  },
+  {
+    "detail" : "New system notifications in the Dynamic Island.",
+    "group" : "dynamicIsland",
+    "id" : "notchNotifications",
+    "symbol" : "bell",
+    "title" : "Notifications"
+  },
+  {
+    "detail" : "Open and close the Dynamic Island with scrolling, and swipe to change tracks or pages.",
+    "group" : "dynamicIsland",
+    "id" : "notchGestures",
+    "symbol" : "hand.draw",
+    "title" : "Dynamic Island Gestures"
+  },
+  {
+    "detail" : "Timers, a stopwatch and focused work sessions in the Dynamic Island.",
+    "group" : "dynamicIsland",
+    "id" : "notchTimer",
+    "symbol" : "timer",
+    "title" : "Timer"
+  },
+  {
+    "detail" : "Show connected accessories and warn once when their battery falls to 20%.",
+    "group" : "dynamicIsland",
+    "id" : "notchAccessories",
+    "symbol" : "battery.25percent",
+    "title" : "Accessory alerts"
+  },
+  {
+    "detail" : "Follow the lyrics of the current song in the Dynamic Island.",
+    "group" : "dynamicIsland",
+    "id" : "notchLyrics",
+    "symbol" : "quote.bubble",
+    "title" : "Lyrics"
+  },
+  {
+    "detail" : "See the actual upcoming songs shared by your player.",
+    "group" : "dynamicIsland",
+    "id" : "notchQueue",
+    "symbol" : "list.bullet",
+    "title" : "Up next"
+  },
+  {
+    "detail" : "Move the Dynamic Island bars with the sound your player makes.",
+    "group" : "dynamicIsland",
+    "id" : "notchLiveEqualizer",
+    "symbol" : "waveform",
+    "title" : "Bars follow the music"
+  },
+  {
+    "detail" : "See files arriving in a folder you choose, directly in the Dynamic Island.",
+    "group" : "dynamicIsland",
+    "id" : "notchDownloads",
+    "symbol" : "arrow.down.circle",
+    "title" : "Downloads"
+  },
+  {
+    "detail" : "Follow plan limits, tokens, API value and the work in progress of Claude, Codex, OpenCode, GitHub Copilot and Cursor in the Dynamic Island.",
+    "group" : "dynamicIsland",
+    "id" : "notchAgents",
+    "symbol" : "sparkles",
+    "title" : "AI Agents"
+  },
+  {
+    "detail" : "Turn any part of any window into a live activity in the Dynamic Island, with an alert when it changes, finishes or shows what you are waiting for.",
+    "group" : "dynamicIsland",
+    "id" : "notchWatch",
+    "symbol" : "eye",
+    "title" : "Watch"
+  },
+  {
+    "detail" : "A little friend in the Dynamic Island who says hello now and then and reacts to what happens on your Mac.",
+    "group" : "dynamicIsland",
+    "id" : "notchMascot",
+    "symbol" : "face.smiling",
+    "title" : "Companion"
+  },
+  {
+    "detail" : "Processor usage and temperature",
+    "group" : "monitor",
+    "id" : "monitorCPU",
+    "symbol" : "cpu",
+    "title" : "CPU"
+  },
+  {
+    "detail" : "Graphics usage and temperature",
+    "group" : "monitor",
+    "id" : "monitorGPU",
+    "symbol" : "rectangle.connected.to.line.below",
+    "title" : "GPU"
+  },
+  {
+    "detail" : "Memory use and pressure",
+    "group" : "monitor",
+    "id" : "monitorMemory",
+    "symbol" : "memorychip",
+    "title" : "Memory"
+  },
+  {
+    "detail" : "Network speed and usage",
+    "group" : "monitor",
+    "id" : "monitorNetwork",
+    "symbol" : "network",
+    "title" : "Network"
+  },
+  {
+    "detail" : "Disk space and activity",
+    "group" : "monitor",
+    "id" : "monitorDisk",
+    "symbol" : "internaldrive",
+    "title" : "Disks"
+  },
+  {
+    "detail" : "Battery, power and charging",
+    "group" : "monitor",
+    "id" : "monitorPower",
+    "symbol" : "bolt.fill",
+    "title" : "Power"
+  },
+  {
+    "detail" : "Count connected external USB peripherals",
+    "group" : "monitor",
+    "id" : "connectedDevices",
+    "symbol" : "cable.connector",
+    "title" : "Connected Devices"
+  },
+  {
+    "detail" : "Control fans manually or with temperature curves while seeing live and target RPM",
+    "group" : "monitor",
+    "id" : "fanControl",
+    "symbol" : "fanblades.fill",
+    "title" : "Fan Control"
+  }
+]
