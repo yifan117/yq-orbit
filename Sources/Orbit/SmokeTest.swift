@@ -254,6 +254,49 @@
       print("Shared timer, player visibility, resizing and cross-tab clicks passed")
     }
 
+    private func exerciseLocalTools() async {
+      func editors(_ view: NSView) -> [NSTextView] {
+        if let text = view as? NSTextView, text.isEditable, !text.isFieldEditor { return [text] }
+        return view.subviews.flatMap { editors($0) }
+      }
+      func settle() async { try? await Task.sleep(for: .milliseconds(340)) }
+      let bench = state.workbench
+      for (tool, inputs) in [(Tool.math, ["x = 5\nx + 10%"]), (.cleanup, [" a \na\nb"]),
+        (.developer, [#"{"key":"value"}"#]), (.compare, ["apple", "orange"])] {
+        state.tool = tool
+        await settle()
+        let fields = editors(notch.contentView!)
+        precondition(fields.count == inputs.count, "Missing editor on \(tool)")
+        for (index, value) in inputs.enumerated() {
+          let field = fields[index]
+          precondition(notch.makeFirstResponder(field))
+          field.insertText(value, replacementRange: NSRange(location: 0, length: 0))
+        }
+        await settle()
+        switch tool {
+        case .math: precondition(bench.pad.answers.last?.text == "5.5")
+        case .cleanup:
+          precondition(bench.cleanup.input == inputs[0])
+          await clickPanel(notch, x: 385, fromTop: state.barHeight + 301)
+          precondition(bench.cleanup.input == "a\nb", "Use result did not apply the cleaned text")
+        case .developer: precondition(bench.developer.input == inputs[0])
+        case .compare:
+          await clickPanel(notch, x: 490, fromTop: state.barHeight + 301)
+          await settle()
+          precondition(bench.comparison.result?.added == 1 && bench.comparison.result?.removed == 1)
+        default: break
+        }
+      }
+      state.tool = .world
+      await settle()
+      await clickPanel(notch, x: 275, fromTop: state.barHeight + 83)
+      precondition(bench.planner.instant != nil, "World time slider did not update")
+      state.tool = .math
+      await settle()
+      precondition(editors(notch.contentView!).first?.string == bench.pad.text)
+      print("Native tool editors, cleanup preview, comparison, world slider and draft retention passed")
+    }
+
     func smokeTest() async {
       func settle() async { try? await Task.sleep(for: .milliseconds(350)) }
       closePanels()
@@ -299,6 +342,7 @@
         state.tool = item
         try? await Task.sleep(for: .milliseconds(110))
       }
+      await exerciseLocalTools()
       state.tool = nil
       for tab in Tab.allCases {
         desktop.detach(tab)

@@ -78,6 +78,7 @@ enum Tab: String, CaseIterable {
   case focus = "Focus"
   case awake = "Awake"
   case tools = "Tools"
+  case audio = "Audio"
   var position: Int { Self.allCases.firstIndex(of: self) ?? 0 }
 
   func slideOffset(from old: Tab) -> CGFloat {
@@ -92,6 +93,7 @@ enum Tab: String, CaseIterable {
     case .focus: "timer"
     case .awake: "pills"
     case .tools: "square.grid.2x2"
+    case .audio: "slider.vertical.3"
     }
   }
 }
@@ -122,7 +124,14 @@ func timeString(_ seconds: Int) -> String {
   private var switchID = 0
   private(set) var tabSlide: CGFloat = 0
   @Published var tab: Tab = .awake {
-    willSet { tabSlide = newValue.slideOffset(from: tab) }
+    willSet {
+      let order = pinnedActions.filter { $0.tool == nil }.map(\.tab)
+      if let previous = order.firstIndex(of: tab), let next = order.firstIndex(of: newValue), previous != next {
+        tabSlide = next > previous ? 46 : -46
+      } else {
+        tabSlide = newValue.slideOffset(from: tab)
+      }
+    }
   }
 
   func select(_ destination: Tab, reduceMotion: Bool) {
@@ -192,6 +201,9 @@ func timeString(_ seconds: Int) -> String {
     didSet { preferences?.set(files.map(\.path), forKey: "shelfPaths") }
   }
   @Published var completions = [Date]()
+  @Published var quickActionIDs = QuickAction.defaults {
+    didSet { preferences?.set(quickActionIDs, forKey: "quickActionIDs") }
+  }
   @Published var tool: Tool?
   @Published var maskNotch = false
   @Published var idleData: Data?
@@ -199,8 +211,8 @@ func timeString(_ seconds: Int) -> String {
   @Published var width: CGFloat = 404
   @Published var height: CGFloat = 215
   @Published var panelLimit = CGSize(width: 760, height: 540)
-  var bodyWidth: CGFloat { max(tab == .tools ? 540 : 404, min(width, panelLimit.width)) }
-  var bodyHeight: CGFloat { max(tab == .tools ? 376 : 215, min(height, panelLimit.height)) }
+  var bodyWidth: CGFloat { max(tab == .tools ? 540 : (tab == .audio ? 480 : 404), min(width, panelLimit.width)) }
+  var bodyHeight: CGFloat { max(tab == .tools ? 376 : (tab == .audio ? 340 : 215), min(height, panelLimit.height)) }
   var panelScale: CGFloat { min(1, panelLimit.width / bodyWidth, panelLimit.height / bodyHeight) }
   var panelSize: CGSize {
     CGSize(width: ceil(bodyWidth * panelScale), height: ceil(bodyHeight * panelScale))
@@ -213,6 +225,7 @@ func timeString(_ seconds: Int) -> String {
   let workbench = Workbench()
   func restore(_ prefs: UserDefaults) {
     preferences = prefs
+    quickActionIDs = prefs.stringArray(forKey: "quickActionIDs").map(QuickAction.sanitized) ?? QuickAction.defaults
     keepDisplayOn = prefs.object(forKey: "awakeKeepDisplayOn") as? Bool ?? true
     let work = prefs.integer(forKey: "focusMinutes")
     let rest = prefs.integer(forKey: "breakMinutes")

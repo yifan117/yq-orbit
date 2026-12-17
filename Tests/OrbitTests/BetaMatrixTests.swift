@@ -58,7 +58,7 @@ struct BetaMatrixTests {
         }
       }
     }
-    #expect(cases == 7680)
+    #expect(cases == 9216)
   }
 
   @Test func drawerEventSequences() {

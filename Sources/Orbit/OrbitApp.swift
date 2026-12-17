@@ -13,8 +13,13 @@ import SwiftUI
     ] {
       edit.addItem(withTitle: name, action: NSSelectorFromString(selector), keyEquivalent: key)
     }
-    menu.addItem(withTitle: "Orbit", action: nil, keyEquivalent: "").submenu = NSMenu(
-      title: "Orbit")
+    let application = NSMenu(title: "Orbit")
+    let quit = application.addItem(withTitle: "Quit Orbit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    quit.target = NSApp
+    menu.addItem(withTitle: "Orbit", action: nil, keyEquivalent: "").submenu = application
+    let file = NSMenu(title: "File")
+    file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    menu.addItem(withTitle: "File", action: nil, keyEquivalent: "").submenu = file
     menu.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
     NSApp.mainMenu = menu
   }
@@ -114,6 +119,12 @@ final class OrbitPanel: NSPanel {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     OrbitUpdates.shared.start()
+    OrbitUtilities.shared.onIslandChange = { [weak self] active in
+      guard let self else { return }
+      if active { self.notch.orderOut(nil) }
+      else { self.layout(); if !OrbitUtilities.shared.alternativeIsland { self.notch.orderFrontRegardless() } }
+    }
+    OrbitUtilities.shared.install()
     drawer.level = .statusBar
     status.autosaveName = "OrbitCaret"
     status.isVisible = true
@@ -266,7 +277,7 @@ final class OrbitPanel: NSPanel {
       UserDefaults.standard.set(true, forKey: "didShowOrbit")
     }
     layout()
-    notch.orderFrontRegardless()
+    if !OrbitUtilities.shared.alternativeIsland { notch.orderFrontRegardless() }
     #if DEBUG
       if isSmokeTest {
         Task { await self.smokeTest() }
@@ -279,7 +290,7 @@ final class OrbitPanel: NSPanel {
     closeDrawer()
     pinnedIsland = true
     state.expanded = true
-    notch.orderFrontRegardless()
+    if !OrbitUtilities.shared.alternativeIsland { notch.orderFrontRegardless() }
     return true
   }
 
@@ -338,6 +349,7 @@ final class OrbitPanel: NSPanel {
 
   func layout() {
     layoutScheduled = false
+    if OrbitUtilities.shared.alternativeIsland { notch.orderOut(nil) }
     guard let screen else { return }
     let geometry = NotchGeometry(screen: screen)
     var frame = geometry.frame(expanded: state.panelMounted)

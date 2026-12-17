@@ -2,7 +2,7 @@
 
 Free, open-source tools for your Mac’s notch. Control music, hold files between apps, run Focus and break timers, and keep a task awake. Install only on Apple silicon with macOS 14 or later.
 
-**0.2.4 Beta 14.1 · Build 24**
+**0.2.6 Beta 16 · Build 28**
 
 [Download the signed app](https://getorbitmac.com/api/free-download) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
@@ -27,7 +27,15 @@ brew install --cask yifan117/tap/orbit
 
 See [all installation options](https://getorbitmac.com/#install) and the [tap README](https://github.com/yifan117/homebrew-tap) for updates, uninstalling and existing manual installations. This is a publisher tap, separate from Homebrew’s central cask repository.
 
+## New in Beta 16
+
+[Read the release notes](docs/releases/beta-16.md) or [try five local tools](docs/tools-27.md). Press Control–Option–K to find World clocks, Math pad, Text cleanup, Dev tools or Compare text. Choose **Customize quick actions…** in the Orbit menu to pin up to five tabs or tools.
+
+Open **Audio** to adjust supported devices. The optional [YQ Utilities](Utilities/README.md) companion adds an experimental mixer and effects. See the [audio coverage and limits](docs/orbit-audio-parity.md). Enabling audio processing is separate from opening the panel.
+
 ## Build on a Mac
+
+Build `Utilities/` first, export `Utilities/build/YQUtilities --orbit-catalog > Resources/UtilitiesCatalog.json`, then run `ORBIT_WITH_UTILITIES=1 Scripts/build.sh`. Choose a signing identity explicitly as with any distribution build. The companion never starts with Orbit and requires separate optional macOS approvals.
 
 Install Xcode Command Line Tools and use Swift 5.10 or newer.
 

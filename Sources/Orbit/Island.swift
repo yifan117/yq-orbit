@@ -104,6 +104,7 @@ struct IslandView: View {
         FocusView(state: state)
       }
     case .tools: ToolsView(state: state)
+    case .audio: OrbitAudioView()
     }
   }
 
@@ -145,6 +146,7 @@ struct IslandView: View {
             }
             Button("Command palette     ⌃⌥K", action: state.openPalette)
             Button("Detach " + state.tab.rawValue) { state.detach(state.tab) }
+            Button("Customize quick actions…") { QuickBarEditor.shared.show(state) }
             Button("Menu bar shortcuts…", action: editShortcuts)
             Divider()
             if let info = Bundle.main.object(forInfoDictionaryKey: "CFBundleGetInfoString")
@@ -242,36 +244,7 @@ struct IslandView: View {
       if state.panelMounted {
         VStack(spacing: 12) {
           pages
-          HStack(spacing: 3) {
-            ForEach(Tab.allCases, id: \.self) { tab in
-              Button {
-                if tab == .tools {
-                  state.tool = nil
-                  state.search = ""
-                }
-                state.select(tab, reduceMotion: reduceMotion)
-              } label: {
-                HStack(spacing: 5) {
-                  Image(systemName: tab.symbol)
-                    .foregroundStyle(
-                      state.tab == tab || (tab == .awake && state.awake != nil)
-                        ? peach : secondaryInk)
-                  Text(tab.rawValue)
-                }.frame(maxWidth: .infinity, minHeight: 31)
-                  .foregroundStyle(state.tab == tab ? .white : secondaryInk)
-                  .background {
-                    if state.tab == tab {
-                      RoundedRectangle(cornerRadius: 10)
-                        .fill(.white.opacity(0.13))
-                        .matchedGeometryEffect(id: "tab", in: selection)
-                    }
-                  }
-                  .contentShape(Rectangle()).orbitHover()
-              }.contextMenu { Button("Detach " + tab.rawValue) { state.detach(tab) } }
-                .accessibilityAddTraits(state.tab == tab ? .isSelected : [])
-            }
-          }.font(.system(size: 12, weight: .medium)).padding(4)
-            .background(.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 14))
+          QuickActionBar(state: state)
         }.padding(.horizontal, 19).padding(.top, 9).padding(.bottom, 17)
           .frame(width: state.bodyWidth, height: state.bodyHeight)
           .offset(y: revealed ? 0 : -16)

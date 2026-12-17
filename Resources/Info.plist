@@ -1,31 +1,60 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>com.yifan117.Orbit</string>
-<key>CFBundleName</key><string>Orbit</string>
-<key>CFBundleExecutable</key><string>Orbit</string>
-<key>CFBundleIconFile</key><string>Orbit</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.2.4</string>
-<key>CFBundleVersion</key><string>24</string>
-<key>CFBundleGetInfoString</key><string>Orbit 0.2.4 Beta 14.1 (24)</string>
-<key>SUFeedURL</key><string>https://getorbitmac.com/updates/orbit.xml</string>
-<key>SUPublicEDKey</key><string>+t/Ywor9xPVoby+qA7mvvBCtRyUAAE3B7x50Qj/c1bE=</string>
-<key>SUEnableAutomaticChecks</key><true/>
-<key>SUScheduledCheckInterval</key><integer>86400</integer>
-<key>SUAutomaticallyUpdate</key><false/>
-<key>SUVerifyUpdateBeforeExtraction</key><true/>
-<key>SURequireSignedFeed</key><true/>
-<key>SURequireFeedBundleIdentifier</key><true/>
-<key>SUEnableJavaScript</key><false/>
-<key>SUEnableSystemProfiling</key><false/>
-<key>NSCameraUsageDescription</key><string>Show a live mirror while the Mirror tool is open.</string>
-<key>NSCalendarsFullAccessUsageDescription</key><string>Read upcoming events in the Calendar tool.</string>
-<key>NSRemindersFullAccessUsageDescription</key><string>Show unfinished reminders and save reminders you create.</string>
-<key>NSFocusStatusUsageDescription</key><string>Silence optional Orbit alerts when a Focus is active.</string>
-<key>NSAudioCaptureUsageDescription</key><string>Show a live spectrum while you run the visualizer.</string>
-<key>NSScreenCaptureUsageDescription</key><string>Capture a selection or visualize playing audio on request.</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>LSUIElement</key><true/>
-<key>NSAppleEventsUsageDescription</key><string>Orbit uses Automation to read the current track and control playback in the music player you connect.</string>
-</dict></plist>
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>Orbit</string>
+	<key>CFBundleGetInfoString</key>
+	<string>Orbit 0.2.6 Beta 16 (28) · Tools and audio</string>
+	<key>CFBundleIconFile</key>
+	<string>Orbit</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.yifan117.Orbit</string>
+	<key>CFBundleName</key>
+	<string>Orbit</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2.6</string>
+	<key>CFBundleVersion</key>
+	<string>28</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Orbit uses Automation to read the current track and control playback in the music player you connect.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Show a live spectrum while you run the visualizer.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Read upcoming events in the Calendar tool.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Show a live mirror while the Mirror tool is open.</string>
+	<key>NSFocusStatusUsageDescription</key>
+	<string>Silence optional Orbit alerts when a Focus is active.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Show unfinished reminders and save reminders you create.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Capture a selection or visualize playing audio on request.</string>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUEnableJavaScript</key>
+	<false/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
+	<key>SUFeedURL</key>
+	<string>https://getorbitmac.com/updates/orbit.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>+t/Ywor9xPVoby+qA7mvvBCtRyUAAE3B7x50Qj/c1bE=</string>
+	<key>SURequireFeedBundleIdentifier</key>
+	<true/>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+</dict>
+</plist>

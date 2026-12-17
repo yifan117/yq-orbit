@@ -61,14 +61,46 @@
         state.tab = tab
         capture(prefix + tab.rawValue)
       }
+      state.tab = .tools
       for (i, tool) in Tool.allCases.enumerated() {
         state.tool = tool
         capture(prefix + String(format: "%02d", i))
       }
+      state.workbench.pad.text = "monthly = 12.50\nannual = monthly * 12\nannual - 15%\n2.5 km to mi"
+      state.workbench.cleanup.input = "  Mango  \nPear\n\nApple\nPear"
+      state.workbench.developer.input = #"{"project":"Orbit","builds":[26,27]}"#
+      for tool in [Tool.math, .cleanup, .developer] {
+        state.tool = tool
+        settle(0.25)
+        capture(prefix + "filled-" + tool.rawValue)
+      }
+      state.tool = .compare
+      let pair = state.workbench.comparison
+      pair.left = "Launch checklist\nSend preview to 5 testers\nPublish today"
+      pair.right = "Launch checklist\nSend preview to 15 testers\nReview feedback\nPublish tomorrow"
+      capture(prefix + "compare-input")
+      pair.result = try! TextComparison(pair.left, pair.right)
+      capture(prefix + "compare-result")
+      pair.left = ""
+      pair.right = ""
+      state.workbench.developer.action = .uuid
+      state.tool = .developer
+      capture(prefix + "uuid")
+      state.workbench.developer.action = .detect
+      state.workbench.pad.text = ""
+      state.workbench.cleanup.input = ""
+      state.workbench.developer.input = ""
       state.tool = nil
     }
     state.width = 404
     state.height = 215
+    state.quickActionIDs = ["tab:audio", "tool:Clipboard", "tool:Quick notes", "tab:focus", "tab:tools"]
+    state.tab = .audio
+    capture("custom-bar-audio")
+    state.quickActionIDs = []
+    capture("custom-bar-empty")
+    state.quickActionIDs = QuickAction.defaults
+    state.tab = .tools
     state.search =
       "No matches for this very long query that would usually leave the grid completely empty"
     capture("search-empty")

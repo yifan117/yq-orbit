@@ -27,9 +27,21 @@ enum Tool: String, CaseIterable, Identifiable {
   case alerts = "Alerts"
   case appearance = "Appearance"
   case suggestions = "Suggestions"
+  case utilities = "YQ Utilities"
+  case world = "World clocks"
+  case math = "Math pad"
+  case cleanup = "Text cleanup"
+  case developer = "Dev tools"
+  case compare = "Compare text"
   var id: String { rawValue }
   var symbol: String {
     switch self {
+    case .world: "globe"
+    case .math: "function"
+    case .cleanup: "text.line.first.and.arrowtriangle.forward"
+    case .compare: "arrow.left.arrow.right"
+    case .developer: "chevron.left.forwardslash.chevron.right"
+    case .utilities: "wrench.and.screwdriver"
     case .apps: "square.grid.2x2.fill"
     case .clipboard: "clipboard"
     case .notes: "note.text"
@@ -59,6 +71,12 @@ enum Tool: String, CaseIterable, Identifiable {
   }
   var keywords: String {
     switch self {
+    case .world: "time zones timezone utc city meeting planner"
+    case .math: "calculator notepad convert percent arithmetic variables units"
+    case .cleanup: "workflow trim deduplicate sort lines case whitespace"
+    case .compare: "diff differences revisions changes side by side"
+    case .developer: "developer json format minify url base64 uuid sha256 hash unix timestamp iso 8601"
+    case .utilities: "mouse dock windows scroll mixer homebrew uninstaller cleaner ports fan monitor open source"
     case .files: "gif video heic png jpg pdf tiff zip unzip"
     case .clipboard: "ocr copy search"
     case .sound: "mute input output volume"
@@ -94,6 +112,11 @@ extension String {
 }
 
 @MainActor final class Workbench: ObservableObject {
+  let planner = PlannerDraft()
+  let comparison = CompareDraft()
+  let pad = MathDraft()
+  let cleanup = CleanupDraft()
+  let developer = DeveloperDraft()
   @Published var started: Date?
   @Published var elapsed: TimeInterval = 0
   @Published var scriptStart: Date?
@@ -164,7 +187,9 @@ struct ToolsView: View {
           }
         }.padding(.horizontal, 12).frame(height: 34)
           .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
-        let matches = Tool.matches(search)
+        let matches = Tool.matches(search).filter {
+          $0 != .utilities || OrbitUtilities.shared.bundle != nil
+        }
         let tabMatches = tabs
         let keys = snippets
         ScrollView {
@@ -240,6 +265,8 @@ struct ToolsView: View {
   }
   func launch(_ tool: Tool) {
     switch tool {
+    case .sound:
+      if detached { localTool = tool } else { state.tool = nil; showTab(.audio) }
     case .capture: state.capture()
     case .color: state.sampleColor()
     case .files:
@@ -272,6 +299,11 @@ struct ToolsView: View {
   }
   @ViewBuilder func detail(_ tool: Tool) -> some View {
     switch tool {
+    case .world: WorldPlanner(draft: state.workbench.planner)
+    case .compare: ComparePanel(draft: state.workbench.comparison)
+    case .math: MathPad(draft: state.workbench.pad)
+    case .cleanup: CleanupPanel(draft: state.workbench.cleanup)
+    case .developer: DeveloperPanel(draft: state.workbench.developer)
     case .apps, .shortcuts: Launcher(shortcuts: tool == .shortcuts)
     case .notes, .prompt: NotesView(model: state.workbench, prompting: tool == .prompt)
     case .snippets: SnippetView(model: state.workbench)
@@ -283,8 +315,9 @@ struct ToolsView: View {
     case .lyrics: LyricsView(player: state.player)
     case .spectrum: SpectrumView()
     case .usage: UsageView()
+    case .utilities: UtilitiesView()
     case .stats: StatsView()
-    case .sound: AudioView()
+    case .sound: OrbitAudioView()
     case .devices: DevicesView()
     case .windows: TileView()
     case .keys: KeysView()

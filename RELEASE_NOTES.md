@@ -1,3 +1,46 @@
+# Orbit 0.2.6 Beta 16
+
+Build 28 · Apple silicon · macOS 14 or later
+
+Open the Orbit menu beside the notch and choose **Check for Updates…**. If you use Homebrew, run `brew upgrade --cask yifan117/tap/orbit`.
+
+### Put your favourite tools on the bar
+
+Choose **Customize quick actions…** to pin up to five tabs or tools. Use the arrows or drag to reorder them. Everything else stays in More or Tools.
+
+### Plan across cities and calculate as you type
+
+In **World clocks**, pick a date and slide through the day to see everyone's local time. In **Math pad**, give an amount a name and use it on the next line. Edit the first value and the calculations below it update.
+
+### Work with text on your Mac
+
+**Text cleanup** saves reusable steps such as sorting and removing duplicates. **Dev tools** formats JSON, converts timestamps, encodes text, generates UUIDs and calculates hashes. **Compare text** highlights changes between two drafts. All five new tools work locally. Press Control–Option–K to find one.
+
+### Control your audio
+
+Pin **Audio** to choose an output or microphone and adjust supported levels. The optional Utilities workspace adds per-app mixing, ten-band EQ, headphone correction, output groups and Audio Unit effects. Enable processing separately. macOS may ask for permission. Hardware controls depend on the device.
+
+### Reliability and beta limits
+
+Hidden panels now scroll to the selection without waiting for an animation. Audio setup imports check file type and size before decoding. Plug-in failure can fall back to unprocessed sound.
+
+The new audio workspace is experimental. External hardware, third-party plug-ins and live capture need broader testing. This build does not register Utilities actions with Shortcuts. If you notice an issue, open Tools → Suggestions and include the steps that triggered it.
+
+---
+
+# Orbit 0.2.4 Beta 14.1
+
+Build 24 · Free open beta · 17 December 2026 · Apple silicon · macOS 14 or later
+
+You can now support Orbit directly from the app. Choose **Buy me a coffee** from the Orbit menu or below Suggestions in Tools to open the creator page in your browser.
+
+Support is optional. All features and updates remain free and open source. No account or payment is required to use Orbit.
+
+Existing preferences and macOS permissions are preserved. This update builds on Beta 14; the Utilities integration remains in development.
+
+
+---
+
 # Orbit 0.2.4 Beta 14
 
 **Free open beta · Build 23 · 17 December 2026 · Apple silicon · macOS 14 or later**
@@ -16,13 +59,6 @@ Music and Focus controls now adapt to the panel size. Shelf stays open while you
 Download the signed, notarised build at https://getorbitmac.com/api/free-download.
 
 ---
-
-# Unreleased
-
-- Music and Focus now adapt to the panel size. Use the diagonal arrows to choose a size or open Appearance. Large panels show playback controls in Focus and the timer in Music.
-- Spotify adds volume, mute, shuffle and repeat when available. The selected player stays connected as you resize.
-- Focus shows a countdown ring and the finish time when space allows. Add five minutes to a running or paused timer, or opt into automatic transitions between work and breaks.
-- Shelf stays open while you click in Finder and drag files. Click the up arrow beside the camera to close it. Other tabs still dismiss on outside clicks.
 
 # Orbit 0.2.3 Beta 13
 

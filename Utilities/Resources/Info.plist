@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleAllowMixedLocalizations</key>
+	<true/>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>YQ Utilities</string>
+	<key>CFBundleExecutable</key>
+	<string>YQUtilities</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.yqsoftware.utilities</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>nl</string>
+		<string>pt-BR</string>
+		<string>es</string>
+		<string>sk</string>
+		<string>cs</string>
+		<string>de</string>
+		<string>fr</string>
+		<string>it</string>
+		<string>ja</string>
+		<string>ko</string>
+		<string>zh-Hans</string>
+		<string>tr</string>
+		<string>ru</string>
+		<string>uk</string>
+		<string>zh-TW</string>
+		<string>zh-HK</string>
+		<string>ca</string>
+	</array>
+	<key>CFBundleName</key>
+	<string>YQ Utilities</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0-beta.1</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.yqsoftware.utilities.finder-new-file</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>yqutilities-new-file</string>
+				<string>yqutilities</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>YQUtilities uses Automation to move files, send items to the Trash, open requested commands and control playback in your media apps.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>YQUtilities uses each app's audio for the volume mixer and Dynamic Island's music bars. You choose whether to include Mac sound in audio-only or screen recordings, stream it via AirPlay or share a recording.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>YQUtilities uses Bluetooth only to read the battery level of connected peripherals. Nothing leaves your Mac.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Show your upcoming appointments in the notch. Calendar events stay on this Mac.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>YQUtilities shows your camera only in the preview window you open, so you can check how you look before a call. Nothing is recorded or leaves your Mac.</string>
+	<key>NSCameraUseContinuityCameraDeviceType</key>
+	<true/>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>YQUtilities organizes confirmed WhatsApp downloads in a destination folder you explicitly choose. The Cleaner also looks for forgotten screenshots when you save screenshots here.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>YQUtilities organizes confirmed WhatsApp downloads in a destination folder you explicitly choose. The Cleaner also looks for forgotten screenshots when you save screenshots here.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>YQUtilities checks local metadata in Downloads to review, organize or trash only confirmed WhatsApp files you choose. The Cleaner also looks for forgotten screenshots when you save screenshots here.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>YQ Software Solutions; portions Copyright (C) 2026 Vorssaint and contributors, GPL-3.0-or-later</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Orbit’s optional utilities use your microphone for input meters, audio-only recordings and videos when you enable the microphone. Meters process levels locally and discard the audio. You choose whether to share a recording.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>YQUtilities organizes confirmed WhatsApp downloads in a destination folder you explicitly choose. The Cleaner also looks for forgotten screenshots when you save screenshots here.</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>YQUtilities organizes confirmed WhatsApp downloads in a destination folder you explicitly choose. The Cleaner also looks for forgotten screenshots when you save screenshots here.</string>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeIdentifier</key>
+			<string>com.yqsoftware.utilities.finder-new-file.reorder</string>
+		</dict>
+	</array>
+</dict>
+</plist>
