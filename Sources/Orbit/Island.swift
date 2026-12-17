@@ -61,6 +61,47 @@ private struct CameraCap: Shape {
   }
 }
 
+struct OrbitMenuMark: View {
+  let expanded: Bool
+  let available: Bool
+  let waiting: Bool
+  let barHeight: CGFloat
+  let wing: CGFloat
+
+  var body: some View {
+    let height = min(27, barHeight - 3)
+    let logo = min(22, height - 2)
+    HStack(spacing: 5) {
+      ZStack {
+        Circle().fill(LinearGradient(colors: [Color(red: 1, green: 0.86, blue: 0.64), peach],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+          .frame(width: logo * 0.64, height: logo * 0.64)
+        Ellipse().stroke(.white, lineWidth: 1.1)
+          .frame(width: logo * 1.09, height: logo * 0.36).rotationEffect(.degrees(-39))
+      }.frame(width: logo, height: logo)
+      if expanded {
+        Text("Orbit").font(.system(size: 12.5, weight: .semibold))
+        Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold))
+      }
+    }.foregroundStyle(.white).fixedSize()
+      .frame(width: expanded ? 87 : 39, height: height)
+      .background(Color(white: 0.145), in: Capsule())
+      .overlay(alignment: .topTrailing) {
+        if waiting {
+          ProgressView().controlSize(.mini).background(.black, in: Circle())
+            .accessibilityLabel("Checking for updates")
+        } else if available {
+          Circle().fill(peach).frame(width: 7, height: 7)
+            .overlay(Circle().stroke(Color(white: 0.145), lineWidth: 1.25))
+            .padding(.trailing, 4).padding(.top, height < 25 ? -1 : 1)
+        }
+      }
+      .scaleEffect(x: min(1, (wing - 10) / (expanded ? 87 : 39)), y: 1)
+      .frame(width: wing, height: barHeight)
+      .contentShape(Rectangle())
+  }
+}
+
 struct IslandView: View {
   @ObservedObject private var updates = OrbitUpdates.shared
   @ObservedObject var state: OrbitState
@@ -134,6 +175,32 @@ struct IslandView: View {
 
   private var compactWidth: CGFloat { state.notchWidth + 2 * NotchGeometry.wing }
 
+  private var wing: CGFloat {
+    state.panelMounted
+      ? NotchGeometry.menuWing(cutout: state.notchWidth, panelWidth: state.panelSize.width)
+      : NotchGeometry.wing
+  }
+
+  private var menuMark: some View {
+    OrbitMenuMark(expanded: state.panelMounted, available: state.updateAvailable,
+                  waiting: updates.waitingForCheck, barHeight: state.barHeight, wing: wing)
+  }
+
+  private var updateStrip: some View {
+    Button { updates.checkNow() } label: {
+      HStack {
+        Text(updates.onQuit ? "Orbit will update when you quit" : "Orbit update available")
+        Spacer()
+        Text(updates.waitingForCheck ? "Checking…" : "Review").fontWeight(.semibold)
+      }
+      .font(.system(size: 12, weight: .medium))
+      .foregroundStyle(peach).padding(.horizontal, 13).frame(height: NotchGeometry.updateRow - 12)
+      .background(peach.opacity(0.18), in: Capsule()).contentShape(Capsule())
+    }.buttonStyle(.plain).disabled(updates.waitingForCheck)
+      .accessibilityLabel("Review Orbit update " + (updates.ready ?? ""))
+      .help("Review the update before installing")
+  }
+
   private var header: some View {
     HStack(spacing: 0) {
       Group {
@@ -165,7 +232,7 @@ struct IslandView: View {
                   "Install automatically on quit",
                   isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic))
                 if !updates.automatic && updates.checks {
-                  Text("Show a download badge when an update is available")
+                  Text("A peach dot means an update is available")
                 }
               }
             }
@@ -177,33 +244,17 @@ struct IslandView: View {
             }
             Button("Quit Orbit", action: quit).keyboardShortcut("q")
           } label: {
-            Image(systemName: "circle.hexagongrid.circle").font(.system(size: 15))
-          }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            menuMark
+          }.menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain).fixedSize()
             .accessibilityLabel(
               updates.ready == nil ? "Orbit menu" : "Orbit menu, update available"
             )
             .help(updates.ready == nil ? "Orbit menu" : "Update available")
         } else {
-          Image(
-            systemName: state.awake != nil
-              ? "pills.fill" : (state.focusEnd != nil ? state.intervalSymbol : state.tab.symbol))
+          menuMark.accessibilityLabel(state.updateAvailable ? "Open Orbit, update available" : "Open Orbit")
         }
       }.scaleEffect(hoverScale)
-        .frame(width: NotchGeometry.wing - 4, height: state.barHeight)
-        .background(Circle().fill(peach.opacity(preview ? 0.18 : 0)).padding(2))
-        .overlay(alignment: .topTrailing) {
-          if updates.waitingForCheck {
-            ProgressView().controlSize(.mini).background(.black, in: Circle())
-              .allowsHitTesting(false).accessibilityLabel("Checking for updates")
-          } else if let version = updates.ready {
-            Image(systemName: "arrow.down.circle.fill")
-              .font(.system(size: 12, weight: .bold))
-              .symbolRenderingMode(.palette).foregroundStyle(.black, peach)
-              .background(.black, in: Circle()).padding(.top, 1)
-              .allowsHitTesting(false).accessibilityLabel("Update available, Orbit " + version)
-          }
-        }
-        .padding(.leading, 4)
+        .frame(width: wing, height: state.barHeight)
       Color.clear.frame(width: state.notchWidth, height: state.barHeight)
       Group {
         if state.panelMounted {
@@ -211,8 +262,10 @@ struct IslandView: View {
             if state.expanded { toggle() }
           } label: {
             Image(systemName: "chevron.up").font(.system(size: 10, weight: .bold))
-              .frame(width: 22, height: 18).background(.white.opacity(0.11), in: Capsule())
-              .frame(width: NotchGeometry.wing - 6, height: state.barHeight)
+              .foregroundStyle(.white)
+              .frame(width: 34, height: min(23, state.barHeight - 3)).background(.white.opacity(0.14), in: Capsule())
+              .padding(.trailing, 6)
+              .frame(width: wing, height: state.barHeight, alignment: .trailing)
               .contentShape(Rectangle())
           }.orbitHover().accessibilityLabel("Collapse Orbit")
         } else if let awake = state.awake {
@@ -227,9 +280,8 @@ struct IslandView: View {
         }
       }.lineLimit(1).minimumScaleFactor(0.66).monospacedDigit()
         .scaleEffect(hoverScale)
-        .frame(width: NotchGeometry.wing - 6, height: state.barHeight)
+        .frame(width: wing, height: state.barHeight)
         .background(Circle().fill(peach.opacity(preview ? 0.18 : 0)).padding(2))
-        .padding(.trailing, 6)
     }.font(.system(size: 13, weight: .medium)).foregroundStyle(peach)
       .animation(
         reduceMotion || state.panelMounted ? nil : .easeOut(duration: 0.13), value: preview
@@ -249,10 +301,11 @@ struct IslandView: View {
       header
       if state.panelMounted {
         VStack(spacing: 12) {
-          pages
           QuickActionBar(state: state)
+          pages
+          if state.updateAvailable { updateStrip }
         }.padding(.horizontal, 19).padding(.top, 9).padding(.bottom, 17)
-          .frame(width: state.bodyWidth, height: state.bodyHeight)
+          .frame(width: state.bodyWidth, height: state.contentHeight)
           .offset(y: revealed ? 0 : -16)
           .opacity(revealed ? 1 : 0)
           .animation(

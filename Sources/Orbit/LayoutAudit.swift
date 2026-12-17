@@ -38,7 +38,7 @@
       let rect = v.bounds
       if v === view {
         let expected = NSSize(
-          width: state.expanded ? state.panelSize.width : state.notchWidth + 64,
+          width: state.expanded ? state.panelSize.width : state.notchWidth + 2 * NotchGeometry.wing,
           height: state.barHeight + (state.expanded ? state.panelSize.height : 0))
         precondition(
           abs(rect.width - expected.width) < 1 && abs(rect.height - expected.height) < 1,
@@ -46,13 +46,45 @@
       }
       let rep = v.bitmapImageRepForCachingDisplay(in: rect)!
       v.cacheDisplay(in: rect, to: rep)
+      if ["idle-current", "idle-update", "expanded-current", "expanded-update"].contains(label) {
+        // macOS can replace a custom Menu label with a stock title. Check the actual pixels.
+        let scale = CGFloat(rep.pixelsWide) / rect.width
+        let edge = (rect.width - state.notchWidth) / 2
+        func hasPeach(_ x: CGFloat, _ y: CGFloat) -> Bool {
+          guard let c = rep.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB)
+          else { return false }
+          return c.redComponent > 0.89 && c.greenComponent > 0.56 && c.blueComponent < 0.78
+        }
+        precondition(hasPeach(edge - 12.5, 7) == state.updateAvailable, "Badge: " + label)
+        let planetX = edge - (state.expanded ? 74 : 24.5)
+        precondition((-4...4).contains { hasPeach(planetX + CGFloat($0), 16) }, "Planet: " + label)
+      }
       try! rep.representation(using: .png, properties: [:])!.write(
         to: directory.appendingPathComponent(label + ".png"))
       captures += 1
     }
     state.notchWidth = 185
+    for available in [false, true] {
+      state.updateAvailable = available
+      capture(available ? "idle-update" : "idle-current")
+    }
     state.expanded = true
     settle(0.32)
+    state.tab = .focus
+    capture("expanded-update")
+    for (gap, bar) in [(140, 22), (185, 32), (220, 38)] {
+      state.notchWidth = CGFloat(gap)
+      state.barHeight = CGFloat(bar)
+      for tab in Tab.allCases {
+        state.tab = tab
+        capture("update-\(gap)-" + tab.rawValue)
+      }
+    }
+    state.notchWidth = 185
+    state.barHeight = 32
+    state.updateAvailable = false
+    state.tab = .focus
+    capture("expanded-current")
     for large in [false, true] {
       let prefix = large ? "large-" : "base-"
       state.width = large ? 760 : 404
@@ -248,6 +280,9 @@
     for tab in Tab.allCases {
       state.tab = tab
       capture("small-" + tab.rawValue)
+      state.updateAvailable = true
+      capture("small-update-" + tab.rawValue)
+      state.updateAvailable = false
     }
     let drawer = NSHostingView(rootView: DrawerView(model: model, quit: {}))
     model.editing = true

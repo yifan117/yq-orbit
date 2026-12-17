@@ -213,9 +213,11 @@ func timeString(_ seconds: Int) -> String {
   @Published var panelLimit = CGSize(width: 760, height: 540)
   var bodyWidth: CGFloat { max(tab == .tools ? 540 : (tab == .audio ? 480 : 404), min(width, panelLimit.width)) }
   var bodyHeight: CGFloat { max(tab == .tools ? 376 : (tab == .audio ? 340 : 215), min(height, panelLimit.height)) }
-  var panelScale: CGFloat { min(1, panelLimit.width / bodyWidth, panelLimit.height / bodyHeight) }
+  @Published var updateAvailable = false
+  var contentHeight: CGFloat { bodyHeight + (updateAvailable ? NotchGeometry.updateRow : 0) }
+  var panelScale: CGFloat { min(1, panelLimit.width / bodyWidth, panelLimit.height / contentHeight) }
   var panelSize: CGSize {
-    CGSize(width: ceil(bodyWidth * panelScale), height: ceil(bodyHeight * panelScale))
+    CGSize(width: ceil(bodyWidth * panelScale), height: ceil(contentHeight * panelScale))
   }
   var openPalette: () -> Void = {}
   var detach: (Tab) -> Void = { _ in }

@@ -1,7 +1,13 @@
 import AppKit
 
 struct NotchGeometry {
-  static let wing: CGFloat = 32
+  static let wing: CGFloat = 49
+  static let updateRow: CGFloat = 45
+
+  static func menuWing(cutout: CGFloat, panelWidth: CGFloat) -> CGFloat {
+    // The logo and its label must stay outside the camera, even on a scaled display.
+    min(97, max(wing, floor((panelWidth - cutout) / 2) - 4))
+  }
   static let bodyWidth: CGFloat = 404
   static let bodyHeight: CGFloat = 215
 

@@ -188,7 +188,7 @@
 
     private func exerciseFocusControls() async {
       func click(_ x: CGFloat, _ y: CGFloat) async {
-        await clickPanel(notch, x: x, fromTop: state.barHeight + y)
+        await clickPanel(notch, x: x, fromTop: state.barHeight + 51 + y)
       }
       await click(343, 85) // custom
       await click(264, 85) // plus
@@ -217,7 +217,7 @@
     private func exerciseSharedControls() async {
       func settle() async { try? await Task.sleep(for: .milliseconds(360)) }
       func click(_ x: CGFloat, _ y: CGFloat) async {
-        await clickPanel(notch, x: x, fromTop: state.barHeight + y)
+        await clickPanel(notch, x: x, fromTop: state.barHeight + 51 + y)
       }
       state.width = 760
       state.height = 540
@@ -277,11 +277,11 @@
         case .math: precondition(bench.pad.answers.last?.text == "5.5")
         case .cleanup:
           precondition(bench.cleanup.input == inputs[0])
-          await clickPanel(notch, x: 385, fromTop: state.barHeight + 301)
+          await clickPanel(notch, x: 385, fromTop: state.barHeight + 51 + 301)
           precondition(bench.cleanup.input == "a\nb", "Use result did not apply the cleaned text")
         case .developer: precondition(bench.developer.input == inputs[0])
         case .compare:
-          await clickPanel(notch, x: 490, fromTop: state.barHeight + 301)
+          await clickPanel(notch, x: 490, fromTop: state.barHeight + 51 + 301)
           await settle()
           precondition(bench.comparison.result?.added == 1 && bench.comparison.result?.removed == 1)
         default: break
@@ -289,7 +289,7 @@
       }
       state.tool = .world
       await settle()
-      await clickPanel(notch, x: 275, fromTop: state.barHeight + 83)
+      await clickPanel(notch, x: 275, fromTop: state.barHeight + 51 + 83)
       precondition(bench.planner.instant != nil, "World time slider did not update")
       state.tool = .math
       await settle()
@@ -322,6 +322,21 @@
       await settle()
       checkAttachment()
       precondition(notch.frame.height == state.barHeight + NotchGeometry.bodyHeight)
+      let initial = notch.frame
+      let updates = OrbitUpdates.shared
+      var reviews = 0
+      updates.reviewProbe = { reviews += 1 }
+      updates.previewOffer("0.2.6 (build 30)")
+      await settle()
+      precondition(state.updateAvailable && notch.frame.maxY == initial.maxY)
+      precondition(notch.frame.height == initial.height + NotchGeometry.updateRow)
+      await clickPanel(notch, x: notch.frame.width - 55, fromTop: notch.frame.height - 33)
+      precondition(reviews == 1, "The review strip didn't reach the updater")
+      updates.standardUserDriverWillFinishUpdateSession()
+      updates.reviewProbe = nil
+      await settle()
+      precondition(!state.updateAvailable && notch.frame == initial)
+      print("Live offer, review click and panel restoration passed")
       for tab in [Tab.music, .focus, .awake] {
         state.select(tab, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         await settle()

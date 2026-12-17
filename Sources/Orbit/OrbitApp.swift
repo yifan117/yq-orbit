@@ -173,6 +173,11 @@ final class OrbitPanel: NSPanel {
     }
     state.$panelMounted.removeDuplicates().sink { [weak self] _ in self?.scheduleLayout() }.store(
       in: &subscriptions)
+    OrbitUpdates.shared.$ready.map { $0 != nil }.removeDuplicates().sink { [weak self] available in
+      guard let self, self.state.updateAvailable != available else { return }
+      self.state.updateAvailable = available
+      self.scheduleLayout()
+    }.store(in: &subscriptions)
     shortcuts.objectWillChange.sink { [weak self] in self?.scheduleLayout() }.store(
       in: &subscriptions)
     let workspace = NSWorkspace.shared.notificationCenter

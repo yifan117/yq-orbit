@@ -5,6 +5,42 @@ import Testing
 @testable import Orbit
 
 @MainActor struct UpdateTests {
+  @Test func reviewStripFitsWithoutChangingStoredSize() {
+    let state = OrbitState()
+    for limit in [CGSize(width: 496, height: 342), CGSize(width: 1500, height: 900)] {
+      state.panelLimit = limit
+      for (width, height) in [(404, 215), (760, 540)] {
+        state.width = CGFloat(width)
+        state.height = CGFloat(height)
+        for tab in Tab.allCases {
+          state.tab = tab
+          let before = state.panelSize
+          let page = state.bodyHeight
+          state.updateAvailable = true
+          #expect(state.bodyHeight == page)
+          #expect(state.contentHeight == page + 45)
+          #expect(state.panelSize.height <= limit.height)
+          #expect(state.panelSize.width <= limit.width)
+          #expect(state.width == CGFloat(width) && state.height == CGFloat(height))
+          if limit.height > 600 { #expect(state.panelSize.height == before.height + 45) }
+          state.updateAvailable = false
+          #expect(state.panelSize == before)
+        }
+      }
+    }
+  }
+
+  @Test func menuKeepsCameraClearAndFitsHeader() {
+    for gap: CGFloat in [140, 185, 210, 220] {
+      for panel: CGFloat in [404, 480, 540, 760] {
+        let wing = NotchGeometry.menuWing(cutout: gap, panelWidth: panel)
+        #expect(wing * 2 + gap <= panel)
+        #expect(wing >= 87)
+      }
+    }
+    #expect(NotchGeometry.wing >= 39 + 10)
+  }
+
   @Test func downloadTicketIsNeverSentToTheFeedOrAnotherHost() {
     let digest = String(repeating: "a", count: 64)
     let ticket = digest + ".1797222000." + digest

@@ -28,6 +28,11 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
   @Published private(set) var waitingForCheck = false
   private var started = false
 
+  #if DEBUG
+    var reviewProbe: (() -> Void)?
+    func previewOffer(_ version: String?) { ready = version }
+  #endif
+
   // Sparkle accepts an extra launch check only immediately after startup.
   // Opening Tools, signing in or revisiting the menu must not start another one.
   func checkAtLaunch(_ updater: UpdateChecking) {
@@ -57,6 +62,9 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
   }
 
   func checkNow() {
+    #if DEBUG
+      if let reviewProbe { reviewProbe(); return }
+    #endif
     guard let updater = controller?.updater, !waitingForCheck else { return }
     // Let the SwiftUI menu close before requesting keyboard focus. Orbit is an
     // accessory app, so clicking its nonactivating panel need not activate it.

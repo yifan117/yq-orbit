@@ -36,7 +36,8 @@
       }
       for tab in Tab.allCases {
         state.tab = tab
-        let compact = NSSize(width: state.notchWidth + 64, height: state.barHeight)
+        state.updateAvailable = large
+        let compact = NSSize(width: state.notchWidth + 2 * NotchGeometry.wing, height: state.barHeight)
         panel.setContentSize(compact)
         state.hovering = true
         frame()
