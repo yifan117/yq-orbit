@@ -1,0 +1,66 @@
+name: Update Homebrew
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      verify_current:
+        description: Verify the current public release and tap write access without changing its version
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: orbit-homebrew-release
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+    working-directory: homebrew-tap
+jobs:
+  homebrew:
+    if: github.repository == 'yifan117/yq-orbit'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out publisher tap with repository-scoped deploy key
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: yifan117/homebrew-tap
+          ref: main
+          path: homebrew-tap
+          ssh-key: ${{ secrets.ORBIT_HOMEBREW_DEPLOY_KEY }}
+      - name: Test release selection and integrity guards
+        run: python3 -m unittest discover -s tests -v
+      - name: Discover published release
+        id: release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERIFY_CURRENT: ${{ inputs.verify_current || false }}
+        run: |
+          args=()
+          if [[ "$VERIFY_CURRENT" == "true" ]]; then args+=(--verify-current); fi
+          python3 scripts/sync_release.py check "${args[@]}"
+      - name: Validate candidate installation and Apple approvals
+        if: steps.release.outputs.verify == 'true'
+        env:
+          ORBIT_VERSION: ${{ steps.release.outputs.version }}
+          ORBIT_SHA256: ${{ steps.release.outputs.sha256 }}
+        run: |
+          python3 scripts/sync_release.py apply --version "$ORBIT_VERSION" --sha256 "$ORBIT_SHA256"
+          bash scripts/verify_cask.sh "$ORBIT_VERSION"
+      - name: Publish verified Homebrew update
+        if: steps.release.outputs.verify == 'true'
+        env:
+          ORBIT_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          git push --dry-run origin HEAD:main
+          if git diff --quiet -- Casks/orbit.rb; then
+            echo 'Already current; installation, signing and tap write access verified.'
+            exit 0
+          fi
+          git config user.name 'Yifan'
+          git config user.email '100739814+yifan117@users.noreply.github.com'
+          git add Casks/orbit.rb
+          git commit -m "Update Orbit cask to ${ORBIT_VERSION}"
+          git push origin HEAD:main
