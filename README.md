@@ -15,6 +15,16 @@ No purchase or account is required to run Orbit. Everyone receives the same feat
 
 If Orbit saves you time, you can support development with US$5 once or US$5 per month. Monthly contributions renew until cancelled. Supporters get priority support, and I give their feature suggestions extra consideration when planning updates. All app features and updates stay free for everyone. Manage or cancel future renewals online at https://getorbitmac.com/support/manage/. Business sponsorship is separate and agreed before payment.
 
+## Install
+
+Download and unzip the [signed, notarised app](https://getorbitmac.com/api/free-download), then drag Orbit.app to Applications. Or install the same app through the publisher Homebrew tap:
+
+```sh
+brew install --cask yifan117/tap/orbit
+```
+
+See [all installation options](https://getorbitmac.com/#install) and the [tap README](https://github.com/yifan117/homebrew-tap) for updates, uninstalling and existing manual installations. This is a publisher tap, separate from Homebrew’s central cask repository.
+
 ## Build on a Mac
 
 Install Xcode Command Line Tools and use Swift 5.10 or newer.
