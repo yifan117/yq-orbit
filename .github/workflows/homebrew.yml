@@ -19,6 +19,7 @@ defaults:
     working-directory: homebrew-tap
 jobs:
   homebrew:
+    if: github.repository == 'yifan117/yq-orbit'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
