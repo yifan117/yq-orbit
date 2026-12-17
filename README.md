@@ -11,7 +11,7 @@ Free, open-source tools for your Mac’s notch. Control music, hold files betwee
 
 ## Free for everyone
 
-No purchase or account is required to run Orbit. Everyone receives the same features and updates. Accounts are optional for suggestions. Earlier paid purchases and receipts remain available through the website. Questions about those purchases can be sent to support@getorbitmac.com.
+No purchase or account is required to run Orbit. Everyone receives the same features and updates. Accounts are optional for suggestions.
 
 If Orbit saves you time, you can support development with US$5 once or US$5 per month. Monthly contributions renew until cancelled. Supporting does not buy exclusive features or priority support. Business sponsorship is separate and agreed before payment.
 
