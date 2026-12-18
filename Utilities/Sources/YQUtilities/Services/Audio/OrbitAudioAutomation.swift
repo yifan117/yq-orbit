@@ -1,6 +1,29 @@
 import AppIntents
 import Foundation
 
+// Shortcuts can launch Utilities before the first Core Audio snapshot arrives.
+@MainActor private func waitForAudio(_ condition: () -> Bool) async throws -> Bool {
+    for _ in 0..<40 {
+        try Task.checkCancellation()
+        guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
+        if condition() { return true }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    try Task.checkCancellation()
+    guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
+    return condition()
+}
+
+@MainActor private func loadAudioDevices(input: Bool) async throws {
+    _ = try await waitForAudio {
+        input ? !AudioInputDeviceManager.shared.inputDevices.isEmpty : !AppVolumeMixer.shared.outputDevices.isEmpty
+    }
+}
+
+private func audioName(_ name: String) -> String {
+    name.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 @available(macOS 14.0, *)
 enum OrbitAudioVolumeOperation: String, AppEnum {
     case set, increase, decrease
@@ -25,7 +48,9 @@ struct OrbitSetAudioVolumeIntent: AppIntent {
     @MainActor func perform() async throws -> some IntentResult {
         guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
         let center = OrbitAudioControlCenter.shared;center.start()
-        guard percent.isFinite,percent >= 0,percent <= 200,let current = center.reading(source).volume else { throw OrbitAudioControlError.invalid }
+        guard percent.isFinite, (0...200).contains(percent) else { throw OrbitAudioControlError.invalid }
+        guard center.sources.contains(where: { $0.id == source }),
+              let current = center.reading(source).volume, current.isFinite else { throw OrbitAudioControlError.unavailable }
         let value = operation == .set ? percent/100 : current+(operation == .increase ? percent/100 : -percent/100)
         try center.setVolume(min(max(value,0),source.hasPrefix("app:") ? 2 : 1),source: source)
         return .result()
@@ -67,7 +92,11 @@ struct OrbitGetAudioDevicesIntent: AppIntent {
     @Parameter(title: "Role",default: .output) var role: OrbitAudioDeviceRole
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<[String]> {
         guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
-        let values = role == .input ? AudioInputDeviceManager.shared.inputDevices.map(\.uid) : AppVolumeMixer.shared.outputDevices.map(\.uid)
+        try await loadAudioDevices(input: role == .input)
+        let values = role == .input ? AudioInputDeviceManager.shared.inputDevices.map(\.uid)
+            : AppVolumeMixer.shared.outputDevices.filter {
+                role == .sounds ? $0.canBeDefaultSystemOutput : $0.canBeDefaultOutput
+            }.map(\.uid)
         return .result(value: values)
     }
 }
@@ -79,9 +108,16 @@ struct OrbitSetAudioDeviceIntent: AppIntent {
     @Parameter(title: "Device UID") var uid: String
     @MainActor func perform() async throws -> some IntentResult {
         guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
+        try await loadAudioDevices(input: role == .input)
         if role == .input {
-            guard AudioInputDeviceManager.shared.inputDevices.contains(where: { $0.uid == uid }) else { throw OrbitAudioControlError.unavailable }
-            AudioInputDeviceManager.shared.setCurrentInputDeviceUID(uid)
+            let input = AudioInputDeviceManager.shared
+            guard input.inputDevices.contains(where: { $0.uid == uid }) else { throw OrbitAudioControlError.unavailable }
+            if input.currentInputDeviceUID != uid {
+                input.setCurrentInputDeviceUID(uid)
+                guard try await waitForAudio({ input.currentInputDeviceUID == uid }) else {
+                    throw OrbitAudioControlError.refused
+                }
+            }
         } else {
             let mixer = AppVolumeMixer.shared
             guard mixer.outputDevices.contains(where: { $0.uid == uid }) else { throw OrbitAudioControlError.unavailable }
@@ -127,7 +163,7 @@ struct OrbitApplyAudioConfigurationIntent: AppIntent {
     @MainActor func perform() async throws -> some IntentResult {
         guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
         let center = OrbitAudioControlCenter.shared
-        let matches = center.configurations.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        let matches = center.configurations.filter { $0.name.caseInsensitiveCompare(audioName(name)) == .orderedSame }
         guard matches.count == 1,let config = matches.first else { throw OrbitAudioControlError.unavailable }
         try await center.applyConfigurationAndWait(config.id);return .result()
     }
@@ -202,7 +238,10 @@ struct OrbitGetAudioVolumeIntent: AppIntent {
     @Parameter(title: "Source",default: "output") var source: String
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<Double> {
         guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
-        guard let value = OrbitAudioControlCenter.shared.reading(source).volume else { throw OrbitAudioControlError.unavailable };return .result(value: value*100)
+        let center = OrbitAudioControlCenter.shared
+        guard center.sources.contains(where: { $0.id == source }),
+              let value = center.reading(source).volume, value.isFinite else { throw OrbitAudioControlError.unavailable }
+        return .result(value: value * 100)
     }
 }
 @available(macOS 14.0, *)
@@ -212,7 +251,10 @@ struct OrbitGetAudioMeterIntent: AppIntent {
     @Parameter(title: "Source",default: "output") var source: String
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<Double> {
         guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
-        guard let value = OrbitAudioControlCenter.shared.meterLevel(source),value.isFinite else { throw OrbitAudioControlError.unavailable };return .result(value: Double(value))
+        let center = OrbitAudioControlCenter.shared
+        guard center.sources.contains(where: { $0.id == source }),
+              let value = center.meterLevel(source), value.isFinite else { throw OrbitAudioControlError.unavailable }
+        return .result(value: Double(min(max(value, 0), 1)))
     }
 }
 @available(macOS 14.0, *)
@@ -221,7 +263,8 @@ struct OrbitGetCurrentAudioDeviceIntent: AppIntent {
     @Parameter(title: "Role",default: .output) var role: OrbitAudioDeviceRole
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> {
         guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
-        let uid = role == .input ? AudioInputDeviceManager.shared.effectiveInputDeviceUID : (role == .output ? AppVolumeMixer.shared.currentOutputDeviceUID : AppVolumeMixer.shared.currentSystemSoundOutputDeviceUID)
+        try await loadAudioDevices(input: role == .input)
+        let uid = role == .input ? AudioInputDeviceManager.shared.currentInputDeviceUID : (role == .output ? AppVolumeMixer.shared.currentOutputDeviceUID : AppVolumeMixer.shared.currentSystemSoundOutputDeviceUID)
         guard let uid else { throw OrbitAudioControlError.unavailable };return .result(value: uid)
     }
 }
@@ -239,7 +282,13 @@ struct OrbitSaveAudioConfigurationIntent: AppIntent {
     @Parameter(title: "Name") var name: String
     @MainActor func perform() async throws -> some IntentResult {
         guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
-        try OrbitAudioControlCenter.shared.saveConfiguration(name:name);return .result()
+        let center = OrbitAudioControlCenter.shared
+        let clean = audioName(name)
+        guard !clean.isEmpty, clean.count <= 80,
+              !center.configurations.contains(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame })
+        else { throw OrbitAudioControlError.invalid }
+        try center.saveConfiguration(name: clean)
+        return .result()
     }
 }
 @available(macOS 14.0, *)
@@ -251,7 +300,9 @@ struct OrbitSetAudioPinIntent: AppIntent {
     @MainActor func perform() async throws -> some IntentResult {
         guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
         let center = OrbitAudioControlCenter.shared;center.start()
-        guard center.sources.contains(where: { $0.id == source }),!pinned || center.pins.contains(source) || center.pins.count < 12 else { throw OrbitAudioControlError.invalid }
+        guard pinned ? (center.sources.contains { $0.id == source } && (center.pins.contains(source) || center.pins.count < 12))
+                     : (center.pins.contains(source) || center.sources.contains { $0.id == source })
+        else { throw OrbitAudioControlError.invalid }
         center.setPinned(source,pinned);return .result()
     }
 }
@@ -299,7 +350,7 @@ struct OrbitSetAudioGroupMemberIntent: AppIntent {
     @Parameter(title: "Muted",default: false) var muted: Bool
     @MainActor func perform() async throws -> some IntentResult {
         guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
-        let manager = OrbitAudioGroupManager.shared,matches = manager.groups.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        let manager = OrbitAudioGroupManager.shared,matches = manager.groups.filter { $0.name.caseInsensitiveCompare(audioName(name)) == .orderedSame }
         guard percent.isFinite,(0...100).contains(percent),matches.count == 1,var group = matches.first,let index = group.members.firstIndex(where: { $0.uid == uid }) else { throw OrbitAudioControlError.invalid }
         group.members[index].level = percent/100;group.members[index].muted = muted;manager.update(group);return .result()
     }
@@ -311,13 +362,23 @@ struct OrbitSelectAudioGroupIntent: AppIntent {
     @Parameter(title: "Group name") var name: String
     @MainActor func perform() async throws -> some IntentResult {
         guard AppFeature.mixer.isAvailable else { throw OrbitAudioControlError.disabled }
-        let manager = OrbitAudioGroupManager.shared,matches = manager.groups.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        let manager = OrbitAudioGroupManager.shared,matches = manager.groups.filter { $0.name.caseInsensitiveCompare(audioName(name)) == .orderedSame }
         guard matches.count == 1,let group = matches.first,group.members.count >= 2 else { throw OrbitAudioControlError.unavailable }
-        manager.setEnabled(true)
+        try Task.checkCancellation()
+        let wasRunning = manager.running
+        var selected = false
+        if !wasRunning { manager.setEnabled(true) }
+        defer {
+            if !wasRunning && !selected { manager.setEnabled(false) }
+        }
         for _ in 0..<80 {
             try Task.checkCancellation()
+            guard AppFeature.mixer.isAvailable, manager.running,
+                  manager.groups.contains(where: { $0.id == group.id }) else { throw OrbitAudioControlError.unavailable }
             if AppVolumeMixer.shared.outputDevices.contains(where: { $0.uid == group.uid }) {
-                guard AppVolumeMixer.shared.setUniversalOutputDeviceUID(group.uid) else { throw OrbitAudioControlError.refused };return .result()
+                guard AppVolumeMixer.shared.setUniversalOutputDeviceUID(group.uid) else { throw OrbitAudioControlError.refused }
+                selected = true
+                return .result()
             }
             if manager.errors[group.id] != nil { throw OrbitAudioControlError.refused }
             try await Task.sleep(nanoseconds:50_000_000)

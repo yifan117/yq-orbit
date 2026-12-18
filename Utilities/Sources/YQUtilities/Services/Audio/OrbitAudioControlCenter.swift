@@ -337,7 +337,7 @@ import CoreAudio
         catch { self.error = error.localizedDescription }
     }
     func setPinned(_ source: String,_ pinned: Bool) {
-        guard sources.contains(where: { $0.id == source }) else { return }
+        guard !pinned || sources.contains(where: { $0.id == source }) else { return }
         if pinned { if !pins.contains(source),pins.count < 12 { pins.append(source) } }
         else { pins.removeAll { $0 == source } }
         preferences.set(pins,forKey: "orbit.audio.pins");refreshPins();configureMeterTimer()
