@@ -1,0 +1,30 @@
+name: Verify audio Shortcuts
+on:
+  workflow_dispatch:
+  push:
+    branches: ['codex/**', main]
+    paths:
+      - '.github/workflows/audio-actions.yml'
+      - 'Utilities/Sources/YQUtilities/Services/Audio/OrbitAudioAutomation.swift'
+      - 'Utilities/Tools/audio*'
+      - 'Utilities/Tests/AudioActions*'
+permissions:
+  contents: read
+jobs:
+  shortcuts:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Extract and verify audio actions with Xcode
+        run: |
+          xcodebuild -version
+          Utilities/Tools/audio-intents.zsh "$RUNNER_TEMP/shortcuts"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: orbit-audio-metadata
+          path: ${{ runner.temp }}/shortcuts
+          if-no-files-found: error
+          retention-days: 7
