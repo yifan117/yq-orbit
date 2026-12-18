@@ -746,7 +746,7 @@ extension Strings {
         obStatusRecheck: "Skontrolovať znova",
         obStepDoneTitle: "Hotovo!",
         obStepDoneBody: "Orbit Utilities sa už stará o váš Mac.",
-        obDoneHint: "Hľadajte čiernu dieru v lište s ponukami, vpravo hore na obrazovke.",
+        obDoneHint: "V nastaveniach Orbit Utilities vyhľadajte nástroj stlačením ⌘K.",
         obWhatsNewTitle: "Novinky v tejto verzii",
         obWhatsNewFallback: "Táto aktualizácia obsahuje najnovšie opravy a vylepšenia.",
         obLanguageUpdateTitle: "Teraz aj vo vašom jazyku",

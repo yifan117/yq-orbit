@@ -830,6 +830,11 @@ struct AboutSettings: View {
         .formStyle(.grouped)
     }
 
+    @ViewBuilder private var reviewButtons: some View {
+        Button(l10n.s.reviewIntro) { appDelegate()?.showOnboarding() }
+        Button(l10n.s.reviewHighlights) { appDelegate()?.showUpdateHighlights(isReview: true) }
+    }
+
     private var aboutContent: some View {
         VStack(spacing: 14) {
             UtilityLogo().frame(width: 76, height: 76)
@@ -862,12 +867,11 @@ struct AboutSettings: View {
                 .font(.system(size: 12))
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
-            HStack(spacing: 12) {
-                Button(l10n.s.reviewIntro) {
-                    appDelegate()?.showOnboarding()
-                }
-                Link(l10n.s.viewOnGitHub, destination: AppInfo.repositoryURL)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { reviewButtons }.fixedSize()
+                VStack(spacing: 10) { reviewButtons }
             }
+            Link(l10n.s.viewOnGitHub, destination: AppInfo.repositoryURL)
             Text(AppInfo.copyright)
                 .font(.caption2)
                 .foregroundStyle(.tertiary)

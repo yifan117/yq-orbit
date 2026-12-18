@@ -2502,6 +2502,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             return
         }
         let host = NSHostingController(rootView: UpdateHighlightsView(
+            onSelect: { [weak self] destination in
+                self?.updateHighlightsWindow?.close()
+                switch destination {
+                case .mine: UtilityNavigation.shared.open(.mine)
+                case .tasks: UtilityNavigation.shared.open(.tasks)
+                case .find: UtilityNavigation.shared.open(.find)
+                case .orbit: SettingsRouter.shared.request(FeatureSettingsDestination(.notch))
+                }
+                self?.openSettingsWindow()
+            },
             onFinish: { [weak self] in self?.updateHighlightsWindow?.close() }
         ))
         host.sizingOptions = .preferredContentSize

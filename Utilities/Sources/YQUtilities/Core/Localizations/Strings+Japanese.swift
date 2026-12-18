@@ -746,7 +746,7 @@ extension Strings {
         obStatusRecheck: "もう一度確認",
         obStepDoneTitle: "準備完了！",
         obStepDoneBody: "Orbit Utilities はすでにあなたの Mac を見守っています。",
-        obDoneHint: "画面右上のメニューバーで、ブラックホールを探してください。",
+        obDoneHint: "Orbit Utilities の設定で ⌘K を押すとツールを検索できます。",
         obWhatsNewTitle: "このバージョンの新機能",
         obWhatsNewFallback: "このアップデートには最新の修正と改善が含まれています。",
         obLanguageUpdateTitle: "あなたの言語に対応",

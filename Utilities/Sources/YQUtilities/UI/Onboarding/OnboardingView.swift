@@ -148,7 +148,7 @@ private struct WelcomeStep: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 7) {
-                UtilityLogo().frame(width: 310, height: 115)
+                UtilityLogo().frame(width: 115, height: 115)
                 Text(AppInfo.name).font(.system(size: 28, weight: .bold, design: .rounded))
                 Text(l10n.s.obStepWelcomeBody).font(.body).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center).padding(.horizontal, 36)

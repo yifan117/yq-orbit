@@ -747,7 +747,7 @@ extension Strings {
         obStatusRecheck: "重新檢查",
         obStepDoneTitle: "全部就緒！",
         obStepDoneBody: "Orbit Utilities 已開始照顧你的 Mac。",
-        obDoneHint: "在選單列（螢幕右上角）尋找那個黑洞圖示。",
+        obDoneHint: "在 Orbit Utilities 設定中按 ⌘K 搜尋工具。",
         obWhatsNewTitle: "此版本的新功能",
         obWhatsNewFallback: "此更新包含最新修正與改進。",
         obLanguageUpdateTitle: "現在支援你的語言",

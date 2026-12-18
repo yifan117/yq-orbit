@@ -787,7 +787,7 @@ extension Strings {
         obStatusRecheck: "Torna a comprovar-ho",
         obStepDoneTitle: "Tot a punt!",
         obStepDoneBody: "El Orbit Utilities ja té cura del Mac.",
-        obDoneHint: "Busca el forat negre a la barra de menús, a la part superior dreta de la pantalla.",
+        obDoneHint: "Prem ⌘K a la configuració d’Orbit Utilities per cercar una eina.",
         obWhatsNewTitle: "Novetats d’aquesta versió",
         obWhatsNewFallback: "Aquesta actualització inclou les darreres correccions i millores.",
         obLanguageUpdateTitle: "Ara en el teu idioma",

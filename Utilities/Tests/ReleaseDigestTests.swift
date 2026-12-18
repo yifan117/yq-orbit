@@ -27,7 +27,7 @@ enum ReleaseDigestTests {
             return
         }
         let listed = ReleaseNotes.allVersions(changelog: changelog)
-        suite.expect(listed == ["0.2.8-beta.18", "0.1.0-beta.1"], "Only Orbit releases appear in the companion changelog")
+        suite.expect(listed == ["0.2.10-beta.20.1", "0.2.10-beta.20", "0.2.8-beta.18", "0.1.0-beta.1"], "Only Orbit releases appear in the companion changelog")
         for version in ["Unreleased"] + listed.prefix(6) {
             for line in ReleaseNotes.rawNotes(for: version, changelog: changelog).components(separatedBy: .newlines)
             where line.hasPrefix("* ") || line.hasPrefix("+ ") || line.hasPrefix("#### ") {
