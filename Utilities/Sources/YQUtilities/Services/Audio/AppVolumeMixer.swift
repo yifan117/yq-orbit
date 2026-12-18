@@ -4010,7 +4010,7 @@ private final class TapGainEngine: GainEngine {
 
         let group = processing.signature.group
         var aggregate: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "YQUtilities Mixer",
+            kAudioAggregateDeviceNameKey: "Orbit Utilities Mixer",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceMainSubDeviceKey: outputDeviceUID,
@@ -4347,7 +4347,7 @@ private final class AirPlayGainEngine: GainEngine {
         let aggregate: [String: Any] = [
             // A fixed name, listed in MicMuteSupport.ownDeviceNames, so no
             // device list ever offers this private aggregate as an output.
-            kAudioAggregateDeviceNameKey: "YQUtilities AirPlay",
+            kAudioAggregateDeviceNameKey: "Orbit Utilities AirPlay",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceMainSubDeviceKey: clockDeviceUID,

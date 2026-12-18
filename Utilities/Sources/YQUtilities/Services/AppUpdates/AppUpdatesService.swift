@@ -901,7 +901,7 @@ final class AppUpdatesService: ObservableObject {
         bundleID == Bundle.main.bundleIdentifier || bundleID.hasPrefix("com.yqsoftware.utilities")
     }
 
-    private static let ownPackageTokens: Set<String> = ["yqutilities", "yqutilities@beta", "yqutilities-beta"]
+    private static let ownPackageTokens: Set<String> = ["orbit", "orbitutilities", "orbit-utilities", "yqutilities", "yqutilities@beta", "yqutilities-beta"]
 
     /// The package manager refreshes its own catalog on the way, which can sit
     /// on a slow network. A ceiling keeps a stalled command from leaving the

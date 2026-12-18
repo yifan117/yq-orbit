@@ -502,7 +502,7 @@ private struct MenuPanelHeader: View {
     var body: some View {
         HStack(spacing: 9) {
             UtilityPlanet().frame(width: 55, height: 34)
-            Text("YQ Utilities").font(.system(size: 15, weight: .semibold, design: .rounded))
+            Text(AppInfo.name).font(.system(size: 15, weight: .semibold, design: .rounded))
             Spacer(minLength: 0)
             Button {
                 UtilityNavigation.shared.open(.find)

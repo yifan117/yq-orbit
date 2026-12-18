@@ -6,7 +6,7 @@ import Foundation
 /// Static identity of the app, shared by UI, notifications and tooling.
 enum AppInfo {
     static let managedByOrbit = true
-    static let name = "YQ Utilities"
+    static let name = "Orbit Utilities"
     static let copyright = "© 2026 YQ Software Solutions; portions © 2026 Vorssaint"
     static let websiteURL = URL(string: "https://yqsoftwaresolutions.com")!
     static let repositoryURL = URL(string: "https://github.com/yifan117/yq-orbit")!
@@ -20,7 +20,7 @@ enum AppInfo {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
     }
 
-    /// True for the local "YQUtilities (Developer)" build (bundle id ends in `.dev`).
+    /// True for the local "Orbit Utilities (Developer)" build (bundle id ends in `.dev`).
     /// It is never published and never auto-updates; all work is tested here first.
     static var isDeveloperBuild: Bool {
         (Bundle.main.bundleIdentifier ?? "").hasSuffix(".dev")

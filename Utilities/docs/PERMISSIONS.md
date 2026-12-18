@@ -1,6 +1,6 @@
 # Permissions
 
-YQUtilities asks for a macOS permission only when a feature actually needs it, and every one of them is optional. Skip a permission and the feature that leans on it simply stays off or runs in a lighter mode, while the rest of the app carries on as normal. The first run walks you through each grant, and you can come back to it anytime from Settings under About.
+Orbit Utilities asks for a macOS permission only when a feature actually needs it, and every one of them is optional. Skip a permission and the feature that leans on it simply stays off or runs in a lighter mode, while the rest of the app carries on as normal. The first run walks you through each grant, and you can come back to it anytime from Settings under About.
 
 You can review or change every grant in System Settings, under Privacy and Security, and reset them whenever you like. The [troubleshooting guide](TROUBLESHOOTING.md) shows how.
 
@@ -40,7 +40,7 @@ You can review or change every grant in System Settings, under Privacy and Secur
   for you and for the optional side button trigger; opening apps, files and
   links with the keyboard shortcut alone needs nothing.
 
-**If you say no.** These features stay off. YQUtilities sees the moment you grant the permission and brings them to life with no relaunch.
+**If you say no.** These features stay off. Orbit Utilities sees the moment you grant the permission and brings them to life with no relaunch.
 
 **Optional.** Yes. macOS shows its prompt the first time a feature needs it, and you can also grant it later in System Settings, under Privacy and Security, Accessibility.
 
@@ -50,9 +50,9 @@ You can review or change every grant in System Settings, under Privacy and Secur
 
 **What uses it.** The window switcher and Dock Preview for live thumbnails and titles, screenshots and copy text from screen for the area you select, and the screen recorder for the area, window or display you choose.
 
-Recording Mac sound uses the macOS screen capture service even in audio-only mode. In that mode, YQUtilities saves no video. Recording just the microphone skips screen capture and input tracking.
+Recording Mac sound uses the macOS screen capture service even in audio-only mode. In that mode, Orbit Utilities saves no video. Recording just the microphone skips screen capture and input tracking.
 
-The color picker also uses this permission for YQUtilities's magnifier and keyboard controls. Arrow keys select a pixel; Return or keypad Enter copies its color and closes the picker. C copies without closing. Without this permission, the native macOS color picker remains available.
+The color picker also uses this permission for Orbit Utilities's magnifier and keyboard controls. Arrow keys select a pixel; Return or keypad Enter copies its color and closes the picker. C copies without closing. Without this permission, the native macOS color picker remains available.
 
 **If you say no.** The switcher falls back to app icons. Dock Preview, screenshots, copy text from screen and screen recording stay unavailable. With Microphone access, you can still record just the microphone. Select **Record the microphone**, turn off **Record the sound of the Mac** and click **Record audio**.
 
@@ -64,7 +64,7 @@ The color picker also uses this permission for YQUtilities's magnifier and keybo
 
 **What uses it.** The Volume Mixer, the optional live equalizer in Dynamic Island and the recorder when you select Mac sound. In Screen recording settings, choose Mac sound, the microphone or both, then click **Record audio** to record without video.
 
-If you select both sources for an audio-only recording and only one provides audio data, YQUtilities saves the available audio and warns you. If neither provides data, the recording fails.
+If you select both sources for an audio-only recording and only one provides audio data, Orbit Utilities saves the available audio and warns you. If neither provides data, the recording fails.
 
 **If you say no.** Apps keep using normal system audio. The mixer cannot adjust or route individual apps, and the island uses animated music bars. The recorder can use sound from the screen capture stream when available. Recording just the microphone needs no system audio access.
 
@@ -78,7 +78,7 @@ If you select both sources for an audio-only recording and only one provides aud
 
 **If you say no.** You can still record the screen without the microphone. To record just Mac sound, select **Record the sound of the Mac**, turn off **Record the microphone** and click **Record audio**.
 
-**Optional.** Yes. YQUtilities saves audio-only recordings to a file without opening the video editor or uploading the recording. You can share the saved file yourself. Temporary recording links are available only for videos.
+**Optional.** Yes. Orbit Utilities saves audio-only recordings to a file without opening the video editor or uploading the recording. You can share the saved file yourself. Temporary recording links are available only for videos.
 
 ## Camera
 
@@ -92,7 +92,7 @@ If you select both sources for an audio-only recording and only one provides aud
 
 ## Calendars
 
-The optional notch calendar asks for access when you press its permission button. macOS calls this full calendar access; YQUtilities uses it only to read appointments and never modifies them. If access is denied, the calendar shows a System Settings shortcut while the rest of the notch remains available. Event content stays on this Mac.
+The optional notch calendar asks for access when you press its permission button. macOS calls this full calendar access; Orbit Utilities uses it only to read appointments and never modifies them. If access is denied, the calendar shows a System Settings shortcut while the rest of the notch remains available. Event content stays on this Mac.
 
 ## Bluetooth
 
@@ -136,17 +136,17 @@ Download monitoring watches only the folder you choose in the system picker. Fol
 
 **If you say no.** The uninstaller still works and scans the places it can reach. It just might not surface files tucked away in protected folders, and the cleanup offer for trashed apps stays off.
 
-**Optional.** Yes. There is no pop up for Full Disk Access. You add YQUtilities in System Settings, under Privacy and Security, Full Disk Access, and YQUtilities opens that pane for you when the feature calls for it.
+**Optional.** Yes. There is no pop up for Full Disk Access. You add Orbit Utilities in System Settings, under Privacy and Security, Full Disk Access, and Orbit Utilities opens that pane for you when the feature calls for it.
 
 ## Administrator, one time and optional
 
-**Why it comes up.** Keeping the Mac awake with the lid shut relies on `pmset disablesleep`, which needs administrator rights. So it does not have to ask for your password every time you flip closed lid mode, YQUtilities can install a tightly scoped `sudoers` rule that allows only that single command.
+**Why it comes up.** Keeping the Mac awake with the lid shut relies on `pmset disablesleep`, which needs administrator rights. So it does not have to ask for your password every time you flip closed lid mode, Orbit Utilities can install a tightly scoped `sudoers` rule that allows only that single command.
 
 **What uses it.** Closed lid keep awake.
 
 **If you say no.** Closed lid mode still works. macOS just asks for your administrator password each time you turn it on or off.
 
-**Optional.** Yes, and it is a one time choice. The rule is limited to `pmset disablesleep` and nothing else, and it goes away on its own when you uninstall YQUtilities or reset things from Settings under Advanced.
+**Optional.** Yes, and it is a one time choice. The rule is limited to `pmset disablesleep` and nothing else, and it goes away on its own when you uninstall Orbit Utilities or reset things from Settings under Advanced.
 
 ## Automation
 
@@ -171,7 +171,7 @@ Download monitoring watches only the folder you choose in the system picker. Fol
 
 **If you say no.** Package updates keep working, but operations that change installed apps can be blocked. You can grant access later in System Settings, under Privacy and Security, App Management.
 
-**Optional.** Yes. macOS records the request when an update first tries to change an installed app, so YQUtilities cannot check the status beforehand.
+**Optional.** Yes. macOS records the request when an update first tries to change an installed app, so Orbit Utilities cannot check the status beforehand.
 
 ## Resetting permissions
 

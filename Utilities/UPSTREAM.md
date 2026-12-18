@@ -1,6 +1,6 @@
 # Upstream attribution
 
-This optional YQ Utilities companion is derived from [Vorssaint](https://github.com/vorssaint/vorssaint-utils), revision `72f0b57494a87af5ddb699ee44ff2af1a16697eb` retrieved 17 December 2026. Copyright (C) 2026 Vorssaint and contributors. Source is GPL-3.0-or-later; see LICENSE. The recording codec has its own preserved notices in Sources/RecorderGIFCodec/vendor/.
+This optional Orbit Utilities companion is derived from [Vorssaint](https://github.com/vorssaint/vorssaint-utils), revision `72f0b57494a87af5ddb699ee44ff2af1a16697eb` retrieved 17 December 2026. Copyright (C) 2026 Vorssaint and contributors. Source is GPL-3.0-or-later; see LICENSE. The recording codec has its own preserved notices in Sources/RecorderGIFCodec/vendor/.
 
 **Modified by YQ Software Solutions on 17 December 2026.** Source, resources and tooling in this variant use YQ namespaces; upstream copyright and third-party codec notices remain in place.
 

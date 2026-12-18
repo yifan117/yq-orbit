@@ -95,7 +95,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "Kill %@ and all its child processes?",
         killFailedTitle: "Couldn’t Kill Process",
         killFailedMessage: "The process may have already exited or require additional privileges.",
-        adminPromptFormat: "YQUtilities needs administrator access to end “%@”."
+        adminPromptFormat: "Orbit Utilities needs administrator access to end “%@”."
     )
 
     static let nl = KillProcessFeatureStrings(
@@ -128,7 +128,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "%@ en alle onderliggende processen beëindigen?",
         killFailedTitle: "Proces beëindigen mislukt",
         killFailedMessage: "Het proces is mogelijk al gestopt of vereist extra bevoegdheden.",
-        adminPromptFormat: "YQUtilities heeft beheerderstoegang nodig om ‘%@’ te beëindigen."
+        adminPromptFormat: "Orbit Utilities heeft beheerderstoegang nodig om ‘%@’ te beëindigen."
     )
 
     static let ptBR = KillProcessFeatureStrings(
@@ -161,7 +161,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "Encerrar %@ e todos os seus processos filhos?",
         killFailedTitle: "Não foi possível encerrar o processo",
         killFailedMessage: "O processo pode já ter saído ou exigir privilégios adicionais.",
-        adminPromptFormat: "O YQUtilities precisa de acesso de administrador para encerrar “%@”."
+        adminPromptFormat: "O Orbit Utilities precisa de acesso de administrador para encerrar “%@”."
     )
 
     static let tr = KillProcessFeatureStrings(
@@ -194,7 +194,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "%@ ve tüm alt işlemleri sonlandırılsın mı?",
         killFailedTitle: "İşlem Sonlandırılamadı",
         killFailedMessage: "İşlem zaten sona ermiş veya ek yetki gerektiriyor olabilir.",
-        adminPromptFormat: "YQUtilities’in “%@” işlemini sonlandırması için yönetici erişimi gerekiyor."
+        adminPromptFormat: "Orbit Utilities’in “%@” işlemini sonlandırması için yönetici erişimi gerekiyor."
     )
 
     static let ru = KillProcessFeatureStrings(
@@ -227,7 +227,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "Завершить %@ и все его дочерние процессы?",
         killFailedTitle: "Не удалось завершить процесс",
         killFailedMessage: "Процесс мог уже завершиться или требует дополнительных прав.",
-        adminPromptFormat: "YQUtilities нужны права администратора, чтобы завершить «%@»."
+        adminPromptFormat: "Orbit Utilities нужны права администратора, чтобы завершить «%@»."
     )
 
     static let es = KillProcessFeatureStrings(
@@ -260,7 +260,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "¿Finalizar %@ y todos sus procesos hijos?",
         killFailedTitle: "No se pudo finalizar el proceso",
         killFailedMessage: "El proceso puede haber terminado ya o requerir privilegios adicionales.",
-        adminPromptFormat: "YQUtilities necesita acceso de administrador para finalizar “%@”."
+        adminPromptFormat: "Orbit Utilities necesita acceso de administrador para finalizar “%@”."
     )
 
     static let ca = KillProcessFeatureStrings(
@@ -293,7 +293,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "Vols finalitzar %@ i tots els seus processos secundaris?",
         killFailedTitle: "No s’ha pogut finalitzar el procés",
         killFailedMessage: "És possible que el procés ja hagi acabat o que requereixi privilegis addicionals.",
-        adminPromptFormat: "El YQUtilities necessita accés d’administrador per finalitzar “%@”."
+        adminPromptFormat: "El Orbit Utilities necessita accés d’administrador per finalitzar “%@”."
     )
 
     static let sk = KillProcessFeatureStrings(
@@ -326,7 +326,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "Ukončiť %@ a všetky jeho podradené procesy?",
         killFailedTitle: "Proces sa nepodarilo ukončiť",
         killFailedMessage: "Proces už možno skončil alebo vyžaduje ďalšie oprávnenia.",
-        adminPromptFormat: "YQUtilities potrebuje prístup správcu na ukončenie „%@“."
+        adminPromptFormat: "Orbit Utilities potrebuje prístup správcu na ukončenie „%@“."
     )
 
     static let cs = KillProcessFeatureStrings(
@@ -359,7 +359,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "Ukončit %@ a všechny jeho podřízené procesy?",
         killFailedTitle: "Proces se nepodařilo ukončit",
         killFailedMessage: "Proces možná už skončil nebo vyžaduje další oprávnění.",
-        adminPromptFormat: "YQUtilities potřebuje přístup správce k ukončení „%@“."
+        adminPromptFormat: "Orbit Utilities potřebuje přístup správce k ukončení „%@“."
     )
 
     static let de = KillProcessFeatureStrings(
@@ -392,7 +392,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "%@ und alle untergeordneten Prozesse beenden?",
         killFailedTitle: "Prozess konnte nicht beendet werden",
         killFailedMessage: "Der Prozess wurde möglicherweise bereits beendet oder benötigt zusätzliche Rechte.",
-        adminPromptFormat: "YQUtilities benötigt Administratorrechte, um „%@“ zu beenden."
+        adminPromptFormat: "Orbit Utilities benötigt Administratorrechte, um „%@“ zu beenden."
     )
 
     static let fr = KillProcessFeatureStrings(
@@ -425,7 +425,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "Arrêter %@ et tous ses processus enfants\u{00A0}?",
         killFailedTitle: "Impossible d’arrêter le processus",
         killFailedMessage: "Le processus a peut-être déjà quitté ou nécessite des privilèges supplémentaires.",
-        adminPromptFormat: "YQUtilities a besoin d’un accès administrateur pour arrêter «\u{00A0}%@\u{00A0}»."
+        adminPromptFormat: "Orbit Utilities a besoin d’un accès administrateur pour arrêter «\u{00A0}%@\u{00A0}»."
     )
 
     static let it = KillProcessFeatureStrings(
@@ -458,7 +458,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "Terminare %@ e tutti i suoi processi figli?",
         killFailedTitle: "Impossibile terminare il processo",
         killFailedMessage: "Il processo potrebbe essere già uscito o richiedere privilegi aggiuntivi.",
-        adminPromptFormat: "YQUtilities richiede l’accesso da amministratore per terminare “%@”."
+        adminPromptFormat: "Orbit Utilities richiede l’accesso da amministratore per terminare “%@”."
     )
 
     static let ja = KillProcessFeatureStrings(
@@ -557,7 +557,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "要结束“%@”及其所有子进程吗？",
         killFailedTitle: "无法结束进程",
         killFailedMessage: "该进程可能已经退出，或需要额外的权限。",
-        adminPromptFormat: "YQUtilities 需要您的管理员密码才能结束“%@”。"
+        adminPromptFormat: "Orbit Utilities 需要您的管理员密码才能结束“%@”。"
     )
 
     static let zhTW = KillProcessFeatureStrings(
@@ -590,7 +590,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "要結束「%@」及其所有子處理程序嗎？",
         killFailedTitle: "無法結束處理程序",
         killFailedMessage: "該處理程序可能已經結束，或需要額外的權限。",
-        adminPromptFormat: "YQUtilities 需要管理員權限才能結束「%@」。"
+        adminPromptFormat: "Orbit Utilities 需要管理員權限才能結束「%@」。"
     )
 
     static let zhHK = KillProcessFeatureStrings(
@@ -623,7 +623,7 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "要結束「%@」及其所有子處理程序嗎？",
         killFailedTitle: "無法結束處理程序",
         killFailedMessage: "該處理程序可能已經結束，或需要額外的權限。",
-        adminPromptFormat: "YQUtilities 需要管理員權限才能結束「%@」。"
+        adminPromptFormat: "Orbit Utilities 需要管理員權限才能結束「%@」。"
     )
     static let uk = KillProcessFeatureStrings(
         pageTitle: "Завершити процес",
@@ -655,6 +655,6 @@ extension KillProcessFeatureStrings {
         confirmKillTreeFormat: "Завершити %@ та всі його дочірні процеси?",
         killFailedTitle: "Не вдалося завершити процес",
         killFailedMessage: "Процес, можливо, вже завершився або потребує додаткових привілеїв.",
-        adminPromptFormat: "YQUtilities потрібен адміністративний доступ для завершення «%@»."
+        adminPromptFormat: "Orbit Utilities потрібен адміністративний доступ для завершення «%@»."
     )
 }

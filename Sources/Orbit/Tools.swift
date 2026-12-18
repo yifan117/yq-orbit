@@ -27,7 +27,7 @@ enum Tool: String, CaseIterable, Identifiable {
   case alerts = "Alerts"
   case appearance = "Appearance"
   case suggestions = "Suggestions"
-  case utilities = "YQ Utilities"
+  case utilities = "Orbit Utilities"
   case world = "World clocks"
   case math = "Math pad"
   case cleanup = "Text cleanup"

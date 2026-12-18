@@ -8,12 +8,12 @@ Click the caret, then the pencil to edit your shortcuts. Orbit now looks for run
 
 - Orbit removes its duplicate shortcut when it recognises an app’s own menu bar icon.
 - Moving an app to **Overflow** keeps it in the drawer when its menu bar icon disappears. Choose **Bar** to bring it back.
-- The bundled YQ Utilities companion now hides and restores its own icon when you move it.
+- The bundled Orbit Utilities companion now hides and restores its own icon when you move it.
 - A lock marks items such as Control Centre and Clock when macOS doesn’t offer a placement switch.
 
 ### Update and send feedback
 
-Choose **Check for Updates…** in the Orbit menu or run `brew upgrade --cask yifan117/tap/orbit`. If YQ Utilities was open during the update, quit and reopen it from Orbit’s Tools tab.
+Choose **Check for Updates…** in the Orbit menu or run `brew upgrade --cask yifan117/tap/orbit`. If Orbit Utilities was open during the update, quit and reopen it from Orbit’s Tools tab.
 
 If an icon is missing, appears twice or won’t move, open **Tools → Suggestions**. Include the app name, your macOS version and which direction you tried.
 

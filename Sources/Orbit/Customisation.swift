@@ -139,10 +139,14 @@ extension Tool {
   var displayTitle: String { self == .appearance ? "Settings" : rawValue }
   static let starterTools: [Tool] = [.apps, .clipboard, .notes, .capture, .color, .files, .sound, .stats]
   static var library: [Tool] { allCases.filter { $0 != .appearance && $0 != .suggestions } }
+  // Older releases saved the visible title as the favourite and pin identifier.
+  static let legacyUtilitiesTitle = "YQ Utilities"
   static func restoredTools(_ values: [String]?) -> [Tool] {
     guard let values else { return starterTools }
     var seen = Set<Tool>()
-    return values.compactMap(Tool.init(rawValue:)).filter { library.contains($0) && seen.insert($0).inserted }
+    return values.compactMap { name in
+      name == legacyUtilitiesTitle ? Tool.utilities : Tool(rawValue: name)
+    }.filter { library.contains($0) && seen.insert($0).inserted }
   }
 }
 

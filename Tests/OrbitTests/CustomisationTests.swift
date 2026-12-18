@@ -3,6 +3,29 @@ import Testing
 @testable import Orbit
 
 @MainActor struct CustomisationTests {
+  @Test func utilitiesRenamePreservesExistingFavouritesAndPins() {
+    let key = UUID().uuidString
+    let prefs = UserDefaults(suiteName: key)!
+    defer { prefs.removePersistentDomain(forName: key) }
+    prefs.set(["Launcher", "YQ Utilities", "Orbit Utilities", "Clipboard"], forKey: "myTools")
+    prefs.set(["tab:music", "tool:YQ Utilities", "tab:tools", "tool:Orbit Utilities"], forKey: "quickActionIDs")
+    let state = OrbitState()
+    state.restore(prefs)
+    #expect(state.myTools == [.apps, .utilities, .clipboard])
+    #expect(state.pinnedActions.map(\.title) == ["Music", "Orbit Utilities", "Tools"])
+    #expect(prefs.stringArray(forKey: "myTools") == ["Launcher", "Orbit Utilities", "Clipboard"])
+    #expect(prefs.stringArray(forKey: "quickActionIDs") == ["tab:music", "tool:Orbit Utilities", "tab:tools"])
+    state.restore(prefs)
+    #expect(state.pinnedActions.map(\.id) == state.quickActionIDs)
+  }
+
+  @Test func utilitiesNameIsSearchableAndOpensTheSameCompanion() {
+    #expect(Tool.matches("Orbit Utilities") == [.utilities])
+    #expect(Tool.matches("utilities").contains(.utilities))
+    #expect(OrbitUtilities.identifier == "com.yqsoftware.utilities")
+    #expect(QuickAction.catalog.first { $0.tool == .utilities }?.title == "Orbit Utilities")
+  }
+
   @Test func customRGBPersistsAndRejectsOutOfRangeValues() {
     let key = UUID().uuidString
     let prefs = UserDefaults(suiteName: key)!

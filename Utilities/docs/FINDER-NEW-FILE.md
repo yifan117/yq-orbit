@@ -6,7 +6,7 @@ Right-click the background of a supported Finder folder, including a local Deskt
 
 When Finder omits the context menu, as it can on a Desktop or Documents folder synced with iCloud Drive, open that folder in a Finder window. Choose **View > Customize Toolbar**, drag **New File** to the toolbar and click **Done**. The button offers the same enabled templates in the same order. It creates the document in the current folder when Finder identifies the destination. Otherwise, choose the destination in the folder picker. Cancelling closes the picker without creating a file. The toolbar works without granting Automation, Accessibility or Full Disk Access.
 
-In narrow Finder windows, look under **»**. If you remove the button, open **Finder > New File** in YQUtilities settings and select **Restore toolbar button**. YQUtilities can place the button back using existing Accessibility access. If a manual step is needed, the settings show how to drag it back in Finder.
+In narrow Finder windows, look under **»**. If you remove the button, open **Finder > New File** in Orbit Utilities settings and select **Restore toolbar button**. Orbit Utilities can place the button back using existing Accessibility access. If a manual step is needed, the settings show how to drag it back in Finder.
 
 ## Custom documents
 
@@ -26,7 +26,7 @@ Only menu presentation data is shared through a dedicated read-only preferences 
 
 ## Validation before review
 
-- Build with `./build.sh --dev`, run `./build/YQUtilitiesDeveloper --selftest` and `./build.sh --test-suite=utilities`.
+- Build with `./build.sh --dev`, run `./build/OrbitUtilitiesDeveloper --selftest` and `./build.sh --test-suite=utilities`.
 - Install with `./build.sh --dev --install` and opt into the feature. The official app should remain untouched.
 - On macOS 14 and later, check the context menu on a Finder folder background, the local Desktop and a selected folder or file. Verify silent creation, repeated filenames, Office and iWork document opening, language and feature toggles, and protected-folder errors.
 - Add New File to the Finder toolbar and compare its templates and order with the context menu. Create a document in a local folder and on an iCloud-synced Desktop. When the picker appears, verify the file is created only in the chosen folder and that cancelling creates nothing.

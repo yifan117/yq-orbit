@@ -149,7 +149,7 @@ private struct WelcomeStep: View {
         VStack(spacing: 0) {
             VStack(spacing: 7) {
                 UtilityPlanet().frame(width: 310, height: 115)
-                Text("YQ Utilities").font(.system(size: 28, weight: .bold, design: .rounded))
+                Text(AppInfo.name).font(.system(size: 28, weight: .bold, design: .rounded))
                 Text(l10n.s.obStepWelcomeBody).font(.body).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center).padding(.horizontal, 36)
             }.frame(maxWidth: .infinity).padding(.vertical, 20)

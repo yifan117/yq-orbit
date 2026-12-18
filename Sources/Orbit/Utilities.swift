@@ -22,7 +22,7 @@ struct UtilityCapability: Codable, Identifiable {
   private var launchRevision = 0
   private var tokens = [NSObjectProtocol]()
   var bundle: URL? {
-    let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/YQ Utilities.app")
+    let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/\(Tool.utilities.rawValue).app")
     return FileManager.default.fileExists(atPath: url.path) ? url : nil
   }
   lazy var capabilities: [UtilityCapability] = {
@@ -131,7 +131,7 @@ struct UtilitiesView: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 10) {
-        Text("YQ Utilities").font(.headline)
+        Text(Tool.utilities.displayTitle).font(.headline)
         Text("Choose tools for a task or press ⌘K in Utilities to find one.")
           .font(.caption).foregroundStyle(secondaryInk)
         Button("Open My tools") { utilities.open() }.buttonStyle(Chip())

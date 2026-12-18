@@ -364,7 +364,7 @@ extension FeatureHubStrings {
         descMonitorDisk: "Disk space and activity",
         descMonitorPower: "Battery, power and charging",
         footerNote: "Removing a tool stops its work. Add it back to recover your settings.",
-        restartNote: "Removed tools have stopped. Restart YQ Utilities to free the memory they used.",
+        restartNote: "Removed tools have stopped. Restart Orbit Utilities to free the memory they used.",
         restartButton: "Restart Utilities",
         installButton: "Add",
         uninstallButton: "Remove",

@@ -28,9 +28,9 @@ install -m 644 TRADEMARKS.md "$app/Contents/Resources/Orbit-TRADEMARKS.md"
 install -m 644 Resources/Orbit.icns "$app/Contents/Resources/Orbit.icns"
 # The integration companion is opt-in at build time and never starts with Orbit.
 if [[ "${ORBIT_WITH_UTILITIES:-0}" == 1 ]]; then
-  utility_app="${ORBIT_UTILITIES_APP:-Utilities/build/stage/YQ Utilities.app}"
+  utility_app="${ORBIT_UTILITIES_APP:-Utilities/build/stage/Orbit Utilities.app}"
   [[ -d "$utility_app" && -s Resources/UtilitiesCatalog.json ]] || {
-    echo "Build YQ Utilities and export its catalog before packaging." >&2
+    echo "Build Orbit Utilities and export its catalog before packaging." >&2
     exit 1
   }
   codesign --verify --deep --strict "$utility_app"
@@ -39,11 +39,11 @@ if [[ "${ORBIT_WITH_UTILITIES:-0}" == 1 ]]; then
     codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "3DGB376AF8"' "$utility_app"
   fi
   mkdir -p "$app/Contents/Helpers"
-  ditto "$utility_app" "$app/Contents/Helpers/YQ Utilities.app"
+  ditto "$utility_app" "$app/Contents/Helpers/Orbit Utilities.app"
   install -m 644 Resources/UtilitiesCatalog.json "$app/Contents/Resources/UtilitiesCatalog.json"
-  install -m 644 Utilities/UPSTREAM.md "$app/Contents/Resources/YQ-Utilities-UPSTREAM.md"
-  install -m 644 Utilities/UPSTREAM-TRADEMARKS.md "$app/Contents/Resources/YQ-Utilities-UPSTREAM-TRADEMARKS.md"
-  install -m 644 Utilities/LICENSE "$app/Contents/Resources/YQ-Utilities-LICENSE.txt"
+  install -m 644 Utilities/UPSTREAM.md "$app/Contents/Resources/Orbit-Utilities-UPSTREAM.md"
+  install -m 644 Utilities/UPSTREAM-TRADEMARKS.md "$app/Contents/Resources/Orbit-Utilities-UPSTREAM-TRADEMARKS.md"
+  install -m 644 Utilities/LICENSE "$app/Contents/Resources/Orbit-Utilities-LICENSE.txt"
 fi
 
 ditto "$bin/Lottie_Lottie.bundle" "$app/Contents/Resources/Lottie_Lottie.bundle"

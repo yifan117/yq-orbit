@@ -3,8 +3,8 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key><string>com.yqsoftware.utilities.finder-new-file</string>
-    <key>CFBundleName</key><string>YQUtilities New File</string>
-    <key>CFBundleDisplayName</key><string>YQUtilities New File</string>
+    <key>CFBundleName</key><string>Orbit Utilities New File</string>
+    <key>CFBundleDisplayName</key><string>Orbit Utilities New File</string>
     <key>CFBundleExecutable</key><string>YQUtilitiesFinderNewFile</string>
     <key>CFBundlePackageType</key><string>XPC!</string>
     <key>CFBundleVersion</key><string>1</string>

@@ -98,7 +98,7 @@ Do not advertise complete tested parity. Deterministic tests, interactive checks
 
 - Orbit regression suite: 97 tests passed after adding the companion bridge.
 - Companion release build and protected-helper self-test passed. Runtime catalogue export contains all 81 unique source feature ids. The first full deterministic run checked 148,861 assertions and found seven inherited expectations tied to upstream branding, release history and automatic feature choices. Those contracts were updated for YQ; affected suites passed 7,258 assertions, and opt-in/preferences suites passed 2,292. The final full run passed **148,862 assertions**; preference cleanup, Space-uninstall isolation, Finder-extension uninstall isolation and developer-install isolation checks also passed.
-- Actual accessibility hooks, input remapping and broad screen capture require separate YQ Utilities approval; no permission was inherited from Orbit or silently granted.
+- Actual accessibility hooks, input remapping and broad screen capture require separate Orbit Utilities approval; no permission was inherited from Orbit or silently granted.
 - Per-app audio, external monitor hardware control, XDR headroom, fans, clamshell behavior, peripherals, provider queues/lyrics, AI-account limits and app-update installations need targeted field checks.
 - Do not run cache cleanup, uninstall tools, package upgrades, process termination or fan overrides on the personal Mac just to produce a green result. Use disposable fixture targets first.
 - Candidate branch does not change the public Beta 14 feed, site feature claims or installed Orbit app.
@@ -116,7 +116,7 @@ Do not advertise complete tested parity. Deterministic tests, interactive checks
 
 ## Candidate artifact
 
-Unreleased Orbit 0.2.5 Beta 15 · Build 24, with optional YQ Utilities 0.1.0-beta.1. The public feed remains Beta 14 and the installed Orbit app was not replaced.
+Unreleased Orbit 0.2.5 Beta 15 · Build 24, with optional Orbit Utilities 0.1.0-beta.1. The public feed remains Beta 14 and the installed Orbit app was not replaced.
 
 - Release build: passed, with no new Orbit compiler warnings.
 - Developer ID and nested signatures: verified for team `3DGB376AF8`.

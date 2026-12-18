@@ -12,7 +12,9 @@ enum MicMuteSupport {
     /// not a microphone, and muting one would silence the very thing it is
     /// rendering or reading; a private aggregate is still listed to the
     /// process that created it, so every device list skips them by name.
-    static let ownDeviceNames: Set<String> = ["YQUtilities Mixer", "YQUtilities AirPlay", "YQUtilities Island Levels",
+    static let ownDeviceNames: Set<String> = ["Orbit Utilities Mixer", "Orbit Utilities AirPlay",
+                                              "Orbit Utilities Island Levels", "Orbit Utilities Recorder",
+                                              "YQUtilities Mixer", "YQUtilities AirPlay", "YQUtilities Island Levels",
                                               "YQUtilities Recorder"]
 
     /// A restore bound to the old default input and its scalar elements can

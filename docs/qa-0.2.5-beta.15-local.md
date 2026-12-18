@@ -2,7 +2,7 @@
 
 17 December 2026 · macOS 27.2.1 · Apple silicon · 0.2.5, build 25
 
-Installed in `/Applications/Orbit.app`. Includes the optional signed YQ Utilities companion. Both signatures use the existing Apple Developer team and strict verification passes after installation. This is a **local development beta**, not a public release. New notarisation is blocked: `notarytool` reports that the Keychain profile `Orbit` has no password item. Gatekeeper approval was not claimed and no security protection or quarantine setting was changed.
+Installed in `/Applications/Orbit.app`. Includes the optional signed Orbit Utilities companion. Both signatures use the existing Apple Developer team and strict verification passes after installation. This is a **local development beta**, not a public release. New notarisation is blocked: `notarytool` reports that the Keychain profile `Orbit` has no password item. Gatekeeper approval was not claimed and no security protection or quarantine setting was changed.
 
 ## Fixes found during this pass
 
