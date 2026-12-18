@@ -56,8 +56,10 @@
           return c.redComponent > 0.89 && c.greenComponent > 0.56 && c.blueComponent < 0.78
         }
         precondition(hasPeach(edge - 12.5, 7) == state.updateAvailable, "Badge: " + label)
-        let planetX = edge - (state.expanded ? 74 : 24.5)
-        precondition((-4...4).contains { hasPeach(planetX + CGFloat($0), 16) }, "Planet: " + label)
+        let markX = edge - (state.expanded ? 74 : 24.5)
+        precondition((-3...3).contains { hasPeach(markX + CGFloat($0), 8) },
+                     "Orbit notch: " + label)
+        precondition(!hasPeach(markX, 16), "Orbit centre: " + label)
       }
       try! rep.representation(using: .png, properties: [:])!.write(
         to: directory.appendingPathComponent(label + ".png"))

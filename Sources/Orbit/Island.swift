@@ -72,13 +72,7 @@ struct OrbitMenuMark: View {
     let height = min(27, barHeight - 3)
     let logo = min(22, height - 2)
     HStack(spacing: 5) {
-      ZStack {
-        Circle().fill(LinearGradient(colors: [Color(red: 1, green: 0.86, blue: 0.64), brandPeach],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-          .frame(width: logo * 0.64, height: logo * 0.64)
-        Ellipse().stroke(.white, lineWidth: 1.1)
-          .frame(width: logo * 1.09, height: logo * 0.36).rotationEffect(.degrees(-39))
-      }.frame(width: logo, height: logo)
+      OrbitGlyph().frame(width: logo, height: logo)
       if expanded {
         Text("Orbit").font(.system(size: 12.5, weight: .semibold))
         Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold))

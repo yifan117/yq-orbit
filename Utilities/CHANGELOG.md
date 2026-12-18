@@ -1,6 +1,14 @@
 # Orbit Utilities
 
-## Orbit Beta 18 · 18 December 2026
+## [Unreleased]
+
+### Changed
+
+- Orbit Utilities now uses the square Orbit icon in onboarding, settings and the menu. The default menu bar icon follows the same shape in monochrome. Your custom symbol stays selected.
+
+## [0.2.8-beta.18] - 2026-12-18
+
+### Changed
 
 - See your selection in My tools. Add tools for six everyday tasks or open Quick find with ⌘K.
 - Search 81 rewritten English tool descriptions. Earlier names remain searchable.

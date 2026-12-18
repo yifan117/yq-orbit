@@ -319,7 +319,7 @@ struct SettingsView: View {
                 } else {
                     Button { UtilityNavigation.shared.open(.mine) } label: {
                         HStack(spacing: 6) {
-                            UtilityPlanet().frame(width: 55, height: 36)
+                            UtilityLogo().frame(width: 55, height: 36)
                             Text(AppInfo.name).foregroundStyle(sidebarInk).font(.system(size: 14, weight: .bold, design: .rounded))
                         }
                     }.buttonStyle(.plain).selectionDisabled().help(UtilityWords.labels(l10n.language)[0])
