@@ -36,6 +36,7 @@ if [[ "${ORBIT_WITH_UTILITIES:-0}" == 1 ]]; then
   codesign --verify --deep --strict "$utility_app"
   codesign --verify --strict -R='identifier "com.yqsoftware.utilities"' "$utility_app"
   if [[ "${SIGN_IDENTITY:--}" != "-" ]]; then
+    python3 Utilities/Tools/audio_metadata.py verify "$utility_app/Contents/Resources/Metadata.appintents"
     codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "3DGB376AF8"' "$utility_app"
   fi
   mkdir -p "$app/Contents/Helpers"

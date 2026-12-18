@@ -6,6 +6,8 @@ dest=${1:A}
 bundle=${2:-com.yqsoftware.utilities}
 sdk=${3:-$(xcrun --sdk macosx --show-sdk-path)}
 processor=$(xcrun --find appintentsmetadataprocessor)
+version=$(xcodebuild -version | awk '/^Build version /{print $3}')
+[[ -n "$version" ]] || { echo "Cannot determine Xcode build" >&2; exit 1; }
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 target=arm64-apple-macosx14.0
@@ -22,6 +24,7 @@ swiftc -frontend -typecheck -primary-file "$primary" "${sources[@]:#$primary}" \
     -const-gather-protocols-file "$scratch/protocols.json" -emit-const-values-path "$scratch/audio.swiftconstvalues"
 print -r -- "$scratch/audio.swiftconstvalues" > "$scratch/const-list"
 "$processor" --module-name YQUtilities --bundle-identifier "$bundle" \
+    --toolchain-dir "${processor:h:h:h}" --xcode-version "$version" \
     --platform-family macOS --sdk-root "$sdk" --deployment-target 14.0 \
     --target-triple "$target" --source-files "$PWD/$primary" \
     --swift-const-vals-list "$scratch/const-list" --compile-time-extraction \
