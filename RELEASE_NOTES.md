@@ -1,3 +1,9 @@
+# Unreleased
+
+### A new look for Orbit
+
+Look for the square O with an orange notch in the Dock and beside your MacBook camera. Click the new icon to open the same Orbit menu. The peach dot still tells you when an update is available.
+
 # Orbit 0.2.9 Beta 19
 
 Build 39 · Apple silicon · macOS 14 or later

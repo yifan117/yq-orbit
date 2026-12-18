@@ -26,7 +26,7 @@ struct GeneralToolSettings: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             Spacer(minLength: 0)
-                            UtilityPlanet().frame(width: 125, height: 62)
+                            UtilityLogo().frame(width: 125, height: 62)
                         }
                         PanelLayoutEditor()
                         SettingsCard { MenuBarIconSymbolRow() }

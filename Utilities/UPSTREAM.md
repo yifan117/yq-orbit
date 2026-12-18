@@ -13,3 +13,5 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 **Modified by YQ Software Solutions on 18 December 2026.** Added a tool dashboard, task collections, search, menu customisation, revised interface text and tests.
 
 **18 December 2026** · YQ Software Solutions added playback conflict detection and optional mixer priority with automatic restoration on exit.
+
+**18 December 2026** · YQ Software Solutions replaced the app icon, menu bar template, onboarding and settings artwork with Orbit’s square O and notch. The bundled metrics example now uses the Orbit mark, and the unused command bar animation has been removed.

@@ -59,9 +59,9 @@ Open the **gear** beside the tabs to choose a highlight colour, resize the panel
 
 Focus and Break show presets and the duration slider together. Use the minus and plus buttons for one-minute adjustments. [Read the Beta 17 notes](docs/releases/beta-17.md).
 
-## Updates in Beta 16.2
+## Checking for updates
 
-Click the planet to the left of the notch to open Orbit’s menu. Choose **Release log…** for the full version history. A peach dot on the planet means an update is ready to review. Expand the notch and the dot moves to the caret beside **Orbit**. Choose **Review** at the bottom of the panel or **Orbit → Check for Updates…** at any time.
+Click the Orbit icon to the left of the notch to open Orbit’s menu. Choose **Release log…** for the full version history. A peach dot on the icon means an update is ready to review. Expand the notch and the dot moves to the caret beside **Orbit**. Choose **Review** at the bottom of the panel or **Orbit → Check for Updates…** at any time.
 
 Orbit checks at launch and daily by default. You can change this under **Orbit → Updates**. Automatic installation on quit is optional. [Read the release notes](docs/releases/beta-16.2.md).
 

@@ -91,34 +91,15 @@ enum UtilityStyle {
     }
 }
 
-/// Static vector art. No display link or animation runs in an idle window.
-struct UtilityPlanet: View {
+/// Use the same two-colour badge as the Dock at every size.
+struct UtilityLogo: View {
     var body: some View {
-        Canvas { context, size in
-            let unit = min(size.width / 2.65, size.height)
-            context.translateBy(x: size.width * 0.54, y: size.height / 2)
-            context.rotate(by: .degrees(-15))
-            context.scaleBy(x: unit / 100, y: unit / 100)
-            for i in 0...2 {
-                let x = 67.0 + 28.0 * Double(i)
-                let y = 13.0 + 5.0 * Double(i)
-                let ellipse = Path(ellipseIn: CGRect(x: -x, y: -y, width: 2*x, height: 2*y))
-                context.stroke(ellipse, with: .color(UtilityStyle.accent.opacity(0.5)),
-                               style: StrokeStyle(lineWidth: 0.8, dash: i == 2 ? [2, 3] : []))
-            }
-            let planet = Path(ellipseIn: CGRect(x: -34, y: -34, width: 68, height: 68))
-            context.fill(planet, with: .linearGradient(Gradient(colors: [
-                Color(red: 1, green: 0.91, blue: 0.73), UtilityStyle.peach,
-                Color(red: 0.68, green: 0.21, blue: 0.18)]),
-                startPoint: CGPoint(x: -12, y: -32), endPoint: CGPoint(x: 9, y: 35)))
-            var ring = Path()
-            ring.move(to: CGPoint(x: -67, y: 0))
-            ring.addCurve(to: CGPoint(x: 67, y: 0), control1: CGPoint(x: -67, y: 18),
-                          control2: CGPoint(x: 67, y: 18))
-            context.stroke(ring, with: .color(.primary.opacity(0.82)), lineWidth: 1.4)
-            context.fill(Path(ellipseIn: CGRect(x: -84, y: -14, width: 9, height: 9)), with: .color(UtilityStyle.peach))
-            context.fill(Path(ellipseIn: CGRect(x: 60, y: 11, width: 5, height: 5)), with: .color(UtilityStyle.accent))
-        }.accessibilityHidden(true).allowsHitTesting(false)
+        Image(nsImage: NSApplication.shared.applicationIconImage)
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(1, contentMode: .fit)
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
     }
 }
 
@@ -237,7 +218,7 @@ struct UtilityDesk<Library: View, Access: View, Row: View, Restart: View>: View 
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            UtilityPlanet().frame(maxWidth: 265).frame(height: 110)
+            UtilityLogo().frame(maxWidth: 265).frame(height: 110)
         }
         if mine.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
@@ -393,7 +374,7 @@ struct UtilityDesk<Library: View, Access: View, Row: View, Restart: View>: View 
                         Divider()
                         ScrollView {
                             VStack(alignment: .leading, spacing: 14) {
-                                HStack { ToolStamp(tool: current, side: 52); Spacer(); UtilityPlanet().frame(width: 144, height: 60) }
+                                HStack { ToolStamp(tool: current, side: 52); Spacer(); UtilityLogo().frame(width: 144, height: 60) }
                                 Text(title(current)).font(.title.bold())
                                 Text(current.hubDescription(hub)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 Divider()
