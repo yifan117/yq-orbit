@@ -5,7 +5,7 @@
 	<key>CFBundleExecutable</key>
 	<string>Orbit</string>
 	<key>CFBundleGetInfoString</key>
-	<string>Orbit 0.2.8 Beta 18.2 (36) · Orbit Utilities</string>
+	<string>Orbit 0.2.8 Beta 18.3 (37) · Audio playback</string>
 	<key>CFBundleIconFile</key>
 	<string>Orbit</string>
 	<key>CFBundleIdentifier</key>
@@ -17,7 +17,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.2.8</string>
 	<key>CFBundleVersion</key>
-	<string>36</string>
+	<string>37</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>

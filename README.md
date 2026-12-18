@@ -2,7 +2,7 @@
 
 Free, open-source tools for your Mac’s notch. Control music, hold files between apps, run Focus and break timers, and keep a task awake. Install only on Apple silicon with macOS 14 or later.
 
-**0.2.8 Beta 18.2 · Build 36**
+**0.2.8 Beta 18.3 · Build 37** · [Audio playback fixes](docs/releases/beta-18.3.md)
 
 [Download the signed app](https://getorbitmac.com/api/free-download) · [Release log](https://getorbitmac.com/releases/) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 

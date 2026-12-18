@@ -1475,6 +1475,7 @@ def main():
           + "extension MixerUniversalRoutingContract.Mixer {\n"
           + "// No effects configured in the legacy routing fixture.\nfunc needsAudioProcessing(_ app: MixerUniversalRoutingContract.MixerApp) -> Bool { false }\n"
           + "".join(declaration(mixer, prefix).replace("private ", "", 1) for prefix in [
+              "    private func updateSoundSource(", "    private func releasePlaybackEngines(",
               "    private var universalOutputDeviceUID:",
               "    private static func processRows(", "    func setVolume(", "    func resetVolume(",
               "    private func persistVolume(",

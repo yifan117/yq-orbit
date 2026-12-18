@@ -11,3 +11,5 @@ The companion is isolated from Orbit's notch process. Feature permissions and en
 Upstream promotional screenshots, demonstration media and protected brand artwork are excluded from this variant. They are not needed to build the feature implementations. Documentation text is retained as upstream reference.
 
 **Modified by YQ Software Solutions on 18 December 2026.** Added a tool dashboard, task collections, search, menu customisation, revised interface text and tests.
+
+**18 December 2026** · YQ Software Solutions added playback conflict detection and optional mixer priority with automatic restoration on exit.

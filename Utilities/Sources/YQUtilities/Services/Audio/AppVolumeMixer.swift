@@ -211,6 +211,12 @@ final class AppVolumeMixer: ObservableObject {
     static let maxVolume: Double = 2.0
 
     @Published private(set) var apps: [MixerApp] = []
+    @Published private(set) var soundSourceRunning = false
+    private var runningAppsObservation: NSKeyValueObservation?
+    private var soundSourceLaunchObserver: NSObjectProtocol?
+    private let soundSourceHandoff = SoundSourceHandoff()
+    @Published private(set) var preferOrbit = UserDefaults.standard.bool(forKey: SoundSourceHandoff.preferenceKey)
+    static let soundSourceNotice = "SoundSource is managing playback. Quit it to resume Orbit’s app volumes, mutes, routing and effects."
     @Published private(set) var outputDevices: [MixerOutputDevice] = []
     @Published private(set) var currentOutputDeviceUID: String? {
         didSet {
@@ -394,12 +400,62 @@ final class AppVolumeMixer: ObservableObject {
         start()
     }
 
+    // SoundSource and Orbit can both replay the same muted process tap. Its
+    // audio daemon may outlive the app or serve a different Rogue Amoeba tool.
+    private func checkSoundSource() {
+        guard !stopped, processMonitoringEnabled else { return }
+        let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+        updateSoundSource(runningBundleIDs: running.compactMap(\.bundleIdentifier))
+        if preferOrbit {
+            soundSourceHandoff.takePriority(over: running.compactMap(SoundSourceHandoff.client))
+        }
+    }
+
+    func setPreferOrbit(_ enabled: Bool) {
+        guard enabled != preferOrbit else { return }
+        preferOrbit = enabled
+        UserDefaults.standard.set(enabled, forKey: SoundSourceHandoff.preferenceKey)
+        if enabled { checkSoundSource() }
+        else { soundSourceHandoff.release() }
+    }
+
+    private func updateSoundSource(runningBundleIDs: [String]) {
+        let running = runningBundleIDs.contains { $0.lowercased() == SoundSourceHandoff.bundleID }
+        guard running != soundSourceRunning else { return }
+        soundSourceRunning = running
+        // Neither an old HAL snapshot nor an engine still being constructed
+        // may bring a tap back. Device observation and saved settings stay live.
+        refresh.discardInFlight()
+        if running {
+            releasePlaybackEngines()
+            pruneRunningListeners(keeping: [])
+            apps = []
+            needsPermission = false
+        }
+        refreshApps()
+    }
+
     /// Starts watching audio processes. Saved volumes re-apply as soon as the
     /// matching app produces sound — no panel interaction needed.
     func start() {
         stopped = false
         processMonitoringEnabled = AppFeature.mixer.isAvailable
         if processMonitoringEnabled {
+            if runningAppsObservation == nil {
+                runningAppsObservation = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
+                    DispatchQueue.main.async { self?.checkSoundSource() }
+                }
+                // The running-apps list can change before a new process is
+                // ready to receive a polite termination request.
+                soundSourceLaunchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+                ) { [weak self] note in
+                    guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                          app.bundleIdentifier?.lowercased() == SoundSourceHandoff.bundleID else { return }
+                    self?.checkSoundSource()
+                }
+            }
+            checkSoundSource()
             publishHiddenApps()
             // Created here, on the main thread, before any refresh reads the
             // AirPlay snapshot from the HAL queue.
@@ -424,6 +480,7 @@ final class AppVolumeMixer: ObservableObject {
                 forName: NSWorkspace.didWakeNotification,
                 object: nil, queue: .main) { [weak self] _ in
                 guard let self else { return }
+                self.checkSoundSource()
                 // A wake can wedge an engine while leaving the HAL snapshot
                 // byte-identical, and apply() skips reconciliation when
                 // nothing changed. Dropping the stored render observations
@@ -451,6 +508,18 @@ final class AppVolumeMixer: ObservableObject {
     /// hands back the one system setting the mixer changes on its own.
     func stopAll() {
         stopped = true
+        runningAppsObservation?.invalidate()
+        runningAppsObservation = nil
+        if let soundSourceLaunchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(soundSourceLaunchObserver)
+            self.soundSourceLaunchObserver = nil
+        }
+        releasePlaybackEngines()
+        restoreLoweredOutputVolume()
+        soundSourceHandoff.release()
+    }
+
+    private func releasePlaybackEngines() {
         builds.invalidateAll()
         for engine in engines.values { engine.stop() }
         engines.removeAll()
@@ -459,7 +528,6 @@ final class AppVolumeMixer: ObservableObject {
         objectsLostAt.removeAll()
         engineRenderProgress.removeAll()
         engineRecovery.clearAll()
-        restoreLoweredOutputVolume()
     }
 
     /// Full teardown for the hub: taps, per-process listeners and the global
@@ -1502,8 +1570,10 @@ final class AppVolumeMixer: ObservableObject {
             outputDeviceUIDs: savedOutputUIDs,
             volumes: savedVolumes(),
             switchSucceeded: true)
-        persistOutputDeviceUIDs(preferences.outputDeviceUIDs)
-        sessionRoutes.removeAll()
+        if !soundSourceRunning {
+            persistOutputDeviceUIDs(preferences.outputDeviceUIDs)
+            sessionRoutes.removeAll()
+        }
         // A second shortcut press can precede the HAL snapshot. Cycle from
         // the successful choice, while the per-app routes await that read.
         currentOutputDeviceUID = device.uid
@@ -1569,7 +1639,7 @@ final class AppVolumeMixer: ObservableObject {
     /// straight back to the speakers at full volume. Replacements are built
     /// first and the old engine is stopped only once the new one is running.
     private func applyRouting(for app: MixerApp, keepingUnityTap: Bool = true) {
-        guard !stopped else { return }
+        guard !stopped, !soundSourceRunning else { return }
         guard !app.isBypassed else {
             discardEngine(for: app.id)
             return
@@ -1690,7 +1760,7 @@ final class AppVolumeMixer: ObservableObject {
         // A build that started before the mixer moved on (feature switched
         // off, output device changed, a newer build for the same row) would
         // add a second live tap to the app and render its sound twice.
-        guard isCurrentBuild, !stopped else {
+        guard isCurrentBuild, !stopped, !soundSourceRunning else {
             engine?.stop()
             return
         }
@@ -1837,7 +1907,7 @@ final class AppVolumeMixer: ObservableObject {
     }
 
     private func appNeedsEngine(_ app: MixerApp) -> Bool {
-        guard !app.isBypassed else { return false }
+        guard !soundSourceRunning, !app.isBypassed else { return false }
         if needsAudioProcessing(app) { return !app.audioObjects.isEmpty && app.effectiveOutputDeviceUID != nil }
         if app.pendingVolume != nil { return !app.audioObjects.isEmpty && app.effectiveOutputDeviceUID != nil }
         // A universal route and its effective output come from one snapshot.
@@ -1922,7 +1992,7 @@ final class AppVolumeMixer: ObservableObject {
         guard let generation = refresh.begin() else { return }
         let universalUID = universalOutputDeviceUID
         let request = RefreshRequest(
-            includeApps: processMonitoringEnabled,
+            includeApps: processMonitoringEnabled && !soundSourceRunning,
             previousDefaultUID: currentOutputDeviceUID,
             previousOutputDevices: outputDevices,
             lowered: LoweredOutputState(lastAutomaticLoweredOutputUID: lastAutomaticLoweredOutputUID,
@@ -2030,7 +2100,7 @@ final class AppVolumeMixer: ObservableObject {
         applyOutputControlSnapshot(device: snapshot.defaultDeviceID, nativeVolumeSteps: snapshot.volumeStepsNeedNativeKeys,
                                    volume: snapshot.systemOutputVolume, muted: snapshot.systemOutputMuted)
 
-        guard let readApps = snapshot.apps else {
+        guard !soundSourceRunning, let readApps = snapshot.apps else {
             if !apps.isEmpty {
                 apps = []
             }

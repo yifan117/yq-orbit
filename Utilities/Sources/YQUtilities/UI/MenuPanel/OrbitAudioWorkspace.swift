@@ -26,6 +26,7 @@ import SwiftUI
 
 private struct OrbitAudioWorkspaceView: View {
     @ObservedObject private var runtime = FeatureRuntime.shared
+    @ObservedObject private var mixer = AppVolumeMixer.shared
     @ObservedObject private var system = OrbitSystemAudioController.shared
     @State private var section = 0
     @State private var source = "*"
@@ -37,14 +38,17 @@ private struct OrbitAudioWorkspaceView: View {
                     Text("Devices & automation").tag(2);Text("Output groups").tag(3)
                 }.pickerStyle(.segmented).labelsHidden().padding(16)
                 Divider()
-                if !system.status.isEmpty {
+                if mixer.soundSourceRunning && section != 0 {
+                    Text(AppVolumeMixer.soundSourceNotice).font(.caption).foregroundStyle(.secondary)
+                        .padding(.horizontal,20).padding(.top,10).frame(maxWidth: .infinity,alignment: .leading)
+                } else if !mixer.soundSourceRunning && !system.status.isEmpty {
                     Text(system.status).font(.caption).foregroundStyle(.secondary)
                         .padding(.horizontal,20).padding(.top,10).frame(maxWidth: .infinity,alignment: .leading)
                 }
                 ScrollView {
                     VStack(alignment: .leading,spacing: 16) {
                         if section == 0 { MixerSection(collapsible: false,settingsMode: true) }
-                        if section == 1 {
+                        if section == 1 && !mixer.soundSourceRunning {
                             OrbitAudioEffectsPanel(source: $source)
                         }
                         if section == 2 { OrbitAudioControlPanel() }

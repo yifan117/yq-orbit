@@ -60,12 +60,14 @@ struct MixerSection: View {
         VStack(alignment: .leading, spacing: 8) {
             audioDevicesSection
 
-            if AppVolumeMixer.isSupported, (!visibleApps.isEmpty || mixer.needsPermission) {
+            if AppVolumeMixer.isSupported, (!visibleApps.isEmpty || mixer.needsPermission || mixer.soundSourceRunning) {
                 Divider()
             }
 
             if !AppVolumeMixer.isSupported {
                 emptyLabel(l10n.s.mixerUnavailable)
+            } else if mixer.soundSourceRunning {
+                emptyLabel(AppVolumeMixer.soundSourceNotice)
             } else if mixer.needsPermission {
                 permissionHint
             } else if visibleApps.isEmpty {
@@ -563,6 +565,13 @@ struct MixerOptionsControls: View {
         VStack(alignment: .leading, spacing: 8) {
             if AppVolumeMixer.isSupported {
                 inactiveAppsVisibilityToggle
+                Toggle("Prefer Orbit over SoundSource", isOn: Binding(
+                    get: { mixer.preferOrbit }, set: { mixer.setPreferOrbit($0) }))
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5, weight: .medium))
+                Text("Orbit quits SoundSource while the mixer is enabled and reopens it when you turn off this option, disable the mixer or quit Orbit Utilities.")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             headphoneDisconnectProtectionToggle
             preciseVolumeRollerToggle

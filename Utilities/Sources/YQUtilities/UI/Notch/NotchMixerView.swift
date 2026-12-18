@@ -91,6 +91,8 @@ struct NotchMixerView: View {
     @ViewBuilder private var desk: some View {
         if !AppVolumeMixer.isSupported {
             NotchEmptyView(symbol: NotchModule.mixer.symbol, message: l10n.s.mixerUnavailable)
+        } else if mixer.soundSourceRunning {
+            NotchEmptyView(symbol: NotchModule.mixer.symbol, message: "Quit SoundSource to resume mixing.")
         } else if mixer.needsPermission {
             permission
         } else if apps.isEmpty {

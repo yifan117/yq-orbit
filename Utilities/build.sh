@@ -470,6 +470,7 @@ if (( TEST )); then
         Sources/YQUtilities/Services/Clipboard/ClipboardHistoryWrite.swift
         Sources/YQUtilities/Services/Audio/AirPlayRouteManager.swift
         Sources/YQUtilities/Services/Audio/MixerRoutingSupport.swift
+        Sources/YQUtilities/Services/Audio/SoundSourceHandoff.swift
         Sources/YQUtilities/Services/Audio/MusicLaunchSupport.swift
         Sources/YQUtilities/Services/Bluetooth/BluetoothSleepSupport.swift
         Sources/YQUtilities/UI/MenuPanel/MixerPercentNativeTextField.swift
