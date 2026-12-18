@@ -19,20 +19,27 @@ minimum=$(plutil -extract LSMinimumSystemVersion raw -o - "$plist")
   exit 1
 }
 bash Scripts/package-customer.sh
-archive="$output/orbit-mac.zip"
-digest=$(shasum -a 256 "$archive" | awk '{print $1}')
-size=$(stat -f %z "$archive")
-signature=$("$tools/sign_update" --account "$account" -p "$archive")
-"$tools/sign_update" --account "$account" --verify "$archive" "$signature"
-download="https://account.getorbitmac.com/v1/update.zip?sha256=$digest"
+manual_archive="$output/orbit-mac.zip"
+archive="$manual_archive"
+stage=$(mktemp -d "$output/appcast.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
 if [[ -n "${ORBIT_RELEASE_TAG:-}" ]]; then
   [[ "$ORBIT_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || exit 1
   tag_version=${ORBIT_RELEASE_TAG#v}
   [[ "$tag_version" == "$version" || "$tag_version" == "$version"-* ]] || exit 1
-  download="https://github.com/yifan117/yq-orbit/releases/download/$ORBIT_RELEASE_TAG/orbit-mac.zip"
+  # Use identical verified installer bytes under a distinct asset name so
+  # GitHub counts Sparkle update transfers independently of manual downloads.
+  archive="$stage/orbit-update.zip"
+  cp "$manual_archive" "$archive"
+  cmp -s "$manual_archive" "$archive"
+  download="https://github.com/yifan117/yq-orbit/releases/download/$ORBIT_RELEASE_TAG/orbit-update.zip"
+else
+  digest=$(shasum -a 256 "$archive" | awk '{print $1}')
+  download="https://account.getorbitmac.com/v1/update.zip?sha256=$digest"
 fi
-stage=$(mktemp -d "$output/appcast.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
+size=$(stat -f %z "$archive")
+signature=$("$tools/sign_update" --account "$account" -p "$archive")
+"$tools/sign_update" --account "$account" --verify "$archive" "$signature"
 cat > "$stage/orbit.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
@@ -51,5 +58,9 @@ cat > "$stage/orbit.xml" <<XML
 XML
 "$tools/sign_update" --account "$account" "$stage/orbit.xml"
 "$tools/sign_update" --account "$account" --verify "$stage/orbit.xml"
+if [[ -n "${ORBIT_RELEASE_TAG:-}" ]]; then
+  mv "$archive" "$output/orbit-update.zip"
+  archive="$output/orbit-update.zip"
+fi
 mv "$stage/orbit.xml" "$output/orbit.xml"
 echo "Prepared $output/orbit.xml and $archive locally. No deployment performed."

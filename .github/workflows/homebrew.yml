@@ -30,6 +30,27 @@ jobs:
           ref: main
           path: homebrew-tap
           ssh-key: ${{ secrets.ORBIT_HOMEBREW_DEPLOY_KEY }}
+      - name: Verify the separated Sparkle release asset
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORBIT_RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          base="https://github.com/yifan117/yq-orbit/releases/download/$ORBIT_RELEASE_TAG"
+          manifest=$(gh api "repos/yifan117/yq-orbit/releases/tags/$ORBIT_RELEASE_TAG")
+          jq -e --arg base "$base" '
+            [.assets[] | select(.name == "orbit-mac.zip" and .state == "uploaded")] as $manual |
+            [.assets[] | select(.name == "orbit-update.zip" and .state == "uploaded")] as $update |
+            ($manual | length) == 1 and ($update | length) == 1 and
+            ($manual[0].digest | test("^sha256:[0-9a-f]{64}$")) and
+            $manual[0].digest == $update[0].digest and
+            $manual[0].size == $update[0].size and $update[0].size > 0 and
+            $manual[0].browser_download_url == ($base + "/orbit-mac.zip") and
+            $update[0].browser_download_url == ($base + "/orbit-update.zip")
+          ' <<< "$manifest"
+          # Check the feed URL without fetching either public ZIP asset.
+          enclosure=$(curl -fsSL "$base/orbit.xml" | xmllint --xpath 'string(//enclosure/@url)' -)
+          [[ "$enclosure" == "$base/orbit-update.zip" ]]
       - name: Test release selection and integrity guards
         run: python3 -m unittest discover -s tests -v
       - name: Discover published release
