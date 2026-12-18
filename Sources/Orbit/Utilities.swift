@@ -22,6 +22,16 @@ enum IslandDestination: String, CaseIterable {
   }
 }
 
+/// Sparkle replaces the app on disk, but an open Utilities process can
+/// continue to serve the old About windows until the user quits it.
+enum UtilitiesUpdate {
+  static func needsRestart(running: URL?, installed: URL, launched: Date?, modified: Date?) -> Bool {
+    guard let running, running.standardizedFileURL.path == installed.standardizedFileURL.path,
+      let launched, let modified else { return false }
+    return launched < modified
+  }
+}
+
 /// Loads nothing in the companion until the person deliberately opens it.
 @MainActor final class OrbitUtilities: ObservableObject {
   static let shared = OrbitUtilities()
@@ -71,6 +81,33 @@ enum IslandDestination: String, CaseIterable {
 
   func open() { launch(route: "tools") }
   func openAudio() { launch(route: "audio") }
+  private func confirmCurrentUtilities(in bundle: URL, revision: Int) async -> Bool {
+    let executable = bundle.appendingPathComponent("Contents/MacOS/OrbitUtilities")
+    let modified = try? executable.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    guard let old = NSRunningApplication.runningApplications(withBundleIdentifier: Self.identifier)
+      .first(where: { UtilitiesUpdate.needsRestart(running: $0.executableURL, installed: executable,
+                                                  launched: $0.launchDate, modified: modified) })
+    else { return true }
+
+    let alert = NSAlert()
+    alert.messageText = "Restart Orbit Utilities to finish updating?"
+    alert.informativeText = "An older copy is still running. Save any edits and finish recordings before restarting Utilities. Orbit will stay open."
+    alert.addButton(withTitle: "Restart Utilities")
+    alert.addButton(withTitle: "Later")
+    alert.buttons[0].keyEquivalent = ""
+    alert.buttons[1].keyEquivalent = "\r"
+    guard alert.runModal() == .alertFirstButtonReturn, revision == launchRevision else { return false }
+    // Use a normal quit request so Utilities can decline or finish pending work.
+    if !old.isTerminated { _ = old.terminate() }
+    for _ in 0..<50 {
+      guard revision == launchRevision else { return false }
+      if old.isTerminated { return true }
+      try? await Task.sleep(for: .milliseconds(100))
+    }
+    error = "Utilities is still running. Finish your work, quit Utilities and open it again."
+    return false
+  }
+
   private func launch(route: String) {
     launchRevision += 1;let revision = launchRevision
     guard let bundle else {
@@ -84,6 +121,8 @@ enum IslandDestination: String, CaseIterable {
         self.error = "The workspace signature does not match Orbit. Reinstall the matching signed build."
         return
       }
+      guard await self.confirmCurrentUtilities(in: bundle, revision: revision),
+        self.launchRevision == revision else { return }
       let configuration = NSWorkspace.OpenConfiguration()
       configuration.arguments = [route == "audio" ? "--orbit-audio" : "--orbit-tools"]
       NSWorkspace.shared.open([URL(string: "yqutilities://" + route)!], withApplicationAt: bundle,

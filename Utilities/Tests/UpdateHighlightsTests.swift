@@ -4,7 +4,7 @@
 import AppKit
 import SwiftUI
 
-/// Lay out the Orbit settings panel
+/// Lay out the interactive highlights
 /// on short displays in every language. No visible window or app settings change.
 enum UpdateHighlightsTests {
     final class L10n: ObservableObject {
@@ -22,9 +22,15 @@ enum UpdateHighlightsTests {
                         CGSize(width: 800, height: 480), CGSize(width: 520, height: 360)]
         for language in AppLanguage.allCases {
             L10n.shared.language = language
+            let highlights = UpdateHighlightsView(onSelect: { _ in }, onFinish: {}).rows()
+            suite.expect(highlights.map(\.destination) == UpdateHighlightsView.Destination.allCases
+                         && highlights.map(\.title) == Array(UtilityWords.labels(language).prefix(3)) + ["Orbit"]
+                         && highlights[0].detail.contains(String(AppFeature.selectable.count))
+                         && highlights[2].detail.contains("⌘K"),
+                         "highlights match the active catalogue and navigation in \(language.rawValue)")
             for display in displays {
                 autoreleasepool {
-                    let controller = NSHostingController(rootView: UpdateHighlightsView(availableSize: display, onFinish: {}))
+                    let controller = NSHostingController(rootView: UpdateHighlightsView(availableSize: display, onSelect: { _ in }, onFinish: {}))
                     controller.sizingOptions = .preferredContentSize
                     let window = NSPanel(contentViewController: controller)
                     window.styleMask = [.titled, .closable, .fullSizeContentView]

@@ -746,7 +746,7 @@ extension Strings {
         obStatusRecheck: "Controlla di nuovo",
         obStepDoneTitle: "Tutto pronto!",
         obStepDoneBody: "Orbit Utilities si sta già prendendo cura del tuo Mac.",
-        obDoneHint: "Cerca il buco nero nella barra dei menu, in alto a destra dello schermo.",
+        obDoneHint: "Premi ⌘K nelle impostazioni di Orbit Utilities per trovare uno strumento.",
         obWhatsNewTitle: "Novità di questa versione",
         obWhatsNewFallback: "Questo aggiornamento include le correzioni e i miglioramenti più recenti.",
         obLanguageUpdateTitle: "Ora nella tua lingua",

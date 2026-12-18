@@ -744,7 +744,7 @@ extension Strings {
         obStatusRecheck: "Controleer opnieuw",
         obStepDoneTitle: "Alles gereed!",
         obStepDoneBody: "Orbit Utilities zorgt al voor je Mac.",
-        obDoneHint: "Zoek het zwarte gat in de menubalk rechtsboven op het scherm.",
+        obDoneHint: "Druk in de instellingen van Orbit Utilities op ⌘K om een hulpmiddel te vinden.",
         obWhatsNewTitle: "Nieuw in deze versie",
         obWhatsNewFallback: "Deze update bevat de nieuwste oplossingen en verbeteringen.",
         obLanguageUpdateTitle: "Nu in jouw taal",

@@ -746,7 +746,7 @@ extension Strings {
         obStatusRecheck: "Tekrar denetle",
         obStepDoneTitle: "Her şey hazır!",
         obStepDoneBody: "Orbit Utilities Mac’inle ilgilenmeye başladı bile.",
-        obDoneHint: "Ekranın sağ üstündeki menü çubuğunda kara deliği ara.",
+        obDoneHint: "Araç bulmak için Orbit Utilities ayarlarında ⌘K tuşlarına basın.",
         obWhatsNewTitle: "Bu sürümdeki yenilikler",
         obWhatsNewFallback: "Bu güncelleme en son düzeltmeleri ve iyileştirmeleri içerir.",
         obLanguageUpdateTitle: "Artık kendi dilinde",

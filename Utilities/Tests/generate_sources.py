@@ -2045,6 +2045,7 @@ def main():
           + "}\n}\n")
     highlights = "Sources/YQUtilities/UI/UpdateHighlightsView.swift"
     write("UpdateHighlights.swift", "import AppKit\nimport SwiftUI\nextension UpdateHighlightsTests {\n"
+          + declaration("Sources/YQUtilities/UI/Settings/UtilityDesk.swift", "enum UtilityWords {")
           + declaration("Sources/YQUtilities/UI/Settings/UtilityDesk.swift", "struct UtilityLogo:")
           + declaration("Sources/YQUtilities/UI/Settings/OrbitIslandSettings.swift", "enum OrbitIslandLink:")
           + declaration("Sources/YQUtilities/UI/Settings/OrbitIslandSettings.swift", "struct OrbitIslandSettings:")

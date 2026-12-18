@@ -93,8 +93,13 @@ enum UtilityStyle {
 
 /// Use the same two-colour badge as the Dock at every size.
 struct UtilityLogo: View {
+    // Load the signed bundle's artwork directly. Launch Services may still
+    // have an older icon cached for this bundle identifier after an update.
+    static let artwork = Bundle.main.url(forResource: "AppIcon", withExtension: "icns")
+        .flatMap { NSImage(contentsOf: $0) }
+
     var body: some View {
-        Image(nsImage: NSApplication.shared.applicationIconImage)
+        Image(nsImage: Self.artwork ?? NSApplication.shared.applicationIconImage)
             .resizable()
             .interpolation(.high)
             .aspectRatio(1, contentMode: .fit)

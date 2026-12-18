@@ -1,6 +1,12 @@
 # Orbit Utilities
 
-## [Unreleased]
+## [0.2.10-beta.20.1] - 2026-12-19
+
+### Fixed
+
+- Review the introduction and highlights in About with the current Orbit icon. Jump straight to My tools, By task, Quick find or Orbit from the highlights.
+
+## [0.2.10-beta.20] - 2026-12-19
 
 ### Changed
 
