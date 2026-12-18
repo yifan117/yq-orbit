@@ -333,8 +333,10 @@
       precondition(notch.frame.height == initial.height + NotchGeometry.updateRow)
       await clickPanel(notch, x: notch.frame.width - 55, fromTop: notch.frame.height - 33)
       precondition(reviews == 1, "The review strip didn't reach the updater")
+      precondition(!state.expanded && !state.panelMounted && notch.frame.height == state.barHeight)
       updates.standardUserDriverWillFinishUpdateSession()
       updates.reviewProbe = nil
+      toggleIsland()
       await settle()
       // The state change and the window resize land on separate run loop turns.
       for _ in 0..<20 where state.updateAvailable || notch.frame != initial {
@@ -342,6 +344,29 @@
       }
       precondition(!state.updateAvailable && notch.frame == initial, "Update strip did not restore panel")
       print("Live offer, review click and panel restoration passed")
+      state.width = 760
+      state.height = 540
+      await settle()
+      let previousTab = state.tab
+      precondition(notch.frame.height >= 540)
+      updates.standardUserDriverWillShowModalAlert()
+      precondition(notch.frame.height == state.barHeight && !state.panelMounted && !pinnedIsland)
+      let alert = NSAlert()
+      alert.messageText = "Orbit update window test"
+      alert.addButton(withTitle: "OK")
+      let modal = NSApp.beginModalSession(for: alert.window)
+      _ = NSApp.runModalSession(modal)
+      enterNotch()
+      toggleIsland()
+      precondition(!state.expanded && !state.hovering && !notch.frame.intersects(alert.window.frame))
+      NSApp.endModalSession(modal)
+      alert.window.orderOut(nil)
+      state.width = 404
+      state.height = 215
+      toggleIsland()
+      await settle()
+      precondition(state.expanded && state.tab == previousTab && notch.frame == initial)
+      print("Maximum notch clears modal alert, suppresses hover and reopens after dismissal")
       for tab in [Tab.music, .focus, .awake] {
         state.select(tab, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         await settle()

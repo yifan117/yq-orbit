@@ -118,6 +118,9 @@ final class OrbitPanel: NSPanel {
   var layoutScheduled = false
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    OrbitUpdates.shared.prepareForUpdateWindow = { [weak self] in
+      self?.prepareForUpdateWindow()
+    }
     OrbitUpdates.shared.start()
     OrbitUtilities.shared.onIslandChange = { [weak self] active in
       guard let self else { return }
@@ -443,6 +446,7 @@ final class OrbitPanel: NSPanel {
   }
 
   func enterNotch() {
+    guard NSApp.modalWindow == nil else { return }
     if state.expanded {
       pendingClose?.cancel()
       return
@@ -450,7 +454,8 @@ final class OrbitPanel: NSPanel {
     guard !dismissedAtNotch, !drawerOpen, !state.panelMounted else { return }
     state.hovering = true
     delayedOpen { [weak self] in
-      guard let self, self.state.hovering, !self.state.expanded, !self.drawerOpen else { return }
+      guard let self, NSApp.modalWindow == nil, self.state.hovering,
+        !self.state.expanded, !self.drawerOpen else { return }
       self.hoverIsland = true
       self.state.hovering = false
       self.state.expanded = true
@@ -501,6 +506,7 @@ final class OrbitPanel: NSPanel {
   }
 
   func toggleIsland() {
+    guard NSApp.modalWindow == nil else { return }
     pendingOpen?.cancel()
     pendingClose?.cancel()
     state.hovering = false
@@ -524,6 +530,19 @@ final class OrbitPanel: NSPanel {
 
   func closePanels() {
     guard NSApp.modalWindow == nil else { return }
+    collapsePanels()
+  }
+
+  private func prepareForUpdateWindow() {
+    // Our panel sits above modal alerts. A normal animated close can leave
+    // its full window covering the alert until the modal loop exits.
+    collapsePanels()
+    dismissedAtNotch = true
+    state.finishCollapse(state.presentationID)
+    layout()
+  }
+
+  private func collapsePanels() {
     pendingOpen?.cancel()
     pendingClose?.cancel()
     closeDrawer()

@@ -19,6 +19,8 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
   @preconcurrency SPUStandardUserDriverDelegate
 {
   static let shared = OrbitUpdates()
+  // This must run synchronously before Sparkle enters AppKit's modal event loop.
+  var prepareForUpdateWindow: (() -> Void)?
   private var controller: SPUStandardUpdaterController?
   @Published private(set) var enabled = false
   @Published private(set) var ready: String?
@@ -63,7 +65,7 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
 
   func checkNow() {
     #if DEBUG
-      if let reviewProbe { reviewProbe(); return }
+      if let reviewProbe { prepareForUpdateWindow?(); reviewProbe(); return }
     #endif
     guard let updater = controller?.updater, !waitingForCheck else { return }
     // Let the SwiftUI menu close before requesting keyboard focus. Orbit is an
@@ -93,6 +95,7 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
       do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
     }
     guard !Task.isCancelled else { return }
+    prepareForUpdateWindow?()
     activate()
     guard updater.canCheckForUpdates else { blocked(); return }
     updater.checkForUpdates()
@@ -134,6 +137,12 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
   }
 
   var supportsGentleScheduledUpdateReminders: Bool { true }
+
+  func standardUserDriverWillShowModalAlert() {
+    // The user may have reopened Orbit while the network request was pending.
+    prepareForUpdateWindow?()
+  }
+
   func standardUserDriverShouldHandleShowingScheduledUpdate(
     _ update: SUAppcastItem, andInImmediateFocus immediateFocus: Bool
   ) -> Bool { false }
@@ -141,7 +150,11 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
   func standardUserDriverWillHandleShowingUpdate(
     _ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState
   ) {
-    if !handleShowingUpdate { ready = Self.label(version: update.displayVersionString, build: update.versionString) }
+    if handleShowingUpdate {
+      prepareForUpdateWindow?()
+    } else {
+      ready = Self.label(version: update.displayVersionString, build: update.versionString)
+    }
   }
 
   func updater(

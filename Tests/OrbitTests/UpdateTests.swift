@@ -69,6 +69,7 @@ import Testing
       "standardUserDriverShouldHandleShowingScheduledUpdate:andInImmediateFocus:",
       "standardUserDriverWillHandleShowingUpdate:forUpdate:state:",
       "standardUserDriverWillFinishUpdateSession",
+      "standardUserDriverWillShowModalAlert",
     ] {
       #expect(updates.responds(to: NSSelectorFromString(name)))
     }
@@ -89,6 +90,29 @@ import Testing
 }
 
 extension UpdateTests {
+  @Test func manualAndBlockedChecksClearThePanelBeforeActivating() async {
+    for available in [true, false] {
+      let updates = OrbitUpdates()
+      let probe = UpdateProbe()
+      probe.canCheckForUpdates = available
+      updates.prepareForUpdateWindow = { probe.actions.append("clear") }
+      await updates.presentCheck(probe, attempts: 0, activate: { probe.actions.append("activate") }) {
+        probe.actions.append("blocked")
+      }
+      #expect(probe.actions == ["clear", "activate", available ? "manual" : "blocked"])
+      updates.standardUserDriverWillShowModalAlert()
+      #expect(probe.actions.last == "clear")
+    }
+  }
+
+  @Test func backgroundChecksDoNotDismissTheNotch() {
+    let updates = OrbitUpdates()
+    let probe = UpdateProbe()
+    updates.prepareForUpdateWindow = { probe.actions.append("clear") }
+    updates.checkAtLaunch(probe)
+    #expect(probe.actions == ["background"])
+  }
+
   @Test func launchCheckHonoursOptOutAndExistingSession() {
     for enabled in [true, false] {
       for active in [true, false] {
