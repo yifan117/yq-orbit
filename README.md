@@ -6,14 +6,25 @@ Free, open-source tools for your Mac’s notch. Control music, hold files betwee
 
 [Download the signed app](https://getorbitmac.com/api/free-download) · [Release log](https://getorbitmac.com/releases/) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
-<p><img src="docs/screenshots/music.png" width="48%" alt="Music controls"><img src="docs/screenshots/shelf.png" width="48%" alt="Shelf holding files"></p>
-<p><img src="docs/screenshots/focus.png" width="48%" alt="Focus timer"><img src="docs/screenshots/tools-coffee.png" width="48%" alt="Tools"></p>
+<p align="center">
+  <img src="docs/screenshots/music.png" width="48%" alt="Spotify playback controls and album artwork in the Music tab">
+  <img src="docs/screenshots/shelf.png" width="48%" alt="Shelf holding Storyboard.pdf and Outline.txt between apps">
+</p>
+<p align="center">
+  <img src="docs/screenshots/focus.png" width="48%" alt="Focus timer with a duration slider and four presets">
+  <img src="docs/screenshots/awake.png" width="48%" alt="Awake set to one hour with Keep display on selected">
+</p>
 
-Open Orbit’s menu or scroll below Suggestions in Tools to find **Buy me a coffee**. Support is optional and opens the public creator page.
+## Orbit Utilities
 
-Choose **Orbit → Release log…** beside the notch for the full version history. [Beta 18.2](docs/releases/beta-18.2.md) brings the companion under the **Orbit Utilities** name. Open **Tools → All tools → Orbit Utilities → Open My tools** to get started. The [menu redesign](docs/releases/beta-18.md) brings **My tools**, **By task** and **Quick find** to Orbit Utilities. Press **⌘K** in its settings to search across 81 optional tools. Choose **Menu bar** to arrange your tabs and preview your selection.
+Open **Tools → All tools → Orbit Utilities → Open My tools** to choose from 81 optional tools. Your picks appear in **My tools**. Use **By task** to find tools for a video call or press **⌘K** to search by name.
 
-<p><img src="docs/screenshots/my-tools.png" width="56%" alt="My tools with four example tools"><img src="docs/screenshots/menu-bar.png" width="33%" alt="Menu bar tab order and icon picker"></p>
+<p align="center">
+  <img src="docs/screenshots/utilities-menu.png" width="37%" alt="Orbit Utilities menu with Stay awake presets and a Toolbox tab">
+  <img src="docs/screenshots/my-tools.png" width="59%" alt="My tools with Snap windows, Clipboard history, App volume and Stay awake">
+</p>
+
+[Explore Orbit Utilities](Utilities/README.md) · [See the menu bar settings](docs/screenshots/menu-bar.png) · [Read the Beta 18.2 notes](docs/releases/beta-18.2.md)
 
 To share feedback, expand the notch and choose **Orbit → Suggestions…**. You can also open **Tools → Suggestions**.
 
@@ -21,7 +32,7 @@ To share feedback, expand the notch and choose **Orbit → Suggestions…**. You
 
 No purchase or account is required to run Orbit. Everyone receives the same features and updates. Accounts are optional for suggestions.
 
-If Orbit saves you time, you can support development with US$5 once or US$5 per month. Monthly contributions renew until cancelled. All app features and updates stay free for everyone. Manage or cancel future renewals online at https://getorbitmac.com/support/manage/.
+Open Orbit’s menu or scroll below Suggestions in Tools to find **Buy me a coffee**. If Orbit saves you time, you can support development with US$5 once or US$5 per month. Monthly contributions renew until cancelled. All app features and updates stay free for everyone. Manage or cancel future renewals online at https://getorbitmac.com/support/manage/.
 
 ## Install
 
@@ -33,15 +44,20 @@ brew install --cask yifan117/tap/orbit
 
 See [all installation options](https://getorbitmac.com/#install) and the [tap README](https://github.com/yifan117/homebrew-tap) for updates, uninstalling and existing manual installations. This is a publisher tap, separate from Homebrew’s central cask repository.
 
-## Customise Orbit in Beta 17
+## Customise Orbit
 
 Open the **gear** beside the tabs to choose a highlight colour, resize the panel or configure updates. In **Tools → Edit tools**, choose your favourites. **All tools** and search still include the rest. Click a pin to add a tool as a tab. If the bar is full, choose the tab to replace. Drag to reorder in **Edit tabs**.
+
+<p align="center">
+  <img src="docs/screenshots/tools-coffee.png" width="48%" alt="Tools with pinned favourites, search, Suggestions and Buy me a coffee">
+  <img src="docs/screenshots/settings.png" width="48%" alt="Orbit settings with highlight colours, a custom colour picker and panel size controls">
+</p>
 
 Focus and Break show presets and the duration slider together. Use the minus and plus buttons for one-minute adjustments. [Read the Beta 17 notes](docs/releases/beta-17.md).
 
 ## Updates in Beta 16.2
 
-The planet to the left of the notch opens Orbit. A peach dot on the planet means an update is ready to review. Expand the notch and the dot moves to the caret beside **Orbit**. Choose **Review** at the bottom of the panel or **Orbit → Check for Updates…** at any time.
+Click the planet to the left of the notch to open Orbit’s menu. Choose **Release log…** for the full version history. A peach dot on the planet means an update is ready to review. Expand the notch and the dot moves to the caret beside **Orbit**. Choose **Review** at the bottom of the panel or **Orbit → Check for Updates…** at any time.
 
 Orbit checks at launch and daily by default. You can change this under **Orbit → Updates**. Automatic installation on quit is optional. [Read the release notes](docs/releases/beta-16.2.md).
 
@@ -51,7 +67,7 @@ Orbit checks at launch and daily by default. You can change this under **Orbit �
 
 Click the caret and then the pencil. Orbit now finds more running menu bar apps, recognises additional macOS items and remembers what you move to Overflow. A lock means macOS does not offer a placement switch. [Read the patch notes](docs/releases/beta-16.1.md).
 
-<p><img src="docs/screenshots/caret-overflow.png" width="164" alt="Sound, Bluetooth and Now Playing in the drawer beside the edit button"></p>
+<p><img src="docs/screenshots/caret-overflow.png" width="201" alt="Sound, Bluetooth, Wi-Fi and Now Playing in the overflow drawer beside the edit button"></p>
 
 [See the menu bar editor](docs/screenshots/caret-editor.png)
 
