@@ -19,6 +19,7 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
   @preconcurrency SPUStandardUserDriverDelegate
 {
   static let shared = OrbitUpdates()
+  static let releaseLogURL = URL(string: "https://getorbitmac.com/releases/")!
   private var controller: SPUStandardUpdaterController?
   @Published private(set) var enabled = false
   @Published private(set) var ready: String?
