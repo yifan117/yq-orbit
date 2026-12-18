@@ -1,5 +1,17 @@
 # Orbit Utilities
 
+## [0.2.10-beta.20.3] - 2026-12-19
+
+### Fixed
+
+- About now shows the same beta version as Orbit after an update.
+
+## [0.2.10-beta.20.2] - 2026-12-19
+
+### Fixed
+
+- Audio Shortcuts wait for device discovery and microphone changes, reject ambiguous configuration names and undo failed attempts to enable output groups.
+
 ## [0.2.10-beta.20.1] - 2026-12-19
 
 ### Fixed
