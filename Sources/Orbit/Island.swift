@@ -445,7 +445,7 @@ struct AwakeView: View {
               HStack {
                 Text("Indefinitely").foregroundStyle(peach)
                 Spacer()
-                Text("Until stopped")
+                Text("Resumes on relaunch")
               }
             }
           }
@@ -640,7 +640,7 @@ struct MusicView: View {
         }
         Spacer()
         if let state { PanelSizeMenu(state: state) }
-        if player.connected {
+        if player.linked {
           Button("Disconnect") { player.disconnect() }.foregroundStyle(secondaryInk)
         }
       }.font(.system(size: 12))
@@ -686,7 +686,7 @@ struct MusicView: View {
         )
         .foregroundStyle(secondaryInk)
         if !player.connected {
-          Button("Connect \(player.source.rawValue)") { player.connect() }.buttonStyle(
+          Button(player.connectTitle) { player.connect() }.buttonStyle(
             Chip(selected: true)
           ).frame(width: 165)
         }

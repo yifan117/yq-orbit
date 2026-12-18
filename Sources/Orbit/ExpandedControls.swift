@@ -285,7 +285,7 @@ struct ExpandedMusic: View {
             .accessibilityAddTraits(player.source == app ? .isSelected : [])
         }
         Spacer()
-        if player.connected {
+        if player.linked {
           Button("Disconnect") { player.disconnect() }.foregroundStyle(secondaryInk)
         }
         PanelSizeMenu(state: state)
@@ -309,7 +309,7 @@ struct ExpandedMusic: View {
           )
           .foregroundStyle(secondaryInk)
           if !player.connected {
-            Button("Connect \(player.source.rawValue)") { player.connect() }
+            Button(player.connectTitle) { player.connect() }
               .buttonStyle(PanelButton(primary: true)).frame(width: 175)
           }
         }.frame(maxHeight: .infinity)

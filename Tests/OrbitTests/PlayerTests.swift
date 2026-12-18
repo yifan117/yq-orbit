@@ -307,4 +307,89 @@ import Testing
     await p.waitForSpotify()
     #expect(f.sent == ["next track", "next track", "previous track"])
   }
+
+  @Test func spotifySurvivesUpdateWithoutCachingTrackOrStartingPlayback() async throws {
+    let name = "OrbitTests.\(UUID())"
+    let prefs = UserDefaults(suiteName: name)!
+    defer { prefs.removePersistentDomain(forName: name) }
+    let f = Players()
+    let first = f.make()
+    first.restore(prefs)
+    #expect(!first.linked)
+    first.connect()
+    await first.waitForSpotify()
+    #expect(first.connected && prefs.bool(forKey: Player.spotifyKey))
+    first.shutdown()
+    #expect(prefs.persistentDomain(forName: name)?.count == 1)
+    let next = f.make()
+    next.restore(prefs)
+    #expect(next.connected && next.playback.title.isEmpty && !next.playback.playing)
+    #expect(f.reads == [.spotify] && f.commands.isEmpty)
+    let id = UUID()
+    next.visible(id, true)
+    defer { next.visible(id, false) }
+    try await Task.sleep(for: .milliseconds(200))
+    await next.waitForSpotify()
+    #expect(f.reads == [.spotify, .spotify] && f.commands.isEmpty)
+    next.select(.music)
+    next.disconnect()
+    next.select(.spotify)
+    #expect(next.connected)
+    next.disconnect()
+    next.shutdown()
+    let last = f.make()
+    last.restore(prefs)
+    #expect(!last.linked && !prefs.bool(forKey: Player.spotifyKey))
+  }
+
+  @Test func spotifyRelaunchOnlyReattachesWhileRemembered() async {
+    let name = "OrbitTests.\(UUID())"
+    let prefs = UserDefaults(suiteName: name)!
+    defer { prefs.removePersistentDomain(forName: name) }
+    prefs.set(true, forKey: Player.spotifyKey)
+    let f = Players()
+    f.running.remove(.spotify)
+    let p = f.make()
+    p.restore(prefs)
+    #expect(!p.connected && p.linked && p.connectTitle == "Open Spotify")
+    f.running.insert(.spotify)
+    p.spotifyAvailabilityChanged()
+    #expect(p.connected && f.commands.isEmpty && f.reads.isEmpty)
+    p.select(.music)
+    f.running.remove(.spotify)
+    p.spotifyAvailabilityChanged()
+    #expect(!p.linked && p.source == .music)
+    p.select(.spotify)
+    #expect(!p.connected && p.linked)
+    p.disconnect()
+    f.running.insert(.spotify)
+    p.spotifyAvailabilityChanged()
+    #expect(!p.connected && !p.linked && !prefs.bool(forKey: Player.spotifyKey))
+  }
+
+  @Test func spotifyDenialForgetsConsentAndTransientFailureDoesNot() async {
+    let name = "OrbitTests.\(UUID())"
+    let prefs = UserDefaults(suiteName: name)!
+    defer { prefs.removePersistentDomain(forName: name) }
+    let f = Players()
+    let p = f.make()
+    p.restore(prefs)
+    f.unavailable = true
+    p.connect()
+    await p.waitForSpotify()
+    #expect(!prefs.bool(forKey: Player.spotifyKey))
+    f.unavailable = false
+    f.idle.insert(.spotify)
+    p.refresh()
+    await p.waitForSpotify()
+    #expect(prefs.bool(forKey: Player.spotifyKey))
+    f.unavailable = true
+    p.refresh()
+    await p.waitForSpotify()
+    #expect(prefs.bool(forKey: Player.spotifyKey))
+    f.denied.insert(.spotify)
+    p.refresh()
+    await p.waitForSpotify()
+    #expect(!p.linked && !prefs.bool(forKey: Player.spotifyKey))
+  }
 }

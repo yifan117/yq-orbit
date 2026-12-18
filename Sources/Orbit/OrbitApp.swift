@@ -186,10 +186,15 @@ final class OrbitPanel: NSPanel {
       in: &subscriptions)
     let workspace = NSWorkspace.shared.notificationCenter
     for name in [
-      NSWorkspace.willSleepNotification, NSWorkspace.willPowerOffNotification,
+      NSWorkspace.willSleepNotification,
       NSWorkspace.sessionDidResignActiveNotification,
     ] {
       workspace.addObserver(self, selector: #selector(suspend), name: name, object: nil)
+    }
+    workspace.addObserver(
+      self, selector: #selector(powerOff), name: NSWorkspace.willPowerOffNotification, object: nil)
+    for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+      workspace.addObserver(self, selector: #selector(playerChanged(_:)), name: name, object: nil)
     }
     workspace.addObserver(
       self, selector: #selector(pauseHistory), name: NSWorkspace.screensDidSleepNotification,
@@ -262,9 +267,8 @@ final class OrbitPanel: NSPanel {
     if !isSmokeTest {
       state.restore(.standard)
       OrbitHighlight.shared.restore(.standard)
-      // Only an explicit launch request can start a session. Never restore
-      // one from preferences on login, wake, or a normal relaunch.
-      if CommandLine.arguments.contains("--awake-indefinitely") {
+      if CommandLine.arguments.contains("--awake-indefinitely"), state.awake?.duration != .indefinite {
+        if state.awake != nil { state.stopAwake() }
         state.choice = .indefinite
         state.toggleAwake()
       }
@@ -308,8 +312,7 @@ final class OrbitPanel: NSPanel {
     shortcuts.accessTask?.cancel()
     shortcuts.syncTask?.cancel()
     desktop.shutdown()
-    state.stopAwake()
-    state.player.disconnect()
+    state.prepareForExit()
     tracking.forEach { NSEvent.removeMonitor($0) }
     NSWorkspace.shared.notificationCenter.removeObserver(self)
   }
@@ -330,11 +333,22 @@ final class OrbitPanel: NSPanel {
   }
   @objc func displayChanged() { state.checkAwake() }
 
+  @objc private func playerChanged(_ notification: Notification) {
+    guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+      app.bundleIdentifier == MusicApp.spotify.id else { return }
+    state.player.spotifyAvailabilityChanged()
+  }
+
+  @objc private func powerOff() {
+    state.prepareForExit()
+    pauseHistory()
+  }
+
   @objc func suspend() {
     desktop.hide()
     suspended = true
     state.clipboard.setPaused(true)
-    state.stopAwake()
+    if state.awake != nil { state.stopAwake() }
     closePanels()
   }
 
