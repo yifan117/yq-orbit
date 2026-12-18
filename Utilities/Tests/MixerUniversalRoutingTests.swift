@@ -689,6 +689,33 @@ enum MixerUniversalRoutingContract {
                      "only the last requested default receives the pending boost")
     }
 
+    private static func orbitTakesPriority(_ suite: TestSuite) {
+        let session = SoundSourceHandoff()
+        let app = URL(fileURLWithPath: "/Applications/SoundSource.app")
+        var quits: [pid_t] = []
+        var reopened: [URL] = []
+        func client(_ pid: pid_t, acceptsQuit: Bool = true) -> SoundSourceHandoff.Client {
+            .init(pid: pid, url: app) { quits.append(pid); return acceptsQuit }
+        }
+        session.takePriority(over: [])
+        session.release { reopened.append($0) }
+        suite.expect(reopened.isEmpty, "Orbit never starts SoundSource if it was absent")
+        session.takePriority(over: [client(100, acceptsQuit: false)])
+        session.takePriority(over: [client(100)])
+        session.release { reopened.append($0) }
+        suite.expect(quits == [100] && reopened.isEmpty, "refused quits are neither repeated nor restored")
+        session.takePriority(over: [client(101)])
+        session.takePriority(over: [client(101)])
+        session.takePriority(over: [])
+        session.takePriority(over: [client(102)])
+        session.takePriority(over: [])
+        suite.expect(quits == [100, 101, 102] && reopened.isEmpty,
+                     "Orbit keeps priority across relaunches with one request per instance")
+        session.release { reopened.append($0) }
+        session.release { reopened.append($0) }
+        suite.expect(reopened == [app], "releasing audio reopens exactly the app Orbit quit, once")
+    }
+
     private static func soundSourceHandoff(_ suite: TestSuite) {
         let id = "com.spotify.client"
         let soundSource = "com.rogueamoeba.soundsource"
@@ -737,6 +764,7 @@ enum MixerUniversalRoutingContract {
     }
 
     static func run(_ suite: TestSuite) {
+        orbitTakesPriority(suite)
         soundSourceHandoff(suite)
         startingTap(suite)
         muteDuringHandoff(suite)

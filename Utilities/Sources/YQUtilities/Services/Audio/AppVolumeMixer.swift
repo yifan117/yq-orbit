@@ -213,6 +213,9 @@ final class AppVolumeMixer: ObservableObject {
     @Published private(set) var apps: [MixerApp] = []
     @Published private(set) var soundSourceRunning = false
     private var runningAppsObservation: NSKeyValueObservation?
+    private var soundSourceLaunchObserver: NSObjectProtocol?
+    private let soundSourceHandoff = SoundSourceHandoff()
+    @Published private(set) var preferOrbit = UserDefaults.standard.bool(forKey: SoundSourceHandoff.preferenceKey)
     static let soundSourceNotice = "SoundSource is managing playback. Quit it to resume Orbit’s app volumes, mutes, routing and effects."
     @Published private(set) var outputDevices: [MixerOutputDevice] = []
     @Published private(set) var currentOutputDeviceUID: String? {
@@ -401,11 +404,23 @@ final class AppVolumeMixer: ObservableObject {
     // audio daemon may outlive the app or serve a different Rogue Amoeba tool.
     private func checkSoundSource() {
         guard !stopped, processMonitoringEnabled else { return }
-        updateSoundSource(runningBundleIDs: NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+        updateSoundSource(runningBundleIDs: running.compactMap(\.bundleIdentifier))
+        if preferOrbit {
+            soundSourceHandoff.takePriority(over: running.compactMap(SoundSourceHandoff.client))
+        }
+    }
+
+    func setPreferOrbit(_ enabled: Bool) {
+        guard enabled != preferOrbit else { return }
+        preferOrbit = enabled
+        UserDefaults.standard.set(enabled, forKey: SoundSourceHandoff.preferenceKey)
+        if enabled { checkSoundSource() }
+        else { soundSourceHandoff.release() }
     }
 
     private func updateSoundSource(runningBundleIDs: [String]) {
-        let running = runningBundleIDs.contains { $0.lowercased() == "com.rogueamoeba.soundsource" }
+        let running = runningBundleIDs.contains { $0.lowercased() == SoundSourceHandoff.bundleID }
         guard running != soundSourceRunning else { return }
         soundSourceRunning = running
         // Neither an old HAL snapshot nor an engine still being constructed
@@ -429,6 +444,15 @@ final class AppVolumeMixer: ObservableObject {
             if runningAppsObservation == nil {
                 runningAppsObservation = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
                     DispatchQueue.main.async { self?.checkSoundSource() }
+                }
+                // The running-apps list can change before a new process is
+                // ready to receive a polite termination request.
+                soundSourceLaunchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+                ) { [weak self] note in
+                    guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                          app.bundleIdentifier?.lowercased() == SoundSourceHandoff.bundleID else { return }
+                    self?.checkSoundSource()
                 }
             }
             checkSoundSource()
@@ -486,8 +510,13 @@ final class AppVolumeMixer: ObservableObject {
         stopped = true
         runningAppsObservation?.invalidate()
         runningAppsObservation = nil
+        if let soundSourceLaunchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(soundSourceLaunchObserver)
+            self.soundSourceLaunchObserver = nil
+        }
         releasePlaybackEngines()
         restoreLoweredOutputVolume()
+        soundSourceHandoff.release()
     }
 
     private func releasePlaybackEngines() {
