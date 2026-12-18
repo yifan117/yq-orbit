@@ -2,7 +2,7 @@
 
 Free, open-source tools for your Mac’s notch. Control music, hold files between apps, run Focus and break timers, and keep a task awake. Install only on Apple silicon with macOS 14 or later.
 
-**0.2.7 Beta 17 · Build 31**
+**0.2.7 Beta 17.1 · Build 33**
 
 [Download the signed app](https://getorbitmac.com/api/free-download) · [Release log](https://getorbitmac.com/releases/) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
@@ -10,6 +10,8 @@ Free, open-source tools for your Mac’s notch. Control music, hold files betwee
 <p><img src="docs/screenshots/focus.png" width="48%" alt="Focus timer"><img src="docs/screenshots/tools-coffee.png" width="48%" alt="Tools"></p>
 
 Open Orbit’s menu or scroll below Suggestions in Tools to find **Buy me a coffee**. Support is optional and opens the public creator page.
+
+Choose **Orbit → Release log…** beside the notch for the full version history. [Beta 17.1](docs/releases/beta-17.1.md) also keeps update windows visible when the panel is expanded.
 
 To share feedback, expand the notch and choose **Orbit → Suggestions…**. You can also open **Tools → Suggestions**.
 

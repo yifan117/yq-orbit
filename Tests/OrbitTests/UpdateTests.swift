@@ -5,6 +5,10 @@ import Testing
 @testable import Orbit
 
 @MainActor struct UpdateTests {
+  @Test func releaseLogIsPublicAndSeparateFromUpdateChecks() {
+    #expect(OrbitUpdates.releaseLogURL.absoluteString == "https://getorbitmac.com/releases/")
+  }
+
   @Test func reviewStripFitsWithoutChangingStoredSize() {
     let state = OrbitState()
     for limit in [CGSize(width: 496, height: 342), CGSize(width: 1500, height: 900)] {
