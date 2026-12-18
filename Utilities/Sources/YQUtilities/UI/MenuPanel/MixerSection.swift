@@ -60,12 +60,14 @@ struct MixerSection: View {
         VStack(alignment: .leading, spacing: 8) {
             audioDevicesSection
 
-            if AppVolumeMixer.isSupported, (!visibleApps.isEmpty || mixer.needsPermission) {
+            if AppVolumeMixer.isSupported, (!visibleApps.isEmpty || mixer.needsPermission || mixer.soundSourceRunning) {
                 Divider()
             }
 
             if !AppVolumeMixer.isSupported {
                 emptyLabel(l10n.s.mixerUnavailable)
+            } else if mixer.soundSourceRunning {
+                emptyLabel(AppVolumeMixer.soundSourceNotice)
             } else if mixer.needsPermission {
                 permissionHint
             } else if visibleApps.isEmpty {

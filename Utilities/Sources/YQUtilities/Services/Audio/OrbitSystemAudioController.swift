@@ -78,6 +78,7 @@ private enum OrbitSystemAudioPIDs {
     }
 
     func softwareVolume(uid: String) -> Double? {
+        guard !AppVolumeMixer.shared.soundSourceRunning else { return nil }
         if let stored = volumes[uid] { return stored }
         // Use the mixer's asynchronously refreshed hardware snapshot. A UI
         // read or media-key gesture must never synchronously query the HAL.
@@ -88,6 +89,7 @@ private enum OrbitSystemAudioPIDs {
     }
 
     func setSoftwareVolume(uid: String, volume: Double) throws {
+        guard !AppVolumeMixer.shared.soundSourceRunning else { throw OrbitSystemAudioError.unavailable }
         guard !uid.isEmpty, uid.count <= 1024, uid != AirPlayRouteManager.airPlaySentinelUID,
               volume.isFinite, (0...1).contains(volume), volumes[uid] != nil || volumes.count < 512 else {
             throw OrbitSystemAudioError.invalidConfiguration
@@ -132,7 +134,7 @@ private enum OrbitSystemAudioPIDs {
     }
 
     private func apply() {
-        guard active else { return }
+        guard active, !AppVolumeMixer.shared.soundSourceRunning else { return }
         guard #available(macOS 14.4, *), let uid = OrbitSystemAudioHAL.defaultUID() else {
             stop(deactivate: false); status = "System audio processing requires macOS 14.4 or later and an available output."; return
         }

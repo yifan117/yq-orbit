@@ -46,6 +46,13 @@ import Foundation
                         AppVolumeMixer.shared.reconcileAudioEffects();configureSystem()
                     }
                 }.store(in: &subscriptions)
+            AppVolumeMixer.shared.$soundSourceRunning.removeDuplicates().receive(on: DispatchQueue.main).sink { _ in
+                MainActor.assumeIsolated {
+                    guard active else { return }
+                    configureSystem()
+                    center.refreshSoftwareControls()
+                }
+            }.store(in: &subscriptions)
             AppVolumeMixer.shared.$systemOutputVolume.receive(on: DispatchQueue.main).sink { _ in
                 MainActor.assumeIsolated { if active { configureKeys() } }
             }.store(in: &subscriptions)
@@ -76,6 +83,10 @@ import Foundation
     }
     private static func configureSystem() {
         configureKeys()
+        guard !AppVolumeMixer.shared.soundSourceRunning else {
+            OrbitSystemAudioController.shared.stop()
+            return
+        }
         let store = OrbitAudioEffectsStore.shared
         var settings = store.settings(for: "*");settings.metering = store.meteringRequested(for: "*")
         OrbitSystemAudioController.shared.configure(settings: settings,

@@ -84,8 +84,18 @@ enum MixerUniversalRoutingContract {
             let gainBox = MixerGainBox(4)
             init() { render() }
             func render() { gainBox.confirm(gainBox.ticket) }
+            var stopped = false
+            func stop() { stopped = true }
         }
         var engines: [String: Engine] = [:]
+        var soundSourceRunning = false
+        var needsPermission = false
+        var configurationRepairs: [String: CFAbsoluteTime] = [:]
+        var engineChangeAt: [String: Double] = [:]
+        var objectsLostAt: [String: Double] = [:]
+        var engineRenderProgress: [String: MixerRoutingSupport.EngineRenderObservation] = [:]
+        var listeners: Set<AudioObjectID> = []
+        func pruneRunningListeners(keeping current: Set<AudioObjectID>) { listeners.formIntersection(current) }
         var stopped = false
         func beginBuild(_ id: String) -> Int? {
             let target = MixerEngineRecovery.Configuration(objects: [100], outputDeviceUID: "airpods")
@@ -679,7 +689,55 @@ enum MixerUniversalRoutingContract {
                      "only the last requested default receives the pending boost")
     }
 
+    private static func soundSourceHandoff(_ suite: TestSuite) {
+        let id = "com.spotify.client"
+        let soundSource = "com.rogueamoeba.soundsource"
+        let daemon = "com.rogueamoeba.arkaudiod"
+        let mixer = Mixer()
+        let saved = mixer.volumes
+        defer { mixer.volumes = saved }
+        mixer.volumes = [id: 0.95]
+        mixer.savedRoutes = ["other": "speakers"]
+        mixer.sessionRoutes = ["session": "airpods"]
+        var spotify = row(id, persistenceID: id)
+        spotify.volume = 0.95
+        mixer.apps = [spotify]
+        mixer.updateSoundSource(runningBundleIDs: [daemon, id, soundSource + ".helper"])
+        suite.expect(mixer.appNeedsEngine(spotify) && mixer.refreshCount == 0,
+                     "a daemon or a similarly named helper alone does not disable mixing")
+
+        let installed = Mixer.Engine()
+        mixer.engines[id] = installed
+        mixer.listeners = [100]
+        mixer.needsPermission = true
+        let stale = mixer.refresh.begin()!
+        let token = mixer.beginBuild(id)!
+        let pending = mixer.builds.pending[id]!
+        mixer.updateSoundSource(runningBundleIDs: [id, soundSource.uppercased(), daemon])
+        suite.expect(installed.stopped && mixer.engines.isEmpty && mixer.listeners.isEmpty
+                     && mixer.apps.isEmpty && !mixer.needsPermission && !mixer.appNeedsEngine(spotify),
+                     "SoundSource releases live Spotify playback and disables new taps")
+        suite.expect(!mixer.refresh.finish(stale) && !mixer.builds.isCurrent(id, token: token)
+                     && pending.gainBox.value == 0,
+                     "a late snapshot or in-progress AirPods tap cannot restore duplicate playback")
+        mixer.updateSoundSource(runningBundleIDs: [soundSource, "anotherApp"])
+        suite.expect(mixer.refreshCount == 1, "unrelated launches leave SoundSource in control")
+        suite.expect(mixer.setUniversalOutputDeviceUID("airpods") && mixer.savedRoutes["other"] == "speakers"
+                     && mixer.sessionRoutes["session"] == "airpods" && mixer.volumes[id] == 0.95,
+                     "device switching during bypass preserves session and saved app settings")
+        let paused = mixer.refresh.begin()!
+        mixer.updateSoundSource(runningBundleIDs: [daemon, id])
+        suite.expect(!mixer.refresh.finish(paused) && mixer.appNeedsEngine(spotify)
+                     && mixer.volumes[id] == 0.95 && mixer.beginBuild(id) != nil,
+                     "quitting SoundSource restores processing even when its daemon remains")
+        let startup = Mixer()
+        startup.updateSoundSource(runningBundleIDs: [soundSource])
+        suite.expect(!startup.appNeedsEngine(spotify) && startup.refreshCount == 1,
+                     "SoundSource already running at startup prevents the first saved volume tap")
+    }
+
     static func run(_ suite: TestSuite) {
+        soundSourceHandoff(suite)
         startingTap(suite)
         muteDuringHandoff(suite)
         muteRestoredLevel(suite)
