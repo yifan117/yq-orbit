@@ -25,7 +25,7 @@ import Testing
     #expect(!state.displayLease.active && !state.lease.active && state.awake == nil)
   }
 
-  @Test func savedPreferenceDoesNotRestartSession() throws {
+  @Test func displayPreferenceAloneDoesNotRestartStoppedSession() throws {
     let name = "Orbit.AwakeTests." + UUID().uuidString
     let prefs = try #require(UserDefaults(suiteName: name))
     defer { prefs.removePersistentDomain(forName: name) }
@@ -39,6 +39,7 @@ import Testing
     #expect(first.lease.heldBySystem && !first.displayLease.active)
     first.checkAwake()
     #expect(first.lease.heldBySystem && !first.displayLease.active)
+    first.stopAwake()
     let next = OrbitState()
     next.restore(prefs)
     #expect(!next.keepDisplayOn && next.awake == nil && !next.lease.active)

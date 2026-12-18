@@ -2,7 +2,7 @@ import AppKit
 import IOKit.pwr_mgt
 import SwiftUI
 
-enum DurationChoice: Equatable {
+enum DurationChoice: Equatable, Codable {
   case minutes(Int)
   case indefinite
 
@@ -98,7 +98,7 @@ enum Tab: String, CaseIterable {
   }
 }
 
-struct Session {
+struct Session: Codable, Equatable {
   let duration: DurationChoice
   let started: Date
   var end: Date? {
@@ -229,7 +229,7 @@ func timeString(_ seconds: Int) -> String {
   let colorSampler = NSColorSampler()
   let clipboard = ClipboardStore()
   let workbench = Workbench()
-  func restore(_ prefs: UserDefaults) {
+  func restore(_ prefs: UserDefaults, at date: Date = Date()) {
     preferences = prefs
     myTools = Tool.restoredTools(prefs.stringArray(forKey: "myTools"))
     quickActionIDs = prefs.stringArray(forKey: "quickActionIDs").map(QuickAction.sanitized) ?? QuickAction.defaults
@@ -247,6 +247,31 @@ func timeString(_ seconds: Int) -> String {
     width = CGFloat(min(760, max(404, prefs.integer(forKey: "panelWidth"))))
     height = CGFloat(min(540, max(215, prefs.integer(forKey: "panelHeight"))))
     if prefs.bool(forKey: "history") { clipboard.start() }
+    player.restore(prefs)
+    restoreAwake(at: date)
+  }
+
+  // Keep the original start and duration. Relaunching must never restart a
+  // countdown or interpret a corrupt duration as an indefinite session.
+  static let awakeKey = "orbit.awake.session.v1"
+  private func restoreAwake(at date: Date) {
+    guard awake == nil, let preferences,
+      preferences.object(forKey: Self.awakeKey) != nil else { return }
+    guard let data = preferences.data(forKey: Self.awakeKey),
+      let session = try? JSONDecoder().decode(Session.self, from: data),
+      session.duration.valid, session.started <= date,
+      session.end.map({ $0 > date }) ?? true
+    else {
+      preferences.removeObject(forKey: Self.awakeKey)
+      return
+    }
+    choice = session.duration
+    if case .minutes(let n) = choice {
+      custom = ![15, 30, 60, 120].contains(n)
+      hours = n / 60
+      minutes = n % 60
+    }
+    startAwake(session, at: date)
   }
 
   @Published var now = Date()
@@ -261,14 +286,22 @@ func timeString(_ seconds: Int) -> String {
       return
     }
     guard choice.valid else { return }
-    now = Date()
-    let session = Session(duration: choice, started: now)
-    guard lease.start(until: session.end, at: now) else {
+    let date = Date()
+    startAwake(Session(duration: choice, started: date), at: date)
+  }
+
+  private func startAwake(_ session: Session, at date: Date) {
+    now = date
+    guard lease.start(until: session.end, at: date) else {
+      preferences?.removeObject(forKey: Self.awakeKey)
       awakeError = "Couldn’t keep Mac awake."
       return
     }
     awakeError = nil
     awake = session
+    if let data = try? JSONEncoder().encode(session) {
+      preferences?.set(data, forKey: Self.awakeKey)
+    }
     if keepDisplayOn { setKeepDisplayOn(true, at: now) }
     updateTimer()
   }
@@ -312,6 +345,18 @@ func timeString(_ seconds: Int) -> String {
   }
 
   func stopAwake() {
+    preferences?.removeObject(forKey: Self.awakeKey)
+    releaseAwake()
+  }
+
+  // Quitting and updating release both IOKit assertions immediately. Stop
+  // and explicit sleep also forget the saved session.
+  func prepareForExit() {
+    releaseAwake()
+    player.shutdown()
+  }
+
+  private func releaseAwake() {
     displayLease.stop()
     lease.stop()
     awake = nil

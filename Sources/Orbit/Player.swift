@@ -30,6 +30,44 @@ enum MusicApp: String, CaseIterable {
     set { sessions[source] = newValue }
   }
   var connected: Bool { playback.connected }
+  private var preferences: UserDefaults?
+  static let spotifyKey = "orbit.spotify.linked.v1"
+  @Published private(set) var spotifyLinked = false
+  var linked: Bool { connected || (source == .spotify && spotifyLinked) }
+  var connectTitle: String {
+    source == .spotify && spotifyLinked ? "Open Spotify" : "Connect \(source.rawValue)"
+  }
+
+  // Remember consent only. Never persist song metadata, play state or pending
+  // commands, and never launch a player or send a Play event on restoration.
+  func restore(_ prefs: UserDefaults) {
+    preferences = prefs
+    spotifyLinked = prefs.bool(forKey: Self.spotifyKey)
+    spotifyAvailabilityChanged()
+  }
+
+  func spotifyAvailabilityChanged() {
+    guard spotifyLinked, pendingLaunch[.spotify] == nil else { return }
+    if isRunning(.spotify) {
+      guard sessions[.spotify]?.connected != true else { return }
+      sessions[.spotify] = Playback(connected: true, message: "Connecting to Spotify…")
+      if source == .spotify { resumeUpdates() }
+    } else {
+      playerClosed(.spotify)
+    }
+  }
+
+  private func playerClosed(_ app: MusicApp) {
+    if source == app { stopUpdates() }
+    sessions[app] = app == .spotify && spotifyLinked
+      ? Playback(message: "Controls will return when Spotify opens.") : nil
+  }
+
+  func shutdown() {
+    stopUpdates()
+    pendingLaunch.removeAll()
+    sessions.removeAll()
+  }
 
   #if DEBUG
     func waitForSpotify() async { await worker?.value }
@@ -80,7 +118,7 @@ enum MusicApp: String, CaseIterable {
     source = app
     guard connected else { return }
     guard isRunning(app) else {
-      disconnect()
+      playerClosed(app)
       return
     }
     resumeUpdates()
@@ -129,6 +167,10 @@ enum MusicApp: String, CaseIterable {
   }
 
   func disconnect() {
+    if source == .spotify {
+      spotifyLinked = false
+      preferences?.removeObject(forKey: Self.spotifyKey)
+    }
     stopUpdates()
     pendingLaunch[source] = nil
     sessions[source] = nil
@@ -158,7 +200,10 @@ enum MusicApp: String, CaseIterable {
     let wasVisible = !viewers.isEmpty
     if active { viewers.insert(id) } else { viewers.remove(id) }
     guard wasVisible != !viewers.isEmpty else { return }
-    if active { resumeUpdates() } else { stopUpdates() }
+    if active {
+      if source == .spotify && spotifyLinked && !connected { spotifyAvailabilityChanged() }
+      else { resumeUpdates() }
+    } else { stopUpdates() }
   }
 
   private func resumeUpdates() {
@@ -288,7 +333,7 @@ enum MusicApp: String, CaseIterable {
   // Only adjacent absolute changes can be collapsed. Never retry a relative action.
   private func enqueue(_ request: SpotifyBridge.Request) -> Bool {
     guard connected, source == .spotify else { return false }
-    guard isRunning(.spotify) else { disconnect(); return false }
+    guard isRunning(.spotify) else { playerClosed(.spotify); return false }
     if request == .read {
       guard worker == nil else { return false }
     } else {
@@ -312,12 +357,17 @@ enum MusicApp: String, CaseIterable {
       let result = await spotify(request)
       guard !Task.isCancelled, source == .spotify, connected else { return }
       switch result {
-      case .closed: disconnect(); return
+      case .closed: playerClosed(.spotify); return
       case .denied:
         disconnect()
         playback.message = "Allow Orbit in Privacy & Security → Automation."
         return
-      default: break
+      case .track, .idle, .delivered:
+        if !spotifyLinked {
+          spotifyLinked = true
+          preferences?.set(true, forKey: Self.spotifyKey)
+        }
+      case .unavailable: break
       }
       if !queue.isEmpty { continue }
       worker = nil
