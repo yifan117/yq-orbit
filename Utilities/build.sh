@@ -749,14 +749,17 @@ mkdir -p "$AU_HOST/Contents/MacOS" "$AU_HOST/Contents/Resources"
 cp build/OrbitAudioUnitHost "$AU_HOST/Contents/MacOS/OrbitAudioUnitHost"
 cp Resources/OrbitAudioUnitHost-Info.plist "$AU_HOST/Contents/Info.plist"
 cp Resources/OrbitAudioUnitHost.entitlements "$AU_HOST/Contents/Resources/Signing.entitlements"
-# App Intents extraction requires full Xcode, not the standalone CLT.
-# Keep local builds possible; customer release checks must require metadata.
-if INTENTS_PROCESSOR="$(xcrun --find appintentsmetadataprocessor 2>/dev/null)"; then
-    "$INTENTS_PROCESSOR" --binary-file "build/$EXECUTABLE" --module-name YQUtilities \
-        --sdk-root "$SDK" --target-triple "$TARGET" --deployment-target 14.0 \
-        --output "$STAGE/Contents/Resources" --compile-time-extraction
+# Import only validated data files, never a CI executable or signature.
+if [[ -n "${ORBIT_AUDIO_METADATA:-}" ]]; then
+    python3 Tools/audio_metadata.py import "$ORBIT_AUDIO_METADATA" "$STAGE/Contents/Resources" "$APP_BUNDLE_ID"
+elif xcrun --find appintentsmetadataprocessor >/dev/null 2>&1; then
+    Tools/audio-intents.zsh "$STAGE/Contents/Resources" "$APP_BUNDLE_ID" "$SDK"
+    rm "$STAGE/Contents/Resources/source.json"
+elif [[ "${ORBIT_REQUIRE_SHORTCUTS:-0}" == 1 ]]; then
+    echo "Audio Shortcuts require full Xcode or ORBIT_AUDIO_METADATA." >&2
+    exit 1
 else
-    echo "⚠ Full Xcode is required to package Shortcuts metadata; actions are not registered in this local build."
+    echo "Local build without audio Shortcuts. Use full Xcode or ORBIT_AUDIO_METADATA for distribution."
 fi
 FINDER_EXTENSION="$STAGE/Contents/PlugIns/YQUtilitiesFinderNewFile.appex"
 mkdir -p "$FINDER_EXTENSION/Contents/MacOS" "$FINDER_EXTENSION/Contents/Resources"

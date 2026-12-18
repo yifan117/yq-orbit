@@ -66,3 +66,25 @@ struct OrbitAudioMuteLease: Equatable {
         return self.deviceUID == deviceUID && abs(volume) < 0.0001
     }
 }
+
+struct OrbitAudioGroupMember: Codable, Equatable, Identifiable {
+    var uid: String
+    var level: Double = 1
+    var muted = false
+    var id: String { uid }
+    var gain: Float { muted ? 0 : Float(level) }
+    var isValid: Bool { !uid.isEmpty && uid.count <= 1024 && level.isFinite && (0...1).contains(level) }
+}
+
+struct OrbitAudioGroup: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var name: String
+    var members: [OrbitAudioGroupMember]
+    var uid: String { "com.yqsoftware.orbit.output-group." + id.uuidString.lowercased() }
+    var isValid: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && name.count <= 60
+            && members.count <= 16 && members.allSatisfy(\.isValid)
+            && Set(members.map(\.uid)).count == members.count
+            && members.allSatisfy { !$0.uid.hasPrefix("com.yqsoftware.orbit.output-group.") }
+    }
+}

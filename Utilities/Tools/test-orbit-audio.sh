@@ -18,7 +18,7 @@ swiftc -O "$audio/OrbitAudioEffects.swift" "$audio/OrbitAudioEffectsStore.swift"
 "$scratch/store"
 swiftc -O "$audio/OrbitAudioUnitHost.swift" "$audio/OrbitAudioUnitWorker.swift" "$audio/OrbitAudioUnitRack.swift" "$audio/OrbitAudioWorkerTrust.swift" \
     "$audio/OrbitAudioEffects.swift" "$audio/OrbitAudioEffectsStore.swift" "$audio/OrbitAudioPreparedPipeline.swift" \
-    "$audio/OrbitAudioGroups.swift" "$audio/OrbitAudioGroupAirPlay.swift" "$audio/OrbitSystemAudioProtocol.swift" \
+    "$audio/OrbitAudioGroups.swift" "$audio/OrbitAudioGroupAirPlay.swift" "$audio/OrbitAudioControlTypes.swift" "$audio/OrbitSystemAudioProtocol.swift" \
     "$audio/OrbitAudioTapScratch.swift" "$audio/MixerRender.swift" "$audio/BoostLimiter.swift" \
     Tests/OrbitAudioUnit/Boundary.swift Tests/OrbitAudioUnit/OrbitAudioUnitHostTests.swift -o "$scratch/units"
 if [[ $# -gt 0 ]]; then
