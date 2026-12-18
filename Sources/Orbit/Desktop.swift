@@ -48,7 +48,8 @@ struct AppearanceView: View {
         if updates.enabled {
           Divider()
           HStack {
-            Button("Check for Updates…") { updates.checkNow() }.disabled(updates.waitingForCheck)
+            Button(updates.waitingForCheck ? "Checking…" : "Check for Updates…") { updates.checkNow() }
+              .buttonStyle(.plain).disabled(updates.waitingForCheck)
               .foregroundStyle(peach)
             Spacer()
             Toggle("Check on launch and daily", isOn: Binding(get: { updates.checks }, set: updates.setChecks))
