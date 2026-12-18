@@ -241,6 +241,9 @@ struct IslandView: View {
                 }
               }
             }
+            Button("Release log…", systemImage: "clock.arrow.circlepath") {
+              NSWorkspace.shared.open(OrbitUpdates.releaseLogURL)
+            }
             Button(action: OrbitSupport.open) {
               Label("Buy me a coffee…", systemImage: "cup.and.saucer")
             }

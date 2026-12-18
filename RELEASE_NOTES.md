@@ -24,6 +24,55 @@ Click the Orbit logo beside the notch and choose **Suggestions…** from any tab
 
 Choose **Orbit → Check for Updates…**, [download the signed disk image](https://getorbitmac.com/#install) or run `brew upgrade --cask yifan117/tap/orbit`.
 
+---
+
+# Orbit 0.2.6 Beta 16.2
+
+Build 30 · Apple silicon · macOS 14 or later
+
+### See when an update is ready
+
+Look for the planet to the left of the notch. A peach dot means there’s an update. Expand Orbit and the dot moves to the caret beside **Orbit**. Choose **Review** at the bottom of the panel to see the new build and decide when to install it.
+
+When you’re up to date, the planet stays visible and the dot and update strip disappear. Quick actions now sit at the top of the panel.
+
+### Check on launch
+
+Orbit checks when it starts and once a day while running. If you’ve turned off automatic checks, that preference stays off. You can change it under **Orbit → Updates**. Installing automatically on quit is a separate option.
+
+**Check for Updates…** brings the updater forward. If another check is busy, Orbit waits briefly and tells you if it can’t start a new one. The review menu includes the build number so you can tell patch releases apart.
+
+### Get this update
+
+Open the menu to the left of the notch and choose **Check for Updates…**. You can also [download the disk image](https://getorbitmac.com/#install) or run `brew upgrade --cask yifan117/tap/orbit`.
+
+If something looks wrong, send your macOS version and Orbit build through **Tools → Suggestions**.
+
+---
+
+# Orbit 0.2.6 Beta 16.1
+
+Build 29 · Apple silicon · macOS 14 or later
+
+### A more reliable menu bar
+
+Click the caret, then the pencil to edit your shortcuts. Orbit now looks for running menu bar apps and more macOS controls, including Now Playing and Fast User Switching. Discovery and placement depend on the permissions and controls available on your Mac.
+
+- Orbit removes its duplicate shortcut when it recognises an app’s own menu bar icon.
+- Moving an app to **Overflow** keeps it in the drawer when its menu bar icon disappears. Choose **Bar** to bring it back.
+- The bundled YQ Utilities companion now hides and restores its own icon when you move it.
+- A lock marks items such as Control Centre and Clock when macOS doesn’t offer a placement switch.
+
+### Update and send feedback
+
+Choose **Check for Updates…** in the Orbit menu or run `brew upgrade --cask yifan117/tap/orbit`. If YQ Utilities was open during the update, quit and reopen it from Orbit’s Tools tab.
+
+If an icon is missing, appears twice or won’t move, open **Tools → Suggestions**. Include the app name, your macOS version and which direction you tried.
+
+The [Beta 16 features and limitations](https://github.com/yifan117/yq-orbit/releases/tag/v0.2.6-beta.16) still apply.
+
+---
+
 # Orbit 0.2.6 Beta 16
 
 Build 28 · Apple silicon · macOS 14 or later

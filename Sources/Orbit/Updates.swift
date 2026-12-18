@@ -19,6 +19,8 @@ final class OrbitUpdates: NSObject, ObservableObject, SPUUpdaterDelegate,
   @preconcurrency SPUStandardUserDriverDelegate
 {
   static let shared = OrbitUpdates()
+  static let releaseLogURL = URL(string: "https://getorbitmac.com/releases/")!
+
   // This must run synchronously before Sparkle enters AppKit's modal event loop.
   var prepareForUpdateWindow: (() -> Void)?
   private var controller: SPUStandardUpdaterController?

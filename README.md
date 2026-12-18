@@ -4,7 +4,7 @@ Free, open-source tools for your Mac’s notch. Control music, hold files betwee
 
 **0.2.7 Beta 17 · Build 31**
 
-[Download the signed app](https://getorbitmac.com/api/free-download) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
+[Download the signed app](https://getorbitmac.com/api/free-download) · [Release log](https://getorbitmac.com/releases/) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
 <p><img src="docs/screenshots/music.png" width="48%" alt="Music controls"><img src="docs/screenshots/shelf.png" width="48%" alt="Shelf holding files"></p>
 <p><img src="docs/screenshots/focus.png" width="48%" alt="Focus timer"><img src="docs/screenshots/tools-coffee.png" width="48%" alt="Tools"></p>
