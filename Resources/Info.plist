@@ -5,7 +5,7 @@
 	<key>CFBundleExecutable</key>
 	<string>Orbit</string>
 	<key>CFBundleGetInfoString</key>
-	<string>Orbit 0.2.8 Beta 18.4 (38) · Awake and Spotify</string>
+	<string>Orbit 0.2.9 Beta 19 (39) · AI usage</string>
 	<key>CFBundleIconFile</key>
 	<string>Orbit</string>
 	<key>CFBundleIdentifier</key>
@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.8</string>
+	<string>0.2.9</string>
 	<key>CFBundleVersion</key>
-	<string>38</string>
+	<string>39</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>

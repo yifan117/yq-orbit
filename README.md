@@ -2,7 +2,7 @@
 
 Free, open-source tools for your Mac’s notch. Control music, hold files between apps, run Focus and break timers, and keep a task awake. Install only on Apple silicon with macOS 14 or later.
 
-**0.2.8 Beta 18.4 · Build 38** · [Awake and Spotify](docs/releases/beta-18.4.md)
+**0.2.9 Beta 19 · Build 39** · [AI usage](docs/releases/beta-19.md)
 
 [Download the signed app](https://getorbitmac.com/api/free-download) · [Release log](https://getorbitmac.com/releases/) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
@@ -14,6 +14,10 @@ Free, open-source tools for your Mac’s notch. Control music, hold files betwee
   <img src="docs/screenshots/focus.png" width="48%" alt="Focus timer with a duration slider and four presets">
   <img src="docs/screenshots/awake.png" width="48%" alt="Awake set to one hour with Keep display on selected">
 </p>
+
+## AI usage
+
+Open **Tools → All tools → AI usage** to check your ChatGPT and Claude allowances and reset times. Turn on local history to compare daily token counts and estimated API costs. Each provider is optional. See [supported accounts, data sources and estimates](docs/tools.md#ai-usage).
 
 ## Orbit Utilities
 
