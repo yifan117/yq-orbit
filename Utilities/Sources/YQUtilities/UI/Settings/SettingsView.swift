@@ -53,6 +53,8 @@ private final class SettingsDirectoryCache {
 /// Settings window with named tools in the sidebar. The detail keeps each
 /// tool's existing settings and section anchor.
 struct SettingsView: View {
+    @Environment(\.colorScheme) private var sidebarScheme
+    private var sidebarInk: Color { sidebarScheme == .dark ? .white : .black }
     @State private var mediaHost = MediaWorkspaceHost()
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var router = SettingsRouter.shared
@@ -132,6 +134,7 @@ struct SettingsView: View {
             feature = nil
         }
         navigationFromSidebar = true
+        if item.destination.page == .features { UtilityNavigation.shared.place = .mine }
         router.request(item.destination, sidebarFeature: feature)
     }
 
@@ -163,12 +166,42 @@ struct SettingsView: View {
             // real space it was actually given for normal layout, and ~zero
             // when asked for an unconstrained ideal size, breaking the chain.
             GeometryReader { geometry in
-                detail
+                VStack(spacing: 0) {
+                    if router.page != .features, let tool = router.sidebarFeature {
+                        HStack(spacing: 12) {
+                            ToolStamp(tool: tool)
+                            VStack(alignment: .leading, spacing: 3) {
+                                let hub = FeatureStrings.hub(l10n.language)
+                                Text(tool.hubTitle(l10n.s, hub: hub)).font(.title3.bold())
+                                Text(tool.hubDescription(hub)).font(.callout).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                            Button { UtilityNavigation.shared.open(.access) } label: {
+                                Image(systemName: "lock.shield").accessibilityLabel(FeatureStrings.hub(l10n.language).tabPermissions)
+                            }.buttonStyle(.plain).help(FeatureStrings.hub(l10n.language).tabPermissions)
+                        }.padding(.horizontal, 20).padding(.vertical, 12)
+                            .background(UtilityStyle.peach.opacity(0.065))
+                    }
+                    detail
+                }
                     .settingsSectionFocus(for: router.page)
                     .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
             }
         }
         .navigationSplitViewStyle(.balanced)
+        .tint(UtilityStyle.accent)
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button { UtilityNavigation.shared.open(.mine) } label: {
+                    Label(UtilityWords.labels(l10n.language)[0], systemImage: "square.grid.2x2")
+                }.help(UtilityWords.labels(l10n.language)[0])
+                Button { UtilityNavigation.shared.open(.find) } label: {
+                    Label(UtilityWords.labels(l10n.language)[2], systemImage: "magnifyingglass")
+                }.keyboardShortcut("k", modifiers: .command)
+                    .help(UtilityWords.labels(l10n.language)[2] + "  ⌘K")
+            }
+        }
         .toolbar {
             // SwiftUI adds its sidebar button only to windows it creates, and
             // this one is AppKit's. Without it, a sidebar dragged shut could
@@ -284,6 +317,12 @@ struct SettingsView: View {
                 if hasSearchQuery {
                     searchResultRows(searchResults)
                 } else {
+                    Button { UtilityNavigation.shared.open(.mine) } label: {
+                        HStack(spacing: 6) {
+                            UtilityPlanet().frame(width: 55, height: 36)
+                            Text("YQ Utilities").foregroundStyle(sidebarInk).font(.system(size: 14, weight: .bold, design: .rounded))
+                        }
+                    }.buttonStyle(.plain).selectionDisabled().help(UtilityWords.labels(l10n.language)[0])
                     normalSidebarRows
                 }
             }
@@ -357,10 +396,15 @@ struct SettingsView: View {
                     ForEach(section.items) { item in
                         HStack(spacing: 9) {
                             Image(systemName: item.icon)
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(selectedID == item.id
-                                    ? AnyShapeStyle(.primary) : AnyShapeStyle(.tint))
-                                .frame(width: 18)
+                                    ? AnyShapeStyle(.primary) : AnyShapeStyle(UtilityStyle.accent))
+                                .frame(width: 24, height: 24)
+                                .background(UtilityStyle.peach.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
                             Text(item.title)
+                                .foregroundStyle(selectedID == item.id ? Color.white : sidebarInk)
+                                .font(.system(size: 13, weight: selectedID == item.id ? .semibold : .regular))
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .tag(item.id)
                         .id(item.id)
@@ -379,7 +423,7 @@ struct SettingsView: View {
                             .font(.system(size: 9, weight: .semibold))
                             .frame(width: 12)
                         Text(section.title)
-                    }
+                    }.foregroundStyle(sidebarInk.opacity(0.68))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

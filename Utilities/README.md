@@ -1,6 +1,8 @@
-# YQ Utilities · integration candidate
+# YQ Utilities
 
-Optional companion tools for Orbit and the YQ Software Solutions suite. Derived from GPL-3.0-or-later source; exact origin and modification notices are in [UPSTREAM.md](UPSTREAM.md). This is an integration candidate, not an announcement of verified feature parity.
+Optional companion tools for Orbit and the YQ Software Solutions suite. Derived from GPL-3.0-or-later source; exact origin and modification notices are in [UPSTREAM.md](UPSTREAM.md).
+
+Open **My tools** from Orbit to manage your selection. Choose **By task** to add a group, **Quick find** (⌘K) to search, **All tools** to browse the catalogue or **Access** to review permissions. In **Menu bar**, reorder or hide tabs independently of whether their tools are enabled.
 
 Build with `./build.sh`, test pure logic with `./build.sh --test`. The bundle is written under `build/stage/`. Run `build/YQUtilities --orbit-catalog` to export the feature catalog. Launch with `--orbit-tools` to open the feature chooser without enabling features. New installations start with no selected tools.
 

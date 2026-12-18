@@ -7,6 +7,7 @@ struct UtilityCapability: Codable, Identifiable {
   let title: String
   let detail: String
   let symbol: String
+  var alias: String?
 }
 
 /// Loads nothing in the companion until the person deliberately opens it.
@@ -125,17 +126,17 @@ struct UtilitiesView: View {
   @ObservedObject private var utilities = OrbitUtilities.shared
   @State private var query = ""
   private var matches: [UtilityCapability] {
-    utilities.capabilities.filter { query.isEmpty || ($0.title + " " + $0.detail).localizedCaseInsensitiveContains(query) }
+    utilities.capabilities.filter { query.isEmpty || ([$0.title, $0.detail, $0.alias ?? ""].joined(separator: " ")).localizedCaseInsensitiveContains(query) }
   }
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 10) {
         Text("YQ Utilities").font(.headline)
-        Text("Optional tools from YQ Software Solutions. Choose what runs; permissions are requested separately.")
+        Text("Choose tools for a task or press ⌘K in Utilities to find one.")
           .font(.caption).foregroundStyle(secondaryInk)
-        Button("Open feature chooser") { utilities.open() }.buttonStyle(Chip())
+        Button("Open My tools") { utilities.open() }.buttonStyle(Chip())
         if !utilities.error.isEmpty { Text(utilities.error).font(.caption).foregroundStyle(peach) }
-        TextField("Find a capability", text: $query).textFieldStyle(.roundedBorder)
+        TextField("Search tools", text: $query).textFieldStyle(.roundedBorder)
         LazyVStack(alignment: .leading, spacing: 12) {
           ForEach(matches) { item in
             VStack(alignment: .leading, spacing: 3) {
@@ -144,11 +145,11 @@ struct UtilitiesView: View {
             }
           }
           if matches.isEmpty {
-            Text(utilities.capabilities.isEmpty ? "The catalog is included with the companion build." : "No matching utilities.")
+            Text(utilities.capabilities.isEmpty ? "The tool list is unavailable. Try reopening Orbit." : "No matching utilities.")
               .font(.caption).foregroundStyle(secondaryInk)
           }
         }
-        Text("Integration beta · Hosted sharing is unavailable. Local tools remain on your Mac.")
+        Text("Captures stay on your Mac. Sharing by link is unavailable.")
           .font(.caption2).foregroundStyle(secondaryInk)
       }.frame(maxWidth: .infinity, alignment: .leading)
     }

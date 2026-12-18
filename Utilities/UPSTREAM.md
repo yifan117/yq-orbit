@@ -9,3 +9,5 @@ YQ Software Solutions modifications: separate app identity, Orbit artwork, suite
 The companion is isolated from Orbit's notch process. Feature permissions and enabled state belong to the companion. Hardware- and provider-specific behavior needs separate field validation.
 
 Upstream promotional screenshots, demonstration media and protected brand artwork are excluded from this variant. They are not needed to build the feature implementations. Documentation text is retained as upstream reference.
+
+**Modified by YQ Software Solutions on 18 December 2026.** Added a tool dashboard, task collections, search, menu customisation, revised interface text and tests.

@@ -284,33 +284,33 @@ extension FeatureHubStrings {
 
 extension FeatureHubStrings {
     static let enUS = FeatureHubStrings(
-        pageTitle: "Features",
-        searchPlaceholder: "Search features",
-        intro: "Install only what you use. Whatever you uninstall disappears from the whole app and stops loading.",
-        tabFeatures: "Features",
-        tabPermissions: "Permissions",
-        activeCountFormat: "%1$d of %2$d features installed",
-        monitorAllOffNote: "With everything off, the Monitor leaves the panel and the menu bar.",
+        pageTitle: "My tools",
+        searchPlaceholder: "Search tools or describe a task",
+        intro: "Add tools to your menu. Remove them whenever you like and keep your settings.",
+        tabFeatures: "All tools",
+        tabPermissions: "Access",
+        activeCountFormat: "%1$d of %2$d tools added",
+        monitorAllOffNote: "Add a reading to show it in the menu bar.",
         titleDockClick: "Dock clicks",
         titleMouseNavigation: "Side buttons",
         titleMusicBlock: "Music app blocker",
          titleAudioPriority: "Audio device priority",
-        groupWindowsDock: "Windows and Dock",
-        groupMouseKeyboard: "Mouse and keyboard",
-        groupClipboardFiles: "Clipboard and files",
-        groupSound: "Sound",
-        groupEnergyDisplay: "Energy and display",
-        groupTools: "Tools",
-        groupMonitor: "System monitor",
+        groupWindowsDock: "Windows & Dock",
+        groupMouseKeyboard: "Pointer & keys",
+        groupClipboardFiles: "Text & files",
+        groupSound: "Audio",
+        groupEnergyDisplay: "Power & screens",
+        groupTools: "Everyday actions",
+        groupMonitor: "Mac performance",
         experimentalBadge: "Experimental",
-        permissionsIntro: "What each permission does and which features use it. Other access is requested only when you use it.",
-        usedByFormat: "Used by %@",
-        usedByNone: "Nothing that is on uses this permission right now.",
-        unusedBanner: "You granted this permission, but nothing that is on needs it. If you like, revoke it in System Settings.",
-        statusGranted: "Granted",
-        statusMissing: "Not granted",
-        statusUnknown: "The app can’t check this one",
-        requestButton: "Request",
+        permissionsIntro: "See what each tool can access and why. You can change access in System Settings.",
+        usedByFormat: "Needed by %@",
+        usedByNone: "None of your active tools use this.",
+        unusedBanner: "You can turn off unused access in System Settings.",
+        statusGranted: "Allowed",
+        statusMissing: "Off",
+        statusUnknown: "Check in System Settings",
+        requestButton: "Allow access",
         openSystemSettings: "Open System Settings",
         permAccessibility: "Accessibility",
         permScreenRecording: "Screen Recording",
@@ -319,13 +319,13 @@ extension FeatureHubStrings {
         permNotifications: "Notifications",
         permAutomationFinder: "Finder automation",
         permAudioCapture: "App audio",
-        explainAccessibility: "Lets features react to clicks and keys, and move windows.",
-        explainScreenRecording: "Lets features show window thumbnails and read text on screen.",
-        explainFullDisk: "Lets the cleaner and the uninstaller find leftover files everywhere.",
-        explainFilesAndFolders: "Lets WhatsApp downloads cleanup and the experimental organizer inspect your Downloads folder.",
-        explainNotifications: "Lets the app notify you about alerts you turned on.",
-        explainAutomationFinder: "Lets the app ask Finder to move files for you.",
-        explainAudioCapture: "Lets the mixer adjust each app’s volume, the Dynamic Island bars follow the music and screen recordings include the Mac’s sound.",
+        explainAccessibility: "Lets tools respond to shortcuts and pointer actions, move windows and interact with other apps.",
+        explainScreenRecording: "Lets tools read text and capture previews, images or video from your screen.",
+        explainFullDisk: "Lets cleanup tools look for temporary files and files left behind by apps in protected folders.",
+        explainFilesAndFolders: "Gives a tool access to the folders it uses, such as Downloads.",
+        explainNotifications: "Shows the alerts you choose, even when the menu is closed.",
+        explainAutomationFinder: "Lets tools ask Finder to move items or empty the Bin.",
+        explainAudioCapture: "Lets App volume adjust sound, Music visualiser follow playback and Record the screen include system audio.",
         descSwitcher: "Switch apps and windows with previews",
         descDockPreview: "Window previews when hovering the Dock",
         descDockClick: "Click a Dock icon to minimize or cycle windows",
@@ -363,45 +363,45 @@ extension FeatureHubStrings {
         descMonitorNetwork: "Network speed and usage",
         descMonitorDisk: "Disk space and activity",
         descMonitorPower: "Battery, power and charging",
-        footerNote: "Uninstalling deletes nothing: the feature just leaves the app and stops loading. Install it again anytime and everything returns as it was.",
-        restartNote: "Features uninstalled in this session stay loaded until the app restarts. Restart to unload them from memory now.",
-        restartButton: "Restart now",
-        installButton: "Install",
-        uninstallButton: "Uninstall",
-        installAllButton: "Install all",
-        uninstallAllButton: "Uninstall all",
-        presetsTitle: "Start with a bundle",
-        presetsCaption: "One click sets the app up for how you use your Mac. Everything else stays one click away.",
-        presetEssentialName: "Essentials",
-        presetEssentialDesc: "Volume mixer, system monitor and keep awake.",
-        presetWindowsName: "Windows",
-        presetWindowsDesc: "Window switcher, window layout and the Dock features.",
-        presetBatteryName: "Battery and quiet",
-        presetBatteryDesc: "A lean monitor with battery, memory and processor. Nothing listens to input.",
-        presetApplyButton: "Apply",
-        presetConfirmFormat: "Install the %1$@ bundle and uninstall the rest? Nothing is deleted, and everything comes back with one click.",
-        presetConfirmApply: "Apply bundle",
+        footerNote: "Removing a tool stops its work. Add it back to recover your settings.",
+        restartNote: "Removed tools have stopped. Restart YQ Utilities to free the memory they used.",
+        restartButton: "Restart Utilities",
+        installButton: "Add",
+        uninstallButton: "Remove",
+        installAllButton: "Add all",
+        uninstallAllButton: "Remove all",
+        presetsTitle: "Replace your selection",
+        presetsCaption: "These shortcuts replace the whole selection. Use By task to add tools without removing anything.",
+        presetEssentialName: "Daily essentials",
+        presetEssentialDesc: "Balance audio, watch system activity and keep your Mac awake.",
+        presetWindowsName: "Window controls",
+        presetWindowsDesc: "Switch, arrange and preview windows from the Dock.",
+        presetBatteryName: "Quiet monitoring",
+        presetBatteryDesc: "Track power, memory and processor load without watching input.",
+        presetApplyButton: "Review",
+        presetConfirmFormat: "Use %1$@ instead of your current selection? Other tools will stop. Their settings will be saved.",
+        presetConfirmApply: "Replace selection",
         presetConfirmCancel: "Cancel",
-        energyIdle: "Nothing at rest",
-        energyMouse: "Listens to the mouse",
-        energyPointer: "Listens to pointer input",
-        energyKeyboard: "Listens to the keyboard",
-        energyInputs: "Listens to mouse and keyboard",
-        energyPeriodic: "Checks on an interval",
-        energyHelp: "What the feature keeps alive while it is on. Uninstalled features load nothing at all.",
+        energyIdle: "Idle between uses",
+        energyMouse: "Uses mouse events",
+        energyPointer: "Uses pointer events",
+        energyKeyboard: "Uses key presses",
+        energyInputs: "Uses keys and pointer events",
+        energyPeriodic: "Refreshes periodically",
+        energyHelp: "Open a tool’s information to see what it uses in the background.",
         explainAppManagement: "Lets updates replace or remove apps installed by the package manager.",
-        onboardingSelectedPermissionsTitle: "Permissions for your choices",
-        onboardingNoSelectedPermissions: "You do not need to grant any permission to finish setup.",
-        onboardingOtherPermissionsTitle: "Other permissions",
-        onboardingOtherPermissionsCaption: "Optional. Grant these now or later, when a feature needs them.",
-        notchUninstallTitle: "Uninstall Dynamic Island",
-        notchUninstallMessageFormat: "These extensions only work inside the Dynamic Island: %@. Uninstall them too? Nothing is deleted, and everything comes back with one click.",
-        notchUninstallWithExtensions: "Uninstall extensions too",
-        notchUninstallKeepExtensions: "Keep extensions",
-        neverUsedTitle: "Never turned on",
-        neverUsedMessageFormat: "These features are installed but have never been on: %@. Uninstalling them makes the panel and Settings shorter. Nothing is deleted, and each one comes back with one click.",
-        neverUsedUninstall: "Uninstall these",
-        neverUsedKeep: "Keep them"
+        onboardingSelectedPermissionsTitle: "Access for your tools",
+        onboardingNoSelectedPermissions: "You can finish without allowing any access.",
+        onboardingOtherPermissionsTitle: "Other access",
+        onboardingOtherPermissionsCaption: "Leave these off until you need them.",
+        notchUninstallTitle: "Remove the notch panel?",
+        notchUninstallMessageFormat: "These tools need the panel to appear. %@. You can keep their settings either way.",
+        notchUninstallWithExtensions: "Remove panel and tools",
+        notchUninstallKeepExtensions: "Remove panel only",
+        neverUsedTitle: "Tools you haven’t switched on",
+        neverUsedMessageFormat: "You can put these away for now and add them back later. %@",
+        neverUsedUninstall: "Remove unused tools",
+        neverUsedKeep: "Keep in My tools"
     )
 
     static let nl = FeatureHubStrings(
@@ -2343,4 +2343,93 @@ extension FeatureHubStrings {
         neverUsedUninstall: "Видалити їх",
         neverUsedKeep: "Залишити"
     )
+}
+
+// Public tool names can evolve independently of the stable preference and routing IDs.
+extension AppFeature {
+    var toolCopy: (title: String, detail: String, alias: String) {
+        switch self {
+        case .switcher: return ("Window picker", "See each open window before you switch to it.", "Window switcher")
+        case .dockPreview: return ("Dock previews", "Point at an app in the Dock to see its windows.", "Dock Preview")
+        case .dockClick: return ("Dock shortcuts", "Click an app again to minimise it or step through its windows.", "Dock clicks")
+        case .windowMaximizer: return ("Fill the desktop", "Use the green window button to fill the desktop without entering full screen.", "Maximize windows")
+        case .windowLayout: return ("Snap windows", "Drag a window to an edge or use a shortcut to fit it into place.", "Window layout")
+        case .autoQuit: return ("Quit with last window", "Close an app’s last window to quit the app too.", "Quit on close")
+        case .spacesOrder: return ("Pin desktop order", "Keep your Spaces in the order you chose. The Dock may restart when this changes.", "Keep Spaces in a fixed order")
+        case .scrollInverter: return ("Reverse the wheel", "Change which way the page moves when you scroll with a mouse.", "Invert mouse scrolling")
+        case .scrollHorizontal: return ("Sideways scrolling", "Hold a key and turn the wheel to move across a wide page.", "Scroll sideways while holding a key")
+        case .scrollZoom: return ("Pinch to zoom", "Use a pinch gesture to get a closer look.", "Zoom")
+        case .focusFollowsMouse: return ("Focus on hover", "Move the pointer into a window to make it active.", "Focus follows mouse")
+        case .smoothScroll: return ("Gentle scrolling", "Ease into each movement of the scroll wheel.", "Smooth scrolling")
+        case .linearScroll: return ("Fixed scroll distance", "Move the same distance with each wheel click, whatever your speed.", "Linear scrolling")
+        case .scrollSpeed: return ("Fast scroll key", "Hold a key to travel further with each turn of the wheel.", "Scroll faster while holding a key")
+        case .mouseAcceleration: return ("Steady pointer", "Keep mouse movement proportional. Your old setting returns when you turn this off.", "Disable mouse acceleration")
+        case .mouseNavigation: return ("Back and forward", "Use the buttons on the side of your mouse to revisit pages.", "Side buttons")
+        case .mouseButtonShortcuts: return ("Custom mouse controls", "Assign a keyboard shortcut to a spare mouse button or side wheel.", "Mouse button shortcuts")
+        case .middleClick: return ("Three-finger click", "Click the trackpad with three fingers to send a middle click.", "Trackpad middle click")
+        case .mouseClickDebounce: return ("Ignore stray clicks", "Filter out extra clicks from a worn mouse button.", "Extra click filter")
+        case .keyboardDebounce: return ("Ignore repeated keys", "Catch an unintended second press of the same key.", "Debounce")
+        case .textSnippets: return ("Typing shortcuts", "Turn a few letters into a phrase you use often.", "Text snippets")
+        case .superKey: return ("Modifier shortcut", "Press one key to hold several modifier keys together.", "Super key")
+        case .quitWindowProtection: return ("Guard against quitting", "Catch accidental presses of ⌘Q and ⌘W before you lose your place.", "Quit & close protection")
+        case .clipboardHistory: return ("Clipboard history", "Find something you copied earlier on this Mac.", "Clipboard")
+        case .pastePlain: return ("Paste without styling", "Match the text around your paste by dropping fonts and colours.", "Paste as plain text")
+        case .finderCutPaste: return ("Move in Finder", "Cut files in one folder and paste them into another.", "Cut & paste")
+        case .finderRename: return ("Quick rename", "Choose a shortcut to rename the selected item in Finder.", "Rename shortcut")
+        case .finderNewFile: return ("File templates", "Start a document from a template in the current Finder folder.", "New File")
+        case .shelf: return ("File shelf", "Leave files at the top of the screen until you’re ready to drop them.", "Shelf")
+        case .urlCleaner: return ("Tidy links", "Strip tracking parameters from links as you copy them.", "Clean URL")
+        case .diskImageInstaller: return ("Install from a DMG", "Move the app out of a single-app disk image and tidy up the download.", "Disk image installer")
+        case .mixer: return ("App volume", "Turn down one app without making the others quieter.", "Volume mixer")
+        case .soundOutputSwitcher: return ("Switch speakers", "Jump between headphones and speakers with a shortcut.", "Output switcher")
+        case .audioPriority: return ("Preferred devices", "Choose which microphone and speakers take over when connected.", "Audio device priority")
+        case .micMute: return ("Mic shortcut", "Mute your microphone without switching back to the call.", "Mute microphone")
+        case .musicBlock: return ("Media key guard", "Stop a press of Play from opening Music unexpectedly.", "Music app blocker")
+        case .keepAwake: return ("Stay awake", "Keep your Mac from sleeping while a task runs.", "Keep awake")
+        case .brightness: return ("Display controls", "Adjust brightness and power for each connected display.", "Displays")
+        case .extraBrightness: return ("XDR boost", "Go brighter on a compatible XDR screen.", "Extra brightness")
+        case .bluetoothSleep: return ("Pause Bluetooth", "Stop sleeping Macs from picking up your headphones.", "Bluetooth on sleep")
+        case .quickLauncher: return ("Floating shortcuts", "Keep your favourite controls together in a small floating panel.", "Quick panel")
+        case .quickToggles: return ("Mac switches", "Reach common actions like switching to dark mode in one click.", "Quick toggles")
+        case .quitApps: return ("Close several apps", "Review running apps and choose which ones to quit.", "Quit apps")
+        case .colorPicker: return ("Sample a colour", "Pick a colour from any pixel on your screen.", "Color picker")
+        case .screenOCR: return ("Read from screen", "Copy words from an image or scan a QR code on screen.", "Copy text from screen")
+        case .cleaningMode: return ("Wipe the keyboard", "Block keyboard input and dim the screen while you clean your Mac.", "Cleaning Mode")
+        case .mediaTools: return ("Shrink media", "Make a smaller copy of a photo, video or GIF.", "Media")
+        case .cleaner: return ("Clear temporary files", "Free up space by clearing caches and other temporary files.", "Cleaner")
+        case .uninstaller: return ("Remove an app", "Find an app and the files it would leave behind.", "Uninstaller")
+        case .homebrew: return ("Brew updates", "Check your Homebrew packages for newer versions.", "Homebrew")
+        case .appUpdates: return ("Update installed apps", "See which apps have updates and install the ones you want.", "App updates")
+        case .screenshot: return ("Capture and mark up", "Take a screenshot and draw attention to the important part.", "Screenshot")
+        case .cameraPreview: return ("Camera check", "See how you look in a floating preview before joining a call.", "Camera preview")
+        case .radialMenu: return ("Shortcut wheel", "Open a ring of actions where your pointer is.", "Radial menu")
+        case .scratchpad: return ("Quick notes", "Jot something down in a note that floats above your work.", "Scratchpad")
+        case .commandBar: return ("Find an action", "Type what you want to do and run it from the results.", "Command Bar")
+        case .screenRecorder: return ("Record the screen", "Film a window, a selection or the whole display, then edit the recording.", "Screen recording")
+        case .wallpaper: return ("Desktop picture", "Choose a still background for your desktop.", "Wallpaper")
+        case .killProcess: return ("Running processes", "Find a process to restart or stop, including its child processes.", "Kill Process")
+        case .portManager: return ("Ports in use", "Find which process is listening on a port. Add Running processes to stop it.", "Port Manager")
+        case .notch: return ("Notch panel", "Bring tools and playback controls to the top of your screen. This replaces Orbit’s panel while in use.", "Dynamic Island")
+        case .notchCalendar: return ("Coming up", "Check your next appointment or look through the month from the notch.", "Calendar")
+        case .notchNotifications: return ("Notch alerts", "See new Mac notifications at the top of the screen.", "Notifications")
+        case .notchGestures: return ("Panel gestures", "Scroll to open the panel and swipe between songs or pages.", "Dynamic Island Gestures")
+        case .notchTimer: return ("Focus and timers", "Count down, time a task or start a focus session in the panel.", "Timer")
+        case .notchAccessories: return ("Accessory batteries", "See devices connect and get a warning at 20% charge.", "Accessory alerts")
+        case .notchLyrics: return ("Song lyrics", "Follow the words as your track plays.", "Lyrics")
+        case .notchQueue: return ("Play queue", "Check what your music player is going to play next.", "Up next")
+        case .notchLiveEqualizer: return ("Music visualiser", "See the bars in the panel move with the sound.", "Bars follow the music")
+        case .notchDownloads: return ("Incoming files", "Watch a folder for new files as they arrive.", "Downloads")
+        case .notchAgents: return ("Coding sessions", "Follow coding assistants’ progress and usage limits from the notch.", "AI Agents")
+        case .notchWatch: return ("Watch an area", "Pick part of a window and get an alert when it changes.", "Watch")
+        case .notchMascot: return ("Notch pet", "Give a small character a home at the top of your screen.", "Companion")
+        case .monitorCPU: return ("Processor load", "Check how busy your CPU is and how hot it’s running.", "CPU")
+        case .monitorGPU: return ("Graphics load", "Check GPU activity and temperature.", "GPU")
+        case .monitorMemory: return ("Memory pressure", "See how much RAM is in use and whether your Mac needs more.", "Memory")
+        case .monitorNetwork: return ("Network traffic", "Track upload and download speeds and data use.", "Network")
+        case .monitorDisk: return ("Drive activity", "Check free space and see when your drives are busy.", "Disks")
+        case .monitorPower: return ("Battery and charging", "Check your charge level and how much power your Mac is drawing.", "Power")
+        case .connectedDevices: return ("USB connections", "Count the external USB devices attached to your Mac.", "Connected Devices")
+        case .fanControl: return ("Fan speed", "Check fan speeds and set how they respond to temperature.", "Fan Control")
+        }
+    }
 }

@@ -287,7 +287,9 @@ enum FeatureHubLayoutTests {
         let finderTitle = AppFeature.finderNewFile.hubTitle(L10n.shared.s, hub: hub)
         suite.expect(rows(matching: finderTitle).contains(.finderNewFile),
                      "the feature catalog finds a utility by its localized name")
-        suite.expect(rows(matching: hub.descSwitcher).contains(.switcher),
+        suite.expect(rows(matching: AppFeature.switcher.toolCopy.alias).contains(.switcher),
+                     "the catalogue finds previous names")
+        suite.expect(rows(matching: AppFeature.switcher.hubDescription(hub)).contains(.switcher),
                      "the feature catalog finds a utility by its description")
         suite.expect(Set(AppFeature.features(in: .sound)).isSubset(of: rows(matching: hub.groupSound)),
                      "searching for a category shows its member features")

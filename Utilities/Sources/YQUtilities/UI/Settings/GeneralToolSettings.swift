@@ -17,22 +17,31 @@ struct GeneralToolSettings: View {
             VStack(alignment: .leading, spacing: 20) {
                 switch anchor {
                 case .panelConfiguration:
-                    SettingsCard(title: l10n.s.menuBarSection) {
-                        Text(text.panelIntro)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        PanelLayoutEditor()
-                        Divider()
-                        MenuBarIconSymbolRow()
-                        Divider()
-                        SettingsRow(symbol: nil, title: text.iconMissingTitle,
-                                    caption: text.iconMissingCaption) {
-                            Button(l10n.s.showMenuBarIcon) {
-                                appDelegate()?.reshowStatusItem()
+                    VStack(alignment: .leading, spacing: 18) {
+                        HStack(spacing: 14) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(l10n.language == .enUS ? "Your menu bar" : l10n.s.menuBarSection)
+                                    .font(.system(size: 27, weight: .bold, design: .rounded))
+                                Text(text.panelIntro).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
+                            Spacer(minLength: 0)
+                            UtilityPlanet().frame(width: 125, height: 62)
                         }
+                        PanelLayoutEditor()
+                        SettingsCard { MenuBarIconSymbolRow() }
+                        HStack(spacing: 12) {
+                            Image(systemName: "menubar.arrow.up.rectangle").foregroundStyle(UtilityStyle.accent)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(text.iconMissingTitle).font(.callout.weight(.medium))
+                                Text(text.iconMissingCaption).font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                            Button(l10n.s.showMenuBarIcon) { appDelegate()?.reshowStatusItem() }
+                        }.padding(.horizontal, 6)
                     }
+                    .padding(8)
                     .settingsSectionAnchor(.panelConfiguration, cornerRadius: 16)
                 case .mixer:
                     MixerSection(settingsMode: true)
@@ -52,6 +61,7 @@ struct GeneralToolSettings: View {
                         .settingsSectionAnchor(.musicBlocking, cornerRadius: 16)
                 default:
                     EmptyView()
+
                 }
             }
             .frame(maxWidth: 760)
@@ -68,6 +78,7 @@ private struct MenuBarIconSymbolRow: View {
     @ObservedObject private var l10n = L10n.shared
     @AppStorage(DefaultsKey.menuBarIconSymbol) private var savedName = ""
     @State private var typingName = false
+    @State private var expanded = false
 
     /// Filtered like the radial menu's icons, so a name a future macOS
     /// drops leaves no empty cell.
@@ -82,7 +93,12 @@ private struct MenuBarIconSymbolRow: View {
         let otherName = name.isEmpty || Self.symbols.contains(name) ? "" : name
         VStack(alignment: .leading, spacing: 10) {
             SettingsRow(symbol: nil, title: text.menuBarIconTitle, caption: text.menuBarIconCaption) {
-                EmptyView()
+                Button {
+                    expanded.toggle()
+                } label: {
+                    Label(l10n.language == .enUS ? (expanded ? "Fewer" : "All icons") : text.menuBarIconOther,
+                          systemImage: expanded ? "chevron.up" : "chevron.down")
+                }.buttonStyle(.borderless)
             }
             // Eager, so the cell the name popover hangs from is never
             // released while the page scrolls.
@@ -94,7 +110,9 @@ private struct MenuBarIconSymbolRow: View {
                 }
                 .help(text.menuBarIconReset)
                 .accessibilityLabel(text.menuBarIconReset)
-                ForEach(Self.symbols, id: \.self) { symbol in
+                ForEach(Self.symbols.enumerated().compactMap { index, symbol in
+                    expanded || index < 6 || symbol == name ? symbol : nil
+                }, id: \.self) { symbol in
                     cell(selected: name == symbol) {
                         savedName = symbol
                     } label: {
@@ -115,7 +133,7 @@ private struct MenuBarIconSymbolRow: View {
                     MenuBarIconNameField()
                 }
             }
-            .padding(.leading, settingsRowTextInset)
+            .padding(.top, 3)
         }
     }
 
@@ -140,14 +158,14 @@ private struct MenuBarIconSymbolRow: View {
             label()
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.primary)
-                .frame(width: 34, height: 30)
+                .frame(width: 36, height: 36)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.06))
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(selected ? UtilityStyle.accent.opacity(0.14) : Color.secondary.opacity(0.06))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(selected ? Color.accentColor.opacity(0.75) : Color.secondary.opacity(0.13),
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(selected ? UtilityStyle.accent.opacity(0.75) : Color.secondary.opacity(0.13),
                                       lineWidth: selected ? 1.2 : 1)
                 )
                 .contentShape(Rectangle())
@@ -248,13 +266,13 @@ private struct MusicBlockingSettings: View {
             if enabled {
                 if !permissions.accessibility {
                     PermissionRow(kind: .accessibility)
-                        .padding(.leading, settingsRowTextInset)
+                        .padding(.top, 3)
                 } else if !musicBlocker.isMonitoring {
                     Text(l10n.s.musicBlockUnavailable)
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, settingsRowTextInset)
+                        .padding(.top, 3)
                 }
                 HStack(spacing: 8) {
                     Text(l10n.s.musicBlockReplacementLabel)
@@ -273,17 +291,17 @@ private struct MusicBlockingSettings: View {
                         .foregroundStyle(.secondary)
                     }
                 }
-                .padding(.leading, settingsRowTextInset)
+                .padding(.top, 3)
                 if !replacementPath.isEmpty {
                     Toggle(l10n.s.musicBlockPlayReplacement, isOn: $playReplacement)
-                        .padding(.leading, settingsRowTextInset)
+                        .padding(.top, 3)
                 }
                 if replacementRejected {
                     Text(l10n.s.musicBlockReplacementBlocked)
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, settingsRowTextInset)
+                        .padding(.top, 3)
                 }
             }
         }

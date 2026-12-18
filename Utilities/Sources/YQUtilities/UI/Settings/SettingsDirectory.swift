@@ -164,7 +164,7 @@ enum SettingsDirectory {
             })
         let featured = [
             SettingsSidebarSection(id: 0, title: categories.essentials,
-                                   items: Array(core.prefix(3)) + island + Array(core.dropFirst(3))),
+                                   items: core.filter { $0.id == .page(.features) } + core.prefix(3).filter { $0.id != .page(.features) } + island + Array(core.dropFirst(3)).filter { $0.id != .page(.features) }),
             SettingsSidebarSection(id: 4, title: categories.utilities, items: byGroup.utilities),
             SettingsSidebarSection(id: 6, title: hub.groupSound, items: sound + byGroup.sound),
             SettingsSidebarSection(id: 7, title: hub.groupEnergyDisplay, items: energy),
@@ -349,7 +349,7 @@ enum SettingsDirectory {
                 SettingsDirectoryItem(page: .features, title: FeatureStrings.hub(language).pageTitle,
                                        icon: "square.grid.2x2",
                                        featureKeywords: AppFeature.allCases.map {
-                                        ($0, [$0.hubTitle(s, hub: FeatureStrings.hub(language), language: language)])
+                                        ($0, [$0.hubTitle(s, hub: FeatureStrings.hub(language), language: language), $0.toolCopy.alias])
                                        }),
                 SettingsDirectoryItem(page: .energy, title: s.tabEnergy, icon: "bolt.fill",
                                        featureKeywords: [

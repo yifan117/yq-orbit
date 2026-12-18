@@ -45,15 +45,28 @@ struct FeatureHubSettings: View {
         !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    @ObservedObject private var navigation = UtilityNavigation.shared
+
     var body: some View {
-        ScrollViewReader { proxy in
-            content
-                .onAppear {
-                    refreshNeverUsed()
-                    revealPendingFeatureTarget(using: proxy)
-                }
-                .onChange(of: router.requestID) { _, _ in revealPendingFeatureTarget(using: proxy) }
-                .onChange(of: features.revision) { _, _ in refreshNeverUsed() }
+        UtilityDesk(navigation: navigation) {
+            ScrollViewReader { proxy in
+                content
+                    .onAppear {
+                        refreshNeverUsed()
+                        revealPendingFeatureTarget(using: proxy)
+                    }
+                    .onChange(of: router.requestID) { _, _ in revealPendingFeatureTarget(using: proxy) }
+                    .onChange(of: features.revision) { _, _ in refreshNeverUsed() }
+            }
+        } access: {
+            SettingsCard { PermissionsPortalSections(hub: hub) }
+        } row: { tool, compact in
+            FeatureHubRow(feature: tool, hub: hub, compact: compact)
+        } restart: {
+            restartCard
+        }
+        .onChange(of: router.requestID, initial: true) { _, _ in
+            if router.pendingFeatureTarget != nil { navigation.place = .library }
         }
     }
 
@@ -66,18 +79,12 @@ struct FeatureHubSettings: View {
                 // Keep the header's identity stable when the notice changes.
                 VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(hub.pageTitle).font(.title2.bold())
+                        Text(hub.tabFeatures).font(.title2.bold())
                         Text(tab == .features ? hub.intro : hub.permissionsIntro)
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Picker(hub.pageTitle, selection: $tab) {
-                        Text(hub.tabFeatures).tag(Tab.features)
-                        Text(hub.tabPermissions).tag(Tab.permissions)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
                     if tab == .features { featureSearchField }
                     // The restart notice comes first on either tab.
                     if features.needsRestartToUnload {
@@ -95,8 +102,8 @@ struct FeatureHubSettings: View {
                 if tab == .features && isSearching {
                     searchResults
                 } else if tab == .features {
+                    DisclosureGroup(hub.presetsTitle) { presetsCard }
                     dynamicIslandCard
-                    presetsCard
                     ForEach(FeatureGroup.allCases.filter { $0 != .dynamicIsland }, id: \.self) { group in
                         groupCard(group)
                     }
@@ -222,7 +229,7 @@ struct FeatureHubSettings: View {
             let title = groupTitle(group)
             let features = AppFeature.features(in: group).filter { feature in
                 SettingsSearchSupport.matches(query: searchQuery, title: feature.hubTitle(l10n.s, hub: hub),
-                                              keywords: [feature.hubDescription(hub), title])
+                                              keywords: [feature.hubDescription(hub), feature.toolCopy.alias, title])
             }
             return features.isEmpty ? nil : (group, features)
         }
@@ -733,6 +740,7 @@ private struct FeatureHubRow: View {
     let feature: AppFeature
     let hub: FeatureHubStrings
     var isHighlighted: Bool = false
+    var compact: Bool = false
 
     private var installed: Bool { feature.isAvailable }
 
@@ -803,7 +811,14 @@ private struct FeatureHubRow: View {
 
     private var primaryRow: some View {
         HStack(spacing: 12) {
-            if opensSettings {
+            if compact {
+                if opensSettings {
+                    Button(l10n.s.panelSettings) {
+                        SettingsRouter.shared.request(feature.settingsDestination, sidebarFeature: feature)
+                    }.buttonStyle(.borderedProminent)
+                }
+                Spacer(minLength: 1)
+            } else if opensSettings {
                 Button {
                     SettingsRouter.shared.request(feature.settingsDestination,
                                                   sidebarFeature: feature)
@@ -822,7 +837,7 @@ private struct FeatureHubRow: View {
                     .opacity(unsupportedReason == nil ? 1 : 0.4)
                     .saturation(unsupportedReason == nil ? 1 : 0)
             }
-            metadata
+            if !compact { metadata }
             installAction
         }
     }
@@ -833,10 +848,12 @@ private struct FeatureHubRow: View {
     }
 
     private func rowContent(showsChevron: Bool) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
+            ToolStamp(tool: feature, side: 32)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(feature.hubTitle(l10n.s, hub: hub))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(installed ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                     if feature == .notch {
                         Text(hub.experimentalBadge.uppercased())
@@ -859,7 +876,7 @@ private struct FeatureHubRow: View {
                 }
                 Text(feature.hubDescription(hub))
                     .font(.caption)
-                    .foregroundStyle(installed ? Color.secondary : Color.secondary.opacity(0.7))
+                    .foregroundStyle(Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
@@ -878,8 +895,8 @@ private struct FeatureHubRow: View {
     private var metadata: some View {
         let explanation = (feature.permissions.map { $0.name(hub) } + [energyLabel])
             .joined(separator: "\n")
-        return Button(feature.permissions.isEmpty ? energyLabel : hub.tabPermissions) {
-            showingMetadata.toggle()
+        return Button { showingMetadata.toggle() } label: {
+            Image(systemName: "info.circle").font(.body).frame(width: 24, height: 26)
         }
         .buttonStyle(.plain)
         .font(.caption)
@@ -1220,6 +1237,7 @@ extension AppFeature {
     /// with no clean existing form live in the hub strings.
     func hubTitle(_ s: Strings, hub: FeatureHubStrings,
                   language: AppLanguage = L10n.shared.language) -> String {
+        if language == .enUS { return toolCopy.title }
         switch self {
         case .switcher: return s.switcherSection
         case .dockPreview: return s.dockPreviewName
@@ -1308,6 +1326,7 @@ extension AppFeature {
     }
 
     func hubDescription(_ hub: FeatureHubStrings) -> String {
+        if hub.pageTitle == FeatureHubStrings.enUS.pageTitle { return toolCopy.detail }
         switch self {
         case .switcher: return hub.descSwitcher
         case .dockPreview: return hub.descDockPreview

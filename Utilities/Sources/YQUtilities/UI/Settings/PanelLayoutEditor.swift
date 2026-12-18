@@ -27,39 +27,85 @@ struct PanelLayoutEditor: View {
     private var text: GeneralSettingsStrings { FeatureStrings.generalSettings(l10n.language) }
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 20) {
-                miniature
+        VStack(alignment: .leading, spacing: 18) {
+            miniature
+            if editableOrder.isEmpty {
+                Button { UtilityNavigation.shared.open(.tasks) } label: {
+                    Label(UtilityWords.labels(l10n.language)[1], systemImage: "plus.circle")
+                }
+            } else {
+                HStack {
+                    Text(l10n.language == .enUS ? "Tab order" : l10n.s.menuBarSection)
+                        .font(.title3.bold())
+                    Spacer()
+                    Text(String(visibleSections.count) + " / " + String(editableOrder.count))
+                        .monospacedDigit().foregroundStyle(.secondary)
+                }
                 rows
-                    .frame(minWidth: 300, idealWidth: 320, maxWidth: .infinity)
-            }
-            VStack(alignment: .leading, spacing: 16) {
-                miniature
-                rows
+                Text(text.panelReorderHint).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .onAppear { order = PanelLayout.order }
         .onChange(of: showFanControl) { _, _ in order = PanelLayout.order }
     }
 
-    /// The picture with its one-line caption under it.
+    /// This is a live map of the real tabs. It contains no fabricated readings.
     private var miniature: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            MenuBarPanelMiniature(sections: visibleSections, active: previewSection) { id in
-                selected = id
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 9) {
+                Image(systemName: "menubar.rectangle")
+                Text(l10n.language == .enUS ? "Menu preview" : l10n.s.menuBarSection).font(.headline)
+                Spacer()
+                MenuBarGlyph().frame(width: 22, height: 16).padding(6)
+                    .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
             }
-            .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: visibleSections)
-            Text(text.panelReorderHint)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if let active = previewSection {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: min(6, max(1, visibleSections.count))), spacing: 5) {
+                    ForEach(visibleSections) { id in
+                        Button { selected = id } label: {
+                            ViewThatFits(in: .horizontal) {
+                                if visibleSections.count <= 3 {
+                                    Label(id.title(l10n.s), systemImage: id.symbolName)
+                                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                        .fixedSize(horizontal: true, vertical: false).padding(.horizontal, 6)
+                                }
+                                Image(systemName: id.symbolName).font(.system(size: 15, weight: .medium))
+                            }
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .foregroundStyle(active == id ? Color.black : Color.white)
+                                .background(active == id ? UtilityStyle.peach : Color.white.opacity(0.09), in: Capsule())
+                                .contentShape(Capsule())
+                        }.buttonStyle(.plain).accessibilityLabel(id.title(l10n.s))
+                            .help(id.title(l10n.s)).accessibilityAddTraits(active == id ? .isSelected : [])
+                    }
+                }
+                Label(active.title(l10n.s), systemImage: active.symbolName)
+                    .font(.callout.bold()).foregroundStyle(UtilityStyle.peach)
+            } else {
+                Text(l10n.language == .enUS ? "Add a tool with a menu tab to see it here." : text.panelReorderHint)
+                    .font(.callout).foregroundStyle(.white.opacity(0.82))
+            }
         }
-        .frame(width: MenuBarPanelMiniature.width)
+        .foregroundStyle(.white)
+        .padding(17)
+        .background(LinearGradient(colors: [Color(white: 0.10), Color(red: 0.19, green: 0.15, blue: 0.16)],
+                                   startPoint: .bottomLeading, endPoint: .topTrailing), in: RoundedRectangle(cornerRadius: 18))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: visibleSections)
+    }
+
+    private func move(_ id: PanelSectionID, by offset: Int) {
+        let visible = editableOrder
+        guard let i = visible.firstIndex(of: id), visible.indices.contains(i + offset),
+              let a = order.firstIndex(of: id), let b = order.firstIndex(of: visible[i + offset]) else { return }
+        order.swapAt(a, b)
+        PanelLayout.setOrder(order)
+        selected = id
     }
 
     private var rows: some View {
         let ids = editableOrder
-        return VStack(spacing: 0) {
+        return VStack(spacing: 7) {
             ForEach(ids) { id in
                 PanelSectionRow(id: id,
                                 title: id.title(l10n.s),
@@ -87,9 +133,11 @@ struct PanelLayoutEditor: View {
                                 onVisibilityChange: { visibilityChanges += 1 })
                     .onDrop(of: [UTType.text],
                             delegate: PanelOrderDropDelegate(target: id, order: $order, dragging: $dragging))
-                if id != ids.last {
-                    Divider().padding(.leading, 68)
-                }
+                    .contextMenu {
+                        Button(l10n.language == .enUS ? "Move up" : "↑") { move(id, by: -1) }.disabled(id == ids.first)
+                        Button(l10n.language == .enUS ? "Move down" : "↓") { move(id, by: 1) }.disabled(id == ids.last)
+                    }
+                    .accessibilityAdjustableAction { direction in move(id, by: direction == .increment ? -1 : 1) }
             }
         }
     }
@@ -182,9 +230,9 @@ private struct PanelSectionRow: View {
                     .frame(width: 14)
                 Image(systemName: id.symbolName)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(shown ? Color.accentColor : Color.secondary)
-                    .frame(width: 26, height: 26)
-                    .background((shown ? Color.accentColor : Color.secondary).opacity(0.12),
+                    .foregroundStyle(shown ? UtilityStyle.accent : Color.secondary)
+                    .frame(width: 34, height: 34)
+                    .background((shown ? UtilityStyle.accent : Color.secondary).opacity(0.12),
                                 in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
@@ -208,9 +256,9 @@ private struct PanelSectionRow: View {
                     .onChange(of: shown) { _, _ in onVisibilityChange() }
             }
         }
-        .padding(.vertical, 6)
-        .padding(.horizontal, 8)
-        .background(rowFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .background(rowFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .contentShape(Rectangle())
         .opacity(isDragging ? 0.45 : 1)
         .onHover(perform: onHover)
@@ -218,207 +266,8 @@ private struct PanelSectionRow: View {
     }
 
     private var rowFill: Color {
-        if isActive { return Color.accentColor.opacity(0.10) }
-        return isHovered ? Color.primary.opacity(0.04) : Color.clear
-    }
-}
-
-/// A small, faithful picture of the corner of the screen: the menu bar with
-/// the app's icon, and the panel hanging from it with its tab strip in the
-/// current order. Nothing in it is fake data; the open tab is a title over
-/// placeholder lines.
-private struct MenuBarPanelMiniature: View {
-    let sections: [PanelSectionID]
-    let active: PanelSectionID?
-    let onSelect: (PanelSectionID) -> Void
-    @ObservedObject private var l10n = L10n.shared
-    @Environment(\.colorScheme) private var colorScheme
-
-    static let width: CGFloat = 232
-    private static let padding: CGFloat = 8
-    private static let arrowHeight: CGFloat = 7
-    /// The glyph's center measured from the right edge, so the popover's
-    /// arrow points at it.
-    private static let glyphCenterFromTrailing: CGFloat = 12 + 10
-
-    var body: some View {
-        VStack(spacing: 2) {
-            menuBar
-            panel
-        }
-        .frame(width: Self.width)
-        .accessibilityElement(children: .contain)
-    }
-
-    private var menuBar: some View {
-        HStack(spacing: 10) {
-            Spacer(minLength: 0)
-            Image(systemName: "wifi")
-                .font(.system(size: 9.5))
-                .foregroundStyle(.white.opacity(0.5))
-            if PowerSampler.hasInternalBattery {
-                Image(systemName: "battery.75")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.5))
-            }
-            MenuBarGlyph()
-                .frame(width: 20, height: 15)
-                .padding(.horizontal, 3)
-                .padding(.vertical, 2)
-                // The item stays highlighted while its panel is open.
-                .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                .padding(.horizontal, -3)
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 22)
-        .frame(maxWidth: .infinity)
-        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .accessibilityHidden(true)
-    }
-
-    private var panel: some View {
-        VStack(spacing: 8) {
-            BrandMark(width: 32, tint: colorScheme == .light ? Color(white: 0.03) : .white)
-                .frame(height: 18)
-                .accessibilityHidden(true)
-            tabStrip
-            openTab
-            footer
-        }
-        .padding(Self.padding)
-        .padding(.top, Self.arrowHeight)
-        .background {
-            let bubble = PopoverBubble(cornerRadius: 12, arrowWidth: 14, arrowHeight: Self.arrowHeight,
-                                       arrowCenterFromTrailing: Self.glyphCenterFromTrailing)
-            // An opaque plate carries the shadow; the material above it is
-            // what the real panel is made of.
-            bubble.fill(Color(nsColor: .windowBackgroundColor))
-                .shadow(color: Color.black.opacity(colorScheme == .light ? 0.16 : 0.5), radius: 10, y: 5)
-            bubble.fill(.regularMaterial)
-            bubble.fill(PanelSurface.baseFill(for: colorScheme))
-            bubble.stroke(PanelSurface.border(for: colorScheme), lineWidth: 0.7)
-        }
-    }
-
-    private var tabStrip: some View {
-        HStack(spacing: 1) {
-            ForEach(sections) { id in
-                let isActive = active == id
-                Button {
-                    onSelect(id)
-                } label: {
-                    Image(systemName: id.symbolName)
-                        .font(.system(size: 9, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 20)
-                        .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(isActive ? Color.accentColor : Color.secondary.opacity(0.86))
-                .background(isActive ? activeFill : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                .help(id.title(l10n.s))
-                .accessibilityLabel(id.title(l10n.s))
-                .accessibilityAddTraits(isActive ? .isSelected : [])
-            }
-        }
-        .padding(3)
-        .background(PanelSurface.cardFill(for: colorScheme),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(PanelSurface.border(for: colorScheme), lineWidth: 0.7)
-        }
-    }
-
-    private var activeFill: Color {
-        colorScheme == .light ? Color.accentColor.opacity(0.13) : Color.accentColor.opacity(0.20)
-    }
-
-    private var openTab: some View {
-        let inner = Self.width - 2 * Self.padding - 2 * 8
-        return VStack(alignment: .leading, spacing: 7) {
-            if let active {
-                Text(active.title(l10n.s).uppercased())
-                    .font(.system(size: 8, weight: .semibold))
-                    .kerning(0.4)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            placeholderLine(width: inner)
-            placeholderLine(width: inner * 0.62)
-            placeholderLine(width: inner * 0.8)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(8)
-        .background(PanelSurface.cardFill(for: colorScheme),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(PanelSurface.border(for: colorScheme), lineWidth: 0.7)
-        }
-        .accessibilityHidden(true)
-    }
-
-    private func placeholderLine(width: CGFloat) -> some View {
-        Capsule()
-            .fill(PanelSurface.controlFill(for: colorScheme))
-            .frame(width: width, height: 5)
-    }
-
-    private var footer: some View {
-        HStack(spacing: 6) {
-            footerPill("gearshape")
-            footerPill("power")
-        }
-        .accessibilityHidden(true)
-    }
-
-    private func footerPill(_ symbol: String) -> some View {
-        Image(systemName: symbol)
-            .font(.system(size: 8, weight: .medium))
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity)
-            .frame(height: 18)
-            .background(PanelSurface.cardFill(for: colorScheme),
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(PanelSurface.border(for: colorScheme), lineWidth: 0.7)
-            }
-    }
-}
-
-/// A popover balloon: rounded body with an arrow on the top edge.
-private struct PopoverBubble: Shape {
-    let cornerRadius: CGFloat
-    let arrowWidth: CGFloat
-    let arrowHeight: CGFloat
-    let arrowCenterFromTrailing: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        let body = CGRect(x: rect.minX, y: rect.minY + arrowHeight,
-                          width: rect.width, height: rect.height - arrowHeight)
-        let tipX = rect.maxX - arrowCenterFromTrailing
-        var path = Path()
-        path.move(to: CGPoint(x: body.minX + cornerRadius, y: body.minY))
-        path.addLine(to: CGPoint(x: tipX - arrowWidth / 2, y: body.minY))
-        path.addLine(to: CGPoint(x: tipX, y: rect.minY))
-        path.addLine(to: CGPoint(x: tipX + arrowWidth / 2, y: body.minY))
-        path.addLine(to: CGPoint(x: body.maxX - cornerRadius, y: body.minY))
-        path.addArc(center: CGPoint(x: body.maxX - cornerRadius, y: body.minY + cornerRadius),
-                    radius: cornerRadius, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
-        path.addLine(to: CGPoint(x: body.maxX, y: body.maxY - cornerRadius))
-        path.addArc(center: CGPoint(x: body.maxX - cornerRadius, y: body.maxY - cornerRadius),
-                    radius: cornerRadius, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
-        path.addLine(to: CGPoint(x: body.minX + cornerRadius, y: body.maxY))
-        path.addArc(center: CGPoint(x: body.minX + cornerRadius, y: body.maxY - cornerRadius),
-                    radius: cornerRadius, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
-        path.addLine(to: CGPoint(x: body.minX, y: body.minY + cornerRadius))
-        path.addArc(center: CGPoint(x: body.minX + cornerRadius, y: body.minY + cornerRadius),
-                    radius: cornerRadius, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
-        path.closeSubpath()
-        return path
+        if isActive { return UtilityStyle.accent.opacity(0.10) }
+        return Color.primary.opacity(isHovered ? 0.08 : 0.04)
     }
 }
 

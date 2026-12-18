@@ -1,569 +1,650 @@
 [
   {
-    "detail" : "Switch apps and windows with previews",
+    "alias" : "Window switcher",
+    "detail" : "See each open window before you switch to it.",
     "group" : "windowsDock",
     "id" : "switcher",
     "symbol" : "rectangle.on.rectangle",
-    "title" : "Window switcher"
+    "title" : "Window picker"
   },
   {
-    "detail" : "Window previews when hovering the Dock",
+    "alias" : "Dock Preview",
+    "detail" : "Point at an app in the Dock to see its windows.",
     "group" : "windowsDock",
     "id" : "dockPreview",
     "symbol" : "dock.rectangle",
-    "title" : "Dock Preview"
+    "title" : "Dock previews"
   },
   {
-    "detail" : "Click a Dock icon to minimize or cycle windows",
+    "alias" : "Dock clicks",
+    "detail" : "Click an app again to minimise it or step through its windows.",
     "group" : "windowsDock",
     "id" : "dockClick",
     "symbol" : "dock.arrow.down.rectangle",
-    "title" : "Dock clicks"
+    "title" : "Dock shortcuts"
   },
   {
-    "detail" : "The green button maximizes instead of full screen",
+    "alias" : "Maximize windows",
+    "detail" : "Use the green window button to fill the desktop without entering full screen.",
     "group" : "windowsDock",
     "id" : "windowMaximizer",
     "symbol" : "arrow.up.left.and.arrow.down.right",
-    "title" : "Maximize windows"
+    "title" : "Fill the desktop"
   },
   {
-    "detail" : "Arrange windows with shortcuts or edge snapping, then adjust them by dragging",
+    "alias" : "Window layout",
+    "detail" : "Drag a window to an edge or use a shortcut to fit it into place.",
     "group" : "windowsDock",
     "id" : "windowLayout",
     "symbol" : "rectangle.3.group",
-    "title" : "Window layout"
+    "title" : "Snap windows"
   },
   {
-    "detail" : "Quit apps when their last window closes",
+    "alias" : "Quit on close",
+    "detail" : "Close an app’s last window to quit the app too.",
     "group" : "windowsDock",
     "id" : "autoQuit",
     "symbol" : "xmark.rectangle",
-    "title" : "Quit on close"
+    "title" : "Quit with last window"
   },
   {
-    "detail" : "Stops macOS from rearranging Spaces by most recent use, so they stay in the order you set. Your previous setting returns when this is turned off. The Dock may restart once to apply the change.",
+    "alias" : "Keep Spaces in a fixed order",
+    "detail" : "Keep your Spaces in the order you chose. The Dock may restart when this changes.",
     "group" : "windowsDock",
     "id" : "spacesOrder",
     "symbol" : "rectangle.split.3x1",
-    "title" : "Keep Spaces in a fixed order"
+    "title" : "Pin desktop order"
   },
   {
-    "detail" : "Invert the mouse wheel direction",
+    "alias" : "Invert mouse scrolling",
+    "detail" : "Change which way the page moves when you scroll with a mouse.",
     "group" : "mouseKeyboard",
     "id" : "scrollInverter",
     "symbol" : "arrow.up.arrow.down",
-    "title" : "Invert mouse scrolling"
+    "title" : "Reverse the wheel"
   },
   {
-    "detail" : "Hold only the selected modifier to scroll the vertical mouse wheel horizontally. Other key combinations are unchanged.",
+    "alias" : "Scroll sideways while holding a key",
+    "detail" : "Hold a key and turn the wheel to move across a wide page.",
     "group" : "mouseKeyboard",
     "id" : "scrollHorizontal",
     "symbol" : "arrow.triangle.swap",
-    "title" : "Scroll sideways while holding a key"
+    "title" : "Sideways scrolling"
   },
   {
-    "detail" : "Pinch Zoom",
+    "alias" : "Zoom",
+    "detail" : "Use a pinch gesture to get a closer look.",
     "group" : "mouseKeyboard",
     "id" : "scrollZoom",
     "symbol" : "plus.magnifyingglass",
-    "title" : "Zoom"
+    "title" : "Pinch to zoom"
   },
   {
-    "detail" : "Focuses the window under the pointer.",
+    "alias" : "Focus follows mouse",
+    "detail" : "Move the pointer into a window to make it active.",
     "group" : "mouseKeyboard",
     "id" : "focusFollowsMouse",
     "symbol" : "cursorarrow.and.square.on.square.dashed",
-    "title" : "Focus follows mouse"
+    "title" : "Focus on hover"
   },
   {
-    "detail" : "Smooth, animated mouse scrolling",
+    "alias" : "Smooth scrolling",
+    "detail" : "Ease into each movement of the scroll wheel.",
     "group" : "mouseKeyboard",
     "id" : "smoothScroll",
     "symbol" : "cursorarrow.motionlines",
-    "title" : "Smooth scrolling"
+    "title" : "Gentle scrolling"
   },
   {
-    "detail" : "Every notch of the mouse wheel scrolls the same distance, no matter how fast it spins. The trackpad is not affected.",
+    "alias" : "Linear scrolling",
+    "detail" : "Move the same distance with each wheel click, whatever your speed.",
     "group" : "mouseKeyboard",
     "id" : "linearScroll",
     "symbol" : "arrow.up.and.down.text.horizontal",
-    "title" : "Linear scrolling"
+    "title" : "Fixed scroll distance"
   },
   {
-    "detail" : "Hold only the selected modifier while scrolling the mouse wheel to multiply scroll distance. The trackpad is not affected.",
+    "alias" : "Scroll faster while holding a key",
+    "detail" : "Hold a key to travel further with each turn of the wheel.",
     "group" : "mouseKeyboard",
     "id" : "scrollSpeed",
     "symbol" : "gauge.with.dots.needle.67percent",
-    "title" : "Scroll faster while holding a key"
+    "title" : "Fast scroll key"
   },
   {
-    "detail" : "Removes pointer acceleration for connected mice. Your previous setting returns when this is turned off or YQUtilities quits.",
+    "alias" : "Disable mouse acceleration",
+    "detail" : "Keep mouse movement proportional. Your old setting returns when you turn this off.",
     "group" : "mouseKeyboard",
     "id" : "mouseAcceleration",
     "symbol" : "cursorarrow.rays",
-    "title" : "Disable mouse acceleration"
+    "title" : "Steady pointer"
   },
   {
-    "detail" : "Side mouse buttons go back and forward",
+    "alias" : "Side buttons",
+    "detail" : "Use the buttons on the side of your mouse to revisit pages.",
     "group" : "mouseKeyboard",
     "id" : "mouseNavigation",
     "symbol" : "arrow.left.arrow.right",
-    "title" : "Side buttons"
+    "title" : "Back and forward"
   },
   {
-    "detail" : "Extra buttons and side-wheel directions press a key combination you choose.",
+    "alias" : "Mouse button shortcuts",
+    "detail" : "Assign a keyboard shortcut to a spare mouse button or side wheel.",
     "group" : "mouseKeyboard",
     "id" : "mouseButtonShortcuts",
     "symbol" : "button.programmable",
-    "title" : "Mouse button shortcuts"
+    "title" : "Custom mouse controls"
   },
   {
-    "detail" : "Three finger click acts as a middle click",
+    "alias" : "Trackpad middle click",
+    "detail" : "Click the trackpad with three fingers to send a middle click.",
     "group" : "mouseKeyboard",
     "id" : "middleClick",
     "symbol" : "hand.tap",
-    "title" : "Trackpad middle click"
+    "title" : "Three-finger click"
   },
   {
-    "detail" : "Ignores rapid extra clicks from worn mouse buttons without slowing normal clicks.",
+    "alias" : "Extra click filter",
+    "detail" : "Filter out extra clicks from a worn mouse button.",
     "group" : "mouseKeyboard",
     "id" : "mouseClickDebounce",
     "symbol" : "cursorarrow.click",
-    "title" : "Extra click filter"
+    "title" : "Ignore stray clicks"
   },
   {
-    "detail" : "Ignore accidental double key presses",
+    "alias" : "Debounce",
+    "detail" : "Catch an unintended second press of the same key.",
     "group" : "mouseKeyboard",
     "id" : "keyboardDebounce",
     "symbol" : "keyboard",
-    "title" : "Debounce"
+    "title" : "Ignore repeated keys"
   },
   {
-    "detail" : "Short triggers expand into full text",
+    "alias" : "Text snippets",
+    "detail" : "Turn a few letters into a phrase you use often.",
     "group" : "mouseKeyboard",
     "id" : "textSnippets",
     "symbol" : "text.append",
-    "title" : "Text snippets"
+    "title" : "Typing shortcuts"
   },
   {
-    "detail" : "Turns one key into the modifier combination you choose.",
+    "alias" : "Super key",
+    "detail" : "Press one key to hold several modifier keys together.",
     "group" : "mouseKeyboard",
     "id" : "superKey",
     "symbol" : "capslock",
-    "title" : "Super key"
+    "title" : "Modifier shortcut"
   },
   {
-    "detail" : "Protects ⌘Q and ⌘W from accidental presses",
+    "alias" : "Quit & close protection",
+    "detail" : "Catch accidental presses of ⌘Q and ⌘W before you lose your place.",
     "group" : "mouseKeyboard",
     "id" : "quitWindowProtection",
     "symbol" : "shield.lefthalf.filled",
-    "title" : "Quit & close protection"
+    "title" : "Guard against quitting"
   },
   {
-    "detail" : "Keep a local history of what you copy",
+    "alias" : "Clipboard",
+    "detail" : "Find something you copied earlier on this Mac.",
     "group" : "clipboardFiles",
     "id" : "clipboardHistory",
     "symbol" : "doc.on.clipboard",
-    "title" : "Clipboard"
+    "title" : "Clipboard history"
   },
   {
-    "detail" : "Paste text without formatting",
+    "alias" : "Paste as plain text",
+    "detail" : "Match the text around your paste by dropping fonts and colours.",
     "group" : "clipboardFiles",
     "id" : "pastePlain",
     "symbol" : "doc.plaintext",
-    "title" : "Paste as plain text"
+    "title" : "Paste without styling"
   },
   {
-    "detail" : "Cut and paste files in Finder",
+    "alias" : "Cut & paste",
+    "detail" : "Cut files in one folder and paste them into another.",
     "group" : "clipboardFiles",
     "id" : "finderCutPaste",
     "symbol" : "scissors",
-    "title" : "Cut & paste"
+    "title" : "Move in Finder"
   },
   {
-    "detail" : "Rename the selected file or folder with a shortcut you choose.",
+    "alias" : "Rename shortcut",
+    "detail" : "Choose a shortcut to rename the selected item in Finder.",
     "group" : "clipboardFiles",
     "id" : "finderRename",
     "symbol" : "pencil",
-    "title" : "Rename shortcut"
+    "title" : "Quick rename"
   },
   {
-    "detail" : "Create documents from templates in Finder, including in iCloud Drive.",
+    "alias" : "New File",
+    "detail" : "Start a document from a template in the current Finder folder.",
     "group" : "clipboardFiles",
     "id" : "finderNewFile",
     "symbol" : "doc.badge.plus",
-    "title" : "New File"
+    "title" : "File templates"
   },
   {
-    "detail" : "Drop files on the menu bar to hold them",
+    "alias" : "Shelf",
+    "detail" : "Leave files at the top of the screen until you’re ready to drop them.",
     "group" : "clipboardFiles",
     "id" : "shelf",
     "symbol" : "tray.full",
-    "title" : "Shelf"
+    "title" : "File shelf"
   },
   {
-    "detail" : "Copied links lose their tracking junk",
+    "alias" : "Clean URL",
+    "detail" : "Strip tracking parameters from links as you copy them.",
     "group" : "clipboardFiles",
     "id" : "urlCleaner",
     "symbol" : "link",
-    "title" : "Clean URL"
+    "title" : "Tidy links"
   },
   {
-    "detail" : "Install the single app inside a disk image and clean up the download",
+    "alias" : "Disk image installer",
+    "detail" : "Move the app out of a single-app disk image and tidy up the download.",
     "group" : "clipboardFiles",
     "id" : "diskImageInstaller",
     "symbol" : "externaldrive.badge.plus",
-    "title" : "Disk image installer"
+    "title" : "Install from a DMG"
   },
   {
-    "detail" : "Per-app volume, pinning and custom order",
+    "alias" : "Volume mixer",
+    "detail" : "Turn down one app without making the others quieter.",
     "group" : "sound",
     "id" : "mixer",
     "symbol" : "speaker.wave.2",
-    "title" : "Volume mixer"
+    "title" : "App volume"
   },
   {
-    "detail" : "Cycle sound outputs with a shortcut",
+    "alias" : "Output switcher",
+    "detail" : "Jump between headphones and speakers with a shortcut.",
     "group" : "sound",
     "id" : "soundOutputSwitcher",
     "symbol" : "hifispeaker",
-    "title" : "Output switcher"
+    "title" : "Switch speakers"
   },
   {
-    "detail" : "Automatically use your preferred audio devices",
+    "alias" : "Audio device priority",
+    "detail" : "Choose which microphone and speakers take over when connected.",
     "group" : "sound",
     "id" : "audioPriority",
     "symbol" : "list.number",
-    "title" : "Audio device priority"
+    "title" : "Preferred devices"
   },
   {
-    "detail" : "Mute the microphone from anywhere",
+    "alias" : "Mute microphone",
+    "detail" : "Mute your microphone without switching back to the call.",
     "group" : "sound",
     "id" : "micMute",
     "symbol" : "mic.slash",
-    "title" : "Mute microphone"
+    "title" : "Mic shortcut"
   },
   {
-    "detail" : "Block music launches from detected media keys",
+    "alias" : "Music app blocker",
+    "detail" : "Stop a press of Play from opening Music unexpectedly.",
     "group" : "sound",
     "id" : "musicBlock",
     "symbol" : "music.note",
-    "title" : "Music app blocker"
+    "title" : "Media key guard"
   },
   {
-    "detail" : "Keep the Mac awake on demand",
+    "alias" : "Keep awake",
+    "detail" : "Keep your Mac from sleeping while a task runs.",
     "group" : "energyDisplay",
     "id" : "keepAwake",
     "symbol" : "moon.zzz.fill",
-    "title" : "Keep awake"
+    "title" : "Stay awake"
   },
   {
-    "detail" : "Brightness and power controls for every display",
+    "alias" : "Displays",
+    "detail" : "Adjust brightness and power for each connected display.",
     "group" : "energyDisplay",
     "id" : "brightness",
     "symbol" : "display.2",
-    "title" : "Displays"
+    "title" : "Display controls"
   },
   {
-    "detail" : "Extra brightness on XDR displays",
+    "alias" : "Extra brightness",
+    "detail" : "Go brighter on a compatible XDR screen.",
     "group" : "energyDisplay",
     "id" : "extraBrightness",
     "symbol" : "sun.max.fill",
-    "title" : "Extra brightness"
+    "title" : "XDR boost"
   },
   {
-    "detail" : "Switches Bluetooth off while the Mac sleeps, so headphones in a bag stop connecting to it.",
+    "alias" : "Bluetooth on sleep",
+    "detail" : "Stop sleeping Macs from picking up your headphones.",
     "group" : "energyDisplay",
     "id" : "bluetoothSleep",
     "symbol" : "wave.3.right.circle",
-    "title" : "Bluetooth on sleep"
+    "title" : "Pause Bluetooth"
   },
   {
-    "detail" : "A floating panel with your favorite tools",
+    "alias" : "Quick panel",
+    "detail" : "Keep your favourite controls together in a small floating panel.",
     "group" : "tools",
     "id" : "quickLauncher",
     "symbol" : "wand.and.rays",
-    "title" : "Quick panel"
+    "title" : "Floating shortcuts"
   },
   {
-    "detail" : "One-click actions like dark mode and Trash",
+    "alias" : "Quick toggles",
+    "detail" : "Reach common actions like switching to dark mode in one click.",
     "group" : "tools",
     "id" : "quickToggles",
     "symbol" : "togglepower",
-    "title" : "Quick toggles"
+    "title" : "Mac switches"
   },
   {
-    "detail" : "Lists your open apps to quit one by one, all at once, or all but the one in front. Always shows the list before anything quits.",
+    "alias" : "Quit apps",
+    "detail" : "Review running apps and choose which ones to quit.",
     "group" : "tools",
     "id" : "quitApps",
     "symbol" : "xmark.app",
-    "title" : "Quit apps"
+    "title" : "Close several apps"
   },
   {
-    "detail" : "Pick any color on screen",
+    "alias" : "Color picker",
+    "detail" : "Pick a colour from any pixel on your screen.",
     "group" : "tools",
     "id" : "colorPicker",
     "symbol" : "eyedropper",
-    "title" : "Color picker"
+    "title" : "Sample a colour"
   },
   {
-    "detail" : "Copy text or QR codes from anything on screen",
+    "alias" : "Copy text from screen",
+    "detail" : "Copy words from an image or scan a QR code on screen.",
     "group" : "tools",
     "id" : "screenOCR",
     "symbol" : "text.viewfinder",
-    "title" : "Copy text from screen"
+    "title" : "Read from screen"
   },
   {
-    "detail" : "Lock keyboard and screen for cleaning",
+    "alias" : "Cleaning Mode",
+    "detail" : "Block keyboard input and dim the screen while you clean your Mac.",
     "group" : "tools",
     "id" : "cleaningMode",
     "symbol" : "bubbles.and.sparkles",
-    "title" : "Cleaning Mode"
+    "title" : "Wipe the keyboard"
   },
   {
-    "detail" : "Compress videos, images and GIFs",
+    "alias" : "Media",
+    "detail" : "Make a smaller copy of a photo, video or GIF.",
     "group" : "tools",
     "id" : "mediaTools",
     "symbol" : "photo.on.rectangle.angled",
-    "title" : "Media"
+    "title" : "Shrink media"
   },
   {
-    "detail" : "Clear caches and junk files",
+    "alias" : "Cleaner",
+    "detail" : "Free up space by clearing caches and other temporary files.",
     "group" : "tools",
     "id" : "cleaner",
     "symbol" : "sparkles",
-    "title" : "Cleaner"
+    "title" : "Clear temporary files"
   },
   {
-    "detail" : "Remove apps and their leftovers",
+    "alias" : "Uninstaller",
+    "detail" : "Find an app and the files it would leave behind.",
     "group" : "tools",
     "id" : "uninstaller",
     "symbol" : "trash",
-    "title" : "Uninstaller"
+    "title" : "Remove an app"
   },
   {
-    "detail" : "Keep Homebrew packages up to date",
+    "alias" : "Homebrew",
+    "detail" : "Check your Homebrew packages for newer versions.",
     "group" : "tools",
     "id" : "homebrew",
     "symbol" : "shippingbox",
-    "title" : "Homebrew"
+    "title" : "Brew updates"
   },
   {
-    "detail" : "Find and install updates for the apps you have",
+    "alias" : "App updates",
+    "detail" : "See which apps have updates and install the ones you want.",
     "group" : "tools",
     "id" : "appUpdates",
     "symbol" : "arrow.down.app",
-    "title" : "App updates"
+    "title" : "Update installed apps"
   },
   {
-    "detail" : "Captures an area, window or screen and annotates it",
+    "alias" : "Screenshot",
+    "detail" : "Take a screenshot and draw attention to the important part.",
     "group" : "tools",
     "id" : "screenshot",
     "symbol" : "camera.viewfinder",
-    "title" : "Screenshot"
+    "title" : "Capture and mark up"
   },
   {
-    "detail" : "Opens a floating mirror with your camera",
+    "alias" : "Camera preview",
+    "detail" : "See how you look in a floating preview before joining a call.",
     "group" : "tools",
     "id" : "cameraPreview",
     "symbol" : "web.camera",
-    "title" : "Camera preview"
+    "title" : "Camera check"
   },
   {
-    "detail" : "Opens a wheel of your favorite actions around the pointer",
+    "alias" : "Radial menu",
+    "detail" : "Open a ring of actions where your pointer is.",
     "group" : "tools",
     "id" : "radialMenu",
     "symbol" : "circle.grid.cross",
-    "title" : "Radial menu"
+    "title" : "Shortcut wheel"
   },
   {
-    "detail" : "Floating pads for short-lived notes",
+    "alias" : "Scratchpad",
+    "detail" : "Jot something down in a note that floats above your work.",
     "group" : "tools",
     "id" : "scratchpad",
     "symbol" : "note.text",
-    "title" : "Scratchpad"
+    "title" : "Quick notes"
   },
   {
-    "detail" : "One field that finds and runs everything the app does",
+    "alias" : "Command Bar",
+    "detail" : "Type what you want to do and run it from the results.",
     "group" : "tools",
     "id" : "commandBar",
     "symbol" : "command",
-    "title" : "Command Bar"
+    "title" : "Find an action"
   },
   {
-    "detail" : "Records an area, window or screen and edits it afterwards",
+    "alias" : "Screen recording",
+    "detail" : "Film a window, a selection or the whole display, then edit the recording.",
     "group" : "tools",
     "id" : "screenRecorder",
     "symbol" : "record.circle",
-    "title" : "Screen recording"
+    "title" : "Record the screen"
   },
   {
-    "detail" : "Pick a still wallpaper without opening System Settings",
+    "alias" : "Wallpaper",
+    "detail" : "Choose a still background for your desktop.",
     "group" : "tools",
     "id" : "wallpaper",
     "symbol" : "photo.on.rectangle",
-    "title" : "Wallpaper"
+    "title" : "Desktop picture"
   },
   {
-    "detail" : "Search running processes and force quit, restart, or kill process trees",
+    "alias" : "Kill Process",
+    "detail" : "Find a process to restart or stop, including its child processes.",
     "group" : "tools",
     "id" : "killProcess",
     "symbol" : "xmark.octagon",
-    "title" : "Kill Process"
+    "title" : "Running processes"
   },
   {
-    "detail" : "View active listening ports and, with Kill Process installed, terminate the processes using them",
+    "alias" : "Port Manager",
+    "detail" : "Find which process is listening on a port. Add Running processes to stop it.",
     "group" : "tools",
     "id" : "portManager",
     "symbol" : "network",
-    "title" : "Port Manager"
+    "title" : "Ports in use"
   },
   {
-    "detail" : "Your music, controls and everyday tools, together at the top of your screen. Optional. Turn it off to keep using the separate panels.",
+    "alias" : "Dynamic Island",
+    "detail" : "Bring tools and playback controls to the top of your screen. This replaces Orbit’s panel while in use.",
     "group" : "dynamicIsland",
     "id" : "notch",
     "symbol" : "macbook",
-    "title" : "Dynamic Island"
+    "title" : "Notch panel"
   },
   {
-    "detail" : "Browse the month and your upcoming appointments in the Dynamic Island.",
+    "alias" : "Calendar",
+    "detail" : "Check your next appointment or look through the month from the notch.",
     "group" : "dynamicIsland",
     "id" : "notchCalendar",
     "symbol" : "calendar",
-    "title" : "Calendar"
+    "title" : "Coming up"
   },
   {
-    "detail" : "New system notifications in the Dynamic Island.",
+    "alias" : "Notifications",
+    "detail" : "See new Mac notifications at the top of the screen.",
     "group" : "dynamicIsland",
     "id" : "notchNotifications",
     "symbol" : "bell",
-    "title" : "Notifications"
+    "title" : "Notch alerts"
   },
   {
-    "detail" : "Open and close the Dynamic Island with scrolling, and swipe to change tracks or pages.",
+    "alias" : "Dynamic Island Gestures",
+    "detail" : "Scroll to open the panel and swipe between songs or pages.",
     "group" : "dynamicIsland",
     "id" : "notchGestures",
     "symbol" : "hand.draw",
-    "title" : "Dynamic Island Gestures"
+    "title" : "Panel gestures"
   },
   {
-    "detail" : "Timers, a stopwatch and focused work sessions in the Dynamic Island.",
+    "alias" : "Timer",
+    "detail" : "Count down, time a task or start a focus session in the panel.",
     "group" : "dynamicIsland",
     "id" : "notchTimer",
     "symbol" : "timer",
-    "title" : "Timer"
+    "title" : "Focus and timers"
   },
   {
-    "detail" : "Show connected accessories and warn once when their battery falls to 20%.",
+    "alias" : "Accessory alerts",
+    "detail" : "See devices connect and get a warning at 20% charge.",
     "group" : "dynamicIsland",
     "id" : "notchAccessories",
     "symbol" : "battery.25percent",
-    "title" : "Accessory alerts"
+    "title" : "Accessory batteries"
   },
   {
-    "detail" : "Follow the lyrics of the current song in the Dynamic Island.",
+    "alias" : "Lyrics",
+    "detail" : "Follow the words as your track plays.",
     "group" : "dynamicIsland",
     "id" : "notchLyrics",
     "symbol" : "quote.bubble",
-    "title" : "Lyrics"
+    "title" : "Song lyrics"
   },
   {
-    "detail" : "See the actual upcoming songs shared by your player.",
+    "alias" : "Up next",
+    "detail" : "Check what your music player is going to play next.",
     "group" : "dynamicIsland",
     "id" : "notchQueue",
     "symbol" : "list.bullet",
-    "title" : "Up next"
+    "title" : "Play queue"
   },
   {
-    "detail" : "Move the Dynamic Island bars with the sound your player makes.",
+    "alias" : "Bars follow the music",
+    "detail" : "See the bars in the panel move with the sound.",
     "group" : "dynamicIsland",
     "id" : "notchLiveEqualizer",
     "symbol" : "waveform",
-    "title" : "Bars follow the music"
+    "title" : "Music visualiser"
   },
   {
-    "detail" : "See files arriving in a folder you choose, directly in the Dynamic Island.",
+    "alias" : "Downloads",
+    "detail" : "Watch a folder for new files as they arrive.",
     "group" : "dynamicIsland",
     "id" : "notchDownloads",
     "symbol" : "arrow.down.circle",
-    "title" : "Downloads"
+    "title" : "Incoming files"
   },
   {
-    "detail" : "Follow plan limits, tokens, API value and the work in progress of Claude, Codex, OpenCode, GitHub Copilot and Cursor in the Dynamic Island.",
+    "alias" : "AI Agents",
+    "detail" : "Follow coding assistants’ progress and usage limits from the notch.",
     "group" : "dynamicIsland",
     "id" : "notchAgents",
     "symbol" : "sparkles",
-    "title" : "AI Agents"
+    "title" : "Coding sessions"
   },
   {
-    "detail" : "Turn any part of any window into a live activity in the Dynamic Island, with an alert when it changes, finishes or shows what you are waiting for.",
+    "alias" : "Watch",
+    "detail" : "Pick part of a window and get an alert when it changes.",
     "group" : "dynamicIsland",
     "id" : "notchWatch",
     "symbol" : "eye",
-    "title" : "Watch"
+    "title" : "Watch an area"
   },
   {
-    "detail" : "A little friend in the Dynamic Island who says hello now and then and reacts to what happens on your Mac.",
+    "alias" : "Companion",
+    "detail" : "Give a small character a home at the top of your screen.",
     "group" : "dynamicIsland",
     "id" : "notchMascot",
     "symbol" : "face.smiling",
-    "title" : "Companion"
+    "title" : "Notch pet"
   },
   {
-    "detail" : "Processor usage and temperature",
+    "alias" : "CPU",
+    "detail" : "Check how busy your CPU is and how hot it’s running.",
     "group" : "monitor",
     "id" : "monitorCPU",
     "symbol" : "cpu",
-    "title" : "CPU"
+    "title" : "Processor load"
   },
   {
-    "detail" : "Graphics usage and temperature",
+    "alias" : "GPU",
+    "detail" : "Check GPU activity and temperature.",
     "group" : "monitor",
     "id" : "monitorGPU",
     "symbol" : "rectangle.connected.to.line.below",
-    "title" : "GPU"
+    "title" : "Graphics load"
   },
   {
-    "detail" : "Memory use and pressure",
+    "alias" : "Memory",
+    "detail" : "See how much RAM is in use and whether your Mac needs more.",
     "group" : "monitor",
     "id" : "monitorMemory",
     "symbol" : "memorychip",
-    "title" : "Memory"
+    "title" : "Memory pressure"
   },
   {
-    "detail" : "Network speed and usage",
+    "alias" : "Network",
+    "detail" : "Track upload and download speeds and data use.",
     "group" : "monitor",
     "id" : "monitorNetwork",
     "symbol" : "network",
-    "title" : "Network"
+    "title" : "Network traffic"
   },
   {
-    "detail" : "Disk space and activity",
+    "alias" : "Disks",
+    "detail" : "Check free space and see when your drives are busy.",
     "group" : "monitor",
     "id" : "monitorDisk",
     "symbol" : "internaldrive",
-    "title" : "Disks"
+    "title" : "Drive activity"
   },
   {
-    "detail" : "Battery, power and charging",
+    "alias" : "Power",
+    "detail" : "Check your charge level and how much power your Mac is drawing.",
     "group" : "monitor",
     "id" : "monitorPower",
     "symbol" : "bolt.fill",
-    "title" : "Power"
+    "title" : "Battery and charging"
   },
   {
-    "detail" : "Count connected external USB peripherals",
+    "alias" : "Connected Devices",
+    "detail" : "Count the external USB devices attached to your Mac.",
     "group" : "monitor",
     "id" : "connectedDevices",
     "symbol" : "cable.connector",
-    "title" : "Connected Devices"
+    "title" : "USB connections"
   },
   {
-    "detail" : "Control fans manually or with temperature curves while seeing live and target RPM",
+    "alias" : "Fan Control",
+    "detail" : "Check fan speeds and set how they respond to temperature.",
     "group" : "monitor",
     "id" : "fanControl",
     "symbol" : "fanblades.fill",
-    "title" : "Fan Control"
+    "title" : "Fan speed"
   }
 ]

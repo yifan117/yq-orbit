@@ -391,12 +391,12 @@ struct SettingsCategoryStrings {
     let appManagement: String
 
     static let enUS = SettingsCategoryStrings(
-        essentials: "Essentials",
+        essentials: "Workspace",
         windowsControls: "Window controls",
         files: "Files",
         utilities: "Utilities",
-        app: "App",
-        appManagement: "App management"
+        app: "Preferences",
+        appManagement: "Apps & processes"
     )
 
     static let nl = SettingsCategoryStrings(

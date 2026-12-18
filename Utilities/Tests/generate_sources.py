@@ -2436,6 +2436,8 @@ def main():
           + "var expandedFeatures: [FeatureGroup: Set<AppFeature>] { get { state.features } nonmutating set { state.features = newValue } }\n"
           + declaration("Sources/YQUtilities/UI/Settings/ShortcutsSettings.swift", "    private func expansionBinding(").replace("private func", "func", 1)
           + "}\n}\n")
+    write("UtilityStyle.swift", "import SwiftUI\n" + declaration(
+        "Sources/YQUtilities/UI/Settings/UtilityDesk.swift", "enum UtilityStyle {"))
     settings_card = "Sources/YQUtilities/UI/Settings/SettingsCard.swift"
     text_inset = next(line for line in (ROOT / settings_card).read_text().splitlines()
                       if line.startswith("let settingsRowTextInset:"))

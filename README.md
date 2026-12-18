@@ -2,7 +2,7 @@
 
 Free, open-source tools for your Mac’s notch. Control music, hold files between apps, run Focus and break timers, and keep a task awake. Install only on Apple silicon with macOS 14 or later.
 
-**0.2.7 Beta 17.1 · Build 33**
+**0.2.8 Beta 18 · Build 34**
 
 [Download the signed app](https://getorbitmac.com/api/free-download) · [Release log](https://getorbitmac.com/releases/) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
@@ -11,7 +11,9 @@ Free, open-source tools for your Mac’s notch. Control music, hold files betwee
 
 Open Orbit’s menu or scroll below Suggestions in Tools to find **Buy me a coffee**. Support is optional and opens the public creator page.
 
-Choose **Orbit → Release log…** beside the notch for the full version history. [Beta 17.1](docs/releases/beta-17.1.md) also keeps update windows visible when the panel is expanded.
+Choose **Orbit → Release log…** beside the notch for the full version history. [Beta 18](docs/releases/beta-18.md) brings **My tools**, **By task** and **Quick find** to YQ Utilities. Press **⌘K** in its settings to search across 81 optional tools. Choose **Menu bar** to arrange your tabs and preview your selection.
+
+<p><img src="docs/screenshots/my-tools.png" width="56%" alt="My tools with four example tools"><img src="docs/screenshots/menu-bar.png" width="33%" alt="Menu bar tab order and icon picker"></p>
 
 To share feedback, expand the notch and choose **Orbit → Suggestions…**. You can also open **Tools → Suggestions**.
 

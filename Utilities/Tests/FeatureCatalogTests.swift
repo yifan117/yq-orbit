@@ -30,6 +30,15 @@ enum FeatureCatalogTests {
     }
 
     static func run(_ suite: TestSuite) {
+        let titles = AppFeature.allCases.map { $0.toolCopy.title }
+        suite.expect(Set(titles).count == titles.count, "Each utility has a distinct name")
+        for tool in AppFeature.allCases {
+            let copy = tool.toolCopy
+            suite.expect(!copy.title.isEmpty && !copy.detail.isEmpty && !copy.alias.isEmpty,
+                         "Complete catalogue entry for \(tool)")
+            suite.expect(tool.hubDescription(FeatureStrings.hub(.enUS)) == copy.detail,
+                         "Catalogue and settings agree for \(tool)")
+        }
         func expectFormat(_ format: String, _ expected: [String], _ label: String,
                           file: StaticString = #filePath, line: UInt = #line) {
             let actual = TestFormat.parse(format)?.conversions ?? ["invalid format"]
@@ -2027,7 +2036,7 @@ enum FeatureCatalogTests {
                          "\(language.rawValue) clipboard bulk-delete format")
         }
         suite.expect(FeatureStrings.hub(.ptBR).pageTitle == "Recursos"
-                && FeatureStrings.hub(.enUS).pageTitle == "Features",
+                && FeatureStrings.hub(.enUS).pageTitle == "My tools",
                "hub page title reads naturally in the owner languages")
         for language in AppLanguage.allCases {
             suite.expect(FeatureStrings.backup(language).description.contains(

@@ -22,7 +22,7 @@ if CommandLine.arguments.contains("--orbit-catalog") {
     let rows = AppFeature.allCases.map { feature in
         ["id": feature.rawValue, "group": feature.group.rawValue,
          "title": feature.hubTitle(strings, hub: hub, language: .enUS),
-         "detail": feature.hubDescription(hub), "symbol": feature.symbolName]
+         "alias": feature.toolCopy.alias, "detail": feature.hubDescription(hub), "symbol": feature.symbolName]
     }
     if let data = try? JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted, .sortedKeys]) {
         FileHandle.standardOutput.write(data)

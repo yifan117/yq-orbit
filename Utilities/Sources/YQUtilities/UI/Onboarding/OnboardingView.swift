@@ -68,6 +68,7 @@ struct OnboardingView: View {
             navigationBar
         }
         .frame(width: 540, height: 600)
+        .tint(UtilityStyle.accent)
         .onAppear {
             if !steps.indices.contains(index) { index = 0 }
             // Onboarding narrates the permission trip itself; the floating
@@ -146,22 +147,14 @@ private struct WelcomeStep: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
-                Theme.spaceGradient
-                VStack(spacing: 10) {
-                    BrandMark(width: 130)
-                    Text(AppInfo.name)
-                        .font(.system(size: 26, weight: .bold))
-                        .foregroundStyle(.white)
-                    Text(l10n.s.obStepWelcomeBody)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 40)
-                }
-                .padding(.top, 12)
-            }
-            .frame(height: 220)
+            VStack(spacing: 7) {
+                UtilityPlanet().frame(width: 310, height: 115)
+                Text("YQ Utilities").font(.system(size: 28, weight: .bold, design: .rounded))
+                Text(l10n.s.obStepWelcomeBody).font(.body).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).padding(.horizontal, 36)
+            }.frame(maxWidth: .infinity).padding(.vertical, 20)
+                .background(LinearGradient(colors: [UtilityStyle.peach.opacity(0.15), .clear],
+                                           startPoint: .top, endPoint: .bottom))
 
             VStack(alignment: .leading, spacing: 16) {
                 Picker(l10n.s.obLanguageLabel, selection: $l10n.language) {
@@ -173,13 +166,13 @@ private struct WelcomeStep: View {
                 // would overflow, and several names are in their own script.
                 .pickerStyle(.menu)
 
-                featureRow(icon: "bolt.fill",
+                featureRow(icon: "square.stack",
                            title: l10n.s.obWelcomeBullet1Title,
                            text: l10n.s.obWelcomeBullet1Body)
-                featureRow(icon: "gauge.with.dots.needle.50percent",
+                featureRow(icon: "square.grid.2x2",
                            title: l10n.s.obWelcomeBullet2Title,
                            text: l10n.s.obWelcomeBullet2Body)
-                featureRow(icon: "rectangle.on.rectangle",
+                featureRow(icon: "lock.shield",
                            title: l10n.s.obWelcomeBullet3Title,
                            text: l10n.s.obWelcomeBullet3Body)
             }
@@ -191,11 +184,11 @@ private struct WelcomeStep: View {
         HStack(alignment: .top, spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Theme.spaceGradient)
+                    .fill(UtilityStyle.peach.opacity(0.17))
                     .frame(width: 30, height: 30)
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(UtilityStyle.accent)
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -303,8 +296,8 @@ private struct PurposeStep: View {
         let selected = selectedPreset == preset
         return Button {
             selectedPreset = preset
-            selectedFeatures = preset.features
-            bulkAddedFeatures.removeAll()
+            selectedFeatures.formUnion(preset.features)
+            bulkAddedFeatures.subtract(preset.features)
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: preset.symbolName)
@@ -536,7 +529,7 @@ private struct DoneStep: View {
                     BrandMark(width: 150)
                     Text(l10n.s.obStepDoneTitle)
                         .font(.system(size: 26, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(UtilityStyle.accent)
                     Text(l10n.s.obStepDoneBody)
                         .font(.system(size: 12.5))
                         .foregroundStyle(.white.opacity(0.85))
@@ -572,11 +565,11 @@ private struct StepHeader: View {
         VStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Theme.spaceGradient)
+                    .fill(UtilityStyle.peach.opacity(0.17))
                     .frame(width: 56, height: 56)
                 Image(systemName: icon)
                     .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(UtilityStyle.accent)
             }
             Text(title)
                 .font(.system(size: 19, weight: .bold))

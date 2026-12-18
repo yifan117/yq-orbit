@@ -89,7 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         }
         if urls.contains(where: OrbitAudioRequest.acceptsTools) {
             requestedOrbitAudioWorkspace = false
-            SettingsRouter.shared.page = .features
+            UtilityNavigation.shared.open(.mine)
             openSettingsWindow()
         }
         FinderNewFileService.handleOpenURLs(urls.filter { !OrbitAudioRequest.accepts($0) && !OrbitAudioRequest.acceptsTools($0) })
@@ -311,7 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
                     self.requestedOrbitAudioWorkspace = true
                     OrbitAudioWorkspace.shared.show()
                 } else {
-                    SettingsRouter.shared.page = .features
+                    UtilityNavigation.shared.open(.mine)
                     self.openSettingsWindow()
                 }
                 return
@@ -483,7 +483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if AppInfo.managedByOrbit {
             if requestedOrbitAudioWorkspace { OrbitAudioWorkspace.shared.show() }
-            else { SettingsRouter.shared.page = .features;openSettingsWindow() }
+            else { UtilityNavigation.shared.open(.mine);openSettingsWindow() }
             return false
         }
         let requester = ReopenRequestSupport.currentSender()

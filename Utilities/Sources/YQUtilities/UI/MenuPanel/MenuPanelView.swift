@@ -117,6 +117,7 @@ struct MenuPanelView: View {
                 navigablePanel
             }
         }
+        .tint(UtilityStyle.accent)
         .onAppear {
             applyFocus(panelFocus.request)
             KeepAwakeManager.shared.refreshPasswordlessStatus()
@@ -377,40 +378,28 @@ struct MenuPanelView: View {
                     selectedSection = id
                     focusedSection = id
                 } label: {
-                    Image(systemName: id.symbolName)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 30)
-                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    ViewThatFits(in: .horizontal) {
+                        if visibleSections.count <= 3 {
+                            Label(id.title(l10n.s), systemImage: id.symbolName)
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 6)
+                        }
+                        Image(systemName: id.symbolName).font(.system(size: 13, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 31)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .focused($focusedSection, equals: id)
-                .foregroundStyle(isActive ? (notchSize != nil ? Color.white : Color.accentColor) : Color.secondary.opacity(0.86))
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(isActive ? navigationActiveFill : Color.clear)
-                )
+                .foregroundStyle(isActive ? Color.black : (notchSize != nil ? Color.white : Color.primary))
+                .background(isActive ? UtilityStyle.peach : PanelSurface.cardFill(for: colorScheme), in: Capsule())
                 .help(id.title(l10n.s))
-                // Icon-only tabs: VoiceOver reads the section name, not the
-                // symbol's, and hears which one is showing.
                 .accessibilityLabel(id.title(l10n.s))
                 .accessibilityAddTraits(isActive ? .isSelected : [])
             }
         }
-        .padding(4)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(notchSize != nil ? .black : PanelSurface.cardFill(for: colorScheme))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(PanelSurface.border(for: colorScheme), lineWidth: 0.7)
-        )
-    }
-
-    private var navigationActiveFill: Color {
-        if notchSize != nil { return .black }
-        return colorScheme == .light ? Color.accentColor.opacity(0.13) : Color.accentColor.opacity(0.20)
+        .frame(height: 38)
     }
 
     private func metricNavigationHeader(_ kind: MetricDetailKind) -> some View {
@@ -458,6 +447,10 @@ struct MenuPanelView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
+            footerButton(UtilityWords.labels(l10n.language)[0], systemImage: "square.grid.2x2") {
+                UtilityNavigation.shared.open(.mine)
+                appDelegate()?.openSettingsWindow()
+            }
             footerButton(l10n.s.panelSettings,
                          systemImage: "gearshape",
                          horizontalPadding: 7) {
@@ -482,26 +475,23 @@ struct MenuPanelView: View {
                               horizontalPadding: CGFloat = 8,
                               action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .font(.system(size: 11, weight: .medium))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .minimumScaleFactor(0.78)
-                .labelStyle(.titleAndIcon)
-                .padding(.horizontal, horizontalPadding)
-                .frame(maxWidth: .infinity, minHeight: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(notchSize != nil ? .black : PanelSurface.cardFill(for: colorScheme))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(PanelSurface.border(for: colorScheme), lineWidth: 0.8)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            if systemImage == "power" {
+                Image(systemName: systemImage).frame(width: 32, height: 30)
+                    .foregroundStyle(.secondary).contentShape(Circle())
+            } else {
+                Label(title, systemImage: systemImage)
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .padding(.horizontal, horizontalPadding)
+                    .frame(maxWidth: .infinity, minHeight: 30)
+                    .foregroundStyle(systemImage == "gearshape" ? Color.primary : UtilityStyle.accent)
+                    .background(systemImage == "gearshape" ? Color.clear : UtilityStyle.peach.opacity(0.12), in: Capsule())
+                    .contentShape(Capsule())
+            }
         }
         .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
+        .accessibilityLabel(title)
+        .help(title)
     }
 }
 
@@ -510,44 +500,22 @@ private struct MenuPanelHeader: View {
     @ObservedObject private var l10n = L10n.shared
 
     var body: some View {
-        ZStack {
-            BrandMark(width: 48, tint: markTint)
-                .frame(height: 28)
-                .accessibilityHidden(true)
-
-            if AppInfo.isBeta {
-                HStack {
-                    Text(l10n.s.betaBadgeLabel.uppercased())
-                        .font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.18))
-                        .foregroundStyle(.orange)
-                        .clipShape(Capsule())
-
-                    Spacer()
-
-                    Button {
-                        appDelegate()?.openFeedbackWindow()
-                    } label: {
-                        Image(systemName: "bubble.left.and.text.bubble.right")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(4)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(FeatureStrings.feedback(l10n.language).openButton)
-                }
-            }
-        }
-        .frame(height: 28)
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity)
-    }
-
-    private var markTint: Color {
-        colorScheme == .light ? Color(white: 0.03) : .white
+        HStack(spacing: 9) {
+            UtilityPlanet().frame(width: 55, height: 34)
+            Text("YQ Utilities").font(.system(size: 15, weight: .semibold, design: .rounded))
+            Spacer(minLength: 0)
+            Button {
+                UtilityNavigation.shared.open(.find)
+                appDelegate()?.openSettingsWindow()
+            } label: {
+                Image(systemName: "magnifyingglass").frame(width: 30, height: 28)
+            }.help(UtilityWords.labels(l10n.language)[2])
+                .accessibilityLabel(UtilityWords.labels(l10n.language)[2])
+            Button { appDelegate()?.openFeedbackWindow() } label: {
+                Image(systemName: "bubble.left").frame(width: 30, height: 28)
+            }.help(FeatureStrings.feedback(l10n.language).openButton)
+                .accessibilityLabel(FeatureStrings.feedback(l10n.language).openButton)
+        }.buttonStyle(.plain).frame(height: 36).frame(maxWidth: .infinity)
     }
 }
 
@@ -3117,7 +3085,7 @@ struct KeepAwakeCard: View {
 
     private var chipHint: String {
         switch l10n.language {
-        case .enUS: return "Click a chip to start. Click it again to stop"
+        case .enUS: return "Choose a duration. Select it again to stop."
         case .nl: return "Klik op een knop om te starten. Klik opnieuw om te stoppen"
         case .ptBR: return "Clique em um chip para iniciar. Clique de novo para parar"
         case .tr: return "Başlatmak için bir çipe tıklayın. Durdurmak için tekrar tıklayın"

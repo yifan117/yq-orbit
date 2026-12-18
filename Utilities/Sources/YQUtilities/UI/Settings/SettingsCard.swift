@@ -18,13 +18,14 @@ struct SettingsCard<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             if let title {
-                Text(title).font(.headline)
+                Text(title).font(.system(size: 15, weight: .semibold, design: .rounded))
             }
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.70), in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(.primary.opacity(0.085)).allowsHitTesting(false))
     }
 }
 
@@ -82,9 +83,9 @@ struct SettingsRow<Accessory: View>: View {
         if let symbol {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(UtilityStyle.accent)
                 .frame(width: 26, height: 26)
-                .background(Color.accentColor.opacity(0.12),
+                .background(UtilityStyle.peach.opacity(0.15),
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         } else {
             // The menu bar draws the glyph white on a dark bar; the badge keeps

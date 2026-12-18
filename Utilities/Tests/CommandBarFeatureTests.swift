@@ -234,7 +234,7 @@ enum CommandBarFeatureTests {
                 (.windowLayout, FeatureStrings.windowLayout(language).title),
                 (.notch, FeatureStrings.notch(language).title),
             ] {
-                suite.expect(feature.hubTitle(strings, hub: hub, language: language) == expected,
+                suite.expect(feature.hubTitle(strings, hub: hub, language: language) == (language == .enUS ? feature.toolCopy.title : expected),
                              "feature names honor explicit \(language) rather than the global interface language")
             }
         }
