@@ -12,7 +12,7 @@ struct SwitcherAppRulesList: View {
     }
 
     var body: some View {
-        AppBundleList(title: text.listTitle,
+        AppBundleList(symbol: "square.stack.3d.up", title: text.listTitle,
                       caption: text.caption,
                       addTitle: text.addButton,
                       removeLabel: text.removeButton,

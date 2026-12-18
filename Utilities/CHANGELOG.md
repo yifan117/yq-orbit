@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Open **Orbit** in the sidebar for appearance, pinned tabs and the tool browser. Orbit now owns the notch even when Utilities is running.
+- Retired the optional second island and its 12 extensions. The companion keeps the old preferences and offers 68 other tools.
+- Settings, keyboard shortcuts, menu panels, charts, Shelf and capture tools now share Orbit’s controls and colours.
 - Orbit Utilities now uses the square Orbit icon in onboarding, settings and the menu. The default menu bar icon follows the same shape in monochrome. Your custom symbol stays selected.
 
 ## [0.2.8-beta.18] - 2026-12-18

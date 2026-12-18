@@ -2610,10 +2610,8 @@ enum SwitcherModelFeatureTests {
                    && !SupportUpdateIntroInfo.shouldShow(appVersion: version, lastSeenVersion: SupportUpdateIntroInfo.seenVersion),
                    "all stable patches share completion markers and never repeat completed introductions")
         }
-        let tourGIF = URL(fileURLWithPath: "Resources/Gifs/highlights-notch.gif")
-        let tourFrames = CGImageSourceCreateWithURL(tourGIF as CFURL, nil).map(CGImageSourceGetCount)
-        suite.expect(tourFrames.map { $0 > 1 } == true,
-               "the Dynamic Island tour includes an animated GIF in the app resources")
+        suite.expect(!FileManager.default.fileExists(atPath: "Resources/Gifs/highlights-notch.gif"),
+                     "the companion excludes the retired island tour")
         suite.expect(registeredDefaults[DefaultsKey.mixerLowerVolumeOnHeadphonesDisconnect] as? Bool == false,
                "headphone disconnect volume lowering is opt-in")
         suite.expect(registeredDefaults[DefaultsKey.mixerHeadphonesDisconnectVolumePercent] as? Int

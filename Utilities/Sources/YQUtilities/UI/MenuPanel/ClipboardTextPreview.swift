@@ -29,6 +29,8 @@ struct ClipboardTextPreview: NSViewRepresentable {
         scroll.borderType = .noBorder
         guard let textView = scroll.documentView as? NSTextView else { return scroll }
         textView.drawsBackground = false
+        textView.textContainerInset = CGSize(width: 5, height: 5)
+        textView.selectedTextAttributes = [.backgroundColor: NSColor(UtilityStyle.accent).withAlphaComponent(0.24)]
         textView.isEditable = false
         textView.isSelectable = true
         textView.isRichText = false

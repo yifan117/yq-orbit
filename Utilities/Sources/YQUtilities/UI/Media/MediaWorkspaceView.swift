@@ -280,8 +280,7 @@ struct MediaWorkspaceView: View {
 
     private var header: some View {
         HStack(spacing: 9) {
-            Label(l10n.s.mediaName, systemImage: "photo.on.rectangle.angled")
-                .font(.system(size: compact ? 12 : 16, weight: .semibold))
+            OrbitHeading(title: l10n.s.mediaName, symbol: "photo.stack", compact: compact)
             Spacer(minLength: 0)
             Text(l10n.s.mediaLocalNote)
                 .font(.system(size: compact ? 9.5 : 11, weight: .medium))
@@ -299,23 +298,44 @@ struct MediaWorkspaceView: View {
         }
     }
 
+    private func symbol(for tool: MediaTool) -> String {
+        switch tool {
+        case .videoCompressor: return "film"
+        case .gifMaker: return "repeat"
+        case .imageCompressor: return "photo"
+        case .textExtractor: return "text.viewfinder"
+        }
+    }
+
     private var toolPicker: some View {
-        Picker("", selection: selectedToolBinding) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: compact ? 2 : 4), spacing: 6) {
             ForEach(MediaTool.allCases) { tool in
-                Text(title(for: tool)).tag(tool)
+                let selected = tool == selectedTool
+                Button {
+                    selectedToolBinding.wrappedValue = tool
+                } label: {
+                    Label(title(for: tool), systemImage: symbol(for: tool))
+                        .font(.system(size: compact ? 11 : 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(selected ? UtilityStyle.accent : Color.primary)
+                        .multilineTextAlignment(.leading)
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                        .orbitSelection(selected)
+                }
+                .buttonStyle(OrbitPress())
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
     }
 
     private var content: some View {
         VStack(alignment: .leading, spacing: compact ? 9 : 12) {
-            fileCard
-            optionsCard
-            actionRow
             statusCard
+            inputDropTarget
+            optionsCard
+            outputCard
         }
+        .tint(UtilityStyle.accent)
     }
 
     @ViewBuilder private var inputDropTarget: some View {
@@ -372,19 +392,17 @@ struct MediaWorkspaceView: View {
         .frame(maxWidth: .infinity, minHeight: compact ? 52 : 62, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isDropTargeted ? Color.accentColor.opacity(0.16) : PanelSurface.controlFill(for: colorScheme))
+                .fill(isDropTargeted ? UtilityStyle.accent.opacity(0.16) : PanelSurface.controlFill(for: colorScheme))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(isDropTargeted ? Color.accentColor.opacity(0.7) : PanelSurface.border(for: colorScheme),
+                .strokeBorder(isDropTargeted ? UtilityStyle.accent.opacity(0.7) : PanelSurface.border(for: colorScheme),
                               lineWidth: isDropTargeted ? 1.2 : 0.8)
         )
     }
 
-    private var fileCard: some View {
+    private var outputCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            inputDropTarget
-
             HStack(spacing: 7) {
                 Text(l10n.s.mediaOutput)
                     .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold))
@@ -407,8 +425,11 @@ struct MediaWorkspaceView: View {
                     .toggleStyle(.checkbox)
                     .disabled(isRunning)
             }
+            Divider()
+            actionRow
         }
-        .panelCard()
+        .padding(compact ? 9 : 12)
+        .orbitPane()
     }
 
     @ViewBuilder
@@ -493,14 +514,6 @@ struct MediaWorkspaceView: View {
 
     private var actionRow: some View {
         HStack(spacing: 8) {
-            Button {
-                run()
-            } label: {
-                Label(actionTitle, systemImage: selectedTool == .textExtractor ? "text.viewfinder" : "play.fill")
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(inputURLs.isEmpty || serviceIsRunning)
-
             if selectedTool == .videoCompressor {
                 Button {
                     openVideoEditor()
@@ -523,6 +536,13 @@ struct MediaWorkspaceView: View {
             }
 
             Spacer(minLength: 0)
+            Button {
+                run()
+            } label: {
+                Label(actionTitle, systemImage: selectedTool == .textExtractor ? "text.viewfinder" : "play.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(inputURLs.isEmpty || serviceIsRunning)
         }
         .controlSize(compact ? .small : .regular)
     }
@@ -1033,14 +1053,14 @@ struct MediaWorkspaceView: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: compact ? 28 : 32)
-            .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.78))
+            .foregroundStyle(selected ? UtilityStyle.accent : Color.primary.opacity(0.78))
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(selected ? Color.accentColor.opacity(0.16) : PanelSurface.controlFill(for: colorScheme))
+                    .fill(selected ? UtilityStyle.accent.opacity(0.16) : PanelSurface.controlFill(for: colorScheme))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(selected ? Color.accentColor.opacity(0.45) : PanelSurface.border(for: colorScheme),
+                    .strokeBorder(selected ? UtilityStyle.accent.opacity(0.45) : PanelSurface.border(for: colorScheme),
                                   lineWidth: 0.8)
             )
         }

@@ -111,7 +111,7 @@ struct DateVariableBuilder: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitPress())
                         .help(text.dateTimeTimezoneClear)
                         .accessibilityLabel(text.dateTimeTimezoneClear)
                     }
@@ -153,7 +153,7 @@ struct DateVariableBuilder: View {
                                         .font(.body.monospaced())
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(OrbitPress())
                                 .padding(.vertical, 2)
                             }
                         }
@@ -178,8 +178,10 @@ struct DateVariableBuilder: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Text(previewText)
-                    .font(.body.monospaced())
+                    .font(.body.monospaced()).foregroundStyle(UtilityStyle.accent)
+                    .textSelection(.enabled)
             }
+            .padding(12).orbitPane()
 
             HStack {
                 Spacer()

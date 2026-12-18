@@ -216,6 +216,17 @@ extension AppFeature {
         }
     }
 
+    // Keep old identifiers decodable for settings backups. Only Orbit owns the island.
+    static let selectable = allCases.filter { $0.group != .dynamicIsland }
+
+    static func restrictCompanionFeatures(in defaults: UserDefaults) {
+        // Override saved and imported switches for this process without erasing the old layout.
+        var overrides = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        for feature in features(in: .dynamicIsland) { overrides[feature.availabilityKey] = false }
+        overrides[DefaultsKey.notchEnabled] = false
+        defaults.setVolatileDomain(overrides, forName: UserDefaults.argumentDomain)
+    }
+
     var availabilityKey: String { DefaultsKey.featureAvailable(rawValue) }
 
     var isBeta: Bool { self == .fanControl || self == .killProcess }
@@ -223,7 +234,7 @@ extension AppFeature {
     /// Availability read straight from defaults. Existing features stay
     /// available on update; explicit beta opt-ins may start unavailable.
     var isAvailable: Bool {
-        isAvailable(in: .standard)
+        group != .dynamicIsland && isAvailable(in: .standard)
     }
 
     func isAvailable(in defaults: UserDefaults) -> Bool {
@@ -627,6 +638,10 @@ extension AppFeature {
 }
 
 extension AppPermission {
+    static let companionPermissions = allCases.filter { permission in
+        AppFeature.selectable.contains { $0.permissions.contains(permission) }
+    }
+
     var symbolName: String {
         switch self {
         case .accessibility: return "accessibility"

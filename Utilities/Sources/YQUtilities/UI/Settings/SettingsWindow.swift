@@ -19,6 +19,8 @@ class SettingsWindow: NSWindow {
                                 keyEquivalent: MouseNavigationSupport.commandCharacter(for: .back)))
         menu.addItem(NSMenuItem(title: strings.forward, action: #selector(goForward(_:)),
                                 keyEquivalent: MouseNavigationSupport.commandCharacter(for: .forward)))
+        menu.items.first?.image = NSImage(systemSymbolName: "chevron.backward", accessibilityDescription: nil)
+        menu.items.last?.image = NSImage(systemSymbolName: "chevron.forward", accessibilityDescription: nil)
         return menu
     }
 

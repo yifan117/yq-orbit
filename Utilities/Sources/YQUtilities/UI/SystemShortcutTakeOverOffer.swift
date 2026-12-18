@@ -13,7 +13,7 @@ struct SystemShortcutTakeOverOffer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(String(format: l10n.s.shortcutTakeOverOffer, shortcut.displayString))
+            Label(String(format: l10n.s.shortcutTakeOverOffer, shortcut.displayString), systemImage: "keyboard")
                 .font(.caption)
             // The confirming action sits at the trailing end with the other
             // choice right beside it, the way a Mac dialog orders its buttons,
@@ -22,10 +22,12 @@ struct SystemShortcutTakeOverOffer: View {
                 Spacer()
                 Button(l10n.s.shortcutTakeOverDismiss, action: onDismiss)
                 Button(l10n.s.shortcutTakeOverAction, action: onAccept)
+                    .tint(UtilityStyle.accent)
             }
             Text(l10n.s.shortcutTakeOverCaption)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+        .padding(10).orbitPane()
     }
 }

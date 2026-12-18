@@ -27,7 +27,6 @@ struct FeatureHubSettings: View {
     /// gives an ordinary page anchor.
     @State private var highlightedFeature: AppFeature?
     @State private var expandedGroups = Set(FeatureGroup.allCases)
-    @State private var islandExtensionsExpanded = true
     @State private var presetsExpanded = true
     /// Installed switches never once turned on, read when the page appears
     /// and after every install change rather than on every redraw.
@@ -103,7 +102,6 @@ struct FeatureHubSettings: View {
                     searchResults
                 } else if tab == .features {
                     DisclosureGroup(hub.presetsTitle) { presetsCard }
-                    dynamicIslandCard
                     ForEach(FeatureGroup.allCases.filter { $0 != .dynamicIsland }, id: \.self) { group in
                         groupCard(group)
                     }
@@ -156,11 +154,7 @@ struct FeatureHubSettings: View {
         revealID = request.id
         searchQuery = ""
         if tab == .permissions { tab = .features }
-        if request.feature.group == .dynamicIsland {
-            if request.feature != .notch { islandExtensionsExpanded = true }
-        } else {
-            expandedGroups.insert(request.feature.group)
-        }
+        expandedGroups.insert(request.feature.group)
         DispatchQueue.main.async {
             guard self.revealID == request.id else { return }
             proxy.scrollTo(request.feature.group, anchor: .top)
@@ -224,7 +218,7 @@ struct FeatureHubSettings: View {
 
     @ViewBuilder
     private var searchResults: some View {
-        let groups = [FeatureGroup.dynamicIsland] + FeatureGroup.allCases.filter { $0 != .dynamicIsland }
+        let groups = FeatureGroup.allCases.filter { $0 != .dynamicIsland }
         let matches = groups.compactMap { group -> (group: FeatureGroup, features: [AppFeature])? in
             let title = groupTitle(group)
             let features = AppFeature.features(in: group).filter { feature in
@@ -413,28 +407,6 @@ struct FeatureHubSettings: View {
         case .windows: return hub.presetWindowsDesc
         case .battery: return hub.presetBatteryDesc
         }
-    }
-
-    /// The island stays near the top, with its additions in a group the user
-    /// can close when they want a shorter catalog.
-    private var dynamicIslandCard: some View {
-        let members = AppFeature.features(in: .dynamicIsland)
-        let installed = members.filter(\.isAvailable).count
-        return SettingsCard {
-            groupHeader(.dynamicIsland, installed: installed, total: members.count)
-            FeatureHubRow(feature: .notch, hub: hub,
-                          isHighlighted: highlightedFeature == .notch)
-                .id(AppFeature.notch)
-            DisclosureGroup(
-                FeatureStrings.notch(l10n.language).modules,
-                isExpanded: $islandExtensionsExpanded
-            ) {
-                if islandExtensionsExpanded {
-                    featureRows(members.filter { $0 != .notch })
-                }
-            }
-        }
-        .id(FeatureGroup.dynamicIsland)
     }
 
     /// Groups start open and are measured before scrolling begins.
@@ -734,7 +706,6 @@ private struct PresetCard: View {
 private struct FeatureHubRow: View {
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var features = FeatureRuntime.shared
-    @State private var confirmingExtensions = false
     @State private var hovering = false
     @State private var showingMetadata = false
     let feature: AppFeature
@@ -746,13 +717,6 @@ private struct FeatureHubRow: View {
 
     private var opensSettings: Bool { installed && feature.hasNavigableSettingsDestination }
 
-    /// Extensions still installed under this row's feature; only the Dynamic
-    /// Island has any. They do nothing without it, so its uninstall asks
-    /// whether they leave too.
-    private var installedExtensions: [AppFeature] {
-        feature == .notch ? AppFeature.dynamicIslandExtensions.filter(\.isAvailable) : []
-    }
-
     /// Set only while this Mac cannot run the feature and it is not yet
     /// installed, so an install that predates the check keeps an ordinary
     /// row with its settings and Uninstall reachable.
@@ -760,7 +724,6 @@ private struct FeatureHubRow: View {
 
     private var accessibilityTitle: String {
         let title = feature.hubTitle(l10n.s, hub: hub)
-        if feature == .notch { return "\(title). \(hub.experimentalBadge)" }
         return feature.isBeta ? "\(title). \(l10n.s.betaFeatureWarning)" : title
     }
 
@@ -798,15 +761,7 @@ private struct FeatureHubRow: View {
         .padding(.horizontal, 8)
         .background(rowFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onHover { hovering = $0 }
-        .alert(hub.notchUninstallTitle, isPresented: $confirmingExtensions) {
-            Button(hub.notchUninstallWithExtensions) { flip(to: false, alongside: installedExtensions) }
-            Button(hub.notchUninstallKeepExtensions) { flip(to: false) }
-            Button(hub.presetConfirmCancel, role: .cancel) {}
-        } message: {
-            Text(String(format: hub.notchUninstallMessageFormat,
-                        installedExtensions.map { $0.hubTitle(l10n.s, hub: hub) }
-                            .joined(separator: ", ")))
-        }
+
     }
 
     private var primaryRow: some View {
@@ -855,15 +810,6 @@ private struct FeatureHubRow: View {
                     Text(feature.hubTitle(l10n.s, hub: hub))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(installed ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                    if feature == .notch {
-                        Text(hub.experimentalBadge.uppercased())
-                            .font(.system(size: 9, weight: .bold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .foregroundStyle(.orange)
-                            .background(Capsule().fill(Color.orange.opacity(0.14)))
-                            .accessibilityHidden(true)
-                    }
                     if feature.isBeta {
                         Text(l10n.s.betaBadge)
                             .font(.system(size: 8, weight: .bold))
@@ -930,7 +876,7 @@ private struct FeatureHubRow: View {
     private var installAction: some View {
         if installed {
             Button(hub.uninstallButton) {
-                if installedExtensions.isEmpty { flip(to: false) } else { confirmingExtensions = true }
+                flip(to: false)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -955,9 +901,9 @@ private struct FeatureHubRow: View {
         }
     }
 
-    private func flip(to install: Bool, alongside companions: [AppFeature] = []) {
+    private func flip(to install: Bool) {
         withAnimation(.easeOut(duration: 0.22)) {
-            FeatureRuntime.shared.setAvailable([feature] + companions, install)
+            FeatureRuntime.shared.setAvailable([feature], install)
         }
     }
 }
@@ -974,7 +920,7 @@ struct PermissionsPortalSections: View {
     @State private var pollingDemandID = UUID()
 
     init(hub: FeatureHubStrings,
-         visiblePermissions: [AppPermission] = AppPermission.allCases) {
+         visiblePermissions: [AppPermission] = AppPermission.companionPermissions) {
         self.hub = hub
         self.visiblePermissions = visiblePermissions
     }

@@ -44,7 +44,15 @@ struct Sparkline: View {
                         path.move(to: points[0])
                         points.dropFirst().forEach { path.addLine(to: $0) }
                     }
-                    .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+                    .stroke(LinearGradient(colors: [color.opacity(0.62), color],
+                                           startPoint: .leading, endPoint: .trailing),
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+                    if let last = points.last, geometry.size.height >= 18 {
+                        Circle().fill(color).frame(width: 4, height: 4)
+                            .background(Circle().fill(color.opacity(0.22)).frame(width: 8, height: 8))
+                            .position(x: max(2, last.x - 2), y: min(baselineY - 2, max(2, last.y)))
+                            .accessibilityHidden(true)
+                    }
                 }
             }
         }

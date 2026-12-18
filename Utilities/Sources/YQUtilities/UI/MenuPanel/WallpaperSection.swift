@@ -139,7 +139,7 @@ struct WallpaperSection: View {
                         Image(systemName: source.isReachable
                               ? (source.isFolder ? "folder" : "photo")
                               : "exclamationmark.triangle")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
                             .foregroundStyle(.secondary)
                         Text(source.title)
                             .font(.caption)
@@ -153,7 +153,7 @@ struct WallpaperSection: View {
                                 .foregroundStyle(.white, .red)
                                 .font(.system(size: 14))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitPress())
                         .help(text.removeAdded)
                         .accessibilityLabel(text.removeAdded)
                     }
@@ -238,7 +238,7 @@ struct WallpaperSection: View {
                     page = max(1, currentPage - 1)
                 } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.borderless)
@@ -255,7 +255,7 @@ struct WallpaperSection: View {
                     page = min(pageCount, currentPage + 1)
                 } label: {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.borderless)
@@ -268,7 +268,7 @@ struct WallpaperSection: View {
             Button(text.openSystemSettings) {
                 service.openSystemWallpaperSettings()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .font(.caption)
             .foregroundStyle(.secondary)
             .lineLimit(1)
@@ -309,10 +309,10 @@ private struct WallpaperThumbButton: View {
                 WallpaperThumbnailView(image: image, height: height)
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(isApplied ? Color.accentColor : Color.clear, lineWidth: 2)
+                            .strokeBorder(isApplied ? UtilityStyle.accent : Color.clear, lineWidth: 2)
                     )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .disabled(!appliesEnabled)
             .help(entry.title)
             .accessibilityLabel(entry.title)
@@ -325,7 +325,7 @@ private struct WallpaperThumbButton: View {
                         .font(.system(size: 16))
                         .shadow(color: .black.opacity(0.35), radius: 1, y: 1)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .offset(x: 4, y: -4)
                 .help(removeLabel)
                 .accessibilityLabel(removeLabel)

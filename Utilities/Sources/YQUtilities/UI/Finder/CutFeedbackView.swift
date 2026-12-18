@@ -40,13 +40,13 @@ struct CutFeedbackView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "scissors")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .foregroundStyle(.orange)
                 Text(l10n.s.cutReadyTitle)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
                 Spacer()
                 Text("\(service.marked.count)")
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background(Capsule().fill(Color.orange.opacity(0.18)))
                     .foregroundStyle(.orange)
@@ -54,13 +54,13 @@ struct CutFeedbackView: View {
                     service.cancelPendingCut()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(.secondary)
                         .frame(width: 20, height: 20)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .help(l10n.s.cutCancel)
                 .accessibilityLabel(l10n.s.cutCancel)
             }
@@ -99,10 +99,10 @@ struct CutFeedbackView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.forward.circle")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .foregroundStyle(.blue)
                 Text(l10n.s.cutMovingTitle)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
                 Spacer()
                 if progress.total > 1 {
                     Text(String(format: l10n.s.cutMovingCountFormat,
@@ -136,7 +136,7 @@ struct CutFeedbackView: View {
                 .foregroundStyle(result.failed == 0 ? .green : .orange)
             VStack(alignment: .leading, spacing: 2) {
                 Text(l10n.s.cutDoneTitle)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
                 Text(movedText(result.moved))
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)

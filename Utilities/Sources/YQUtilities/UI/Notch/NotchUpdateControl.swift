@@ -14,7 +14,7 @@ struct NotchUpdateControl: View {
     @ViewBuilder var body: some View {
         switch updates.state {
         case let .available(version):
-            let tint: Color = UpdateServiceSupport.SemanticVersion(raw: version)?.isPrerelease == true ? .orange : .blue
+            let tint: Color = UpdateServiceSupport.SemanticVersion(raw: version)?.isPrerelease == true ? .orange : UtilityStyle.accent
             let title = "\(l10n.s.updateBannerTitle), \(l10n.s.versionPrefix) \(version)"
             Button(action: action) {
                 Group {
@@ -24,7 +24,7 @@ struct NotchUpdateControl: View {
                         Label(l10n.s.updateBannerAction, systemImage: "arrow.down.circle.fill")
                     }
                 }
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .lineLimit(1)
             }
             .buttonStyle(.borderedProminent)
@@ -56,7 +56,7 @@ struct NotchUpdateControl: View {
                 }
             }
         }
-        .font(.system(size: 10, weight: .medium))
+        .font(.system(size: 10, weight: .medium, design: .rounded))
         .frame(maxWidth: compact ? nil : 110)
         .help(title)
         .accessibilityElement(children: .ignore)

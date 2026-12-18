@@ -117,10 +117,6 @@ struct CommandBarView: View {
         }
     }
 
-    private var markTint: Color {
-        colorScheme == .light ? Color(white: 0.03) : .white
-    }
-
     private var text: CommandBarFeatureStrings { FeatureStrings.commandBar(l10n.language) }
 
     private var shownAs: CommandBarPresentation { presentation ?? service.presentation }
@@ -196,6 +192,12 @@ struct CommandBarView: View {
         }
         .frame(width: Self.panelBaseWidth)
         .environment(\.colorScheme, shownAs == .window ? colorScheme : .dark)
+        .tint(UtilityStyle.accent)
+        .background(alignment: .top) {
+            LinearGradient(colors: [UtilityStyle.peach.opacity(0.11), .clear],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                .frame(height: 64).allowsHitTesting(false)
+        }
         .background(backdrop)
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .onAppear {
@@ -232,9 +234,9 @@ struct CommandBarView: View {
             // mid-layout. It is also the handle that carries the bar to
             // wherever the hand wants it; a double-click brings it home.
             if shownAs == .window {
-                BrandMark(width: 22, tint: markTint)
-                    .opacity(0.85)
-                    .frame(width: 22, height: 22)
+                BrandMark(width: 19, tint: .primary)
+                    .frame(width: 40, height: 22)
+                    .accessibilityHidden(true)
                     .allowsHitTesting(false)
                     .overlay(
                         DragHandle()
@@ -249,21 +251,21 @@ struct CommandBarView: View {
             if case .naming(let entryID) = service.mode,
                let entry = service.entry(withID: entryID) {
                 Text(entry.title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(UtilityStyle.accent)
                     .lineLimit(1)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                    .background(Capsule().fill(UtilityStyle.accent.opacity(0.14)))
             }
             if case .argument(let entryID) = service.mode,
                let entry = service.entry(withID: entryID) {
                 Text(entry.title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(UtilityStyle.accent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                    .background(Capsule().fill(UtilityStyle.accent.opacity(0.14)))
             }
             TextField(fieldPlaceholder, text: $service.query)
                 .textFieldStyle(.plain)
@@ -280,7 +282,7 @@ struct CommandBarView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(.tertiary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
             }
         }
         .padding(.horizontal, 16)
@@ -309,7 +311,7 @@ struct CommandBarView: View {
     private var actionsList: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(text.actionsTitle.uppercased())
-                .font(.system(size: 9, weight: .bold))
+                .font(.system(size: 9, weight: .bold, design: .rounded))
                 .tracking(0.5)
                 .foregroundStyle(.tertiary)
                 .padding(.horizontal, 16)
@@ -322,7 +324,7 @@ struct CommandBarView: View {
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: action.symbolName)
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(.system(size: 13.5, weight: .semibold, design: .rounded))
                                 .foregroundStyle(action.isDestructive
                                                  ? Color.red : Color.primary.opacity(0.85))
                                 .frame(width: 30, height: 30)
@@ -331,7 +333,7 @@ struct CommandBarView: View {
                                 .foregroundStyle(action.isDestructive ? Color.red : Color.primary)
                             Spacer(minLength: 12)
                             Image(systemName: "return")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.tertiary)
                                 .opacity(index == service.actionIndex ? 1 : 0)
                         }
@@ -343,7 +345,7 @@ struct CommandBarView: View {
                                 .fill(index == service.actionIndex
                                       ? (action.isDestructive
                                          ? Color.red.opacity(0.12)
-                                         : Color.accentColor.opacity(0.14))
+                                         : UtilityStyle.accent.opacity(0.14))
                                       : .clear)
                         )
                         // The results list's selected-row outline, in the
@@ -353,12 +355,12 @@ struct CommandBarView: View {
                                 .strokeBorder(index == service.actionIndex
                                               ? (action.isDestructive
                                                  ? Color.red
-                                                 : Color.accentColor).opacity(0.45)
+                                                 : UtilityStyle.accent).opacity(0.45)
                                               : .clear,
                                               lineWidth: 1)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                 }
             }
             .padding(.horizontal, 8)
@@ -403,10 +405,10 @@ struct CommandBarView: View {
                     if let existing = service.rowShortcut(for: entry) {
                         Text(existing.displayString)
                             .font(.system(size: 11, weight: .semibold, design: .rounded))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(UtilityStyle.accent)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                            .background(Capsule().fill(UtilityStyle.accent.opacity(0.14)))
                     }
                 }
                 .padding(.horizontal, 17)
@@ -500,7 +502,7 @@ struct CommandBarView: View {
                 // one fills the field so it can be tried on the spot.
                 HStack(spacing: 5) {
                     Text(text.tryTheseLabel)
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
                         .tracking(0.5)
                         .foregroundStyle(.tertiary)
                     ForEach(CommandBarView.examples(text), id: \.self) { example in
@@ -514,7 +516,7 @@ struct CommandBarView: View {
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(Color.primary.opacity(0.06)))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitPress())
                     }
                     Spacer(minLength: 0)
                 }
@@ -636,11 +638,11 @@ struct CommandBarView: View {
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
+                    .fill(isSelected ? UtilityStyle.accent.opacity(0.14) : Color.primary.opacity(0.04))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.accentColor.opacity(isSelected ? 0.5 : 0), lineWidth: 1)
+                    .strokeBorder(UtilityStyle.accent.opacity(isSelected ? 0.5 : 0), lineWidth: 1)
             )
             // The numbers ⌘1…⌘9 and the combination the person gave this emoji
             // are taught on the list's rows, and the grid keeps both: a tile is
@@ -665,7 +667,7 @@ struct CommandBarView: View {
                 }
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .help(needsPermission ? "\(entry.title), \(text.needsPermissionHint)" : entry.title)
         .onHover { hovering in
             if hovering { service.selectFromHover(index) }
@@ -699,7 +701,7 @@ struct CommandBarView: View {
             HStack(spacing: 3) {
                 if let source {
                     Image(systemName: source.symbolName)
-                        .font(.system(size: 8.5, weight: .semibold))
+                        .font(.system(size: 8.5, weight: .semibold, design: .rounded))
                 }
                 Text(label)
                     .font(.system(size: 10, weight: isActive ? .semibold : .regular))
@@ -707,22 +709,22 @@ struct CommandBarView: View {
             // Tinted, never filled: white on a pale accent (yellow, orange in
             // light appearance) leaves the label invisible, and every other
             // selected surface in the panel is already accent at low opacity.
-            .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+            .foregroundStyle(isActive ? UtilityStyle.accent : Color.secondary)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
             .background(Capsule().fill(isActive
-                                       ? Color.accentColor.opacity(0.18)
+                                       ? UtilityStyle.accent.opacity(0.18)
                                        : Color.primary.opacity(0.06)))
-            .overlay(Capsule().strokeBorder(Color.accentColor.opacity(isActive ? 0.45 : 0),
+            .overlay(Capsule().strokeBorder(UtilityStyle.accent.opacity(isActive ? 0.45 : 0),
                                             lineWidth: 1))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
     }
 
     private func sectionHeader(_ title: String) -> some View {
         Text(title.uppercased())
-            .font(.system(size: 9, weight: .bold))
+            .font(.system(size: 9, weight: .bold, design: .rounded))
             .tracking(0.5)
             .foregroundStyle(.tertiary)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -749,17 +751,17 @@ struct CommandBarView: View {
                     // Holding Command turns the list into nine numbered rows.
                     Text("⌘\(index + 1)")
                         .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(UtilityStyle.accent)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2.5)
                         .background(
                             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Color.accentColor.opacity(0.12))
+                                .fill(UtilityStyle.accent.opacity(0.12))
                         )
                 } else if let value = entry.answerValue {
                     Text(value)
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(UtilityStyle.accent)
                         .monospacedDigit()
                 } else if let shortcut = service.rowShortcut(for: entry)?.displayString
                             ?? entry.shortcut?.displayString ?? entry.menuShortcut {
@@ -774,7 +776,7 @@ struct CommandBarView: View {
                         )
                 }
                 Image(systemName: "return")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
                     .foregroundStyle(.tertiary)
                     // Always laid out, only drawn on the selected row: without
                     // the reserved width every row shifted as the selection
@@ -784,19 +786,9 @@ struct CommandBarView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, entry.isAnswer ? 9 : 7)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.14) : .clear)
-            )
-            // The fill alone drowns on the island's solid black, so the
-            // selected row also carries the outline the active category
-            // chip wears.
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.accentColor.opacity(isSelected ? 0.45 : 0), lineWidth: 1)
-            )
+            .orbitSelection(isSelected)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .onHover { hovering in
             if hovering { service.selectFromHover(index) }
         }
@@ -867,7 +859,7 @@ struct CommandBarView: View {
         for (index, character) in title.enumerated() {
             var piece = AttributedString(String(character))
             if offsets.contains(index) {
-                piece.foregroundColor = Color.accentColor
+                piece.foregroundColor = UtilityStyle.accent
                 piece.font = .system(size: 13, weight: .bold)
             } else {
                 piece.foregroundColor = .primary
@@ -915,7 +907,7 @@ struct CommandBarView: View {
             // plate behind it reads as a second frame; only glyphs get one.
             if entry.usesPlateIcon {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(entry.isActive ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06))
+                    .fill(entry.isActive ? UtilityStyle.accent.opacity(0.16) : Color.primary.opacity(0.06))
                     .frame(width: 30, height: 30)
                     .overlay(iconContent(entry))
             } else {
@@ -939,8 +931,8 @@ struct CommandBarView: View {
         switch entry.icon {
         case .symbol(let name):
             Image(systemName: name)
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(entry.isActive ? Color.accentColor : Color.primary.opacity(0.85))
+                .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(entry.isActive ? UtilityStyle.accent : Color.primary.opacity(0.85))
         case .appIcon(let path):
             Image(nsImage: CommandBarIconCache.icon(forPath: path))
                 .resizable()
@@ -964,7 +956,7 @@ struct CommandBarView: View {
 
     private var emptyState: some View {
         VStack(spacing: 9) {
-            BrandMark(width: 26, tint: markTint)
+            BrandMark(width: 26, tint: .primary)
                 .opacity(0.3)
                 .frame(width: 26, height: 26)
                 .padding(.bottom, 2)
@@ -975,13 +967,13 @@ struct CommandBarView: View {
                 service.goHome()
             } label: {
                 Text(text.noResultsAction)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(UtilityStyle.accent)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                    .background(Capsule().fill(UtilityStyle.accent.opacity(0.12)))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 24)
@@ -1015,7 +1007,7 @@ struct CommandBarView: View {
                     iconView(entry)
                     VStack(alignment: .leading, spacing: 1.5) {
                         Text(entry.confirmationPrompt ?? entry.title)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
                         Text(text.confirmHint)
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
@@ -1161,7 +1153,7 @@ struct CommandBarView: View {
                     .frame(width: 26, height: 26)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(target.name)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                         .lineLimit(1)
                     Text(target.bundleID ?? target.url.path)
                         .font(.system(size: 9.5))
@@ -1187,7 +1179,7 @@ struct CommandBarView: View {
                                         category: AppUninstaller.Category) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(uninstallCategoryLabel(category).uppercased())
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
                 .foregroundStyle(.tertiary)
             ForEach(group) { item in
                 uninstallReviewRow(item)
@@ -1234,7 +1226,7 @@ struct CommandBarView: View {
             } label: {
                 Image(systemName: "folder")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.cleanerRevealInFinder)
             .accessibilityLabel(l10n.s.cleanerRevealInFinder)
             Text(Self.uninstallByteString(item.size))
@@ -1265,7 +1257,7 @@ struct CommandBarView: View {
                 Label(uninstaller.selectedHomebrewPackage == nil
                       ? l10n.s.uninstallerRemove : l10n.s.homebrewUninstall,
                       systemImage: "trash")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
@@ -1282,7 +1274,7 @@ struct CommandBarView: View {
                 .font(.system(size: 28))
                 .foregroundStyle(failed.isEmpty ? .green : .orange)
             Text(l10n.s.uninstallerDoneTitle)
-                .font(.system(size: 13, weight: .bold))
+                .font(.system(size: 13, weight: .bold, design: .rounded))
             Text(String(format: l10n.s.uninstallerFreedFormat, Self.uninstallByteString(freed)))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
@@ -1335,7 +1327,7 @@ struct CommandBarView: View {
                         .frame(width: 26, height: 26)
                     VStack(alignment: .leading, spacing: 1.5) {
                         Text(l10n.s.homebrewConfirmUninstallTitle)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
                         Text(String(format: l10n.s.homebrewConfirmUninstallBodyFormat, package.displayName))
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)

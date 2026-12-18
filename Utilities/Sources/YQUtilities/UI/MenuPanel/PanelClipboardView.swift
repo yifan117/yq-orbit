@@ -64,16 +64,17 @@ struct PanelClipboardView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Label(text.title, systemImage: "doc.on.clipboard")
-                .font(.system(size: 12, weight: .semibold))
+            OrbitHeading(title: text.title, symbol: "doc.on.clipboard", compact: true)
             Spacer()
             Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 14))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 21, height: 21)
+                    .background(.primary.opacity(0.07), in: Circle())
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.uninstallerCancel)
         }
     }
@@ -105,7 +106,7 @@ struct PanelClipboardView: View {
                     if inNotch { confirmClearAboveIsland(ids) } else { clearingIDs = ids }
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .frame(width: 24, height: 22)
                 }
                 .buttonStyle(.bordered)
@@ -117,7 +118,7 @@ struct PanelClipboardView: View {
                     history.showHistoryWindow()
                 } label: {
                     Image(systemName: "arrow.up.forward.app")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .frame(width: 24, height: 22)
                 }
                 .buttonStyle(.bordered)
@@ -220,7 +221,7 @@ struct PanelClipboardView: View {
             } else {
                 HStack(alignment: .center, spacing: 7) {
                     Image(systemName: "folder")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
                     // A count of several files is no text the search reads.
                     SearchHighlightText.text(entry.filePaths.count == 1
@@ -241,8 +242,8 @@ struct PanelClipboardView: View {
         VStack(alignment: .leading, spacing: 7) {
             if entry.isPinned {
                 Label(text.pinned, systemImage: "pin.fill")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(Color.accentColor)
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(UtilityStyle.accent)
             }
             if let note = entry.note {
                 SearchHighlightText.text(note, tokens: searchTokens, fontSize: 10)
@@ -257,7 +258,7 @@ struct PanelClipboardView: View {
                     history.move(entry, .up)
                 } label: {
                     Image(systemName: "arrow.up")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
@@ -267,7 +268,7 @@ struct PanelClipboardView: View {
                     history.move(entry, .down)
                 } label: {
                     Image(systemName: "arrow.down")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
@@ -277,7 +278,7 @@ struct PanelClipboardView: View {
                     history.togglePin(entry)
                 } label: {
                     Image(systemName: entry.isPinned ? "pin.slash" : "pin")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
@@ -285,7 +286,7 @@ struct PanelClipboardView: View {
                 if ClipboardHistoryImageSupport.canEdit(entry), AppFeature.screenshot.isAvailable {
                     Button { history.editImage(entry) } label: {
                         Image(systemName: "pencil")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
@@ -312,7 +313,7 @@ struct PanelClipboardView: View {
                 } label: {
                     Label(copiedID == entry.id ? text.copied : text.copy,
                           systemImage: copiedID == entry.id ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
@@ -320,7 +321,7 @@ struct PanelClipboardView: View {
                     history.remove(entry)
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)

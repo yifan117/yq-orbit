@@ -132,13 +132,13 @@ private struct NotchWatchAreaCard: View {
             HStack(spacing: 4) {
                 Text(watch.headline.isEmpty ? text.noText : watch.headline)
                     .monospacedDigit().lineLimit(1)
-                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold, design: .rounded))
                     .foregroundStyle(.secondary)
             }
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .font(.system(size: 15, weight: .semibold))
+        .font(.system(size: 15, weight: .semibold, design: .rounded))
         .fixedSize()
         .help(text.inIsland)
         .accessibilityLabel(text.inIsland)
@@ -175,9 +175,9 @@ private struct NotchWatchAreaCard: View {
                 if case .finished(let outcome) = watch.state {
                     Image(systemName: outcome == .closed ? "xmark.circle.fill" : "checkmark.circle.fill")
                         .foregroundStyle(outcome == .closed ? Color.secondary : Color.green)
-                    Text(text.outcome(outcome)).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    Text(text.outcome(outcome)).font(.system(size: 13, weight: .semibold, design: .rounded)).lineLimit(1)
                 } else if lines.isEmpty {
-                    Text(text.noText).font(.system(size: 15, weight: .semibold)).foregroundStyle(.secondary)
+                    Text(text.noText).font(.system(size: 15, weight: .semibold, design: .rounded)).foregroundStyle(.secondary)
                 } else {
                     headlineMenu
                 }
@@ -222,7 +222,7 @@ private struct NotchWatchRuleRow: View {
                 }
                 .menuStyle(.borderlessButton)
                 .controlSize(.small)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .medium, design: .rounded))
                 .fixedSize()
                 if watch.condition == .contains || watch.condition == .reaches {
                     field
@@ -420,7 +420,7 @@ struct NotchWatchStrip: View {
             .padding(.top, geometry.compactActivityTopPadding)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .accessibilityLabel(FeatureStrings.notchWatch(l10n.language).title)
         .accessibilityValue(watch.headline)
         .accessibilityHint(FeatureStrings.notch(l10n.language).open)
@@ -438,7 +438,7 @@ struct NotchWatchStrip: View {
             // A reading can change on every pass; rolling each change would
             // keep the closed island animating.
             Text(watch.headline)
-                .font(.system(size: textSize, weight: .medium)).monospacedDigit()
+                .font(.system(size: textSize, weight: .medium, design: .rounded)).monospacedDigit()
                 .foregroundStyle(Self.tint)
                 .lineLimit(1).minimumScaleFactor(0.7).truncationMode(.tail)
         }

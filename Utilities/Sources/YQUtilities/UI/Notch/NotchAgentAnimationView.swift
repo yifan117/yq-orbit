@@ -27,7 +27,9 @@ final class NotchAgentAnimationView: NSView {
         layer?.addSublayer(dot)
         layer?.addSublayer(ring)
         ring.fillColor = nil
-        ring.lineWidth = 1
+        ring.lineWidth = 1.25
+        ring.lineCap = .round
+        ring.strokeEnd = 0.82
         setAccessibilityElement(false)
     }
 

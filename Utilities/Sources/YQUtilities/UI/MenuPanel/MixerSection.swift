@@ -58,12 +58,6 @@ struct MixerSection: View {
 
     private var mixerControls: some View {
         VStack(alignment: .leading, spacing: 8) {
-            audioDevicesSection
-
-            if AppVolumeMixer.isSupported, (!visibleApps.isEmpty || mixer.needsPermission || mixer.soundSourceRunning) {
-                Divider()
-            }
-
             if !AppVolumeMixer.isSupported {
                 emptyLabel(l10n.s.mixerUnavailable)
             } else if mixer.soundSourceRunning {
@@ -76,7 +70,9 @@ struct MixerSection: View {
                 mixerRows
             }
 
-            Divider()
+            audioDevicesSection
+                .padding(8)
+                .orbitPane()
             optionsDisclosure
         }
     }
@@ -917,6 +913,11 @@ private struct MixerRow: View {
     private var isBoosting: Bool { percent > 100 }
     private var canResetVolume: Bool { mixer.canResetVolume(for: app) }
 
+    private var muteAction: String {
+        let verb = app.volume <= 0.001 ? l10n.s.actionUnmute : l10n.s.actionMute
+        return "\(verb) \(app.name)"
+    }
+
     /// SoundSource-sized icon spanning the row's two lines (issue #166); the
     /// bitmap must be requested at this size or the upscale looks blurry.
     private static let iconPointSize: CGFloat = 32
@@ -939,9 +940,9 @@ private struct MixerRow: View {
             .help(arrangementStrings.arrange)
 
             VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
+                HStack(spacing: 5) {
                     Text(app.name)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .help(arrangementStrings.arrange)
@@ -977,6 +978,21 @@ private struct MixerRow: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     HStack(spacing: 8) {
+                        Button {
+                            mixer.toggleMute(app)
+                        } label: {
+                            Image(systemName: app.volume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(app.volume <= 0.001
+                                                 ? PanelMetricColor.red(for: colorScheme)
+                                                 : Color.secondary)
+                                .frame(width: 22, height: 22)
+                                .background(UtilityStyle.peach.opacity(0.13), in: Circle())
+                        }
+                        .buttonStyle(OrbitPress())
+                        .help(muteAction)
+                        .accessibilityLabel(muteAction)
+
                         MixerVolumeSlider(value: volumeBinding,
                                           normalTint: normalTint,
                                           boostTint: boostColor,
@@ -1014,24 +1030,12 @@ private struct MixerRow: View {
                             Image(systemName: "arrow.counterclockwise")
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(isBoosting ? boostColor : Color.secondary)
-                                .frame(width: 14)
+                                .frame(width: 22, height: 22)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitPress())
                         .help(l10n.s.mixerResetTooltip)
                         .opacity(canResetVolume ? 1 : 0)
                         .disabled(!canResetVolume)
-
-                        Button {
-                            mixer.toggleMute(app)
-                        } label: {
-                            Image(systemName: app.volume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(app.volume <= 0.001
-                                                 ? PanelMetricColor.red(for: colorScheme)
-                                                 : Color.secondary)
-                                .frame(width: 16)
-                        }
-                        .buttonStyle(.plain)
                     }
 
                     if app.supportsVolumeOverride {
@@ -1050,7 +1054,9 @@ private struct MixerRow: View {
                 }
             }
         }
-        .padding(.vertical, 2)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .orbitPane()
         .accessibilityAction(named: Text(arrangementStrings.moveUp)) { moveUp?() }
         .accessibilityAction(named: Text(arrangementStrings.moveDown)) { moveDown?() }
         .contextMenu {

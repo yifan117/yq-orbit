@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vorssaint
 
 import AppKit
+import SwiftUI
 
 /// A hand-rolled stand-in for `NSView.toolTip`, used only for Shelf tiles.
 ///
@@ -20,7 +21,7 @@ final class ShelfTooltipPopover {
     private static let margin: CGFloat = 6
     private static let gap: CGFloat = 6
     private static let maxWidth: CGFloat = 280
-    private static let font = NSFont.systemFont(ofSize: 11)
+    private static let font = NSFont.systemFont(ofSize: 11, weight: .medium)
 
     private var panel: NSPanel?
     private var textView: TextView?
@@ -107,7 +108,10 @@ final class ShelfTooltipPopover {
         effect.material = .toolTip
         effect.state = .active
         effect.wantsLayer = true
-        effect.layer?.cornerRadius = 5
+        effect.layer?.cornerRadius = 9
+        effect.layer?.cornerCurve = .continuous
+        effect.layer?.borderWidth = 1
+        effect.layer?.borderColor = NSColor(UtilityStyle.peach).withAlphaComponent(0.32).cgColor
         effect.layer?.masksToBounds = true
 
         let textView = TextView()

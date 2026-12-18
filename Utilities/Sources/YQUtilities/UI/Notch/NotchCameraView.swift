@@ -29,10 +29,11 @@ struct NotchCameraView: View {
 
     private var startCard: some View {
         HStack(spacing: 16) {
-            Image(systemName: "web.camera").font(.system(size: 30, weight: .light))
+            Image(systemName: "web.camera").font(.system(size: 26, weight: .medium, design: .rounded))
+                    .foregroundStyle(UtilityStyle.peach)
                 .foregroundStyle(.secondary).accessibilityHidden(true)
                 .frame(width: 56, height: 56)
-                .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .orbitPane(radius: 14)
             VStack(alignment: .leading, spacing: 8) {
                 Text(text.cameraHint).font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -38,7 +38,7 @@ struct OnboardingView: View {
             || defaults.integer(forKey: DefaultsKey.onboardingStep) >= 2
         // Startup has already installed the first-run preset and any features
         // declared in the settings file. Show the selection Continue will save.
-        let features = Set(AppFeature.allCases.filter(\.isAvailable))
+        let features = Set(AppFeature.selectable.filter(\.isAvailable))
         _selectedFeatures = State(initialValue: features)
         _selectedPreset = State(initialValue: !selectionWasApplied && features == FeaturePreset.essential.features
             ? .essential : nil)
@@ -216,7 +216,7 @@ private struct PurposeStep: View {
     private var hub: FeatureHubStrings { FeatureStrings.hub(l10n.language) }
 
     var body: some View {
-        let installable = Set(AppFeature.allCases.filter { $0.installBlockedReason == nil })
+        let installable = Set(AppFeature.selectable.filter { $0.installBlockedReason == nil })
         VStack(spacing: 16) {
             StepHeader(icon: "sparkles.rectangle.stack",
                        title: l10n.s.obPurposeTitle,
@@ -252,7 +252,7 @@ private struct PurposeStep: View {
             // here re-estimated the cards below the fold on every scroll step
             // and re-anchored the viewport until the app hung.
             VStack(spacing: 14) {
-                ForEach(FeatureGroup.allCases, id: \.self) { group in
+                ForEach(FeatureGroup.allCases.filter { $0 != .dynamicIsland }, id: \.self) { group in
                     VStack(alignment: .leading, spacing: 7) {
                         Text(groupTitle(group))
                             .font(.caption.weight(.semibold))
@@ -351,12 +351,9 @@ private struct PurposeStep: View {
             selectedPreset = nil
             if selected {
                 selectedFeatures.remove(feature)
-                if feature == .notch {
-                    selectedFeatures.subtract(AppFeature.dynamicIslandExtensions)
-                }
                 bulkAddedFeatures.formIntersection(selectedFeatures)
             } else {
-                selectedFeatures.formUnion(feature.initialInstallGroup)
+                selectedFeatures.insert(feature)
             }
         } label: {
             HStack(spacing: 10) {
@@ -429,7 +426,7 @@ private struct SelectedPermissionsStep: View {
 
     private var hub: FeatureHubStrings { FeatureStrings.hub(l10n.language) }
     private var otherPermissions: [AppPermission] {
-        AppPermission.allCases.filter { !permissions.contains($0) }
+        AppPermission.companionPermissions.filter { !permissions.contains($0) }
     }
 
     var body: some View {
@@ -526,10 +523,10 @@ private struct DoneStep: View {
             ZStack {
                 Theme.spaceGradient
                 VStack(spacing: 14) {
-                    BrandMark(width: 150)
+                    UtilityLogo().frame(width: 90, height: 90)
                     Text(l10n.s.obStepDoneTitle)
                         .font(.system(size: 26, weight: .bold))
-                        .foregroundStyle(UtilityStyle.accent)
+                        .foregroundStyle(Color(red: 1, green: 0.71, blue: 0.48))
                     Text(l10n.s.obStepDoneBody)
                         .font(.system(size: 12.5))
                         .foregroundStyle(.white.opacity(0.85))

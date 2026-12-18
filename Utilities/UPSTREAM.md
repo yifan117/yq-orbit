@@ -14,4 +14,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **18 December 2026** · YQ Software Solutions added playback conflict detection and optional mixer priority with automatic restoration on exit.
 
-**18 December 2026** · YQ Software Solutions replaced the app icon, menu bar template, onboarding and settings artwork with Orbit’s square O and notch. The bundled metrics example now uses the Orbit mark, and the unused command bar animation has been removed.
+**18 December 2026** · YQ Software Solutions replaced the companion island editor with Orbit navigation, retired its activation paths, removed the bundled tours and screenshots, and updated settings, localisations, packaging and tests. The remaining companion is still derived from the source identified above.
+
+**18 December 2026** · YQ Software Solutions redesigned settings, menu panels, charts, floating tools, capture controls and shared visual components for Orbit. The fork retains its original service implementations, interaction logic and credited source.
+
+**18 December 2026** · YQ Software Solutions replaced the app icon, menu bar template, onboarding and settings artwork with Orbit’s square O and notch. The menu bar icons are rendered at standard and Retina sizes from the same master.

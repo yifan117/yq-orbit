@@ -37,12 +37,20 @@ struct RecorderEditorView: View {
         VStack(spacing: 0) {
             topBand
             HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    presetsMenu
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                    RecorderInspector(model: model)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .background(OrbitSurface(depth: .well, radius: 0))
                 stage
-                Divider().opacity(0.5)
-                RecorderInspector(model: model)
             }
             bottomBand
         }
+        .tint(UtilityStyle.accent)
         .background(stageBackground)
         // The window shows its content under the title bar, and SwiftUI insets
         // for that bar by default. Taking the inset back is what lets the top
@@ -63,34 +71,39 @@ struct RecorderEditorView: View {
 
     private var topBand: some View {
         HStack(spacing: 8) {
-            BrandMark(width: 24, tint: Color(white: 0.92))
-            Text(strings.editorTitle)
-                .font(.system(size: 13, weight: .semibold))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .layoutPriority(-1)
-            Button {
-                RecentCaptureService.shared.showHistoryWindow()
-            } label: {
-                Image(systemName: "clock.arrow.circlepath")
+            UtilityLogo().frame(width: 26, height: 26)
+            ViewThatFits(in: .horizontal) {
+                Text(strings.editorTitle)
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .fixedSize()
+                Color.clear.frame(width: 0, height: 0)
             }
-            .buttonStyle(RecorderToolbarButtonStyle(compact: true))
-            .screenshotSafeHelp(recentCapturesTitle)
-            .accessibilityLabel(recentCapturesTitle)
-            Divider().frame(height: 18).padding(.horizontal, 3)
-            Button(action: model.undo) {
-                Image(systemName: "arrow.uturn.backward")
+            .layoutPriority(-1)
+            HStack(spacing: 6) {
+                Button {
+                    RecentCaptureService.shared.showHistoryWindow()
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                }
+                .buttonStyle(RecorderToolbarButtonStyle(compact: true))
+                .screenshotSafeHelp(recentCapturesTitle)
+                .accessibilityLabel(recentCapturesTitle)
+                Divider().frame(height: 18).padding(.horizontal, 3)
+                Button(action: model.undo) {
+                    Image(systemName: "arrow.uturn.backward")
+                }
+                .buttonStyle(RecorderToolbarButtonStyle(compact: true))
+                .disabled(!model.canUndo)
+                .screenshotSafeHelp("⌘Z")
+                Button(action: model.redo) {
+                    Image(systemName: "arrow.uturn.forward")
+                }
+                .buttonStyle(RecorderToolbarButtonStyle(compact: true))
+                .disabled(!model.canRedo)
+                .screenshotSafeHelp("⇧⌘Z")
             }
-            .buttonStyle(RecorderToolbarButtonStyle(compact: true))
-            .disabled(!model.canUndo)
-            .screenshotSafeHelp("⌘Z")
-            Button(action: model.redo) {
-                Image(systemName: "arrow.uturn.forward")
-            }
-            .buttonStyle(RecorderToolbarButtonStyle(compact: true))
-            .disabled(!model.canRedo)
-            .screenshotSafeHelp("⇧⌘Z")
-            presetsMenu
+            .padding(4)
+            .orbitPane()
 
             Spacer(minLength: 10)
             if let url = model.lastExportedURL, !model.isExporting {
@@ -322,8 +335,6 @@ struct RecorderEditorView: View {
 
     private var bottomBand: some View {
         VStack(spacing: 6) {
-            transportRow
-                .padding(.bottom, 4)
             timelineRow(strings.zoomSectionLabel) {
                 VStack(spacing: 2) {
                     ClickRuler(model: model).frame(height: 12)
@@ -370,11 +381,15 @@ struct RecorderEditorView: View {
             timelineRow(strings.editorTitle) {
                 Filmstrip(model: model).frame(height: 54)
             }
+            transportRow
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .orbitPane(radius: 9)
         }
         .padding(.horizontal, 18)
         .padding(.top, 10)
-        .padding(.bottom, 16)
-        .background(.ultraThinMaterial)
+        .padding(.bottom, 10)
+        .background(OrbitSurface(depth: .sheet, radius: 0))
         .overlay(alignment: .top) { Divider().opacity(0.45) }
     }
 
@@ -384,10 +399,10 @@ struct RecorderEditorView: View {
     ) -> some View {
         HStack(spacing: 10) {
             Text(title)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 64, alignment: .trailing)
-                .lineLimit(1)
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .foregroundStyle(UtilityStyle.accent)
+                .frame(width: 64, alignment: .leading)
+                .lineLimit(2)
             content()
         }
     }
@@ -520,7 +535,7 @@ struct RecorderEditorView: View {
             Button(strings.cancelButton) { model.cancelExport() }
                 .buttonStyle(.borderless)
                 .font(.system(size: 11))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(UtilityStyle.accent)
                 .fixedSize()
         }
         .padding(.horizontal, 12)
@@ -879,7 +894,7 @@ private struct Filmstrip: View {
                     .offset(x: endX)
                     .allowsHitTesting(false)
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.accentColor.opacity(0.9), lineWidth: 2)
+                    .strokeBorder(UtilityStyle.accent.opacity(0.9), lineWidth: 2)
                     .frame(width: endX - startX)
                     .offset(x: startX)
                     .allowsHitTesting(false)
@@ -916,7 +931,7 @@ private struct Filmstrip: View {
 
     private func handle(height: CGFloat) -> some View {
         RoundedRectangle(cornerRadius: 4, style: .continuous)
-            .fill(Color.accentColor)
+            .fill(UtilityStyle.accent)
             .frame(width: handleWidth, height: height)
             .overlay {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)

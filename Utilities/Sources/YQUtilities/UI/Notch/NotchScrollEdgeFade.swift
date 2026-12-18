@@ -52,7 +52,7 @@ struct NotchScrollEdgeFade: ViewModifier {
         let vertical = axis == .vertical
         let from: UnitPoint = vertical ? (toStart ? .top : .bottom) : (toStart ? .leading : .trailing)
         let to: UnitPoint = vertical ? (toStart ? .bottom : .top) : (toStart ? .trailing : .leading)
-        return LinearGradient(colors: [.black, .clear], startPoint: from, endPoint: to)
+        return LinearGradient(colors: [.black, .black.opacity(0.32), .clear], startPoint: from, endPoint: to)
             .frame(width: vertical ? nil : length, height: vertical ? length : nil)
             .blendMode(.destinationOut)
     }

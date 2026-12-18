@@ -31,7 +31,6 @@ struct FeedbackView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
             if wasSent {
                 sentView
             } else {
@@ -39,36 +38,56 @@ struct FeedbackView: View {
             }
         }
         .frame(width: 600, height: 650)
+        .tint(UtilityStyle.accent)
     }
 
     private var header: some View {
         HStack(spacing: 12) {
-            Image(systemName: "bubble.left.and.text.bubble.right.fill")
-                .font(.title2)
-                .foregroundStyle(.tint)
+            UtilityLogo().frame(width: 32, height: 32)
             Text(strings.windowTitle)
-                .font(.title2.weight(.semibold))
+                .font(.system(size: 18, weight: .semibold, design: .rounded))
             Spacer()
             Button(strings.done, action: onClose)
         }
         .padding(.horizontal, 24)
-        .padding(.vertical, 18)
+        .padding(.vertical, 14)
+        .background(UtilityStyle.peach.opacity(0.07))
+    }
+
+    private func category(_ choice: FeedbackKind, title: String, symbol: String) -> some View {
+        Button {
+            kind = choice
+        } label: {
+            HStack {
+                OrbitHeading(title: title, symbol: symbol, compact: true, active: choice == kind)
+                Spacer(minLength: 0)
+                if choice == kind {
+                    Image(systemName: "checkmark").foregroundStyle(UtilityStyle.accent)
+                }
+            }
+            .padding(10)
+            .orbitSelection(kind == choice)
+        }
+        .buttonStyle(OrbitPress())
+        .accessibilityAddTraits(kind == choice ? .isSelected : [])
     }
 
     private var form: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Picker("", selection: $kind) {
-                        Text(strings.bugTitle).tag(FeedbackKind.bug)
-                        Text(strings.featureTitle).tag(FeedbackKind.feature)
+                    HStack(spacing: 10) {
+                        category(.bug, title: strings.bugTitle, symbol: "ladybug")
+                        category(.feature, title: strings.featureTitle, symbol: "lightbulb")
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(strings.messageLabel)
-                            .font(.headline)
+                        HStack {
+                            Text(strings.messageLabel).font(.headline)
+                            Spacer()
+                            Text(String(format: strings.charactersFormat, count))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(count > 2_000 ? .red : .secondary)
+                        }
                         ZStack(alignment: .topLeading) {
                             TextEditor(text: $message)
                                 .font(.body)
@@ -83,28 +102,17 @@ struct FeedbackView: View {
                             }
                         }
                         .frame(minHeight: 145)
-                        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 9))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 9)
-                                .strokeBorder(.separator, lineWidth: 1)
-                        }
-                        Text(String(format: strings.charactersFormat, count))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(count > 2_000 ? .red : .secondary)
-                            .frame(maxWidth: .infinity, alignment: .trailing)
+                        .orbitPane()
                     }
 
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        OrbitHeading(title: strings.whatSentTitle, symbol: "eye", compact: true)
+                        Label(strings.whatSentBasic, systemImage: "text.alignleft")
                         Toggle(strings.includeDiagnostics, isOn: $includeDiagnostics)
+                            .toggleStyle(OrbitPreferenceSwitch())
                         Text(strings.includeDiagnosticsCaption)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    }
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        Label(strings.whatSentTitle, systemImage: "eye")
-                            .font(.headline)
-                        Label(strings.whatSentBasic, systemImage: "text.alignleft")
                         if includeDiagnostics {
                             Label(strings.whatSentDiagnostics, systemImage: "info.circle")
                             diagnosticsPreview
@@ -119,7 +127,7 @@ struct FeedbackView: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(16)
-                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+                    .orbitPane()
                 }
                 .padding(24)
             }

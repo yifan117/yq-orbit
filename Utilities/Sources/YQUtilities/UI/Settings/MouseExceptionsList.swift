@@ -16,7 +16,7 @@ struct MouseExceptionsList: View {
     private var text: MouseExceptionStrings { FeatureStrings.mouseExceptions(l10n.language) }
 
     var body: some View {
-        AppBundleList(title: text.listTitle,
+        AppBundleList(symbol: "computermouse", title: text.listTitle,
                       caption: text.caption(for: scope),
                       addTitle: text.addButton,
                       removeLabel: text.removeButton,

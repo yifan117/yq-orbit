@@ -40,9 +40,9 @@ struct ClipboardSettings: View {
     }
 
     var body: some View {
-        Form {
+        OrbitPreferences {
             if AppFeature.clipboardHistory.isAvailable {
-                Section {
+                OrbitGroup {
                     Toggle(text.enable, isOn: $enabled)
                         .onChange(of: enabled) { _, _ in
                             ClipboardHistoryService.shared.syncWithPreferences()
@@ -51,8 +51,8 @@ struct ClipboardSettings: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(text.localNote)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     if enabled, history.isRunning {
                         Label(text.active, systemImage: "checkmark.circle.fill")
                             .font(.caption)
@@ -64,7 +64,7 @@ struct ClipboardSettings: View {
                 clipboardShortcutSection
                 clipboardMenuBarPreviewSection
 
-                Section {
+                OrbitGroup {
                     Toggle(text.includeImagesFiles, isOn: $includeImagesFiles)
                         .disabled(!enabled)
                     Text(text.includeImagesFilesCaption)
@@ -98,7 +98,7 @@ struct ClipboardSettings: View {
                 // working with capture off: the panel entry stays, saying so,
                 // and still opens the saved items. Sitting among the disabled
                 // rows it read as one that had been missed.
-                Section {
+                OrbitGroup {
                     Toggle(text.showInPanel, isOn: $showInPanel)
                 }
 
@@ -106,7 +106,7 @@ struct ClipboardSettings: View {
             }
 
             if AppFeature.finderCutPaste.isAvailable {
-                Section {
+                OrbitGroup {
                     Toggle(text.pasteImageAsFile, isOn: $pasteImageAsFile)
                         .onChange(of: pasteImageAsFile) { _, _ in
                             FinderCutPaste.shared.syncWithPreferences()
@@ -121,7 +121,7 @@ struct ClipboardSettings: View {
             }
 
             if AppFeature.pastePlain.isAvailable {
-                Section {
+                OrbitGroup {
                     Toggle(l10n.s.pastePlainName, isOn: $pastePlainEnabled)
                         .onChange(of: pastePlainEnabled) { _, _ in
                             PastePlainService.shared.syncWithPreferences()
@@ -151,7 +151,6 @@ struct ClipboardSettings: View {
                 clipboardStatsSection
             }
         }
-        .formStyle(.grouped)
         .onAppear {
             limit = Defaults.sanitizedClipboardHistoryLimit(limit)
             retentionDays = Defaults.sanitizedClipboardHistoryRetentionDays(retentionDays)
@@ -184,8 +183,11 @@ struct ClipboardSettings: View {
 
     @ViewBuilder
     private var clipboardShortcutSection: some View {
-        Section(text.shortcut) {
-            Toggle(text.shortcut, isOn: $shortcutEnabled)
+        OrbitGroup {
+            Toggle(isOn: $shortcutEnabled) {
+                Label(text.shortcut, systemImage: "keyboard")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+            }
                 .onChange(of: shortcutEnabled) { _, _ in
                     ClipboardHistoryService.shared.syncHotkey()
                 }
@@ -205,6 +207,7 @@ struct ClipboardSettings: View {
                 .foregroundStyle(.secondary)
             // Not disabled with capture off: the window still opens on the
             // saved items, like the button below.
+            Divider()
             Picker(text.historyLayout, selection: $historyLayout) {
                 Text(text.historyLayoutList).tag(ClipboardHistoryLayout.list)
                 Text(text.historyLayoutCards).tag(ClipboardHistoryLayout.cards)
@@ -222,7 +225,7 @@ struct ClipboardSettings: View {
 
     @ViewBuilder
     private var clipboardMenuBarPreviewSection: some View {
-        Section {
+        OrbitGroup {
             Toggle(text.menuBarPreview, isOn: $menuBarPreview)
                 .disabled(!enabled)
             HStack {
@@ -256,7 +259,7 @@ struct ClipboardSettings: View {
     // someone who keeps no history is exactly who reaches for it.
     @ViewBuilder
     private var clipboardAutoClearSection: some View {
-        Section {
+        OrbitGroup {
             HStack {
                 Toggle(text.autoClearEnable, isOn: $autoClearOnDelay)
                     .onChange(of: autoClearOnDelay) { _, _ in
@@ -298,7 +301,7 @@ struct ClipboardSettings: View {
     }()
 
     private var clipboardStatsSection: some View {
-            Section {
+            OrbitGroup {
                 HStack {
                     Text("\(history.pinnedEntries.count)")
                     Text(text.pinned)

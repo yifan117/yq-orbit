@@ -9,8 +9,8 @@ struct WallpaperThumbnailView: View {
     var height: CGFloat = 54
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .fill(Color.secondary.opacity(0.15))
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(UtilityStyle.peach.opacity(0.11))
             .frame(maxWidth: .infinity)
             .frame(height: height)
             // The cell owns its size; an aspect-fill image must not widen it.
@@ -20,11 +20,11 @@ struct WallpaperThumbnailView: View {
                         .resizable()
                         .scaledToFill()
                 } else {
-                    Image(systemName: "photo")
+                    Image(systemName: "photo.on.rectangle.angled")
                         .font(.system(size: 16))
                         .foregroundStyle(.secondary)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }

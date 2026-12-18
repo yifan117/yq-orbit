@@ -29,7 +29,7 @@ struct UpdatePreviewView: View {
         VStack(spacing: 0) {
             HStack {
                 Text(l10n.s.tabReleaseNotes)
-                    .font(.system(size: 22, weight: .bold))
+                    .font(.system(size: 22, weight: .bold, design: .rounded))
                 Spacer()
             }
             .padding(.horizontal, 28)
@@ -68,7 +68,8 @@ struct UpdatePreviewView: View {
             .padding(16)
         }
         .frame(width: 640, height: 600)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .tint(UtilityStyle.accent)
+        .background(OrbitSurface(depth: .sheet, radius: 0))
     }
 }
 
@@ -93,7 +94,8 @@ struct UpdateShowcaseIntroView: View {
             }
         }
         .frame(width: 680, height: 600)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .tint(UtilityStyle.accent)
+        .background(OrbitSurface(depth: .sheet, radius: 0))
         .onAppear { mediaLoader.load() }
         .onDisappear {
             mediaLoader.cancel()
@@ -106,7 +108,7 @@ struct UpdateShowcaseIntroView: View {
             VStack(spacing: 16) {
                 VStack(spacing: 8) {
                     Text(l10n.s.updateShowcaseTitle)
-                        .font(.system(size: 24, weight: .bold))
+                        .font(.system(size: 24, weight: .bold, design: .rounded))
                         .multilineTextAlignment(.center)
                     Text(l10n.s.updateShowcaseMessage)
                         .font(.system(size: 13.5))
@@ -194,7 +196,8 @@ struct UpdateSupportIntroView: View {
         .padding(.bottom, 18)
         .frame(width: 560)
         .fixedSize(horizontal: false, vertical: true)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .tint(UtilityStyle.accent)
+        .background(OrbitSurface(depth: .sheet, radius: 0))
     }
 }
 
@@ -218,13 +221,13 @@ private struct UpdateSupportContent: View {
                         .fill(Theme.spaceGradient)
                         .frame(width: 44, height: 44)
                     Image(systemName: "heart.fill")
-                        .font(.system(size: 19, weight: .semibold))
+                        .font(.system(size: 19, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white)
                 }
                 .accessibilityHidden(true)
 
                 Text(l10n.s.supportIntroTitle)
-                    .font(.system(size: 20, weight: .bold))
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -250,7 +253,7 @@ private struct UpdateSupportContent: View {
                         .font(.caption)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .foregroundStyle(.secondary)
                 .help(l10n.s.supportIntroStarButton)
                 .accessibilityLabel(l10n.s.supportIntroStarButton)
@@ -322,8 +325,8 @@ struct ReleaseNotesContent: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("v\(release.version)")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(isLatest ? Color.accentColor : .primary)
+                    .font(.system(size: 16, weight: .bold, design: .rounded))
+                    .foregroundStyle(isLatest ? UtilityStyle.accent : .primary)
                 if let date = release.date {
                     Text(date)
                         .font(.caption)
@@ -344,8 +347,8 @@ struct ReleaseNotesContent: View {
     private var fallbackNote: some View {
         HStack(alignment: .top, spacing: 9) {
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .foregroundStyle(UtilityStyle.accent)
                 .frame(width: 18, alignment: .center)
             Text(l10n.s.obWhatsNewFallback)
                 .font(.system(size: 12.5))
@@ -358,7 +361,7 @@ struct ReleaseNotesContent: View {
         VStack(alignment: .leading, spacing: 9) {
             if !section.title.isEmpty {
                 Text(section.title.uppercased())
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
                     .foregroundStyle(.secondary)
                     .tracking(1.2)
             }
@@ -379,8 +382,8 @@ struct ReleaseNotesContent: View {
         case let .bullet(text):
             HStack(alignment: .top, spacing: 9) {
                 Image(systemName: iconName(for: sectionTitle))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(UtilityStyle.accent)
                     .frame(width: 18, alignment: .center)
                 Text(text)
                     .font(.system(size: 12.5))
@@ -468,7 +471,7 @@ private struct UpdateShowcaseMediaSurface: View {
                 case .failed:
                     VStack(spacing: 10) {
                         Image(systemName: "play.rectangle")
-                            .font(.system(size: 30, weight: .semibold))
+                            .font(.system(size: 30, weight: .semibold, design: .rounded))
                             .foregroundStyle(.secondary)
                         Text(l10n.s.updateShowcaseUnavailable)
                             .font(.system(size: 12.5, weight: .medium))

@@ -35,15 +35,15 @@ struct MonitorToken: View {
         .font(.system(size: large ? 13 : 12, weight: large ? .medium : .regular))
         .imageScale(large ? .large : .medium)
         .frame(maxWidth: .infinity, minHeight: large ? 40 : 28)
-        .background(on ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.07),
-                    in: RoundedRectangle(cornerRadius: large ? 10 : 8, style: .continuous))
+        .orbitSelection(on, radius: large ? 10 : 8)
+        .orbitPane(radius: large ? 10 : 8)
         .overlay {
             RoundedRectangle(cornerRadius: large ? 10 : 8, style: .continuous)
-                .strokeBorder(selected ? Color.accentColor.opacity(0.7) : .clear, lineWidth: 1)
+                .strokeBorder(selected ? UtilityStyle.accent.opacity(0.7) : .clear, lineWidth: 1)
         }
         .popover(isPresented: $showsOptions, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 10) {
-                Label(title, systemImage: symbol).font(.headline)
+                OrbitHeading(title: title, symbol: symbol)
                 options
             }
             .padding(14)
@@ -65,9 +65,9 @@ struct MonitorToken: View {
             HStack(spacing: 4) {
                 Button { included.toggle() } label: {
                     Image(systemName: included ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(on ? Color.accentColor : .secondary)
+                        .foregroundStyle(on ? UtilityStyle.accent : .secondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .accessibilityLabel(title)
                 .accessibilityAddTraits(included ? .isSelected : [])
                 Button(action: activate) {
@@ -79,7 +79,7 @@ struct MonitorToken: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .accessibilityHidden(select == nil)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
@@ -99,14 +99,14 @@ struct MonitorToken: View {
                         if showsSummary {
                             Text(optionsSummary).lineLimit(1).fixedSize()
                         }
-                        Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold))
+                        Image(systemName: "slider.horizontal.3").font(.system(size: 10, weight: .semibold))
                     }
-                    .foregroundStyle(on ? Color.accentColor : .secondary)
+                    .foregroundStyle(on ? UtilityStyle.accent : .secondary)
                     .padding(.horizontal, 8)
                     .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .disabled(!on)
                 .accessibilityLabel("\(title): \(optionsSummary)")
             }

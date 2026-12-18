@@ -164,10 +164,10 @@ struct DiskSection: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: disk.isInternal ? "internaldrive" : "externaldrive")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
                     VStack(alignment: .leading, spacing: 1) {
                         Text(disk.name)
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Text("\(MetricFormat.percent(disk.usedFraction)) \(l10n.s.diskUsed)")
@@ -183,7 +183,7 @@ struct DiskSection: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             if disk.canEject {
                 DiskSelectorEjectButton(state: protection.state(for: disk),
                                         idleHelp: l10n.s.diskEject,
@@ -200,7 +200,7 @@ struct DiskSection: View {
     }
 
     private func selectorBackground(for disk: DiskDeviceReading) -> some ShapeStyle {
-        disk.id == selectedDisk?.id ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06)
+        disk.id == selectedDisk?.id ? UtilityStyle.accent.opacity(0.18) : Color.primary.opacity(0.06)
     }
 
     @ViewBuilder
@@ -293,7 +293,7 @@ struct DiskSection: View {
     private func rateColumn(icon: String, label: String, value: Double?, color: Color) -> some View {
         HStack(spacing: 7) {
             Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(color)
             VStack(alignment: .leading, spacing: 1) {
                 Text(value.map { MetricFormat.bytesPerSec($0) } ?? l10n.s.networkMeasuring)
@@ -364,7 +364,7 @@ struct DiskSection: View {
                 .foregroundStyle(.secondary)
             Spacer()
             Text(value)
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.primary)
         }
@@ -466,10 +466,10 @@ struct DiskSection: View {
     private func diskTitleRow(_ disk: DiskDeviceReading, showsTags: Bool = true) -> some View {
         HStack(spacing: 6) {
             Image(systemName: disk.isInternal ? "internaldrive" : "externaldrive")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
                 .foregroundStyle(.secondary)
             Text(disk.name)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 0)
@@ -525,7 +525,7 @@ private struct DiskSelectorEjectButton: View {
                 .background(Circle().fill(Color.primary.opacity(hovering && !busy ? 0.1 : 0)))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .disabled(busy)
         .onHover { hovering = $0 }
         .help(help)
@@ -542,15 +542,15 @@ private struct DiskSelectorEjectButton: View {
                 .scaleEffect(0.55)
         case .ready:
             Image(systemName: "checkmark")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
                 .foregroundStyle(PanelMetricColor.green(for: colorScheme))
         case .failed:
             Image(systemName: "eject.fill")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
                 .foregroundStyle(PanelMetricColor.red(for: colorScheme))
         case .none:
             Image(systemName: "eject.fill")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
                 .foregroundStyle(hovering ? .primary : .secondary)
         }
     }

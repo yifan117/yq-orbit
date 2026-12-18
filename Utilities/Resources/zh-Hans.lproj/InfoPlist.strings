@@ -2,7 +2,7 @@
 "NSAppleEventsUsageDescription" = "Orbit Utilities 使用自动化来移动文件、将项目移到废纸篓、打开请求的命令以及控制媒体 App 的播放。";
 
 /* macOS Screen & System Audio Recording permission prompt. */
-"NSAudioCaptureUsageDescription" = "Orbit Utilities 使用各个 App 的音频来调节混音器中的音量，并让 Dynamic Island 的音乐音柱随音乐跳动。你可以决定是否在录音或屏幕录制中加入 Mac 的声音、通过 AirPlay 播放声音或共享录制内容。";
+"NSAudioCaptureUsageDescription" = "Orbit Utilities 使用各个 App 的音频来调节混音器中的音量。你可以决定是否在录音或屏幕录制中加入 Mac 的声音、通过 AirPlay 播放声音或共享录制内容。";
 
 /* macOS Bluetooth permission prompt. */
 "NSBluetoothAlwaysUsageDescription" = "Orbit Utilities 仅使用蓝牙读取已连接外设的电池电量。不会有任何数据离开你的 Mac。";

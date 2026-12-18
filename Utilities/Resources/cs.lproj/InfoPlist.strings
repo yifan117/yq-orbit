@@ -2,7 +2,7 @@
 "NSAppleEventsUsageDescription" = "Orbit Utilities používá Automatizaci k přesouvání souborů, přesunu položek do Koše, otevírání vyžádaných příkazů a k ovládání přehrávání ve vašich multimediálních aplikacích.";
 
 /* macOS Screen & System Audio Recording permission prompt. */
-"NSAudioCaptureUsageDescription" = "Orbit Utilities používá zvuk aplikací pro mixér hlasitosti a hudební sloupce Dynamic Island. Sami rozhodujete, zda zvuk Macu zahrnete do zvukové nahrávky nebo záznamu obrazovky, přehrajete ho přes AirPlay nebo budete sdílet nahrávku.";
+"NSAudioCaptureUsageDescription" = "Orbit Utilities používá zvuk aplikací pro mixér hlasitosti. Sami rozhodujete, zda zvuk Macu zahrnete do zvukové nahrávky nebo záznamu obrazovky, přehrajete ho přes AirPlay nebo budete sdílet nahrávku.";
 
 /* macOS Bluetooth permission prompt. */
 "NSBluetoothAlwaysUsageDescription" = "Orbit Utilities používá Bluetooth jen ke čtení stavu baterie připojeného příslušenství. Nic neopustí váš Mac.";

@@ -13,18 +13,15 @@ struct ShelfSettings: View {
     @AppStorage(DefaultsKey.shelfShiftToOpen) private var shiftToOpen = false
     @AppStorage(DefaultsKey.shelfDropZoneEnabled) private var dropZone = true
     @AppStorage(DefaultsKey.shelfDockPlacement) private var dockPlacement = ShelfDockPlacement.menuBar.rawValue
-    @AppStorage(DefaultsKey.notchEnabled) private var islandEnabled = false
     @AppStorage(DefaultsKey.shelfEdgeDragEnabled) private var edgeDrag = false
     @AppStorage(DefaultsKey.shelfCloseAfterDrop) private var closeAfterDrop = false
     @AppStorage(DefaultsKey.shelfRemoveAfterDrop) private var removeAfterDrop = true
     @AppStorage(DefaultsKey.shelfClearOnClose) private var clearOnClose = false
-    @AppStorage(DefaultsKey.notchShelf) private var opensInIsland = true
     @State private var showingAppPicker = false
-    @State private var islandShowsFiles = NotchSupport.showsFiles()
 
     var body: some View {
-        Form {
-            Section {
+        OrbitPreferences {
+            OrbitGroup {
                 Toggle(l10n.s.shelfEnable, isOn: $enabled)
                     .onChange(of: enabled) { _, _ in
                         ShelfService.shared.syncWithPreferences()
@@ -41,25 +38,14 @@ struct ShelfSettings: View {
                 }
             }
 
-            Section(l10n.s.shelfHowTitle) {
+            OrbitGroup(l10n.s.shelfHowTitle) {
                 bullet("1", l10n.s.shelfStep1)
                 bullet("2", l10n.s.shelfStep2)
                 bullet("3", l10n.s.shelfStep3)
             }
 
             if enabled {
-                // Mirrors the island page's Files choice, which only matters while the island shows Files.
-                if islandShowsFiles {
-                    Section {
-                        Picker(FeatureStrings.notchEditor(l10n.language).destinations, selection: $opensInIsland) {
-                            Text(FeatureStrings.notch(l10n.language).title).tag(true)
-                            Text(FeatureStrings.notchEditor(l10n.language).separate).tag(false)
-                        }
-                        .pickerStyle(.segmented)
-                    }
-                }
-
-                Section {
+                OrbitGroup {
                     Toggle(l10n.s.shelfShortcutToggle, isOn: $shortcutEnabled)
                         .onChange(of: shortcutEnabled) { _, _ in
                             ShelfService.shared.syncHotkey()
@@ -108,7 +94,7 @@ struct ShelfSettings: View {
                             .onChange(of: dropZone) { _, _ in
                                 ShelfService.shared.syncDragMonitor()
                             }
-                        Text(dockPlacement == ShelfDockPlacement.topCenter.rawValue && !islandOn
+                        Text(dockPlacement == ShelfDockPlacement.topCenter.rawValue
                              ? l10n.s.shelfDropZoneCaptionTopCenter : l10n.s.shelfDropZoneCaption)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -119,14 +105,8 @@ struct ShelfSettings: View {
                                 Text(l10n.s.shelfDockMenuBar).tag(ShelfDockPlacement.menuBar.rawValue)
                                 Text(l10n.s.shelfDockTopCenter).tag(ShelfDockPlacement.topCenter.rawValue)
                             }
-                            .disabled(islandOn)
                             .onChange(of: dockPlacement) { _, _ in
                                 ShelfService.shared.syncDockedShelf()
-                            }
-                            if islandOn {
-                                Text(l10n.s.shelfDockIslandNote)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -146,7 +126,7 @@ struct ShelfSettings: View {
                     }
                 }
 
-                Section(l10n.s.shelfBehaviorTitle) {
+                OrbitGroup(l10n.s.shelfBehaviorTitle) {
                     VStack(alignment: .leading, spacing: 3) {
                         Toggle(l10n.s.shelfCloseAfterDrop, isOn: $closeAfterDrop)
                         Text(l10n.s.shelfCloseAfterDropCaption)
@@ -167,7 +147,7 @@ struct ShelfSettings: View {
                     }
                 }
 
-                Section(l10n.s.shelfExclusionsTitle) {
+                OrbitGroup(l10n.s.shelfExclusionsTitle) {
                     if sortedExclusions.isEmpty {
                         Text(l10n.s.shelfExclusionsEmpty)
                             .font(.callout)
@@ -186,7 +166,7 @@ struct ShelfSettings: View {
                                     Image(systemName: "minus.circle.fill")
                                         .foregroundStyle(.secondary)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(OrbitPress())
                             }
                         }
                     }
@@ -201,19 +181,9 @@ struct ShelfSettings: View {
                 }
             }
         }
-        .formStyle(.grouped)
-        // The island can be switched on or its modules changed elsewhere while this page is open.
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
-            .receive(on: RunLoop.main)) { _ in
-            islandShowsFiles = NotchSupport.showsFiles()
-        }
         .sheet(isPresented: $showingAppPicker) {
             appPickerSheet
         }
-    }
-
-    private var islandOn: Bool {
-        islandEnabled && NotchSupport.isEnabled()
     }
 
     private var sortedExclusions: [String] {
@@ -242,7 +212,7 @@ struct ShelfSettings: View {
                 .font(.system(size: 11, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
                 .frame(width: 18, height: 18)
-                .background(Circle().fill(Color.accentColor))
+                .background(Circle().fill(UtilityStyle.accent))
             Text(text)
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)

@@ -41,8 +41,7 @@ struct CPUCoreMatrix: View {
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 5))
-        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+        .orbitPane(radius: 9)
     }
 
     private func coreGroup(_ segment: CPUCoreSegment, strings: CPUCoreFeatureStrings) -> some View {
@@ -75,8 +74,9 @@ struct CPUCoreMatrix: View {
             ZStack(alignment: .bottom) {
                 Rectangle().fill(Color.primary.opacity(0.035))
                 if let value {
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.78))
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(LinearGradient(colors: [UtilityStyle.peach, UtilityStyle.accent],
+                                             startPoint: .bottom, endPoint: .top))
                         .frame(height: proxy.size.height * value)
                 } else {
                     Text("–").font(.subheadline).foregroundStyle(.secondary)

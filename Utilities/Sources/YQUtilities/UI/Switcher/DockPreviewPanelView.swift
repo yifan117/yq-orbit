@@ -238,7 +238,7 @@ private struct DockPreviewPanelContent: View {
                         .frame(width: 22, height: 20)
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(UtilityStyle.accent)
                 .help(l10n.s.dockPreviewUnpinPanel)
                 .accessibilityLabel(l10n.s.dockPreviewUnpinPanel)
                 Button {
@@ -277,7 +277,7 @@ private struct DockPreviewPanelContent: View {
                             .frame(width: 16, height: 16)
                     }
                     Text(currentAppName ?? "")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -300,10 +300,10 @@ private struct DockPreviewPanelContent: View {
                 if isPinned {
                     Text(l10n.s.dockPreviewPinned)
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(UtilityStyle.accent)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.white.opacity(0.10)))
+                        .background(UtilityStyle.peach.opacity(0.12), in: Capsule())
                 }
                 Spacer(minLength: 0)
             }
@@ -412,6 +412,7 @@ private struct DockPreviewCard: View {
 
     var body: some View {
         VStack(spacing: DockPreviewSupport.cardTitleSpacing) {
+            if !minimalPreviews { titleBand }
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(minimalPreviews ? Color.clear : Color.white.opacity(0.06))
@@ -470,24 +471,18 @@ private struct DockPreviewCard: View {
             }
             .frame(width: DockPreviewSupport.cardThumbnailWidth,
                    height: DockPreviewSupport.cardThumbnailHeight)
-
-            if !minimalPreviews { titleBand }
         }
         .padding(DockPreviewSupport.cardPadding)
         .frame(width: DockPreviewSupport.cardWidth, height: DockPreviewSupport.cardHeight)
-        // The selection animates on the two layers that draw it. Animating
-        // the card instead put every child in the transaction, so arriving on a
-        // card re-composited the shadowed app badge and it blinked once.
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(isSelected ? Color.white.opacity(0.14) : Color.clear)
+        // Keep selection animations off the thumbnail and the app badge.
+        .background {
+            if !minimalPreviews { OrbitSurface(depth: .well, radius: 14) }
+        }
+        .background {
+            Color.clear
+                .orbitSelection(isSelected, radius: 14)
                 .animation(.spring(response: 0.2, dampingFraction: 0.82), value: isSelected)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 2)
-                .animation(.spring(response: 0.2, dampingFraction: 0.82), value: isSelected)
-        )
+        }
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
             if window.windowID != nil {

@@ -59,7 +59,7 @@ struct NotchAgentStrip: View {
                         NotchAgentReadoutTimeline(readout: NotchAgentReadout(rawValue: readout) ?? .elapsed) { date in
                             let text = reading(at: date, live: live)
                             Text(text)
-                                .font(.system(size: textSize, weight: .medium))
+                                .font(.system(size: textSize, weight: .medium, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundStyle(tint)
                                 .lineLimit(1)
@@ -82,7 +82,7 @@ struct NotchAgentStrip: View {
         .frame(height: geometry.compactActivityContentHeight)
         .padding(.horizontal, geometry.compactActivityHorizontalPadding)
         .padding(.top, geometry.compactActivityTopPadding)
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(working.map(\.displayName).joined(separator: ", "))
         .accessibilityValue(reading(at: Date(), live: live))
@@ -144,7 +144,7 @@ struct NotchAgentRestingWing: View {
                     .frame(width: 11, height: 11)
             } else {
                 Text(AgentFormat.percent(used ? limit.window.usedFraction : limit.window.remainingFraction))
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 9, weight: .medium, design: .rounded))
                     .monospacedDigit()
                     .lineLimit(1)
             }
@@ -153,7 +153,7 @@ struct NotchAgentRestingWing: View {
                 NotchAgentMark(provider: provider, size: 10)
             } else {
                 Text(AgentFormat.cost(snapshot, for: .today))
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 9, weight: .medium, design: .rounded))
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)

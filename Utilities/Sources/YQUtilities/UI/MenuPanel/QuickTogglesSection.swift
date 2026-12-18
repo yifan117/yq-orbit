@@ -47,16 +47,17 @@ struct PanelQuickTogglesView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Label(FeatureStrings.quickToggles(l10n.language).pageTitle, systemImage: "togglepower")
-                .font(.system(size: 12, weight: .semibold))
+            OrbitHeading(title: FeatureStrings.quickToggles(l10n.language).pageTitle, symbol: "togglepower", compact: true)
             Spacer()
             Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 14))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 21, height: 21)
+                    .background(.primary.opacity(0.07), in: Circle())
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.uninstallerCancel)
         }
     }

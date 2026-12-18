@@ -51,7 +51,7 @@ struct NotchLyricsView: View {
                     if !playback.hasPosition { Text(text.noPosition).font(.caption).foregroundStyle(.secondary) }
                     ScrollView {
                         Text(lyrics.plain.isEmpty ? lyrics.lines.map(\.text).joined(separator: "\n") : lyrics.plain)
-                            .font(.system(size: 15, weight: .medium)).textSelection(.enabled)
+                            .font(.system(size: 15, weight: .medium, design: .rounded)).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .notchScrollEdgeFade()
@@ -126,8 +126,8 @@ struct NotchLyricsView: View {
                         // rewrap as the song moves. The sung one lights up.
                         ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
                             Text(line.text.isEmpty ? "♪" : line.text)
-                                .font(.system(size: 17, weight: .bold))
-                                .foregroundStyle(.white.opacity(index == active ? 1 : 0.35))
+                                .font(.system(size: 17, weight: .bold, design: .rounded))
+                                .foregroundStyle(index == active ? UtilityStyle.peach : Color.white.opacity(0.56))
                                 .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: index == active)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)

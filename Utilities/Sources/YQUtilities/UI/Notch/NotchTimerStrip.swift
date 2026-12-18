@@ -49,7 +49,7 @@ struct NotchTimerStrip: View {
                         } else {
                             Image(systemName: timer.session.completed ? "checkmark.circle"
                                   : timer.session.isPaused ? "pause.circle" : timer.session.countsUp ? "stopwatch" : "timer")
-                                .font(.system(size: iconSize, weight: .medium))
+                                .font(.system(size: iconSize, weight: .medium, design: .rounded))
                                 .foregroundStyle(.orange)
                         }
                     }
@@ -72,7 +72,7 @@ struct NotchTimerStrip: View {
         .frame(height: geometry.compactActivityContentHeight)
         .padding(.horizontal, geometry.compactActivityHorizontalPadding)
         .padding(.top, geometry.compactActivityTopPadding)
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .accessibilityHint(FeatureStrings.notch(l10n.language).open)
     }
 
@@ -84,7 +84,7 @@ struct NotchTimerStrip: View {
             Group {
                 if geometry.compactActivityWingWidth >= 42 {
                     Text(text)
-                        .font(.system(size: textSize, weight: .medium)).monospacedDigit()
+                        .font(.system(size: textSize, weight: .medium, design: .rounded)).monospacedDigit()
                         .foregroundStyle(.orange)
                         .lineLimit(1).minimumScaleFactor(0.65)
                         .modifier(NotchRollingDigits(value: text, countsDown: !timer.session.countsUp, everySecond: false))
@@ -147,7 +147,7 @@ struct NotchCompanionMark: View {
             if geometry.compactActivityWingWidth >= 80,
                let fraction = downloads.items.first(where: { $0.active && !$0.completed })?.fraction {
                 Text(fraction, format: .percent.precision(.fractionLength(0)))
-                    .font(.system(size: 10, weight: .medium)).monospacedDigit()
+                    .font(.system(size: 10, weight: .medium, design: .rounded)).monospacedDigit()
             }
         }
         .lineLimit(1)

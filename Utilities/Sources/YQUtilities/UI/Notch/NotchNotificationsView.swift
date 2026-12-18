@@ -106,7 +106,7 @@ private struct NotchNotificationRow: View {
             }
             .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
             .frame(height: 22)
-            Text(item.content.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+            Text(item.content.title).font(.system(size: 13, weight: .semibold, design: .rounded)).lineLimit(2)
             if !item.content.subtitle.isEmpty { Text(item.content.subtitle).font(.system(size: 12)).lineLimit(1) }
             if !item.content.body.isEmpty {
                 Text(item.content.body).font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
@@ -143,14 +143,14 @@ struct NotchNotificationPreviewView: View {
             HStack(spacing: 8) {
                 NotchNotificationAppIcon(app: content.app, size: NotchNotificationPreviewLayout.iconSize)
                 Text(content.app.isEmpty ? text.title : content.app)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white.opacity(0.7))
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 if let item {
                     Text(item.received, format: .dateTime.hour().minute())
                         .font(.system(size: 11)).monospacedDigit()
-                        .foregroundStyle(.white.opacity(0.45))
+                        .foregroundStyle(.white.opacity(0.62))
                 }
                 NotchIconButton(symbol: "xmark", title: text.dismiss) { service.dismissNotification(notice) }
             }
@@ -184,9 +184,9 @@ struct NotchNotificationPreviewView: View {
                 if notifications.items.count > 1 {
                     Button { service.open(.notifications) } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "tray.full").font(.system(size: 11, weight: .medium))
+                            Image(systemName: "tray.full").font(.system(size: 11, weight: .medium, design: .rounded))
                             Text(notifications.items.count, format: .number)
-                                .font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                                .font(.system(size: 11, weight: .semibold, design: .rounded)).monospacedDigit()
                         }
                         .foregroundStyle(.white.opacity(0.8))
                         .padding(.horizontal, 10)

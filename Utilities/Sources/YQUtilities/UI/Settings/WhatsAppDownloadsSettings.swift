@@ -45,7 +45,7 @@ struct WhatsAppDownloadsSettings: View {
     }
 
     var body: some View {
-        Form {
+        OrbitPreferences {
             introductionSection
             automationSection
             typesSection
@@ -54,7 +54,6 @@ struct WhatsAppDownloadsSettings: View {
             activitySection
             privacySection
         }
-        .formStyle(.grouped)
         .onAppear {
             manager.setReviewVisible(true)
             retentionDays = WhatsAppDownloadSupport.sanitizedRetentionDays(retentionDays)
@@ -97,7 +96,7 @@ struct WhatsAppDownloadsSettings: View {
     }
 
     private var introductionSection: some View {
-        Section {
+        OrbitGroup {
             Toggle(text.title, isOn: $enabled)
             Text(organizerEnabled ? organizerText.privacyNote : text.intro)
                 .font(.callout)
@@ -147,7 +146,7 @@ struct WhatsAppDownloadsSettings: View {
     }
 
     private var automationSection: some View {
-        Section {
+        OrbitGroup {
             Toggle(text.automatic, isOn: automaticBinding)
             Text(text.automaticCaption)
                 .font(.caption)
@@ -199,7 +198,7 @@ struct WhatsAppDownloadsSettings: View {
     }
 
     private var typesSection: some View {
-        Section(text.fileTypes) {
+        OrbitGroup(text.fileTypes) {
             Toggle(text.allTypes, isOn: allCategoriesBinding)
                 .toggleStyle(.checkbox)
             categoryPair(.image, .video)
@@ -209,7 +208,7 @@ struct WhatsAppDownloadsSettings: View {
     }
 
     private var organizerSection: some View {
-        Section {
+        OrbitGroup {
             HStack(spacing: 8) {
                 Text(organizerText.title)
                     .font(.headline)
@@ -467,7 +466,7 @@ struct WhatsAppDownloadsSettings: View {
 
     @ViewBuilder
     private var manualSection: some View {
-        Section {
+        OrbitGroup {
             Text(text.manualIntro)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -569,7 +568,7 @@ struct WhatsAppDownloadsSettings: View {
             .disabled(candidate.excluded)
             Image(systemName: categoryIcon(candidate.category))
                 .frame(width: 18)
-                .foregroundStyle(candidate.excluded ? Color.secondary : Color.accentColor)
+                .foregroundStyle(candidate.excluded ? Color.secondary : UtilityStyle.accent)
             VStack(alignment: .leading, spacing: 2) {
                 Text(candidate.name)
                     .font(.system(size: 12))
@@ -620,7 +619,7 @@ struct WhatsAppDownloadsSettings: View {
     }
 
     private var activitySection: some View {
-        Section(text.activity) {
+        OrbitGroup(text.activity) {
             if lastCleanup > 0 {
                 Text(String(format: text.lastRunFormat,
                             Self.activityDate.string(from: Date(timeIntervalSince1970: lastCleanup)),
@@ -640,7 +639,7 @@ struct WhatsAppDownloadsSettings: View {
     }
 
     private var privacySection: some View {
-        Section {
+        OrbitGroup {
             Label(organizerEnabled ? organizerText.privacyNote : text.localNote,
                   systemImage: "hand.raised.fill")
                 .font(.caption)

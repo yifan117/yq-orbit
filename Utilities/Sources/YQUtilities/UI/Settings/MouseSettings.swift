@@ -61,7 +61,7 @@ struct MouseSettings: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(l10n.s.tabMouse).font(.title2.bold())
+                    OrbitHeading(title: l10n.s.tabMouse, symbol: "computermouse")
                     Text(FeatureStrings.settingsPages(l10n.language).mouseDescription)
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -171,7 +171,7 @@ struct MouseSettings: View {
                     } label: {
                         HStack(spacing: 10) {
                             Circle()
-                                .fill(on ? Color.accentColor : Color.secondary.opacity(0.35))
+                                .fill(on ? UtilityStyle.accent : Color.secondary.opacity(0.35))
                                 .frame(width: 8, height: 8)
                             Text(feature.hubTitle(l10n.s, hub: hub))
                                 .font(.callout)
@@ -186,7 +186,7 @@ struct MouseSettings: View {
                         .padding(.horizontal, 8)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                 }
             }
         }
@@ -281,19 +281,19 @@ struct MouseSettings: View {
                             Text(name)
                                 .font(.system(size: 11, weight: .medium))
                         }
-                        .foregroundStyle(selected ? Color.accentColor : .primary)
+                        .foregroundStyle(selected ? UtilityStyle.accent : .primary)
                         .padding(.horizontal, 10)
                         .frame(height: 28)
-                        .background(selected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.06),
+                        .background(selected ? UtilityStyle.accent.opacity(0.12) : Color.primary.opacity(0.06),
                                     in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .overlay {
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(selected ? Color.accentColor.opacity(0.7) : Color.primary.opacity(0.14),
+                                .strokeBorder(selected ? UtilityStyle.accent.opacity(0.7) : Color.primary.opacity(0.14),
                                               lineWidth: 1)
                         }
                         .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                     .accessibilityLabel(name)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
@@ -606,18 +606,18 @@ struct MouseSettings: View {
         } label: {
             Label(title, systemImage: symbol)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(selected ? Color.accentColor : .primary)
+                .foregroundStyle(selected ? UtilityStyle.accent : .primary)
                 .padding(.horizontal, 10)
                 .frame(height: 28)
-                .background(selected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06),
+                .background(selected ? UtilityStyle.accent.opacity(0.12) : Color.secondary.opacity(0.06),
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(selected ? Color.accentColor.opacity(0.7) : .clear, lineWidth: 1)
+                        .strokeBorder(selected ? UtilityStyle.accent.opacity(0.7) : .clear, lineWidth: 1)
                 }
                 .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 

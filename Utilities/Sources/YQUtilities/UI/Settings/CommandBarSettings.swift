@@ -75,8 +75,8 @@ struct CommandBarSettings: View {
     }
 
     var body: some View {
-        Form {
-            Section {
+        OrbitPreferences {
+            OrbitGroup {
                 // One choice, open it or recenter it, so one row. Neither
                 // carries an icon: a ⌘ glyph in front of "Open the bar now"
                 // reads as the shortcut that opens it, which it is not.
@@ -230,7 +230,7 @@ struct CommandBarSettings: View {
                 Text(text.pageTitle)
             }
 
-            Section {
+            OrbitGroup {
                 Button {
                     showsAppShortcuts = true
                 } label: {
@@ -241,7 +241,7 @@ struct CommandBarSettings: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section {
+            OrbitGroup {
                 ForEach(CommandBarSource.allCases) { source in
                     Toggle(isOn: binding(for: source)) {
                         Label(title(for: source), systemImage: source.symbolName)
@@ -256,7 +256,7 @@ struct CommandBarSettings: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section {
+            OrbitGroup {
                 Text(text.filesCaption)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -269,7 +269,7 @@ struct CommandBarSettings: View {
                     HStack(spacing: 8) {
                         Image(systemName: "folder")
                             .font(.system(size: 11))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(UtilityStyle.accent)
                             .frame(width: 16)
                         Text(scope)
                             .font(.system(size: 12))
@@ -326,7 +326,7 @@ struct CommandBarSettings: View {
                 Text(text.filesTitle)
             }
 
-            Section {
+            OrbitGroup {
                 if links.isEmpty {
                     Text(text.linksEmpty)
                         .font(.caption)
@@ -336,7 +336,7 @@ struct CommandBarSettings: View {
                     HStack(spacing: 8) {
                         Image(systemName: link.kind.symbolName)
                             .font(.system(size: 11))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(UtilityStyle.accent)
                             .frame(width: 16)
                         Text(link.name)
                             .font(.system(size: 12, weight: .semibold, design: .rounded))
@@ -363,7 +363,7 @@ struct CommandBarSettings: View {
                 Text(text.linksTitle)
             }
 
-            Section {
+            OrbitGroup {
                 if boundRows.isEmpty {
                     Text(text.rowShortcutsEmpty)
                         .font(.caption)
@@ -373,7 +373,7 @@ struct CommandBarSettings: View {
                     HStack {
                         Text(entry.alias)
                             .font(.system(size: 11, weight: .semibold, design: .rounded))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(UtilityStyle.accent)
                         Text(entry.title)
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
@@ -395,7 +395,7 @@ struct CommandBarSettings: View {
                 Text(text.rowShortcutsTitle)
             }
 
-            Section {
+            OrbitGroup {
                 if named.isEmpty {
                     Text(text.namedEmpty)
                         .font(.caption)
@@ -405,7 +405,7 @@ struct CommandBarSettings: View {
                     HStack {
                         Text(entry.alias)
                             .font(.system(size: 12, weight: .semibold, design: .rounded))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(UtilityStyle.accent)
                         Text(entry.title)
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
@@ -420,7 +420,7 @@ struct CommandBarSettings: View {
                 Text(text.namedTitle)
             }
 
-            Section {
+            OrbitGroup {
                 if pinned.isEmpty {
                     Text(text.pinnedEmpty)
                         .font(.caption)
@@ -441,7 +441,7 @@ struct CommandBarSettings: View {
                 Text(text.pinnedTitle)
             }
 
-            Section {
+            OrbitGroup {
                 if hidden.isEmpty {
                     Text(text.hiddenEmpty)
                         .font(.caption)
@@ -465,7 +465,6 @@ struct CommandBarSettings: View {
                 Text(text.hiddenTitle)
             }
         }
-        .formStyle(.grouped)
         .observesSecureInput()
         .sheet(isPresented: $showsAppShortcuts) {
             CommandBarAppShortcutsView()
@@ -723,7 +722,7 @@ private struct CommandBarLinkEditor: View {
                                 .padding(.vertical, 4)
                                 .background(Capsule().fill(Color.primary.opacity(0.06)))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(OrbitPress())
                             .help(meaning(of: placeholder))
                         }
                     }

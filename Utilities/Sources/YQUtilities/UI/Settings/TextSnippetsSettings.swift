@@ -26,8 +26,8 @@ struct TextSnippetsSettings: View {
     }
 
     var body: some View {
-        Form {
-            Section {
+        OrbitPreferences {
+            OrbitGroup {
                 Toggle(text.enable, isOn: $enabled)
                     .onChange(of: enabled) { _, _ in
                         TextSnippetService.shared.syncWithPreferences()
@@ -70,7 +70,7 @@ struct TextSnippetsSettings: View {
                 }
             }
 
-            Section {
+            OrbitGroup {
                 Toggle(text.libraryToggle, isOn: $libraryEnabled)
                     .onChange(of: libraryEnabled) { _, _ in
                         SnippetLibraryService.shared.syncWithPreferences()
@@ -98,10 +98,10 @@ struct TextSnippetsSettings: View {
             // answers to both, so it sits under both rather than inside the
             // section for one of them.
             if enabled || libraryEnabled, secureInput.holder != .off {
-                Section { SecureInputRow() }
+                OrbitGroup { SecureInputRow() }
             }
 
-            Section {
+            OrbitGroup {
                 if snippets.isEmpty {
                     Text(text.emptyList)
                         .font(.caption)
@@ -130,7 +130,6 @@ struct TextSnippetsSettings: View {
                 .foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
         .observesSecureInput(isActive: enabled || libraryEnabled)
         .sheet(isPresented: $creating) {
             SnippetEditor(text: text,
@@ -213,7 +212,7 @@ private struct SnippetRow: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             Spacer(minLength: 8)
             Text(modeLabel)
                 .font(.caption2)

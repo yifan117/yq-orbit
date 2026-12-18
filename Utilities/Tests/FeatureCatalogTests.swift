@@ -597,8 +597,8 @@ enum FeatureCatalogTests {
         let runtimeSource = (try? String(contentsOfFile: "Sources/YQUtilities/App/FeatureRuntime.swift",
                                          encoding: .utf8)) ?? ""
         suite.expect(runtimeSource.contains(
-            "setAvailable(AppFeature.allCases, available, enablingFirstInstalls: false)"),
-               "install all makes features available without switching on their behavior")
+            "setAvailable(AppFeature.selectable, available, enablingFirstInstalls: false)"),
+               "install all only adds selectable tools and leaves their behaviour off")
         suite.expect(runtimeSource.contains(
             ".scrollZoom: { ScrollInverter.shared.syncWithPreferences() }"),
                "installing, relaunching, or removing Zoom re-syncs the shared scroll tap")
@@ -673,8 +673,8 @@ enum FeatureCatalogTests {
                     ?? (AppFeature.availabilityDefaults[feature.availabilityKey] as? Bool ?? false)
             }
             suite.expect(watchDefaults.object(forKey: AppFeature.notchWatch.availabilityKey) as? Bool == false
-                    && !FeatureVisibilitySupport.isPageVisible(.notch, isAvailable: isAvailable),
-                   "a setup that left the island out keeps Watch and the Dynamic Island page out after updating")
+                    && FeatureVisibilitySupport.isPageVisible(.notch, isAvailable: isAvailable),
+                   "Orbit settings remain visible without installing any companion island modules")
             watchDefaults.set(true, forKey: AppFeature.notchWatch.availabilityKey)
             Defaults.migrateNotchWatchAvailability(in: watchDefaults)
             suite.expect(watchDefaults.object(forKey: AppFeature.notchWatch.availabilityKey) as? Bool == true,
@@ -759,9 +759,9 @@ enum FeatureCatalogTests {
         let onboardingViewSource = (try? String(
             contentsOfFile: "Sources/YQUtilities/UI/Onboarding/OnboardingView.swift",
             encoding: .utf8)) ?? ""
-        suite.expect(onboardingViewSource.contains("let features = Set(AppFeature.allCases.filter(\\.isAvailable))")
+        suite.expect(onboardingViewSource.contains("let features = Set(AppFeature.selectable.filter(\\.isAvailable))")
                 && onboardingViewSource.contains("_selectedFeatures = State(initialValue: features)"),
-               "the first setup screen starts with the prepared features, including the settings file's selections")
+               "first setup respects imported selections among available companion tools")
         let additionalPermissionsAlignment =
             #"DisclosureGroup\(isExpanded: \$showingOtherPermissions\) \{\s+"#
             + #"VStack\(alignment: \.leading, spacing: 14\)"#
@@ -2494,10 +2494,10 @@ enum FeatureCatalogTests {
         companionRouter.request(AppFeature.notchMascot.settingsDestination)
         suite.expect(companionRouter.page == .notch && companionRouter.notchCompanion
                      && pageVisible(companionRouter.page, available: [.notchMascot]),
-                     "the companion's settings remain reachable when it alone is installed, including the install-island prompt")
+                     "legacy mascot links resolve to Orbit controls")
         suite.expect(pageVisible(companionRouter.page, available: [.notch, .notchMascot])
-                     && !pageVisible(companionRouter.page, available: []),
-                     "the companion shares the installed island's page without exposing it when every extension is uninstalled")
+                     && pageVisible(companionRouter.page, available: []),
+                     "the Orbit page stays visible with no companion features selected")
         var settingsRequestCount = 0
         var settingsRequestsPublishedReady = true
         let settingsRequestObservation = settingsRouter.$requestID

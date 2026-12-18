@@ -38,6 +38,7 @@ struct NotchCaptureControlsView: View {
         }
         .padding(.top, layout.headerTop)
         .foregroundStyle(.white)
+        .tint(UtilityStyle.peach)
         .onChange(of: focusedControl) {
             options.hasFocusedControl = focusedControl != nil
             service.scheduleCaptureControlsCollapse()
@@ -71,6 +72,7 @@ struct NotchCaptureControlsView: View {
     private var title: some View {
         Text(FeatureStrings.screenshot(l10n.language).screenCaptureTitle)
             .font(Font(NotchCaptureControlsLayout.titleFont as CTFont))
+            .foregroundStyle(UtilityStyle.peach)
             .lineLimit(1)
     }
 

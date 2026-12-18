@@ -61,7 +61,7 @@ struct ScreenshotCaptureSettings: View {
 
     var body: some View {
         Group {
-            Section {
+            OrbitGroup {
                 Button {
                     ScreenCaptureService.shared.capture(initial: tool)
                 } label: {
@@ -131,7 +131,7 @@ struct ScreenshotCaptureSettings: View {
             }
             .settingsFormSectionAnchor(tool == .scrolling ? .screenshotScrolling : .screenshot)
 
-            Section {
+            OrbitGroup {
                 if tool != .scrolling {
                     Toggle(strings.freezeToggle, isOn: $freeze)
                     Text(strings.freezeCaption)
@@ -191,7 +191,7 @@ struct ScreenshotCaptureSettings: View {
                 }
             }
 
-            Section {
+            OrbitGroup {
                 Toggle(strings.autoCopyToggle, isOn: autoCopyBinding)
                 Text(strings.autoCopyCaption)
                     .font(.caption)
@@ -214,7 +214,7 @@ struct ScreenshotCaptureSettings: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section {
+            OrbitGroup {
                 ScreenshotToolOrderControls(orderRaw: $toolOrderRaw,
                                             shortcutsEnabled: $toolShortcutsEnabled,
                                             showsTitle: false)
@@ -222,7 +222,7 @@ struct ScreenshotCaptureSettings: View {
                 Text(strings.toolShortcutsTitle)
             }
 
-            Section {
+            OrbitGroup {
                 Toggle(strings.shareEnabledToggle, isOn: $sharingEnabled)
                     .disabled(AppInfo.managedByOrbit)
                 if AppInfo.managedByOrbit {
@@ -271,7 +271,7 @@ struct ScreenshotCaptureSettings: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                 }
             } header: {
                 Text(strings.shareSectionTitle)

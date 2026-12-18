@@ -58,6 +58,8 @@ private struct FilterControl: NSViewRepresentable {
             let control = NSSegmentedControl(labels: labels, trackingMode: .selectOne, target: nil, action: nil)
             control.controlSize = .small
             control.segmentDistribution = .fit
+            control.selectedSegmentBezelColor = NSColor(UtilityStyle.peach)
+            control.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
             return control
         }
 

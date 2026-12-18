@@ -40,15 +40,15 @@ struct ShortcutsSettings: View {
     }
 
     var body: some View {
-        Form {
-            Section {
+        OrbitPreferences {
+            OrbitGroup {
                 Text(l10n.s.shortcutsPageCaption)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             ForEach(visibleGroups, id: \.self) { group in
-                Section(groupTitle(group)) {
+                OrbitGroup(groupTitle(group)) {
                     ForEach(featuresWithShortcuts(in: group), id: \.self) { feature in
                         if feature == .screenshot {
                             captureGroupRows
@@ -60,7 +60,7 @@ struct ShortcutsSettings: View {
             }
 
             if AppFeature.commandBar.isAvailable {
-                Section {
+                OrbitGroup {
                     Button {
                         showsAppShortcuts = true
                     } label: {
@@ -73,7 +73,6 @@ struct ShortcutsSettings: View {
                 }
             }
         }
-        .formStyle(.grouped)
         .onAppear { revealKeyboardBrightnessShortcuts() }
         .onChange(of: router.requestID) { _, _ in revealKeyboardBrightnessShortcuts() }
         .sheet(isPresented: $showsAppShortcuts) {
@@ -208,12 +207,7 @@ struct ShortcutsSettings: View {
                 statusIsActive: isActive
             )
             Spacer()
-            Text("\(count)")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(Color.primary.opacity(0.06)))
+            OrbitCount(value: count)
         }
     }
 
@@ -427,7 +421,7 @@ private struct CentralWindowLayoutShortcutRow: View {
                                 .symbolRenderingMode(.hierarchical)
                                 .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitPress())
                         .disabled(shortcut == nil)
                         .help(l10n.s.shortcutClear)
                         .accessibilityLabel(l10n.s.shortcutClear)
@@ -439,6 +433,7 @@ private struct CentralWindowLayoutShortcutRow: View {
                             SystemShortcutTakeover.setTakeOver(action.shortcutKey, false)
                             WindowLayoutService.shared.syncWithPreferences()
                         }
+                        .fixedSize()
                         .disabled(shortcut == action.defaultShortcut)
                     }
                     if let alternative = superKeyAlternative {

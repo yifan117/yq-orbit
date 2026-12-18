@@ -6,7 +6,7 @@ Orbit can open the optional Orbit Utilities feature chooser from Tools. The comp
 
 The companion includes window and Dock tools, mouse and keyboard controls, app management, extended audio controls, capture/editing tools, display controls and monitoring. Availability depends on your Mac, connected hardware, optional permissions and player/provider support. Hosted capture links are not available in this candidate.
 
-Only one island is shown at a time when you enable the companion's alternative island. Orbit returns when that island is disabled or the companion quits. The companion receives updates with Orbit; it does not install releases from another project.
+This historical build allowed a second panel to replace Orbit while the companion was active. Current builds use [Orbit’s own controls](../Utilities/README.md#customise-orbit). The companion receives updates with Orbit; it does not install releases from another project.
 
 This candidate has not been released to the public update feed. See [capability parity and validation](capability-parity.md) for the complete source comparison and remaining field checks.
 

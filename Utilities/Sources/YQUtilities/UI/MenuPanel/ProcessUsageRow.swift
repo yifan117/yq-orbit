@@ -38,7 +38,7 @@ struct ProcessUsageRow: View {
                 } label: {
                     content
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
             } else {
                 content
             }
@@ -56,9 +56,10 @@ struct ProcessUsageRow: View {
                 .truncationMode(.middle)
             Spacer(minLength: 0)
             Text(value)
-                .font(.system(size: 10.5, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(UtilityStyle.accent)
+                .padding(.horizontal, 6)
+                .background(UtilityStyle.peach.opacity(0.10), in: Capsule())
         }
         .contentShape(Rectangle())
         .padding(.leading, leadingPadding)

@@ -12,7 +12,7 @@ struct NotchQueueView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(text.queue).font(.callout.weight(.semibold))
+                OrbitHeading(title: text.queue, symbol: "music.note.list", compact: true)
                 Spacer()
                 if service.queueLoading || service.queueActionPending { ProgressView().controlSize(.mini) }
                 Button { service.refreshQueue() } label: { Image(systemName: "arrow.clockwise") }

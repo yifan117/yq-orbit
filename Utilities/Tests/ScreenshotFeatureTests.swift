@@ -3997,15 +3997,22 @@ enum ScreenshotFeatureTests {
         let scratchpadViewSource = (try? String(
             contentsOfFile: "Sources/YQUtilities/UI/Scratchpad/ScratchpadView.swift",
             encoding: .utf8)) ?? ""
-        let scratchpadHitTargetContracts = [
-            "Image(systemName: \"plus\")\n                    .font(.system(size: 12, weight: .semibold))\n                    .frame(width: 22, height: 22)\n                    .contentShape(Rectangle())",
-            "Image(systemName: \"ellipsis\")\n                    .font(.system(size: 12, weight: .semibold))\n                    .frame(width: 22, height: 22)\n                    .contentShape(Rectangle())",
-            ".fill(selected ? Color.accentColor.opacity(0.16) : Color.clear)\n                }\n                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))",
-            "Image(systemName: service.isPinned ? \"pin.fill\" : \"pin\")\n                    .font(.system(size: 12, weight: .semibold))\n                    .frame(width: 22, height: 22)\n                    .contentShape(Rectangle())",
-            "Image(systemName: \"xmark.circle.fill\")\n                    .font(.system(size: 14))\n                    .foregroundStyle(.secondary)\n                    .frame(width: 22, height: 22)\n                    .contentShape(Rectangle())",
+        // Test the interactive area independently of the symbol's font and tint.
+        let scratchpadControls = [
+            #"Image(systemName: "plus")"#,
+            #"Image(systemName: "ellipsis")"#,
+            #"Image(systemName: service.isPinned ? "pin.fill" : "pin")"#,
+            #"Image(systemName: "xmark.circle.fill")"#,
         ]
-        suite.expect(scratchpadHitTargetContracts.allSatisfy { scratchpadViewSource.contains($0) },
-               "the scratchpad tab bar and header controls keep their full padded hit targets")
+        for control in scratchpadControls {
+            let label = scratchpadViewSource.range(of: control).map {
+                scratchpadViewSource[$0.upperBound...].prefix { $0 != "}" }
+            }
+            suite.expect(label?.contains(".frame(width: 22, height: 22)\n                    .contentShape(Rectangle())") == true,
+                         "the scratchpad keeps the full padded hit target for \(control)")
+        }
+        suite.expect(scratchpadViewSource.contains(".fill(selected ? UtilityStyle.accent.opacity(0.16) : Color.clear)\n                }\n                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))"),
+                     "the scratchpad tab keeps its full rounded hit target")
         // The island's toggle runs in NotchCompactTests; the floating pad hands
         // its checkboxes to the same service method, which edits through the
         // registered text view.

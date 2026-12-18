@@ -46,12 +46,27 @@ struct AppUpdatesListView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 8 : 12) {
             summaryRow
+                .padding(compact ? 8 : 12)
+                .background(OrbitSurface(depth: .panel, radius: 13))
             if updates.items.isEmpty {
                 emptyState
             } else {
-                if updates.selectableCount > 0 { selectionBar }
                 list
-                if updates.selectableCount > 0 { updateButton }
+                if updates.selectableCount > 0 {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            selectionBar.fixedSize()
+                            Spacer(minLength: 0)
+                            updateButton.fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            selectionBar
+                            updateButton
+                        }
+                    }
+                    .padding(compact ? 7 : 10)
+                    .orbitPane()
+                }
             }
             rulesSection
             if coverageIncomplete {
@@ -78,12 +93,18 @@ struct AppUpdatesListView: View {
     // MARK: - Header
 
     private var summaryRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.app")
+                .font(.system(size: compact ? 13 : 16, weight: .medium))
+                .foregroundStyle(UtilityStyle.accent)
+                .frame(width: compact ? 24 : 30, height: compact ? 24 : 30)
+                .background(UtilityStyle.peach.opacity(0.16), in: Circle())
+                .accessibilityHidden(true)
             // No title here: both hosts already name the tool right above,
             // and repeating it made the card read like a second window.
             Text(lastCheckLine)
-                .font(.system(size: compact ? 10.5 : 12))
-                .foregroundStyle(.secondary)
+                .font(.system(size: compact ? 11 : 13, weight: .medium, design: .rounded))
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button {
                 updates.check()
@@ -101,6 +122,7 @@ struct AppUpdatesListView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .fixedSize()
             .disabled(isBusy)
         }
     }
@@ -273,14 +295,18 @@ struct AppUpdatesListView: View {
 
     private var selectionBar: some View {
         HStack(spacing: 8) {
+            Text("\(updates.selectedCount) / \(updates.selectableCount)")
+                .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .fixedSize()
             Button(text.selectAll) { updates.selectAll() }
                 .disabled(updates.selectedCount == updates.selectableCount)
             Button(text.clearSelection) { updates.selectNone() }
                 .disabled(updates.selectedCount == 0)
-            Spacer(minLength: 0)
         }
-        .buttonStyle(.link)
-        .font(.system(size: compact ? 10 : 11))
+        .buttonStyle(OrbitPress())
+        .foregroundStyle(UtilityStyle.accent)
+        .font(.system(size: compact ? 10 : 11, weight: .medium))
     }
 
     @ViewBuilder
@@ -321,6 +347,7 @@ struct AppUpdatesListView: View {
                 }
                 .labelsHidden()
                 .toggleStyle(.checkbox)
+                .tint(UtilityStyle.accent)
                 .accessibilityLabel(item.name)
             } else {
                 Color.clear
@@ -339,11 +366,11 @@ struct AppUpdatesListView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Text(sourceBadge(for: item))
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(UtilityStyle.accent)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                        .background(Capsule().fill(UtilityStyle.accent.opacity(0.12)))
                 }
                 Text(item.versionSummary)
                     .font(.system(size: compact ? 9.5 : 10.5))
@@ -382,13 +409,11 @@ struct AppUpdatesListView: View {
                 .accessibilityLabel("\(moreOptions): \(item.name)")
             }
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 5)
+        .padding(.horizontal, compact ? 8 : 12)
+        .padding(.vertical, compact ? 5 : 9)
         .frame(height: compact ? Self.compactRowHeight : nil)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(0.035))
-        )
+        .orbitSelection(item.isSelectable && updates.selection.contains(item.id))
+        .orbitPane(radius: 10)
         .contextMenu { ruleActions(for: item) }
     }
 
@@ -448,11 +473,9 @@ struct AppUpdatesListView: View {
                     .frame(maxWidth: compact ? .infinity : nil)
             }
             .buttonStyle(.borderedProminent)
+            .tint(UtilityStyle.accent)
             .controlSize(compact ? .small : .regular)
             .disabled(updates.selectedCount == 0 || isBusy)
-            if !compact {
-                Spacer(minLength: 0)
-            }
         }
     }
 }

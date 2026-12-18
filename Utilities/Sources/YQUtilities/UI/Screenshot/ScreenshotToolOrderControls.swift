@@ -30,8 +30,7 @@ struct ScreenshotToolOrderControls: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if showsTitle {
-                Text(strings.toolShortcutsTitle)
-                    .font(.headline)
+                OrbitHeading(title: strings.toolShortcutsTitle, symbol: "keyboard", compact: true)
             }
 
             Toggle(strings.toolShortcutsToggle, isOn: $shortcutsEnabled)
@@ -44,7 +43,7 @@ struct ScreenshotToolOrderControls: View {
                 ForEach(orderedTools, id: \.self) { tool in
                     toolRow(tool)
                     if tool != orderedTools.last {
-                        Divider().padding(.leading, 28)
+                        Divider().padding(.leading, 34).opacity(0.5)
                     }
                 }
             }
@@ -92,13 +91,13 @@ struct ScreenshotToolOrderControls: View {
                         errorText = nil
                     } label: {
                         Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
                             .foregroundStyle(.secondary)
                             .frame(width: 20, height: 22)
                             .background(Color.primary.opacity(0.045),
                                         in: RoundedRectangle(cornerRadius: 6))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                     .help(l10n.s.shortcutReset)
                     .accessibilityLabel(tool.screenshotTitle(strings) + ": " + l10n.s.shortcutReset)
                 } else {

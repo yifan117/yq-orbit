@@ -53,6 +53,15 @@ struct ScrollingTitle: View {
         }
         .font(.system(size: Self.size, weight: weight))
         .frame(width: width, alignment: alignment)
+        .mask {
+            if shouldScroll {
+                LinearGradient(stops: [.init(color: .clear, location: 0),
+                                       .init(color: .black, location: 0.05),
+                                       .init(color: .black, location: 0.95),
+                                       .init(color: .clear, location: 1)],
+                               startPoint: .leading, endPoint: .trailing)
+            } else { Rectangle() }
+        }
     }
 
     /// Two copies a gap apart, slid left and wrapped, so the name reads

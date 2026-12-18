@@ -23,7 +23,7 @@ struct FinderNewFileSettings: View {
     }
 
     var body: some View {
-        Section {
+        OrbitGroup {
             Toggle(strings.enable, isOn: $enabled)
                 .onChange(of: enabled) { _, _ in FinderNewFileService.syncWithPreferences() }
             Text(strings.description)
@@ -91,13 +91,13 @@ struct FinderNewFileSettings: View {
             Spacer()
             if item.canDelete {
                 Button { remove(item) } label: { Image(systemName: "trash") }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                     .help(l10n.s.actionRemove)
                     .accessibilityLabel(l10n.s.actionRemove + ": " + item.displayName(strings))
                     .frame(width: 18)
             }
             Button { editing = item } label: { Image(systemName: "pencil") }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .help(l10n.s.menuEdit)
                 .accessibilityLabel(l10n.s.menuEdit + ": " + item.displayName(strings))
                 .frame(width: 18)
@@ -196,7 +196,7 @@ private struct FinderNewFileToolbarGuide: View {
             Divider().frame(height: 16)
             Label(strings.title, systemImage: "doc.badge.plus")
                 .fontWeight(.semibold)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(UtilityStyle.accent)
             Image(systemName: "chevron.right.2")
         }
         .font(.callout)

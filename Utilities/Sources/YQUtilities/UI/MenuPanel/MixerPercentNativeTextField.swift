@@ -11,7 +11,10 @@ final class MixerPercentNativeTextField: NSTextField {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { didAttachToWindow?() }
+        if window != nil {
+            font = .monospacedDigitSystemFont(ofSize: font?.pointSize ?? 12, weight: .semibold)
+            didAttachToWindow?()
+        }
     }
 
     @discardableResult

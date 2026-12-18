@@ -15,8 +15,10 @@ struct ClipboardClearRecentConfirmation: ViewModifier {
                       isPresented: Binding(get: { entryIDs != nil }, set: { if !$0 { entryIDs = nil } }),
                       presenting: entryIDs) { ids in
             Button(text.cancel, role: .cancel) {}
-            Button(text.clearRecent, role: .destructive) {
+            Button(role: .destructive) {
                 ClipboardHistoryService.shared.clearRecent(ids)
+            } label: {
+                Label(text.clearRecent, systemImage: "trash")
             }
         } message: { _ in
             Text(text.clearRecentConfirmMessage)

@@ -68,9 +68,14 @@ struct AppPickerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 9 : 12) {
             header
-            TextField(l10n.s.uninstallerPickerSearch, text: $query)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: compact ? 11 : 13))
+            HStack {
+                Image(systemName: "magnifyingglass").foregroundStyle(UtilityStyle.accent).accessibilityHidden(true)
+                TextField(l10n.s.uninstallerPickerSearch, text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: compact ? 11 : 13))
+            }
+            .padding(.horizontal, 10).padding(.vertical, compact ? 5 : 8)
+            .orbitPane()
             if showsUsage {
                 Picker("", selection: $sortOrder) {
                     Text(l10n.s.uninstallerSortName).tag(AppListSort.name)
@@ -165,7 +170,7 @@ struct AppPickerView: View {
                         } label: {
                             AppPickerRow(app: app, compact: compact, showsUsage: showsUsage)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitPress())
                         .help(lastUsedHelp(for: app))
                     }
                 }

@@ -276,7 +276,7 @@ struct RecorderZoomLane: NSViewRepresentable {
 
             let accent: NSColor
             switch kind {
-            case .zoom: accent = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? .systemBlue
+            case .zoom: accent = NSColor(UtilityStyle.peach)
             case .text: accent = .systemPurple
             case .image: accent = .systemOrange
             case .blur: accent = .systemTeal
@@ -341,7 +341,8 @@ struct RecorderZoomLane: NSViewRepresentable {
             let bar = CGRect(x: x, y: frame.midY - frame.height * 0.18,
                              width: 2, height: frame.height * 0.36)
             context.setFillColor(accent.withAlphaComponent(0.9).cgColor)
-            context.fill(bar)
+            context.addPath(CGPath(roundedRect: bar, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil))
+            context.fillPath()
         }
 
         private func drawLabel(_ segment: Item, in frame: CGRect) {

@@ -74,13 +74,30 @@ private struct HomebrewOperationStatusView: View {
             if status.result == .needsTerminal {
                 terminalFallback
             }
-            if !archived && !log.isEmpty {
-                detailsToggle
+            HStack {
+                if !archived && !log.isEmpty {
+                    detailsToggle
+                }
+                Spacer(minLength: 0)
+                if status.isActive {
+                    Button(l10n.s.homebrewCancelOperation) {
+                        onCancel()
+                    }
+                    .controlSize(.mini)
+                } else {
+                    Button(l10n.s.homebrewClearLog) {
+                        onClear()
+                    }
+                    .controlSize(.mini)
+                }
             }
             if (archived || showDetails) && !log.isEmpty {
                 technicalLog
             }
         }
+        .padding(compact ? 9 : 14)
+        .orbitPane()
+        .tint(UtilityStyle.accent)
         .onChange(of: status.result, initial: true) { _, result in
             if result == .failed || result == .needsTerminal { showDetails = true }
         }
@@ -88,24 +105,17 @@ private struct HomebrewOperationStatusView: View {
 
     private var header: some View {
         HStack(alignment: .top, spacing: 8) {
-            ZStack {
-                Circle()
-                    .fill(iconColor.opacity(0.14))
-                Image(systemName: iconName)
-                    .font(.system(size: compact ? 10 : 12, weight: .semibold))
-                    .foregroundStyle(iconColor)
-            }
-            .frame(width: compact ? 22 : 28, height: compact ? 22 : 28)
-
-            VStack(alignment: .leading, spacing: 2) {
+            Image(systemName: iconName)
+                .foregroundStyle(iconColor)
+                .frame(width: 28, height: 28)
+                .background(iconColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 4) {
                 Text(title)
-                    .font(.system(size: compact ? 11.5 : 13, weight: .semibold))
-                    .lineLimit(2)
+                    .font(.system(size: compact ? 12 : 14, weight: .semibold, design: .rounded))
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 6) {
                     if status.isActive {
-                        Text(phaseText)
-                        Text("|")
+                        Text(phaseText).foregroundStyle(UtilityStyle.accent)
                     }
                     if let finishedAt = status.finishedAt {
                         Text(String(format: l10n.s.homebrewOperationElapsedFormat,
@@ -121,16 +131,10 @@ private struct HomebrewOperationStatusView: View {
                 .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            if status.isActive {
-                Button(l10n.s.homebrewCancelOperation) {
-                    onCancel()
-                }
-                .controlSize(.mini)
-            } else {
-                Button(l10n.s.homebrewClearLog) {
-                    onClear()
-                }
-                .controlSize(.mini)
+            if status.isActive, let fraction = status.progressFraction {
+                Text(fraction, format: .percent.precision(.fractionLength(0)))
+                    .font(.system(size: compact ? 14 : 18, weight: .medium, design: .rounded).monospacedDigit())
+                    .foregroundStyle(UtilityStyle.accent)
             }
         }
     }

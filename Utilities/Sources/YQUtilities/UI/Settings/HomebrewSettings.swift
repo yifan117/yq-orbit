@@ -20,7 +20,8 @@ struct HomebrewSettings: View {
             pageHeader
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-            Divider()
+                .background(OrbitSurface(depth: .sheet))
+                .padding(12)
             Group {
                 if homebrew.brewPath == nil {
                     VStack(spacing: 0) {
@@ -313,7 +314,7 @@ struct HomebrewSettings: View {
                                     .frame(width: 12, height: 20)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(OrbitPress())
                             .opacity(dependencies.isEmpty ? 0 : 1)
                             .disabled(dependencies.isEmpty)
                             .help("\(l10n.s.homebrewDependencies): \(dependencies.count)")
@@ -431,7 +432,7 @@ struct HomebrewSettings: View {
                 .contentShape(Rectangle())
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             if activeStatus(for: package) != nil {
                 ProgressView()
                     .controlSize(.mini)
@@ -447,7 +448,7 @@ struct HomebrewSettings: View {
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(homebrew.selectedPackage?.id == package.id ? Color.accentColor.opacity(0.12) : Color.clear)
+                .fill(homebrew.selectedPackage?.id == package.id ? UtilityStyle.accent.opacity(0.12) : Color.clear)
         )
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .contextMenu {
@@ -465,7 +466,7 @@ struct HomebrewSettings: View {
                 .frame(width: 22, height: 20)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .disabled(homebrew.isBusy)
         .help("\(l10n.s.homebrewUpgrade): \(update.versionSummary)")
         .accessibilityLabel(l10n.s.homebrewUpgrade)
@@ -693,10 +694,10 @@ struct HomebrewSettings: View {
     private func popularityBadge(_ popularity: HomebrewPopularity) -> some View {
         Text(popularity.compactCount)
             .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(UtilityStyle.accent)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+            .background(Capsule().fill(UtilityStyle.accent.opacity(0.12)))
             .help(popularityDescription(popularity))
     }
 

@@ -136,7 +136,7 @@ struct ActivityMonitorButton: View {
                 .background(Circle().fill(Color.primary.opacity(isHovered ? 0.1 : 0)))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .onHover { isHovered = $0 }
         .help(l10n.s.monitorOpenActivityMonitor)
         .accessibilityLabel(l10n.s.monitorOpenActivityMonitor)
@@ -198,11 +198,13 @@ struct MetricDetailView: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: kind.symbolName)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
                     .foregroundStyle(summaryColor)
-                    .frame(width: 18)
+                    .frame(width: 30, height: 30)
+                    .background(summaryColor.opacity(0.12), in: Circle())
                 VStack(alignment: .leading, spacing: 1) {
                     Text(primaryValue)
+                        .contentTransition(.numericText())
                         .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                     Text(secondaryValue)
@@ -326,7 +328,7 @@ struct MetricDetailView: View {
                 Spacer()
                 if let down = speed.downloadMbps, let up = speed.uploadMbps {
                     Text("↓\(mbps(down)) ↑\(mbps(up)) Mbps")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                 }
             }

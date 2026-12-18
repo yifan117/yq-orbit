@@ -18,6 +18,8 @@ struct NotchView: View {
 
     var body: some View {
         surface
+            .tint(UtilityStyle.peach)
+            .fontDesign(.rounded)
             // An activity arriving over the resting companion fades in as the
             // companion fades out, and one ending fades back into it, instead
             // of cutting from one to the other in a frame. A song leaving has its
@@ -91,7 +93,7 @@ struct NotchView: View {
                     Color.clear.frame(width: service.geometry.cameraWidth)
                     Image(systemName: "chevron.down").frame(width: 28)
                 }
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
                 .frame(maxHeight: .infinity)
                 .accessibilityHidden(true)
             } else {
@@ -117,7 +119,7 @@ struct NotchView: View {
                     Label(text.dropHint, systemImage: "tray.and.arrow.down")
                 }
             }
-                .font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+                .font(.system(size: 13, weight: .medium, design: .rounded)).foregroundStyle(.white)
                 .frame(maxWidth: .infinity, minHeight: 52)
                 .overlay {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -520,10 +522,10 @@ struct NotchView: View {
         Button(action: service.toggleSections) {
             HStack(spacing: 9) {
                 Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 14, weight: .medium, design: .rounded))
                     .foregroundStyle(.white.opacity(0.7))
                 Text(navigationTitle)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold, design: .rounded))
                     .lineLimit(1)
             }
             .padding(.horizontal, 10)
@@ -710,7 +712,7 @@ struct NotchRestingStrip: View {
                             }
                         case .battery:
                             if let percent = service.power.chargePercent {
-                                Text("\(percent)%").font(.system(size: 9, weight: .medium)).monospacedDigit()
+                                Text("\(percent)%").font(.system(size: 9, weight: .medium, design: .rounded)).monospacedDigit()
                                     .foregroundStyle(batteryTint)
                                     .lineLimit(1)
                                     .padding(.trailing, restingBatteryInset)
@@ -869,7 +871,7 @@ struct NotchActivityPicker: View {
                 } label: {
                     Label(combination?.title(language) ?? FeatureStrings.notch(language).combineActivities,
                           systemImage: combination == nil ? "plus" : "checkmark")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(combination == nil ? 0.75 : 1))
                         .frame(height: NotchActivityPickerLayout.combinationHeight)
                 }
@@ -890,7 +892,7 @@ struct NotchActivityPicker: View {
                         Image(systemName: activity.symbol)
                         Text(activity.title(language)).lineLimit(1).minimumScaleFactor(0.8)
                     }
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
                     .padding(.horizontal, 10)
                     .frame(maxWidth: .infinity)
                     .frame(height: NotchActivityPickerLayout.rowHeight)
@@ -906,7 +908,7 @@ struct NotchActivityPicker: View {
                     }
                     .contentShape(RoundedRectangle(cornerRadius: 8))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .accessibilityLabel(activity.title(language))
                 .accessibilityAddTraits(chosen ? .isSelected : [])
                 .accessibilityIdentifier("notch.activity.\(activity.rawValue)")

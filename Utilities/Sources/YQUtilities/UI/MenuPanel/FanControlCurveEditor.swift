@@ -62,7 +62,7 @@ struct FanControlCurveEditor: View {
                     } label: {
                         Image(systemName: "minus.circle")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                     .foregroundStyle(.secondary)
                     .help(strings.removeSensor)
                     .accessibilityLabel(strings.removeSensor)
@@ -139,9 +139,9 @@ struct FanControlCurveEditor: View {
                 curves[curveIndex].points = points
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 8, weight: .bold))
+                    .font(.system(size: 8, weight: .bold, design: .rounded))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .foregroundStyle(.secondary)
             .frame(width: 16)
             .help(strings.removePoint)
@@ -248,7 +248,7 @@ private struct FanControlCurveGraph: View {
             }
             ZStack {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color.primary.opacity(0.035))
+                    .fill(UtilityStyle.peach.opacity(0.055))
 
                 ForEach(0..<5, id: \.self) { index in
                     let fraction = CGFloat(index) / 4
@@ -260,12 +260,12 @@ private struct FanControlCurveGraph: View {
                     .stroke(Color.secondary.opacity(0.14), lineWidth: 0.5)
                 }
 
-                curvePath.stroke(Color.cyan,
+                curvePath.stroke(UtilityStyle.accent,
                                  style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
 
                 ForEach(points.indices, id: \.self) { index in
                     Circle()
-                        .fill(Color.cyan)
+                        .fill(UtilityStyle.peach)
                         .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1))
                         .frame(width: draggedPoint == index ? 10 : 8,
                                height: draggedPoint == index ? 10 : 8)

@@ -16,12 +16,19 @@ struct SnippetLibraryView: View {
     }
 
     var body: some View {
+        let sections = library.sections
+        let count = sections.reduce(0) { $0 + $1.snippets.count }
         VStack(spacing: 0) {
-            searchBar
-            Divider()
-            content
-            Divider()
-            footer
+            searchBar(count: count)
+                .orbitPane(radius: 14)
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 6)
+            content(sections, count: count)
+            if library.hasLibraryContent {
+                footer(showHint: !sections.isEmpty)
+                    .background(UtilityStyle.peach.opacity(0.065))
+            }
         }
         .frame(width: 460)
         .background(HUDBackdrop(cornerRadius: 22, contrast: .high))
@@ -37,14 +44,19 @@ struct SnippetLibraryView: View {
         }
     }
 
-    private var searchBar: some View {
+    private func searchBar(count: Int) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
+            Image(systemName: "text.magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(UtilityStyle.accent)
+                .accessibilityHidden(true)
             TextField(text.librarySearchPlaceholder, text: $library.query)
                 .textFieldStyle(.plain)
                 .font(.system(size: 15))
                 .focused($searchFocused)
+            if library.hasLibraryContent {
+                OrbitCount(value: count)
+            }
             if !library.query.isEmpty {
                 Button {
                     library.query = ""
@@ -52,18 +64,18 @@ struct SnippetLibraryView: View {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.tertiary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 13)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     @ViewBuilder
-    private var content: some View {
+    private func content(_ sections: [TextSnippetSupport.LibrarySection], count: Int) -> some View {
         if !library.hasLibraryContent {
             emptyState
-        } else if library.rows.isEmpty {
+        } else if sections.isEmpty {
             VStack {
                 Text(text.libraryNoResults)
                     .font(.callout)
@@ -72,15 +84,18 @@ struct SnippetLibraryView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 28)
         } else {
-            list
+            list(sections, count: count)
         }
     }
 
     private var emptyState: some View {
         VStack(spacing: 10) {
             Image(systemName: "text.badge.plus")
-                .font(.system(size: 28))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 24, weight: .medium))
+                .foregroundStyle(UtilityStyle.accent)
+                .frame(width: 48, height: 48)
+                .background(UtilityStyle.peach.opacity(0.13), in: Circle())
+                .accessibilityHidden(true)
             Text(text.libraryEmpty)
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -94,39 +109,51 @@ struct SnippetLibraryView: View {
         .padding(.vertical, 28)
     }
 
-    private var list: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(library.sections.enumerated()), id: \.element.folder) { index, section in
-                        if !section.folder.isEmpty {
-                            folderHeader(section.folder, topPadding: index == 0 ? 4 : 10)
-                        }
-                        ForEach(section.snippets) { snippet in
-                            row(snippet)
-                                .id(snippet.id)
-                        }
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
+    private func rows(_ sections: [TextSnippetSupport.LibrarySection]) -> some View {
+        ForEach(Array(sections.enumerated()), id: \.element.folder) { index, section in
+            if !section.folder.isEmpty {
+                folderHeader(section.folder, topPadding: index == 0 ? 2 : 8)
             }
-            .frame(maxHeight: 330)
-            .onChange(of: library.selectedID) { _, id in
-                guard let id else { return }
-                proxy.scrollTo(id)
+            ForEach(section.snippets) { snippet in
+                row(snippet).id(snippet.id)
             }
         }
     }
 
-    private func folderHeader(_ name: String, topPadding: CGFloat) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: "folder")
-                .font(.system(size: 10, weight: .semibold))
-            Text(name)
-                .font(.caption.weight(.semibold))
+    private func list(_ sections: [TextSnippetSupport.LibrarySection], count: Int) -> some View {
+        // Let a short search fit its contents. Only measure the eager stack
+        // when the results could fit within the panel's height limit.
+        ViewThatFits(in: .vertical) {
+            if count <= 7 {
+                VStack(alignment: .leading, spacing: 2) { rows(sections) }
+                    .padding(.vertical, 6)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) { rows(sections) }
+                        .padding(.vertical, 6)
+                }
+                .onChange(of: library.selectedID) { _, id in
+                    guard let id else { return }
+                    proxy.scrollTo(id)
+                }
+            }
         }
-        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8)
+        .frame(maxHeight: 330)
+    }
+
+    private func folderHeader(_ name: String, topPadding: CGFloat) -> some View {
+        HStack(spacing: 7) {
+            Label(name, systemImage: "folder.fill")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(UtilityStyle.accent)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+            Rectangle().fill(UtilityStyle.peach.opacity(0.22)).frame(height: 1)
+                .accessibilityHidden(true)
+        }
         .padding(.horizontal, 10)
         .padding(.top, topPadding)
         .padding(.bottom, 2)
@@ -137,44 +164,39 @@ struct SnippetLibraryView: View {
         return Button {
             library.insert(snippet)
         } label: {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Text(snippet.name.isEmpty ? snippet.trigger : snippet.name)
-                            .font(.system(size: 13, weight: .medium))
-                            .lineLimit(1)
-                        if !snippet.trigger.isEmpty {
-                            Text(snippet.trigger)
-                                .font(.caption.monospaced())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(Color.primary.opacity(selected ? 0.12 : 0.07))
-                                )
-                        }
-                    }
+            HStack(spacing: 10) {
+                Image(systemName: selected ? "return" : "text.alignleft")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(selected ? UtilityStyle.accent : Color.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(UtilityStyle.peach.opacity(selected ? 0.2 : 0.08), in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(snippet.name.isEmpty ? snippet.trigger : snippet.name)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
                     Text(preview(of: snippet))
-                        .font(.caption)
-                        .foregroundStyle(selected ? .secondary : .tertiary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                if selected {
-                    Image(systemName: "return")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if !snippet.name.isEmpty && !snippet.trigger.isEmpty {
+                    Text(snippet.trigger)
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(.primary.opacity(0.07), in: Capsule())
+                        .frame(maxWidth: 138, alignment: .trailing)
+                }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(selected ? Color.accentColor.opacity(0.18) : .clear)
-            )
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+            .orbitSelection(selected)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { inside in
             if inside { library.select(snippet.id) }
         }
@@ -186,18 +208,21 @@ struct SnippetLibraryView: View {
             .trimmingCharacters(in: .whitespaces)
     }
 
-    private var footer: some View {
+    private func footer(showHint: Bool) -> some View {
         HStack(spacing: 6) {
-            Text(text.libraryFooterHint)
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-            Spacer()
-            Button(text.manageButton) {
-                openSnippetSettings()
+            Button(action: openSnippetSettings) {
+                Label(text.manageButton, systemImage: "slider.horizontal.3")
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(UtilityStyle.accent)
             }
-            .buttonStyle(.plain)
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .buttonStyle(OrbitPress())
+            Spacer()
+            if showHint {
+                Text(text.libraryFooterHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)

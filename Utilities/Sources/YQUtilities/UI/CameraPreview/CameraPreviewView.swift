@@ -30,7 +30,7 @@ struct CameraPreviewView: View {
         .overlay(alignment: .bottom) { controls }
         .animation(.easeInOut(duration: 0.15), value: hovering)
         .clipShape(outline)
-        .overlay(outline.strokeBorder(Color.white.opacity(0.14), lineWidth: CameraPreviewLayout.borderWidth))
+        .overlay(outline.strokeBorder(UtilityStyle.peach.opacity(0.38), lineWidth: CameraPreviewLayout.borderWidth))
         // The surface is always black, so the controls (spinner, menu,
         // buttons) must draw for a dark background in either system look.
         .environment(\.colorScheme, .dark)
@@ -102,14 +102,14 @@ struct CameraPreviewView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "web.camera")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
                 if showsName {
                     Text(currentCameraName)
                         .font(.caption)
                         .lineLimit(1)
                 }
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(.system(size: 8, weight: .semibold, design: .rounded))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
@@ -118,7 +118,7 @@ struct CameraPreviewView: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .foregroundStyle(.white)
-        .background(.black.opacity(0.55), in: Capsule())
+        .background(Theme.spaceGradient, in: Capsule())
         .accessibilityLabel(strings.cameraMenuLabel)
     }
 

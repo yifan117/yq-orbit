@@ -222,7 +222,7 @@ struct FanControlCardContent: View {
         let cooling = snapshot.isCooling && !systemControlUnconfirmed
         return HStack(spacing: 8) {
             Image(systemName: cooling ? "fanblades.fill" : "fanblades")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 17, weight: .semibold, design: .rounded))
                 .foregroundStyle(cooling ? AnyShapeStyle(Color.cyan) : AnyShapeStyle(Color.secondary))
                 .symbolEffect(.variableColor.iterative, options: .repeating,
                               isActive: cooling)
@@ -231,13 +231,13 @@ struct FanControlCardContent: View {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 5) {
                     Text(strings.title)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
                     Text(betaLabel)
-                        .font(.system(size: 7.5, weight: .bold))
+                        .font(.system(size: 7.5, weight: .bold, design: .rounded))
                         .foregroundStyle(Color.white)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.accentColor))
+                        .background(Capsule().fill(UtilityStyle.accent))
                 }
                 Text(statusText)
                     .font(.system(size: 10).monospacedDigit())

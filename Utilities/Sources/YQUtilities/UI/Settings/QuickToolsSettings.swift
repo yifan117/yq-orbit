@@ -29,9 +29,9 @@ struct QuickToolsSettings: View {
     @AppStorage(DefaultsKey.cleaningModeKeepScreenVisible) private var cleaningModeKeepScreenVisible = false
 
     var body: some View {
-        Form {
+        OrbitPreferences {
             if AppFeature.quickLauncher.isAvailable {
-                Section {
+                OrbitGroup {
                     Button {
                         QuickLauncherService.shared.show()
                     } label: {
@@ -63,7 +63,7 @@ struct QuickToolsSettings: View {
             }
 
             if AppFeature.quickToggles.isAvailable {
-                Section {
+                OrbitGroup {
                     Button {
                         QuickTogglesService.shared.toggleDarkMode()
                     } label: {
@@ -105,7 +105,7 @@ struct QuickToolsSettings: View {
             }
 
             if AppFeature.quitApps.isAvailable {
-                Section {
+                OrbitGroup {
                     Button {
                         QuickTogglesService.shared.showQuitApps()
                     } label: {
@@ -151,7 +151,7 @@ struct QuickToolsSettings: View {
             }
 
             if AppFeature.micMute.isAvailable {
-                Section {
+                OrbitGroup {
                     Button {
                         MicMuteService.shared.toggle()
                     } label: {
@@ -191,12 +191,12 @@ struct QuickToolsSettings: View {
                 }
                 .settingsFormSectionAnchor(.micMute)
             } else if micMute.warning != nil {
-                Section(l10n.s.micMuteName) { microphoneStatus }
+                OrbitGroup(l10n.s.micMuteName) { microphoneStatus }
                     .settingsFormSectionAnchor(.micMute)
             }
 
             if AppFeature.cameraPreview.isAvailable {
-                Section {
+                OrbitGroup {
                     Button {
                         CameraPreviewService.shared.show()
                     } label: {
@@ -229,7 +229,7 @@ struct QuickToolsSettings: View {
             }
 
             if AppFeature.wallpaper.isAvailable {
-                Section {
+                OrbitGroup {
                     Toggle(FeatureStrings.wallpaper(l10n.language).applyAllDisplays,
                            isOn: Binding(
                             get: { WallpaperService.shared.applyAllDisplays },
@@ -248,7 +248,7 @@ struct QuickToolsSettings: View {
             }
 
             if AppFeature.scratchpad.isAvailable {
-                Section {
+                OrbitGroup {
                     Button {
                         ScratchpadService.shared.show()
                     } label: {
@@ -322,7 +322,7 @@ struct QuickToolsSettings: View {
             }
 
             if AppFeature.cleaningMode.isAvailable {
-                Section {
+                OrbitGroup {
                     Button {
                         CleaningModeManager.shared.activate()
                     } label: {
@@ -341,7 +341,6 @@ struct QuickToolsSettings: View {
                 .settingsFormSectionAnchor(.cleaningMode)
             }
         }
-        .formStyle(.grouped)
     }
 
     @ViewBuilder private var microphoneStatus: some View {

@@ -393,11 +393,11 @@ final class ShelfTileView: NSView, NSDraggingSource {
 
     private func syncChrome() {
         layer?.backgroundColor = isSelected
-            ? NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
+            ? NSColor(UtilityStyle.accent).withAlphaComponent(0.16).cgColor
             : nil
         if isSelected || isDropTargeted {
             layer?.borderWidth = 2
-            layer?.borderColor = NSColor.controlAccentColor.cgColor
+            layer?.borderColor = NSColor(UtilityStyle.accent).cgColor
         } else {
             layer?.borderWidth = 0
             layer?.borderColor = nil
@@ -416,7 +416,7 @@ final class ShelfTileView: NSView, NSDraggingSource {
         let iconWell = NSView(frame: NSRect(x: 7, y: 6, width: 64, height: 50))
         iconWell.wantsLayer = true
         iconWell.layer?.cornerRadius = 8
-        iconWell.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        iconWell.layer?.backgroundColor = NSColor(UtilityStyle.peach).withAlphaComponent(0.09).cgColor
         addSubview(iconWell)
 
         iconView.imageScaling = .scaleProportionallyUpOrDown
@@ -429,10 +429,10 @@ final class ShelfTileView: NSView, NSDraggingSource {
             badge.frame = NSRect(x: 50, y: 39, width: 22, height: 15)
             badge.font = .systemFont(ofSize: 9, weight: .bold)
             badge.alignment = .center
-            badge.textColor = .white
+            badge.textColor = .black
             badge.wantsLayer = true
             badge.layer?.cornerRadius = 7.5
-            badge.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            badge.layer?.backgroundColor = NSColor(UtilityStyle.peach).cgColor
             addSubview(badge)
 
             let expand = NSButton(frame: NSRect(x: 4, y: 4, width: 17, height: 17))
@@ -450,7 +450,7 @@ final class ShelfTileView: NSView, NSDraggingSource {
 
         let label = NSTextField(labelWithString: item.title)
         label.frame = NSRect(x: 3, y: 59, width: 72, height: 24)
-        label.font = .systemFont(ofSize: 10)
+        label.font = .systemFont(ofSize: 10, weight: .medium)
         label.alignment = .center
         label.lineBreakMode = .byTruncatingMiddle
         label.maximumNumberOfLines = 2

@@ -24,6 +24,14 @@ struct WhatsNewRow: Identifiable, Equatable {
     let destination: FeatureSettingsDestination?
     let changes: [ReleaseChange]
 
+    var sidebarSymbol: String {
+        switch id {
+        case .general: return "sparkles"
+        case .notInstalled: return "plus.circle"
+        default: return icon
+        }
+    }
+
     var isNewFeature: Bool {
         if case .newFeature = id { return true }
         return false

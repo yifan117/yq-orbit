@@ -39,6 +39,9 @@ struct UninstallerView: View {
             UninstallerHomebrewLastLog(compact: false)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .tint(UtilityStyle.accent)
+        .background(LinearGradient(colors: [UtilityStyle.peach.opacity(0.065), .clear],
+                                   startPoint: .topLeading, endPoint: .center))
         .modifier(CleanupPresentation(presentations: uninstaller.presentations,
                                       dismissSuccess: uninstaller.endHostedSession))
         .onAppear { uninstaller.clearRefusal() }
@@ -101,19 +104,19 @@ struct UninstallerView: View {
             Spacer()
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [9, 7]))
-                .foregroundStyle(dropTargeted ? Color.accentColor : Color.secondary.opacity(0.35))
+                .foregroundStyle(dropTargeted ? UtilityStyle.accent : Color.secondary.opacity(0.35))
                 .background(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(dropTargeted ? Color.accentColor.opacity(0.06) : Color.clear)
+                        .fill(dropTargeted ? UtilityStyle.accent.opacity(0.06) : Color.clear)
                 )
                 .frame(width: 360, height: 200)
                 .overlay(
                     VStack(spacing: 12) {
                         Image(systemName: "trash.square")
                             .font(.system(size: 44, weight: .light))
-                            .foregroundStyle(dropTargeted ? Color.accentColor : .secondary)
+                            .foregroundStyle(dropTargeted ? UtilityStyle.accent : .secondary)
                         Text(l10n.s.uninstallerDropTitle)
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold, design: .rounded))
                         Text(l10n.s.uninstallerDropSubtitle)
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
@@ -203,7 +206,7 @@ struct UninstallerView: View {
             if let target = uninstaller.target {
                 Image(nsImage: target.icon).resizable().frame(width: 44, height: 44)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(target.name).font(.system(size: 16, weight: .semibold))
+                    Text(target.name).font(.system(size: 16, weight: .semibold, design: .rounded))
                     Text(target.bundleID ?? target.url.path)
                         .font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
@@ -218,7 +221,7 @@ struct UninstallerView: View {
             Button { uninstaller.reset() } label: {
                 Image(systemName: "xmark.circle.fill").font(.system(size: 16)).foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .disabled(uninstaller.isRemovingWithHomebrew)
         }
         .padding(16)
@@ -249,7 +252,7 @@ struct UninstallerView: View {
             } label: {
                 Image(systemName: "folder")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.cleanerRevealInFinder)
             .accessibilityLabel(l10n.s.cleanerRevealInFinder)
             Text(Self.byteString(item.size))
@@ -343,7 +346,7 @@ struct UninstallerView: View {
             Image(systemName: UninstallerSupport.doneSymbol(hasLeftovers: !failed.isEmpty))
                 .font(.system(size: 54))
                 .foregroundStyle(failed.isEmpty ? .green : .orange)
-            Text(l10n.s.uninstallerDoneTitle).font(.system(size: 20, weight: .bold))
+            Text(l10n.s.uninstallerDoneTitle).font(.system(size: 20, weight: .bold, design: .rounded))
             Text(String(format: l10n.s.uninstallerFreedFormat, Self.byteString(freed)))
                 .font(.system(size: 13)).foregroundStyle(.secondary)
             if !failed.isEmpty {

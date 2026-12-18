@@ -24,7 +24,6 @@ enum SettingsSearchCoverageTests {
          "    static func screenCaptureFeatureKeywords(", nil),
         // Every feature's name is a search result of its own.
         ("Sources/YQUtilities/UI/Settings/FeatureHubSettings.swift", "    func hubTitle(", nil),
-        ("Sources/YQUtilities/Core/NotchMascotStrings.swift", "    var searchKeywords:", "NotchMascotStrings"),
     ]
 
     /// Labels that name no setting, so a search for them has nowhere to go.
@@ -63,7 +62,8 @@ enum SettingsSearchCoverageTests {
                 }
             }
         }
-        suite.expect(labelCount > 150, "the coverage scan finds the Settings labels (\(labelCount))")
+        // The island editor and its account menus no longer contribute settings rows.
+        suite.expect(labelCount >= 109, "the coverage scan finds the Settings labels (\(labelCount))")
         for reference in exemptions.keys.sorted() {
             suite.expect(shown.contains(reference), "the search exemption \(reference) still names a label")
         }

@@ -91,7 +91,7 @@ struct NotchSectionsView: View {
                             .frame(width: 12, height: 12)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                 }
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: current)
@@ -108,11 +108,11 @@ struct NotchSectionsView: View {
         return Button { service.select(module) } label: {
             VStack(spacing: 6) {
                 Image(systemName: module.symbol)
-                    .font(.system(size: 22, weight: .medium))
+                    .font(.system(size: 22, weight: .medium, design: .rounded))
                     .foregroundStyle(tint(for: module))
                     .frame(width: 25, height: 25)
                 Text(module.title(l10n.language))
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
                     .lineLimit(2)
                     .minimumScaleFactor(0.85)
                     .multilineTextAlignment(.center)
@@ -189,7 +189,7 @@ struct NotchSectionSearch: View {
     var body: some View {
         HStack(spacing: expanded ? 4 : 6) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .medium, design: .rounded))
                 .foregroundStyle(expanded ? .white : .white.opacity(0.55))
                 .frame(width: expanded ? 22 : 28, height: 28)
             // The field keeps its focus at a hair's width, so typing filters
@@ -206,7 +206,7 @@ struct NotchSectionSearch: View {
                 Button { service.searchSections(""); searching = true } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .accessibilityLabel(l10n.s.actionClear)
             }
         }

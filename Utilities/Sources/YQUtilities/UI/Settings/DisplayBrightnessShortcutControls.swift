@@ -14,7 +14,7 @@ struct DisplayBrightnessShortcutControls: View {
         let strings = FeatureStrings.brightness(l10n.language)
         Group {
             if showsSettingsRow {
-                SettingsRow(symbol: "keyboard", title: strings.displayBrightnessShortcuts,
+                SettingsRow(symbol: "sun.max", title: strings.displayBrightnessShortcuts,
                             caption: strings.displayBrightnessShortcutCaption) {
                     Toggle(strings.displayBrightnessShortcuts, isOn: $enabled)
                         .labelsHidden()
@@ -23,7 +23,7 @@ struct DisplayBrightnessShortcutControls: View {
             } else {
                 Toggle(isOn: $enabled) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(strings.displayBrightnessShortcuts)
+                        Label(strings.displayBrightnessShortcuts, systemImage: "sun.max")
                         Text(strings.displayBrightnessShortcutCaption)
                             .font(.caption)
                             .foregroundStyle(.secondary)

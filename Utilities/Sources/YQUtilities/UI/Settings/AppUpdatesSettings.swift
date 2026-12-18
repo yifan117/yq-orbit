@@ -18,8 +18,8 @@ struct AppUpdatesSettings: View {
     private var text: AppUpdateStrings { FeatureStrings.appUpdates(l10n.language) }
 
     var body: some View {
-        Form {
-            Section(text.pageTitle) {
+        OrbitPreferences {
+            OrbitGroup(text.pageTitle) {
                 Text(text.caption)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -27,7 +27,7 @@ struct AppUpdatesSettings: View {
                     .padding(.vertical, 2)
             }
 
-            Section(text.frequencyLabel) {
+            OrbitGroup(text.frequencyLabel) {
                 Picker(text.frequencyLabel, selection: frequencyBinding) {
                     Text(text.frequencyOff).tag(AppUpdatesSupport.CheckFrequency.off)
                     Text(text.frequencyDaily).tag(AppUpdatesSupport.CheckFrequency.daily)
@@ -48,7 +48,7 @@ struct AppUpdatesSettings: View {
                     }
             }
 
-            Section(text.sourcesTitle) {
+            OrbitGroup(text.sourcesTitle) {
                 Toggle(text.includeHomebrewToggle, isOn: $includeHomebrewApps)
                     .disabled(includeHomebrewApps && enabledSourceCount == 1)
                     .onChange(of: includeHomebrewApps) { _, _ in
@@ -72,11 +72,10 @@ struct AppUpdatesSettings: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section {
+            OrbitGroup {
                 Toggle(text.showInPanel, isOn: $showInPanel)
             }
         }
-        .formStyle(.grouped)
         .onAppear { updates.checkIfNeeded() }
     }
 

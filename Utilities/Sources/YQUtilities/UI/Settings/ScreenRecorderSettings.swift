@@ -41,7 +41,7 @@ struct ScreenRecordingCaptureSettings: View {
 
     var body: some View {
         Group {
-            Section {
+            OrbitGroup {
                 Button {
                     ScreenRecorderService.shared.toggle()
                 } label: {
@@ -77,7 +77,7 @@ struct ScreenRecordingCaptureSettings: View {
             .settingsFormSectionAnchor(.screenRecorder)
 
             if !service.recoverableAudio.isEmpty {
-                Section(strings.unsavedAudioTitle) {
+                OrbitGroup(strings.unsavedAudioTitle) {
                     ForEach(service.recoverableAudio, id: \.id) { take in
                         HStack {
                             Label {
@@ -97,7 +97,7 @@ struct ScreenRecordingCaptureSettings: View {
                 }
             }
 
-            Section {
+            OrbitGroup {
                 Picker(strings.countdownLabel, selection: $countdown) {
                     ForEach(ScreenshotSupport.allowedDelays, id: \.self) { seconds in
                         if seconds == 0 {
@@ -142,7 +142,7 @@ struct ScreenRecordingCaptureSettings: View {
                 }
             }
 
-            Section {
+            OrbitGroup {
                 folderRow
                 DisclosureHeaderRow(isExpanded: $showsMoreOptions) {
                     Text(strings.moreOptions)
@@ -181,7 +181,7 @@ struct ScreenRecordingCaptureSettings: View {
                 }
             }
 
-            Section {
+            OrbitGroup {
                 Toggle(screenshotStrings.shareEnabledToggle, isOn: $sharingEnabled)
                     .disabled(AppInfo.managedByOrbit)
                 if AppInfo.managedByOrbit {
@@ -212,7 +212,7 @@ struct ScreenRecordingCaptureSettings: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                 }
             } header: {
                 Text(screenshotStrings.shareSectionTitle)

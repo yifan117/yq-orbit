@@ -119,7 +119,7 @@ struct NotchCalendarView: View {
             Text(focus, format: .dateTime.month(.wide).year())
             Text(focus, format: .dateTime.month(.abbreviated).year())
         }
-        .font(.system(size: 13, weight: .semibold))
+        .font(.system(size: 13, weight: .semibold, design: .rounded))
         .lineLimit(1)
         // The row is drawn by the island, outside this page's own locale.
         .environment(\.locale, l10n.language.formattingLocale())
@@ -204,7 +204,7 @@ struct NotchCalendarView: View {
                     Text(text.week)
                 }
             }
-            .font(.system(size: 13, weight: .semibold))
+            .font(.system(size: 13, weight: .semibold, design: .rounded))
             .lineLimit(2)
             .frame(maxWidth: .infinity, alignment: .leading)
             if selectedDay != nil {
@@ -294,7 +294,7 @@ struct NotchCalendarView: View {
         HStack(spacing: 12) {
             Image(systemName: "calendar.badge.checkmark")
                 .font(.system(size: 26, weight: .light))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(.white.opacity(0.62))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 8) {
                 Text(selectedDay == nil ? text.empty : text.emptyDay)
@@ -369,7 +369,7 @@ private struct NotchCalendarDayLabel: View {
             }
             Text(day, format: .dateTime.day().month(.abbreviated))
         }
-        .font(.system(size: 11, weight: .medium))
+        .font(.system(size: 11, weight: .medium, design: .rounded))
         .foregroundStyle(.white.opacity(0.5))
         .lineLimit(1)
     }
@@ -405,12 +405,12 @@ private struct NotchCalendarEventRow: View {
         VStack(alignment: .leading, spacing: 4) {
             if ongoing || isNext {
                 Text(ongoing ? text.ongoing : text.next)
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
                     .foregroundStyle(ongoing ? .mint : .white.opacity(0.7))
                     .lineLimit(1)
             }
             Text(event.title.isEmpty ? text.untitled : event.title)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white.opacity(ended ? 0.65 : 1))
                 .fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .firstTextBaseline, spacing: 5) {

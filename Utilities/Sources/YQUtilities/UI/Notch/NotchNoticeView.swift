@@ -96,7 +96,7 @@ struct NotchNoticeView: View {
                         NotchTrackArtwork(size: min(18, geometry.stripHeight - 6))
                     } else {
                         Image(systemName: notice.symbol)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 14, weight: .medium, design: .rounded))
                             .foregroundStyle(tint)
                     }
                 }
@@ -108,7 +108,7 @@ struct NotchNoticeView: View {
                         .id(notice.clickTarget)
                 } else {
                     Text(notice.level == nil ? notice.title : notice.detail)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
                         .foregroundStyle(textTint)
                         .monospacedDigit()
                         .lineLimit(1)
@@ -130,7 +130,7 @@ struct NotchNoticeView: View {
             // one, with the air that fits it beside the camera.
             Text(content.compactDetail)
                 .font(Font(NotchNotificationBannerLayout.messageFont as CTFont))
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(NotchNotificationBannerLayout.messageLines(stripHeight: geometry.stripHeight))
                 .frame(maxWidth: .infinity, alignment: .trailing)
         } else if let level = notice.level {
@@ -145,7 +145,7 @@ struct NotchNoticeView: View {
                 .id(notice.clickTarget)
         } else {
             Text(notice.detail)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
                 .foregroundStyle(textTint.opacity(0.8))
                 .lineLimit(1)
                 .truncationMode(notice.event == .accessory ? .middle : .tail)
@@ -227,7 +227,7 @@ struct NotchExpandedLevelView: View {
                     .fixedSize()
             }
         }
-        .font(.system(size: 11, weight: .medium))
+        .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(notice.accessibilityText)

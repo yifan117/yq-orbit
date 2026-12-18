@@ -72,18 +72,18 @@ struct BrightnessSection: View {
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
                         .foregroundStyle(.secondary)
                         .frame(width: 12)
                         .rotationEffect(.degrees(optionsExpanded ? 90 : 0))
                     Text(l10n.s.keepAwakeOptions)
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
 
             if optionsExpanded {
                 VStack(alignment: .leading, spacing: 8) {
@@ -118,7 +118,7 @@ struct BrightnessSection: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Image(systemName: display.isBuiltIn ? "laptopcomputer" : "display")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(.secondary)
                     .frame(width: 16)
                 Text(display.label)
@@ -157,7 +157,7 @@ struct BrightnessSection: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Image(systemName: "keyboard")
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(.secondary)
                     .frame(width: 16)
                 Text(strings.keyboardLight)
@@ -205,7 +205,7 @@ struct MonitorSpeakerVolumeRow: View {
                         .foregroundStyle(muted ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
                         .frame(width: 16)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .disabled(!audio.canToggleMute)
                 .help(muted ? strings.unmute : strings.mute)
                 .accessibilityLabel("\(displayName): \(muted ? strings.unmute : strings.mute)")
@@ -425,9 +425,9 @@ struct SoftwareDimmingButton: View {
                     .font(.system(size: compact ? 10 : 12, weight: .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(chosen ? Color.accentColor : Color.secondary)
+            .foregroundStyle(chosen ? UtilityStyle.accent : Color.secondary)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .disabled(service.isDisplayPending(display.id))
         .accessibilityLabel("\(display.label): \(title)")
     }
@@ -468,7 +468,7 @@ struct DisplayPowerButton: View {
                                                          : AnyShapeStyle(.green))
                         .frame(width: compact ? 16 : 20, height: 18)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .disabled(!enabled)
                 .help(label)
                 .accessibilityLabel(label)

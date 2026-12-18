@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vorssaint
 
 import AppKit
+import SwiftUI
 import QuartzCore
 
 /// Small, non-activating feedback panel. It is intentionally independent from
@@ -108,7 +109,7 @@ final class QuitProtectionHUD {
             // Visibility must change with the labels, even for a 250 ms hold.
             progressTrack.actions = ["hidden": NSNull()]
             progressTrack.isHidden = true
-            progressFill.backgroundColor = NSColor.white.withAlphaComponent(0.8).cgColor
+            progressFill.backgroundColor = NSColor(UtilityStyle.peach).cgColor
             progressFill.anchorPoint = CGPoint(x: 0, y: 0.5)
             progressTrack.addSublayer(progressFill)
             layer?.addSublayer(progressTrack)
@@ -163,9 +164,9 @@ final class QuitProtectionHUD {
             let path = NSBezierPath(roundedRect: body,
                                     xRadius: body.height / 2,
                                     yRadius: body.height / 2)
-            NSColor(calibratedWhite: 0.09, alpha: 0.95).setFill()
+            NSColor(srgbRed: 0.13, green: 0.105, blue: 0.11, alpha: 0.97).setFill()
             path.fill()
-            NSColor.white.withAlphaComponent(0.16).setStroke()
+            NSColor(UtilityStyle.peach).withAlphaComponent(0.35).setStroke()
             path.lineWidth = 1
             path.stroke()
         }

@@ -173,7 +173,7 @@ struct NotchMusicView: View {
                     if !service.sources.isEmpty || !service.sourceIsAutomatic {
                         sourcePicker(nil)
                     } else {
-                        Text(text.mediaNothingPlaying).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                        Text(text.mediaNothingPlaying).font(.system(size: 14, weight: .semibold, design: .rounded)).lineLimit(1)
                     }
                     // Where the song's artist goes: which app the buttons open.
                     if opens {
@@ -278,7 +278,7 @@ struct NotchMusicView: View {
             } titles: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(playback.track.title ?? text.mediaNowPlaying)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .lineLimit(1)
                         .help(playback.track.title ?? text.mediaNowPlaying)
                     Text(service.commandFailed ? FeatureStrings.notchMusicExtras(l10n.language).playbackFailed
@@ -373,7 +373,7 @@ struct NotchMusicView: View {
         .menuStyle(.borderlessButton)
         .frame(maxWidth: 110)
         .fixedSize()
-        .font(.system(size: 10, weight: .medium))
+        .font(.system(size: 10, weight: .medium, design: .rounded))
         .foregroundStyle(.secondary)
         .accessibilityLabel(extras.playbackSource)
         .accessibilityValue([service.sourceIsAutomatic ? extras.automaticSource : nil,
@@ -402,7 +402,7 @@ private struct NotchMusicSideButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold, design: .rounded))
                 .foregroundStyle(active ? tint : .white.opacity(isEnabled ? 0.55 : 0.3))
                 .contentTransition(.symbolEffect(.replace))
                 .frame(width: plate, height: plate)
@@ -461,7 +461,7 @@ private struct NotchMusicOutputButton: View {
     var body: some View {
         NotchMenuButton(title: l10n.s.mixerSystemOutputTitle, items: items, cornerRadius: 22) {
             Image(systemName: symbol)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white.opacity(0.55))
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
@@ -665,7 +665,7 @@ struct NotchMusicTimeline: View {
                         }
                     }
                 }
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: 10, weight: .medium, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
             }
@@ -789,7 +789,7 @@ struct NotchMusicControlsView: View {
         Button { notch.select(.music) } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(music.playback?.track.title ?? (music.awaitingPlayback ? text.mediaNowPlaying : text.mediaNothingPlaying))
-                    .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    .font(.system(size: 13, weight: .semibold, design: .rounded)).lineLimit(1)
                 if artist {
                     Text(music.commandFailed ? FeatureStrings.notchMusicExtras(l10n.language).playbackFailed
                          : music.playback?.track.artist ?? music.playback?.track.album
@@ -802,7 +802,7 @@ struct NotchMusicControlsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
     }
 
     @ViewBuilder private func transport(idleOpens: Bool, openTitle: String) -> some View {
