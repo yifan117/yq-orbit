@@ -87,7 +87,7 @@ enum Tool: String, CaseIterable, Identifiable {
     case .keys: "knock caps lock clean"
     case .suggestions: "feedback sign in login account email support idea purchase"
     case .appearance: "settings highlight accent colour color hide size lottie notch"
-    case .usage: "claude codex cursor copilot"
+    case .usage: "chatgpt openai tokens quota limits claude codex cursor copilot"
     case .capture: "screenshot"
     default: ""
     }
@@ -112,6 +112,7 @@ extension String {
 }
 
 @MainActor final class Workbench: ObservableObject {
+  let usage = UsageMonitor()
   let planner = PlannerDraft()
   let comparison = CompareDraft()
   let pad = MathDraft()
@@ -368,7 +369,7 @@ struct ToolsView: View {
     case .terminal: ShellView()
     case .lyrics: LyricsView(player: state.player)
     case .spectrum: SpectrumView()
-    case .usage: UsageView()
+    case .usage: UsageView(monitor: state.workbench.usage)
     case .utilities: UtilitiesView()
     case .stats: StatsView()
     case .sound: OrbitAudioView()
