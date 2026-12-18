@@ -1,24 +1,24 @@
 /* macOS Automation permission prompt. */
-"NSAppleEventsUsageDescription" = "YQUtilities; dosyaları taşımak, öğeleri Çöp Sepeti’ne göndermek, istenen komutları açmak ve medya uygulamalarınızda oynatmayı denetlemek için Otomasyon kullanır.";
+"NSAppleEventsUsageDescription" = "Orbit Utilities; dosyaları taşımak, öğeleri Çöp Sepeti’ne göndermek, istenen komutları açmak ve medya uygulamalarınızda oynatmayı denetlemek için Otomasyon kullanır.";
 
 /* macOS Screen & System Audio Recording permission prompt. */
-"NSAudioCaptureUsageDescription" = "YQUtilities, ses mikseri ve Dynamic Island’daki müzik çubukları için uygulamaların sesini kullanır. Mac’in sesini ses kaydına veya ekran kaydına ekleyebilirsiniz. Sesi AirPlay ile aktarıp aktarmayacağınıza ve kayıtları paylaşıp paylaşmayacağınıza siz karar verirsiniz.";
+"NSAudioCaptureUsageDescription" = "Orbit Utilities, ses mikseri ve Dynamic Island’daki müzik çubukları için uygulamaların sesini kullanır. Mac’in sesini ses kaydına veya ekran kaydına ekleyebilirsiniz. Sesi AirPlay ile aktarıp aktarmayacağınıza ve kayıtları paylaşıp paylaşmayacağınıza siz karar verirsiniz.";
 
 /* macOS Bluetooth permission prompt. */
-"NSBluetoothAlwaysUsageDescription" = "YQUtilities, Bluetooth'u yalnızca bağlı çevre birimlerinin pil düzeyini okumak için kullanır. Hiçbir veri Mac'inden çıkmaz.";
+"NSBluetoothAlwaysUsageDescription" = "Orbit Utilities, Bluetooth'u yalnızca bağlı çevre birimlerinin pil düzeyini okumak için kullanır. Hiçbir veri Mac'inden çıkmaz.";
 
 /* macOS Microphone permission prompt. */
-"NSMicrophoneUsageDescription" = "YQUtilities, mikrofonu yalnızca ses kaydı veya ekran kaydı için açtığınızda kullanır. Kaydı paylaşıp paylaşmayacağınıza siz karar verirsiniz. Geçici bir bağlantı oluşturduğunuzda video, içinde bıraktığınız sesle birlikte yüklenir.";
+"NSMicrophoneUsageDescription" = "Orbit Utilities, mikrofonu yalnızca ses kaydı veya ekran kaydı için açtığınızda kullanır. Kaydı paylaşıp paylaşmayacağınıza siz karar verirsiniz. Geçici bir bağlantı oluşturduğunuzda video, içinde bıraktığınız sesle birlikte yüklenir.";
 
 /* macOS Camera permission prompt. */
-"NSCameraUsageDescription" = "YQUtilities, kameranızı yalnızca açtığınız önizleme penceresinde gösterir; böylece aramadan önce nasıl göründüğünüzü kontrol edebilirsiniz. Hiçbir şey kaydedilmez veya Mac'inizden çıkmaz.";
+"NSCameraUsageDescription" = "Orbit Utilities, kameranızı yalnızca açtığınız önizleme penceresinde gösterir; böylece aramadan önce nasıl göründüğünüzü kontrol edebilirsiniz. Hiçbir şey kaydedilmez veya Mac'inizden çıkmaz.";
 
 /* macOS Downloads folder permission prompt. */
-"NSDownloadsFolderUsageDescription" = "YQUtilities, yalnızca seçtiğiniz doğrulanmış WhatsApp dosyalarını incelemek, düzenlemek veya Çöp Sepeti'ne taşımak için İndirilenler'deki yerel meta verileri denetler. Ekran görüntülerinizi buraya kaydediyorsanız Temizlik unutulan ekran görüntülerini de arar.";
+"NSDownloadsFolderUsageDescription" = "Orbit Utilities, yalnızca seçtiğiniz doğrulanmış WhatsApp dosyalarını incelemek, düzenlemek veya Çöp Sepeti'ne taşımak için İndirilenler'deki yerel meta verileri denetler. Ekran görüntülerinizi buraya kaydediyorsanız Temizlik unutulan ekran görüntülerini de arar.";
 
 /* macOS user-selected organizer destination prompts. */
-"NSDesktopFolderUsageDescription" = "YQUtilities, doğrulanmış WhatsApp indirmelerini açıkça seçtiğiniz bir hedef klasörde düzenler. Ekran görüntülerinizi buraya kaydediyorsanız Temizlik unutulan ekran görüntülerini de arar.";
-"NSDocumentsFolderUsageDescription" = "YQUtilities, doğrulanmış WhatsApp indirmelerini açıkça seçtiğiniz bir hedef klasörde düzenler. Ekran görüntülerinizi buraya kaydediyorsanız Temizlik unutulan ekran görüntülerini de arar.";
-"NSNetworkVolumesUsageDescription" = "YQUtilities, doğrulanmış WhatsApp indirmelerini açıkça seçtiğiniz bir hedef klasörde düzenler. Ekran görüntülerinizi buraya kaydediyorsanız Temizlik unutulan ekran görüntülerini de arar.";
-"NSRemovableVolumesUsageDescription" = "YQUtilities, doğrulanmış WhatsApp indirmelerini açıkça seçtiğiniz bir hedef klasörde düzenler. Ekran görüntülerinizi buraya kaydediyorsanız Temizlik unutulan ekran görüntülerini de arar.";
+"NSDesktopFolderUsageDescription" = "Orbit Utilities, doğrulanmış WhatsApp indirmelerini açıkça seçtiğiniz bir hedef klasörde düzenler. Ekran görüntülerinizi buraya kaydediyorsanız Temizlik unutulan ekran görüntülerini de arar.";
+"NSDocumentsFolderUsageDescription" = "Orbit Utilities, doğrulanmış WhatsApp indirmelerini açıkça seçtiğiniz bir hedef klasörde düzenler. Ekran görüntülerinizi buraya kaydediyorsanız Temizlik unutulan ekran görüntülerini de arar.";
+"NSNetworkVolumesUsageDescription" = "Orbit Utilities, doğrulanmış WhatsApp indirmelerini açıkça seçtiğiniz bir hedef klasörde düzenler. Ekran görüntülerinizi buraya kaydediyorsanız Temizlik unutulan ekran görüntülerini de arar.";
+"NSRemovableVolumesUsageDescription" = "Orbit Utilities, doğrulanmış WhatsApp indirmelerini açıkça seçtiğiniz bir hedef klasörde düzenler. Ekran görüntülerinizi buraya kaydediyorsanız Temizlik unutulan ekran görüntülerini de arar.";
 "NSCalendarsFullAccessUsageDescription" = "Yaklaşan randevularınızı ekranın üst kısmında gösterir. Takvim etkinlikleri bu Mac’te kalır.";

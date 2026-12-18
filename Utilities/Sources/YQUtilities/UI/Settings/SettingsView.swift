@@ -320,7 +320,7 @@ struct SettingsView: View {
                     Button { UtilityNavigation.shared.open(.mine) } label: {
                         HStack(spacing: 6) {
                             UtilityPlanet().frame(width: 55, height: 36)
-                            Text("YQ Utilities").foregroundStyle(sidebarInk).font(.system(size: 14, weight: .bold, design: .rounded))
+                            Text(AppInfo.name).foregroundStyle(sidebarInk).font(.system(size: 14, weight: .bold, design: .rounded))
                         }
                     }.buttonStyle(.plain).selectionDisabled().help(UtilityWords.labels(l10n.language)[0])
                     normalSidebarRows
@@ -682,7 +682,7 @@ struct UpdatesView: View {
         Section(l10n.s.updatesSection) {
             if AppInfo.managedByOrbit {
                 Label("Updates come with Orbit", systemImage: "arrow.triangle.2.circlepath")
-                SettingsCaptionText("YQ Utilities is included in Orbit’s signed updates. Manage automatic updates and check for new versions in Orbit’s Updates menu.")
+                SettingsCaptionText("Orbit Utilities is included in Orbit’s signed updates. Manage automatic updates and check for new versions in Orbit’s Updates menu.")
             } else {
                 Toggle(l10n.s.autoCheckToggle, isOn: $autoCheck)
                     .onChange(of: autoCheck) { _, value in

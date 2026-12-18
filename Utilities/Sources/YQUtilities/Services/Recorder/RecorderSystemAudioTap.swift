@@ -201,7 +201,7 @@ final class RecorderSystemAudioTap: @unchecked Sendable {
         var tapID = AudioObjectID(0)
         guard let uuid = createPrivateAudioTap(pid == nil ? .stereoGlobalExcluding : .stereoMixdown,
                                                processes: objects as [NSNumber], deviceUID: nil,
-                                               name: "YQUtilities Recorder", muteBehavior: .unmuted, id: &tapID)
+                                               name: "Orbit Utilities Recorder", muteBehavior: .unmuted, id: &tapID)
         else { return false }
         self.tapID = tapID
         tapUID = uuid.uuidString
@@ -285,7 +285,7 @@ final class RecorderSystemAudioTap: @unchecked Sendable {
         guard aggregateID == 0, let clock,
               let hostUID = Self.hostDeviceUID() else { return }
         let aggregate: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "YQUtilities Recorder",
+            kAudioAggregateDeviceNameKey: "Orbit Utilities Recorder",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceMainSubDeviceKey: hostUID,

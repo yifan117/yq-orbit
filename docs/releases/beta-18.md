@@ -4,4 +4,4 @@ Build 34 · Apple silicon · macOS 14 or later
 
 ### Menu redesign
 
-Choose your tools, arrange the tabs in your menu and preview the result in YQ Utilities settings.
+Choose your tools, arrange the tabs in your menu and preview the result in Orbit Utilities settings.

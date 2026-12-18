@@ -2073,6 +2073,9 @@ enum FeatureCatalogTests {
                "loginwindow is protected")
         suite.expect(KillProcessSupport.isProtected(pid: ProcessInfo.processInfo.processIdentifier, name: "YQUtilities"),
                "current app PID is protected")
+        suite.expect(KillProcessSupport.isProtected(pid: 12345, name: "OrbitUtilities")
+                     && KillProcessSupport.isProtected(pid: 12345, name: "Orbit Utilities"),
+                     "protect the renamed companion executable and display name")
         suite.expect(!KillProcessSupport.isProtected(pid: 12345, name: "Safari", path: "/Applications/Safari.app/Contents/MacOS/Safari"),
                "ordinary user app is not protected")
         suite.expect(KillProcessSupport.numberComesBefore(90, 10, lhsPID: 2, rhsPID: 1,

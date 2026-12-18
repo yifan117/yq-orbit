@@ -55,4 +55,4 @@ Effects-store checks cover 13 cases for transient pin-meter leases, persistence,
 6. Fixed-output software volume now has an opt-in physical media-key path, separately from monitor/DDC handling. It caches only the output UID on the keyboard thread and queues gain changes on main. Ownership/repeat/modifier/device-change behavior has 16 pure event checks; live HDMI/DisplayPort and Accessibility authorization remain hardware acceptance gates.
 7. The saved notary profile was rechecked during this pass and is absent. This candidate is signed locally and has not received fresh notarisation/stapling. No Gatekeeper or quarantine protection was disabled.
 
-Run `ORBIT_TEST_SIGN_IDENTITY='matching Developer ID' bash Utilities/Tools/test-orbit-audio.sh '/absolute/path/to/YQ Utilities.app'` for focused production-file checks. Model tests use explicit boundary doubles and do not mutate real hardware.
+Run `ORBIT_TEST_SIGN_IDENTITY='matching Developer ID' bash Utilities/Tools/test-orbit-audio.sh '/absolute/path/to/Orbit Utilities.app'` for focused production-file checks. Model tests use explicit boundary doubles and do not mutate real hardware.

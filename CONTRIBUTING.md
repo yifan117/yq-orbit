@@ -10,4 +10,4 @@ The official build is signed and notarised by YQ Software Solutions. Local build
 
 Submit only work you have permission to contribute under the applicable terms. Contributions do not transfer copyright to YQ. For imported code, fonts, artwork, templates or data, include the original URL, revision or date, licence and attribution. Keep required notices with the material and check that the distributed app includes them where required. Flag uncertain rights before merging.
 
-When modifying upstream work, record the date and nature of the changes. For YQ Utilities update [the upstream record](Utilities/UPSTREAM.md) and preserve original notices. See [official build guidance](TRADEMARKS.md).
+When modifying upstream work, record the date and nature of the changes. For Orbit Utilities update [the upstream record](Utilities/UPSTREAM.md) and preserve original notices. See [official build guidance](TRADEMARKS.md).

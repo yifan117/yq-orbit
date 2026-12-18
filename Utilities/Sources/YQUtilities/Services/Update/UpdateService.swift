@@ -103,7 +103,7 @@ final class UpdateService: ObservableObject {
 
     func check(manual: Bool) {
         if AppInfo.managedByOrbit {
-            state = .failed("YQ Utilities updates with Orbit. Use Check for Updates in Orbit.")
+            state = .failed("Orbit Utilities updates with Orbit. Use Check for Updates in Orbit.")
             return
         }
         if AppInfo.isDeveloperBuild {

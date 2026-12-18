@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vorssaint
 
-# Builds YQUtilities, assembles the .app bundle, signs it and (with --install)
+# Builds Orbit Utilities, assembles the .app bundle, signs it and (with --install)
 # installs it into /Applications.
 #
 # The bundle is staged in a temporary directory outside ~/Documents: folders synced
@@ -26,7 +26,7 @@ trap cleanup EXIT
 # into the build sweeps like any other ending.
 trap 'exit 1' INT TERM HUP
 
-# Flags: --dev builds the local-only "YQUtilities (Developer)" variant (its own
+# Flags: --dev builds the local-only "Orbit Utilities (Developer)" variant (its own
 # bundle id, so it coexists with the official app); --install puts it in /Applications.
 DEV=0
 INSTALL=0
@@ -43,15 +43,15 @@ for arg in "$@"; do
 done
 
 if (( DEV )); then
-    APP_NAME="YQUtilities (Developer)"
-    EXECUTABLE="YQUtilitiesDeveloper"
+    APP_NAME="Orbit Utilities (Developer)"
+    EXECUTABLE="OrbitUtilitiesDeveloper"
     APP_BUNDLE_ID="com.yqsoftware.utilities.dev"
     BUILD_VARIANT_FLAGS=(-D YQUTILITIES_DEVELOPMENT)
     APP_OPTIMIZATION_FLAGS=(-Onone)
     BUILD_CONFIGURATION="debug"
 else
-    APP_NAME="YQ Utilities"
-    EXECUTABLE="YQUtilities"
+    APP_NAME="Orbit Utilities"
+    EXECUTABLE="OrbitUtilities"
     APP_BUNDLE_ID="com.yqsoftware.utilities"
     BUILD_VARIANT_FLAGS=()
     APP_OPTIMIZATION_FLAGS=(-O)
@@ -682,7 +682,7 @@ swiftc "${APP_OPTIMIZATION_FLAGS[@]}" -incremental -enable-batch-mode -j "${YQ_B
     -output-file-map "$APP_OUTPUT_FILE_MAP" \
     -target "$TARGET" -sdk "$SDK" "${SDK_COMPAT_FLAGS[@]}" "${VM_STATISTICS_COMPAT_FLAGS[@]}" "${HID_EVENT_SYSTEM_FLAGS[@]}" \
     "${CORE_AUDIO_TAP_FLAGS[@]}" "${GIF_CODEC_FLAGS[@]}" \
-    "${BUILD_VARIANT_FLAGS[@]}" \
+    -module-name YQUtilities "${BUILD_VARIANT_FLAGS[@]}" \
     "${APP_SOURCES[@]}" "${GIF_CODEC_OBJECTS[@]}" -o "build/$EXECUTABLE"
 xcrun dyld_info -imports "build/$EXECUTABLE" | awk -f Tests/AudioTapImports.awk
 
@@ -750,7 +750,7 @@ cp Resources/OrbitAudioUnitHost.entitlements "$AU_HOST/Contents/Resources/Signin
 # App Intents extraction requires full Xcode, not the standalone CLT.
 # Keep local builds possible; customer release checks must require metadata.
 if INTENTS_PROCESSOR="$(xcrun --find appintentsmetadataprocessor 2>/dev/null)"; then
-    "$INTENTS_PROCESSOR" --binary-file "build/$EXECUTABLE" --module-name "$EXECUTABLE" \
+    "$INTENTS_PROCESSOR" --binary-file "build/$EXECUTABLE" --module-name YQUtilities \
         --sdk-root "$SDK" --target-triple "$TARGET" --deployment-target 14.0 \
         --output "$STAGE/Contents/Resources" --compile-time-extraction
 else
@@ -766,9 +766,9 @@ for lproj in Resources/FinderNewFileExtension/*.lproj(N); do
 done
 cp -R Resources/FinderNewFileTemplates "$STAGE/Contents/Resources/"
 cp CHANGELOG.md "$STAGE/Contents/Resources/CHANGELOG.md"
-cp LICENSE "$STAGE/Contents/Resources/YQ-Utilities-LICENSE.txt"
+cp LICENSE "$STAGE/Contents/Resources/Orbit-Utilities-LICENSE.txt"
 cp Resources/AutoEq-LICENSE.txt "$STAGE/Contents/Resources/AutoEq-LICENSE.txt"
-cp UPSTREAM.md "$STAGE/Contents/Resources/YQ-Utilities-UPSTREAM.md"
+cp UPSTREAM.md "$STAGE/Contents/Resources/Orbit-Utilities-UPSTREAM.md"
 for lproj in Resources/*.lproj(N); do
     cp -R "$lproj" "$STAGE/Contents/Resources/"
 done

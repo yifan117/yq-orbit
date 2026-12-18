@@ -4204,7 +4204,11 @@ enum ScreenshotFeatureTests {
 
         // Muting every microphone, not just the one the Mac is set to: an app
         // pointed at a device of its own has to go silent too.
-        suite.expect(MicMuteSupport.isOwnDevice(name: "YQUtilities Mixer")
+        suite.expect(MicMuteSupport.isOwnDevice(name: "Orbit Utilities Mixer")
+                && MicMuteSupport.isOwnDevice(name: "Orbit Utilities AirPlay")
+                && MicMuteSupport.isOwnDevice(name: "Orbit Utilities Island Levels")
+                && MicMuteSupport.isOwnDevice(name: "Orbit Utilities Recorder")
+                && MicMuteSupport.isOwnDevice(name: "YQUtilities Mixer")
                 && MicMuteSupport.isOwnDevice(name: "YQUtilities AirPlay")
                 && MicMuteSupport.isOwnDevice(name: "YQUtilities Island Levels")
                 && MicMuteSupport.isOwnDevice(name: "YQUtilities Recorder")

@@ -20,7 +20,10 @@ struct QuickAction: Identifiable, Equatable {
 
   static func sanitized(_ value: [String]) -> [String] {
     var seen = Set<String>()
-    return Array(value.filter { id in
+    let migrated = value.map { id in
+      id == "tool:" + Tool.legacyUtilitiesTitle ? "tool:" + Tool.utilities.rawValue : id
+    }
+    return Array(migrated.filter { id in
       catalog.contains { $0.id == id } && seen.insert(id).inserted
     }.prefix(maximum))
   }

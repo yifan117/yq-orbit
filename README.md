@@ -2,7 +2,7 @@
 
 Free, open-source tools for your Mac’s notch. Control music, hold files between apps, run Focus and break timers, and keep a task awake. Install only on Apple silicon with macOS 14 or later.
 
-**0.2.8 Beta 18.1 · Build 35**
+**0.2.8 Beta 18.2 · Build 36**
 
 [Download the signed app](https://getorbitmac.com/api/free-download) · [Release log](https://getorbitmac.com/releases/) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
@@ -11,7 +11,7 @@ Free, open-source tools for your Mac’s notch. Control music, hold files betwee
 
 Open Orbit’s menu or scroll below Suggestions in Tools to find **Buy me a coffee**. Support is optional and opens the public creator page.
 
-Choose **Orbit → Release log…** beside the notch for the full version history. [Beta 18.1](docs/releases/beta-18.1.md) improves Spotify controls and adds a custom colour editor inside Settings. The [menu redesign](docs/releases/beta-18.md) brings **My tools**, **By task** and **Quick find** to YQ Utilities. Press **⌘K** in its settings to search across 81 optional tools. Choose **Menu bar** to arrange your tabs and preview your selection.
+Choose **Orbit → Release log…** beside the notch for the full version history. [Beta 18.2](docs/releases/beta-18.2.md) brings the companion under the **Orbit Utilities** name. Open **Tools → All tools → Orbit Utilities → Open My tools** to get started. The [menu redesign](docs/releases/beta-18.md) brings **My tools**, **By task** and **Quick find** to Orbit Utilities. Press **⌘K** in its settings to search across 81 optional tools. Choose **Menu bar** to arrange your tabs and preview your selection.
 
 <p><img src="docs/screenshots/my-tools.png" width="56%" alt="My tools with four example tools"><img src="docs/screenshots/menu-bar.png" width="33%" alt="Menu bar tab order and icon picker"></p>
 
@@ -59,11 +59,11 @@ Click the caret and then the pencil. Orbit now finds more running menu bar apps,
 
 [Read the release notes](docs/releases/beta-16.md) or [try five local tools](docs/tools-27.md). Press Control–Option–K to find World clocks, Math pad, Text cleanup, Dev tools or Compare text. Choose **Customize quick actions…** in the Orbit menu to pin up to five tabs or tools.
 
-Open **Audio** to adjust supported devices. The optional [YQ Utilities](Utilities/README.md) companion adds an experimental mixer and effects. See the [audio coverage and limits](docs/orbit-audio-parity.md). Enabling audio processing is separate from opening the panel.
+Open **Audio** to adjust supported devices. The optional [Orbit Utilities](Utilities/README.md) companion adds an experimental mixer and effects. See the [audio coverage and limits](docs/orbit-audio-parity.md). Enabling audio processing is separate from opening the panel.
 
 ## Build on a Mac
 
-Build `Utilities/` first, export `Utilities/build/YQUtilities --orbit-catalog > Resources/UtilitiesCatalog.json`, then run `ORBIT_WITH_UTILITIES=1 Scripts/build.sh`. Choose a signing identity explicitly as with any distribution build. The companion never starts with Orbit and requires separate optional macOS approvals.
+Build `Utilities/` first, export `Utilities/build/OrbitUtilities --orbit-catalog > Resources/UtilitiesCatalog.json`, then run `ORBIT_WITH_UTILITIES=1 Scripts/build.sh`. Choose a signing identity explicitly as with any distribution build. The companion never starts with Orbit and requires separate optional macOS approvals.
 
 Install Xcode Command Line Tools and use Swift 5.10 or newer.
 

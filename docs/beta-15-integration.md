@@ -2,7 +2,7 @@
 
 Unreleased candidate · Build 25 · macOS 14 or later · Apple silicon
 
-Orbit can open the optional YQ Utilities feature chooser from Tools. The companion runs separately and starts no utilities until you choose them. Its settings and permissions are separate from Orbit. Closing Orbit does not silently uninstall or reset your choices.
+Orbit can open the optional Orbit Utilities feature chooser from Tools. The companion runs separately and starts no utilities until you choose them. Its settings and permissions are separate from Orbit. Closing Orbit does not silently uninstall or reset your choices.
 
 The companion includes window and Dock tools, mouse and keyboard controls, app management, extended audio controls, capture/editing tools, display controls and monitoring. Availability depends on your Mac, connected hardware, optional permissions and player/provider support. Hosted capture links are not available in this candidate.
 

@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 (cd Utilities && YQ_BUILD_JOBS="${YQ_BUILD_JOBS:-4}" ./build.sh)
 catalog=$(mktemp .build/utilities-catalog.XXXXXXXX)
 trap 'rm -f "$catalog"' EXIT
-Utilities/build/YQUtilities --orbit-catalog > "$catalog"
+Utilities/build/OrbitUtilities --orbit-catalog > "$catalog"
 python3 - "$catalog" <<'PY'
 import json,sys,re,pathlib
 rows=json.load(open(sys.argv[1]))
