@@ -19,7 +19,7 @@ To share feedback, expand the notch and choose **Orbit → Suggestions…**. You
 
 No purchase or account is required to run Orbit. Everyone receives the same features and updates. Accounts are optional for suggestions.
 
-If Orbit saves you time, you can support development with US$5 once or US$5 per month. Monthly contributions renew until cancelled. Supporters get priority support, and I give their feature suggestions extra consideration when planning updates. All app features and updates stay free for everyone. Manage or cancel future renewals online at https://getorbitmac.com/support/manage/.
+If Orbit saves you time, you can support development with US$5 once or US$5 per month. Monthly contributions renew until cancelled. All app features and updates stay free for everyone. Manage or cancel future renewals online at https://getorbitmac.com/support/manage/.
 
 ## Install
 
