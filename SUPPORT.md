@@ -8,6 +8,6 @@ Optional support at https://yqsoftwaresolutions.com/#support helps maintain this
 
 ## Using Orbit with SoundSource
 
-Choose **Prefer Orbit over SoundSource** in the mixer options to let Orbit manage playback. While the mixer is enabled, Orbit asks SoundSource to quit and waits for it to close before processing audio. If Orbit closed SoundSource, it reopens it when you disable this option, turn off the mixer or quit Orbit Utilities.
+On macOS 14.4 or later, choose **App volume → Options → Prefer Orbit over SoundSource** in Orbit Utilities to let Orbit manage playback. While the mixer is enabled, Orbit asks SoundSource to quit and waits for it to close before processing audio. If Orbit closed SoundSource, it reopens it when you disable this option, turn off the mixer or quit Orbit Utilities.
 
 With this option off, SoundSource takes priority while it is running. Orbit pauses app volume, mute, routing, software volume and effects to prevent duplicate playback. Media controls, device selection and hardware volume remain available. Check volume and mute settings in the active mixer before playing audio.
