@@ -8,6 +8,7 @@ on:
       - 'Utilities/Sources/YQUtilities/Services/Audio/OrbitAudioAutomation.swift'
       - 'Utilities/Tools/audio*'
       - 'Utilities/build.sh'
+      - 'Resources/Info.plist'
       - 'Utilities/Sources/YQUtilities/Services/Audio/OrbitAudioControlTypes.swift'
       - 'Utilities/Sources/YQUtilities/Services/Audio/OrbitAudioEffects.swift'
       - 'Utilities/Tests/AudioActions/**'
