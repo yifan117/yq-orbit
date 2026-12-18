@@ -1,26 +1,28 @@
-# Orbit 0.2.8 Beta 18
+# Orbit 0.2.8 Beta 18.1
 
-Build 34 · Apple silicon · macOS 14 or later
+Build 35 · Apple silicon · macOS 14 or later
 
-### Your tools in one place
+### More responsive Spotify controls
 
-Open **YQ Utilities → Open My tools** in Orbit to see the tools you’ve added. Pick a card to adjust its settings or remove it. Your existing selection carries over.
+Orbit keeps responding while Spotify sends track details. Play, pause, seek and volume controls show your changes immediately. Switching players discards late replies from the previous session.
 
-### Set up for a task
+### Custom highlights and update checks
 
-Choose **By task** for video calls, writing, files, capture, development or travel. For example, add a mic shortcut and a camera preview before your next call. Adding a group keeps the tools you already use. Review individual permissions in **Access**.
-
-### Find a tool by name or purpose
-
-Press **⌘K** in YQ Utilities settings to open **Quick find**. Search all 81 tools by what they do. Previous English names still work in search.
-
-### Arrange your menu bar
-
-In **YQ Utilities Settings → Menu bar**, drag tabs into order or use the shortcut menu on a row. Check the preview as you go. Hiding a tab leaves the tool available. Choose **All icons** for the complete set of menu bar symbols.
+Choose **Settings → Highlight → Custom** to preview a colour, then select **Apply** or **Cancel**. Colour controls stay inside Settings so a floating colour picker can’t cover **Check for Updates…**.
 
 ### Update
 
 Choose **Orbit → Check for Updates…**, [download the disk image](https://getorbitmac.com/#install) or run `brew upgrade --cask yifan117/tap/orbit`.
+
+---
+
+# Orbit 0.2.8 Beta 18
+
+Build 34 · Apple silicon · macOS 14 or later
+
+### Menu redesign
+
+Choose your tools, arrange the tabs in your menu and preview the result in YQ Utilities settings.
 
 ---
 

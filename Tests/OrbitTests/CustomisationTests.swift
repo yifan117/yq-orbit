@@ -3,6 +3,23 @@ import Testing
 @testable import Orbit
 
 @MainActor struct CustomisationTests {
+  @Test func customRGBPersistsAndRejectsOutOfRangeValues() {
+    let key = UUID().uuidString
+    let prefs = UserDefaults(suiteName: key)!
+    defer { prefs.removePersistentDomain(forName: key) }
+    let highlight = OrbitHighlight()
+    for value in [0, 0x0000FF, 0xFF0000, 0x008010, 0xFFFFFF] {
+      highlight.chooseCustomRGB(value, in: prefs)
+      highlight.chooseCustomRGB(-1, in: prefs)
+      highlight.chooseCustomRGB(0x1000000, in: prefs)
+      let restored = OrbitHighlight()
+      restored.restore(prefs)
+      #expect(restored.choice == "Custom" && restored.custom == value)
+    }
+    highlight.choose("Mint", in: prefs)
+    #expect(highlight.choice == "Mint" && highlight.custom == 0xFFFFFF)
+  }
+
   @Test func libraryAndFavouritesAreIndependentOfTabs() {
     let suite = "Orbit.Library." + UUID().uuidString
     let prefs = UserDefaults(suiteName: suite)!
