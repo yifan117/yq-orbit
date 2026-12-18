@@ -38,7 +38,9 @@ struct ScreenshotWatermarkPopover: View {
             }
             Divider()
             placementSection
+                .background(OrbitSurface(depth: .well).padding(-6))
         }
+        .tint(UtilityStyle.accent)
         .padding(14)
         .frame(width: 292)
     }
@@ -159,7 +161,7 @@ struct ScreenshotWatermarkPopover: View {
                         .padding(4)
                 } else {
                     Text(preset.text)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(Color(nsColor: ScreenshotRenderer.nsColor(
                             ScreenshotSupport.ColorID(rawValue: preset.color) ?? .white)))
                         .lineLimit(1)
@@ -174,7 +176,7 @@ struct ScreenshotWatermarkPopover: View {
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.12),
+                    .strokeBorder(selected ? UtilityStyle.accent : Color.primary.opacity(0.12),
                                   lineWidth: selected ? 2.5 : 1)
             )
         }
@@ -283,7 +285,7 @@ struct ScreenshotWatermarkPopover: View {
                         } label: {
                             RoundedRectangle(cornerRadius: 3, style: .continuous)
                                 .fill(selected
-                                      ? Color.accentColor.opacity(0.85)
+                                      ? UtilityStyle.accent.opacity(0.85)
                                       : Color.primary.opacity(0.10))
                                 .frame(width: 22, height: 15)
                         }

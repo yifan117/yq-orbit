@@ -167,7 +167,7 @@ struct SettingsView: View {
             // when asked for an unconstrained ideal size, breaking the chain.
             GeometryReader { geometry in
                 VStack(spacing: 0) {
-                    if router.page != .features, let tool = router.sidebarFeature {
+                    if router.page != .features, router.page != .notch, let tool = router.sidebarFeature {
                         HStack(spacing: 12) {
                             ToolStamp(tool: tool)
                             VStack(alignment: .leading, spacing: 3) {
@@ -181,7 +181,14 @@ struct SettingsView: View {
                                 Image(systemName: "lock.shield").accessibilityLabel(FeatureStrings.hub(l10n.language).tabPermissions)
                             }.buttonStyle(.plain).help(FeatureStrings.hub(l10n.language).tabPermissions)
                         }.padding(.horizontal, 20).padding(.vertical, 12)
-                            .background(UtilityStyle.peach.opacity(0.065))
+                            .background(LinearGradient(colors: [UtilityStyle.peach.opacity(0.12), .clear],
+                                                       startPoint: .leading, endPoint: .trailing))
+                    } else if showsPageHeading,
+                              let item = sidebarItems.first(where: { $0.id == selectedSidebarItem }),
+                              item.destination.page == router.page {
+                        OrbitHeading(title: item.title, symbol: item.displaySymbol)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 20).padding(.top, 12)
                     }
                     detail
                 }
@@ -385,6 +392,16 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
+    private func pageSymbol(_ page: SettingsPage, fallback: String) -> some View {
+        if page == .notch {
+            BrandMark(width: 14, tint: .primary)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: fallback)
+        }
+    }
+
+    @ViewBuilder
     private var normalSidebarRows: some View {
         let sections = sidebarSections
         let items = directoryCache.items
@@ -395,7 +412,7 @@ struct SettingsView: View {
                 if !collapsedSectionIDs.contains(section.id) {
                     ForEach(section.items) { item in
                         HStack(spacing: 9) {
-                            Image(systemName: item.icon)
+                            pageSymbol(item.destination.page, fallback: item.displaySymbol)
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(selectedID == item.id
                                     ? AnyShapeStyle(.primary) : AnyShapeStyle(UtilityStyle.accent))
@@ -449,7 +466,11 @@ struct SettingsView: View {
         return Button {
             requestSearchItem(suggestion)
         } label: {
-            Label(group.pageItem.title, systemImage: group.pageItem.icon)
+            Label {
+                Text(group.pageItem.title)
+            } icon: {
+                pageSymbol(group.id, fallback: group.pageItem.icon)
+            }
                 .fontWeight(.semibold)
                 .searchResultRowStyle(isSelected: isSelected)
         }
@@ -465,7 +486,11 @@ struct SettingsView: View {
         return Button {
             requestSearchItem(suggestion)
         } label: {
-            Label(suggestion.title, systemImage: suggestion.icon)
+            Label {
+                Text(suggestion.title)
+            } icon: {
+                pageSymbol(suggestion.item.destination.page, fallback: suggestion.icon)
+            }
                 .searchResultRowStyle(isSelected: isSelected)
                 .padding(.leading, 18)
         }
@@ -618,6 +643,16 @@ struct SettingsView: View {
         FeatureVisibilitySupport.isPageVisible(page, isAvailable: { $0.isAvailable })
     }
 
+    // Pages with a pinned preview or their own introduction already carry a title.
+    private var showsPageHeading: Bool {
+        switch router.page {
+        case .keyDebounce, .superKey, .cutPaste, .autoQuit, .quitProtection, .urlCleaner,
+             .clipboard, .windowLayout, .shelf, .quickTools, .textSnippets, .screenshot,
+             .radialMenu, .commandBar, .shortcuts, .advanced: return true
+        default: return false
+        }
+    }
+
     @ViewBuilder
     private var detail: some View {
         switch router.page {
@@ -632,8 +667,7 @@ struct SettingsView: View {
             }
         case .features: FeatureHubSettings()
         case .textSnippets: TextSnippetsSettings()
-        case .notch: NotchSettings()
-        case .notchMascot: NotchMascotSettings()
+        case .notch, .notchMascot: OrbitIslandSettings()
         case .radialMenu: RadialMenuSettings()
         case .commandBar: CommandBarSettings()
         case .energy: EnergySettings(focus: router.destination.sectionAnchor)
@@ -798,7 +832,7 @@ struct AboutSettings: View {
 
     private var aboutContent: some View {
         VStack(spacing: 14) {
-            BrandBadge(size: 76)
+            UtilityLogo().frame(width: 76, height: 76)
             VStack(spacing: 3) {
                 Text(AppInfo.name)
                     .font(.title2.bold())
@@ -831,9 +865,6 @@ struct AboutSettings: View {
             HStack(spacing: 12) {
                 Button(l10n.s.reviewIntro) {
                     appDelegate()?.showOnboarding()
-                }
-                Button(l10n.s.reviewHighlights) {
-                    appDelegate()?.showUpdateHighlights(isReview: true)
                 }
                 Link(l10n.s.viewOnGitHub, destination: AppInfo.repositoryURL)
             }
@@ -1004,7 +1035,7 @@ struct SupportSettings: View {
                         .frame(width: 78, height: 78)
                     Image(systemName: "heart.fill")
                         .font(.system(size: 29, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(UtilityStyle.peach)
                 }
 
                 VStack(spacing: 7) {

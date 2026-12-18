@@ -26,9 +26,9 @@ struct ScreenCaptureSettings: View {
     }
 
     var body: some View {
-        Form {
+        OrbitPreferences {
             if !availableTools.isEmpty {
-                Section {
+                OrbitGroup {
                     if availableTools.count > 1 {
                         ScreenCaptureToolPicker(tools: availableTools,
                                                 strings: l10n.s,
@@ -47,7 +47,6 @@ struct ScreenCaptureSettings: View {
 
             selectedSettings
         }
-        .formStyle(.grouped)
         .onAppear { reconcileSelection(withDestination: true) }
         .onChange(of: features.revision) { _, _ in
             reconcileSelection(withDestination: false)
@@ -186,7 +185,7 @@ private struct ScreenTextCaptureSettings: View {
     @AppStorage(DefaultsKey.screenOCRDetectQRCodes) private var detectsQRCodes = true
 
     var body: some View {
-        Section {
+        OrbitGroup {
             Button {
                 ScreenTextService.shared.capture()
             } label: {
@@ -219,7 +218,7 @@ private struct ScreenQRCaptureSettings: View {
     @ObservedObject private var permissions = Permissions.shared
 
     var body: some View {
-        Section {
+        OrbitGroup {
             Button {
                 ScreenTextService.shared.captureQR()
             } label: {
@@ -244,7 +243,7 @@ private struct ColorCaptureSettings: View {
     @AppStorage(DefaultsKey.colorPickerBareHex) private var usesBareHex = false
 
     var body: some View {
-        Section {
+        OrbitGroup {
             Button {
                 ColorSamplerService.shared.pick()
             } label: {

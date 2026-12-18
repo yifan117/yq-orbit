@@ -43,10 +43,10 @@ struct ScreenshotCanvasExpansionPreview: View {
                 cg.setFillColor(fill == .transparent ? Self.checker : fill.cgColor)
                 cg.fill(outer)
                 cg.restoreGState()
-                cg.setStrokeColor(CGColor(srgbRed: 0.04, green: 0.52, blue: 1, alpha: 1))
+                cg.setStrokeColor(NSColor(UtilityStyle.accent).cgColor)
                 cg.setLineWidth(1)
                 cg.stroke(outer.insetBy(dx: 0.5, dy: 0.5))
-                cg.setStrokeColor(CGColor(srgbRed: 0.04, green: 0.52, blue: 1, alpha: 0.9))
+                cg.setStrokeColor(NSColor(UtilityStyle.accent).withAlphaComponent(0.9).cgColor)
                 cg.setLineWidth(layout.gripLineWidth)
                 for dot in layout.grips {
                     cg.setFillColor(CGColor(gray: 1, alpha: 1))

@@ -69,7 +69,7 @@ struct RadialMenuVisualCanvas: View {
                     }
                     .foregroundStyle(profileColor)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .help(text.backButton)
             } else {
                 Text(text.pageTitle)
@@ -143,7 +143,7 @@ struct RadialMenuVisualCanvas: View {
 
     private var wheelBackplate: some View {
         Circle()
-            .fill(Color.black.opacity(0.42))
+            .fill(Theme.spaceGradient)
             .overlay(
                 Circle()
                     .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
@@ -268,7 +268,7 @@ struct RadialMenuVisualCanvas: View {
     private var centerHub: some View {
         ZStack {
             Circle()
-                .fill(Color(red: 0.12, green: 0.13, blue: 0.16))
+                .fill(Theme.spaceGradient)
                 .overlay(
                     Circle()
                         .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)

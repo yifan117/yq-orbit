@@ -115,6 +115,11 @@ struct RadialMenuView: View {
         discMaterial
             // Glass is glass because of its edge: lit at the top, gone by the
             // bottom. A flat stroke all the way round reads as cut paper.
+            .overlay {
+                Circle().inset(by: 4)
+                    .stroke(profileColor.opacity(0.42), style: StrokeStyle(lineWidth: 1, dash: [2, 6]))
+                    .allowsHitTesting(false)
+            }
             .overlay(Circle().strokeBorder(PanelSurface.rimHighlight(for: colorScheme), lineWidth: 1.2))
             .overlay(Circle().strokeBorder(PanelSurface.border(for: colorScheme), lineWidth: 0.8))
             .overlay(sliceGuides)
@@ -222,7 +227,7 @@ struct RadialMenuView: View {
     private var hubFace: some View {
         if let index = service.highlightedIndex, items.indices.contains(index) {
             Text(items[index].displayName(text, nowPlayingState: service.nowPlayingState))
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .multilineTextAlignment(.center)
                 .lineLimit(3)
                 .minimumScaleFactor(0.8)
@@ -230,7 +235,7 @@ struct RadialMenuView: View {
         } else if let parent = service.trail.last {
             VStack(spacing: 3) {
                 Image(systemName: "chevron.backward")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .foregroundStyle(.secondary)
                 Text(parent.isEmpty ? text.kindSubmenu : parent)
                     .font(.system(size: 9, weight: .medium))
@@ -340,7 +345,7 @@ private struct RadialChipView: View {
                     .frame(width: 34, height: 34)
             } else {
                 Image(systemName: "music.note")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 20, weight: .semibold, design: .rounded))
                     .foregroundStyle(highlighted ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
             }
         } else if item.symbolName.isEmpty, let customImage = RadialMenuIconStore.customIcon(for: item) {
@@ -355,7 +360,7 @@ private struct RadialChipView: View {
                 .frame(width: 34, height: 34)
         } else {
             Image(systemName: item.effectiveSymbolName)
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: 20, weight: .semibold, design: .rounded))
                 .foregroundStyle(highlighted ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
         }
     }

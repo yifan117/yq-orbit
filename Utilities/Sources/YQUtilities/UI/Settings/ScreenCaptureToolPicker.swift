@@ -16,9 +16,20 @@ struct ScreenCaptureToolPicker: View {
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            picker
-                .pickerStyle(.segmented)
-                .controlSize(.large)
+            HStack(spacing: 4) {
+                ForEach(tools, id: \.self) { tool in
+                    Button { selection = tool } label: {
+                        Label(tool.settingsTitle(strings, language: language), systemImage: tool.systemImageName)
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .fixedSize().padding(.horizontal, 10).padding(.vertical, 7)
+                            .foregroundStyle(selection == tool ? UtilityStyle.accent : Color.secondary)
+                            .background(UtilityStyle.peach.opacity(selection == tool ? 0.19 : 0), in: Capsule())
+                    }
+                    .buttonStyle(OrbitPress())
+                    .accessibilityAddTraits(selection == tool ? .isSelected : [])
+                }
+            }
+            .fixedSize()
             picker
                 .pickerStyle(.menu)
         }

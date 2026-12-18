@@ -93,7 +93,8 @@ struct MonitorPanelConfig: View {
             }
             if let block = currentBlock, block != .mixer {
                 Text(block.section.title(l10n.s))
-                    .font(.subheadline.weight(.medium))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .foregroundStyle(UtilityStyle.accent)
                 LazyVGrid(columns: monitorLargeTokenColumns, spacing: 10) {
                     itemTiles(for: block)
                 }

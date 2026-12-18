@@ -26,7 +26,8 @@ struct RecorderExportSpeedControl: View {
             isPresented = true
         } label: {
             Label(label(model.document.exportTiming.speed), systemImage: "speedometer")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(UtilityStyle.accent)
                 .monospacedDigit()
         }
         .buttonStyle(.borderless)
@@ -37,8 +38,7 @@ struct RecorderExportSpeedControl: View {
         .disabled(model.isExporting)
         .popover(isPresented: $isPresented) {
             VStack(alignment: .leading, spacing: 14) {
-                Text(strings.speed)
-                    .font(.headline)
+                OrbitHeading(title: strings.speed, symbol: "speedometer")
 
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 8) {
                     ForEach(RecorderExportTiming.presets, id: \.self) { speed in
@@ -47,6 +47,7 @@ struct RecorderExportSpeedControl: View {
                         } label: {
                             Text(label(speed))
                                 .fontWeight(abs(draftSpeed - speed) < 0.001 ? .bold : .regular)
+                                .foregroundStyle(abs(draftSpeed - speed) < 0.001 ? UtilityStyle.accent : Color.primary)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)

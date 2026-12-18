@@ -10,17 +10,24 @@ struct UtilityCapability: Codable, Identifiable {
   var alias: String?
 }
 
+/// Only navigation is accepted from the companion. Orbit owns the panel and its preferences.
+enum IslandDestination: String, CaseIterable {
+  case appearance, tabs, tools
+
+  init?(url: URL) {
+    guard let destination = Self.allCases.first(where: {
+      url.absoluteString == "orbit-mac://island/" + $0.rawValue
+    }) else { return nil }
+    self = destination
+  }
+}
+
 /// Loads nothing in the companion until the person deliberately opens it.
 @MainActor final class OrbitUtilities: ObservableObject {
   static let shared = OrbitUtilities()
   nonisolated static let identifier = "com.yqsoftware.utilities"
-  static let islandChanged = Notification.Name("com.yqsoftware.utilities.islandChanged")
-  @Published private(set) var alternativeIsland = false
   @Published private(set) var error = ""
-  var onIslandChange: ((Bool) -> Void)?
-  private var installed = false
   private var launchRevision = 0
-  private var tokens = [NSObjectProtocol]()
   var bundle: URL? {
     let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/\(Tool.utilities.rawValue).app")
     return FileManager.default.fileExists(atPath: url.path) ? url : nil
@@ -32,37 +39,6 @@ struct UtilityCapability: Codable, Identifiable {
     else { return [] }
     return catalog
   }()
-  static func usesAlternativeIsland(running: Bool, available: Bool, enabled: Bool) -> Bool {
-    running && available && enabled
-  }
-  func install() {
-    guard !installed else { return }
-    installed = true
-    let workspace = NSWorkspace.shared.notificationCenter
-    for event in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-      tokens.append(workspace.addObserver(forName: event, object: nil, queue: .main) { [weak self] notification in
-        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-          app.bundleIdentifier == Self.identifier else { return }
-        Task { @MainActor in self?.refreshIsland() }
-      })
-    }
-    tokens.append(DistributedNotificationCenter.default().addObserver(
-      forName: Self.islandChanged, object: nil, queue: .main) { [weak self] _ in
-        Task { @MainActor in self?.refreshIsland() }
-      })
-    refreshIsland()
-  }
-  func refreshIsland() {
-    let running = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == Self.identifier }
-    // Synchronize only on a launch/quit/explicit companion change; no polling timer.
-    CFPreferencesAppSynchronize(Self.identifier as CFString)
-    let available = CFPreferencesCopyAppValue("featureAvailable.notch" as CFString, Self.identifier as CFString) as? Bool ?? false
-    let enabled = CFPreferencesCopyAppValue("notchEnabled" as CFString, Self.identifier as CFString) as? Bool ?? false
-    let active = Self.usesAlternativeIsland(running: running, available: available, enabled: enabled)
-    guard active != alternativeIsland else { return }
-    alternativeIsland = active
-    onIslandChange?(active)
-  }
   var caretPlacementCompanion: NSRunningApplication? {
     guard let bundle,
       Bundle(url: bundle)?.object(forInfoDictionaryKey: "OrbitCaretPlacementSupport") as? Bool == true

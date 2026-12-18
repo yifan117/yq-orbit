@@ -14,6 +14,7 @@ import SwiftUI
 /// turns into a wall of lists (issues #358, #423).
 struct AppBundleList<Accessory: View>: View {
     let title: String
+    let symbol: String
     let caption: String
     let addTitle: String
     let removeLabel: String
@@ -32,7 +33,7 @@ struct AppBundleList<Accessory: View>: View {
     @State private var isExpanded: Bool
     @State private var showingAppPicker = false
 
-    init(title: String,
+    init(symbol: String = "app.dashed", title: String,
          caption: String,
          addTitle: String,
          removeLabel: String,
@@ -42,6 +43,7 @@ struct AppBundleList<Accessory: View>: View {
          onAdd: @escaping (String) -> Void,
          onRemove: @escaping (String) -> Void,
          @ViewBuilder accessory: @escaping (String) -> Accessory) {
+        self.symbol = symbol
         self.title = title
         self.caption = caption
         self.addTitle = addTitle
@@ -61,7 +63,7 @@ struct AppBundleList<Accessory: View>: View {
                 HStack(spacing: 9) {
                     Image(nsImage: InstalledApps.icon(for: bundleID))
                         .resizable()
-                        .frame(width: 18, height: 18)
+                        .frame(width: 22, height: 22)
                     if let location = InstalledApps.location(for: bundleID) {
                         // Path identities all display the file's own name —
                         // every bundled runtime is "java" (issue #1009) — so
@@ -92,9 +94,10 @@ struct AppBundleList<Accessory: View>: View {
                         Image(systemName: "minus.circle.fill")
                             .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                     .accessibilityLabel(removeLabel)
                 }
+                .padding(8).orbitPane(radius: 10)
             }
 
             Button {
@@ -114,13 +117,9 @@ struct AppBundleList<Accessory: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         } label: {
             HStack {
-                Text(title)
+                OrbitHeading(title: title, symbol: symbol, compact: true)
                 Spacer()
-                if !bundleIDs.isEmpty {
-                    Text("\(bundleIDs.count)")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
+                if !bundleIDs.isEmpty { OrbitCount(value: bundleIDs.count) }
             }
         }
         .sheet(isPresented: $showingAppPicker) {
@@ -171,7 +170,7 @@ struct AppBundleList<Accessory: View>: View {
 }
 
 extension AppBundleList where Accessory == EmptyView {
-    init(title: String,
+    init(symbol: String = "app.dashed", title: String,
          caption: String,
          addTitle: String,
          removeLabel: String,
@@ -180,7 +179,7 @@ extension AppBundleList where Accessory == EmptyView {
          acceptsExecutables: Bool = false,
          onAdd: @escaping (String) -> Void,
          onRemove: @escaping (String) -> Void) {
-        self.init(title: title,
+        self.init(symbol: symbol, title: title,
                   caption: caption,
                   addTitle: addTitle,
                   removeLabel: removeLabel,

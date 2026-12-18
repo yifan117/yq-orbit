@@ -1,10 +1,12 @@
 # Capability parity review · integration candidate
 
+**Historical comparison.** The current companion offers 68 tools. The 13 entries from `notch` through `notchMascot` below describe the original integration. Orbit now owns the panel. The separate editor, tours and activation paths have been retired. Remaining shared implementation code does not imply those extensions are available.
+
 Reviewed 17 December 2026 against https://vorssaint.com/ and the upstream feature catalog at revision `72f0b57494a87af5ddb699ee44ff2af1a16697eb`.
 
 The source catalog has **81 modules**, including capabilities not listed individually on the homepage. Orbit Beta 14 has 3 broad equivalents, 27 partial equivalents and 51 missing equivalents at this granularity. Presence is a source comparison, not proof of identical behavior.
 
-The complete GPL module source is retained in `Utilities/`, with its original notices and codec licences. YQ identity, art, bundle ids, signing team, support links and update ownership are separate. Modules run in a companion process only after an explicit open. First run has no enabled utilities. Availability removes disabled features from surfaces and tears down their services. Users grant this app its own optional permissions.
+The original integration retained the GPL module source in `Utilities/`, with its original notices and codec licences. YQ identity, art, bundle ids, signing team, support links and update ownership are separate. Modules run in a companion process only after an explicit open. First run has no enabled utilities. Availability removes disabled features from surfaces and tears down their services. Users grant this app its own optional permissions.
 
 Do not advertise complete tested parity. Deterministic tests, interactive checks, permission-limited behavior and hardware/provider field validation are distinct. Hosted capture links need a separately reviewed YQ backend and are disabled before any upload. Feedback uses the existing signed-in suggestion page. Face unlock is excluded; there is no such feature in the imported catalog.
 

@@ -2,7 +2,7 @@
 "NSAppleEventsUsageDescription" = "El Orbit Utilities fa servir l’automatització per traslladar arxius, enviar ítems a la paperera, obrir les ordres sol·licitades i controlar la reproducció de les apps multimèdia.";
 
 /* macOS Screen & System Audio Recording permission prompt. */
-"NSAudioCaptureUsageDescription" = "El Orbit Utilities fa servir l’àudio de les apps per al mesclador de volum i les barres de música de la Dynamic Island. Tu decideixes si vols incloure el so del Mac en gravacions només d’àudio o de pantalla, transmetre’l per AirPlay o compartir una gravació.";
+"NSAudioCaptureUsageDescription" = "El Orbit Utilities fa servir l’àudio de les apps per al mesclador de volum. Tu decideixes si vols incloure el so del Mac en gravacions només d’àudio o de pantalla, transmetre’l per AirPlay o compartir una gravació.";
 
 /* macOS Bluetooth permission prompt. */
 "NSBluetoothAlwaysUsageDescription" = "El Orbit Utilities fa servir el Bluetooth només per consultar la bateria dels perifèrics connectats. Res no surt del Mac.";

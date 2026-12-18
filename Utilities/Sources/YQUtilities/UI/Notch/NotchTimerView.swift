@@ -111,17 +111,17 @@ struct NotchTimerView: View {
                     // Beside a wide camera a long name narrows a little rather
                     // than losing its last letters.
                     Text(current)
-                        .font(.system(size: NotchTimerSupport.ModePicker.labelSize, weight: .medium))
+                        .font(.system(size: NotchTimerSupport.ModePicker.labelSize, weight: .medium, design: .rounded))
                         .lineLimit(1)
                         .minimumScaleFactor(NotchTimerSupport.ModePicker.menuMinimumScale)
                 } else {
                     // Past the sections button a side can be too narrow for
                     // a long name; the mode's glyph names it instead.
                     Image(systemName: NotchTimerSupport.ModePicker.symbol(for: mode))
-                        .font(.system(size: NotchTimerSupport.ModePicker.labelSize, weight: .medium))
+                        .font(.system(size: NotchTimerSupport.ModePicker.labelSize, weight: .medium, design: .rounded))
                 }
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
             }
             .foregroundStyle(.white.opacity(0.85))
             .padding(.horizontal, NotchTimerSupport.ModePicker.labelPadding)
@@ -150,7 +150,7 @@ struct NotchTimerView: View {
                 let selected = mode == candidate
                 Button { NotchService.shared.selectTimerMode(candidate) } label: {
                     Text(title(for: candidate))
-                        .font(.system(size: NotchTimerSupport.ModePicker.labelSize, weight: .medium))
+                        .font(.system(size: NotchTimerSupport.ModePicker.labelSize, weight: .medium, design: .rounded))
                         .lineLimit(1)
                         .foregroundStyle(selected ? .white : .white.opacity(0.5))
                         .padding(.horizontal, NotchTimerSupport.ModePicker.labelPadding)
@@ -216,7 +216,7 @@ struct NotchTimerView: View {
         let progress = service.session.mode == .pomodoro
             ? String(format: text.sessionProgress, service.session.sessionNumber, service.session.configuration.totalSessions)
             : nil
-        let phase = Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.orange)
+        let phase = Text(title).font(.system(size: 13, weight: .semibold, design: .rounded)).foregroundStyle(.orange)
         let place = progress.map { Text($0).font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary) }
         return ViewThatFits(in: .horizontal) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -271,12 +271,12 @@ struct NotchTimerView: View {
         }) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.system(size: 9.5, weight: .medium)).foregroundStyle(.secondary)
+                    .font(.system(size: 9.5, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.tail)
                 HStack(spacing: 3) {
                     Text(display(option, current))
-                        .font(.system(size: 12, weight: .semibold)).monospacedDigit().foregroundStyle(.orange)
-                    Image(systemName: "chevron.down").font(.system(size: 7, weight: .semibold)).foregroundStyle(.secondary)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit().foregroundStyle(.orange)
+                    Image(systemName: "chevron.down").font(.system(size: 7, weight: .semibold, design: .rounded)).foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 4)
@@ -332,7 +332,7 @@ struct NotchTimerView: View {
     private func roundButton(symbol: String, title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 23, weight: .semibold))
+                .font(.system(size: 23, weight: .semibold, design: .rounded))
                 .foregroundStyle(.orange)
                 .frame(width: 52, height: 52)
                 .background(Color.orange.opacity(0.28), in: Circle())

@@ -145,7 +145,7 @@ struct MonitorAlertsControls: View {
     private var checklist: some View {
         VStack(alignment: .leading, spacing: 7) {
             Text(text.caption)
-                .font(.system(size: 9.5))
+                .font(.system(size: 10, design: .rounded))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if AppFeature.monitorCPU.isAvailable {
@@ -200,14 +200,14 @@ struct MonitorAlertsControls: View {
             // user just never hears anything).
             if notificationsDenied, anyAlertEnabled {
                 Text(text.notificationsDenied)
-                    .font(.system(size: 9.5))
+                    .font(.system(size: 10, design: .rounded))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .toggleStyle(.checkbox)
         .controlSize(.small)
-        .font(.system(size: 10.5))
+        .font(.system(size: 11, weight: .medium, design: .rounded).monospacedDigit())
     }
 
     private var anyAlertEnabled: Bool {

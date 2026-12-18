@@ -70,12 +70,12 @@ struct NotchControlsView: View {
                 SettingsRouter.shared.request(AppFeature.brightness.settingsDestination)
                 (NSApp.delegate as? AppDelegate)?.openSettingsWindow()
             }
-        }.buttonStyle(.plain).foregroundStyle(.secondary).font(.system(size: 11))
-        let sun = Image(systemName: "sun.max.fill").font(.system(size: 12, weight: .medium)).frame(width: 18)
+        }.buttonStyle(OrbitPress()).foregroundStyle(.secondary).font(.system(size: 11))
+        let sun = Image(systemName: "sun.max.fill").font(.system(size: 12, weight: .medium, design: .rounded)).frame(width: 18)
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) {
                 sun
-                Text(FeatureStrings.notch(l10n.language).brightness).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                Text(FeatureStrings.notch(l10n.language).brightness).font(.system(size: 12, weight: .semibold, design: .rounded)).lineLimit(1)
                 Spacer(minLength: 4)
                 settings
             }
@@ -172,7 +172,7 @@ struct NotchAudioControls: View {
             if let muted = mixer.systemOutputMuted { adjustOutput(muted: !muted) }
         } label: {
             Image(systemName: mixer.systemOutputMuted == true ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .medium, design: .rounded))
                 .foregroundStyle(mixer.systemOutputMuted == true ? Color.red : Color.white)
                 .contentTransition(.symbolEffect(.replace))
                 .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: mixer.systemOutputMuted)
@@ -225,7 +225,7 @@ private struct NotchLevelChooser: View {
     var body: some View {
         NotchMenuButton(title: title, items: items) {
             Image(systemName: "chevron.down")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 9, weight: .semibold, design: .rounded))
                 .foregroundStyle(.secondary)
                 .frame(width: 16, height: 24)
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -305,7 +305,7 @@ private struct NotchBrightnessControls: View {
     /// Volume leads with its mute button; the sun keeps that button's width
     /// so both sliders start on the same line.
     private var glyph: some View {
-        Image(systemName: "sun.max.fill").font(.system(size: 12, weight: .medium)).frame(width: 18)
+        Image(systemName: "sun.max.fill").font(.system(size: 12, weight: .medium, design: .rounded)).frame(width: 18)
     }
 
     private func displayItems(current: BrightnessDisplay) -> [NotchMenuItem] {
@@ -357,7 +357,7 @@ private struct NotchKeyboardLightControls: View {
             service.setKeyboardLightEnabled(!enabled)
         } label: {
             Image(systemName: service.keyboardLightEnabled == false ? "light.min" : "light.max")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .medium, design: .rounded))
                 .contentTransition(.symbolEffect(.replace))
                 .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: service.keyboardLightEnabled)
                 .frame(width: 18, height: 18)
@@ -429,7 +429,7 @@ struct NotchActionTile: View {
             // The highlight follows the title's actual height. Keep the circles
             // level across the row and leave room for a reading above the title.
             VStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 17, weight: .medium))
+                Image(systemName: symbol).font(.system(size: 17, weight: .medium, design: .rounded))
                     .foregroundStyle(active ? accent.glyph : .white.opacity(0.85))
                     .contentTransition(.symbolEffect(.replace))
                     .frame(width: 40, height: 40)
@@ -457,7 +457,7 @@ struct NotchActionTile: View {
                 // "dom, 10:45 p. m.", needs up to 91 pt on a 68 pt line. The
                 // smaller optical size spaces its letters wider, so scaling
                 // alone would still cut it off.
-                Text(reading).font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                Text(reading).font(.system(size: 11, weight: .semibold, design: .rounded)).monospacedDigit()
                     .foregroundStyle(.white)
                     .allowsTightening(true)
                     .minimumScaleFactor(0.7)
@@ -470,7 +470,7 @@ struct NotchActionTile: View {
             .lineLimit(1)
             .minimumScaleFactor(0.85)
         } else {
-            let text = Text(title).font(.system(size: 11, weight: .medium))
+            let text = Text(title).font(.system(size: 11, weight: .medium, design: .rounded))
             ZStack(alignment: .top) {
                 // Keep the original hover height when a long word fits on one line.
                 text.hidden()
@@ -507,7 +507,7 @@ struct NotchActionTile: View {
                         .hidden()
                         .overlay(alignment: .top) { text.fixedSize(horizontal: false, vertical: true) }
                 }
-                Text(compactTitle).font(.system(size: 11, weight: .medium)).fontWidth(.compressed)
+                Text(compactTitle).font(.system(size: 11, weight: .medium, design: .rounded)).fontWidth(.compressed)
             }
             .frame(height: 28, alignment: .top)
         } else {
@@ -529,7 +529,7 @@ struct NotchActionTile: View {
     }
 
     private func readingTitle(_ text: String) -> some View {
-        Text(text).font(.system(size: 11, weight: .medium))
+        Text(text).font(.system(size: 11, weight: .medium, design: .rounded))
             .foregroundStyle(.white.opacity(0.7))
     }
 }

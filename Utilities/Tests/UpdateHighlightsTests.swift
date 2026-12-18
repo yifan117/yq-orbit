@@ -4,7 +4,7 @@
 import AppKit
 import SwiftUI
 
-/// Lay out the production tour, including its bundled GIF and native buttons,
+/// Lay out the Orbit settings panel
 /// on short displays in every language. No visible window or app settings change.
 enum UpdateHighlightsTests {
     final class L10n: ObservableObject {
@@ -15,22 +15,6 @@ enum UpdateHighlightsTests {
 
     enum NSScreen {
         static let pointerVisibleFrame = CGRect(x: 0, y: 0, width: 1440, height: 900)
-    }
-
-    struct Bundle {
-        static let main = Bundle()
-        func url(forResource name: String, withExtension ext: String, subdirectory: String) -> URL? {
-            URL(fileURLWithPath: "Resources/\(subdirectory)/\(name).\(ext)")
-        }
-    }
-
-    final class FeatureRuntime {
-        static let shared = FeatureRuntime()
-        func setAvailable(_ features: [AppFeature], _ available: Bool) {}
-    }
-
-    final class Delegate {
-        func openSettingsFromHighlights() {}
     }
 
     static func run(_ suite: TestSuite) {
@@ -56,36 +40,50 @@ enum UpdateHighlightsTests {
                     suite.expect(host.frame.width > 0 && host.frame.height > 0
                                  && window.frame.width <= display.width
                                  && window.frame.height <= display.height,
-                                 "the whole tour window, including its title bar, fits the usable display: \(context)")
-                    let views = descendants(of: host)
-                    let buttons = views.filter { $0 is NSButton || String(describing: type(of: $0)).contains("FocusRing") }
-                    suite.expect(buttons.count == 2 && buttons.allSatisfy {
-                        let frame = $0.convert($0.bounds, to: host)
-                        return frame.width > 0 && frame.height > 0 && host.bounds.contains(frame)
-                    }, "both tour actions remain inside the window: \(context)")
-                    let image = views.compactMap { $0 as? NSImageView }.first
-                    suite.expect(image?.image != nil
-                                 && image?.animates == !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-                                 "the bundled tour animates only when motion is allowed: \(context)")
+                                 "the Orbit window, including its title bar, fits the usable display: \(context)")
                 }
             }
         }
-        let url = URL(fileURLWithPath: "Resources/Gifs/highlights-notch.gif")
-        let host = NSHostingView(rootView: UpdateHighlightsGIF(url: url, animates: true))
-        host.frame.size = CGSize(width: 500, height: 400)
-        for animates in [true, false, true] {
-            host.rootView = UpdateHighlightsGIF(url: url, animates: animates)
-            host.layoutSubtreeIfNeeded()
-            let image = descendants(of: host).compactMap { $0 as? NSImageView }.first
-            suite.expect(image?.animates == animates, "the existing GIF updates its animation when motion changes")
+        suite.expect(OrbitIslandLink.allCases.map { $0.url.absoluteString } ==
+                     ["orbit-mac://island/appearance", "orbit-mac://island/tabs", "orbit-mac://island/tools"],
+                     "every action opens a known Orbit destination")
+        suite.expect(OrbitIslandLink.host(for: URL(fileURLWithPath: "/Applications/Fake.app")) == nil,
+                     "a standalone helper never launches an unrelated handler")
+        let host = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".app")
+        let nested = host.appendingPathComponent("Contents/Helpers/Orbit Utilities.app")
+        do {
+            try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: host) }
+            let info = try PropertyListSerialization.data(
+                fromPropertyList: ["CFBundleIdentifier": "com.yifan117.Orbit", "CFBundlePackageType": "APPL"],
+                format: .xml, options: 0)
+            try info.write(to: host.appendingPathComponent("Contents/Info.plist"))
+            suite.expect(OrbitIslandLink.host(for: nested)?.path == host.path,
+                         "the bundled helper opens its own copy of Orbit")
+        } catch {
+            suite.expect(false, "create a temporary Orbit bundle for navigation: \(error)")
         }
+        let domain = "com.yqsoftware.utilities.tests.orbit-island." + UUID().uuidString
+        let prefs = UserDefaults(suiteName: domain)!
+        defer { prefs.removePersistentDomain(forName: domain) }
+        suite.expect(!AppPermission.companionPermissions.contains(.calendar)
+                     && !AppPermission.companionPermissions.contains(.automationPlayback)
+                     && AppPermission.companionPermissions.contains(.audioCapture),
+                     "Access offers the mixer permission without island-only requests")
+        let retired = AppFeature.features(in: .dynamicIsland)
+        for feature in retired { prefs.set(true, forKey: feature.availabilityKey) }
+        prefs.set(true, forKey: DefaultsKey.notchEnabled)
+        prefs.set(true, forKey: AppFeature.mixer.availabilityKey)
+        // The argument domain is shared across suites within this process.
+        let savedArguments = prefs.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { prefs.setVolatileDomain(savedArguments, forName: UserDefaults.argumentDomain) }
+        AppFeature.restrictCompanionFeatures(in: prefs)
+        prefs.set(true, forKey: DefaultsKey.notchEnabled)
+        suite.expect(!NotchSupport.isEnabled(in: prefs)
+                     && retired.allSatisfy { !$0.isAvailable(in: prefs) && !AppFeature.selectable.contains($0) }
+                     && AppFeature.mixer.isAvailable(in: prefs),
+                     "restoring old preferences cannot launch a second island or affect the mixer")
+        suite.expect(prefs.persistentDomain(forName: domain)?[DefaultsKey.notchEnabled] as? Bool == true,
+                     "retirement leaves old settings intact")
     }
-
-    private static func descendants(of view: NSView) -> [NSView] {
-        view.subviews.flatMap { [$0] + descendants(of: $0) }
-    }
-}
-
-extension UpdateHighlightsTests.UpdateHighlightsView {
-    func appDelegate() -> UpdateHighlightsTests.Delegate? { nil }
 }

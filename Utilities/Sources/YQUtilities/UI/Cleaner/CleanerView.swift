@@ -182,8 +182,10 @@ struct CleanerView: View {
 
         var body: some View {
             Image(systemName: "sparkles")
-                .font(.system(size: size, weight: .light))
-                .foregroundStyle(.secondary)
+                .font(.system(size: size * 0.66, weight: .medium))
+                .foregroundStyle(UtilityStyle.accent)
+                .frame(width: size, height: size)
+                .background(UtilityStyle.peach.opacity(0.13), in: Circle())
                 .symbolEffect(.variableColor.iterative.reversing,
                               options: .repeating, isActive: animating)
         }
@@ -403,7 +405,7 @@ struct CleanerView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: whatsAppExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
                         .frame(width: 9)
                     Image(systemName: "arrow.down.doc").foregroundStyle(.secondary)
@@ -418,7 +420,7 @@ struct CleanerView: View {
                 .padding(11)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
 
             if whatsAppExpanded {
                 VStack(alignment: .leading, spacing: 8) {
@@ -554,7 +556,7 @@ struct CleanerView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: scheduleExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
                             .foregroundStyle(.secondary)
                             .frame(width: 9)
                         Image(systemName: "clock").foregroundStyle(.secondary)
@@ -569,7 +571,7 @@ struct CleanerView: View {
                     .padding(11)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
 
                 if scheduleExpanded {
                     VStack(alignment: .leading, spacing: 8) {
@@ -844,7 +846,7 @@ struct CleanerView: View {
         HStack(spacing: 12) {
             SparkleGlyph(size: 22)
             VStack(alignment: .leading, spacing: 2) {
-                Text(l10n.s.cleanerName).font(.system(size: 15, weight: .semibold))
+                Text(l10n.s.cleanerName).font(.system(size: 15, weight: .semibold, design: .rounded))
                 Text("\(Self.byteString(cleaner.totalSize)) \(l10n.s.uninstallerFoundTitle)")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -852,7 +854,7 @@ struct CleanerView: View {
             Button { cleaner.reset() } label: {
                 Image(systemName: "xmark.circle.fill").font(.system(size: 16)).foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
         }
         .padding(compact ? 12 : 16)
     }
@@ -863,7 +865,7 @@ struct CleanerView: View {
         if !visible.isEmpty {
             if compact {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(header).font(.system(size: 11, weight: .semibold))
+                    Text(header).font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
                     ForEach(visible) { group in
                         groupRow(group)
@@ -903,17 +905,17 @@ struct CleanerView: View {
                 Button { showMoreRows(in: group) } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
                         Text(String(format: l10n.s.uninstallerFailedMoreFormat,
                                     group_items.count - shown.count))
                             .font(.system(size: 11))
                     }
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(UtilityStyle.accent)
                     .padding(.leading, 8)
                     .padding(.vertical, 3)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
             }
         } label: {
             HStack(spacing: 10) {
@@ -1088,9 +1090,9 @@ struct PanelCleanerView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "sparkle")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
                 Text(l10n.s.cleanerName)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
                 Spacer()
                 Button {
                     JunkCleaner.shared.cancelHostedScan(from: scanHost)
@@ -1100,7 +1102,7 @@ struct PanelCleanerView: View {
                         .font(.system(size: 14))
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .accessibilityLabel(l10n.s.menuClose)
             }
             CleanerView(compact: true, scanHost: scanHost)

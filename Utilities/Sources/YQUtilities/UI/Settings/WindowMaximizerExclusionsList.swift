@@ -12,7 +12,7 @@ struct WindowMaximizerExclusionsList: View {
     }
 
     var body: some View {
-        AppBundleList(title: text.listTitle,
+        AppBundleList(symbol: "arrow.up.left.and.arrow.down.right", title: text.listTitle,
                       caption: text.caption,
                       addTitle: text.addButton,
                       removeLabel: text.removeButton,

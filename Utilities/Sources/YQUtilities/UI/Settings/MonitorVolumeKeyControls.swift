@@ -15,7 +15,7 @@ struct MonitorVolumeKeyControls: View {
     }
 
     var body: some View {
-        SettingsRow(symbol: "plusminus", title: strings.speakersStep) {
+        SettingsRow(symbol: "dial.medium", title: strings.speakersStep) {
             Picker(strings.speakersStep, selection: Binding(get: { settings.stepPercent }, set: { step = $0 })) {
                 ForEach(MonitorVolumeKeySettings.stepChoices, id: \.self) { choice in
                     if choice == MonitorVolumeKeySettings.defaultStepPercent {
@@ -28,7 +28,7 @@ struct MonitorVolumeKeyControls: View {
             .pickerStyle(.menu)
             .labelsHidden()
         }
-        SettingsRow(symbol: "speaker.fill", title: strings.speakersMinimum, caption: strings.speakersMinimumCaption) {
+        SettingsRow(symbol: "speaker.wave.1.fill", title: strings.speakersMinimum, caption: strings.speakersMinimumCaption) {
             limit(strings.speakersMinimum, value: Binding(get: { settings.minimumPercent }, set: { minimum = $0 }),
                   range: 0...(settings.maximumPercent - 1))
         }

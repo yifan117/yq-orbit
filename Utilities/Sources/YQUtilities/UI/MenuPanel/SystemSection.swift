@@ -192,7 +192,7 @@ struct SystemSection: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .accessibilityLabel(strings.title)
             .accessibilityValue(strings.formattedCount(monitor.snapshot.connectedDevices.count))
         }
@@ -209,7 +209,7 @@ struct SystemSection: View {
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
             Image(systemName: "chevron.right")
-                .font(.system(size: 8, weight: .semibold))
+                .font(.system(size: 8, weight: .semibold, design: .rounded))
                 .foregroundStyle(.secondary)
                 .opacity(isInteractive ? 1 : 0.35)
             trailing()
@@ -393,7 +393,7 @@ struct SystemSection: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 8, weight: .semibold))
+                                .font(.system(size: 8, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.secondary)
                                 .rotationEffect(.degrees(cpuAppsExpanded ? 90 : 0))
                             subsectionLabel(FeatureStrings.cpuCores(l10n.language).apps)
@@ -401,7 +401,7 @@ struct SystemSection: View {
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                 }
                 if !sysCPUCores || cpuAppsExpanded {
                     breakdownList(for: .cpu)
@@ -476,7 +476,7 @@ struct SystemSection: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
             }
         }
     }
@@ -486,7 +486,7 @@ struct SystemSection: View {
                                                  @ViewBuilder trailing: () -> Trailing) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "chevron.right")
-                .font(.system(size: 8, weight: .semibold))
+                .font(.system(size: 8, weight: .semibold, design: .rounded))
                 .foregroundStyle(.secondary)
                 .rotationEffect(.degrees(expanded == kind ? 90 : 0))
                 .opacity(isInteractive ? 1 : 0.35)
@@ -531,7 +531,7 @@ struct SystemSection: View {
                         memoryRowContent(isInteractive: true)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                 }
                 memorySecondaryRow(l10n.s.memoryCompressed, monitor.snapshot.memoryCompressed)
                 memorySecondaryRow(l10n.s.memoryCachedFiles, monitor.snapshot.memoryCached)
@@ -570,7 +570,7 @@ struct SystemSection: View {
     private func memoryRowContent(isInteractive: Bool) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "chevron.right")
-                .font(.system(size: 8, weight: .semibold))
+                .font(.system(size: 8, weight: .semibold, design: .rounded))
                 .foregroundStyle(.secondary)
                 .rotationEffect(.degrees(expanded == .memory ? 90 : 0))
                 .opacity(isInteractive ? 1 : 0.35)
@@ -591,7 +591,7 @@ struct SystemSection: View {
 
     private func subsectionLabel(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
             .foregroundStyle(.secondary)
     }
 
@@ -610,7 +610,7 @@ struct SystemSection: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 8, weight: .semibold))
+                                .font(.system(size: 8, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.secondary)
                                 .rotationEffect(.degrees(alertsExpanded ? 90 : 0))
                             subsectionLabel(text.section)
@@ -618,7 +618,7 @@ struct SystemSection: View {
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                     if editing {
                         PanelInlineHideButton(isVisible: $sysAlerts)
                     }

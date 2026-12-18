@@ -1366,9 +1366,6 @@ def main():
           + "}\nextension SettingsFeatureTests.SearchCommands {\n"
           + declaration("Sources/YQUtilities/Services/CommandBar/CommandBarCatalog.swift", "    private static func settingsEntries(")
               .replace("private static func", "static func", 1)
-          + "}\nextension SettingsFeatureTests.IslandSettings {\n"
-          + declaration("Sources/YQUtilities/UI/Settings/NotchSettings.swift", "    private func revealDestination()")
-              .replace("private func", "func", 1)
           + "}\n")
     wheel_tap = declaration("Sources/YQUtilities/Services/ScrollInverter.swift", "    private func handle(type:",
                             scope="final class ScrollInverter:")
@@ -2048,9 +2045,11 @@ def main():
           + "}\n}\n")
     highlights = "Sources/YQUtilities/UI/UpdateHighlightsView.swift"
     write("UpdateHighlights.swift", "import AppKit\nimport SwiftUI\nextension UpdateHighlightsTests {\n"
-          + "".join(declaration(highlights, prefix) for prefix in [
-              "struct UpdateHighlightsView:", "enum UpdateHighlightsLayout", "private struct UpdateHighlightsGIF:"])
-              .replace("private struct UpdateHighlightsGIF", "struct UpdateHighlightsGIF")
+          + declaration("Sources/YQUtilities/UI/Settings/UtilityDesk.swift", "struct UtilityLogo:")
+          + declaration("Sources/YQUtilities/UI/Settings/OrbitIslandSettings.swift", "enum OrbitIslandLink:")
+          + declaration("Sources/YQUtilities/UI/Settings/OrbitIslandSettings.swift", "struct OrbitIslandSettings:")
+          + declaration(highlights, "struct UpdateHighlightsView:")
+          + declaration(highlights, "enum UpdateHighlightsLayout")
           + "}\n")
     canvas = "Sources/YQUtilities/Services/Notch/NotchWindowHost.swift"
     write("NotchMissionControlPolling.swift", "import Foundation\n"
@@ -2456,46 +2455,6 @@ def main():
           + declaration(settings_card, "struct SettingsCard<")
           + declaration(settings_card, "struct SettingsRow<")
           + feature_row
-          + declaration(settings_card, "struct SettingsChoiceRow<")
-          + declaration(settings_card, "struct SettingsMenuRow<")
-          + "struct Destination: View {\nlet language: AppLanguage\nlet title: String\n"
-          + "var text: NotchStrings { FeatureStrings.notch(language) }\n"
-          + "var editor: NotchEditorStrings { FeatureStrings.notchEditor(language) }\n"
-          + 'var body: some View { destination(title, symbol: "tray.full", value: .constant(true)) }\n'
-          + declaration("Sources/YQUtilities/UI/Settings/NotchSettings.swift", "    private func destination(")
-          # The clipboard's entry size, its value as Settings stored it.
-          + "}\nstruct ClipboardEntrySize: View {\nlet language: AppLanguage\n"
-          + "@State var clipboardCardSize = NotchClipboardCardSize.comfortable.rawValue\n"
-          + "var size: NotchClipboardSizeStrings { FeatureStrings.notchClipboardSize(language) }\n"
-          + "var body: some View {\n"
-          + declaration("Sources/YQUtilities/UI/Settings/NotchSettings.swift",
-                        '                    SettingsChoiceRow(symbol: "rectangle.compress.vertical"')
-          + "}\n"
-          + "}\nstruct Limits: View {\nlet language: AppLanguage\n"
-          + "@State var limitDisplay = NotchAgentLimitDisplay.remaining.rawValue\n"
-          + "var text: NotchAgentStrings { FeatureStrings.notchAgents(language) }\n"
-          + "var body: some View {\n"
-          + declaration("Sources/YQUtilities/UI/Settings/NotchAgentsSettings.swift",
-                        "            SettingsChoiceRow(symbol: NotchAgentCard.limits.symbol")
-          + "}\n}\n"
-          # The AI agents card's menu rows, each with the indent it has there.
-          + "".join(f"struct {name}: View {{\nlet language: AppLanguage\n"
-                    + "@State var readout = NotchAgentReadout.elapsed.rawValue\n"
-                    + "@State var finishMinimum = NotchAgentSupport.defaultFinishMinimum\n"
-                    + "@State var limitThreshold = NotchAgentSupport.defaultLimitThreshold\n"
-                    + "@State var dailyBudget = 0.0\n"
-                    + "@State var limitFocus = NotchAgentLimitFocus.mostUsed.rawValue\n"
-                    + "var text: NotchAgentStrings { FeatureStrings.notchAgents(language) }\n"
-                    + "var locale: Locale { language.formattingLocale() }\n"
-                    + "var body: some View {\nGroup {\n"
-                    + declaration("Sources/YQUtilities/UI/Settings/NotchAgentsSettings.swift", prefix)
-                    + "}\n" + (".padding(.leading, settingsRowTextInset)\n" if indented else "") + "}\n}\n"
-                    for name, prefix, indented in [
-                        ("Readout", '                SettingsMenuRow(symbol: "camera.metering.center.weighted"', True),
-                        ("FinishAfter", '                SettingsMenuRow(symbol: "timer"', True),
-                        ("LimitAt", '                SettingsMenuRow(symbol: "gauge.with.dots.needle.67percent"', True),
-                        ("Budget", '            SettingsMenuRow(symbol: "dollarsign.circle"', False),
-                        ("LimitFocus", '            SettingsMenuRow(symbol: "rectangle.topthird.inset.filled"', False)])
           + "}\n")
     # The clipboard page's size, keys, pointer and highlight handling, on a page that only keeps their state.
     clipboard_view = "Sources/YQUtilities/UI/Notch/NotchClipboardView.swift"

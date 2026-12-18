@@ -21,13 +21,13 @@ final class FeatureRuntime: ObservableObject {
     /// stops working immediately, but its (inert) singleton only leaves
     /// memory on the next launch — this set is what the hub's restart banner
     /// keys off, including the install-then-uninstall-again case.
-    private var loadedThisSession = Set(AppFeature.allCases.filter(\.isAvailable))
+    private var loadedThisSession = Set(AppFeature.selectable.filter(\.isAvailable))
 
     /// What was installed when the app came up and has not been installed
     /// again since. A feature installed later in the session, a reinstall
     /// included, has not had its chance yet, so it is never offered for
     /// uninstalling as unused until the next launch.
-    private var offerableThisSession = Set(AppFeature.allCases.filter(\.isAvailable))
+    private var offerableThisSession = Set(AppFeature.selectable.filter(\.isAvailable))
 
     private var relaunchRequested = false
 
@@ -87,7 +87,7 @@ final class FeatureRuntime: ObservableObject {
 
     func isAvailable(_ feature: AppFeature) -> Bool { feature.isAvailable }
 
-    var availableCount: Int { AppFeature.allCases.filter(\.isAvailable).count }
+    var availableCount: Int { AppFeature.selectable.filter(\.isAvailable).count }
 
     /// How many features this Mac can end up with. Counting against the whole
     /// catalog instead would leave the hub's install-all button forever one
@@ -95,7 +95,7 @@ final class FeatureRuntime: ObservableObject {
     /// An install that predates the check still counts, so the tally can
     /// never read more installed than installable.
     var installableCount: Int {
-        AppFeature.allCases.filter { $0.isHardwareSupported || $0.isAvailable }.count
+        AppFeature.selectable.filter { $0.isHardwareSupported || $0.isAvailable }.count
     }
 
     /// The one gate every install passes, whichever surface asks: the hub
@@ -108,28 +108,21 @@ final class FeatureRuntime: ObservableObject {
     /// strands someone's settings costs far more than one that leaves a
     /// feature reporting itself unsupported.
     private func mayFlip(_ feature: AppFeature, to available: Bool) -> Bool {
-        guard feature.isAvailable != available else { return false }
+        guard feature.group != .dynamicIsland, feature.isAvailable != available else { return false }
         return !available || feature.isHardwareSupported
     }
 
     /// Flipping availability runs each feature's binding immediately, in the
     /// order given: off tears every resource down on the spot, while a first
     /// install turns on the feature's main control. Saved choices survive a
-    /// reinstall. One row, the "all" buttons and the Dynamic Island leaving
-    /// with its extensions all pass through here, with one revision bump.
+    /// reinstall. Single and bulk installs both pass through this gate.
     /// Install all leaves enable keys alone: it would otherwise switch on
     /// intrusive features nobody picked, such as focus follows mouse.
     func setAvailable(_ features: [AppFeature], _ available: Bool,
                       enablingFirstInstalls: Bool = true) {
         var changed = false
-        let firstIslandInstall = available && features.contains(.notch)
-            && mayFlip(.notch, to: true)
-            && !UserDefaults.standard.bool(forKey: DefaultsKey.notchInitialExtensionsInstalled)
-        let requested = firstIslandInstall
-            ? features + AppFeature.dynamicIslandInitialExtensions.filter { !features.contains($0) }
-            : features
         let savedValues = savedPreferences()
-        for feature in requested where mayFlip(feature, to: available) {
+        for feature in features where mayFlip(feature, to: available) {
             if available && enablingFirstInstalls {
                 feature.enableOnFirstInstall(in: .standard, savedValues: savedValues)
             }
@@ -140,9 +133,6 @@ final class FeatureRuntime: ObservableObject {
             }
             Self.bindings[feature]?()
             changed = true
-        }
-        if firstIslandInstall && AppFeature.notch.isAvailable {
-            UserDefaults.standard.set(true, forKey: DefaultsKey.notchInitialExtensionsInstalled)
         }
         if changed { finishAvailabilityChange() }
     }
@@ -164,7 +154,7 @@ final class FeatureRuntime: ObservableObject {
             UserDefaults.standard.set(true, forKey: key)
         }
         let savedValues = savedPreferences()
-        for feature in AppFeature.allCases
+        for feature in AppFeature.selectable
         where mayFlip(feature, to: selected.contains(feature)) {
             let joins = selected.contains(feature)
             if joins && !bulkAddedFeatures.contains(feature) {
@@ -184,9 +174,6 @@ final class FeatureRuntime: ObservableObject {
         // unavailable one and its service never comes to life.
         for feature in selected where feature.isAvailable {
             Self.bindings[feature]?()
-        }
-        if selected.contains(.notch) && AppFeature.notch.isAvailable {
-            UserDefaults.standard.set(true, forKey: DefaultsKey.notchInitialExtensionsInstalled)
         }
         finishAvailabilityChange()
     }
@@ -218,7 +205,7 @@ final class FeatureRuntime: ObservableObject {
 
     /// Bulk install or uninstall for the hub's "all" buttons.
     func setAllAvailable(_ available: Bool) {
-        setAvailable(AppFeature.allCases, available, enablingFirstInstalls: false)
+        setAvailable(AppFeature.selectable, available, enablingFirstInstalls: false)
     }
 
     private func savedPreferences() -> [String: Any] {
@@ -229,7 +216,7 @@ final class FeatureRuntime: ObservableObject {
     /// Launch path: replaces the old unconditional sync block. Only available
     /// features get their binding run, so nothing else even instantiates.
     func syncAtLaunch() {
-        for feature in AppFeature.allCases where feature.isAvailable {
+        for feature in AppFeature.selectable where feature.isAvailable {
             Self.bindings[feature]?()
         }
     }
@@ -249,7 +236,6 @@ final class FeatureRuntime: ObservableObject {
     private func finishAvailabilityChange() {
         revision += 1
         if AppFeature.commandBar.isAvailable { CommandBarService.shared.noteHubChange() }
-        if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
     }
 
     /// What each feature must re-evaluate when its availability (or a
@@ -363,47 +349,6 @@ final class FeatureRuntime: ObservableObject {
         .cameraPreview: { CameraPreviewService.shared.syncWithPreferences() },
         .wallpaper: { WallpaperService.shared.syncWithPreferences() },
         .radialMenu: { RadialMenuService.shared.syncWithPreferences() },
-        .notch: { NotchService.shared.syncWithPreferences() },
-        .notchGestures: {
-            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
-        },
-        .notchTimer: {
-            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
-            else { NotchTimerService.shared.stop() }
-        },
-        .notchAccessories: {
-            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
-            else { NotchAccessoryService.shared.stop() }
-        },
-        .notchLyrics: {
-            if !NotchLyricsSupport.isEnabled() { NotchLyricsService.shared.stop() }
-        },
-        .notchQueue: { NotchMusicService.shared.syncQueuePreference() },
-        .notchLiveEqualizer: { NotchAudioLevelService.shared.syncWithPreferences() },
-        .notchNotifications: {
-            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
-            else { NotchNotificationService.shared.stop() }
-        },
-        .notchDownloads: {
-            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
-            else { NotchDownloadService.shared.stop() }
-        },
-        .notchCalendar: {
-            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
-            else { NotchCalendarService.shared.stop() }
-        },
-        .notchAgents: {
-            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
-            else { AgentUsageService.shared.stop() }
-        },
-        .notchWatch: {
-            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
-            else { NotchWatchService.shared.stop() }
-        },
-        // Leaving folds the wings it rests in, and coming back greets.
-        .notchMascot: {
-            if AppFeature.notch.isAvailable { NotchService.shared.syncWithPreferences() }
-        },
         .scratchpad: { ScratchpadService.shared.syncWithPreferences() },
         .commandBar: { CommandBarService.shared.syncWithPreferences() },
         .cleaner: {

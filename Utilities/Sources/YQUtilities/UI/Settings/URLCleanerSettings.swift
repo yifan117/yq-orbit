@@ -29,8 +29,8 @@ struct URLCleanerSettings: View {
     }
 
     var body: some View {
-        Form {
-            Section {
+        OrbitPreferences {
+            OrbitGroup {
                 Toggle(l10n.s.urlCleanerEnable, isOn: $enabled)
                     .onChange(of: enabled) { _, _ in
                         URLCleanerService.shared.syncWithPreferences()
@@ -56,7 +56,7 @@ struct URLCleanerSettings: View {
                 }
             }
 
-            Section(l10n.s.urlCleanerRulesTitle) {
+            OrbitGroup(l10n.s.urlCleanerRulesTitle) {
                 ForEach(URLCleaning.ruleGroups(rules: rules)) { group in
                     DisclosureGroup {
                         parameterGrid(for: group)
@@ -90,7 +90,7 @@ struct URLCleanerSettings: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section(l10n.s.urlCleanerManualTitle) {
+            OrbitGroup(l10n.s.urlCleanerManualTitle) {
                 HStack(spacing: 8) {
                     TextField("", text: $input, prompt: Text(l10n.s.urlCleanerInputPlaceholder))
                         .textFieldStyle(.roundedBorder)
@@ -103,7 +103,7 @@ struct URLCleanerSettings: View {
                             .foregroundStyle(Color.secondary.opacity(input.isEmpty ? 0.35 : 1))
                             .frame(width: 22, height: 22)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                     .help(l10n.s.urlCleanerClearButton)
                     .disabled(input.isEmpty)
                 }
@@ -130,7 +130,6 @@ struct URLCleanerSettings: View {
                 }
             }
         }
-        .formStyle(.grouped)
     }
 
     /// Two dozen names for one site is a lot of clicking to say "not this
@@ -144,7 +143,7 @@ struct URLCleanerSettings: View {
             Image(systemName: isOff ? "plus.circle" : "minus.circle")
                 .frame(width: 20, height: 20)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .foregroundStyle(.secondary)
         .help(label)
         .accessibilityLabel(label)
@@ -169,7 +168,7 @@ struct URLCleanerSettings: View {
                             Image(systemName: "minus.circle")
                                 .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitPress())
                         .help(l10n.s.urlCleanerRulesRemoveButton)
                     }
                     Spacer(minLength: 0)

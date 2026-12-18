@@ -2,7 +2,7 @@
 "NSAppleEventsUsageDescription" = "Orbit Utilities використовує Автоматизацію, щоб переміщувати файли, переносити елементи до Смітника, відкривати запитані команди та керувати відтворенням у ваших медіапрограмах.";
 
 /* macOS Screen & System Audio Recording permission prompt. */
-"NSAudioCaptureUsageDescription" = "Orbit Utilities використовує звук програм для мікшера гучності й музичних смужок Dynamic Island. Ви вирішуєте, чи додавати звук Mac до аудіозапису або запису екрана, чи передавати його через AirPlay і чи ділитися записом.";
+"NSAudioCaptureUsageDescription" = "Orbit Utilities використовує звук програм для мікшера гучності. Ви вирішуєте, чи додавати звук Mac до аудіозапису або запису екрана, чи передавати його через AirPlay і чи ділитися записом.";
 
 /* macOS Bluetooth permission prompt. */
 "NSBluetoothAlwaysUsageDescription" = "Orbit Utilities використовує Bluetooth лише для зчитування заряду підключених периферійних пристроїв. Нічого не залишає ваш Mac.";

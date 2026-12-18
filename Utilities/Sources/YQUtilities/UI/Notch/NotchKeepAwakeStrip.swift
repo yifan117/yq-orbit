@@ -42,7 +42,7 @@ struct NotchKeepAwakeStrip: View {
                 Group {
                     if wing >= 28 {
                         Image(systemName: NotchKeepAwakeSupport.symbol)
-                            .font(.system(size: iconSize, weight: .medium))
+                            .font(.system(size: iconSize, weight: .medium, design: .rounded))
                     }
                 }
                 .padding(.leading, geometry.compactActivityEdgeInset(boxHeight: iconSize, radius: iconSize / 2))
@@ -55,7 +55,7 @@ struct NotchKeepAwakeStrip: View {
                                 until: end, now: now, locale: Locale(identifier: l10n.language.rawValue)), size: textSize)
                         } else {
                             Image(systemName: NotchKeepAwakeSupport.openSymbol)
-                                .font(.system(size: textSize, weight: .medium))
+                                .font(.system(size: textSize, weight: .medium, design: .rounded))
                         }
                     }
                 }
@@ -63,11 +63,11 @@ struct NotchKeepAwakeStrip: View {
                 .padding(.trailing, geometry.compactActivityEdgeInset(boxHeight: textSize * 0.72, radius: 0))
                 .frame(width: wing, height: height, alignment: .trailing)
             }
-            .foregroundStyle(.yellow)
+            .foregroundStyle(UtilityStyle.peach)
             .frame(height: height)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .padding(.horizontal, geometry.compactActivityHorizontalPadding)
         .padding(.top, geometry.compactActivityTopPadding)
         .accessibilityElement(children: .ignore)
@@ -79,7 +79,7 @@ struct NotchKeepAwakeStrip: View {
 
     private func reading(_ text: String, size: CGFloat) -> some View {
         Text(text)
-            .font(.system(size: size, weight: .medium)).monospacedDigit()
+            .font(.system(size: size, weight: .medium, design: .rounded)).monospacedDigit()
             .lineLimit(1).minimumScaleFactor(0.65)
             // A reading that gains or loses a character, like 10m becoming
             // 9m, resizes the wings; the service measures the same reading.

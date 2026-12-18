@@ -40,9 +40,9 @@ struct WindowLayoutSettings: View {
     }
 
     var body: some View {
-        Form {
+        OrbitPreferences {
             if AppFeature.windowLayout.isAvailable {
-                Section {
+                OrbitGroup {
                     Toggle(text.showInPanel, isOn: $showInPanel)
                     Text(text.caption)
                         .font(.caption)
@@ -54,7 +54,7 @@ struct WindowLayoutSettings: View {
             }
 
             if !permissions.accessibility {
-                Section(l10n.s.permissionRequired) {
+                OrbitGroup(l10n.s.permissionRequired) {
                     PermissionRow(kind: .accessibility)
                 }
             }
@@ -67,7 +67,7 @@ struct WindowLayoutSettings: View {
             }
 
             if AppFeature.windowLayout.isAvailable || AppFeature.windowMaximizer.isAvailable {
-                Section {
+                OrbitGroup {
                     Toggle(WindowStageManagerStrings.localized(l10n.language).title,
                            isOn: $reserveStageManagerSpace)
                     Text(WindowStageManagerStrings.localized(l10n.language).caption)
@@ -77,7 +77,7 @@ struct WindowLayoutSettings: View {
             }
 
             if AppFeature.windowLayout.isAvailable {
-                Section(text.gestureSection) {
+                OrbitGroup(text.gestureSection) {
                     Toggle(text.edgeSnapEnable, isOn: $edgeSnapEnabled)
                         .onChange(of: edgeSnapEnabled) { _, _ in
                             WindowLayoutService.shared.syncWithPreferences()
@@ -137,11 +137,11 @@ struct WindowLayoutSettings: View {
                     }
                 }
 
-                Section(FeatureStrings.windowLayoutIgnoredApps(l10n.language).sectionTitle) {
+                OrbitGroup(FeatureStrings.windowLayoutIgnoredApps(l10n.language).sectionTitle) {
                     WindowLayoutIgnoredAppsList()
                 }
 
-                Section(text.gapsSection) {
+                OrbitGroup(text.gapsSection) {
                     gapPicker(text.windowGap, selection: $windowGap)
                     gapPicker(text.screenGap, selection: $screenGap)
                     Text(text.gapsCaption)
@@ -149,7 +149,7 @@ struct WindowLayoutSettings: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Section(text.shortcuts) {
+                OrbitGroup(text.shortcuts) {
                     Toggle(text.shortcuts, isOn: $shortcutsEnabled)
                         .onChange(of: shortcutsEnabled) { _, _ in
                             WindowLayoutService.shared.syncWithPreferences()
@@ -194,7 +194,7 @@ struct WindowLayoutSettings: View {
 
                 // The pointer moves without Accessibility, so this sits outside
                 // the window shortcuts toggle and works before that grant.
-                Section {
+                OrbitGroup {
                     Toggle(PointerDisplayStrings.localized(l10n.language).title,
                            isOn: $pointerDisplayEnabled)
                         .onChange(of: pointerDisplayEnabled) { _, _ in
@@ -219,7 +219,7 @@ struct WindowLayoutSettings: View {
                     }
                 }
 
-                Section {
+                OrbitGroup {
                     Toggle(l10n.s.dockClickCycleWindows, isOn: $dockClickCycleWindows)
                         .onChange(of: dockClickCycleWindows) { _, _ in
                             DockClickService.shared.syncWithPreferences()
@@ -231,7 +231,7 @@ struct WindowLayoutSettings: View {
 
                 placementSections
 
-                Section(text.other) {
+                OrbitGroup(text.other) {
                     actionRow(.maximize)
                     actionRow(.marginMaximize)
                     marginSlider
@@ -248,7 +248,6 @@ struct WindowLayoutSettings: View {
                 }
             }
         }
-        .formStyle(.grouped)
         .onAppear { refreshSystemTilingState() }
         .onReceive(NotificationCenter.default.publisher(
             for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -257,7 +256,7 @@ struct WindowLayoutSettings: View {
     }
 
     private var windowMaximizerSection: some View {
-        Section {
+        OrbitGroup {
             Toggle(l10n.s.windowMaximizeName, isOn: $maximizeEnabled)
                 .onChange(of: maximizeEnabled) { _, _ in
                     WindowMaximizer.shared.syncWithPreferences()
@@ -369,7 +368,7 @@ struct WindowLayoutSettings: View {
     /// ten-view ViewBuilder limit.
     @ViewBuilder
     private var placementSections: some View {
-        Section(text.halves) {
+        OrbitGroup(text.halves) {
             ForEach(Self.halfActions) { action in
                 actionRow(action)
             }
@@ -389,7 +388,7 @@ struct WindowLayoutSettings: View {
     /// each section clear of the ten-view ViewBuilder limit and keeps the form
     /// body small enough for the type checker.
     private func actionSection(_ title: String, _ actions: [WindowLayoutAction]) -> some View {
-        Section(title) {
+        OrbitGroup(title) {
             ForEach(actions) { action in
                 actionRow(action)
             }
@@ -501,7 +500,7 @@ private struct WindowLayoutActionRow: View {
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .disabled(!shortcutEnabled || shortcut == nil)
                 .help(l10n.s.shortcutClear)
                 .accessibilityLabel(l10n.s.shortcutClear)

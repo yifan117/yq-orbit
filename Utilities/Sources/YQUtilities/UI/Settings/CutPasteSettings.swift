@@ -30,9 +30,9 @@ struct CutPasteSettings: View {
     }
 
     var body: some View {
-        Form {
+        OrbitPreferences {
             if AppFeature.finderCutPaste.isAvailable {
-                Section {
+                OrbitGroup {
                     Toggle(l10n.s.cutPasteEnable, isOn: $enabled)
                         .onChange(of: enabled) { _, _ in
                             FinderCutPaste.shared.syncWithPreferences()
@@ -57,7 +57,7 @@ struct CutPasteSettings: View {
                 }
                 .settingsFormSectionAnchor(.finderCutPaste)
 
-                Section(l10n.s.cutPasteHowTitle) {
+                OrbitGroup(l10n.s.cutPasteHowTitle) {
                     howRow(keys: ["⌘", "X"], text: l10n.s.cutPasteStep1)
                     howRow(keys: ["⌘", "V"], text: l10n.s.cutPasteStep2)
                     Text(l10n.s.cutPasteTextNote)
@@ -67,7 +67,7 @@ struct CutPasteSettings: View {
             }
 
             if AppFeature.finderRename.isAvailable {
-                Section {
+                OrbitGroup {
                     Toggle(renameText.enableLabel, isOn: $renameEnabled)
                         .onChange(of: renameEnabled) { _, _ in
                             FinderRenameService.shared.syncWithPreferences()
@@ -139,7 +139,7 @@ struct CutPasteSettings: View {
             }
 
             if needsAccessibility, !permissions.accessibility {
-                Section(l10n.s.permissionRequired) {
+                OrbitGroup(l10n.s.permissionRequired) {
                     PermissionRow(kind: .accessibility)
                     if AppFeature.finderCutPaste.isAvailable, enabled {
                         Text(l10n.s.cutPasteAutomationNote)
@@ -149,7 +149,6 @@ struct CutPasteSettings: View {
                 }
             }
         }
-        .formStyle(.grouped)
         .onChange(of: l10n.language) { _, _ in renameError = nil }
     }
 

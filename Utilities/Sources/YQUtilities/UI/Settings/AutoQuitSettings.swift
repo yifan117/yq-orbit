@@ -16,8 +16,8 @@ struct AutoQuitSettings: View {
     }
 
     var body: some View {
-        Form {
-            Section {
+        OrbitPreferences {
+            OrbitGroup {
                 Toggle(l10n.s.autoQuitEnable, isOn: $enabled)
                     .onChange(of: enabled) { _, _ in
                         AutoQuitService.shared.syncWithPreferences()
@@ -32,7 +32,7 @@ struct AutoQuitSettings: View {
                 }
             }
 
-            Section(l10n.s.autoQuitHowTitle) {
+            OrbitGroup(l10n.s.autoQuitHowTitle) {
                 bullet("rectangle.badge.xmark", l10n.s.autoQuitStep1)
                 bullet("bolt.fill", l10n.s.autoQuitStep2)
                 Text(l10n.s.autoQuitPredictableNote)
@@ -47,7 +47,7 @@ struct AutoQuitSettings: View {
             // The exception list has one reader, the window check, and that only
             // runs while the feature does. With the switch off every edit here
             // is a no-op, so the list follows it.
-            Section(l10n.s.autoQuitExceptionsTitle) {
+            OrbitGroup(l10n.s.autoQuitExceptionsTitle) {
                 if sortedExceptions.isEmpty {
                     Text(l10n.s.autoQuitExceptionsEmpty)
                         .font(.callout)
@@ -69,7 +69,7 @@ struct AutoQuitSettings: View {
                                     Image(systemName: "minus.circle.fill")
                                         .foregroundStyle(.secondary)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(OrbitPress())
                             }
                         }
                     }
@@ -88,7 +88,7 @@ struct AutoQuitSettings: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section(dockAppsText.listTitle) {
+            OrbitGroup(dockAppsText.listTitle) {
                 ForEach(sortedDockApps, id: \.self) { bundleID in
                     HStack(spacing: 9) {
                         Image(nsImage: InstalledApps.icon(for: bundleID))
@@ -101,7 +101,7 @@ struct AutoQuitSettings: View {
                             Image(systemName: "minus.circle.fill")
                                 .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitPress())
                         .accessibilityLabel(dockAppsText.removeButton)
                     }
                 }
@@ -120,12 +120,11 @@ struct AutoQuitSettings: View {
             }
 
             if enabled, !permissions.accessibility {
-                Section(l10n.s.permissionRequired) {
+                OrbitGroup(l10n.s.permissionRequired) {
                     PermissionRow(kind: .accessibility)
                 }
             }
         }
-        .formStyle(.grouped)
         .sheet(isPresented: $showingAppPicker) {
             appPickerSheet
         }

@@ -38,25 +38,19 @@ struct KeepAwakeIconPicker: View {
                 }
             }
         }
-        .padding(compact ? 8 : 0)
-        .background {
-            if compact {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.secondary.opacity(0.055))
-            }
-        }
+        .padding(compact ? 8 : 10)
+        .orbitPane()
     }
 
     private func choiceHeader(_ title: String, value: String) -> some View {
         HStack(spacing: 8) {
             Text(title)
-                .font(.system(size: compact ? 10.5 : 12, weight: .medium))
-                .foregroundStyle(.secondary)
+                .font(.system(size: compact ? 11 : 12, weight: .semibold, design: .rounded))
             Spacer(minLength: 8)
             Text(value)
                 .font(.system(size: compact ? 10 : 11))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
+                .foregroundStyle(UtilityStyle.accent)
+                .multilineTextAlignment(.trailing)
         }
     }
 
@@ -80,20 +74,11 @@ struct KeepAwakeIconPicker: View {
             .frame(maxWidth: 21, maxHeight: compact ? 14 : 16)
             .frame(maxWidth: .infinity)
             .frame(height: compact ? 29 : 35)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(selected ? Color.accentColor.opacity(0.14)
-                                   : Color.secondary.opacity(0.06))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(selected ? Color.accentColor.opacity(0.75)
-                                           : Color.secondary.opacity(0.13),
-                                  lineWidth: selected ? 1.2 : 1)
-            )
+            .orbitSelection(selected, radius: 8)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .help(title(icon))
         .accessibilityLabel(title(icon))
     }
@@ -131,18 +116,16 @@ struct KeepAwakeIconPicker: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: compact ? 24 : 28)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(selected ? Color.accentColor.opacity(0.12) : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(selected ? Color.accentColor.opacity(0.7) : Color.clear,
-                                  lineWidth: 1.1)
-            )
+            .overlay {
+                if selected {
+                    Circle().strokeBorder(UtilityStyle.accent, lineWidth: 1.5)
+                        .frame(width: compact ? 21 : 24, height: compact ? 21 : 24)
+                }
+            }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .help(tint.title(l10n.s))
         .accessibilityLabel(tint.title(l10n.s))
     }

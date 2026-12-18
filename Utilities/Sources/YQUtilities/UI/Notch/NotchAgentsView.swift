@@ -177,7 +177,7 @@ private struct NotchAgentChip: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: 9, weight: .semibold))
+            .font(.system(size: 9, weight: .semibold, design: .rounded))
             .foregroundStyle(tint.opacity(0.9))
             .lineLimit(1)
             .padding(.horizontal, 5)
@@ -221,7 +221,7 @@ private struct NotchAgentLimitReading: View {
 
     private var heading: some View {
         Text(title)
-            .font(.system(size: 10, weight: .medium))
+            .font(.system(size: 10, weight: .medium, design: .rounded))
             .foregroundStyle(.white.opacity(0.85))
             .lineLimit(1)
     }
@@ -296,7 +296,7 @@ private struct NotchAgentLimitsCard: View {
                                 Button(action: account.refresh) {
                                     Image(systemName: "arrow.clockwise").font(.system(size: 10))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(OrbitPress())
                                 .help(account.checkLabel)
                                 .accessibilityLabel(account.checkLabel)
                             }
@@ -414,7 +414,7 @@ private struct NotchAgentLimitsCard: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Text(text.session)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(0.85))
                     Label(countdown(to: block.end), systemImage: "arrow.clockwise")
                         .labelStyle(NotchAgentInlineLabel())
@@ -441,7 +441,7 @@ private struct NotchAgentLimitsCard: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
                         Text(text.period(.today))
-                            .font(.system(size: 10, weight: .medium))
+                            .font(.system(size: 10, weight: .medium, design: .rounded))
                             .foregroundStyle(.white.opacity(0.85))
                         Spacer(minLength: 2)
                         Text(amount)
@@ -481,13 +481,13 @@ private struct NotchAgentLimitsCard: View {
         } label: {
             Label(text.claudeLimitsHint, systemImage: "arrow.up.forward")
                 .labelStyle(NotchAgentInlineLabel())
-                .font(.system(size: 9.5, weight: .medium))
+                .font(.system(size: 9.5, weight: .medium, design: .rounded))
                 .foregroundStyle(provider.tint)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
     }
 
     @ViewBuilder private var lastUsed: some View {
@@ -643,12 +643,12 @@ private struct NotchAgentLiveCard: View {
             HStack(spacing: 4) {
                 NotchAgentGlyph(provider: session.provider, size: 9)
                 Text(session.project.isEmpty ? session.provider.displayName : session.project)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 4)
                 Text(AgentFormat.clock(now.timeIntervalSince(session.started)))
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(session.provider.tint)
             }
@@ -672,7 +672,7 @@ private struct NotchAgentLiveCard: View {
     private func idleRow(_ provider: AgentProvider) -> some View {
         HStack(spacing: 5) {
             NotchAgentGlyph(provider: provider, size: 9, working: false)
-            Text(provider.displayName).font(.system(size: 10.5, weight: .medium))
+            Text(provider.displayName).font(.system(size: 10.5, weight: .medium, design: .rounded))
             Spacer(minLength: 4)
             Text(snapshot.lastActivity[provider].map {
                 $0.formatted(.relative(presentation: .named, unitsStyle: .abbreviated).locale(locale))
@@ -705,7 +705,7 @@ private struct NotchAgentTrendCard: View {
             VStack(alignment: .leading, spacing: 6) {
                 NotchAgentCardHeader(title: text.trendCard, symbol: NotchAgentCard.trend.symbol) {
                     Text(caption.reading)
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -756,7 +756,7 @@ private struct NotchAgentTrendCard: View {
                 }
             }
         }
-        .font(.system(size: 8.5, weight: .medium))
+        .font(.system(size: 8.5, weight: .medium, design: .rounded))
         .foregroundStyle(.tertiary)
         .lineLimit(1)
         .frame(height: 10)
@@ -798,7 +798,7 @@ private struct NotchAgentShareCard: View {
                                            partial: share.totals.hasPartialCost)
         return HStack(spacing: 6) {
             Text(share.name)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 10.5, weight: .medium, design: .rounded))
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -807,7 +807,7 @@ private struct NotchAgentShareCard: View {
                 .frame(width: max(3, 44 * weight / peak), height: 4)
                 .frame(width: 44, alignment: .leading)
             Text(byCost ? amount : tokens)
-                .font(.system(size: 10, weight: .medium))
+                .font(.system(size: 10, weight: .medium, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 40, alignment: .trailing)
@@ -849,7 +849,7 @@ private struct NotchAgentActivityCard: View {
                     if streak > 1 {
                         Label("\(streak)", systemImage: "flame.fill")
                             .labelStyle(NotchAgentInlineLabel())
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(.orange)
                             .help(text.streak)
                             .accessibilityLabel(text.streak)
@@ -905,7 +905,7 @@ private struct NotchAgentActivityCard: View {
             Text(value).monospacedDigit().lineLimit(1)
                 .accessibilityLabel(text.costDescription(value, partial: partial))
         }
-        .font(.system(size: 10, weight: .medium))
+        .font(.system(size: 10, weight: .medium, design: .rounded))
         .minimumScaleFactor(0.85)
     }
 
@@ -1057,7 +1057,7 @@ private struct NotchAgentResetsCard: View {
             if let symbol { Image(systemName: symbol).foregroundStyle(tint) }
             Text(message).foregroundStyle(symbol == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.white.opacity(0.9)))
         }
-        .font(.system(size: 10.5, weight: .medium))
+        .font(.system(size: 10.5, weight: .medium, design: .rounded))
         .lineLimit(2)
         .minimumScaleFactor(0.85)
         .fixedSize(horizontal: false, vertical: true)
@@ -1071,7 +1071,7 @@ private struct NotchAgentResetsCard: View {
                 // A narrow island shrinks a long label before cutting it.
                 Text(title).lineLimit(1).minimumScaleFactor(0.8)
             }
-            .font(.system(size: 10.5, weight: .semibold))
+            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
             .foregroundStyle(prominent ? AnyShapeStyle(tint) : AnyShapeStyle(.white.opacity(0.85)))
             .padding(.horizontal, 9)
             .frame(height: 20)

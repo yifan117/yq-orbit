@@ -243,6 +243,15 @@ struct PanelSection<Content: View>: View {
 
             if !collapsible || !collapsed {
                 content(isEditing)
+                    .tint(UtilityStyle.accent)
+                    .overlay {
+                        if isEditing {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(UtilityStyle.accent.opacity(0.56),
+                                              style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                                .allowsHitTesting(false)
+                        }
+                    }
             }
         }
     }
@@ -252,15 +261,15 @@ struct PanelSection<Content: View>: View {
             if collapsible {
                 Button(action: toggle) {
                     HStack(spacing: 6) {
-                        sectionTitle(title)
+                        OrbitHeading(title: title, symbol: id.symbolName, compact: true, active: !collapsed || !collapsible)
                         Spacer(minLength: 0)
                         collapseIcon
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
             } else {
-                sectionTitle(title)
+                OrbitHeading(title: title, symbol: id.symbolName, compact: true, active: !collapsed || !collapsible)
                 Spacer(minLength: 0)
             }
             if supportsEditing {
@@ -280,8 +289,10 @@ struct PanelSection<Content: View>: View {
 
     private var collapseIcon: some View {
         Image(systemName: "chevron.right")
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(.tertiary)
+            .font(.system(size: 9, weight: .semibold, design: .rounded))
+            .foregroundStyle(UtilityStyle.accent)
+            .frame(width: 18, height: 18)
+            .background(UtilityStyle.peach.opacity(0.10), in: Circle())
             .rotationEffect(.degrees(collapsed ? 0 : 90))
     }
 
@@ -289,23 +300,23 @@ struct PanelSection<Content: View>: View {
         Button(action: toggleEditing) {
             if isEditing {
                 Label("OK", systemImage: "checkmark")
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
                     .labelStyle(.titleAndIcon)
                     .padding(.horizontal, 8)
                     .frame(height: 24)
                     .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else {
                 Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .frame(width: 22, height: 18)
                     .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(isEditing ? Color.white : Color.secondary)
+        .buttonStyle(OrbitPress())
+        .foregroundStyle(isEditing ? Color.black : Color.secondary)
         .background(
             RoundedRectangle(cornerRadius: isEditing ? 8 : 6, style: .continuous)
-                .fill(isEditing ? Color.accentColor : Color.clear)
+                .fill(isEditing ? UtilityStyle.peach : Color.clear)
         )
         .help(isEditing ? l10n.s.uninstallerDoneTitle : l10n.s.menuEdit)
     }
@@ -315,11 +326,11 @@ struct PanelSection<Content: View>: View {
             action()
         } label: {
             Image(systemName: "arrow.counterclockwise")
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                 .frame(width: 22, height: 22)
                 .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .foregroundStyle(.secondary)
         .background(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -346,8 +357,8 @@ struct PanelSection<Content: View>: View {
 
 struct PanelDragHandle: View {
     var body: some View {
-        Image(systemName: "line.3.horizontal")
-            .font(.system(size: 11, weight: .semibold))
+        Image(systemName: "circle.grid.2x2.fill")
+            .font(.system(size: 11, weight: .semibold, design: .rounded))
             .foregroundStyle(.tertiary)
             .frame(width: PanelRowMetrics.dragHandleWidth, height: 22)
             .contentShape(Rectangle())
@@ -429,15 +440,15 @@ struct PanelInlineHideButton: View {
             isVisible.toggle()
         } label: {
             Image(systemName: isVisible ? "eye.slash.fill" : "eye.fill")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(isVisible ? Color.secondary : Color.accentColor)
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .foregroundStyle(isVisible ? Color.secondary : UtilityStyle.accent)
                 .frame(width: 24, height: 22)
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill((isVisible ? Color.primary : Color.accentColor).opacity(0.10))
+                        .fill((isVisible ? Color.primary : UtilityStyle.accent).opacity(0.10))
                 )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .help(isVisible ? l10n.s.panelHideItem : l10n.s.panelShowItem)
         .accessibilityLabel(isVisible ? l10n.s.panelHideItem : l10n.s.panelShowItem)
     }
@@ -448,7 +459,7 @@ struct PanelHiddenBadge: View {
 
     var body: some View {
         Label(l10n.s.panelHiddenItem, systemImage: "eye.slash.fill")
-            .font(.system(size: 9.5, weight: .bold))
+            .font(.system(size: 9.5, weight: .bold, design: .rounded))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
@@ -467,11 +478,11 @@ struct PanelHiddenItemRow: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: systemImage)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .foregroundStyle(.tertiary)
                 .frame(width: 16)
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer(minLength: 0)

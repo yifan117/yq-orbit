@@ -25,7 +25,7 @@ enum FeatureHubLayoutTests {
         @State var tab = Tab.features
         @State var searchQuery = ""
         @State var confirmingPreset: FeaturePreset?
-        var neverUsed: [AppFeature] { features.offersNeverUsed ? [.notch] : [] }
+        var neverUsed: [AppFeature] { features.offersNeverUsed ? [.mixer] : [] }
         let recentlyUninstalled: [AppFeature] = []
         let hub = FeatureStrings.hub(.enUS)
         var body: some View { content }
@@ -33,9 +33,6 @@ enum FeatureHubLayoutTests {
         var summaryCard: some View { Text("Installed features").frame(height: 90) }
         @ViewBuilder var neverUsedCard: some View {
             if features.offersNeverUsed { Text("Never used").frame(height: 120) }
-        }
-        var dynamicIslandCard: some View {
-            Text("Dynamic Island").frame(height: 900).id(FeatureGroup.dynamicIsland)
         }
         var presetsCard: some View { Text("Presets").frame(height: 180) }
         func featureRows(_ members: [AppFeature]) -> some View {

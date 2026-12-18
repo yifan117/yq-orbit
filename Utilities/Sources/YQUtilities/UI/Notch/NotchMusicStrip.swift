@@ -110,7 +110,7 @@ struct NotchMusicStrip: View {
             .modifier(NotchMusicSwipeFeedback(enabled: snapshot == nil))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .accessibilityLabel([title, playback?.track.artist].compactMap { $0 }.joined(separator: ", "))
         .accessibilityHint(FeatureStrings.notch(l10n.language).open)
         .accessibilityAction(named: Text(FeatureStrings.radialMenu(l10n.language).mediaPlayPause)) {
@@ -165,12 +165,12 @@ struct NotchMusicStrip: View {
     private var trackLabel: some View {
         VStack(spacing: 1) {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .lineLimit(1)
                 .truncationMode(.tail)
             if showsArtist, let artist {
                 Text(artist)
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 9, weight: .medium, design: .rounded))
                     .foregroundStyle(.white.opacity(0.62))
                     .lineLimit(1)
                     .truncationMode(.tail)

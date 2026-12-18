@@ -430,8 +430,8 @@ enum LocalizationFeatureContractTests {
                 ? (infoPlist ?? [:]).compactMapValues { $0 as? String }
                 : infoStrings("Resources", code)
             let systemAudio = prompts["NSAudioCaptureUsageDescription"] ?? ""
-            suite.expect(systemAudio.contains("Dynamic Island") && systemAudio.contains("AirPlay"),
-                         "\(code) names the music bars and AirPlay in the system audio prompt")
+            suite.expect(!systemAudio.contains("Dynamic Island") && systemAudio.contains("AirPlay"),
+                         "\(code) describes AirPlay without the retired music bars in the system audio prompt")
             guard language != .enUS else { continue }
             suite.expect(!prompts.isEmpty && Set(prompts.keys) == usageKeys && prompts.allSatisfy { key, value in
                 !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && value != (infoPlist?[key] as? String)

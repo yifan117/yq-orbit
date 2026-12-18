@@ -45,7 +45,7 @@ private struct NotchCapsuleSymbol: View {
 
     var body: some View {
         Image(systemName: name)
-            .font(.system(size: CapsuleLayout.symbolSize, weight: .medium))
+            .font(.system(size: CapsuleLayout.symbolSize, weight: .medium, design: .rounded))
             .foregroundStyle(tint)
             .frame(width: CapsuleLayout.symbolWidth)
             .capsuleCentred(name)
@@ -75,7 +75,7 @@ struct NotchCapsuleNoticeView: View {
         switch notice.event {
         // A warning reads as one in any agent's color; other AI notices wear it.
         case .agents: return notice.symbol.hasPrefix("exclamationmark") ? .orange : notice.agent?.tint ?? .white
-        case .timer: return .orange
+        case .timer: return UtilityStyle.peach
         default: return .white
         }
     }
@@ -128,7 +128,7 @@ struct NotchCapsuleNoticeView: View {
             mark
             // A timer's notice keeps the orange its strip wears.
             Text(notice.title).capsuleTitle().layoutPriority(1)
-                .foregroundStyle(notice.event == .timer ? Color.orange : .white)
+                .foregroundStyle(notice.event == .timer ? UtilityStyle.peach : .white)
             if !notice.detail.isEmpty {
                 Text(notice.detail).capsuleDetail()
                     .truncationMode(notice.event == .accessory ? .middle : .tail)
@@ -730,15 +730,15 @@ struct NotchCapsuleKeepAwakeStrip: View {
                 // The cup is wider than the slot other marks share; the
                 // capsule measures it as drawn.
                 Image(systemName: NotchKeepAwakeSupport.symbol)
-                    .font(.system(size: CapsuleLayout.symbolSize, weight: .medium))
-                    .foregroundStyle(.yellow)
+                    .font(.system(size: CapsuleLayout.symbolSize, weight: .medium, design: .rounded))
+                    .foregroundStyle(UtilityStyle.peach)
                     .capsuleCentred(NotchKeepAwakeSupport.symbol)
                 if let end {
                     let text = NotchKeepAwakeSupport.compactText(until: end, now: now,
                                                                 locale: Locale(identifier: l10n.language.rawValue))
                     Text(text)
                         .font(Font(CapsuleLayout.readingFont as CTFont))
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(UtilityStyle.peach)
                         .lineLimit(1).fixedSize()
                         // A reading that gains or loses a character, like 10m
                         // becoming 9m, resizes the capsule; the service measures the same.
@@ -747,8 +747,8 @@ struct NotchCapsuleKeepAwakeStrip: View {
                         }
                 } else {
                     Image(systemName: NotchKeepAwakeSupport.openSymbol)
-                        .font(.system(size: CapsuleLayout.readingFont.pointSize, weight: .medium))
-                        .foregroundStyle(.yellow)
+                        .font(.system(size: CapsuleLayout.readingFont.pointSize, weight: .medium, design: .rounded))
+                        .foregroundStyle(UtilityStyle.peach)
                         .capsuleCentred(NotchKeepAwakeSupport.openSymbol, size: CapsuleLayout.readingFont.pointSize)
                 }
             }

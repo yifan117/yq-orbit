@@ -26,12 +26,10 @@ struct CleaningOverlayView: View {
 
     private var fullBlackoutContent: some View {
         VStack(spacing: 18) {
-            Image(systemName: "keyboard")
-                .font(.system(size: 48, weight: .regular))
-                .foregroundStyle(.white)
+            UtilityLogo().frame(width: 64, height: 64).accessibilityHidden(true)
 
             Text(l10n.s.cleaningOverlayTitle)
-                .font(.system(size: 23, weight: .semibold))
+                .font(.system(size: 23, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
 
             Text(l10n.s.cleaningOverlaySubtitle)
@@ -44,7 +42,7 @@ struct CleaningOverlayView: View {
 
             Button(action: { manager.deactivate() }) {
                 Text(l10n.s.cleaningOverlayUnlock)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .foregroundStyle(.black)
                     .frame(minWidth: 130)
                     .padding(.vertical, 10)
@@ -54,7 +52,7 @@ struct CleaningOverlayView: View {
                             .fill(Color.white)
                     )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .padding(.top, 6)
 
             Text(l10n.s.cleaningOverlayMouseHint)
@@ -79,7 +77,7 @@ struct CleaningOverlayView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(l10n.s.cleaningOverlayTitle)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .foregroundStyle(Color.primary)
 
                     HStack(spacing: 8) {
@@ -93,7 +91,7 @@ struct CleaningOverlayView: View {
 
                 Button(action: { manager.deactivate() }) {
                     Text(l10n.s.cleaningOverlayUnlock)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -128,7 +126,7 @@ struct CleaningOverlayView: View {
         HStack(spacing: 4) {
             ForEach(0..<manager.unlockThreshold, id: \.self) { index in
                 Circle()
-                    .fill(index < manager.unlockProgress ? Color.accentColor : Color.primary.opacity(0.2))
+                    .fill(index < manager.unlockProgress ? UtilityStyle.accent : Color.primary.opacity(0.2))
                     .frame(width: 6, height: 6)
             }
         }

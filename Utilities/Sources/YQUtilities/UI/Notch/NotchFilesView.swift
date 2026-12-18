@@ -130,7 +130,8 @@ struct NotchFilesView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.white.opacity(selected ? 0.14 : 0.04), in: RoundedRectangle(cornerRadius: 20))
+        .orbitSelection(selected, radius: 14)
+        .orbitPane(radius: 14)
         .overlay {
             RoundedRectangle(cornerRadius: 20)
                 .strokeBorder(.white.opacity(selected ? 0.7 : 0.2), lineWidth: selected ? 1.5 : 0.75)
@@ -148,7 +149,7 @@ struct NotchFilesView: View {
             Button(l10n.s.uninstallerCancel, role: .cancel) {}
         } label: {
             Image(systemName: "trash")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .medium, design: .rounded))
                 .foregroundStyle(.white.opacity(0.55))
                 .frame(width: 28, height: 28)
                 .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))

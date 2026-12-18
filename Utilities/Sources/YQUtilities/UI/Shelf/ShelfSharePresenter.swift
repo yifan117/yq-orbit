@@ -18,6 +18,7 @@ final class ShelfSharePresenter: NSObject, NSSharingServicePickerDelegate {
     func shareMenuItem(for urls: [NSURL], title: String) -> NSMenuItem {
         let item = makePicker(for: urls).standardShareMenuItem
         item.title = title
+        item.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: nil)
         return item
     }
 

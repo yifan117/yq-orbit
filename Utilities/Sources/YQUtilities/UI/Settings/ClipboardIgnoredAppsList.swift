@@ -16,7 +16,7 @@ struct ClipboardIgnoredAppsList: View {
     }
 
     var body: some View {
-        AppBundleList(title: text.listTitle,
+        AppBundleList(symbol: "doc.on.clipboard", title: text.listTitle,
                       caption: text.caption,
                       addTitle: text.addButton,
                       removeLabel: text.removeButton,

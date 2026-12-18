@@ -219,7 +219,7 @@ struct NetworkSection: View {
                         .fill(Color.primary.opacity(0.10))
                 )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .fixedSize()
         .help("\(title) · \(speedInBits ? "bit/s → B/s" : "B/s → bit/s")")
         .accessibilityLabel(title)
@@ -229,7 +229,7 @@ struct NetworkSection: View {
     private func rateColumn(icon: String, label: String, value: Double?, color: Color) -> some View {
         HStack(spacing: 7) {
             Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(color)
             VStack(alignment: .leading, spacing: 1) {
                 Text(value.map { MetricFormat.networkRate($0, inBits: speedInBits) } ?? l10n.s.networkMeasuring)
@@ -316,7 +316,7 @@ struct NetworkSection: View {
                     Spacer()
                     if let down = speed.downloadMbps, let up = speed.uploadMbps {
                         Text("↓\(mbps(down)) ↑\(mbps(up)) Mbps")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
                             .monospacedDigit()
                             .contentTransition(.numericText())
                     }

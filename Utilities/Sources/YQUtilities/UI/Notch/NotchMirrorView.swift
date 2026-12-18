@@ -13,6 +13,8 @@ struct NotchMirrorView: View {
         content
             .frame(width: mirror.size.width, height: mirror.size.height, alignment: .top)
             .foregroundStyle(.white)
+            .tint(UtilityStyle.peach)
+            .fontDesign(.rounded)
             .allowsHitTesting(false)
             // A fully clear copy still needs a window-server hit surface for
             // its native tracking area and activation button, like the live island.

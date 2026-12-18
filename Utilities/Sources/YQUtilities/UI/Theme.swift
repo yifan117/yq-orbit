@@ -5,12 +5,10 @@ import SwiftUI
 
 /// Shared look & feel: brand colors, card styling and the brand mark.
 enum Theme {
-    /// Near-black background behind the brand mark. Neutral greys into black, no
-    /// colour cast, with just a hint of depth so the badge does not read as flat.
     static let spaceGradient = LinearGradient(
-        colors: [Color(white: 0.10),
-                 Color(white: 0.04),
-                 Color.black],
+        colors: [Color(red: 0.28, green: 0.17, blue: 0.14),
+                 Color(red: 0.14, green: 0.10, blue: 0.12),
+                 Color(red: 0.07, green: 0.07, blue: 0.09)],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
@@ -121,10 +119,10 @@ enum PanelSurface {
 }
 
 func sectionTitle(_ text: String) -> some View {
-    Text(text.uppercased())
-        .font(.system(size: 10, weight: .semibold))
-        .kerning(0.5)
-        .foregroundStyle(.secondary)
+    Text(text)
+        .font(.system(size: 12, weight: .semibold, design: .rounded))
+        .foregroundStyle(UtilityStyle.accent)
+        .accessibilityAddTraits(.isHeader)
 }
 
 extension View {
@@ -145,23 +143,15 @@ extension View {
 private struct PanelCardModifier: ViewModifier {
     var interactive: Bool
     var padded = true
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.notchPresentation) private var notchPresentation
 
     func body(content: Content) -> some View {
         if notchPresentation {
             content.padding(padded ? 12 : 0).modifier(NotchControlSurface(cornerRadius: 18, interactive: interactive))
         } else {
-        content
-            .padding(padded ? 10 : 0)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(PanelSurface.cardFill(for: colorScheme))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(PanelSurface.border(for: colorScheme), lineWidth: 0.7)
-            )
+            content
+                .padding(padded ? 10 : 0)
+                .background(OrbitSurface(depth: interactive ? .panel : .well, radius: 14))
         }
     }
 }
@@ -250,26 +240,6 @@ struct BrandMark: View {
                 .aspectRatio(contentMode: .fit)
                 .foregroundStyle(tint)
                 .frame(width: width * 0.5)
-        }
-    }
-}
-
-struct DiscordMark: View {
-    var width: CGFloat
-
-    private static let mark: NSImage? = {
-        guard let url = Bundle.main.url(forResource: "discord-symbol",
-                                        withExtension: "svg",
-                                        subdirectory: "Images") else { return nil }
-        return NSImage(contentsOf: url)
-    }()
-
-    var body: some View {
-        if let mark = Self.mark {
-            Image(nsImage: mark)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(width: width)
         }
     }
 }

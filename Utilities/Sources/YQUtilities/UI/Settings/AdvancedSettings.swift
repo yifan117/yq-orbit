@@ -25,8 +25,8 @@ struct AdvancedSettings: View {
     }
 
     var body: some View {
-        Form {
-            Section(backup.title) {
+        OrbitPreferences {
+            OrbitGroup(backup.title) {
                 Text(backup.description)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -76,7 +76,7 @@ struct AdvancedSettings: View {
                 }
             }
 
-            Section(l10n.s.advancedResetSection) {
+            OrbitGroup(l10n.s.advancedResetSection) {
                 Text(l10n.s.advancedResetDescription)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -99,7 +99,7 @@ struct AdvancedSettings: View {
                 }
             }
 
-            Section(l10n.s.advancedUninstallSection) {
+            OrbitGroup(l10n.s.advancedUninstallSection) {
                 Text(l10n.s.advancedUninstallDescription)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -112,7 +112,6 @@ struct AdvancedSettings: View {
                 .disabled(working)
             }
         }
-        .formStyle(.grouped)
         .alert(l10n.s.advancedClearConfirmTitle, isPresented: $showClearConfirm) {
             Button(l10n.s.uninstallerCancel, role: .cancel) {}
             Button(l10n.s.advancedClearButton, role: .destructive) {
@@ -155,8 +154,7 @@ struct AdvancedSettings: View {
                 }
             }
         } message: {
-            let body = SettingsBackupSupport.omitsDynamicIslandSettings(pendingImport ?? [:])
-                ? backup.importMissingIslandBody : backup.importConfirmBody
+            let body = backup.importConfirmBody
             if FileManager.default.fileExists(atPath: SettingsBackup.configFileURL.path) {
                 Text(body + "\n\n" + backup.importConfigFileNotice)
             } else {

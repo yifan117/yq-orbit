@@ -10,6 +10,17 @@
 	<string>Orbit</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.yifan117.Orbit</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.yifan117.Orbit.island</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>orbit-mac</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleName</key>
 	<string>Orbit</string>
 	<key>CFBundlePackageType</key>

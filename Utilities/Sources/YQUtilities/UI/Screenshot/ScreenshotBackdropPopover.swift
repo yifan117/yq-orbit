@@ -109,7 +109,8 @@ struct ScreenshotBackdropPopover<Model: BackdropEditing>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             swatchGrid
-            Divider()
+                .background(OrbitSurface(depth: .well).padding(-6))
+            Divider().padding(.top, 4)
             customSection
             if showsAdjustments {
                 Divider()
@@ -118,6 +119,7 @@ struct ScreenshotBackdropPopover<Model: BackdropEditing>: View {
         }
         .padding(14)
         .frame(width: 292)
+        .tint(UtilityStyle.accent)
         .onAppear {
             loadWallpapers()
             seedCustomStates()
@@ -168,7 +170,7 @@ struct ScreenshotBackdropPopover<Model: BackdropEditing>: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.12),
+                        .strokeBorder(selected ? UtilityStyle.accent : Color.primary.opacity(0.12),
                                       lineWidth: selected ? 2.5 : 1)
                 )
         }
@@ -211,7 +213,7 @@ struct ScreenshotBackdropPopover<Model: BackdropEditing>: View {
             }
             .overlay(alignment: .bottomTrailing) {
                 Image(systemName: "menubar.dock.rectangle")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white)
                     .padding(3)
                     .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 4))
@@ -298,7 +300,7 @@ struct ScreenshotBackdropPopover<Model: BackdropEditing>: View {
                 .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.5))
                 .overlay(
                     Circle()
-                        .strokeBorder(Color.accentColor, lineWidth: active ? 2 : 0)
+                        .strokeBorder(UtilityStyle.accent, lineWidth: active ? 2 : 0)
                         .padding(-3)
                 )
                 .padding(3)

@@ -145,11 +145,13 @@ private struct PermissionGuideCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
-                Image(systemName: "hand.raised.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .frame(width: 25, height: 25)
+                    .background(UtilityStyle.peach.opacity(0.14), in: Circle())
+                    .foregroundStyle(UtilityStyle.accent)
                 Text(guide.title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
                 Text(permissionName)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -160,7 +162,7 @@ private struct PermissionGuideCard: View {
                         .font(.system(size: 14))
                         .foregroundStyle(.tertiary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .help(guide.closeHelp)
             }
 
@@ -175,7 +177,7 @@ private struct PermissionGuideCard: View {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                     Text(guide.granted)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(.green)
                     if kind == .screenRecording {
                         Spacer(minLength: 8)
@@ -225,7 +227,7 @@ private struct PermissionGuideCard: View {
                 .font(.system(size: 10, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
                 .frame(width: 16, height: 16)
-                .background(Circle().fill(Color.accentColor))
+                .background(Circle().fill(UtilityStyle.accent))
             Text(text)
                 .font(.system(size: 12))
                 .fixedSize(horizontal: false, vertical: true)

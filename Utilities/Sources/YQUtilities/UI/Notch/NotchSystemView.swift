@@ -131,7 +131,7 @@ struct NotchSystemView: View {
         Button { select(card.kind) } label: {
             VStack(alignment: .leading, spacing: 6) {
                 Label(card.title, systemImage: card.symbol)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary).lineLimit(1)
                 Text(card.value ?? "…")
                     .font(.system(size: card.detail == nil ? 22 : 15, weight: .medium, design: .rounded))
@@ -140,7 +140,7 @@ struct NotchSystemView: View {
                 if let detail = card.detail {
                     Text(detail).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
                 } else if let level = card.level {
-                    NotchMeter(value: level, tint: card.wantsAttention ? .orange : .white)
+                    NotchMeter(value: level, tint: card.wantsAttention ? .orange : UtilityStyle.peach)
                 }
             }
             .padding(.horizontal, 12)

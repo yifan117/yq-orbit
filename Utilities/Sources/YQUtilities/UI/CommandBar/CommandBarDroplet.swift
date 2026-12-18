@@ -29,7 +29,9 @@ final class CommandBarDroplet {
     private init() {
         stage.isGeometryFlipped = true
         neck.fillColor = NSColor.black.cgColor
-        bead.backgroundColor = NSColor.black.cgColor
+        bead.backgroundColor = NSColor(calibratedRed: 0.14, green: 0.10, blue: 0.09, alpha: 1).cgColor
+        bead.borderColor = NSColor(calibratedRed: 1, green: 0.69, blue: 0.44, alpha: 0.52).cgColor
+        bead.borderWidth = 1
         bead.cornerCurve = .continuous
         for layer in [stage, neck, bead] {
             layer.actions = ["position": NSNull(), "bounds": NSNull(), "path": NSNull(), "cornerRadius": NSNull(),

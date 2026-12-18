@@ -41,12 +41,12 @@ struct ClipboardThumbnailImage: View {
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
-                Rectangle()
-                    .fill(Color.primary.opacity(0.06))
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(UtilityStyle.peach.opacity(0.09))
                     .aspectRatio(aspectRatio ?? 1, contentMode: contentMode)
                     .overlay {
                         if failed {
-                            Image(systemName: "photo")
+                            Image(systemName: "photo.badge.exclamationmark")
                                 .foregroundStyle(.secondary)
                         }
                     }

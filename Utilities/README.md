@@ -9,6 +9,16 @@ From the notch, choose **Tools → All tools → Orbit Utilities → Open My too
   <img src="../docs/screenshots/my-tools.png" width="59%" alt="My tools showing four selected tools and suggestions for more">
 </p>
 
+## Customise Orbit
+
+Choose **Orbit** in the Utilities sidebar. You can change the size, colour and idle animation, reorder pinned tabs, or browse tools. Each action opens the corresponding controls in the main Orbit app. Searching for “Dynamic Island” still finds this page.
+
+<p align="center">
+  <img src="../docs/screenshots/orbit-island.png" width="580" alt="Orbit controls for appearance, pinned tabs and tools">
+</p>
+
+The separate Utilities island and its 12 extensions are retired. Saved layouts stay on your Mac and cannot take over Orbit, including after a settings import. The main app has its own controls and does not import those layouts. The companion lists 68 tools. Hardware support can narrow the selection.
+
 ## Find a tool
 
 Choose **By task** to see tools for a particular job. For example, the Video calls collection groups App volume, Mic shortcut, Camera check and Switch speakers. Press **⌘K** for **Quick find** or browse **All tools**. Open **Access** to review permissions.
@@ -30,7 +40,7 @@ In **Menu bar**, drag a tab to change its position or turn it off to hide it. Hi
 
 Build with `./build.sh`, test pure logic with `./build.sh --test`. The bundle is written under `build/stage/`. Run `build/OrbitUtilities --orbit-catalog` to export the feature catalog. Launch with `--orbit-tools` to open the feature chooser without enabling features.
 
-Permissions are optional and belong to this separate app identity. Enable only the tools you want. Background listeners and hardware services follow the feature availability controls. The companion's alternative Dynamic Island is optional; Orbit coordinates island visibility to avoid two overlapping panels.
+Permissions are optional and belong to this separate app identity. Enable only the tools you want. Background listeners and hardware services follow the feature availability controls.
 
 Updates are delivered only through Orbit's signed bundle. Independent upstream update checks and downloads are disabled. Feedback opens the existing optional Orbit account suggestion flow. Hosted screenshot and recording links are unavailable until a separately reviewed YQ sharing service exists; local capture, recording and export remain available. No files are sent to the upstream maintainer.
 

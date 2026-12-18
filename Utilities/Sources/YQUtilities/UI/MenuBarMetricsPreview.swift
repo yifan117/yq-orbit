@@ -101,8 +101,8 @@ struct MenuBarMetricsPreview: View {
         .frame(height: 32)
         .frame(maxWidth: .infinity)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.black.opacity(0.82))
+            Capsule().fill(Theme.spaceGradient)
+                .overlay(Capsule().strokeBorder(UtilityStyle.peach.opacity(0.27)))
         )
     }
 
@@ -157,7 +157,7 @@ struct MenuBarMetricsPreview: View {
                 .frame(width: stacked ? 9.2 : 11.4, height: stacked ? 9.2 : 11.4)
         case let .largeSymbol(name):
             Image(systemName: name)
-                .font(.system(size: 13.6, weight: .semibold))
+                .font(.system(size: 13.6, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
                 .frame(width: 14.2, height: 14.2)
         case let .metricBlock(label, value, minimumValue, style, pressure, warning):

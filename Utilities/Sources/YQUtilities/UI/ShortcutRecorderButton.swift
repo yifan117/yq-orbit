@@ -37,7 +37,8 @@ struct ShortcutRecorderButton: NSViewRepresentable {
         button.setButtonType(.momentaryPushIn)
         // One font in every state. The field used to swap a monospaced cap for
         // a proportional sentence, which changed its width mid-interaction.
-        button.font = .systemFont(ofSize: 13, weight: .medium)
+        button.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        button.bezelColor = NSColor(UtilityStyle.peach).withAlphaComponent(0.16)
         // A translation longer than the field trims instead of spilling over
         // the label beside it.
         button.cell?.lineBreakMode = .byTruncatingTail
@@ -391,7 +392,7 @@ struct ShortcutPreferenceRow: View {
                                     .symbolRenderingMode(.hierarchical)
                                     .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(OrbitPress())
                             .disabled(!isEnabled || assignedShortcut == nil)
                             .help(l10n.s.shortcutClear)
                             .accessibilityLabel(l10n.s.shortcutClear)
@@ -403,7 +404,8 @@ struct ShortcutPreferenceRow: View {
                                 .accessibilityHidden(true)
                         }
                         Button(l10n.s.shortcutReset, action: reset)
-                        .disabled(!isEnabled || (assignedShortcut == role.defaultShortcut))
+                            .fixedSize()
+                            .disabled(!isEnabled || (assignedShortcut == role.defaultShortcut))
                     }
                     if let alternative = superKeyAlternative {
                         Text(String(format: FeatureStrings.shortcuts(l10n.language)
@@ -525,11 +527,13 @@ struct ShortcutRowLabel: View {
         HStack(alignment: .top, spacing: 7) {
             if let symbolName {
                 Image(systemName: symbolName)
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 18)
+                    .foregroundStyle(UtilityStyle.accent)
+                    .frame(width: 22, height: 22)
+                    .background(UtilityStyle.peach.opacity(0.12), in: Circle())
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
+                    .fixedSize(horizontal: false, vertical: true)
                 if contextLabel != nil || statusText != nil {
                     HStack(spacing: 5) {
                         if let contextLabel {

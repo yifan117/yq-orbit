@@ -29,7 +29,7 @@ struct ScratchpadFormatBar: View {
     @ObservedObject private var l10n = L10n.shared
 
     private var text: ScratchpadFeatureStrings { FeatureStrings.scratchpad(l10n.language) }
-    private var tint: Color { style.isDark ? .white.opacity(0.55) : .secondary }
+    private var tint: Color { style.isDark ? UtilityStyle.peach : UtilityStyle.accent }
 
     var body: some View {
         ScrollView(.horizontal) {
@@ -46,16 +46,17 @@ struct ScratchpadFormatBar: View {
                 // A letter where one says the thing better than any glyph: every
                 // symbol for a heading reads as font size instead.
                 if let glyph = mark.glyph {
-                    Text(verbatim: glyph).font(.system(size: 13, weight: .semibold))
+                    Text(verbatim: glyph).font(.system(size: 13, weight: .semibold, design: .rounded))
                 } else {
                     Image(systemName: mark.symbol).font(.system(size: 12, weight: .medium))
                 }
             }
             .foregroundStyle(tint)
             .frame(width: style.buttonSize, height: style.buttonSize)
-            .contentShape(RoundedRectangle(cornerRadius: style.cornerRadius, style: .continuous))
+            .background(UtilityStyle.peach.opacity(0.09), in: RoundedRectangle(cornerRadius: style.cornerRadius))
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .help(text.label(for: mark))
         .accessibilityLabel(text.label(for: mark))
     }

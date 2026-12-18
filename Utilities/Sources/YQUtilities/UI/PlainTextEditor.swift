@@ -98,6 +98,8 @@ struct PlainTextEditor: NSViewRepresentable {
         scroll.autohidesScrollers = true
         guard let textView = scroll.documentView as? NSTextView else { return scroll }
         textView.drawsBackground = false
+        textView.insertionPointColor = NSColor(UtilityStyle.accent)
+        textView.selectedTextAttributes = [.backgroundColor: NSColor(UtilityStyle.peach).withAlphaComponent(0.28)]
         textView.font = .systemFont(ofSize: fontSize)
         textView.textContainer?.lineFragmentPadding = Self.lineFragmentPadding
         textView.allowsUndo = true

@@ -54,6 +54,8 @@ final class NonModalAlert: NSObject {
         }
         alert.layout()
         alert.window.level = .modalPanel
+        alert.window.titlebarAppearsTransparent = true
+        alert.window.titleVisibility = .hidden
         alert.window.hidesOnDeactivate = false
         // Let the alert activate and take clicks over full-screen Spaces.
         alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]

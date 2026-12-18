@@ -36,16 +36,17 @@ struct PanelURLCleanerView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Label(l10n.s.urlCleanerName, systemImage: "link")
-                .font(.system(size: 12, weight: .semibold))
+            OrbitHeading(title: l10n.s.urlCleanerName, symbol: "link", compact: true)
             Spacer()
             Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 14))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 21, height: 21)
+                    .background(.primary.opacity(0.07), in: Circle())
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.uninstallerCancel)
         }
     }
@@ -73,13 +74,13 @@ struct PanelURLCleanerView: View {
 
     private var manualCleaner: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(l10n.s.urlCleanerManualTitle)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.tertiary)
+            sectionTitle(l10n.s.urlCleanerManualTitle)
             HStack(spacing: 6) {
                 TextField(l10n.s.urlCleanerInputPlaceholder, text: $input)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 9).padding(.vertical, 6)
+                    .orbitPane(radius: 8)
                 Button {
                     clearInput()
                 } label: {
@@ -88,7 +89,7 @@ struct PanelURLCleanerView: View {
                         .foregroundStyle(Color.secondary.opacity(input.isEmpty ? 0.35 : 1))
                         .frame(width: 20, height: 20)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .help(l10n.s.urlCleanerClearButton)
                 .disabled(input.isEmpty)
             }

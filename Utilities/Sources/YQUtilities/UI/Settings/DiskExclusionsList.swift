@@ -39,7 +39,7 @@ struct DiskExclusionsList: View {
                         Image(systemName: "minus.circle.fill")
                             .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                     .accessibilityLabel(strings.removeButton)
                 }
             }
@@ -59,7 +59,7 @@ struct DiskExclusionsList: View {
                         customDraft = ""
                         showingCustomField = false
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                     .controlSize(.small)
                 }
             } else {
@@ -101,7 +101,7 @@ struct DiskExclusionsList: View {
                 Text(strings.listTitle)
                 Spacer()
                 if !protection.excludedVolumes.isEmpty {
-                    Text("\(protection.excludedVolumes.count)")
+                    OrbitCount(value: protection.excludedVolumes.count)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }

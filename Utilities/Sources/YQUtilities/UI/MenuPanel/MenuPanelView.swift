@@ -371,6 +371,16 @@ struct MenuPanelView: View {
     }
 
     private var sectionNavigation: some View {
+        ViewThatFits(in: .horizontal) {
+            if visibleSections.count <= 3 {
+                sectionButtons(labelled: true)
+            }
+            sectionButtons(labelled: false)
+        }
+        .frame(height: 38)
+    }
+
+    private func sectionButtons(labelled: Bool) -> some View {
         HStack(spacing: 2) {
             ForEach(visibleSections) { id in
                 let isActive = activeSection == id
@@ -378,15 +388,15 @@ struct MenuPanelView: View {
                     selectedSection = id
                     focusedSection = id
                 } label: {
-                    ViewThatFits(in: .horizontal) {
-                        if visibleSections.count <= 3 {
-                            Label(id.title(l10n.s), systemImage: id.symbolName)
-                                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 6)
-                        }
+                    HStack(spacing: 5) {
                         Image(systemName: id.symbolName).font(.system(size: 13, weight: .semibold))
+                        if labelled {
+                            Text(id.title(l10n.s))
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        }
                     }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, labelled ? 6 : 0)
                     .frame(maxWidth: .infinity, minHeight: 31)
                     .contentShape(Capsule())
                 }
@@ -399,7 +409,6 @@ struct MenuPanelView: View {
                 .accessibilityAddTraits(isActive ? .isSelected : [])
             }
         }
-        .frame(height: 38)
     }
 
     private func metricNavigationHeader(_ kind: MetricDetailKind) -> some View {
@@ -1173,8 +1182,6 @@ struct QuickControlsSection: View {
     @AppStorage(DefaultsKey.spacesOrderEnabled) private var spacesOrderEnabled = false
     @AppStorage(DefaultsKey.middleClickEnabled) private var middleClickEnabled = false
     @AppStorage(DefaultsKey.textSnippetsEnabled) private var textSnippetsEnabled = false
-    @AppStorage(DefaultsKey.notchEnabled) private var notchEnabled = false
-    @AppStorage(DefaultsKey.panelControlNotch) private var showNotch = true
     @AppStorage(DefaultsKey.radialMenuEnabled) private var radialMenuEnabled = false
     @AppStorage(DefaultsKey.mouseButtonShortcutsEnabled) private var mouseButtonShortcutsEnabled = false
     @AppStorage(DefaultsKey.mouseSpacesGestureEnabled) private var spacesEnabled = false
@@ -1329,7 +1336,7 @@ struct QuickControlsSection: View {
         case .spacesOrder: return spacesOrderEnabled
         case .middleClick: return middleClickEnabled
         case .textSnippets: return textSnippetsEnabled
-        case .notch: return notchEnabled
+        case .notch: return false
         case .radialMenu: return radialMenuEnabled
         case .mouseButtonShortcuts: return mouseButtonShortcutsEnabled || spacesEnabled
         case .superKey: return superKeyEnabled
@@ -1410,7 +1417,7 @@ struct QuickControlsSection: View {
         case .spacesOrder: return showSpacesOrder
         case .middleClick: return showMiddleClick
         case .textSnippets: return showTextSnippets
-        case .notch: return showNotch
+        case .notch: return false
         case .radialMenu: return showRadialMenu
         case .mouseButtonShortcuts: return showMouseButtonShortcuts
         case .superKey: return showSuperKey
@@ -1713,23 +1720,7 @@ struct QuickControlsSection: View {
                     TextSnippetService.shared.syncWithPreferences()
                     requestAccessibilityIfNeeded(enabled)
                 }
-        case .notch:
-            let text = FeatureStrings.notch(l10n.language)
-            PanelToggleRow(title: text.title,
-                           caption: text.description,
-                           systemImage: "macbook",
-                           isOn: $notchEnabled,
-                           isEditing: editing,
-                           showsDragHandle: true,
-                           visibility: $showNotch,
-                           accessoryTitle: l10n.s.menuSettings,
-                           accessoryAction: {
-                               SettingsRouter.shared.page = .notch
-                               appDelegate()?.openSettingsWindow()
-                           })
-                .onChange(of: notchEnabled) { _, _ in
-                    NotchService.shared.syncWithPreferences()
-                }
+        case .notch: EmptyView() // Legacy saved menu position.
         case .radialMenu:
             let radialStrings = FeatureStrings.radialMenu(l10n.language)
             // Only wheels that press keys for the user (shortcut or media

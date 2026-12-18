@@ -12,16 +12,13 @@ struct KeyCap: View {
     var body: some View {
         Text(label)
             .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .foregroundStyle(UtilityStyle.accent)
             .frame(minWidth: 20, minHeight: 22)
             .padding(.horizontal, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.primary.opacity(0.07))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-            )
+            .background(UtilityStyle.peach.opacity(0.11), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(alignment: .bottom) {
+                Capsule().fill(UtilityStyle.accent.opacity(0.32)).frame(height: 2).padding(.horizontal, 4)
+            }
     }
 }
 
@@ -50,8 +47,8 @@ struct FullDiskAccessNote: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .top, spacing: compact ? 7 : 8) {
-                Image(systemName: "info.circle")
-                    .foregroundStyle(.secondary)
+                Image(systemName: "lock.shield")
+                    .foregroundStyle(UtilityStyle.accent)
                 Text(reason ?? l10n.s.uninstallerFDANote)
                     .font(compact ? .system(size: 10) : .caption)
                     .foregroundStyle(.secondary)
@@ -302,7 +299,7 @@ struct DisclosureHeaderRow<Label: View>: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .accessibilityValue(isExpanded.wrappedValue
             ? l10n.s.disclosureExpanded : l10n.s.disclosureCollapsed)
     }

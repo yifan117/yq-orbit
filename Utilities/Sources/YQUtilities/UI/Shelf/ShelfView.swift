@@ -34,7 +34,9 @@ struct ShelfView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             header
+                .tint(UtilityStyle.accent)
             tiles
+                .orbitPane(radius: 13)
             if !shelf.items.isEmpty {
                 bottomBar
             }
@@ -50,7 +52,7 @@ struct ShelfView: View {
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(isDropTargeted ? Color.accentColor : Color.white.opacity(0.12),
+                .strokeBorder(isDropTargeted ? UtilityStyle.accent : Color.white.opacity(0.12),
                               lineWidth: isDropTargeted ? 2 : 1)
         )
         .overlay(alignment: .topLeading) {
@@ -71,11 +73,10 @@ struct ShelfView: View {
     /// The official mark, large and faint in the corner: unmistakably ours,
     /// never loud enough to fight the tiles.
     private var brandWatermarkLayer: some View {
-        BrandMark(width: 128, tint: colorScheme == .light ? Color.black : Color.white)
+        BrandMark(width: 70, tint: .primary)
             .opacity(colorScheme == .light ? 0.05 : 0.08)
-            .rotationEffect(.degrees(-8))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-            .offset(x: 34, y: 26)
+            .offset(x: 12, y: 12)
             .allowsHitTesting(false)
     }
 
@@ -84,18 +85,12 @@ struct ShelfView: View {
             // Drag this region to move the panel; the tiles below stay free to
             // start item drags.
             HStack(spacing: 7) {
-                Image(systemName: "tray.full")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
+                OrbitHeading(title: title, symbol: "tray.full", compact: true)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if !shelf.items.isEmpty {
-                    Text("\(shelf.itemCount)")
-                        .font(.system(size: 11, weight: .bold))
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Capsule().fill(Color.secondary.opacity(0.18)))
+                    OrbitCount(value: shelf.itemCount)
                 }
                 Spacer(minLength: 0)
             }
@@ -115,23 +110,23 @@ struct ShelfView: View {
     private var pinButton: some View {
         Button { shelf.togglePin() } label: {
             Image(systemName: shelf.isPinned ? "pin.fill" : "pin")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .frame(width: 30, height: 30)
                 .background(
                     Circle().fill(shelf.isPinned
-                                  ? Color.accentColor.opacity(pinButtonHovered ? 0.30 : 0.20)
+                                  ? UtilityStyle.accent.opacity(pinButtonHovered ? 0.30 : 0.20)
                                   : Color.white.opacity(pinButtonHovered ? 0.18 : 0.11))
                 )
                 .overlay(
                     Circle().strokeBorder(shelf.isPinned
-                                          ? Color.accentColor.opacity(0.65)
+                                          ? UtilityStyle.accent.opacity(0.65)
                                           : Color.white.opacity(pinButtonHovered ? 0.75 : 0.32),
                                           lineWidth: 1)
                 )
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(shelf.isPinned ? Color.accentColor : Color.secondary)
+        .buttonStyle(OrbitPress())
+        .foregroundStyle(shelf.isPinned ? UtilityStyle.accent : Color.secondary)
         .onHover { pinButtonHovered = $0 }
         .help(shelf.isPinned ? l10n.s.shelfUnpin : l10n.s.shelfPin)
         .accessibilityLabel(shelf.isPinned ? l10n.s.shelfUnpin : l10n.s.shelfPin)
@@ -140,7 +135,7 @@ struct ShelfView: View {
     private var closeButton: some View {
         Button { (onDismiss ?? { shelf.close() })() } label: {
             Image(systemName: dismissSystemImage)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
                 .frame(width: 30, height: 30)
                 .background(
                     Circle()
@@ -152,7 +147,7 @@ struct ShelfView: View {
                 )
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .foregroundStyle(.secondary)
         .onHover { closeButtonHovered = $0 }
         .help(dismissHelp ?? l10n.s.menuClose)
@@ -180,8 +175,8 @@ struct ShelfView: View {
             footerButtonFace(systemImage: "square.and.arrow.up", tint: .accentColor, hovered: hovered)
                 .background(ShelfSharePickerAnchor(anchor: shareAnchor))
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(hovered ? Color.accentColor : Color.secondary)
+        .buttonStyle(OrbitPress())
+        .foregroundStyle(hovered ? UtilityStyle.accent : Color.secondary)
         .opacity(enabled ? 1 : 0.4)
         .onHover { shareButtonHovered = $0 }
         .disabled(!enabled)
@@ -195,7 +190,7 @@ struct ShelfView: View {
                              tint: .red,
                              hovered: clearButtonHovered)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .foregroundStyle(clearButtonHovered ? Color.red.opacity(0.82) : Color.secondary)
         .onHover { clearButtonHovered = $0 }
         .help(shelf.selection.isEmpty ? l10n.s.shelfClearAll : l10n.s.shelfRemoveSelected)
@@ -204,7 +199,7 @@ struct ShelfView: View {
     /// The shared face of the footer's two buttons.
     private func footerButtonFace(systemImage: String, tint: Color, hovered: Bool) -> some View {
         Image(systemName: systemImage)
-            .font(.system(size: 12, weight: .semibold))
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
             .frame(width: 42, height: 28)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -241,17 +236,20 @@ struct ShelfView: View {
 
     private var emptyState: some View {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
-            .foregroundStyle(.secondary.opacity(0.4))
+            .strokeBorder(UtilityStyle.accent.opacity(isDropTargeted ? 0.94 : 0.46),
+                          style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: [4, 4]))
             .frame(height: Self.tileAreaHeight)
             .overlay(
                 VStack(spacing: 8) {
-                    Image(systemName: "arrow.down.to.line")
-                        .font(.system(size: 21))
-                        .foregroundStyle(.secondary)
+                    UtilityLogo().frame(width: 46, height: 46)
+                        .accessibilityHidden(true)
+                    Image(systemName: isDropTargeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(UtilityStyle.accent)
+                        .accessibilityHidden(true)
                     Text(l10n.s.shelfEmpty)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(.primary)
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
                 }

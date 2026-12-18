@@ -125,23 +125,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         // timer or shortcut. The onboarding can replace this set after the
         // person chooses what they actually want.
         FeaturePreset.prepareFirstRunAvailability(preserving: configuredFeatureKeys)
-        var priorOrbitIsland: Bool?
-        let publishOrbitIsland = {
-            let active = AppFeature.notch.isAvailable && UserDefaults.standard.bool(forKey: DefaultsKey.notchEnabled)
-            guard active != priorOrbitIsland else { return }
-            priorOrbitIsland = active
-            UserDefaults.standard.synchronize()
-            DistributedNotificationCenter.default().postNotificationName(
-                Notification.Name("com.yqsoftware.utilities.islandChanged"), object: nil,
-                userInfo: nil, deliverImmediately: true)
-        }
-        publishOrbitIsland()
-        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
-            .receive(on: DispatchQueue.main)
-            .sink { _ in publishOrbitIsland() }
-            .store(in: &cancellables)
-
-
         // Redo a launch at login registration the system lost. The stored
         // choice is the last thing the user expressed in the app; startup
         // never turns the item off. It runs off the main thread, since
@@ -247,7 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
                     .dockPreview, .finderCutPaste, .finderRename, .autoQuit, .dockClick,
                     .middleClick, .windowMaximizer, .keyboardDebounce, .windowLayout,
                     .textSnippets, .brightness, .radialMenu, .mouseButtonShortcuts,
-                    .mouseClickDebounce, .superKey, .quitWindowProtection, .mixer, .musicBlock, .notch,
+                    .mouseClickDebounce, .superKey, .quitWindowProtection, .mixer, .musicBlock,
                 ])
             }
             .store(in: &cancellables)
@@ -288,10 +271,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             #if YQUTILITIES_DEVELOPMENT
-            if CommandLine.arguments.contains("--preview-notch-tour") {
-                self.showUpdateHighlights(isReview: true)
-                return
-            }
             // `--preview-whats-new [version]`: the post-update window for an
             // update from that version (this one by default), with the
             // changelog's unreleased notes on top. Nothing is marked as seen.
@@ -424,7 +403,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
         InputSourceBorrow.restore()
-        if AppFeature.notch.isAvailable { NotchService.shared.stop(restoreCapture: false) }
         // Quitting properly means the start worked, whenever it happened.
         endStartupWatch()
         if AppFeature.brightness.isAvailable {
@@ -2632,16 +2610,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         let strings = L10n.shared.s
         let language = L10n.shared.language
         let hub = FeatureStrings.hub(language)
-        let sections = WhatsNewSupport.sections(
+        var sections = WhatsNewSupport.sections(
             digest: digest,
             newFeatures: WhatsNewInfo.newFeatures(
                 known: defaults.string(forKey: DefaultsKey.whatsNewKnownFeatures),
-                isSupported: { $0.isHardwareSupported }),
+                isSupported: { $0.group != .dynamicIsland && $0.isHardwareSupported }),
             sidebarItems: SettingsDirectory.sidebarItems(strings, language: language,
                                                          isAvailable: { $0.isAvailable }),
             isAvailable: { $0.isAvailable },
             title: { $0.hubTitle(strings, hub: hub) },
             generalTitle: strings.tabGeneral)
+        // Older release notes can mention retired tools. Never offer to install them.
+        sections.notInstalled.removeAll { $0.feature?.group == .dynamicIsland }
         guard sections.hasContentForYou || (isReview && !sections.rows.isEmpty) else { return false }
         closePopover()
         let visible = NSScreen.pointerVisibleFrame

@@ -53,14 +53,14 @@ struct ScreenshotEditorView: View {
                     .padding(.top, 10)
                     .padding(.horizontal, 12)
                 HStack(spacing: 0) {
+                    canvasArea
                     ScrollView(.vertical) {
                         toolRail
                     }
                     .scrollIndicators(.never)
                     .fixedSize(horizontal: true, vertical: false)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { railColumnHeight = $0 }
-                    .padding(.leading, 10)
-                    canvasArea
+                    .padding(.trailing, 10)
                 }
                 .padding(.top, 6)
                 bottomRow
@@ -89,17 +89,29 @@ struct ScreenshotEditorView: View {
         }
     }
 
-    /// The window's crown: the brand centered like the menu bar panel, the
-    /// actions on the right, the trash for a capture not worth keeping.
     private var topBand: some View {
-        ZStack {
-            BrandMark(width: 40, tint: Color(white: 0.92))
-            HStack {
-                Spacer()
-                actionCluster
+        HStack(spacing: 8) {
+            UtilityLogo().frame(width: 26, height: 26)
+            ViewThatFits(in: .horizontal) {
+                Text(strings.editorTitle)
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .fixedSize()
+                Color.clear.frame(width: 0, height: 0)
             }
+            Spacer(minLength: 0)
+            ViewThatFits(in: .horizontal) {
+                finishTools(labelled: true)
+                finishTools(labelled: false)
+            }
+            .padding(4)
+            .orbitPane()
+            actionCluster
+                .fixedSize()
+                .layoutPriority(1)
         }
+        .padding(.leading, 72)
         .frame(height: 38)
+        .tint(UtilityStyle.accent)
     }
 
     // MARK: - Artboard
@@ -109,7 +121,7 @@ struct ScreenshotEditorView: View {
         Rectangle()
             .fill(Color(white: 0.115))
             .overlay {
-                LinearGradient(colors: [Color.white.opacity(0.035), .clear],
+                LinearGradient(colors: [UtilityStyle.peach.opacity(0.085), .clear],
                                startPoint: .top, endPoint: .bottom)
             }
             .allowsHitTesting(false)
@@ -703,15 +715,15 @@ struct ScreenshotEditorView: View {
                     .background(
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
                             .fill(toolOptionsShown
-                                    ? Color.accentColor.opacity(0.22) : .clear)
+                                    ? UtilityStyle.accent.opacity(0.22) : .clear)
                     )
-                    .foregroundStyle(toolOptionsShown ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(toolOptionsShown ? UtilityStyle.accent : Color.secondary)
                     .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             .buttonStyle(.borderless)
             .screenshotSafeHelp(strings.toolShortcutsTitle)
             .accessibilityLabel(strings.toolShortcutsTitle)
-            .popover(isPresented: $toolOptionsShown, arrowEdge: .leading) {
+            .popover(isPresented: $toolOptionsShown, arrowEdge: .trailing) {
                 ScreenshotToolOrderControls(orderRaw: $toolOrderRaw,
                                             shortcutsEnabled: $toolShortcutsEnabled)
                     .padding(14)
@@ -719,12 +731,7 @@ struct ScreenshotEditorView: View {
             }
         }
         .padding(5)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.18), radius: 16, y: 5)
+        .background(OrbitSurface(depth: .panel, radius: 14))
     }
 
     private func selectTool(_ tool: ScreenshotSupport.Tool) {
@@ -750,7 +757,7 @@ struct ScreenshotEditorView: View {
                     Text(shortcutLabel)
                         .font(.system(size: 8, weight: .bold, design: .rounded))
                         .fixedSize()
-                        .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(isActive ? UtilityStyle.accent : Color.secondary)
                         .padding(2)
                         .opacity(isHovered || isActive ? 0.9 : 0.55)
                 }
@@ -758,10 +765,10 @@ struct ScreenshotEditorView: View {
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(isActive
-                            ? Color.accentColor.opacity(0.22)
+                            ? UtilityStyle.accent.opacity(0.22)
                             : isHovered ? Color.primary.opacity(0.08) : .clear)
             )
-            .foregroundStyle(isActive ? Color.accentColor : Color.primary.opacity(0.85))
+            .foregroundStyle(isActive ? UtilityStyle.accent : Color.primary.opacity(0.85))
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .scaleEffect(isHovered && !isActive ? 1.06 : 1)
         }
@@ -793,9 +800,9 @@ struct ScreenshotEditorView: View {
                 .frame(width: 33, height: height)
                 .background(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(holdsActive ? Color.accentColor.opacity(0.22) : .clear)
+                        .fill(holdsActive ? UtilityStyle.accent.opacity(0.22) : .clear)
                 )
-                .foregroundStyle(holdsActive ? Color.accentColor : Color.secondary)
+                .foregroundStyle(holdsActive ? UtilityStyle.accent : Color.secondary)
                 .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         // A borderless menu draws its label as a small pop-up button; a
@@ -819,7 +826,7 @@ struct ScreenshotEditorView: View {
                 .frame(width: 24, height: 24)
         }
         .buttonStyle(.borderless)
-        .tint(.accentColor)
+        .tint(UtilityStyle.accent)
         .screenshotSafeHelp(l10n.s.qrResultTitle)
         .accessibilityLabel(l10n.s.qrResultTitle)
     }
@@ -828,6 +835,27 @@ struct ScreenshotEditorView: View {
 
     private var actionCluster: some View {
         HStack(spacing: 4) {
+            Button {
+                commitEditingTextIfNeeded()
+                model.undo()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.borderless)
+            .disabled(!model.canUndo)
+            Button {
+                commitEditingTextIfNeeded()
+                model.redo()
+            } label: {
+                Image(systemName: "arrow.uturn.forward")
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.borderless)
+            .disabled(!model.canRedo)
+
+            Divider().frame(height: 16).padding(.horizontal, 3)
+
             Button {
                 RecentCaptureService.shared.showHistoryWindow()
             } label: {
@@ -847,29 +875,9 @@ struct ScreenshotEditorView: View {
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.borderless)
+            .foregroundStyle(Color.red)
             .screenshotSafeHelp(strings.discardConfirm)
             .accessibilityLabel(strings.discardConfirm)
-
-            Divider().frame(height: 16).padding(.horizontal, 3)
-
-            Button {
-                commitEditingTextIfNeeded()
-                model.undo()
-            } label: {
-                Image(systemName: "arrow.uturn.backward")
-                    .frame(width: 24, height: 24)
-            }
-            .buttonStyle(.borderless)
-            .disabled(!model.canUndo)
-            Button {
-                commitEditingTextIfNeeded()
-                model.redo()
-            } label: {
-                Image(systemName: "arrow.uturn.forward")
-                    .frame(width: 24, height: 24)
-            }
-            .buttonStyle(.borderless)
-            .disabled(!model.canRedo)
 
             if model.qrReading != nil {
                 Divider().frame(height: 16).padding(.horizontal, 3)
@@ -944,16 +952,12 @@ struct ScreenshotEditorView: View {
                 controller.copyToClipboard()
             }
             .buttonStyle(.borderedProminent)
+            .fixedSize()
             .screenshotSafeHelp("⏎")
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.16), radius: 14, y: 4)
+        .background(OrbitSurface(depth: .panel, radius: 12))
     }
 
     private var shareMenu: some View {
@@ -1087,20 +1091,20 @@ struct ScreenshotEditorView: View {
     private var bottomRow: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .center, spacing: 10) {
-                infoChip
+                zoomChip
                 Spacer(minLength: 6)
                 contextualBar
                 Spacer(minLength: 6)
-                zoomChip
+                infoChip
             }
             // Small captures open at the minimum window width. Keep the
             // controls inside it rather than letting this row widen the root.
             VStack(spacing: 6) {
                 contextualBar
                 HStack {
-                    infoChip
-                    Spacer()
                     zoomChip
+                    Spacer()
+                    infoChip
                 }
             }
         }
@@ -1207,19 +1211,10 @@ struct ScreenshotEditorView: View {
                 Divider().frame(height: 16)
             }
             annotationShadowButton
-            Divider().frame(height: 16)
-            backdropButton
-            Divider().frame(height: 16)
-            watermarkButton
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: Capsule(style: .continuous))
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.16), radius: 12, y: 3)
+        .background(OrbitSurface(depth: .panel, radius: 12))
     }
 
     /// The same kind of menu as the sticker picker: an inline picker gives
@@ -1343,12 +1338,12 @@ struct ScreenshotEditorView: View {
             model.stroke = stroke
         } label: {
             Capsule()
-                .fill(selected ? Color.accentColor : Color.primary.opacity(0.6))
+                .fill(selected ? UtilityStyle.accent : Color.primary.opacity(0.6))
                 .frame(width: 15, height: height)
                 .frame(width: 25, height: 24)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(selected ? Color.accentColor.opacity(0.18) : .clear)
+                        .fill(selected ? UtilityStyle.accent.opacity(0.18) : .clear)
                 )
         }
         .buttonStyle(.borderless)
@@ -1431,9 +1426,9 @@ struct ScreenshotEditorView: View {
             .frame(height: 24)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(model.blurTextOnly ? Color.accentColor.opacity(0.20) : .clear)
+                    .fill(model.blurTextOnly ? UtilityStyle.accent.opacity(0.20) : .clear)
             )
-            .foregroundStyle(model.blurTextOnly ? Color.accentColor : Color.primary.opacity(0.65))
+            .foregroundStyle(model.blurTextOnly ? UtilityStyle.accent : Color.primary.opacity(0.65))
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.borderless)
@@ -1536,10 +1531,10 @@ struct ScreenshotEditorView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(model.annotationShadowsEnabled
-                                ? Color.accentColor.opacity(0.20) : .clear)
+                                ? UtilityStyle.accent.opacity(0.20) : .clear)
                 )
                 .foregroundStyle(model.annotationShadowsEnabled
-                                    ? Color.accentColor : Color.primary.opacity(0.65))
+                                    ? UtilityStyle.accent : Color.primary.opacity(0.65))
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.borderless)
@@ -1548,7 +1543,15 @@ struct ScreenshotEditorView: View {
         .accessibilityAddTraits(model.annotationShadowsEnabled ? .isSelected : [])
     }
 
-    private var backdropButton: some View {
+    private func finishTools(labelled: Bool) -> some View {
+        HStack(spacing: 4) {
+            backdropButton(labelled: labelled)
+            watermarkButton(labelled: labelled)
+        }
+        .fixedSize()
+    }
+
+    private func backdropButton(labelled: Bool) -> some View {
         // A plain view with an explicit tap gesture: every point of the
         // control opens the popover, swatch included, with a hover wash so
         // it reads as one button.
@@ -1573,9 +1576,11 @@ struct ScreenshotEditorView: View {
                         )
                 }
             }
-            Text(strings.backdropLabel)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(.secondary)
+            if labelled {
+                Text(strings.backdropLabel)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 7)
         .frame(height: 24)
@@ -1590,24 +1595,26 @@ struct ScreenshotEditorView: View {
         .accessibilityLabel(strings.backdropLabel)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { backdropPopoverShown.toggle() }
-        .popover(isPresented: $backdropPopoverShown, arrowEdge: .top) {
+        .popover(isPresented: $backdropPopoverShown, arrowEdge: .bottom) {
             ScreenshotBackdropPopover(model: model)
         }
     }
 
     @State private var backdropButtonHovered = false
 
-    private var watermarkButton: some View {
+    private func watermarkButton(labelled: Bool) -> some View {
         // Built like the backdrop button: one tappable surface with a hover
         // wash, tinted while a mark is actually on the capture.
         let active = model.showsWatermark
         return HStack(spacing: 6) {
             Image(systemName: "signature")
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(active ? Color.accentColor : Color.primary.opacity(0.85))
-            Text(strings.watermarkLabel)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                .foregroundStyle(active ? UtilityStyle.accent : Color.primary.opacity(0.85))
+            if labelled {
+                Text(strings.watermarkLabel)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(active ? UtilityStyle.accent : Color.secondary)
+            }
         }
         .padding(.horizontal, 7)
         .frame(height: 24)
@@ -1622,7 +1629,7 @@ struct ScreenshotEditorView: View {
         .accessibilityLabel(strings.watermarkLabel)
         .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { watermarkPopoverShown.toggle() }
-        .popover(isPresented: $watermarkPopoverShown, arrowEdge: .top) {
+        .popover(isPresented: $watermarkPopoverShown, arrowEdge: .bottom) {
             ScreenshotWatermarkPopover(model: model)
         }
     }
@@ -1686,7 +1693,7 @@ struct ScreenshotEditorView: View {
         Button(action: action) {
             label()
                 .frame(width: 30, height: 20)
-                .background(active ? Color.accentColor : .clear,
+                .background(active ? UtilityStyle.accent : .clear,
                             in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .foregroundStyle(active ? Color.white : Color.primary.opacity(0.85))
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))

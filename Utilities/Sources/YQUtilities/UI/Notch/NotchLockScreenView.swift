@@ -97,7 +97,7 @@ private struct NotchLockScreenGlass: ViewModifier {
         content
             .background {
                 if reduceTransparency {
-                    shape.fill(Color(white: 0.12))
+                    shape.fill(Theme.spaceGradient)
                 } else {
                     ZStack {
                         glass(shape)
@@ -196,11 +196,11 @@ struct NotchLockScreenPlayer: View {
             cover(size: artwork, playback: playback)
                 .padding(.bottom, 14)
             Text(playback.track.title ?? text.mediaNowPlaying)
-                .font(.system(size: 18, weight: .bold))
+                .font(.system(size: 18, weight: .bold, design: .rounded))
                 .lineLimit(1)
             if let artist = playback.track.artist ?? playback.track.album {
                 Text(artist)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 14, weight: .medium, design: .rounded))
                     .foregroundStyle(.white.opacity(0.72))
                     .lineLimit(1)
                     .padding(.top, 2)
@@ -220,9 +220,9 @@ struct NotchLockScreenPlayer: View {
                 cover(size: 52, playback: playback)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(playback.track.title ?? text.mediaNowPlaying)
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 16, weight: .bold, design: .rounded))
                     if let artist = playback.track.artist ?? playback.track.album {
-                        Text(artist).font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.72))
+                        Text(artist).font(.system(size: 13, weight: .medium, design: .rounded)).foregroundStyle(.white.opacity(0.72))
                     }
                 }
                 .lineLimit(1)
@@ -347,7 +347,7 @@ struct NotchLockScreenActivities: View {
                     .transition(.opacity)
             }
         }
-        .font(.system(size: 15, weight: .semibold))
+        .font(.system(size: 15, weight: .semibold, design: .rounded))
         .monospacedDigit()
         .foregroundStyle(.white.opacity(0.92))
         .lineLimit(1)

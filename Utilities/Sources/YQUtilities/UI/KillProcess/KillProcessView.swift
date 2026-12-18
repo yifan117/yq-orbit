@@ -26,8 +26,8 @@ struct KillProcessView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
             columnHeader
+                .background(UtilityStyle.peach.opacity(0.08))
             Divider()
             list
         }
@@ -56,46 +56,36 @@ struct KillProcessView: View {
     // MARK: Header
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Form {
-                Section {
-                    Toggle(strings.groupToggle, isOn: groupBinding)
-                    Text(strings.groupCaption)
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section {
-                    Toggle(strings.commandBarToggle, isOn: $commandBarEnabled)
-                    Text(strings.commandBarCaption)
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .formStyle(.grouped)
-            .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 16) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                OrbitHeading(title: strings.pageTitle, symbol: "waveform.path.ecg")
                 Spacer()
                 Text(String(format: strings.processCountFormat, service.filteredEntries.count))
-                    .font(.caption)
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Button {
-                    service.refresh(force: true)
-                } label: {
-                    Image(systemName: "arrow.clockwise").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help(strings.refreshTooltip)
             }
-
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField(strings.searchPlaceholder, text: $service.query)
-                    .textFieldStyle(.plain)
-                if service.isRefreshing {
-                    ProgressView().controlSize(.small)
-                }
+            HStack(alignment: .top, spacing: 14) {
+                preference(strings.groupToggle, strings.groupCaption, groupBinding)
+                preference(strings.commandBarToggle, strings.commandBarCaption, $commandBarEnabled)
+            }
+            OrbitListFilter(placeholder: strings.searchPlaceholder, query: $service.query,
+                            refreshing: service.isRefreshing, refreshTitle: strings.refreshTooltip) {
+                service.refresh(force: true)
             }
         }
         .padding(16)
+        .tint(UtilityStyle.accent)
+    }
+
+    private func preference(_ title: String, _ caption: String, _ value: Binding<Bool>) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle(title, isOn: value)
+                .toggleStyle(OrbitPreferenceSwitch())
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+            Text(caption).font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var groupBinding: Binding<Bool> {
@@ -138,7 +128,7 @@ struct KillProcessView: View {
         }
         .buttonStyle(.plain)
         .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(service.sortBy == column ? UtilityStyle.accent : Color.secondary)
     }
 
     // MARK: List
@@ -185,17 +175,18 @@ struct KillProcessView: View {
                 .resizable().frame(width: 22, height: 22)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
-                    Text(entry.name).font(.system(size: 12.5)).lineLimit(1).truncationMode(.middle)
+                    Text(entry.name).font(.system(size: 12.5, weight: .semibold, design: .rounded)).lineLimit(1).truncationMode(.middle)
                     if entry.groupedCount > 1 {
-                        Text(String(format: strings.processCountFormat, entry.groupedCount))
-                            .font(.system(size: 10)).foregroundStyle(.tertiary)
+                        OrbitCount(value: entry.groupedCount)
+                            .accessibilityLabel(String(format: strings.processCountFormat, entry.groupedCount))
+                            .help(String(format: strings.processCountFormat, entry.groupedCount))
                     }
                 }
                 Text(entry.path)
-                    .font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.head)
             }
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
             Text(String(format: "%.1f%%", locale: MetricFormat.locale, entry.cpuPercent))
                 .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                 .frame(width: 52, alignment: .trailing)
@@ -205,9 +196,13 @@ struct KillProcessView: View {
             Text(String(entry.pid))
                 .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                 .frame(width: 56, alignment: .trailing)
-            Button(strings.killButton) {
+            Button {
                 pendingAction = .kill(entry, force: false)
+            } label: {
+                Image(systemName: "stop.circle").frame(width: 28, height: 22)
             }
+            .help(strings.killButton)
+            .accessibilityLabel(strings.killButton)
             .frame(minWidth: 44)
             .disabled(entry.isProtected)
             Menu {
@@ -226,15 +221,15 @@ struct KillProcessView: View {
                 Button(strings.copyPID) { copy(String(entry.pid)) }
                 Button(strings.copyPath) { copy(entry.path) }
             } label: {
-                Image(systemName: "ellipsis")
+                Image(systemName: "ellipsis").frame(width: 28, height: 22)
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .frame(minWidth: 44)
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(OrbitPress())
         .controlSize(.small)
-        .padding(.vertical, 2)
+        .padding(.vertical, 5)
     }
 
     // MARK: Confirmation

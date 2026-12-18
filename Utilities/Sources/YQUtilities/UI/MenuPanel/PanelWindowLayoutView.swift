@@ -71,8 +71,7 @@ struct PanelWindowLayoutView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Label(text.title, systemImage: "rectangle.3.group")
-                .font(.system(size: 12, weight: .semibold))
+            OrbitHeading(title: text.title, symbol: "rectangle.3.group", compact: true)
             Spacer()
             // Same tune affordance as the quick panel: most people use a
             // handful of layouts, so actions can be hidden from the grid.
@@ -82,19 +81,21 @@ struct PanelWindowLayoutView: View {
             } label: {
                 Image(systemName: editingActions ? "checkmark.circle.fill" : "slider.horizontal.3")
                     .font(.system(size: 14))
-                    .foregroundStyle(editingActions ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(editingActions ? UtilityStyle.accent : Color.secondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.menuSettings)
             .accessibilityLabel(l10n.s.menuSettings)
             Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 14))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 21, height: 21)
+                    .background(.primary.opacity(0.07), in: Circle())
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.uninstallerCancel)
             .accessibilityLabel(l10n.s.menuClose)
         }
@@ -199,7 +200,7 @@ struct PanelWindowLayoutView: View {
                     Permissions.shared.openAccessibilitySettings()
                 } label: {
                     Label(text.missingPermission, systemImage: "hand.raised.fill")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
@@ -219,8 +220,8 @@ struct PanelWindowLayoutView: View {
         let shown = editingActions ? actions : actions.filter { !hidden.contains($0) }
         if !shown.isEmpty {
             VStack(alignment: .leading, spacing: 7) {
-                Text(groupTitle.uppercased())
-                    .font(.system(size: 9.5, weight: .bold))
+                Text(groupTitle).foregroundStyle(UtilityStyle.accent)
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
                     .foregroundStyle(.tertiary)
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 7) {
                     ForEach(shown) { action in
@@ -235,7 +236,7 @@ struct PanelWindowLayoutView: View {
                                 Label(title(for: action), systemImage: editingActions
                                         ? (hidden.contains(action) ? "eye.slash" : "eye")
                                         : action.symbolName)
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.82)
                                 if shortcutsEnabled, action.supportsShortcut,

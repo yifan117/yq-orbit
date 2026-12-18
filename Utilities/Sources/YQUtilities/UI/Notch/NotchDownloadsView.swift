@@ -18,7 +18,7 @@ struct NotchDownloadsSettingsControls: View {
             if downloads.folderUnavailable {
                 Text(text.folderUnavailable).font(.caption).foregroundStyle(.orange)
             } else if let name = downloads.folderName {
-                Label(name, systemImage: "folder").font(.caption).lineLimit(1).truncationMode(.middle)
+                Label(name, systemImage: "folder.fill").foregroundStyle(UtilityStyle.peach).font(.caption).lineLimit(1).truncationMode(.middle)
             }
             HStack {
                 Button(text.chooseFolder, action: downloads.chooseFolder)
@@ -64,7 +64,7 @@ private struct NotchDownloadsSetupView: View {
             .font(.system(size: 26, weight: .light))
             .foregroundStyle(.white.opacity(0.65))
             .frame(width: 56, height: 56)
-            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .orbitPane(radius: 14)
             .accessibilityHidden(true)
     }
 
@@ -98,7 +98,7 @@ private struct NotchDownloadsSetupView: View {
         HStack(spacing: 8) {
             Button(action: downloads.chooseFolder) {
                 Text(text.chooseFolder)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .padding(.horizontal, 14)
                     .frame(height: 28)
                     .background(.white.opacity(0.14), in: Capsule())
@@ -108,7 +108,7 @@ private struct NotchDownloadsSetupView: View {
             if downloads.folderUnavailable {
                 Button(action: downloads.forgetFolder) {
                     Text(text.clearFolder)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(0.7))
                         .padding(.horizontal, 10)
                         .frame(height: 28)
@@ -176,7 +176,7 @@ struct NotchDownloadsView: View {
                     Image(systemName: item.completed ? "checkmark.circle.fill" : "arrow.down.circle")
                         .foregroundStyle(item.completed ? .green : .white)
                         .accessibilityHidden(true)
-                    Text(item.name).font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                    Text(item.name).font(.system(size: 12, weight: .medium, design: .rounded)).lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if item.completed {
@@ -257,7 +257,7 @@ struct NotchDownloadStrip: View {
                         Image(systemName: "arrow.down.circle.fill").font(.system(size: iconSize))
                         if NotchDownloadSupport.showsCompactName(in: geometry) {
                             Text(item?.name ?? FeatureStrings.notchFiles(l10n.language).downloadsTitle)
-                                .font(.system(size: 11, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                                .font(.system(size: 11, weight: .medium, design: .rounded)).lineLimit(1).truncationMode(.middle)
                         }
                     }
                 }
@@ -278,7 +278,7 @@ struct NotchDownloadStrip: View {
                     if geometry.compactActivityWingWidth >= 36 {
                         if let fraction = item?.fraction {
                             Text(fraction, format: NotchDownloadSupport.percentFormat(l10n.language))
-                                .font(.system(size: NotchDownloadSupport.percentSize, weight: .medium))
+                                .font(.system(size: NotchDownloadSupport.percentSize, weight: .medium, design: .rounded))
                                 .monospacedDigit()
                                 .lineLimit(1).minimumScaleFactor(NotchDownloadSupport.percentMinimumScale)
                                 .layoutPriority(1)
@@ -296,7 +296,7 @@ struct NotchDownloadStrip: View {
             .padding(.top, geometry.compactActivityTopPadding)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .accessibilityLabel(item?.name ?? FeatureStrings.notchFiles(l10n.language).downloadsTitle)
         .accessibilityHint(FeatureStrings.notch(l10n.language).open)
     }

@@ -7,7 +7,7 @@ private enum SwitcherIconStyle {
     static let surface = Color(nsColor: .controlBackgroundColor)
     static let surfaceRaised = Color(nsColor: .windowBackgroundColor)
     static let tile = Color.primary.opacity(0.045)
-    static let tileSelected = Color.accentColor.opacity(0.15)
+    static let tileSelected = UtilityStyle.peach.opacity(0.19)
     static let stroke = Color.primary.opacity(0.12)
     /// The search chip is the one control that floats over whatever is behind
     /// the panel, so its edge cannot borrow the panel hairline: at 12% it
@@ -98,24 +98,35 @@ struct SwitcherView: View {
     }
 
     private var standardPanel: some View {
-        Group {
-            if switcher.windows.isEmpty {
-                emptyState
-            } else {
-                cardGrid
+        // searchTopInset is only the extra space beyond the grid padding.
+        // Spend the existing top padding here to keep the first card fixed.
+        let searching = switcher.searchTopInset > 0
+        return VStack(spacing: 0) {
+            if searching {
+                searchChipLabel
+                    .padding(.horizontal, SwitcherSearchLayout.edgeInset)
+                    .padding(.top, SwitcherSearchLayout.edgeInset)
+                    .padding(.bottom, SwitcherSearchLayout.contentGap)
+                    .background(UtilityStyle.peach.opacity(0.08))
+                    .overlay(alignment: .bottom) { Divider() }
             }
+            Group {
+                if switcher.windows.isEmpty {
+                    emptyState
+                } else {
+                    cardGrid
+                }
+            }
+            .padding([.horizontal, .bottom], SwitcherGrid.padding)
+            .padding(.top, searching ? 0 : SwitcherGrid.padding)
         }
-        .padding(SwitcherGrid.padding)
-        .padding(.top, switcher.searchTopInset)
-        .background(HUDBackdrop(cornerRadius: 24))
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(alignment: .topTrailing) {
-            searchChip
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
+        .background(HUDBackdrop(cornerRadius: 16))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(minimalPreviews ? Color.clear : SwitcherIconStyle.stroke, lineWidth: 1)
-        )
+                .allowsHitTesting(false)
+        }
     }
 
     @ViewBuilder
@@ -174,13 +185,14 @@ struct SwitcherView: View {
     private var searchChipLabel: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(UtilityStyle.accent)
+                .font(.system(size: 12, weight: .bold))
                 .fixedSize()
             Text(switcher.searchQuery.isEmpty ? l10n.s.switcherSearchPin : switcher.searchQuery)
                 .font(.system(size: 11, weight: .semibold))
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(minWidth: 0, maxWidth: 180)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             Text("\(switcher.windows.count)/\(switcher.totalWindowCount)")
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .fixedSize()
@@ -188,18 +200,14 @@ struct SwitcherView: View {
         .foregroundStyle(.primary)
         .padding(.horizontal, 9)
         .frame(height: SwitcherSearchLayout.chipHeight)
-        .background(
-            SwitcherIconRowSurface(cornerRadius: SwitcherSearchLayout.chipHeight / 2,
-                                   fill: SwitcherIconStyle.surfaceRaised,
-                                   contrast: .high)
-                // The shadow belongs to the pill, not to the label: it is
-                // what lifts an opaque chip off a white document.
-                .shadow(color: Color.black.opacity(0.20), radius: 6, x: 0, y: 2)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: SwitcherSearchLayout.chipHeight / 2, style: .continuous)
+        .background(SwitcherIconRowSurface(cornerRadius: 7,
+                                           fill: SwitcherIconStyle.surfaceRaised,
+                                           contrast: .high))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .strokeBorder(SwitcherIconStyle.searchChipStroke, lineWidth: 1)
-        )
+                .allowsHitTesting(false)
+        }
     }
 
     /// Where the chip stops. The grid draws a backdrop around the header, so
@@ -329,19 +337,22 @@ struct SwitcherView: View {
         .frame(width: min(SwitcherIconRowLayout.hintBarWidth, iconRowContentWidth),
                height: SwitcherIconRowLayout.hintHeight)
         .background(
-            SwitcherIconRowSurface(cornerRadius: SwitcherIconRowLayout.hintHeight / 2,
+            SwitcherIconRowSurface(cornerRadius: 9,
                                    fill: SwitcherIconStyle.surfaceRaised)
         )
     }
 
     private func shortcutHint(label: String, value: String) -> some View {
         HStack(spacing: 6) {
+            Text(value)
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundStyle(UtilityStyle.accent)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .orbitPane(radius: 5)
             Text(label)
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(SwitcherIconStyle.secondaryText)
-            Text(value)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(SwitcherIconStyle.text)
         }
         .lineLimit(1)
         .minimumScaleFactor(0.8)
@@ -801,7 +812,7 @@ private struct SwitcherWindowTitleChip: View {
         )
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(isSelected ? Color.accentColor.opacity(0.9) : SwitcherIconStyle.stroke,
+                .strokeBorder(isSelected ? UtilityStyle.accent.opacity(0.9) : SwitcherIconStyle.stroke,
                               lineWidth: isSelected ? 1.15 : 1)
         )
         .contentShape(Capsule(style: .continuous))
@@ -898,7 +909,7 @@ private struct SwitcherIconTile: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(isSelected ? Color.accentColor.opacity(0.92) : Color.clear, lineWidth: 1.5)
+                .strokeBorder(isSelected ? UtilityStyle.accent.opacity(0.92) : Color.clear, lineWidth: 1.5)
         )
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .onTapGesture(perform: onCommit)
@@ -1002,7 +1013,7 @@ private struct SwitcherWindowPreviewTile: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isSelected ? Color.accentColor.opacity(0.9) : (minimalPreviews ? Color.clear : SwitcherIconStyle.stroke),
+                .strokeBorder(isSelected ? UtilityStyle.accent.opacity(0.9) : (minimalPreviews ? Color.clear : SwitcherIconStyle.stroke),
                               lineWidth: isSelected ? 1.25 : 1)
         )
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1105,6 +1116,25 @@ private struct WindowCard: View {
 
     var body: some View {
         VStack(spacing: SwitcherGridCard.titleSpacing) {
+            if !minimalPreviews {
+                VStack(spacing: 2) {
+                    ScrollingTitle(text: window.displayTitle,
+                                   weight: isSelected ? .semibold : .regular,
+                                   width: SwitcherGridCard.titleWidth,
+                                   alignment: .center,
+                                   scrolls: isHovering)
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                    if let subtitle = window.displaySubtitle {
+                        Text(subtitle)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .frame(height: SwitcherGridCard.titleHeight, alignment: .top)
+                .frame(maxWidth: SwitcherGridCard.titleWidth)
+            }
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(minimalPreviews ? Color.clear : Color.white.opacity(0.06))
@@ -1165,36 +1195,13 @@ private struct WindowCard: View {
                    height: SwitcherGridCard.thumbnailHeight
                        + (minimalPreviews ? SwitcherGridCard.titleSpacing + SwitcherGridCard.titleHeight : 0))
 
-            if !minimalPreviews {
-                VStack(spacing: 2) {
-                    ScrollingTitle(text: window.displayTitle,
-                                   weight: isSelected ? .semibold : .regular,
-                                   width: SwitcherGridCard.titleWidth,
-                                   alignment: .center,
-                                   scrolls: isHovering)
-                        .foregroundStyle(isSelected ? .primary : .secondary)
-                    if let subtitle = window.displaySubtitle {
-                        Text(subtitle)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .frame(height: SwitcherGridCard.titleHeight, alignment: .top)
-                .frame(maxWidth: SwitcherGridCard.titleWidth)
-            }
         }
         .padding(SwitcherGridCard.padding)
         .frame(width: SwitcherGridCard.width, height: SwitcherGridCard.height)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(isSelected ? Color.white.opacity(0.14) : Color.clear)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 2)
-        )
+        .orbitSelection(isSelected, radius: 14)
+        .background {
+            if !minimalPreviews { OrbitSurface(depth: .well, radius: 14) }
+        }
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onTapGesture {
             guard !suppressNextCommit else { return }

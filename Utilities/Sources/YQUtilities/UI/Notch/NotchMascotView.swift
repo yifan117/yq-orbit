@@ -123,6 +123,10 @@ final class NotchMascotRig: NSObject {
         let robot = look.style == .robot
         let palette = look.palette
         fill.colors = [palette.light.cgColor, palette.shade.cgColor]
+        fill.startPoint = CGPoint(x: 0.2, y: 0.05)
+        fill.endPoint = CGPoint(x: 0.85, y: 0.95)
+        visor.strokeColor = NSColor(UtilityStyle.peach).withAlphaComponent(0.55).cgColor
+        visor.lineWidth = 0.75
         fill.startPoint = CGPoint(x: 0.5, y: 0)
         fill.endPoint = CGPoint(x: 0.5, y: 1)
         if robot {

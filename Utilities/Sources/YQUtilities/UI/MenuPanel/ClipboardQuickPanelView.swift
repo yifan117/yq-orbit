@@ -40,6 +40,8 @@ struct ClipboardQuickPanelView: View {
     var body: some View {
         VStack(spacing: 0) {
             toolbar
+                .background(LinearGradient(colors: [UtilityStyle.peach.opacity(0.11), .clear],
+                                           startPoint: .leading, endPoint: .trailing))
             if layout == .list { Divider() }
             HStack(spacing: 0) {
                 content
@@ -59,6 +61,7 @@ struct ClipboardQuickPanelView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .tint(UtilityStyle.accent)
         .background { panelBackground }
         .clipShape(RoundedRectangle(cornerRadius: layout == .cards ? Self.shelfCornerRadius : 0,
                                     style: .continuous))
@@ -142,7 +145,7 @@ struct ClipboardQuickPanelView: View {
             Button(l10n.s.menuClose) { history.hideHistoryWindow() }
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
                 .frame(width: 28, height: 26)
                 .contentShape(Rectangle())
         }
@@ -164,11 +167,11 @@ struct ClipboardQuickPanelView: View {
                 searchFocused = true
             } label: {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                     .frame(width: 26, height: 26)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .foregroundStyle(searchIsOpen ? .secondary : .primary)
             .help(text.search)
             .accessibilityLabel(text.search)
@@ -188,7 +191,7 @@ struct ClipboardQuickPanelView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.tertiary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .help(l10n.s.menuClose)
                 .padding(.trailing, 5)
             }
@@ -216,7 +219,7 @@ struct ClipboardQuickPanelView: View {
         } label: {
             Label(text.previewLabel,
                   systemImage: history.quickPreviewPresented ? "sidebar.right" : "eye")
-                .foregroundStyle(history.quickPreviewPresented ? Color.accentColor : Color.secondary)
+                .foregroundStyle(history.quickPreviewPresented ? UtilityStyle.accent : Color.secondary)
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
@@ -230,11 +233,11 @@ struct ClipboardQuickPanelView: View {
             history.hideHistoryWindow()
         } label: {
             Image(systemName: "xmark")
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                 .foregroundStyle(.secondary)
                 .frame(width: 22, height: 22)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .help(l10n.s.menuClose)
         .accessibilityLabel(l10n.s.menuClose)
     }
@@ -394,7 +397,7 @@ struct ClipboardQuickPanelView: View {
             }
             if let title {
                 Text(title.uppercased())
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(.secondary)
                     .tracking(0.6)
                     .padding(.horizontal, 8)
@@ -649,8 +652,8 @@ private struct QuickEntryView: View, Equatable {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(isBatchSelected ? Color.accentColor.opacity(0.38)
-                              : isSelected ? Color.accentColor.opacity(0.24) : Color.clear,
+                .strokeBorder(isBatchSelected ? UtilityStyle.accent.opacity(0.38)
+                              : isSelected ? UtilityStyle.accent.opacity(0.24) : Color.clear,
                               lineWidth: 1)
         )
     }
@@ -673,7 +676,7 @@ private struct QuickEntryView: View, Equatable {
         .background(Color(nsColor: .textBackgroundColor))
         .overlay {
             if marked {
-                Color.accentColor.opacity(isBatchSelected ? 0.10 : 0.06).allowsHitTesting(false)
+                UtilityStyle.accent.opacity(isBatchSelected ? 0.10 : 0.06).allowsHitTesting(false)
             }
         }
         .clipShape(shape)
@@ -683,7 +686,7 @@ private struct QuickEntryView: View, Equatable {
         .overlay {
             if marked {
                 RoundedRectangle(cornerRadius: Self.cardCornerRadius + 4, style: .continuous)
-                    .strokeBorder(Color.accentColor, lineWidth: 3)
+                    .strokeBorder(UtilityStyle.accent, lineWidth: 3)
                     .padding(-5)
                     .allowsHitTesting(false)
             }
@@ -698,7 +701,7 @@ private struct QuickEntryView: View, Equatable {
                           isBatchSelected: isBatchSelected,
                           isHovered: isHovered)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .help(isBatchSelected ? text.unselectMultiple : text.selectMultiple)
     }
 
@@ -706,7 +709,7 @@ private struct QuickEntryView: View, Equatable {
         HStack(alignment: .center, spacing: 7) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(cardKindTitle)
-                    .font(.system(size: 13.5, weight: .bold))
+                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
                 Text(Self.relativeTime(of: entry.copiedAt, language: language))
                     .font(.system(size: 10.5, weight: .medium))
             }
@@ -737,7 +740,7 @@ private struct QuickEntryView: View, Equatable {
                 .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
         } else {
             Image(systemName: entry.linkURL != nil ? "link" : kindSymbol(entry.kind))
-                .font(.system(size: 18, weight: .semibold))
+                .font(.system(size: 18, weight: .semibold, design: .rounded))
                 .frame(width: 44, height: 44)
         }
     }
@@ -752,7 +755,7 @@ private struct QuickEntryView: View, Equatable {
                 entryActions(entry)
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
                     .frame(width: 24, height: 24)
                     .background(Color.white.opacity(0.24), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
@@ -766,11 +769,11 @@ private struct QuickEntryView: View, Equatable {
                               action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .bold))
+                .font(.system(size: 10.5, weight: .bold, design: .rounded))
                 .frame(width: 24, height: 24)
                 .background(Color.white.opacity(0.24), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .help(help)
         .accessibilityLabel(help)
     }
@@ -852,7 +855,7 @@ private struct QuickEntryView: View, Equatable {
                !parts[0].trimmingCharacters(in: .whitespaces).isEmpty,
                !parts[1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 SearchHighlightText.text(String(parts[0]), tokens: tokens, fontSize: 13.5)
-                    .font(.system(size: 13.5, weight: .bold))
+                    .font(.system(size: 13.5, weight: .bold, design: .rounded))
                     .lineLimit(2)
                 SearchHighlightText.text(String(parts[1]).trimmingCharacters(in: .newlines),
                                          tokens: tokens, fontSize: 11.5)
@@ -895,7 +898,7 @@ private struct QuickEntryView: View, Equatable {
             HStack(spacing: 6) {
                 if entry.isPinned {
                     Image(systemName: "pin.fill")
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(UtilityStyle.accent)
                 }
                 Spacer(minLength: 4)
                 if let shortcutIndex {
@@ -904,7 +907,7 @@ private struct QuickEntryView: View, Equatable {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Capsule(style: .continuous).fill(Color.accentColor))
+                        .background(Capsule(style: .continuous).fill(UtilityStyle.accent))
                         .transition(.scale.combined(with: .opacity))
                 }
             }
@@ -1049,11 +1052,11 @@ private struct QuickEntryView: View, Equatable {
                 if ClipboardHistoryImageSupport.canEdit(entry), AppFeature.screenshot.isAvailable {
                     Button { history.editImage(entry) } label: {
                         Image(systemName: "pencil")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                             .frame(width: 24, height: 24)
                             .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                     .help(text.edit)
                     .accessibilityLabel(text.edit)
                 }
@@ -1061,17 +1064,17 @@ private struct QuickEntryView: View, Equatable {
                     history.copyOnlyQuickEntry(entry)
                 } label: {
                     Image(systemName: "doc.on.doc")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                         .frame(width: 24, height: 24)
                         .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .help(text.copy)
                 Menu {
                     entryActions(entry)
                 } label: {
                     Image(systemName: "ellipsis")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .frame(width: 24, height: 24)
                         .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
                 }
@@ -1094,8 +1097,8 @@ private struct QuickEntryView: View, Equatable {
         } else if entry.isPinned, sourceApp != nil || showsFileIcon {
             // The app's or the file's icon took the pin's place on the left.
             Image(systemName: "pin.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .foregroundStyle(UtilityStyle.accent)
         }
     }
 
@@ -1165,11 +1168,11 @@ private struct QuickEntryView: View, Equatable {
                                isHovered: Bool) -> some View {
         if isBatchSelected {
             Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(UtilityStyle.accent)
                 .frame(width: 25, height: 25)
         } else if isHovered {
             Image(systemName: "circle")
-                .foregroundStyle(Color.accentColor.opacity(0.7))
+                .foregroundStyle(UtilityStyle.accent.opacity(0.7))
                 .frame(width: 25, height: 25)
         } else if !isRow, let app = sourceApp, !showsFileIcon {
             // A row keeps the kind's symbol, as the list always showed.
@@ -1182,8 +1185,8 @@ private struct QuickEntryView: View, Equatable {
                   let path = entry.filePaths.first,
                   ClipboardImageStore.isImageFile(atPath: path) {
             Image(systemName: entry.isPinned ? "pin.fill" : "photo")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(entry.isPinned ? Color.accentColor : Color.secondary)
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(entry.isPinned ? UtilityStyle.accent : Color.secondary)
                 .frame(width: 25, height: 25)
         } else if let icon = fileIcon(for: entry) {
             Image(nsImage: icon)
@@ -1192,8 +1195,8 @@ private struct QuickEntryView: View, Equatable {
                 .frame(width: 25, height: 25)
         } else {
             Image(systemName: entry.isPinned ? "pin.fill" : kindSymbol(entry.kind))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(entry.isPinned ? Color.accentColor : Color.secondary)
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(entry.isPinned ? UtilityStyle.accent : Color.secondary)
                 .frame(width: 25, height: 25)
         }
     }
@@ -1216,8 +1219,8 @@ private struct QuickEntryView: View, Equatable {
     private func rowBackground(isSelected: Bool,
                                isBatchSelected: Bool,
                                isHovered: Bool) -> Color {
-        if isBatchSelected { return Color.accentColor.opacity(isHovered ? 0.17 : 0.13) }
-        if isSelected { return Color.accentColor.opacity(isHovered ? 0.13 : 0.09) }
+        if isBatchSelected { return UtilityStyle.accent.opacity(isHovered ? 0.17 : 0.13) }
+        if isSelected { return UtilityStyle.peach.opacity(isHovered ? 0.23 : 0.16) }
         if isHovered { return Color.primary.opacity(0.055) }
         return .clear
     }
@@ -1304,7 +1307,7 @@ private struct LinkCardBody: View {
             .padding([.horizontal, .top], 10)
             VStack(alignment: .leading, spacing: 2) {
                 Text(url.host ?? url.absoluteString)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
                     .lineLimit(1)
                 SearchHighlightText.text(url.absoluteString, tokens: tokens, fontSize: 11)
                     .font(.system(size: 11))

@@ -57,9 +57,9 @@ struct NotchClipboardView: View {
     }
 
     /// The island draws its text in white and never in the accent color, so a
-    /// match stands out by weight alone.
+    /// match uses the same highlight as the surrounding controls.
     private func searchText(_ string: String, matching tokens: [String]) -> Text {
-        SearchHighlightText.text(string, tokens: tokens, fontSize: 12, highlightColor: nil)
+        SearchHighlightText.text(string, tokens: tokens, fontSize: 12, highlightColor: UtilityStyle.peach)
     }
 
     var body: some View {
@@ -363,7 +363,7 @@ struct NotchClipboardView: View {
             .modifier(NotchControlSurface(cornerRadius: 14, selected: entry.isPinned))
             .background {
                 if lifted {
-                    if glassSurface { shape.fill(.ultraThickMaterial) } else { shape.fill(Color(white: 0.09)) }
+                    if glassSurface { shape.fill(.ultraThickMaterial) } else { shape.fill(Theme.spaceGradient) }
                 }
             }
             .overlay {
@@ -409,7 +409,7 @@ struct NotchClipboardView: View {
                 HStack(spacing: 6) {
                     if entry.isPinned { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(.secondary) }
                     if place < 9, service.panelIsKey {
-                        Text("⌘\(place + 1)").font(.system(size: 9.5, weight: .medium)).monospacedDigit()
+                        Text("⌘\(place + 1)").font(.system(size: 9.5, weight: .medium, design: .rounded)).monospacedDigit()
                             .foregroundStyle(.tertiary).accessibilityHidden(true)
                     }
                     Text(entry.copiedAt, style: .time).font(.system(size: 9.5)).foregroundStyle(.tertiary).lineLimit(1)
@@ -454,7 +454,7 @@ struct NotchClipboardView: View {
                 Spacer(minLength: 0)
                 if place < 9, service.panelIsKey {
                     Text("⌘\(place + 1)")
-                        .font(.system(size: 9.5, weight: .medium)).monospacedDigit()
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded)).monospacedDigit()
                         .foregroundStyle(.tertiary)
                         .accessibilityHidden(true)
                 }

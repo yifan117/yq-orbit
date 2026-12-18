@@ -292,6 +292,7 @@ if (( TEST )); then
         Sources/YQUtilities/Core/NotchStrings.swift
         Sources/YQUtilities/Core/NotchTourStrings.swift
         Sources/YQUtilities/Core/NotchEditorStrings.swift
+        Sources/YQUtilities/UI/OrbitDesign.swift
         Sources/YQUtilities/UI/Settings/NotchSettingsTabRow.swift
         Sources/YQUtilities/Core/NotchActivityStrings.swift
         Sources/YQUtilities/Services/Notch/NotchTimerSupport.swift
@@ -811,18 +812,6 @@ cp Sources/RecorderGIFCodec/vendor/cgif/LICENSE "$STAGE/Contents/Resources/cgif-
 cp build/MenuBarIcon.png build/MenuBarIcon@2x.png build/BrandMark.png "$STAGE/Contents/Resources/"
 if [[ -f build/Assets.car ]]; then
     cp build/Assets.car "$STAGE/Contents/Resources/Assets.car"
-fi
-if [[ -d Resources/Gifs ]]; then
-    mkdir -p "$STAGE/Contents/Resources/Gifs"
-    cp Resources/Gifs/*.gif "$STAGE/Contents/Resources/Gifs/"
-fi
-if ! cmp -s Resources/Gifs/highlights-notch.gif "$STAGE/Contents/Resources/Gifs/highlights-notch.gif"; then
-    echo "Dynamic Island tour GIF is missing or differs from the bundled copy" >&2
-    exit 1
-fi
-if [[ -d Resources/Images ]]; then
-    mkdir -p "$STAGE/Contents/Resources/Images"
-    cp Resources/Images/* "$STAGE/Contents/Resources/Images/"
 fi
 xattr -c -r "$STAGE" 2>/dev/null || true
 

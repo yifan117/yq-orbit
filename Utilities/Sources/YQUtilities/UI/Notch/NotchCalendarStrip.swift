@@ -46,7 +46,7 @@ struct NotchCalendarStrip: View {
                                   showsJoin: showsJoin)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .padding(.horizontal, geometry.compactActivityHorizontalPadding)
                 .padding(.top, geometry.compactActivityTopPadding)
             }
@@ -76,7 +76,7 @@ struct NotchCalendarStrip: View {
                         HStack(spacing: 6) {
                             Self.dot(countdown.event)
                             Text(title)
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
                                 .lineLimit(1).truncationMode(.tail)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -98,7 +98,7 @@ struct NotchCalendarStrip: View {
                     HStack(spacing: 6) {
                         Self.dot(countdown.event)
                         Text(title)
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
                             .lineLimit(1).truncationMode(.tail)
                         Self.clock(remaining, ongoing: countdown.ongoing)
                             .layoutPriority(1)
@@ -124,7 +124,7 @@ struct NotchCalendarStrip: View {
                 HStack(spacing: NotchCalendarSupport.stripTitleSpacing) {
                     Self.dot(countdown.event)
                     Text(title)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .lineLimit(1).truncationMode(.tail)
                 }
                 .padding(.leading, inset)
@@ -142,7 +142,7 @@ struct NotchCalendarStrip: View {
                         HStack(spacing: NotchCalendarSupport.stripClockSpacing) {
                             Self.clock(remaining, ongoing: countdown.ongoing)
                             Text(NotchCalendarSupport.timeText(countdown, locale: l10n.language.formattingLocale()))
-                                .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                                .font(.system(size: 11, weight: .medium, design: .rounded)).monospacedDigit()
                                 .foregroundStyle(.white.opacity(0.55))
                                 .fixedSize()
                         }
@@ -228,7 +228,7 @@ struct NotchCalendarStrip: View {
     /// color, so it never reads as a wait for the next one.
     private static func clock(_ remaining: String, ongoing: Bool) -> some View {
         Text(remaining)
-            .font(.system(size: NotchCalendarSupport.stripClockSize, weight: .medium)).monospacedDigit()
+            .font(.system(size: NotchCalendarSupport.stripClockSize, weight: .medium, design: .rounded)).monospacedDigit()
             .lineLimit(1).minimumScaleFactor(0.8)
             .foregroundStyle(ongoing ? Color.mint : Color.white)
             .modifier(NotchRollingDigits(value: remaining, countsDown: true, everySecond: false))
@@ -246,14 +246,14 @@ struct NotchCalendarJoinControl: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: "video.fill")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
                 .frame(width: NotchCalendarSupport.stripJoinWidth,
                        height: NotchCalendarSupport.stripJoinWidth)
                 .background(.white.opacity(0.16), in: Circle())
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .fixedSize()
         .layoutPriority(2)
         .help(accessibilityTitle)

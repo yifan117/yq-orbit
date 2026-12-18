@@ -207,7 +207,7 @@ struct UtilityDesk<Library: View, Access: View, Row: View, Restart: View>: View 
     }
 
     @ViewBuilder private var home: some View {
-        let mine = AppFeature.allCases.filter(\.isAvailable)
+        let mine = AppFeature.selectable.filter(\.isAvailable)
         let suggestions: [AppFeature] = [.mixer, .clipboardHistory, .keepAwake, .windowLayout, .cameraPreview,
                                          .urlCleaner, .screenOCR, .soundOutputSwitcher, .scratchpad, .shelf]
         let ideas = suggestions.filter { !$0.isAvailable && $0.installBlockedReason == nil }
@@ -269,7 +269,7 @@ struct UtilityDesk<Library: View, Access: View, Row: View, Restart: View>: View 
             SettingsCard { ForEach(ideas.prefix(mine.isEmpty ? 4 : 2), id: \.self) { row($0, false) } }
         }
         Button { navigation.place = .library } label: {
-            Label(english ? "Browse all \(AppFeature.allCases.count) tools" : hub.tabFeatures, systemImage: "books.vertical")
+            Label(english ? "Browse all \(AppFeature.selectable.count) tools" : hub.tabFeatures, systemImage: "books.vertical")
         }.buttonStyle(.plain).foregroundStyle(UtilityStyle.accent)
     }
 
@@ -312,7 +312,7 @@ struct UtilityDesk<Library: View, Access: View, Row: View, Restart: View>: View 
 
     private func matches() -> [AppFeature] {
         let query = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return AppFeature.allCases.filter { tool in
+        return AppFeature.selectable.filter { tool in
             SettingsSearchSupport.matches(query: query, title: title(tool),
                 keywords: [tool.toolCopy.alias, tool.hubDescription(hub), tool.toolCopy.title,
                            tool.group == .sound ? "sound audio music volume" : ""])
@@ -358,7 +358,9 @@ struct UtilityDesk<Library: View, Access: View, Row: View, Restart: View>: View 
                                         Button { selection = item } label: {
                                             HStack(spacing: 8) {
                                                 Image(systemName: item.symbolName).frame(width: 20)
-                                                Text(title(item)).multilineTextAlignment(.leading)
+                                                Text(title(item))
+                                                    .multilineTextAlignment(.leading)
+                                                    .fixedSize(horizontal: false, vertical: true)
                                                 Spacer(minLength: 0)
                                                 if item.isAvailable { Image(systemName: "checkmark").font(.caption) }
                                             }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
@@ -370,11 +372,11 @@ struct UtilityDesk<Library: View, Access: View, Row: View, Restart: View>: View 
                                     }
                                 }.padding(10)
                             }.onChange(of: current) { _, item in proxy.scrollTo(item) }
-                        }.frame(width: max(163, geo.size.width * 0.36))
+                        }.frame(width: max(216, geo.size.width * 0.36))
                         Divider()
                         ScrollView {
                             VStack(alignment: .leading, spacing: 14) {
-                                HStack { ToolStamp(tool: current, side: 52); Spacer(); UtilityLogo().frame(width: 144, height: 60) }
+                                HStack { ToolStamp(tool: current, side: 52); Spacer(); UtilityLogo().frame(width: 60, height: 60) }
                                 Text(title(current)).font(.title.bold())
                                 Text(current.hubDescription(hub)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 Divider()

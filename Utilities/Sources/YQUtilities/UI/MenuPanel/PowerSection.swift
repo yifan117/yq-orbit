@@ -220,7 +220,7 @@ struct PowerSection: View {
     }
 
     private func subsectionLabel(_ text: String) -> some View {
-        Text(text).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary)
+        Text(text).font(.system(size: 10.5, weight: .semibold, design: .rounded)).foregroundStyle(.secondary)
     }
 
     /// External power earns the bolt whether or not a charge is running, so a
@@ -293,7 +293,7 @@ struct PowerSection: View {
                         .truncationMode(.middle)
                     Spacer(minLength: 8)
                     Text("\(device.percent)%")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                 }
             }
@@ -396,14 +396,14 @@ private struct EnergyAppsBreakdown: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 8, weight: .semibold))
+                        .font(.system(size: 8, weight: .semibold, design: .rounded))
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                     Text(l10n.s.energyAppsTitle)
                     Spacer()
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             if expanded {
                 if rows.isEmpty {
                     Text(loading ? l10n.s.breakdownMeasuring : l10n.s.energyAppsIdle)

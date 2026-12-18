@@ -108,7 +108,14 @@ final class NotchEqualizerView: NSView {
                 return bar
             }
         }
-        for bar in bars { bar.backgroundColor = tint.cgColor }
+        // Keep the artwork colour intact. The fine rim separates the bars
+        // from dark covers without changing their width or their motion.
+        let rim = NSColor(UtilityStyle.peach).withAlphaComponent(0.28).cgColor
+        for bar in bars {
+            bar.backgroundColor = tint.cgColor
+            bar.borderColor = rim
+            bar.borderWidth = min(0.5, barWidth * 0.18)
+        }
         CATransaction.commit()
         updateBars()
     }

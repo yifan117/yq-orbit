@@ -21,7 +21,7 @@ Open **Tools → All tools → AI usage** to check your ChatGPT and Claude allow
 
 ## Orbit Utilities
 
-Open **Tools → All tools → Orbit Utilities → Open My tools** to choose from 81 optional tools. Your picks appear in **My tools**. Use **By task** to find tools for a video call or press **⌘K** to search by name.
+Open **Tools → All tools → Orbit Utilities → Open My tools** to choose from 68 optional tools. Choose **Orbit** in the Utilities sidebar to customise the notch. Your picks appear in **My tools**. Use **By task** to find tools for a video call or press **⌘K** to search by name.
 
 <p align="center">
   <img src="docs/screenshots/utilities-menu.png" width="37%" alt="Orbit Utilities menu with Stay awake presets and a Toolbox tab">

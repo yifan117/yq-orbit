@@ -74,7 +74,7 @@
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Orbit Utilities uses Automation to move files, send items to the Trash, open requested commands and control playback in your media apps.</string>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>Orbit Utilities uses each app's audio for the volume mixer and Dynamic Island's music bars. You choose whether to include Mac sound in audio-only or screen recordings, stream it via AirPlay or share a recording.</string>
+	<string>Orbit Utilities uses each app's audio for the volume mixer. You choose whether to include Mac sound in audio-only or screen recordings, stream it via AirPlay or share a recording.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Orbit Utilities uses Bluetooth only to read the battery level of connected peripherals. Nothing leaves your Mac.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>

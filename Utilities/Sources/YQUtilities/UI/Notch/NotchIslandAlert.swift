@@ -18,6 +18,7 @@ enum NotchIslandAlert {
             }
             DispatchQueue.main.async { alert.window.level = level }
         }
+        alert.window.titlebarAppearsTransparent = true
         NSApp.activate(ignoringOtherApps: true)
         let response = alert.runModal()
         observers.forEach(NotificationCenter.default.removeObserver)

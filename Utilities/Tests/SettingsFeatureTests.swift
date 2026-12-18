@@ -32,14 +32,6 @@ enum SettingsFeatureTests {
         }
     }
 
-    final class IslandSettings {
-        let router: SettingsRouter
-        var tab = NotchSettingsTab.layout
-        var selectedModule = NotchModule.controls
-
-        init(router: SettingsRouter) { self.router = router }
-    }
-
     private static func search(_ suite: TestSuite) {
         let domain = "yqlegacyutilities.tests.settings-search." + UUID().uuidString
         let defaults = UserDefaults(suiteName: domain)!
@@ -54,7 +46,7 @@ enum SettingsFeatureTests {
 
         func state(battery: Bool = true, keyboardLight: Bool = true) -> SettingsSearchState {
             SettingsSearchState(defaults: defaults, hardware: .init(
-                battery: battery, notchedDisplay: true, plainDisplay: false,
+                battery: battery,
                 keyboardLight: keyboardLight, bluetoothSleep: true, brightnessOSD: true))
         }
         let dockOff = state()
@@ -181,7 +173,7 @@ enum SettingsFeatureTests {
             .first { $0.id == .monitor }?.suggestions.contains { $0.title == alerts.disk } != true,
                      "the disk alert is not offered while disk monitoring is off")
         // The pages a search opens when it offers `label`. Another page can
-        // show a row of the same name, such as the island's own shortcut.
+        // show a row of the same name.
         func pages(of label: String, query: String? = nil, battery: Bool = true,
                    without missing: Set<AppFeature> = []) -> Set<SettingsPage> {
             let isAvailable = { (feature: AppFeature) in !missing.contains(feature) }
@@ -190,39 +182,21 @@ enum SettingsFeatureTests {
                 .flatMap(\.suggestions).filter { $0.title == label }
                 .map { SettingsSearchSupport.route(for: $0, isAvailable: isAvailable).destination.page })
         }
-        let editor = FeatureStrings.notchEditor(.enUS)
-        suite.expect(pages(of: editor.closeOnPointerExit) == [.notch] && pages(of: editor.closeTime).isEmpty,
-                     "click mode offers the pointer-exit switch before a close time is selected")
-        defaults.set(true, forKey: DefaultsKey.notchCloseOnPointerExit)
-        suite.expect(pages(of: editor.closeTime) == [.notch], "enabling pointer-exit closing offers its delay")
-        defaults.set(true, forKey: DefaultsKey.notchOpenOnHover)
-        suite.expect(pages(of: editor.closeOnPointerExit).isEmpty && pages(of: editor.closeTime).isEmpty,
-                     "hover mode hides click-only options even with the preference saved")
-        defaults.removeObject(forKey: DefaultsKey.notchCloseOnPointerExit)
-        defaults.removeObject(forKey: DefaultsKey.notchOpenOnHover)
+        let links = directory(battery: true).filter { $0.destination.page == .notch }
+        suite.expect(links.count == 1 && links.first?.title == "Orbit"
+                     && links.first?.keywords.contains("Dynamic Island") == true,
+                     "the old island search term points to a single Orbit page")
+        suite.expect(!directory(battery: true).contains { $0.feature?.group == .dynamicIsland
+                     || $0.terms.contains { $0.feature?.group == .dynamicIsland }
+                     || $0.destination.page == .notchMascot },
+                     "legacy modules cannot be installed from search")
 
-        let music = FeatureStrings.notchMusicExtras(.enUS)
-        let notch = FeatureStrings.notch(.enUS)
-        let lowBattery = NotchLowBatteryStrings.localized(.enUS)
-        let captureTools: Set<AppFeature> = [.screenshot, .screenRecorder, .screenOCR, .colorPicker]
         // Each label is offered on its page with the `shownWithout` features
         // off, and hidden once `hiddenWithout` goes too or the Mac has no battery.
         let visibility: [(label: String, page: SettingsPage, shownWithout: Set<AppFeature>,
                           hiddenWithout: Set<AppFeature>?, needsBattery: Bool)] = [
             (FeatureStrings.screenshot(.enUS).scrollingAutoScrollToggle, .screenshot, [], [.screenshot], false),
             (Strings.enUS.uninstallerWatchTrashToggle, .uninstaller, [], [.uninstaller], false),
-            (music.enableLyrics, .notch, [.notchLyrics], nil, false),
-            (music.enableQueue, .notch, [.notchQueue], nil, false),
-            (music.online, .notch, [], [.notchLyrics], false),
-            (FeatureStrings.notchClipboardSize(.enUS).entrySize, .notch, [], [.clipboardHistory], false),
-            (notch.clipboardActivity, .notch, [], [.clipboardHistory], false),
-            (notch.dragReveal, .notch, [], [.shelf], false),
-            (FeatureStrings.notchCalendar(.enUS).weekNumbers, .notch, [], [.notchCalendar], false),
-            (FeatureStrings.notchActivities(.enUS).hideTimerCountdown, .notch, [], [.notchTimer], false),
-            (notch.captureActivity, .notch, captureTools.subtracting([.colorPicker]), captureTools, false),
-            (lowBattery.title, .notch, [], [.monitorPower], true),
-            (lowBattery.early, .notch, [], [.monitorPower], true),
-            (lowBattery.menuBar, .notch, [], [.monitorPower], true),
             (Strings.enUS.globalHotkeySection, .general, [], [.keepAwake], false),
             (Strings.enUS.batteryDisableBelow, .energy, [], [.keepAwake], true),
             (alerts.battery, .monitor, [], [.monitorPower], true),
@@ -274,14 +248,6 @@ enum SettingsFeatureTests {
                 SearchCommands.router.request(FeatureSettingsDestination(.about))
                 command.run(nil)
                 suite.expect(SearchCommands.router.destination == destination, "running \(command.id) opens \(destination)")
-                if let location = destination.notchLocation {
-                    let island = IslandSettings(router: SearchCommands.router)
-                    island.revealDestination()
-                    suite.expect(island.tab == location.tab, "the island reveals the requested tab")
-                    if case .module(let module) = location {
-                        suite.expect(island.selectedModule == module, "the island reveals \(module) inside Content")
-                    }
-                }
             }
         }
 
@@ -295,31 +261,6 @@ enum SettingsFeatureTests {
             verify(displays.volumeKeysToggle, opens: AppFeature.brightness.settingsDestination,
                    commandID: "settings.feature.brightness", shown: enabled && speakers)
         }
-        let activity = FeatureSettingsDestination(notch: .activity)
-        for key in [DefaultsKey.notchVolume, DefaultsKey.notchBrightness, DefaultsKey.notchKeyboardLight] {
-            defaults.set(false, forKey: key)
-        }
-        verify(notch.levelBelow, opens: activity, commandID: "settings.notch.activity", shown: false)
-        defaults.set(true, forKey: DefaultsKey.notchVolume)
-        verify(notch.levelBelow, opens: activity, commandID: "settings.notch.activity")
-        verify(notch.levelBelow, opens: activity, commandID: "settings.notch.activity", shown: false, without: [.mixer])
-        defaults.set(false, forKey: DefaultsKey.notchVolume)
-        defaults.set(true, forKey: DefaultsKey.notchBrightness)
-        for enabled in [false, true] {
-            defaults.set(enabled, forKey: DefaultsKey.brightnessControlEnabled)
-            verify(notch.levelBelow, opens: activity, commandID: "settings.notch.activity", shown: enabled)
-        }
-        verify(notch.levelBelow, opens: activity, commandID: "settings.notch.activity", shown: false, without: [.brightness])
-        defaults.set(false, forKey: DefaultsKey.notchBrightness)
-        defaults.set(true, forKey: DefaultsKey.notchKeyboardLight)
-        for supported in [false, true] {
-            let items = SettingsDirectory.searchItems(.enUS, language: .enUS, state: state(keyboardLight: supported))
-            let matches = SettingsSearchSupport.groupedMatchingItems(query: notch.levelBelow, items: items, isAvailable: { _ in true })
-                .flatMap(\.suggestions).filter { $0.title == notch.levelBelow }
-            suite.expect(matches.count == (supported ? 1 : 0), "the keyboard light alone offers level placement only on supported hardware")
-        }
-        verify(notch.levelBelow, opens: activity, commandID: "settings.notch.activity", shown: false, without: [.brightness])
-
         let colors = FeatureStrings.menuBarAppearance(.enUS)
         for bars in [false, true, false] {
             defaults.set(bars ? "bars" : "values", forKey: DefaultsKey.menuBarMetricAppearance)
@@ -340,24 +281,6 @@ enum SettingsFeatureTests {
         verify(alerts.diskThreshold, opens: monitorAlerts, commandID: alertID, shown: false)
         verify(alerts.disk, opens: monitorAlerts, commandID: alertID)
 
-        for enabled in [false, true, false] {
-            defaults.set(enabled, forKey: DefaultsKey.notchRestingGlass)
-            for label in [notch.restingGlassTransparency, notch.restingGlassFrost] {
-                verify(label, opens: FeatureSettingsDestination(notch: .layout), commandID: "settings.notch.layout", shown: enabled)
-            }
-        }
-        let musicDestination = FeatureSettingsDestination(notch: .module(.music))
-        verify(music.online, opens: musicDestination, commandID: "settings.feature.notchLyrics")
-        defaults.set(false, forKey: DefaultsKey.notchLyricsEnabled)
-        verify(music.online, opens: musicDestination, commandID: "settings.feature.notchLyrics", shown: false)
-        verify(music.enableLyrics, opens: musicDestination, commandID: "settings.notch.content.music", without: [.notchLyrics])
-        for language in [AppLanguage.ptBR, .enUS] {
-            let lead = FeatureStrings.notchCalendar(language).countdownLead
-            let destination = FeatureSettingsDestination(notch: .module(.calendar))
-            verify(lead, opens: destination, commandID: "settings.feature.notchCalendar", language: language)
-            verify(lead, opens: destination, commandID: "settings.feature.notchCalendar", shown: false,
-                   without: [.notchCalendar], language: language)
-        }
         verify(Strings.enUS.hotkeyToggle, opens: FeatureSettingsDestination(.general), commandID: "action.openSettings")
         verify(Strings.enUS.hotkeyToggle, opens: FeatureSettingsDestination(.general), commandID: "action.openSettings",
                shown: false, without: [.keepAwake])

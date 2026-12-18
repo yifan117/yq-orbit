@@ -62,8 +62,8 @@ struct RadialMenuSettings: View {
     }
 
     var body: some View {
-        Form {
-            Section {
+        OrbitPreferences {
+            OrbitGroup {
                 Toggle(text.enableLabel, isOn: $enabled)
                 Text(text.hubDescription)
                     .font(.caption)
@@ -98,7 +98,7 @@ struct RadialMenuSettings: View {
             }
 
             if RadialMenuSupport.needsAccessibility(profiles), !permissions.accessibility {
-                Section {
+                OrbitGroup {
                     PermissionRow(kind: .accessibility)
                     Text(RadialMenuSupport.usesWindowLayout(currentProfileItems)
                          ? FeatureStrings.windowLayout(l10n.language).missingPermission
@@ -108,7 +108,7 @@ struct RadialMenuSettings: View {
                 }
             }
 
-            Section {
+            OrbitGroup {
                 profileManagementRow
                 if enabled, !RadialMenuSupport.hasTrigger(selectedProfile) {
                     Text(text.profileNoTrigger)
@@ -120,7 +120,7 @@ struct RadialMenuSettings: View {
                 Text(text.profilesHeader)
             }
 
-            Section {
+            OrbitGroup {
                 RadialMenuVisualCanvas(
                     items: level,
                     profileColor: selectedProfile.color.color(for: colorScheme),
@@ -134,7 +134,6 @@ struct RadialMenuSettings: View {
                     onAdd: { editing = RadialMenuItem(kind: .app) },
                     onReset: canResetProfile ? { resetToPresetDefaults() } : nil
                 )
-                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
 
                 Text(text.canvasHint)
                     .font(.caption)
@@ -157,8 +156,8 @@ struct RadialMenuSettings: View {
                             Label("\(text.backButton)  \(openSubmenu.displayName(text))",
                                   systemImage: "chevron.backward")
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Color.accentColor)
+                        .buttonStyle(OrbitPress())
+                        .foregroundStyle(UtilityStyle.accent)
                     }
                     if level.isEmpty {
                         Text(text.emptyCaption)
@@ -185,7 +184,6 @@ struct RadialMenuSettings: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
         .onAppear {
             if selectedProfileID == nil || !profiles.contains(where: { $0.id == selectedProfileID }) {
                 selectedProfileID = profiles.first?.id
@@ -597,7 +595,7 @@ private struct RadialMenuColorPicker: View {
                     .frame(width: 22, height: 22)
                     .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .help(color.title(strings))
                 .accessibilityLabel(color.title(strings))
             }
@@ -705,7 +703,7 @@ private struct RadialItemRow: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             if let openChildren {
                 Button(action: openChildren) {
                     HStack(spacing: 5) {
@@ -910,8 +908,8 @@ private struct RadialItemEditor: View {
                             Image(systemName: "chevron.forward")
                         }
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Color.accentColor)
+                    .buttonStyle(OrbitPress())
+                    .foregroundStyle(UtilityStyle.accent)
                 }
             }
 
@@ -1191,15 +1189,15 @@ private struct RadialSymbolPicker: View {
             .frame(width: 34, height: 30)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.06))
+                    .fill(selected ? UtilityStyle.accent.opacity(0.14) : Color.secondary.opacity(0.06))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(selected ? Color.accentColor.opacity(0.75) : Color.secondary.opacity(0.13),
+                    .strokeBorder(selected ? UtilityStyle.accent.opacity(0.75) : Color.secondary.opacity(0.13),
                                   lineWidth: selected ? 1.2 : 1)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .help(symbol ?? text.automaticLabel)
     }
 

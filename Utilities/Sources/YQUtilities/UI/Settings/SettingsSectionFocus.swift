@@ -146,7 +146,7 @@ extension View {
 
     /// Grouped Forms inset their headers and rows from the section background.
     func settingsFormSectionAnchor(_ anchor: SettingsSectionAnchor) -> some View {
-        modifier(SettingsSectionAnchorModifier(anchor: anchor, cornerRadius: 10, padding: 10))
+        modifier(SettingsSectionAnchorModifier(anchor: anchor, cornerRadius: 15, padding: 2))
     }
 
     /// Handles one-shot destination requests for one Settings page.

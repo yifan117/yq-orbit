@@ -23,8 +23,12 @@ struct ScratchpadView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            tabBar
+            VStack(spacing: 0) {
+                header
+                tabBar
+            }
+            .background(LinearGradient(colors: [UtilityStyle.peach.opacity(0.12), .clear],
+                                       startPoint: .leading, endPoint: .trailing))
             if service.saveFailed {
                 Label(text.saveFailed, systemImage: "exclamationmark.triangle")
                     .font(.system(size: 10.5)).foregroundStyle(.secondary)
@@ -108,11 +112,11 @@ struct ScratchpadView: View {
                 service.createPad(defaultName: text.pageTitle)
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .disabled(!service.canCreatePad)
             .help(service.canCreatePad
                 ? text.newPad
@@ -127,7 +131,7 @@ struct ScratchpadView: View {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
             }
@@ -165,12 +169,12 @@ struct ScratchpadView: View {
                         requestClose(pad)
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 8, weight: .semibold))
+                            .font(.system(size: 8, weight: .semibold, design: .rounded))
                             .foregroundStyle(Color.secondary)
                             .frame(width: 14, height: 14)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(OrbitPress())
                     .help(text.closePad)
                     .accessibilityLabel(text.closePad)
                 }
@@ -182,11 +186,11 @@ struct ScratchpadView: View {
                 .foregroundStyle(selected ? Color.primary : Color.secondary)
                 .background {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(selected ? Color.accentColor.opacity(0.16) : Color.clear)
+                        .fill(selected ? UtilityStyle.accent.opacity(0.16) : Color.clear)
                 }
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .onHover { hovering in
             if hovering {
                 hoveredPadID = pad.id
@@ -245,8 +249,8 @@ struct ScratchpadView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Text(text.pageTitle)
-                .font(.system(size: 12, weight: .semibold))
+            OrbitHeading(title: text.pageTitle, symbol: "square.and.pencil", compact: true)
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(.secondary)
                 .padding(.leading, 12)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -256,12 +260,12 @@ struct ScratchpadView: View {
                 service.togglePin()
             } label: {
                 Image(systemName: service.isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(service.isPinned ? Color.accentColor : Color.secondary)
+            .buttonStyle(OrbitPress())
+            .foregroundStyle(service.isPinned ? UtilityStyle.accent : Color.secondary)
             .help(service.isPinned ? text.closeOnClickOutside : text.keepOpen)
             .accessibilityLabel(service.isPinned ? text.closeOnClickOutside : text.keepOpen)
             Button {
@@ -273,7 +277,7 @@ struct ScratchpadView: View {
                     .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.menuClose)
             .accessibilityLabel(l10n.s.menuClose)
         }
@@ -389,7 +393,7 @@ struct ScratchpadView: View {
                 .frame(width: 26, height: 26)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .help(label)
         .accessibilityLabel(label)
     }

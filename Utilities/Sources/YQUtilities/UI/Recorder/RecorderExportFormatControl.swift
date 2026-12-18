@@ -19,7 +19,8 @@ struct RecorderExportFormatControl: View {
             .pickerStyle(.inline)
         } label: {
             Text(model.document.resolvedExportFormat == .gif ? "GIF" : strings.video)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(UtilityStyle.accent)
                 .lineLimit(1)
         }
         .menuStyle(.borderlessButton)
@@ -102,7 +103,8 @@ struct RecorderExportSizeControl: View {
             }
         } label: {
             Label(title, systemImage: "slider.horizontal.3")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(UtilityStyle.accent)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: 240, alignment: .leading)
@@ -117,7 +119,7 @@ struct RecorderExportSizeControl: View {
         .disabled(model.isExporting)
         .popover(isPresented: $showsCustom) {
             VStack(alignment: .leading, spacing: 14) {
-                Text(formatStrings.customSize).font(.headline)
+                OrbitHeading(title: formatStrings.customSize, symbol: "aspectratio")
                 HStack {
                     Text("\(Int(draftPercent))%")
                     Spacer()
@@ -166,7 +168,8 @@ struct RecorderGIFFrameRateControl: View {
             isPresented = true
         } label: {
             Label("\(model.document.resolvedGIFFrameRate) FPS", systemImage: "gearshape")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(UtilityStyle.accent)
                 .monospacedDigit()
         }
         .buttonStyle(.borderless)
@@ -177,7 +180,7 @@ struct RecorderGIFFrameRateControl: View {
         .disabled(model.isExporting)
         .popover(isPresented: $isPresented) {
             VStack(alignment: .leading, spacing: 14) {
-                Text(strings.frameRate).font(.headline)
+                OrbitHeading(title: strings.frameRate, symbol: "film.stack")
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 8) {
                     ForEach([8, 12, 15, 24, 30, 50], id: \.self) { rate in
                         Button {
@@ -185,6 +188,7 @@ struct RecorderGIFFrameRateControl: View {
                         } label: {
                             Text("\(rate) FPS")
                                 .fontWeight(Int(draftRate) == rate ? .bold : .regular)
+                                .foregroundStyle(Int(draftRate) == rate ? UtilityStyle.accent : Color.primary)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)

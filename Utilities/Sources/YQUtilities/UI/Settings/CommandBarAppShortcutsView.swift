@@ -28,7 +28,7 @@ struct CommandBarAppShortcutsView: View {
 
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(text.appCenterTitle)
+                OrbitHeading(title: text.appCenterTitle, symbol: "command")
                     .font(.title2.weight(.semibold))
                 Text(text.appCenterCaption)
                     .font(.callout)
@@ -47,7 +47,7 @@ struct CommandBarAppShortcutsView: View {
                         Button { query = "" } label: {
                             Image(systemName: "xmark.circle.fill")
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitPress())
                         .accessibilityLabel(text.removeButton)
                     }
                 }
@@ -97,7 +97,7 @@ struct CommandBarAppShortcutsView: View {
                         service.togglePin(entry)
                     } label: {
                         Image(systemName: pinned ? "pin.fill" : "pin")
-                            .foregroundStyle(pinned ? Color.accentColor : Color.secondary)
+                            .foregroundStyle(pinned ? UtilityStyle.accent : Color.secondary)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderless)

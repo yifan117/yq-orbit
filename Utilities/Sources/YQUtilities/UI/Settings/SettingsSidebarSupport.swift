@@ -15,6 +15,14 @@ struct SettingsSidebarItem: Identifiable {
     let destination: FeatureSettingsDestination
     let title: String
     let icon: String
+
+    var displaySymbol: String {
+        switch id {
+        case .page(.features): return "square.grid.2x2.fill"
+        case .page(.shortcuts): return "command"
+        default: return icon
+        }
+    }
 }
 
 /// A stable category in the sidebar; its title follows the selected language.

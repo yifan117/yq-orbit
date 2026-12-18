@@ -117,17 +117,33 @@ final class OrbitPanel: NSPanel {
   private var shelfOpen: Bool { state.expanded && state.tab == .shelf }
   var layoutScheduled = false
 
+  // Launch Services can deliver an open event before the panel is mounted.
+  private var pendingDestination: IslandDestination?
+
+  func application(_ application: NSApplication, open urls: [URL]) {
+    guard urls.count == 1, let destination = IslandDestination(url: urls[0]) else { return }
+    if !didFinishSetup {
+      pendingDestination = destination
+    } else {
+      navigate(to: destination)
+    }
+  }
+
+  private var didFinishSetup = false
+
+  private func navigate(to destination: IslandDestination) {
+    switch destination {
+    case .appearance: desktop.palette(tool: .appearance)
+    case .tabs: QuickBarEditor.shared.show(state)
+    case .tools: desktop.palette()
+    }
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
     OrbitUpdates.shared.prepareForUpdateWindow = { [weak self] in
       self?.prepareForUpdateWindow()
     }
     OrbitUpdates.shared.start()
-    OrbitUtilities.shared.onIslandChange = { [weak self] active in
-      guard let self else { return }
-      if active { self.notch.orderOut(nil) }
-      else { self.layout(); if !OrbitUtilities.shared.alternativeIsland { self.notch.orderFrontRegardless() } }
-    }
-    OrbitUtilities.shared.install()
     drawer.level = .statusBar
     status.autosaveName = "OrbitCaret"
     status.isVisible = true
@@ -291,7 +307,12 @@ final class OrbitPanel: NSPanel {
       UserDefaults.standard.set(true, forKey: "didShowOrbit")
     }
     layout()
-    if !OrbitUtilities.shared.alternativeIsland { notch.orderFrontRegardless() }
+    notch.orderFrontRegardless()
+    didFinishSetup = true
+    if let pendingDestination {
+      self.pendingDestination = nil
+      navigate(to: pendingDestination)
+    }
     #if DEBUG
       if isSmokeTest {
         Task { await self.smokeTest() }
@@ -304,7 +325,7 @@ final class OrbitPanel: NSPanel {
     closeDrawer()
     pinnedIsland = true
     state.expanded = true
-    if !OrbitUtilities.shared.alternativeIsland { notch.orderFrontRegardless() }
+    notch.orderFrontRegardless()
     return true
   }
 
@@ -373,7 +394,6 @@ final class OrbitPanel: NSPanel {
 
   func layout() {
     layoutScheduled = false
-    if OrbitUtilities.shared.alternativeIsland { notch.orderOut(nil) }
     guard let screen else { return }
     let geometry = NotchGeometry(screen: screen)
     var frame = geometry.frame(expanded: state.panelMounted)

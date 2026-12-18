@@ -169,7 +169,7 @@ final class NotchTimerRulerControl: NSSlider {
             guard x >= bounds.minX - 16, x <= bounds.maxX + 16 else { continue }
             let fade = minute == integerValue ? 1 : min(1, max(0, min(x - bounds.minX, bounds.maxX - x) / edgeFade))
             let strength = minute <= integerValue ? 1.0 : increasedContrast ? 0.65 : 0.35
-            let color = NSColor.systemOrange.withAlphaComponent(fade * strength * (isEnabled ? 1 : 0.4))
+            let color = NSColor(UtilityStyle.peach).withAlphaComponent(fade * strength * (isEnabled ? 1 : 0.4))
             color.setFill()
             NSBezierPath(roundedRect: NSRect(x: x - 2, y: 26 * scale, width: 4, height: 38 * scale), xRadius: 2, yRadius: 2).fill()
             if minute.isMultiple(of: 5) || minute == 1 {
@@ -184,10 +184,10 @@ final class NotchTimerRulerControl: NSSlider {
         pointer.line(to: NSPoint(x: selectionX + 6, y: 80 * scale))
         pointer.line(to: NSPoint(x: selectionX - 6, y: 80 * scale))
         pointer.close()
-        NSColor.systemOrange.withAlphaComponent(isEnabled ? 1 : 0.4).setFill()
+        NSColor(UtilityStyle.peach).withAlphaComponent(isEnabled ? 1 : 0.4).setFill()
         pointer.fill()
         if window?.firstResponder === self, showsKeyboardFocus {
-            NSColor.systemOrange.setStroke()
+            NSColor(UtilityStyle.peach).setStroke()
             let focus = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 7, yRadius: 7)
             focus.lineWidth = 1
             focus.stroke()

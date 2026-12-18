@@ -13,31 +13,18 @@ struct PortManagerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 9) {
-                Image(systemName: "network")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                Text(strings.title).font(.headline)
-                Spacer()
-                Button {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    OrbitHeading(title: strings.title, symbol: "network")
+                    Spacer()
+                    OrbitCount(value: service.filteredEntries.count)
+                }
+                OrbitListFilter(placeholder: strings.filter, query: $service.query,
+                                refreshing: service.isRefreshing, refreshTitle: strings.refresh) {
                     service.refresh()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .buttonStyle(.plain).help(strings.refresh)
-            }
-            .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField(strings.filter, text: $service.query).textFieldStyle(.plain)
-                if service.isRefreshing {
-                    ProgressView().controlSize(.small)
                 }
             }
-            .padding(9).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
-            .padding(.horizontal, 14).padding(.bottom, 8)
-            Divider()
+            .padding(16)
             if service.refreshFailed {
                 Label(strings.loadFailed, systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(.secondary)
@@ -95,49 +82,57 @@ struct PortManagerView: View {
 
     private func portRow(_ entry: PortManagerEntry) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "network")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 18)
-
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(spacing: 2) {
+                Text(String(entry.port))
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                Text(entry.protocolName)
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+            }
+            .foregroundStyle(UtilityStyle.accent)
+            .frame(width: 64, height: 40)
+            .background(UtilityStyle.peach.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(String(entry.port))
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    Text(entry.protocolName)
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4).padding(.vertical, 1.5)
-                        .background(Color.primary.opacity(0.08), in: Capsule())
+                    Text(entry.processName)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .lineLimit(1)
                     if PortManagerSupport.listensOnAllInterfaces(entry.address) {
                         PortManagerAllInterfacesBadge(strings: strings, fontSize: 9)
                     }
                 }
-                Text(entry.processName)
-                    .font(.system(size: 11))
-                    .lineLimit(1)
                 Text("PID \(String(entry.pid))  •  \(entry.address)")
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
             Spacer(minLength: 4)
+            Menu {
+                PortManagerRowActions(entry: entry, language: l10n.language)
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 28, height: 24)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel(entry.processName)
             if AppFeature.killProcess.isAvailable {
                 HStack(spacing: 4) {
                     Button(strings.kill) { force = false; pending = entry }
-                        .buttonStyle(.bordered).controlSize(.mini)
+                        .buttonStyle(.bordered).controlSize(.small)
                         .disabled(entry.startedAt == nil
                                   || KillProcessService.isProtected(pid: entry.pid, name: entry.processName))
                     Button { force = true; pending = entry } label: { Image(systemName: "bolt.fill") }
-                        .buttonStyle(.bordered).controlSize(.mini)
+                        .buttonStyle(.bordered).controlSize(.small)
+                        .help(strings.forceKill)
                         .accessibilityLabel(strings.forceKill)
                         .disabled(entry.startedAt == nil
                                   || KillProcessService.isProtected(pid: entry.pid, name: entry.processName))
                 }
             }
         }
-        .padding(.vertical, 3)
+        .padding(8)
+        .orbitPane()
         .contentShape(Rectangle())
         .contextMenu {
             PortManagerRowActions(entry: entry, language: l10n.language)

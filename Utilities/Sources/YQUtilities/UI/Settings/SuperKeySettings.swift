@@ -30,8 +30,8 @@ struct SuperKeySettings: View {
     ]
 
     var body: some View {
-        Form {
-            Section(text.pageTitle) {
+        OrbitPreferences {
+            OrbitGroup(text.pageTitle) {
                 Toggle(text.enableToggle, isOn: $enabled)
                     .onChange(of: enabled) { _, value in
                         SuperKeyService.shared.syncWithPreferences()
@@ -68,7 +68,7 @@ struct SuperKeySettings: View {
                 }
             }
 
-            Section(text.soloSection) {
+            OrbitGroup(text.soloSection) {
                 Picker(text.soloSection, selection: soloBinding) {
                     Text(text.soloNothing).tag(SuperKeySoloAction.none)
                     Text(text.soloCapsLock).tag(SuperKeySoloAction.capsLock)
@@ -88,12 +88,11 @@ struct SuperKeySettings: View {
             }
 
             if enabled, !permissions.accessibility {
-                Section(l10n.s.permissionRequired) {
+                OrbitGroup(l10n.s.permissionRequired) {
                     PermissionRow(kind: .accessibility)
                 }
             }
         }
-        .formStyle(.grouped)
     }
 
     /// The whole feature in one line: the key you hold, and the keys it stands
@@ -154,21 +153,21 @@ struct SuperKeySettings: View {
             Text(choice.symbol)
                 .font(.system(size: 12, weight: .medium))
                 .frame(minWidth: 30, minHeight: 30)
-                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                .foregroundStyle(selected ? UtilityStyle.accent : Color.secondary)
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(selected
-                            ? Color.accentColor.opacity(0.14)
+                            ? UtilityStyle.accent.opacity(0.14)
                             : Color.primary.opacity(0.04))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .strokeBorder(selected
-                            ? Color.accentColor.opacity(0.45)
+                            ? UtilityStyle.accent.opacity(0.45)
                             : Color.primary.opacity(0.1))
                 )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OrbitPress())
         .disabled(!enabled || (selected && !canRemove(choice.modifier)))
         .help(choice.name)
         .accessibilityLabel(choice.name)

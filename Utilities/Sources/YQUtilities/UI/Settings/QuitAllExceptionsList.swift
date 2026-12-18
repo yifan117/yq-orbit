@@ -44,7 +44,7 @@ struct QuitAllExceptionsList: View {
                             Image(systemName: "minus.circle.fill")
                                 .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(OrbitPress())
                         .accessibilityLabel(l10n.s.actionRemove)
                     }
                 }
@@ -65,12 +65,10 @@ struct QuitAllExceptionsList: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         } label: {
             HStack {
-                Text(strings.exceptionsTitle)
+                OrbitHeading(title: strings.exceptionsTitle, symbol: "lock.open", compact: true)
                 Spacer()
                 if !sortedExceptions.isEmpty {
-                    Text("\(sortedExceptions.count)")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                    OrbitCount(value: sortedExceptions.count)
                 }
             }
         }

@@ -56,16 +56,16 @@ struct ClipboardEntryPreviewSidebar: View {
     private var sidebarHeader: some View {
         HStack(spacing: 8) {
             Label(text.previewLabel, systemImage: "doc.text.magnifyingglass")
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                 .foregroundStyle(.secondary)
             Spacer()
             Button(action: onClose) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(.secondary)
                     .frame(width: 20, height: 20)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.menuClose)
             .accessibilityLabel(l10n.s.menuClose)
         }
@@ -106,7 +106,7 @@ struct ClipboardEntryPreviewSidebar: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1)
+                    .strokeBorder(UtilityStyle.accent.opacity(0.45), lineWidth: 1)
             )
             .padding(12)
             .focused($editorFocused)
@@ -214,7 +214,7 @@ struct ClipboardEntryPreviewSidebar: View {
     private func multipleFilesPreview(_ entry: ClipboardHistoryEntry) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(String(format: text.fileCountFormat, entry.filePaths.count))
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                 .foregroundStyle(.secondary)
 
             VStack(spacing: 6) {
@@ -270,7 +270,7 @@ struct ClipboardEntryPreviewSidebar: View {
             if entry.isPinned {
                 Image(systemName: "pin.fill")
                     .font(.system(size: 9.5))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(UtilityStyle.accent)
             }
             Text(entry.copiedAt, style: .time)
                 .font(.system(size: 9.5))

@@ -30,8 +30,7 @@ struct PanelAppUpdatesView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Label(text.pageTitle, systemImage: "arrow.down.app")
-                .font(.system(size: 12, weight: .semibold))
+            OrbitHeading(title: text.pageTitle, symbol: "arrow.down.app", compact: true)
             Spacer()
             // The panel's own footer already has a plain Settings button, so
             // this one is an icon: same row, no second word saying Settings.
@@ -44,16 +43,18 @@ struct PanelAppUpdatesView: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.menuSettings)
             .accessibilityLabel(l10n.s.menuSettings)
             Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 14))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 21, height: 21)
+                    .background(.primary.opacity(0.07), in: Circle())
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.uninstallerCancel)
         }
     }

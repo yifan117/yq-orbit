@@ -3,9 +3,7 @@
 
 import SwiftUI
 
-/// One rounded group of related controls on a redesigned Settings page, with
-/// an optional heading. The same card the Dynamic Island page draws, so the
-/// pages read as one design.
+/// Shared control group for Orbit Utilities.
 struct SettingsCard<Content: View>: View {
     let title: String?
     let content: Content
@@ -19,13 +17,13 @@ struct SettingsCard<Content: View>: View {
         VStack(alignment: .leading, spacing: 13) {
             if let title {
                 Text(title).font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundStyle(UtilityStyle.accent)
             }
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.70), in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(.primary.opacity(0.085)).allowsHitTesting(false))
+        .background(OrbitSurface(depth: .sheet))
     }
 }
 
@@ -62,7 +60,7 @@ struct SettingsRow<Accessory: View>: View {
                             .foregroundStyle(Color.white)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.accentColor))
+                            .background(Capsule().fill(UtilityStyle.accent))
                             .accessibilityHidden(true)
                     }
                 }

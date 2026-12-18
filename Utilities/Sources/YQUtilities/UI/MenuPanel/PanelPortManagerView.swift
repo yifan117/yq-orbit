@@ -48,8 +48,7 @@ struct PanelPortManagerView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Label(strings.title, systemImage: "network")
-                .font(.system(size: 12, weight: .semibold))
+            OrbitHeading(title: strings.title, symbol: "network", compact: true)
             Spacer()
             Button {
                 SettingsRouter.shared.page = .portManager
@@ -60,16 +59,18 @@ struct PanelPortManagerView: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.menuSettings)
             .accessibilityLabel(l10n.s.menuSettings)
             Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 14))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 21, height: 21)
+                    .background(.primary.opacity(0.07), in: Circle())
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(l10n.s.uninstallerCancel)
         }
     }
@@ -93,7 +94,7 @@ struct PanelPortManagerView: View {
                     service.refresh()
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .frame(width: 24, height: 22)
                 }
                 .buttonStyle(.bordered)
@@ -129,8 +130,10 @@ struct PanelPortManagerView: View {
     private var emptyState: some View {
         VStack(spacing: 4) {
             Image(systemName: "network.slash")
-                .font(.system(size: 16))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 15))
+                .foregroundStyle(UtilityStyle.accent)
+                .frame(width: 24, height: 24)
+                .background(UtilityStyle.peach.opacity(0.10), in: Circle())
             Text(strings.empty)
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.secondary)
@@ -157,8 +160,8 @@ struct PanelPortManagerView: View {
     private func portRow(_ entry: PortManagerEntry) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "network")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(UtilityStyle.accent)
                 .frame(width: 18)
 
             VStack(alignment: .leading, spacing: 1) {

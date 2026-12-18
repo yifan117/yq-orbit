@@ -25,7 +25,7 @@ struct KeepAwakeEndTimePicker: View {
             if activeEnd != nil { onStop() } else { isPresented.toggle() }
         } label: {
             HStack(spacing: 3) {
-                Image(systemName: "clock")
+                Image(systemName: "moon.stars")
                 // Both labels hold their width, so starting or stopping never
                 // resizes the chip and moves the row between one and two lines.
                 ZStack {
@@ -49,8 +49,8 @@ struct KeepAwakeEndTimePicker: View {
     private var editor: some View {
         VStack(spacing: 8) {
             HStack {
-                Text(l10n.s.keepAwakeUntilLabel)
-                    .font(.system(size: 11, weight: .semibold))
+                OrbitHeading(title: l10n.s.keepAwakeUntilLabel, symbol: "clock", compact: true)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
                 Spacer()
                 DatePicker(l10n.s.keepAwakeUntilLabel, selection: $selection,
                            displayedComponents: .hourAndMinute)
@@ -160,10 +160,10 @@ private struct TimeDigitWheel: View {
             Text(String(format: "%02d", value))
                 .font(.system(size: 26, weight: .medium))
                 .monospacedDigit()
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(UtilityStyle.accent)
                 .frame(width: 52, height: 36)
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color.accentColor.opacity(hovering ? 0.2 : 0.13)))
+                    .fill(UtilityStyle.accent.opacity(hovering ? 0.2 : 0.13)))
             neighbour(1)
         }
         .contentShape(Rectangle())

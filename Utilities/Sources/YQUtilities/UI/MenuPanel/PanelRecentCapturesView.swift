@@ -64,17 +64,16 @@ struct RecentCapturesView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Label(text.title, systemImage: "clock.arrow.circlepath")
-                .font(.system(size: 12, weight: .semibold))
+            OrbitHeading(title: text.title, symbol: "clock.arrow.circlepath", compact: true)
             Spacer()
             Button {
                 if inNotch { Self.confirmClearAboveIsland() } else { confirmingClear = true }
             } label: {
                 Image(systemName: "trash")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OrbitPress())
             .help(text.clear)
             .accessibilityLabel(text.clear)
             .disabled(visibleEntries.isEmpty)
@@ -85,7 +84,7 @@ struct RecentCapturesView: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 22, height: 22)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OrbitPress())
                 .help(l10n.s.uninstallerCancel)
                 .accessibilityLabel(l10n.s.uninstallerCancel)
             }
@@ -141,7 +140,7 @@ struct RecentCapturesView: View {
             preview(entry, width: islandScreenshot ? 92 : 104)
             VStack(alignment: .leading, spacing: islandScreenshot ? 3 : 5) {
                 Text(entry.kind == .screenshot ? text.screenshot : text.recording)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                 if entry.kind == .recording, let name = entry.recordingURL?.lastPathComponent {
                     Text(name)
                         .font(.system(size: 9.5))
@@ -162,7 +161,7 @@ struct RecentCapturesView: View {
                     } label: {
                         if islandScreenshot {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
                         } else {
                             Text(title)
                         }
@@ -177,7 +176,7 @@ struct RecentCapturesView: View {
                             history.copy(entry)
                         } label: {
                             Image(systemName: "doc.on.doc")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
@@ -189,7 +188,7 @@ struct RecentCapturesView: View {
                         history.remove(entry)
                     } label: {
                         Image(systemName: "trash")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)

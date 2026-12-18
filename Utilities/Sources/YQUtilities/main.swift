@@ -19,7 +19,7 @@ if let command = SettingsBackupSupport.command(in: CommandLine.arguments) {
 if CommandLine.arguments.contains("--orbit-catalog") {
     let strings = Strings.enUS
     let hub = FeatureStrings.hub(.enUS)
-    let rows = AppFeature.allCases.map { feature in
+    let rows = AppFeature.selectable.map { feature in
         ["id": feature.rawValue, "group": feature.group.rawValue,
          "title": feature.hubTitle(strings, hub: hub, language: .enUS),
          "alias": feature.toolCopy.alias, "detail": feature.hubDescription(hub), "symbol": feature.symbolName]
@@ -31,6 +31,7 @@ if CommandLine.arguments.contains("--orbit-catalog") {
 }
 
 SuperKeyMappingGuard.runIfRequestedAndExit()
+AppFeature.restrictCompanionFeatures(in: .standard)
 Defaults.register()
 // Hosted sharing needs a separately reviewed YQ service; never default to uploads.
 UserDefaults.standard.register(defaults: [DefaultsKey.screenshotSharingEnabled: false, DefaultsKey.recorderSharingEnabled: false])

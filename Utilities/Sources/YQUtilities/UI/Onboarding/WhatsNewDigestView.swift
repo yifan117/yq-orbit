@@ -54,6 +54,7 @@ struct WhatsNewDigestView: View {
                 .safeAreaInset(edge: .bottom, spacing: 0) { footer }
         }
         .navigationSplitViewStyle(.balanced)
+        .tint(UtilityStyle.accent)
         // The columns stay as they are, so a sidebar button would do nothing.
         // Removed here, on the split view: on the sidebar it also drops the
         // column width.
@@ -119,16 +120,17 @@ struct WhatsNewDigestView: View {
         let isSelected = selection == .row(row.id)
         let isUnread = unread.contains(row.id)
         return HStack(spacing: 9) {
-            Image(systemName: row.icon)
+            Image(systemName: row.sidebarSymbol)
                 .foregroundStyle(isSelected ? AnyShapeStyle(.primary)
                     : installed ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-                .frame(width: 18)
+                .frame(width: 22, height: 22)
+                .background(UtilityStyle.peach.opacity(isSelected ? 0.22 : 0.10), in: Circle())
             Text(title(of: row))
                 .foregroundStyle(installed || isSelected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
             Spacer(minLength: 4)
             if isUnread {
                 Circle()
-                    .fill(Color.accentColor)
+                    .fill(UtilityStyle.accent)
                     .frame(width: 7, height: 7)
                     .accessibilityHidden(true)
             }
@@ -156,11 +158,11 @@ struct WhatsNewDigestView: View {
         let counts = WhatsNewSupport.grouped(Array(changes))
         return ScrollView {
             VStack(spacing: 22) {
-                BrandBadge(size: 64)
+                UtilityLogo().frame(width: 64, height: 64)
                     .accessibilityHidden(true)
                 VStack(spacing: 4) {
                     Text("\(AppInfo.name) \(digest.version)")
-                        .font(.system(size: 26, weight: .bold))
+                        .font(.system(size: 26, weight: .bold, design: .rounded))
                     if let previous = digest.previousVersion {
                         Text(String(format: text.updatedFromFormat, previous))
                             .foregroundStyle(.secondary)
@@ -240,7 +242,7 @@ private struct WhatsNewFeaturePage: View {
         Form {
             Section {
                 HStack(spacing: 12) {
-                    Image(systemName: row.icon)
+                    Image(systemName: row.sidebarSymbol)
                         .font(.system(size: 24))
                         .foregroundStyle(.tint)
                         .frame(width: 34)
@@ -275,7 +277,7 @@ private struct WhatsNewFeaturePage: View {
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             if change.kind == .new {
                 Image(systemName: "plus.circle.fill")
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(UtilityStyle.accent)
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 3) {

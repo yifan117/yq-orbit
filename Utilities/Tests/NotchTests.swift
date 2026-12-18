@@ -547,12 +547,6 @@ enum NotchTests {
         }
         suite.expect(handSet, "a width set by hand is the island's on the player, the timer and the home page")
         suite.expect(wraps, "a player set wider by hand wraps the camera as the preset's does")
-        // The Layout tab previews the home page at the width the island opens
-        // it at, never a preset's wider island around it.
-        let editor = (try? String(contentsOfFile: "Sources/YQUtilities/UI/Settings/NotchLayoutEditor.swift", encoding: .utf8)) ?? ""
-        suite.expect(editor.contains("private var actualWidth: CGFloat { previewGeometry.expandedWidth }")
-                     && editor.contains("return geometry.page(.controls, controls: NotchSupport.controls(),"),
-                     "the Layout preview opens the home page as the island does")
     }
 
     /// Without a floating Explore button each page's row starts with the
@@ -816,8 +810,8 @@ enum NotchTests {
                                             spacing: spacing, least: NotchLayout.shortcutLeastSpacing, width: content.width)
         suite.expect(content.width == CGFloat(304) && rows == 2 && narrowGap == CGFloat(0),
                      "at the narrowest width eight tiles sit in two rows of four with their gaps closed")
-        // The island and its Layout preview hand the rail the same least gap.
-        for path in ["Sources/YQUtilities/UI/Notch/NotchControlsView.swift", "Sources/YQUtilities/UI/Settings/NotchLayoutEditor.swift"] {
+        // The controls hand the rail the same least gap.
+        for path in ["Sources/YQUtilities/UI/Notch/NotchControlsView.swift"] {
             let source = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
             suite.expect(source.components(separatedBy: "leastSpacing: NotchLayout.shortcutLeastSpacing").count == 2,
                          "the home page's rail closes its gaps before it scrolls in \(path)")
@@ -941,9 +935,8 @@ enum NotchTests {
             suite.expect(fills && content == CGSize(width: 304, height: 154) && twoRows && gap == CGFloat(0),
                          "below a \(Int(camera))-point camera the smallest island holds eight shortcuts in two rows of four")
         }
-        // The island and its Layout preview space the rows as the layout does.
-        for (path, call) in [("Sources/YQUtilities/UI/Notch/NotchControlsView.swift", "rowSpacing: layout.shortcutRowSpacing"),
-                             ("Sources/YQUtilities/UI/Settings/NotchLayoutEditor.swift", "rowSpacing: controls.shortcutRowSpacing")] {
+        // The controls space the rows as the layout does.
+        for (path, call) in [("Sources/YQUtilities/UI/Notch/NotchControlsView.swift", "rowSpacing: layout.shortcutRowSpacing")] {
             let source = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
             suite.expect(source.components(separatedBy: call).count == 2,
                          "the home page's rail spaces its rows as its layout does in \(path)")
@@ -2686,13 +2679,12 @@ enum NotchTests {
         suite.expect(launch.contains("NotchControlItem.keyboardLightIsSupported = { BrightnessService.keyboardLightIsSupported }"),
                      "launch asks the brightness service whether this Mac has a keyboard light")
         let controlsView = (try? String(contentsOfFile: "Sources/YQUtilities/UI/Notch/NotchControlsView.swift", encoding: .utf8)) ?? ""
-        let layoutEditor = (try? String(contentsOfFile: "Sources/YQUtilities/UI/Settings/NotchLayoutEditor.swift", encoding: .utf8)) ?? ""
         suite.expect(["NotchBandLevels(band: band, levels: bandLevels, side: .leading)",
                       "NotchBandLevels(band: band, levels: bandLevels, side: .trailing)",
                       "NotchLevelRow(levels: belowLevels)"].allSatisfy { layout in
-                         controlsView.contains(layout) && layoutEditor.contains(layout)
+                         controlsView.contains(layout)
                      },
-                     "the island and its Settings preview lay the levels out in the top row the same way")
+                     "the controls lay out the levels in the top row")
         defaults.set(savedHiddenControls, forKey: DefaultsKey.notchHiddenControls)
         defaults.set(savedBrightness, forKey: AppFeature.brightness.availabilityKey)
         suite.expect(NotchControlItem.brightness.setupRequirement == .feature(.brightness)
@@ -3114,8 +3106,8 @@ enum NotchTests {
         suite.expect(bottomRegion.contains(CGPoint(x: 204, y: 307)) && bottomRegion.contains(CGPoint(x: 204, y: 364)),
                "bottom buttons retain a continuous forgiving path back to the island")
         suite.expect(AppFeature.notch.settingsDestination.page == .notch, "hub routes to notch settings")
-        suite.expect(!FeatureVisibilitySupport.isPageVisible(.notch, isAvailable: { !FeatureVisibilitySupport.features(for: .notch).contains($0) }),
-               "notch settings disappear when uninstalled")
+        suite.expect(FeatureVisibilitySupport.isPageVisible(.notch, isAvailable: { _ in false }),
+               "Orbit controls are available without a second island")
 
         for language in AppLanguage.allCases {
             suite.expect(!FeatureStrings.notchEditor(language).closeOnPointerExit.isEmpty,
@@ -3876,15 +3868,9 @@ enum NotchTests {
                                                                   notched: [true], main: 0),
                    "no display without a notch is reached when none is connected: \(preference)")
         }
-        // Settings asks that rule with the displays connected now, and its
-        // button switches to every display (issue #1711).
-        let notchSettings = (try? String(contentsOfFile: "Sources/YQUtilities/UI/Settings/NotchSettings.swift",
-                                         encoding: .utf8)) ?? ""
         let notchServiceSource = (try? String(contentsOfFile: "Sources/YQUtilities/Services/Notch/NotchService.swift",
                                               encoding: .utf8)) ?? ""
-        suite.expect(notchSettings.contains("if enabled, !NotchService.reachesDisplayWithoutNotch(NotchDisplay(rawValue: display) ?? .automatic) {")
-                     && notchSettings.contains("Button(text.showOnAllDisplays) { display = NotchDisplay.all.rawValue }")
-                     && notchServiceSource.contains("NotchSupport.reachesDisplayWithoutNotch(preference: preference, builtIn: layout.builtIn,")
+        suite.expect(notchServiceSource.contains("NotchSupport.reachesDisplayWithoutNotch(preference: preference, builtIn: layout.builtIn,")
                      && notchServiceSource.contains("notched: layout.notched, main: layout.main, hasLid: hasLid)"),
                "the Displays without a notch card offers All displays only while the chosen display keeps the island off them")
         suite.expect(NotchSupport.shouldReplace(.volume, with: .brightness), "continuous controls can replace each other")

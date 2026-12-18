@@ -12,11 +12,11 @@ struct ColorSwatch: View {
     var size: CGFloat = 14
 
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+        Circle()
             .fill(Color(.sRGB, red: color.red, green: color.green, blue: color.blue, opacity: color.alpha))
             .overlay(
-                RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.5)
+                Circle()
+                    .strokeBorder(Color.primary.opacity(0.24), lineWidth: 1)
             )
             .frame(width: size, height: size)
             .accessibilityHidden(true)
