@@ -58,9 +58,18 @@ import SwiftUI
         return
       }
     #endif
+    let lock: LaunchLock?
+    if Bundle.main.object(forInfoDictionaryKey: "OrbitBuildChannel") as? String == "customer",
+      Bundle.main.bundleIdentifier == "com.yifan117.Orbit" {
+      let file = FileManager.default.temporaryDirectory.appendingPathComponent("com.yifan117.Orbit.launch")
+      guard let acquired = LaunchLock(file: file) else { return }
+      lock = acquired
+    } else {
+      lock = nil
+    }
     let delegate = OrbitDelegate()
     app.delegate = delegate
-    withExtendedLifetime(delegate) { app.run() }
+    withExtendedLifetime((delegate, lock)) { app.run() }
   }
 }
 

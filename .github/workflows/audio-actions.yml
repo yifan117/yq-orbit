@@ -9,6 +9,8 @@ on:
       - 'Utilities/Tools/audio*'
       - 'Utilities/build.sh'
       - 'Resources/Info.plist'
+      - 'Utilities/Resources/Info.plist'
+      - 'Scripts/verify-utilities-version.py'
       - 'Utilities/Sources/YQUtilities/Services/Audio/OrbitAudioControlTypes.swift'
       - 'Utilities/Sources/YQUtilities/Services/Audio/OrbitAudioEffects.swift'
       - 'Utilities/Tests/AudioActions/**'
@@ -22,6 +24,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Check release versions agree
+        run: python3 Scripts/verify-utilities-version.py Resources/Info.plist Utilities/Resources/Info.plist
       - name: Extract and verify audio actions with Xcode
         run: |
           xcodebuild -version
