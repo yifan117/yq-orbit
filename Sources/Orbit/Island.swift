@@ -364,7 +364,8 @@ struct IslandView: View {
 
 }
 
-private struct DisplaySwitch: ToggleStyle {
+private struct AwakeSwitch: ToggleStyle {
+  let name: String
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   func makeBody(configuration: Configuration) -> some View {
     Button {
@@ -384,7 +385,7 @@ private struct DisplaySwitch: ToggleStyle {
       }.frame(height: 23).contentShape(Rectangle())
     }.buttonStyle(.plain).orbitHover()
       .accessibilityRepresentation {
-        Toggle("Keep display on", isOn: configuration.$isOn).toggleStyle(.switch)
+        Toggle(name, isOn: configuration.$isOn).toggleStyle(.switch)
       }
   }
 }
@@ -446,7 +447,7 @@ struct AwakeView: View {
               HStack {
                 Text("Indefinitely").foregroundStyle(peach)
                 Spacer()
-                Text("Resumes on relaunch")
+                Text("Awake resumes on relaunch")
               }
             }
           }
@@ -479,19 +480,35 @@ struct AwakeView: View {
           }
         }
       }.font(.system(size: 12)).frame(height: 34)
+      AwakeOptions(state: state, lid: state.closedLid)
+    }.frame(maxWidth: 432)
+  }
+}
+
+private struct AwakeOptions: View {
+  @ObservedObject var state: OrbitState
+  @ObservedObject var lid: ClosedLid
+
+  var body: some View {
+    HStack(spacing: 20) {
       Toggle(
-        isOn: Binding(
-          get: { state.keepDisplayOn }, set: { state.setKeepDisplayOn($0) }
-        )
+        isOn: Binding(get: { state.keepDisplayOn }, set: { state.setKeepDisplayOn($0) })
       ) {
         Label("Keep display on", systemImage: "display")
-          .font(.system(size: 13, weight: .medium))
-      }.toggleStyle(DisplaySwitch())
+      }.toggleStyle(AwakeSwitch(name: "Keep display on"))
         .help("Turn off to let the display sleep while your Mac keeps working.")
         .accessibilityHint("Only affects the display during an Awake session.")
-      Text("Sleep, lid closure and shutdown end the session.")
-        .font(.system(size: 11.5)).foregroundStyle(secondaryInk)
-    }
+      Toggle(
+        isOn: Binding(get: { lid.selected }, set: { lid.set($0, session: state.awake) })
+      ) {
+        Label("With lid closed", systemImage: "laptopcomputer")
+      }.toggleStyle(AwakeSwitch(name: "Keep Mac awake with lid closed"))
+        .disabled(lid.status == .stopping || lid.status == .failed(.restoreFailed))
+        .help("Keep your Mac awake with the lid closed for this session only. Requires power. Keep the vents clear.")
+        .accessibilityHint(lid.hint)
+    }.font(.system(size: 13, weight: .medium))
+    Text(lid.hint).font(.system(size: 11.5)).foregroundStyle(secondaryInk)
+      .lineLimit(1).minimumScaleFactor(0.9)
   }
 }
 

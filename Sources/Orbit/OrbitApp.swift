@@ -25,6 +25,9 @@ import SwiftUI
   }
 
   @MainActor static func main() {
+    if CommandLine.arguments.dropFirst().first == LidWatch.argument {
+      LidWatch.main(CommandLine.arguments)
+    }
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     installEditMenu()
@@ -379,7 +382,7 @@ final class OrbitPanel: NSPanel {
     desktop.hide()
     suspended = true
     state.clipboard.setPaused(true)
-    if state.awake != nil { state.stopAwake() }
+    if state.awake != nil || state.closedLid.selected { state.stopAwake() }
     closePanels()
   }
 

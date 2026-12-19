@@ -283,6 +283,37 @@
       print("Rapid Spotify and Music transport clicks passed in both layouts.")
     }
 
+    private func exerciseAwakeSwitches() async {
+      // Verify the live switches while substituting a simulated lid controller.
+      let lid = state.closedLid
+      let original = lid.launch
+      defer { lid.launch = original }
+      var notify: ClosedLid.Notify?
+      lid.launch = { _, event in
+        notify = event
+        return {}
+      }
+      func click(_ x: CGFloat, _ y: CGFloat) async {
+        await clickPanel(notch, x: x, fromTop: state.barHeight + y)
+      }
+      precondition(state.tab == .awake && state.awake == nil && state.keepDisplayOn)
+      await click(366, 164)
+      precondition(lid.status == .selected && state.keepDisplayOn)
+      await click(171, 164)
+      precondition(lid.selected && !state.keepDisplayOn)
+      await click(347, 83)
+      precondition(lid.status == .starting && state.awake != nil)
+      notify?(.ready)
+      await click(288, 164)
+      precondition(lid.status == .stopping && state.awake != nil)
+      notify?(.finished(.stopped))
+      await click(171, 164)
+      precondition(!lid.selected && state.keepDisplayOn)
+      await click(347, 83)
+      precondition(state.awake == nil && lid.status == .off)
+      print("Independent display and simulated closed-lid switches passed.")
+    }
+
     private func exerciseFocusControls() async {
       func click(_ x: CGFloat, _ y: CGFloat) async {
         await clickPanel(notch, x: x, fromTop: state.barHeight + 51 + y)
@@ -474,6 +505,7 @@
       }
       await exerciseSharedControls()
       await exercisePlaybackClicks()
+      await exerciseAwakeSwitches()
       state.select(.tools, reduceMotion: true)
       await settle()
       precondition(

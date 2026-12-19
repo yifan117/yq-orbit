@@ -297,6 +297,7 @@ func timeString(_ seconds: Int) -> String {
       preferences.removeObject(forKey: Self.awakeKey)
       return
     }
+    closedLid.set(false, session: nil)
     choice = session.duration
     if case .minutes(let n) = choice {
       custom = ![15, 30, 60, 120].contains(n)
@@ -309,6 +310,7 @@ func timeString(_ seconds: Int) -> String {
   @Published var now = Date()
   let lease = SleepLease(.system)
   let displayLease = SleepLease(.display)
+  let closedLid = ClosedLid()
   let player = Player()
   private var clock: Timer?
 
@@ -335,6 +337,7 @@ func timeString(_ seconds: Int) -> String {
       preferences?.set(data, forKey: Self.awakeKey)
     }
     if keepDisplayOn { setKeepDisplayOn(true, at: now) }
+    if closedLid.selected { closedLid.set(true, session: session, at: date) }
     updateTimer()
   }
 
@@ -389,6 +392,7 @@ func timeString(_ seconds: Int) -> String {
   }
 
   private func releaseAwake() {
+    closedLid.set(false, session: awake)
     displayLease.stop()
     lease.stop()
     awake = nil

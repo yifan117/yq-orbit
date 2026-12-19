@@ -61,6 +61,8 @@ Open the **gear** beside the tabs to choose a highlight colour, resize the panel
 
 Focus and Break show presets and the duration slider together. Use the minus and plus buttons for one-minute adjustments. [Read the Beta 17 notes](docs/releases/beta-17.md).
 
+In **Awake**, turn on **With lid closed** for one session on a supported MacBook. Plug in first and wait for the support check to finish before closing the lid. Use a hard, well-ventilated surface and keep the Mac out of bags. Unplugging, high temperatures, stopping Awake or quitting Orbit turns the option off. Only the regular Awake session resumes on relaunch. macOS can still put the Mac to sleep.
+
 ## Checking for updates
 
 Click the Orbit icon to the left of the notch to open Orbit’s menu. Choose **Release log…** for the full version history. A peach dot on the icon means an update is ready to review. Expand the notch and the dot moves to the caret beside **Orbit**. Choose **Review** at the bottom of the panel or **Orbit → Check for Updates…** at any time.
