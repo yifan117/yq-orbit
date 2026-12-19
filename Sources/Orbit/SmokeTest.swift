@@ -1,5 +1,19 @@
 #if DEBUG
   import AppKit
+  import SwiftUI
+
+  private actor PlaybackProbe {
+    var commands: [PlaybackBridge.Request] = []
+
+    func handle(_ request: PlaybackBridge.Request) async -> PlaybackBridge.Result {
+      if request == .read {
+        try? await Task.sleep(for: .seconds(1))
+        return .unavailable
+      }
+      commands.append(request)
+      return .delivered
+    }
+  }
 
   extension OrbitDelegate {
     private func checkNotchDismissal() async {
@@ -212,7 +226,7 @@
 
     // Interactive desktop required. Do not touch a user's shortcut preferences.
     // Exercise the visible, default-size controls through AppKit hit testing.
-    private func clickPanel(_ window: NSWindow, x: CGFloat, fromTop: CGFloat) async {
+    private func clickPanel(_ window: NSWindow, x: CGFloat, fromTop: CGFloat, settle: Int = 140) async {
       func event(_ type: NSEvent.EventType) -> NSEvent {
         NSEvent.mouseEvent(with: type,
           location: NSPoint(x: x, y: window.frame.height - fromTop),
@@ -222,7 +236,51 @@
       }
       NSApp.postEvent(event(.leftMouseUp), atStart: true)
       NSApp.sendEvent(event(.leftMouseDown))
-      try? await Task.sleep(for: .milliseconds(140))
+      try? await Task.sleep(for: .milliseconds(settle))
+    }
+
+    // Hit the edges of the transport controls through AppKit. A slow metadata
+    // reply must not hold up a press, even on the first click in a new panel.
+    private func exercisePlaybackClicks() async {
+      let panel = OrbitPanel()
+      defer { panel.orderOut(nil) }
+      for source in MusicApp.allCases {
+        for big in [false, true] {
+          let log = PlaybackProbe()
+          let player = Player(isRunning: { _ in true }, run: { app, request in
+            precondition(source == app)
+            return await log.handle(request)
+          })
+          player.select(source)
+          player.preview(.init(connected: true, title: "Afterglow", artist: "Sunday Coast",
+            duration: 237, position: 84, playing: true, volume: big ? 65 : nil,
+            shuffling: big ? true : nil, repeating: big ? false : nil))
+          let layout = ControlLayout(width: big ? 522 : 366, height: big ? 263 : 138)
+          let host = NSHostingView(rootView: Group {
+            if big {
+              ExpandedMusic(state: state, player: player, layout: layout)
+            } else {
+              MusicView(player: player, state: state)
+            }
+          }.buttonStyle(.plain).frame(width: layout.width, height: layout.height))
+          panel.contentView = host
+          panel.setContentSize(host.fittingSize)
+          panel.orderFrontRegardless()
+          try? await Task.sleep(for: .milliseconds(200))
+          let y: CGFloat = big ? 179 : 85
+          let xs: [CGFloat] = big ? [287, 382, 451, 362] : [95, 171, 227, 151]
+          for x in xs {
+            await clickPanel(panel, x: x, fromTop: y, settle: 45)
+          }
+          let commands = await log.commands
+          precondition(commands == [.previous, .playPause, .next, .playPause],
+            "Missed transport press: \(source) expanded=\(big) got \(commands)")
+          precondition(player.playback.playing)
+          panel.contentView = nil
+          player.shutdown()
+        }
+      }
+      print("Rapid Spotify and Music transport clicks passed in both layouts.")
     }
 
     private func exerciseFocusControls() async {
@@ -415,6 +473,7 @@
         checkAttachment()
       }
       await exerciseSharedControls()
+      await exercisePlaybackClicks()
       state.select(.tools, reduceMotion: true)
       await settle()
       precondition(

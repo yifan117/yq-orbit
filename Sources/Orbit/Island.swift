@@ -656,13 +656,13 @@ struct MusicView: View {
                 peach.opacity(0.13), in: RoundedRectangle(cornerRadius: 13))
           }
           VStack(alignment: .leading, spacing: 3) {
-            Text(player.playback.title).font(.system(size: 17, weight: .semibold)).lineLimit(1)
+            Text(player.playback.displayTitle).font(.system(size: 17, weight: .semibold)).lineLimit(1)
             Text(player.playback.artist).foregroundStyle(secondaryInk).lineLimit(1)
             HStack(spacing: 24) {
               control(.previous, "backward.fill")
               control(.toggle, player.playback.playing ? "pause.fill" : "play.fill")
               control(.next, "forward.fill")
-            }.font(.system(size: 18)).padding(.top, 6)
+            }.font(.system(size: 18)).padding(.top, 6).disabled(!player.playback.message.isEmpty)
           }
           Spacer()
         }
@@ -676,7 +676,7 @@ struct MusicView: View {
               player.seek(target)
               seeking = nil
             }
-          }.tint(peach)
+          }.tint(peach).disabled(!player.playback.message.isEmpty)
           Text(timeString(Int(player.playback.duration)))
         }.font(.system(size: 11)).monospacedDigit()
       } else {
@@ -703,6 +703,7 @@ struct MusicView: View {
       player.send(command)
     } label: {
       Image(systemName: image).frame(width: 30, height: 25)
-    }.orbitHover().accessibilityLabel(command.rawValue)
+    }.buttonStyle(PlaybackButton())
+      .accessibilityLabel(command == .toggle ? (player.playback.playing ? "Pause music" : "Play music") : command.rawValue)
   }
 }
