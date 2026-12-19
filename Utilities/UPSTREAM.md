@@ -21,3 +21,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 **18 December 2026** · YQ Software Solutions replaced the app icon, menu bar template, onboarding and settings artwork with Orbit’s square O and notch. The menu bar icons are rendered at standard and Retina sizes from the same master.
 
 **19 December 2026 · YQ Software Solutions.** Updated the About tours, icon loading, localised tool search hints and bundled release information.
+
+**20 December 2026 · YQ Software Solutions.** Reimplemented link filtering,
+clipboard expiry decisions, text line movement and mounted-image install
+checks in OrbitCore. Updated the build and test generator to use these files.
+The existing service integrations, other components and their notices remain.

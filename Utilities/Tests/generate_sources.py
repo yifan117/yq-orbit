@@ -2009,7 +2009,7 @@ def main():
               "struct MarkdownPreview:", "final class TaskBoxAttachment:", "final class TaskPreviewTextView:"])
           + "}\n"
           + declaration("Sources/YQUtilities/UI/Notch/NotchCalendarView.swift", "extension NotchCalendarColor {")
-          + declaration("Sources/YQUtilities/UI/PlainTextLineMover.swift", "enum PlainTextLineMover")
+          + declaration("Sources/YQUtilities/OrbitCore/SelectionRotation.swift", "enum PlainTextLineMover")
           + "extension NotchCompactTests.ScratchpadService {\n"
           + declaration(scratchpad_service, "    func clear(")
           + declaration(scratchpad_service, "    func toggleTask(")

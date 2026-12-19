@@ -465,7 +465,7 @@ if (( TEST )); then
         Sources/YQUtilities/Core/ReleaseDigest.swift
         Sources/YQUtilities/Core/ReleaseChangeAliases.swift
         Sources/YQUtilities/Core/WhatsNewStrings.swift
-        Sources/YQUtilities/Core/URLCleaning.swift
+        Sources/YQUtilities/OrbitCore/LinkFilter.swift
         Sources/YQUtilities/Services/URLCleanerLinkMetadata.swift
         Sources/YQUtilities/Services/GeneralPasteboardAccess.swift
         Sources/YQUtilities/Services/Clipboard/ClipboardHistoryWrite.swift
@@ -491,12 +491,12 @@ if (( TEST )); then
         Sources/YQUtilities/Services/AppUpdates/AppUpdateFeedSupport.swift
         Sources/YQUtilities/Core/AppUpdateStrings.swift
         Sources/YQUtilities/Core/DiskImageInstallerStrings.swift
-        Sources/YQUtilities/Services/DiskImageInstaller/DiskImageInstallerSupport.swift
+        Sources/YQUtilities/OrbitCore/VolumeInstallPolicy.swift
         Sources/YQUtilities/UI/NonModalAlert.swift
         Sources/YQUtilities/Services/Clipboard/ClipboardHistorySupport.swift
         Sources/YQUtilities/Services/ThumbnailCache.swift
         Sources/YQUtilities/Core/ColorValue.swift
-        Sources/YQUtilities/Services/Clipboard/ClipboardAutoClearSupport.swift
+        Sources/YQUtilities/OrbitCore/ClipboardExpiry.swift
         Sources/YQUtilities/Services/AutoQuit/AutoQuitSupport.swift
         Sources/YQUtilities/Core/AutoQuitDockAppsStrings.swift
         Sources/YQUtilities/Services/Shelf/ShelfSupport.swift
