@@ -51,6 +51,26 @@ struct TokenMix {
   }
 }
 
+enum CodexMix: String {
+  case assumed, local
+
+  static let assumption = TokenMix(input: 9, cached: 90, output: 1)
+
+  func usdPerMillion(_ rate: TokenRate, sample: TokenMix) -> Double {
+    let mix = self == .local && sample.total > 0 ? sample : Self.assumption
+    return rate.cost(mix) * 1_000_000 / mix.total
+  }
+
+  // Local dates have their own input/cache/output counts. Only the assumed
+  // scenario replaces them with the same proportions for every day.
+  func cost(_ counts: TokenMix, rate: TokenRate) -> Double {
+    switch self {
+    case .local: return rate.cost(counts)
+    case .assumed: return counts.total / 1_000_000 * usdPerMillion(rate, sample: counts)
+    }
+  }
+}
+
 struct TokenHistory {
   var codex = TokenMix()
   var claude = TokenMix()
@@ -60,24 +80,21 @@ struct TokenHistory {
   var codexDays = [Date: TokenMix]()
   var claudeDays = [Date: TokenMix]()
 
-  func blendedUSD(_ rate: TokenRate) -> Double {
-    let sample = codex.total > 0 ? codex : TokenMix(input: 9, cached: 90, output: 1)
-    return rate.cost(sample) * 1_000_000 / sample.total
-  }
-
-  // Apply the observed mix to the account count. Never add overlapping local
-  // and account counts. If disconnected, use the local sample on its own.
-  func estimate(lifetime: Int?, openAI: TokenRate, anthropic: TokenRate) -> Estimate {
+  // Keep the token source independent of the pricing assumption.
+  func estimate(lifetime: Int?, openAI: TokenRate, anthropic: TokenRate,
+                mix: CodexMix = .local) -> Estimate {
     let account = lifetime.flatMap { $0 >= 0 ? Double($0) : nil }
     let tokens = account ?? (codex.total > 0 ? codex.total : nil)
-    let blended = blendedUSD(openAI)
+    let basis: CodexMix = codex.total > 0 ? mix : .assumed
+    let blended = basis.usdPerMillion(openAI, sample: codex)
     let value = tokens.map { $0 / 1_000_000 * blended }
     let claudeValue = messages > 0 ? anthropic.cost(claude) : nil
-    return Estimate(codexCount: tokens, account: account != nil, usdPerMillion: blended,
+    return Estimate(mix: basis, codexCount: tokens, account: account != nil, usdPerMillion: blended,
                     codex: value, claude: claudeValue)
   }
 
   struct Estimate {
+    let mix: CodexMix
     let codexCount: Double?
     let account: Bool
     let usdPerMillion: Double

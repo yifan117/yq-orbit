@@ -15,7 +15,7 @@ struct DailyUsageSeries {
 
   init(now: Date, calendar: Calendar, length: Int, page: Int, history: TokenHistory?,
        days: [CodexActivity.Day], openAI: TokenRate, anthropic: TokenRate, blended: Double,
-       provider: UsageProvider = .combined) {
+       provider: UsageProvider = .combined, mix: CodexMix = .local) {
     let today = calendar.startOfDay(for: now)
     let count = max(1, min(length, 90))
     let offset = count * min(10_000, max(0, page))
@@ -25,7 +25,7 @@ struct DailyUsageSeries {
     if let history {
       for date in Set(history.codexDays.keys).union(history.claudeDays.keys) {
         readings[date] = .init(codex: history.codexDays[date], claude: history.claudeDays[date],
-                               openAI: openAI, anthropic: anthropic)
+                               openAI: openAI, anthropic: anthropic, mix: mix)
       }
     } else {
       // The provider supplies dates, not UTC instants. Preserve the date label.
@@ -56,6 +56,7 @@ struct DailyUsageChart: View {
   let blended: Double
   let exchange: UsageExchange
   let currency: String
+  let mix: CodexMix
   let provider: UsageProvider
 
   @State private var length = 14
@@ -70,7 +71,7 @@ struct DailyUsageChart: View {
 
   var body: some View {
     let series = DailyUsageSeries(now: now, calendar: calendar, length: length, page: page,
-      history: history, days: days, openAI: openAI, anthropic: anthropic, blended: blended, provider: provider)
+      history: history, days: days, openAI: openAI, anthropic: anthropic, blended: blended, provider: provider, mix: mix)
     let points = series.points
     let latest = points.last { $0.reading != nil }
     let active = points.first { $0.date == (pinned ?? hover) } ?? latest ?? points.last

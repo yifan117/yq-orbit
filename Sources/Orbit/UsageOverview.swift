@@ -16,6 +16,7 @@ struct UsageOverview: View {
   @State private var showRates = false
   @State private var selectedProvider = UsageProvider.combined
   @State private var useAccountDays = false
+  @AppStorage("usage.codexMix") private var preferredMix = CodexMix.local
   @AppStorage("usage.displayCurrency") private var currency = "AUD"
   @AppStorage("usage.exchangeRates") private var savedRates = Data()
   @State private var refreshingRates = false
@@ -148,7 +149,7 @@ struct UsageOverview: View {
   private var estimatePanel: some View {
     let history = value.history ?? TokenHistory()
     let estimate = history.estimate(lifetime: monitor.report?.activity?.summary.lifetimeTokens,
-                                    openAI: value.openAI, anthropic: value.anthropic)
+                                    openAI: value.openAI, anthropic: value.anthropic, mix: preferredMix)
     let days = monitor.report?.activity?.days ?? []
     let local = value.history.map { !$0.codexDays.isEmpty || !$0.claudeDays.isEmpty } ?? false
     let fromMac = local && (!useAccountDays || days.isEmpty)
@@ -167,6 +168,7 @@ struct UsageOverview: View {
             rates(history, estimate).frame(width: 394).padding(16).preferredColorScheme(.dark)
           }
       }
+      codexPricing(history)
       if fromMac {
         Picker("Usage provider", selection: $selectedProvider) {
           ForEach(UsageProvider.allCases, id: \.self) { source in
@@ -179,7 +181,7 @@ struct UsageOverview: View {
         ForEach(UsagePeriod.allCases, id: \.self) { period in
           let reading = period.reading(at: now, calendar: calendar, history: fromMac ? history : nil,
                                        days: days, openAI: value.openAI, anthropic: value.anthropic,
-                                       blended: estimate.usdPerMillion, provider: provider)
+                                       blended: estimate.usdPerMillion, provider: provider, mix: estimate.mix)
           VStack(alignment: .leading, spacing: 5) {
             Text(period.rawValue).fontWeight(.medium)
             Text(reading.map { money($0.usd) } ?? "—")
@@ -206,21 +208,11 @@ struct UsageOverview: View {
             .foregroundStyle(peach)
         }
       }.foregroundStyle(secondaryInk).font(.caption)
-      if !value.includeLocal {
-        Button("Use local history for live periods & Claude Code →") {
-          useAccountDays = false
-          value.includeLocal = true
-        }.foregroundStyle(peach)
-        Text("Reads Codex and Claude Code logs across accounts on this Mac. Data stays local.")
-          .foregroundStyle(secondaryInk).font(.caption)
-      } else if value.history == nil {
-        HStack { ProgressView().controlSize(.mini); Text("Reading local history…") }
-      }
       if fromMac || !days.isEmpty {
         Divider()
         DailyUsageChart(now: now, calendar: calendar, history: fromMac ? history : nil, days: days,
                         openAI: value.openAI, anthropic: value.anthropic, blended: estimate.usdPerMillion,
-                        exchange: exchange, currency: currency, provider: provider)
+                        exchange: exchange, currency: currency, mix: estimate.mix, provider: provider)
           .id(fromMac)
       }
       if let sum = estimate.sum {
@@ -239,7 +231,7 @@ struct UsageOverview: View {
           Text("Claude excluded · No local token records found.").foregroundStyle(secondaryInk)
         }
         if history.incomplete { Text("Some records were skipped. Local figures are partial.").foregroundStyle(peach) }
-        let basis = history.sessions == 0 ? "assumed mix" : "local mix"
+        let basis = estimate.mix == .assumed ? "assumed mix" : "local mix"
         Text("\(currency) API estimate only. " + (estimate.codex != nil
           ? "\(value.openAI.rawValue) ≈ \(exchange.money(estimate.usdPerMillion, currency: currency, precision: 3))/1M (\(basis)). " : "")
           + "Actual charges vary.")
@@ -247,6 +239,42 @@ struct UsageOverview: View {
       }
     }.font(.system(size: 12)).monospacedDigit().padding(10)
       .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
+  }
+
+  private func codexPricing(_ history: TokenHistory) -> some View {
+    let sample = history.codex
+    func price(_ mix: CodexMix) -> String {
+      exchange.money(mix.usdPerMillion(value.openAI, sample: sample), currency: currency, precision: 3)
+    }
+    return VStack(alignment: .leading, spacing: 5) {
+      HStack(spacing: 10) {
+        Text("Codex per 1M tokens").fontWeight(.medium)
+        if sample.total > 0 {
+          Picker("Codex token mix", selection: $preferredMix) {
+            Text("Assumed · " + price(.assumed)).tag(CodexMix.assumed)
+            Text("Local mix · " + price(.local)).tag(CodexMix.local)
+          }.labelsHidden().pickerStyle(.segmented).controlSize(.small)
+        } else {
+          Text("Assumed · " + price(.assumed)).foregroundStyle(peach)
+        }
+      }
+      if sample.total > 0 {
+        let cached = (sample.cached / sample.total).formatted(.percent.precision(.fractionLength(1)))
+        Text("Cached input costs less than fresh input or output. Orbit assumes 90% cached. This Mac recorded \(cached). Switching changes only the Codex estimate.")
+          .foregroundStyle(secondaryInk).font(.caption).fixedSize(horizontal: false, vertical: true)
+      } else if !value.includeLocal {
+        Button("Use local history for live periods & Claude Code →") {
+          useAccountDays = false
+          value.includeLocal = true
+        }.foregroundStyle(peach)
+        Text("Compare mixes using Codex and Claude Code logs across accounts on this Mac. Data stays local.")
+          .foregroundStyle(secondaryInk).font(.caption).fixedSize(horizontal: false, vertical: true)
+      } else if value.history == nil {
+        HStack { ProgressView().controlSize(.mini); Text("Reading local history…") }
+      } else {
+        Text("No local Codex counts yet. Using the assumed mix.").foregroundStyle(secondaryInk).font(.caption)
+      }
+    }
   }
 
   private func amount(_ label: String, _ count: Double, _ cost: Double) -> some View {
@@ -296,13 +324,15 @@ struct UsageOverview: View {
       }
       Text("This Mac uses timestamped local counts. The Codex report uses the daily totals supplied by the account and can lag. Periods overlap.")
       ratePicker("Codex", $value.openAI, [.astra, .sol], "https://developers.openai.com/api/docs/pricing/")
-      if history.sessions > 0 {
+      if estimate.mix == .local {
         let mix = history.codex
         Text("Mix from \(history.sessions) local sessions · \(share(mix.input, mix)) fresh, \(share(mix.cached, mix)) cached, \(share(mix.output, mix)) output.")
       } else {
-        Text("Fallback assumption · 9% fresh input, 90% cached and 1% output. Only Codex is included until Claude records are available.")
+        Text("Assumed mix · 9% fresh input, 90% cached and 1% output for all Codex estimates.")
       }
-      Text("Short-context rates. Account totals use this mix. Cache writes count as fresh input. Output includes reasoning.")
+      Text(estimate.mix == .local
+        ? "Account totals use the overall local mix. Local dates use their recorded counts. Output includes reasoning."
+        : "The mix changes the estimated value only. Recorded token counts and plan limits stay the same.")
       Divider()
       ratePicker("Claude", $value.anthropic, [.sonnet, .opus], "https://platform.claude.com/docs/en/about-claude/pricing")
       Text("Claude uses recorded counts from \(history.messages) local messages, including 5-minute cache writes. Chat history on the web and manual imports are excluded.")
