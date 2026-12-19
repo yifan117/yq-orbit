@@ -82,6 +82,35 @@ struct DailyUsageChartTests {
     }
   }
 
+  @Test func codexMixAppliesToDailyAndPeriodValuesForEitherSource() throws {
+    let today = calendar.startOfDay(for: now)
+    let yesterday = try #require(calendar.date(byAdding: .day, value: -1, to: today))
+    var history = TokenHistory(codex: TokenMix(input: 1_000_000, cached: 1_000_000), sessions: 2)
+    history.codexDays[today] = TokenMix(cached: 1_000_000)
+    history.codexDays[yesterday] = TokenMix(input: 1_000_000)
+    history.claudeDays[today] = TokenMix(output: 1_000_000)
+    let days = [CodexActivity.Day(startDate: "2026-12-18", tokens: 3_000_000)]
+    for mix in [CodexMix.local, .assumed] {
+      let rate = history.estimate(lifetime: 3_000_000, openAI: .astra, anthropic: .sonnet, mix: mix).usdPerMillion
+      for source: TokenHistory? in [history, nil] {
+        let chart = DailyUsageSeries(now: now, calendar: calendar, length: 7, page: 0, history: source,
+                                     days: days, openAI: .astra, anthropic: .sonnet, blended: rate, mix: mix)
+        let day = try #require(chart.points.last?.reading)
+        let card = try #require(UsagePeriod.today.reading(at: now, calendar: calendar, history: source,
+          days: days, openAI: .astra, anthropic: .sonnet, blended: rate, mix: mix))
+        #expect(day.tokens == card.tokens && day.usd == card.usd)
+        if source == nil {
+          #expect(day.tokens == 3_000_000)
+          #expect(abs(day.usd - (mix == .local ? 12.60 : 4.44)) < 0.000001)
+        } else {
+          #expect(day.tokens == 2_000_000)
+          #expect(abs(day.usd - (mix == .local ? 10.40 : 11.48)) < 0.000001)
+          #expect(chart.points.last?.breakdown?.claude?.usd == 10)
+        }
+      }
+    }
+  }
+
   @Test func providerGapsAndExplicitZerosRemainDistinct() throws {
     let days = [CodexActivity.Day(startDate: "2026-12-17", tokens: 3_000_000),
                 CodexActivity.Day(startDate: "2026-12-15", tokens: 0),

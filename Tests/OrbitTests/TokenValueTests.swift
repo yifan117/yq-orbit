@@ -22,6 +22,26 @@ struct TokenValueTests {
                                   reasoningOutputTokens: 0, totalTokens: 21)) == nil)
   }
 
+  @Test func changingMixRepricesCodexWithoutChangingCountsOrClaude() throws {
+    let history = TokenHistory(codex: TokenMix(cached: 1_000_000), claude: TokenMix(output: 1_000_000),
+                               sessions: 1, messages: 1)
+    for lifetime: Int? in [nil, 3_000_000] {
+      let local = history.estimate(lifetime: lifetime, openAI: .astra, anthropic: .sonnet, mix: .local)
+      let assumed = history.estimate(lifetime: lifetime, openAI: .astra, anthropic: .sonnet, mix: .assumed)
+      #expect(local.mix == .local && assumed.mix == .assumed)
+      #expect(local.codexCount == assumed.codexCount)
+      #expect(local.claude == 10 && assumed.claude == local.claude)
+      let millions = lifetime == nil ? 1.0 : 3.0
+      let localValue = try #require(local.sum)
+      let assumedValue = try #require(assumed.sum)
+      #expect(abs(localValue - (10 + 0.40 * millions)) < 0.000001)
+      #expect(abs(assumedValue - (10 + 1.48 * millions)) < 0.000001)
+    }
+    let empty = TokenHistory().estimate(lifetime: 1_000_000, openAI: .sol, anthropic: .opus, mix: .local)
+    #expect(empty.mix == .assumed)
+    #expect(abs(empty.usdPerMillion - 0.37) < 0.000001)
+  }
+
   @Test func unknownIsDifferentFromZero() {
     let history = TokenHistory()
     #expect(history.estimate(lifetime: nil, openAI: .astra, anthropic: .sonnet).sum == nil)

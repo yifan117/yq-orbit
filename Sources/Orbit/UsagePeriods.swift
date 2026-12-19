@@ -9,8 +9,8 @@ struct UsageBreakdown {
   let chatGPT: UsagePeriod.Reading?
   let claude: UsagePeriod.Reading?
 
-  init(codex: TokenMix?, claude: TokenMix?, openAI: TokenRate, anthropic: TokenRate) {
-    chatGPT = codex.map { .init(tokens: $0.total, usd: openAI.cost($0)) }
+  init(codex: TokenMix?, claude: TokenMix?, openAI: TokenRate, anthropic: TokenRate, mix: CodexMix) {
+    chatGPT = codex.map { .init(tokens: $0.total, usd: mix.cost($0, rate: openAI)) }
     self.claude = claude.map { .init(tokens: $0.total, usd: anthropic.cost($0)) }
   }
 
@@ -56,7 +56,7 @@ enum UsagePeriod: String, CaseIterable {
 
   func reading(at now: Date, calendar: Calendar, history: TokenHistory?, days: [CodexActivity.Day],
                openAI: TokenRate, anthropic: TokenRate, blended: Double? = nil,
-               provider: UsageProvider = .combined) -> Reading? {
+               provider: UsageProvider = .combined, mix: CodexMix = .local) -> Reading? {
     let beginning = start(at: now, in: calendar)
     if let history, !history.codexDays.isEmpty || !history.claudeDays.isEmpty {
       func sum(_ daily: [Date: TokenMix]) -> TokenMix? {
@@ -69,7 +69,7 @@ enum UsagePeriod: String, CaseIterable {
         return found ? total : nil
       }
       let values = UsageBreakdown(codex: sum(history.codexDays), claude: sum(history.claudeDays),
-                                  openAI: openAI, anthropic: anthropic)
+                                  openAI: openAI, anthropic: anthropic, mix: mix)
       return values[provider]
     }
     // Account buckets have date labels only. Never combine them with local
@@ -82,7 +82,7 @@ enum UsagePeriod: String, CaseIterable {
     let rows = days.filter { $0.startDate >= first && $0.startDate <= last && $0.tokens >= 0 }
     guard !rows.isEmpty else { return nil }
     let count = rows.reduce(0.0) { $0 + Double($1.tokens) }
-    let value = blended ?? (history ?? TokenHistory()).blendedUSD(openAI)
+    let value = blended ?? mix.usdPerMillion(openAI, sample: history?.codex ?? TokenMix())
     return UsageBreakdown(accountTokens: count, blended: value)[provider]
   }
 }
