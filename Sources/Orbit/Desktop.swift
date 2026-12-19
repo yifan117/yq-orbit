@@ -274,7 +274,9 @@ struct TileView: View {
     app.notch.orderFrontRegardless()
     app.notch.makeKey()
     guard tool == nil else { return }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+    // Mount the search field before requesting focus, including on a cold open.
+    app.notch.contentView?.layoutSubtreeIfNeeded()
+    DispatchQueue.main.async { [weak self] in
       guard let self, self.state.expanded, self.state.tab == .tools, self.state.tool == nil else { return }
       NotificationCenter.default.post(name: .orbitSearch, object: nil)
     }
@@ -332,14 +334,13 @@ struct TileView: View {
   }
   func updateMask() {
     guard state.maskNotch, let screen = app.screen else {
-      mask.orderOut(nil)
+      if mask.isVisible { mask.orderOut(nil) }
       return
     }
     let h = max(NSStatusBar.system.thickness, screen.safeAreaInsets.top)
-    mask.setFrame(
-      NSRect(x: screen.frame.minX, y: screen.frame.maxY - h, width: screen.frame.width, height: h),
-      display: true)
-    mask.orderFrontRegardless()
+    let frame = NSRect(x: screen.frame.minX, y: screen.frame.maxY - h, width: screen.frame.width, height: h)
+    if mask.frame != frame { mask.setFrame(frame, display: true) }
+    if !mask.isVisible { mask.orderFrontRegardless() }
   }
   func hide() {
     closeDetached()

@@ -31,7 +31,8 @@ struct Chip: ButtonStyle {
       .frame(maxWidth: .infinity, minHeight: 30)
       .foregroundStyle(selected ? peach : .white.opacity(0.86))
       .background(
-        selected ? peach.opacity(0.18) : Color.white.opacity(configuration.isPressed ? 0.23 : 0.09),
+        selected ? peach.opacity(configuration.isPressed ? 0.34 : 0.18)
+          : Color.white.opacity(configuration.isPressed ? 0.23 : 0.09),
         in: RoundedRectangle(cornerRadius: 9)
       )
       .contentShape(Rectangle()).orbitHover()
@@ -104,7 +105,6 @@ struct IslandView: View {
   var editShortcuts: () -> Void = {}
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var revealed = false
-  @Namespace private var selection
 
   private var preview: Bool { state.hovering && !state.expanded }
   private var hoverScale: CGFloat { preview && !reduceMotion ? 1.12 : 1 }
@@ -114,7 +114,7 @@ struct IslandView: View {
     let motion: Animation? =
       reduceMotion
       ? nil
-      : (open ? .timingCurve(0.18, 0.86, 0.25, 1, duration: 0.24) : .easeInOut(duration: 0.17))
+      : (open ? .timingCurve(0.18, 0.86, 0.25, 1, duration: 0.16) : .easeInOut(duration: 0.11))
     withAnimation(motion, completionCriteria: .removed) {
       revealed = open
     } completion: {
@@ -152,7 +152,7 @@ struct IslandView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .offset(x: selected ? 0 : -state.tabSlide)
             .opacity(selected ? 1 : 0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.11), value: selected)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.075), value: selected)
             .allowsHitTesting(selected)
             .accessibilityHidden(!selected)
             .transition(
@@ -160,7 +160,7 @@ struct IslandView: View {
                 ? .identity
                 : .asymmetric(
                   insertion: .offset(x: state.tabSlide).combined(with: .opacity)
-                    .animation(.easeOut(duration: 0.14).delay(0.05)),
+                    .animation(.easeOut(duration: 0.11)),
                   removal: .identity))
         }
       }
@@ -289,11 +289,17 @@ struct IslandView: View {
         reduceMotion || state.panelMounted ? nil : .easeOut(duration: 0.13), value: preview
       )
       .background(Color.black, in: CameraCap(expanded: state.panelMounted))
+      .accessibilityHidden(!state.expanded)
       .overlay {
-        if !state.panelMounted {
-          Color.clear.contentShape(Rectangle()).onTapGesture {
-            if !state.panelMounted { toggle() }
-          }
+        // The panel stays mounted for the closing animation. Allow a second
+        // click to reverse it immediately, including over the outgoing menu.
+        if !state.expanded {
+          Button {
+            if !state.expanded { toggle() }
+          } label: {
+            Color.clear.contentShape(Rectangle())
+          }.buttonStyle(.plain)
+            .accessibilityLabel(state.updateAvailable ? "Open Orbit, update available" : "Open Orbit")
         }
       }
   }
@@ -308,13 +314,12 @@ struct IslandView: View {
           if state.updateAvailable { updateStrip }
         }.padding(.horizontal, 19).padding(.top, 9).padding(.bottom, 17)
           .frame(width: state.bodyWidth, height: state.contentHeight)
-          .offset(y: revealed ? 0 : -16)
           .opacity(revealed ? 1 : 0)
           .animation(
             reduceMotion
               ? nil
               : (revealed
-                ? .easeOut(duration: 0.15).delay(0.07) : .easeIn(duration: 0.09)), value: revealed
+                ? .easeOut(duration: 0.11) : .easeIn(duration: 0.075)), value: revealed
           )
           .background(Color.black)
           .mask(alignment: .top) {
@@ -331,7 +336,9 @@ struct IslandView: View {
           .allowsHitTesting(state.expanded)
           .accessibilityHidden(!state.expanded)
           .onAppear { present(state.expanded) }
-          .onChange(of: state.expanded) { _, open in present(open) }
+          // An open and close can coalesce to the same Boolean in one frame.
+          // Always finish the latest collapse so no invisible window traps clicks.
+          .onChange(of: state.presentationID) { _, _ in present(state.expanded) }
       }
     }
     .foregroundStyle(.white).buttonStyle(.plain).preferredColorScheme(.dark)

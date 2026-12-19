@@ -81,9 +81,22 @@ enum Tab: String, CaseIterable {
   case audio = "Audio"
   var position: Int { Self.allCases.firstIndex(of: self) ?? 0 }
 
+  private var minimumSize: CGSize {
+    switch self {
+    case .tools: return CGSize(width: 540, height: 376)
+    case .audio: return CGSize(width: 480, height: 340)
+    default: return CGSize(width: 404, height: 215)
+    }
+  }
+
+  func bodySize(requested: CGSize) -> CGSize {
+    CGSize(width: max(requested.width, minimumSize.width),
+           height: max(requested.height, minimumSize.height))
+  }
+
   func slideOffset(from old: Tab) -> CGFloat {
     guard self != old else { return 0 }
-    return position > old.position ? 46 : -46
+    return position > old.position ? 12 : -12
   }
 
   var symbol: String {
@@ -127,7 +140,7 @@ func timeString(_ seconds: Int) -> String {
     willSet {
       let order = pinnedActions.filter { $0.tool == nil }.map(\.tab)
       if let previous = order.firstIndex(of: tab), let next = order.firstIndex(of: newValue), previous != next {
-        tabSlide = next > previous ? 46 : -46
+        tabSlide = next > previous ? 12 : -12
       } else {
         tabSlide = newValue.slideOffset(from: tab)
       }
@@ -138,8 +151,15 @@ func timeString(_ seconds: Int) -> String {
     guard destination != tab else { return }
     switchID &+= 1
     let id = switchID
-    departingTab = reduceMotion ? nil : tab
-    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.19), completionCriteria: .removed) {
+    // AppKit resizes the window immediately. Animating between different page
+    // sizes would temporarily move hit targets and lay out the old page at the new size.
+    guard !reduceMotion, expanded, bodySize == destination.bodySize(requested: requestedSize) else {
+      if departingTab != nil { departingTab = nil }
+      tab = destination
+      return
+    }
+    departingTab = tab
+    withAnimation(.easeOut(duration: 0.11), completionCriteria: .removed) {
       tab = destination
     } completion: {
       if self.switchID == id { self.departingTab = nil }
@@ -215,8 +235,12 @@ func timeString(_ seconds: Int) -> String {
   @Published var width: CGFloat = 404
   @Published var height: CGFloat = 215
   @Published var panelLimit = CGSize(width: 760, height: 540)
-  var bodyWidth: CGFloat { max(tab == .tools ? 540 : (tab == .audio ? 480 : 404), min(width, panelLimit.width)) }
-  var bodyHeight: CGFloat { max(tab == .tools ? 376 : (tab == .audio ? 340 : 215), min(height, panelLimit.height)) }
+  private var requestedSize: CGSize {
+    CGSize(width: min(width, panelLimit.width), height: min(height, panelLimit.height))
+  }
+  private var bodySize: CGSize { tab.bodySize(requested: requestedSize) }
+  var bodyWidth: CGFloat { bodySize.width }
+  var bodyHeight: CGFloat { bodySize.height }
   @Published var updateAvailable = false
   var contentHeight: CGFloat { bodyHeight + (updateAvailable ? NotchGeometry.updateRow : 0) }
   var panelScale: CGFloat { min(1, panelLimit.width / bodyWidth, panelLimit.height / contentHeight) }

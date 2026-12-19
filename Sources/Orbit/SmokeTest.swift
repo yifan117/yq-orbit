@@ -459,6 +459,7 @@
       state.openTools(nil)
       await settle()
       precondition(state.expanded && state.tab == .tools && state.tool == nil)
+      precondition(notch.firstResponder is NSTextView, "Search field missed palette focus")
       print("Tools pages, symbols, layout, popover and palette passed")
       state.select(.shelf, reduceMotion: true)
       precondition(state.tab == .shelf && state.departingTab == nil)
@@ -472,6 +473,17 @@
       await settle()
       precondition(!state.panelMounted && notch.frame.height == state.barHeight)
       checkAttachment()
+      toggleIsland()
+      await settle()
+      toggleIsland()
+      try? await Task.sleep(for: .milliseconds(40))
+      // The pending completion is stale even though SwiftUI observes no
+      // net change in expanded after these two events.
+      toggleIsland()
+      closePanels()
+      await settle()
+      precondition(!state.panelMounted && notch.frame.height == state.barHeight,
+                   "Interrupted close left an invisible panel")
       await checkNotchDismissal()
       await checkDrawer()
       state.choice = .indefinite
