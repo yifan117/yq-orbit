@@ -1,5 +1,11 @@
 # Orbit Utilities
 
+## [0.2.11-beta.21] - 2026-12-19
+
+### Added
+
+- In Orbit, open AI usage → Overview to compare Codex estimates using assumed or locally recorded token proportions.
+
 ## [0.2.10-beta.20.3] - 2026-12-19
 
 ### Fixed
