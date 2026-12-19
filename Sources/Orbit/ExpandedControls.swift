@@ -177,9 +177,19 @@ private struct TrackText: View {
   let size: CGFloat
   var body: some View {
     VStack(alignment: .leading, spacing: 3) {
-      Text(track.title).font(.system(size: size, weight: .semibold))
+      Text(track.displayTitle).font(.system(size: size, weight: .semibold))
       Text(track.artist).font(.system(size: max(12, size * 0.62))).foregroundStyle(secondaryInk)
-    }.lineLimit(1).help(track.title + " · " + track.artist)
+    }.lineLimit(1).help(track.displayTitle + " · " + track.artist)
+  }
+}
+
+// Make the entire visible control respond, including space around the glyph.
+// Press feedback is local and immediate even when the player is busy.
+struct PlaybackButton: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label.contentShape(Rectangle())
+      .opacity(configuration.isPressed ? 0.55 : 1)
+      .orbitHover()
   }
 }
 
@@ -217,7 +227,7 @@ private struct Transport: View {
         .overlay(alignment: .bottom) {
           if active { Circle().fill(peach).frame(width: 4, height: 4) }
         }
-    }.orbitHover().accessibilityLabel(label).accessibilityValue(active ? "On" : "Off")
+    }.buttonStyle(PlaybackButton()).accessibilityLabel(label).accessibilityValue(active ? "On" : "Off")
       .help((active ? "Turn off " : "Turn on ") + label.lowercased())
   }
 
@@ -231,7 +241,7 @@ private struct Transport: View {
         .frame(width: side, height: side)
         .foregroundStyle(main ? Color.black : Color.white)
         .background(main ? (mini ? Color.white : peach) : Color.clear, in: Circle())
-    }.orbitHover().accessibilityLabel(label).help(label)
+    }.buttonStyle(PlaybackButton()).accessibilityLabel(label).help(label)
   }
 }
 
@@ -255,11 +265,11 @@ private struct MusicStrip: View {
             Text(player.connected ? "Open Music" : "Connect a player").foregroundStyle(secondaryInk)
           }
         }
-      }.orbitHover().help("Open Music")
+      }.buttonStyle(PlaybackButton()).help("Open Music")
       Spacer(minLength: 0)
       if player.connected && !player.playback.title.isEmpty {
         Transport(player: player, mini: true).fixedSize(horizontal: false, vertical: true)
-          .frame(width: 126)
+          .frame(width: 126).disabled(!player.playback.message.isEmpty)
       }
     }.padding(.horizontal, 15).frame(height: layout.stripHeight)
       .background(.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 18))
@@ -335,7 +345,7 @@ struct ExpandedMusic: View {
     return VStack(spacing: layout.spacing) {
       if layout.short {
         HStack {
-          Text(track.title).font(.system(size: 16, weight: .semibold)).layoutPriority(1)
+          Text(track.displayTitle).font(.system(size: 16, weight: .semibold)).layoutPriority(1)
           Text(track.artist).foregroundStyle(secondaryInk)
         }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
       } else {
@@ -366,7 +376,7 @@ struct ExpandedMusic: View {
           } label: {
             Image(systemName: level == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
               .frame(width: 24, height: 22)
-          }.orbitHover().accessibilityLabel(level == 0 ? "Unmute Spotify" : "Mute Spotify")
+          }.buttonStyle(PlaybackButton()).accessibilityLabel(level == 0 ? "Unmute Spotify" : "Mute Spotify")
           Slider(
             value: Binding(get: { volume ?? Double(level) }, set: { volume = $0 }),
             in: 0...100
@@ -380,7 +390,7 @@ struct ExpandedMusic: View {
             width: 40, alignment: .trailing)
         }.font(.system(size: 12)).foregroundStyle(secondaryInk)
       }
-    }.frame(maxWidth: 402)
+    }.frame(maxWidth: 402).disabled(!track.message.isEmpty)
   }
 }
 

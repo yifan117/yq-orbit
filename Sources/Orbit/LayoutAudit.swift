@@ -245,6 +245,19 @@
     state.setKeepDisplayOn(false)
     settle(0.2)
     capture("session-screen-off")
+    // Exercise all lid UI states without changing the machine’s lid policy.
+    var lidEvent: ClosedLid.Notify?
+    let launch = state.closedLid.launch
+    state.closedLid.launch = { _, notify in lidEvent = notify; return {} }
+    state.closedLid.set(true, session: state.awake)
+    lidEvent?(.ready)
+    settle(0.2)
+    capture("session-lid-on")
+    lidEvent?(.finished(.battery))
+    settle(0.2)
+    capture("session-lid-battery")
+    state.closedLid.set(false, session: state.awake)
+    state.closedLid.launch = launch
     state.awake = nil
     state.setKeepDisplayOn(true)
     state.awake = Session(duration: .indefinite, started: Date())

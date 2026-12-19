@@ -2,7 +2,7 @@
 
 Free, open-source tools for your Mac’s notch. Control music, hold files between apps, run Focus and break timers, and keep a task awake. Install only on Apple silicon with macOS 14 or later.
 
-**0.2.10 Beta 21 · Build 44** · [Codex estimates](docs/releases/beta-21.md)
+**0.2.12 Beta 22 · Build 45** · [Notch and playback controls](docs/releases/beta-22.md)
 
 [Download the signed app](https://getorbitmac.com/api/free-download) · [Release log](https://getorbitmac.com/releases/) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
@@ -50,6 +50,8 @@ See [all installation options](https://getorbitmac.com/#install) and the [tap RE
 
 ## Customise Orbit
 
+Click either side of the notch to open Orbit. Click the up arrow to close it. To open it by hovering as well, turn on **Settings → Open notch on hover**. The menu bar drawer has its own hover setting.
+
 Open the **gear** beside the tabs to choose a highlight colour, resize the panel or configure updates. In **Tools → Edit tools**, choose your favourites. **All tools** and search still include the rest. Click a pin to add a tool as a tab. If the bar is full, choose the tab to replace. Drag to reorder in **Edit tabs**.
 
 <p align="center">
@@ -58,6 +60,8 @@ Open the **gear** beside the tabs to choose a highlight colour, resize the panel
 </p>
 
 Focus and Break show presets and the duration slider together. Use the minus and plus buttons for one-minute adjustments. [Read the Beta 17 notes](docs/releases/beta-17.md).
+
+In **Awake**, turn on **With lid closed** for one session on a supported MacBook. Plug in first and wait for the support check to finish before closing the lid. Use a hard, well-ventilated surface and keep the Mac out of bags. Unplugging, high temperatures, stopping Awake or quitting Orbit turns the option off. Only the regular Awake session resumes on relaunch. macOS can still put the Mac to sleep.
 
 ## Checking for updates
 

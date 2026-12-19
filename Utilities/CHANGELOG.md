@@ -1,5 +1,11 @@
 # Orbit Utilities
 
+## [0.2.12-beta.22] - 2026-12-19
+
+### Changed
+
+- Click either side of the notch to open Orbit. Turn on Open notch on hover in Orbit Settings if you prefer.
+
 ## [0.2.11-beta.21] - 2026-12-19
 
 ### Added

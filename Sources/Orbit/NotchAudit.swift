@@ -62,6 +62,37 @@
         panel.setContentSize(compact)
         frame()
       }
+      // Exercise the actual selection path, including interruptions and tabs
+      // that change the native window size. Time until the old page is released.
+      var times: [Double] = []
+      let sequence: [Tab] = [.music, .focus, .shelf, .awake]
+      func select(_ tab: Tab) {
+        state.select(tab, reduceMotion: false)
+        panel.setContentSize(
+          NSSize(width: state.panelSize.width, height: state.panelSize.height + state.barHeight))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.008))
+        precondition(state.tab == tab && state.panelMounted)
+      }
+      state.tab = .awake
+      state.expanded = true
+      panel.setContentSize(
+        NSSize(width: state.panelSize.width, height: state.panelSize.height + state.barHeight))
+      RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+      for _ in 0..<3 {
+        for tab in sequence {
+          let start = ProcessInfo.processInfo.systemUptime
+          select(tab)
+          for _ in 0..<200 where state.departingTab != nil {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+          }
+          precondition(state.departingTab == nil, "Previous page did not leave")
+          times.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+        }
+      }
+      print("Tab transition completion (\(large ? "large" : "compact")), ms, n=\(times.count): median \(times.sorted()[times.count/2]), max \(times.max()!)")
+      for tab in sequence + [.tools, .focus, .tools, .awake, .music, .awake] { select(tab) }
+      RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+      precondition(state.tab == .awake && state.departingTab == nil && state.player.viewers.isEmpty)
       panel.orderOut(nil)
     }
     print("Notch samples: \(samples), missing camera cap: \(missed)")

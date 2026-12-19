@@ -17,6 +17,7 @@ enum MusicApp: String, CaseIterable {
     var playing = false
     var artwork: NSImage?
     var message = ""
+    var displayTitle: String { message.isEmpty ? title : message }
     var volume: Int?
     var shuffling: Bool?
     var repeating: Bool?
@@ -70,22 +71,28 @@ enum MusicApp: String, CaseIterable {
   }
 
   #if DEBUG
-    func waitForSpotify() async { await worker?.value }
+    func waitForScheduledRead() async {
+      await delayedRead?.value
+      await readTask?.value
+    }
+    func waitForUpdates() async {
+      await readTask?.value
+      await commandTask?.value
+    }
     func preview(_ track: Playback) { playback = track }
   #endif
 
-  typealias ScriptRunner = (MusicApp, String) -> (value: NSAppleEventDescriptor?, denied: Bool)
   private let isRunning: (MusicApp) -> Bool
-  private let spotify: SpotifyBridge.Runner
-  private let runScript: ScriptRunner
+  private let run: PlaybackBridge.Runner
+  private let now: () -> ContinuousClock.Instant
   init(
     isRunning: @escaping (MusicApp) -> Bool = { $0.running },
-    spotify: @escaping SpotifyBridge.Runner = { await SpotifyBridge.run($0) },
-    runScript: @escaping ScriptRunner = Player.appleEvent
+    now: @escaping () -> ContinuousClock.Instant = { .now },
+    run: @escaping PlaybackBridge.Runner = { await PlaybackBridge.run($0, $1) }
   ) {
     self.isRunning = isRunning
-    self.runScript = runScript
-    self.spotify = spotify
+    self.run = run
+    self.now = now
   }
 
   private var artworkTask: Task<Void, Never>?
@@ -95,14 +102,21 @@ enum MusicApp: String, CaseIterable {
   private var delayedRead: Task<Void, Never>?
   private var lastRead = Date.distantPast
   private var tick = Date()
-  private var worker: Task<Void, Never>?
-  private var queue: [SpotifyBridge.Request] = []
+  private var readTask: Task<Void, Never>?
+  private var commandTask: Task<Void, Never>?
+  private var queue: [(request: PlaybackBridge.Request, deadline: ContinuousClock.Instant)] = []
+  // Acknowledgement can precede the corresponding metadata update. Keep only
+  // the fields changed by successful input, never a second copy of commands.
+  private enum Change { case track, playing, position, volume, shuffle, repeating }
+  private var awaitingConfirmation = Set<Change>()
   private var failures = 0
   private var observation: NSObjectProtocol?
   private var artworkURL: URL?
 
   deinit {
-    worker?.cancel()
+    readTask?.cancel()
+    commandTask?.cancel()
+    artworkTask?.cancel()
     if let observation { DistributedNotificationCenter.default().removeObserver(observation) }
   }
   private var unmutedVolume = 50
@@ -150,9 +164,12 @@ enum MusicApp: String, CaseIterable {
   }
 
   private func stopUpdates() {
-    worker?.cancel()
-    worker = nil
+    readTask?.cancel()
+    readTask = nil
+    commandTask?.cancel()
+    commandTask = nil
     queue.removeAll()
+    awaitingConfirmation.removeAll()
     failures = 0
     if let observation {
       DistributedNotificationCenter.default().removeObserver(observation)
@@ -257,42 +274,7 @@ enum MusicApp: String, CaseIterable {
     RunLoop.main.add(timer, forMode: .common)
   }
 
-  // Only fixed commands and bounded numbers cross the Apple Events boundary.
-  private func execute(_ statement: String) -> NSAppleEventDescriptor? {
-    guard connected else { return nil }
-    guard isRunning(source) else {
-      disconnect()
-      return nil
-    }
-    let result = runScript(source, statement)
-    if result.denied {
-      disconnect()
-      playback.message = "Allow Orbit in Privacy & Security → Automation."
-      return nil
-    }
-    return result.value
-  }
-
-  nonisolated private static func appleEvent(_ source: MusicApp, _ statement: String)
-    -> (value: NSAppleEventDescriptor?, denied: Bool)
-  {
-    let script = """
-      with timeout of 2 seconds
-        tell application id "\(source.id)"
-          \(statement)
-        end tell
-      end timeout
-      """
-    var error: NSDictionary?
-    let value = NSAppleScript(source: script)?.executeAndReturnError(&error)
-    return (value, error?["NSAppleScriptErrorNumber"] as? Int == -1743)
-  }
-
   func send(_ command: Command) {
-    if source == .music {
-      if execute(command.rawValue) != nil { refresh() }
-      return
-    }
     switch command {
     case .toggle: if enqueue(.playPause) { playback.playing.toggle(); tick = Date() }
     case .next: _ = enqueue(.next)
@@ -302,12 +284,7 @@ enum MusicApp: String, CaseIterable {
 
   func seek(_ seconds: Double) {
     guard seconds.isFinite, seconds >= 0, seconds <= playback.duration else { return }
-    if source == .spotify {
-      if enqueue(.seek(seconds)) { playback.position = seconds; tick = Date() }
-    } else {
-      _ = execute("set player position to \(seconds)")
-      refresh()
-    }
+    if enqueue(.seek(seconds)) { playback.position = seconds; tick = Date() }
   }
 
   func setVolume(_ volume: Int) {
@@ -329,128 +306,154 @@ enum MusicApp: String, CaseIterable {
     playback.repeating = !active
   }
 
-  // One in-flight event per visible session. A read cannot overwrite a later tap.
-  // Only adjacent absolute changes can be collapsed. Never retry a relative action.
-  private func enqueue(_ request: SpotifyBridge.Request) -> Bool {
-    guard connected, source == .spotify else { return false }
-    guard isRunning(.spotify) else { playerClosed(.spotify); return false }
-    if request == .read {
-      guard worker == nil else { return false }
-    } else {
-      delayedRead?.cancel()
-      switch (queue.last, request) {
-      case (.volume?, .volume), (.seek?, .seek): queue.removeLast()
-      default: break
-      }
-      guard queue.count < 16 else { return false }
+  // Polls make several Apple Event round trips. Stop the poll on the next
+  // event boundary, but don't make input wait for its outstanding reply.
+  private func enqueue(_ request: PlaybackBridge.Request) -> Bool {
+    guard connected, playback.message.isEmpty else { return false }
+    switch (queue.last?.request, request) {
+    case (.volume?, .volume), (.seek?, .seek), (.shuffle?, .shuffle), (.repeatTrack?, .repeatTrack):
+      queue.removeLast()
+    default: break
     }
-    queue.append(request)
-    if worker == nil {
-      worker = Task { [weak self] in await self?.drainSpotifyQueue() }
+    guard queue.count < 4 else { return false }
+    delayedRead?.cancel()
+    readTask?.cancel()
+    readTask = nil
+    queue.append((request, now() + .milliseconds(350)))
+    if commandTask == nil {
+      commandTask = Task(priority: .userInitiated) { [weak self] in await self?.sendCommands() }
     }
     return true
   }
 
-  private func drainSpotifyQueue() async {
-    while !queue.isEmpty && !Task.isCancelled {
-      let request = queue.removeFirst()
-      let result = await spotify(request)
-      guard !Task.isCancelled, source == .spotify, connected else { return }
-      switch result {
-      case .closed: playerClosed(.spotify); return
-      case .denied:
-        disconnect()
-        playback.message = "Allow Orbit in Privacy & Security → Automation."
-        return
-      case .track, .idle, .delivered:
-        if !spotifyLinked {
-          spotifyLinked = true
-          preferences?.set(true, forKey: Self.spotifyKey)
-        }
-      case .unavailable: break
+  private func sendCommands() async {
+    // A cancelled worker may first run after a source switch and reconnect.
+    guard !Task.isCancelled else { return }
+    while !queue.isEmpty {
+      let pending = queue.removeFirst()
+      guard now() < pending.deadline else {
+        playback.message = "Checking \(source.rawValue)…"
+        break
       }
-      if !queue.isEmpty { continue }
-      worker = nil
-      if request != .read {
-        // Spotify may briefly return the previous song immediately after a skip.
-        requestRefresh(after: 180)
-        return
+      let result = await run(source, pending.request)
+      guard !Task.isCancelled else { return }
+      guard accept(result) else { return }
+      // A timed-out event may still have taken effect. Never retry or fire
+      // a backlog after a stall. Reconcile against the actual player instead.
+      guard case .delivered = result, queue.isEmpty || now() < pending.deadline else {
+        playback.message = "Checking \(source.rawValue)…"
+        break
       }
-      switch result {
-      case .track(let item):
-        failures = 0
-        tick = Date()
-        let url = item.artworkURL.flatMap(Self.coverURL)
-        let same = playback.title == item.title && playback.artist == item.artist && url == artworkURL
-        let cover = same ? playback.artwork : nil
-        playback = Playback(connected: true, title: item.title, artist: item.artist,
-          duration: item.duration, position: item.position, playing: item.playing, artwork: cover,
-          volume: item.volume, shuffling: item.shuffling, repeating: item.repeating)
-        if same && (cover != nil || artworkTask != nil) { return }
-        artworkURL = url
-        artworkTask?.cancel()
-        artworkTask = nil
-        if let url {
-          artworkTask = Task { [weak self] in
-            let image = await CoverLoader.load(url)
-            guard !Task.isCancelled, let self, self.source == .spotify, self.artworkURL == url else { return }
-            self.playback.artwork = image
-          }
+      if !viewers.isEmpty {
+        switch pending.request {
+        case .previous, .next: awaitingConfirmation.insert(.track)
+        case .playPause: awaitingConfirmation.insert(.playing)
+        case .seek: awaitingConfirmation.insert(.position)
+        case .volume: awaitingConfirmation.insert(.volume)
+        case .shuffle: awaitingConfirmation.insert(.shuffle)
+        case .repeatTrack: awaitingConfirmation.insert(.repeating)
+        case .read, .artwork: break
         }
-      case .idle, .unavailable:
-        failures += 1
-        if !playback.title.isEmpty, failures == 1 {
-          requestRefresh(after: 350)
-          return
-        }
-        artworkTask?.cancel()
-        artworkTask = nil
-        let message: String
-        if case .idle = result { message = "Start a track in Spotify." }
-        else { message = "Waiting for Spotify to respond…" }
-        playback = Playback(connected: true, message: message)
-      default: break
       }
-      return
     }
+    if !playback.message.isEmpty { awaitingConfirmation.removeAll() }
+    queue.removeAll()
+    commandTask = nil
+    requestRefresh(after: 100)
+  }
+
+  private func accept(_ result: PlaybackBridge.Result) -> Bool {
+    switch result {
+    case .closed: playerClosed(source); return false
+    case .denied:
+      disconnect()
+      playback.message = "Allow Orbit in Privacy & Security → Automation."
+      return false
+    case .track, .idle, .delivered:
+      if source == .spotify, !spotifyLinked {
+        spotifyLinked = true
+        preferences?.set(true, forKey: Self.spotifyKey)
+      }
+    case .artwork, .unavailable: break
+    }
+    return true
   }
 
   func refresh() {
-    guard connected else { return }
+    guard connected, readTask == nil, commandTask == nil else { return }
     lastRead = Date()
-    if source == .spotify {
-      _ = enqueue(.read)
+    readTask = Task { [weak self, run, source] in
+      guard !Task.isCancelled else { return }
+      let result = await run(source, .read)
+      guard !Task.isCancelled, let self else { return }
+      self.readTask = nil
+      guard self.accept(result) else { return }
+      self.apply(result)
+    }
+  }
+
+  private func apply(_ result: PlaybackBridge.Result) {
+    let changes = awaitingConfirmation
+    awaitingConfirmation.removeAll()
+    // Keep immediate feedback until one bounded follow-up read. The second
+    // result is authoritative, even for a repeat or restart of the same track.
+    if case .track(let item) = result, changes.contains(where: { field in
+      switch field {
+      case .track: item.title == playback.title && item.artist == playback.artist
+      case .playing: item.playing != playback.playing
+      case .position: abs(item.position - playback.position) > 2
+      case .volume: item.volume != playback.volume
+      case .shuffle: item.shuffling != playback.shuffling
+      case .repeating: item.repeating != playback.repeating
+      }
+    }) {
+      requestRefresh(after: 300)
       return
     }
-    let query = "return {name of current track, artist of current track, duration of current track, player position, (player state is playing)}"
-    guard let data = execute(query), data.numberOfItems >= 5 else {
-      if connected {
-        artworkTask?.cancel()
-        artworkTask = nil
-        playback = Playback(connected: true, message: "Start a track in Music.")
+    switch result {
+    case .track(let item):
+      failures = 0
+      tick = Date()
+      let url = item.artworkURL.flatMap(Self.coverURL)
+      let same = playback.title == item.title && playback.artist == item.artist
+        && (source == .music || url == artworkURL)
+      let cover = same ? playback.artwork : nil
+      playback = Playback(connected: true, title: item.title, artist: item.artist,
+        duration: item.duration, position: item.position, playing: item.playing, artwork: cover,
+        volume: item.volume, shuffling: item.shuffling, repeating: item.repeating)
+      if same && (cover != nil || artworkTask != nil) { return }
+      artworkTask?.cancel()
+      artworkTask = nil
+      if source == .spotify {
+        artworkURL = url
+        if let url {
+          artworkTask = Task { [weak self] in
+            let image = await CoverLoader.load(url)
+            guard !Task.isCancelled, let self else { return }
+            self.playback.artwork = image
+          }
+        }
+      } else {
+        artworkTask = Task { [weak self, run] in
+          guard !Task.isCancelled, case .artwork(let data) = await run(.music, .artwork), !Task.isCancelled else { return }
+          let image = await Task.detached(priority: .utility) { Self.thumbnail(data) }.value
+          guard !Task.isCancelled, let self else { return }
+          self.playback.artwork = image
+        }
       }
-      return
-    }
-    tick = Date()
-    let title = data.atIndex(1)?.stringValue ?? ""
-    let artist = data.atIndex(2)?.stringValue ?? ""
-    let length = data.atIndex(3)?.doubleValue ?? 0
-    let duration = length.isFinite ? min(max(length, 1), 86400) : 1
-    let offset = data.atIndex(4)?.doubleValue ?? 0
-    let sameTrack = playback.title == title && playback.artist == artist
-    let cover = sameTrack ? playback.artwork : nil
-    playback = Playback(
-      connected: true, title: title, artist: artist, duration: duration,
-      position: offset.isFinite ? min(max(offset, 0), duration) : 0,
-      playing: data.atIndex(5)?.booleanValue ?? false, artwork: cover)
-    if sameTrack && (cover != nil || artworkTask != nil) { return }
-    artworkTask?.cancel()
-    artworkTask = nil
-    if let bytes = execute("return data of artwork 1 of current track")?.data {
-      artworkTask = Task {
-        let image = await Task.detached(priority: .utility) { Self.thumbnail(bytes) }.value
-        if !Task.isCancelled && self.source == .music { self.playback.artwork = image }
+    case .idle, .unavailable:
+      failures += 1
+      if !playback.title.isEmpty, failures == 1 {
+        requestRefresh(after: 350)
+        return
       }
+      artworkTask?.cancel()
+      artworkTask = nil
+      let message: String
+      if case .idle = result { message = "Start a track in \(source.rawValue)." }
+      else { message = "Waiting for \(source.rawValue) to respond…" }
+      playback = Playback(connected: true, message: message)
+    default: break
     }
   }
 
