@@ -44,6 +44,13 @@ struct AppearanceView: View {
         }
         HighlightPicker(state: state)
         Divider()
+        Toggle(isOn: $state.openNotchOnHover) {
+          HStack {
+            Text("Open notch on hover")
+            Spacer()
+          }
+        }.toggleStyle(.switch).controlSize(.small)
+          .help("Click either side of the notch to open Orbit. Turn this on to also open it by hovering.")
         appearance
         if updates.enabled {
           Divider()
@@ -152,7 +159,7 @@ enum Tiling: String, CaseIterable {
 
 struct TileView: View {
   @AppStorage("tileDrag") var drag = false
-  @State var message = "Requires Accessibility. Select the window first, then hover over Orbit."
+  @State var message = "Requires Accessibility. Select the window first, then click the notch."
   var body: some View {
     VStack(spacing: 14) {
       Text(message).font(.caption)

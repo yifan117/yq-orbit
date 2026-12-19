@@ -253,6 +253,12 @@ final class OrbitPanel: NSPanel {
     if let monitor = NSEvent.addLocalMonitorForEvents(
       matching: [.leftMouseDown, .rightMouseDown],
       handler: { [weak self] event in
+        // A press that starts before the hover delay expires owns the click,
+        // even if the user holds the button beyond the delay.
+        if let self, event.window === self.notch, self.state.hovering {
+          self.pendingOpen?.cancel()
+          self.state.hovering = false
+        }
         if let self, event.window === self.notch, self.state.expanded {
           self.pinnedIsland = true
           self.hoverIsland = false
@@ -310,11 +316,6 @@ final class OrbitPanel: NSPanel {
     }.store(in: &subscriptions)
     syncPins()
     screenChanged()
-    if !UserDefaults.standard.bool(forKey: "didShowOrbit") {
-      state.expanded = true
-      pinnedIsland = true
-      UserDefaults.standard.set(true, forKey: "didShowOrbit")
-    }
     layout()
     notch.orderFrontRegardless()
     didFinishSetup = true
@@ -494,13 +495,15 @@ final class OrbitPanel: NSPanel {
       pendingClose?.cancel()
       return
     }
-    guard !dismissedAtNotch, !drawerOpen, !state.panelMounted else { return }
+    guard state.openNotchOnHover, !dismissedAtNotch, !drawerOpen, !state.panelMounted else { return }
     state.hovering = true
     delayedOpen { [weak self] in
-      guard let self, NSApp.modalWindow == nil, self.state.hovering,
-        !self.state.expanded, !self.drawerOpen else { return }
-      self.hoverIsland = true
+      guard let self, self.state.hovering else { return }
       self.state.hovering = false
+      guard NSApp.modalWindow == nil, self.state.openNotchOnHover,
+        !self.state.panelMounted, !self.drawerOpen, let screen = self.screen,
+        NotchGeometry(screen: screen).containsHeader(self.notchPointer()) else { return }
+      self.hoverIsland = true
       self.state.expanded = true
     }
   }
@@ -534,7 +537,8 @@ final class OrbitPanel: NSPanel {
   func exitNotch() {
     rearmHoverIfOutside()
     pendingOpen?.cancel()
-    state.hovering = false
+    if state.hovering { state.hovering = false }
+    guard hoverIsland, !pinnedIsland, !shelfOpen else { return }
     let work = DispatchWorkItem { [weak self] in
       guard let self, NSApp.modalWindow == nil, !self.shelfOpen else { return }
       if self.hoverIsland && !self.pinnedIsland && !self.notch.frame.contains(self.notchPointer())
@@ -552,7 +556,7 @@ final class OrbitPanel: NSPanel {
     guard NSApp.modalWindow == nil else { return }
     pendingOpen?.cancel()
     pendingClose?.cancel()
-    state.hovering = false
+    if state.hovering { state.hovering = false }
     closeDrawer()
     dismissedAtNotch = state.expanded
     rearmHoverIfOutside()

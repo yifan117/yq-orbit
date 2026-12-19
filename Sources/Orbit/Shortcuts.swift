@@ -360,6 +360,8 @@ struct DrawerView: View {
           Spacer()
           Toggle("Open on hover", isOn: $model.openOnHover)
             .toggleStyle(.switch).controlSize(.small)
+            .accessibilityLabel("Open drawer on hover")
+            .help("Open the menu bar drawer on hover. Change notch behaviour in Settings.")
         }
         Toggle("Prefer original status menus", isOn: $model.useStatusMenus)
           .toggleStyle(.switch).controlSize(.small)

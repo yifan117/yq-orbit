@@ -86,7 +86,7 @@ enum Tool: String, CaseIterable, Identifiable {
     case .alerts: "downloads screenshot guard charge hud haptic api calls"
     case .keys: "knock caps lock clean"
     case .suggestions: "feedback sign in login account email support idea purchase"
-    case .appearance: "settings highlight accent colour color hide size lottie notch"
+    case .appearance: "settings highlight accent colour color hide size lottie notch hover click"
     case .usage: "chatgpt openai tokens quota limits claude codex cursor copilot"
     case .capture: "screenshot"
     default: ""

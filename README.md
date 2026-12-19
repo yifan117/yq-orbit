@@ -50,6 +50,8 @@ See [all installation options](https://getorbitmac.com/#install) and the [tap RE
 
 ## Customise Orbit
 
+Click either side of the notch to open Orbit. Click the up arrow to close it. To open it by hovering as well, turn on **Settings → Open notch on hover**. The menu bar drawer has its own hover setting.
+
 Open the **gear** beside the tabs to choose a highlight colour, resize the panel or configure updates. In **Tools → Edit tools**, choose your favourites. **All tools** and search still include the rest. Click a pin to add a tool as a tab. If the bar is full, choose the tab to replace. Drag to reorder in **Edit tabs**.
 
 <p align="center">

@@ -229,6 +229,13 @@ func timeString(_ seconds: Int) -> String {
     didSet { preferences?.set(quickActionIDs, forKey: "quickActionIDs") }
   }
   @Published var tool: Tool?
+  // The menu bar drawer has a separate "openOnHover" preference.
+  @Published var openNotchOnHover = false {
+    didSet {
+      preferences?.set(openNotchOnHover, forKey: "openNotchOnHover")
+      if !openNotchOnHover && hovering { hovering = false }
+    }
+  }
   @Published var maskNotch = false
   @Published var idleData: Data?
   @Published var search = ""
@@ -263,6 +270,7 @@ func timeString(_ seconds: Int) -> String {
     if (1...120).contains(work) { focusLength = work }
     if (1...60).contains(rest) { breakLength = rest }
     if !intervalBusy { focusLeft = intervalMinutes * 60 }
+    openNotchOnHover = prefs.object(forKey: "openNotchOnHover") as? Bool ?? false
     maskNotch = prefs.bool(forKey: "maskNotch")
     idleData = prefs.data(forKey: "idleData").flatMap(IdleAnimation.validated)
     let paths = prefs.stringArray(forKey: "shelfPaths") ?? []

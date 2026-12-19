@@ -9,12 +9,12 @@
         x: notch.frame.midX + state.notchWidth / 2 + 13,
         y: notch.frame.maxY - state.barHeight / 2)
       notchPointer = { caret }
-      enterNotch()
-      try? await Task.sleep(for: .milliseconds(480))
-      precondition(state.expanded && hoverIsland)
+      precondition(!state.openNotchOnHover)
+      defer { state.openNotchOnHover = false }
       // Deliver actual AppKit clicks to the hosting view without moving the system cursor.
-      func clickHeader() {
-        let point = notch.convertPoint(fromScreen: caret)
+      func clickHeader(left: Bool = false) {
+        let target = left ? NSPoint(x: 2 * notch.frame.midX - caret.x, y: caret.y) : caret
+        let point = notch.convertPoint(fromScreen: target)
         func event(_ type: NSEvent.EventType) -> NSEvent {
           NSEvent.mouseEvent(
             with: type, location: point, modifierFlags: [],
@@ -25,6 +25,45 @@
         NSApp.postEvent(event(.leftMouseUp), atStart: true)
         NSApp.sendEvent(event(.leftMouseDown))
       }
+      enterNotch()
+      try? await Task.sleep(for: .milliseconds(350))
+      precondition(!state.hovering && !state.panelMounted, "Hover opened the notch by default")
+      clickHeader()
+      try? await Task.sleep(for: .milliseconds(350))
+      precondition(state.expanded && pinnedIsland)
+      clickHeader()
+      try? await Task.sleep(for: .milliseconds(50))
+      precondition(!state.expanded, "Caret failed to start collapse")
+      clickHeader(left: true)
+      try? await Task.sleep(for: .milliseconds(350))
+      precondition(state.expanded && pinnedIsland, "Rapid click during collapse was lost")
+      clickHeader()
+      try? await Task.sleep(for: .milliseconds(350))
+      precondition(!state.panelMounted)
+      notchPointer = { NSPoint(x: caret.x, y: caret.y - 100) }
+      exitNotch()
+      notchPointer = { caret }
+      state.openNotchOnHover = true
+      enterNotch()
+      precondition(state.hovering)
+      state.openNotchOnHover = false
+      try? await Task.sleep(for: .milliseconds(350))
+      precondition(!state.hovering && !state.panelMounted, "Pending hover ignored preference change")
+      state.openNotchOnHover = true
+      enterNotch()
+      notchPointer = { NSPoint(x: caret.x, y: caret.y - 100) }
+      try? await Task.sleep(for: .milliseconds(350))
+      precondition(!state.hovering && !state.panelMounted, "Stale hover opened after pointer left")
+      notchPointer = { caret }
+      enterNotch()
+      clickHeader(left: true)
+      try? await Task.sleep(for: .milliseconds(350))
+      precondition(state.expanded && pinnedIsland && !hoverIsland, "Hover overrode explicit click")
+      dismissTransientPanels()
+      try? await Task.sleep(for: .milliseconds(350))
+      enterNotch()
+      try? await Task.sleep(for: .milliseconds(480))
+      precondition(state.expanded && hoverIsland)
       clickHeader()
       try? await Task.sleep(for: .milliseconds(350))
       for _ in 0..<3 {
@@ -300,6 +339,7 @@
 
     func smokeTest() async {
       func settle() async { try? await Task.sleep(for: .milliseconds(350)) }
+      precondition(!state.expanded && !state.panelMounted, "Notch should launch collapsed")
       closePanels()
       await settle()
       precondition(
@@ -383,6 +423,10 @@
       await clickPanel(notch, x: 438, fromTop: state.barHeight + 24)
       await settle()
       precondition(state.tool == .appearance, "Settings gear")
+      for enabled in [true, false] {
+        await clickPanel(notch, x: notch.frame.width - 47, fromTop: state.barHeight + 192)
+        precondition(state.openNotchOnHover == enabled, "Open notch on hover switch")
+      }
       await clickPanel(notch, x: 330, fromTop: state.barHeight + 149)
       precondition(OrbitHighlight.shared.choice == "Mint", "Mint highlight")
       await clickPanel(notch, x: 467, fromTop: state.barHeight + 149)

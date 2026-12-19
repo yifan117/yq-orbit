@@ -3,6 +3,28 @@ import Testing
 @testable import Orbit
 
 @MainActor struct CustomisationTests {
+  @Test func notchStartsClosedAndHasItsOwnHoverPreference() {
+    let name = "Orbit.Notch." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: name)!
+    defer { prefs.removePersistentDomain(forName: name) }
+    prefs.set(true, forKey: "openOnHover")
+    let state = OrbitState()
+    state.restore(prefs)
+    #expect(!state.expanded && !state.panelMounted && !state.openNotchOnHover)
+    state.openNotchOnHover = true
+    prefs.set(false, forKey: "openOnHover")
+    let restored = OrbitState()
+    restored.restore(prefs)
+    #expect(restored.openNotchOnHover && !restored.expanded)
+    restored.hovering = true
+    restored.openNotchOnHover = false
+    #expect(!restored.hovering)
+    state.restore(prefs)
+    #expect(!state.openNotchOnHover)
+    #expect(!prefs.bool(forKey: "openOnHover"))
+    #expect(Tool.matches("hover").contains(.appearance))
+  }
+
   @Test func utilitiesRenamePreservesExistingFavouritesAndPins() {
     let key = UUID().uuidString
     let prefs = UserDefaults(suiteName: key)!
