@@ -1,8 +1,24 @@
 import SwiftUI
 
 @MainActor final class UsageValuation: ObservableObject {
-  @Published var includeLocal = false
-  var reader = TokenHistoryReader()
+  private static let historyKey = "usage.includeLocalHistory"
+  private let defaults: UserDefaults
+  @Published var includeLocal: Bool {
+    didSet {
+      defaults.set(includeLocal, forKey: Self.historyKey)
+      if !includeLocal {
+        history = nil
+        reader = TokenHistoryReader()
+      }
+    }
+  }
+
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+    includeLocal = defaults.bool(forKey: Self.historyKey)
+  }
+
+  private(set) var reader = TokenHistoryReader()
   @Published var history: TokenHistory?
   @Published var openAI: TokenRate = .astra
   @Published var anthropic: TokenRate = .sonnet
@@ -99,6 +115,7 @@ struct UsageOverview: View {
           do {
             let history = try await reader.scan()
             try Task.checkCancellation()
+            guard value.includeLocal, reader === value.reader else { return }
             value.history = history
             try await Task.sleep(for: .seconds(15))
           } catch { return }
@@ -267,7 +284,7 @@ struct UsageOverview: View {
           useAccountDays = false
           value.includeLocal = true
         }.foregroundStyle(peach)
-        Text("Compare mixes using Codex and Claude Code logs across accounts on this Mac. Data stays local.")
+        Text("Orbit remembers this choice and reads Codex and Claude Code logs across accounts on this Mac. Data stays local. Turn off in Rates & assumptions.")
           .foregroundStyle(secondaryInk).font(.caption).fixedSize(horizontal: false, vertical: true)
       } else if value.history == nil {
         HStack { ProgressView().controlSize(.mini); Text("Reading local history…") }
@@ -339,8 +356,6 @@ struct UsageOverview: View {
       if value.includeLocal {
         Button("Clear local estimates and stop reading logs") {
           value.includeLocal = false
-          value.history = nil
-          value.reader = TokenHistoryReader()
           showRates = false
         }.foregroundStyle(peach)
       }

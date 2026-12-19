@@ -7,6 +7,28 @@ struct DailyUsageChartTests {
   let calendar = UsagePeriod.calendar(zone: TimeZone(identifier: "Australia/Adelaide")!)
   let now = usageTimestamp("2026-12-18T09:00:00Z")!
 
+  @MainActor @Test func localHistoryChoiceSurvivesReopeningAndCanBeRevoked() throws {
+    let suite = "OrbitTests.history." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("local", forKey: "usage.codexMix")
+    let first = UsageValuation(defaults: defaults)
+    #expect(!first.includeLocal)
+    first.includeLocal = true
+    first.history = TokenHistory()
+
+    let reopened = UsageValuation(defaults: defaults)
+    #expect(reopened.includeLocal)
+    #expect(reopened.history == nil)
+    let reader = reopened.reader
+    reopened.history = TokenHistory()
+    reopened.includeLocal = false
+    #expect(reopened.history == nil)
+    #expect(reopened.reader !== reader)
+    #expect(!UsageValuation(defaults: defaults).includeLocal)
+    #expect(defaults.string(forKey: "usage.codexMix") == "local")
+  }
+
   @Test func localChartMatchesCardsAndExcludesAccountTotals() throws {
     var history = TokenHistory()
     let today = calendar.startOfDay(for: now)
