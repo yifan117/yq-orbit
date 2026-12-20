@@ -69,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var feedbackWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var requestedOrbitAudioWorkspace = false
+    private var requestedDiscover = CommandLine.arguments.contains("--orbit-discover")
     private var supportIntroWindow: NSWindow?
     private var updateHighlightsWindow: NSWindow?
     private var supportIntroCanClose = false
@@ -85,15 +86,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     func application(_ application: NSApplication, open urls: [URL]) {
         if urls.contains(where: OrbitAudioRequest.accepts) {
+            requestedDiscover = false
             requestedOrbitAudioWorkspace = true
             OrbitAudioWorkspace.shared.show()
         }
         if urls.contains(where: OrbitAudioRequest.acceptsTools) {
             requestedOrbitAudioWorkspace = false
+            requestedDiscover = false
             UtilityNavigation.shared.open(.mine)
             openSettingsWindow()
         }
-        FinderNewFileService.handleOpenURLs(urls.filter { !OrbitAudioRequest.accepts($0) && !OrbitAudioRequest.acceptsTools($0) })
+        if urls.count == 1, let url = urls.first, OrbitAudioRequest.acceptsDiscover(url) {
+            requestedOrbitAudioWorkspace = false
+            requestedDiscover = true
+            UtilityNavigation.shared.open(.discover)
+            openSettingsWindow()
+            return
+        }
+        FinderNewFileService.handleOpenURLs(urls.filter {
+            !OrbitAudioRequest.accepts($0) && !OrbitAudioRequest.acceptsTools($0) && !OrbitAudioRequest.acceptsDiscover($0)
+        })
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -269,7 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         if requestedOrbitAudioWorkspace {
             OrbitAudioWorkspace.shared.show()
         } else {
-            UtilityNavigation.shared.open(.mine)
+            UtilityNavigation.shared.open(requestedDiscover ? .discover : .mine)
             openSettingsWindow()
         }
     }

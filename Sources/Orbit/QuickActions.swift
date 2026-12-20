@@ -59,7 +59,7 @@ extension OrbitState {
       tool = nil
       search = ""
     }
-    select(action.tab, reduceMotion: reduceMotion)
+    chooseTab(action.tab, reduceMotion: reduceMotion)
   }
 
   func isSelected(_ action: QuickAction) -> Bool {

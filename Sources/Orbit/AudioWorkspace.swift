@@ -79,22 +79,24 @@ enum OrbitAudioHAL {
     let virtual = address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, input: input)
     if writable(id, virtual) { return [virtual] }
     if writable(id, main) { return [main] }
-    let count = min(channels(id, input: input), 64)
-    guard count > 0 else { return [] }
+    let count = channels(id, input: input)
+    guard (1...64).contains(count) else { return [] }
     let channelProperties = (1...count).map { address(kAudioDevicePropertyVolumeScalar, input: input, element: UInt32($0)) }
     // A partial channel write must never be presented as a master fader.
     return channelProperties.allSatisfy { writable(id, $0) } ? channelProperties : []
   }
   static func device(_ id: UInt32, input: Bool) -> OrbitAudioDevice? {
     guard let uid = string(id, kAudioDevicePropertyDeviceUID) else { return nil }
-    let levels = volumeAddresses(id, input: input).compactMap { read(id, $0, initial: Float32(0)) }
+    let addresses = volumeAddresses(id, input: input)
+    let levels = addresses.compactMap { read(id, $0, initial: Float32(0)) }
       .filter { $0.isFinite && (0...1).contains($0) }
     let mute = address(kAudioDevicePropertyMute, input: input)
     let balance = address(kAudioHardwareServiceDeviceProperty_VirtualMainBalance, input: input)
     let position = writable(id, balance) ? read(id, balance, initial: Float32(0.5)).map(Double.init) : nil
     let rate = read(id, AudioDevices.address(kAudioDevicePropertyNominalSampleRate), initial: Float64(0))
     return OrbitAudioDevice(id: id, uid: uid, name: AudioDevices.name(id), isInput: input,
-      volume: levels.isEmpty ? nil : Double(levels.reduce(0, +)) / Double(levels.count),
+      volume: !levels.isEmpty && levels.count == addresses.count
+        ? Double(levels.reduce(0, +)) / Double(levels.count) : nil,
       muted: writable(id, mute) ? read(id, mute, initial: UInt32(0)).map { $0 != 0 } : nil,
       balance: position.flatMap { $0.isFinite && (0...1).contains($0) ? $0 : nil },
       sampleRate: rate.flatMap { $0.isFinite && $0 > 0 ? $0 : nil })
@@ -197,6 +199,10 @@ enum OrbitAudioHAL {
   func volume(_ value: Double, device: OrbitAudioDevice) {
     guard value.isFinite, (0...1).contains(value),
       OrbitAudioHAL.string(device.id, kAudioDevicePropertyDeviceUID) == device.uid else { return }
+    guard device.volume != nil else {
+      message = "Volume is unavailable on this device."
+      return
+    }
     let addresses = OrbitAudioHAL.volumeAddresses(device.id, input: device.isInput)
     let results = addresses.map { OrbitAudioHAL.write(device.id, $0, value: Float32(value)) }
     let success = !results.isEmpty && results.allSatisfy { $0 }

@@ -76,6 +76,9 @@ struct SettingsView: View {
     /// The row just picked in the sidebar, until the router has taken it.
     @State private var sidebarPick: SettingsSidebarItem.ID?
     @State private var columnVisibility = NavigationSplitViewVisibility.all
+    @State private var previousVisibility: NavigationSplitViewVisibility?
+    @ObservedObject private var navigation = UtilityNavigation.shared
+    private var discovering: Bool { router.page == .features && navigation.place == .discover }
     @FocusState private var sidebarSearchFocused: Bool
 
     private struct SearchResultsSnapshot: Equatable {
@@ -213,13 +216,22 @@ struct SettingsView: View {
         .tint(UtilityStyle.accent)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Button { UtilityNavigation.shared.open(.mine) } label: {
-                    Label(UtilityWords.labels(l10n.language)[0], systemImage: "square.grid.2x2")
-                }.help(UtilityWords.labels(l10n.language)[0])
-                Button { UtilityNavigation.shared.open(.find) } label: {
-                    Label(UtilityWords.labels(l10n.language)[2], systemImage: "magnifyingglass")
+                if !discovering {
+                    Button { navigation.open(.mine) } label: {
+                        Label(UtilityWords.labels(l10n.language)[0], systemImage: "square.grid.2x2")
+                    }.help(UtilityWords.labels(l10n.language)[0])
+                    Button { navigation.open(.discover) } label: {
+                        Label("Discover", systemImage: "safari")
+                    }.help("Discover")
+                }
+                Button {
+                    if discovering { navigation.discoverSearch = UUID() }
+                    else { navigation.open(.find) }
+                } label: {
+                    Label(discovering ? "Search tools or apps" : UtilityWords.labels(l10n.language)[2],
+                          systemImage: "magnifyingglass")
                 }.keyboardShortcut("k", modifiers: .command)
-                    .help(UtilityWords.labels(l10n.language)[2] + "  ⌘K")
+                    .help((discovering ? "Search tools or apps" : UtilityWords.labels(l10n.language)[2]) + "  ⌘K")
             }
         }
         .toolbar {
@@ -259,6 +271,15 @@ struct SettingsView: View {
         .onAppear {
             ensureVisiblePage()
             expandSelectedSection()
+        }
+        .onChange(of: discovering, initial: true) { _, active in
+            if active {
+                previousVisibility = columnVisibility
+                columnVisibility = .detailOnly
+            } else if let previousVisibility {
+                columnVisibility = previousVisibility
+                self.previousVisibility = nil
+            }
         }
         .onChange(of: features.revision) { _, _ in ensureVisiblePage() }
         .onChange(of: hasSearchQuery) { _, searching in
