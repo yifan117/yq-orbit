@@ -320,29 +320,35 @@ struct ScreenshotCaptureSettings: View {
     private var defaultActionRow: some View {
         VStack(alignment: .leading, spacing: 4) {
             ScreenshotDefaultActionPicker(strings: strings, selection: $defaultActionRaw)
-            if defaultActionRaw != ScreenshotDefaultAction.edit.rawValue {
+            if defaultAction != .edit {
                 Text(strings.defaultActionCaption)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             if usesAutomaticConfirmationPreview {
-                Toggle(strings.confirmationPreviewToggle, isOn: $previewEnabled)
-                if previewEnabled {
-                    Picker(strings.confirmationPreviewDurationLabel, selection: $previewDuration) {
-                        ForEach(ScreenshotSupport.confirmationPreviewDurations, id: \.self) { seconds in
-                            if seconds == 0 {
-                                Text(strings.confirmationPreviewUntilDismissed).tag(0)
-                            } else {
-                                Text(String(format: strings.delaySecondsFormat, seconds)).tag(seconds)
-                            }
-                        }
-                    }
-                }
-                Text(strings.confirmationPreviewCaption)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                confirmationPreviewControls
             }
         }
+    }
+
+    @ViewBuilder
+    private var confirmationPreviewControls: some View {
+        Toggle(strings.confirmationPreviewToggle, isOn: $previewEnabled)
+        if previewEnabled {
+            Picker(strings.confirmationPreviewDurationLabel, selection: $previewDuration) {
+                ForEach(ScreenshotSupport.confirmationPreviewDurations, id: \.self) { seconds in
+                    Text(confirmationDurationTitle(seconds)).tag(seconds)
+                }
+            }
+        }
+        Text(strings.confirmationPreviewCaption)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private func confirmationDurationTitle(_ seconds: Int) -> String {
+        seconds == 0 ? strings.confirmationPreviewUntilDismissed
+            : String(format: strings.delaySecondsFormat, seconds)
     }
 
     private var usesAutomaticConfirmationPreview: Bool {

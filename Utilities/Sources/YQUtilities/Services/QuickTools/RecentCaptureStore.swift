@@ -159,24 +159,38 @@ final class RecentCaptureStore {
         return true
     }
 
-    private func prepareRoot(_ root: URL) throws {
-        try manager.createDirectory(at: root, withIntermediateDirectories: true,
-                                    attributes: [.posixPermissions: 0o700])
-        let values = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard values.isDirectory == true, values.isSymbolicLink != true else {
-            throw CocoaError(.fileWriteInvalidFileName)
+    private enum CacheDestination {
+        case directory, file
+
+        var attributes: [FileAttributeKey: Any] {
+            [.posixPermissions: self == .directory ? 0o700 : 0o600]
         }
-        try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+
+        func validate(_ url: URL) throws {
+            let keys: Set<URLResourceKey> = self == .directory
+                ? [.isDirectoryKey, .isSymbolicLinkKey] : [.isSymbolicLinkKey]
+            let metadata = try url.resourceValues(forKeys: keys)
+            guard metadata.isSymbolicLink != true,
+                  self == .file || metadata.isDirectory == true else {
+                throw CocoaError(.fileWriteInvalidFileName)
+            }
+        }
+    }
+
+    private func prepareRoot(_ root: URL) throws {
+        let directory = CacheDestination.directory
+        try manager.createDirectory(at: root, withIntermediateDirectories: true, attributes: directory.attributes)
+        // Creation can succeed for an existing directory without applying its mode.
+        try directory.validate(root)
+        try manager.setAttributes(directory.attributes, ofItemAtPath: root.path)
     }
 
     static func write(_ data: Data, to url: URL) throws {
+        let file = CacheDestination.file
         let manager = FileManager.default
-        if manager.fileExists(atPath: url.path),
-           (try url.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink == true {
-            throw CocoaError(.fileWriteInvalidFileName)
-        }
+        if manager.fileExists(atPath: url.path) { try file.validate(url) }
         try data.write(to: url, options: .atomic)
-        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try manager.setAttributes(file.attributes, ofItemAtPath: url.path)
     }
 
     private func removeOrphanedCacheFiles(in root: URL) {

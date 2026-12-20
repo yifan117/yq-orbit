@@ -1348,18 +1348,23 @@ enum ScreenshotSupport {
 
     private static func recordCopy(_ name: String, version: CopyVersion, in folder: Int32, directory: stat) {
         var index = copyIndex(in: folder)
-        // Reclaim records for pruned, cancelled or moved copies in batches.
+        // Revalidate old entries in batches, before adding the new version.
         if index.count >= 2 * copiedFileMaximumCount {
-            index = index.filter { name, version in
-                copyInfo(name, in: folder).map(CopyVersion.init) == version
+            index = index.filter { entry in
+                guard let info = copyInfo(entry.key, in: folder) else { return false }
+                return CopyVersion(info) == entry.value
             }
         }
         index[name] = version
-        if let data = try? PropertyListEncoder().encode(index), data.count <= copyIndexLimit,
-           data.withUnsafeBytes({ fsetxattr(folder, copyIndexAttribute, $0.baseAddress, $0.count, 0, 0) }) == 0 {
-            sessionCopyIndex = nil
-        } else {
-            sessionCopyIndex = (directory.st_dev, directory.st_ino, index)
+        sessionCopyIndex = persistCopyIndex(index, in: folder)
+            ? nil : (directory.st_dev, directory.st_ino, index)
+    }
+
+    private static func persistCopyIndex(_ index: [String: CopyVersion], in folder: Int32) -> Bool {
+        guard let bytes = try? PropertyListEncoder().encode(index),
+              bytes.count <= copyIndexLimit else { return false }
+        return bytes.withUnsafeBytes { buffer in
+            fsetxattr(folder, copyIndexAttribute, buffer.baseAddress, buffer.count, 0, 0) == 0
         }
     }
 
@@ -1688,23 +1693,29 @@ enum ScreenshotSupport {
         }
 
         static func bindings(from raw: String?) -> [Tool: GlobalShortcut] {
-            var result: [Tool: GlobalShortcut] = [:]
-            for entry in (raw ?? "").split(separator: ",") {
-                let pair = entry.split(separator: "=", maxSplits: 1)
-                guard pair.count == 2, let tool = Tool(rawValue: String(pair[0])), tool != .image,
-                      let shortcut = GlobalShortcut(storageValue: String(pair[1]), requiringModifier: false),
-                      !isReservedEditorKey(shortcut) else { continue }
-                result[tool] = shortcut
+            guard let raw, !raw.isEmpty else { return [:] }
+            // Resolve repeated tools first. A later valid assignment can
+            // release its previous key for another tool in the same backup.
+            var latest: [Tool: GlobalShortcut] = [:]
+            for entry in raw.split(separator: ",") {
+                let fields = entry.split(separator: "=", maxSplits: 1)
+                guard fields.count == 2, let tool = Tool(rawValue: String(fields[0])), tool != .image,
+                      let key = GlobalShortcut(storageValue: String(fields[1]), requiringModifier: false),
+                      !isReservedEditorKey(key) else { continue }
+                latest[tool] = key
             }
-            // Edited backups can contain duplicate bindings. Keep one owner,
-            // in rail-default order, so routing and the displayed keys agree.
-            var seen = Set<GlobalShortcut>()
-            for tool in editorTools {
-                if let shortcut = result[tool], !seen.insert(shortcut).inserted {
-                    result[tool] = nil
-                }
+
+            // Claim keys in default rail order, independent of import order.
+            var claimed = Set<GlobalShortcut>()
+            return editorTools.reduce(into: [:]) { owners, tool in
+                guard let key = latest[tool], claimed.insert(key).inserted else { return }
+                owners[tool] = key
             }
-            return result
+        }
+
+        // Both saved and active bindings have at most one owner per key.
+        private static func owner(of key: GlobalShortcut, in bindings: [Tool: GlobalShortcut]) -> Tool? {
+            bindings.first { $0.value == key }?.key
         }
 
         /// A layout or Caps Lock change can make a saved symbol type a rail
@@ -1737,15 +1748,17 @@ enum ScreenshotSupport {
                                  bindingsRaw: String?, enabled: Bool, capsLockOn: Bool = false) -> Tool? {
             guard enabled else { return nil }
             let bindings = activeBindings(from: bindingsRaw, capsLockOn: capsLockOn)
-            // The event's printed digit is authoritative, including input
-            // methods whose output differs from the underlying keycap table.
-            if !modifiers.hasPrimaryModifier, let number, (1...shortcutLimit).contains(number) {
-                guard let tool = shortcutTool(number: number, orderRaw: orderRaw, enabled: true),
-                      bindings[tool] == nil else { return nil }
-                return tool
+            // A printed rail digit consumes the event even if its tool was rebound.
+            if !modifiers.hasPrimaryModifier, let slot = railDigit(number) {
+                let target = shortcutTool(number: slot, orderRaw: orderRaw, enabled: true)
+                return target.flatMap { bindings[$0] == nil ? $0 : nil }
             }
-            let shortcut = GlobalShortcut(keyCode: keyCode, modifiers: modifiers)
-            return editorTools.first(where: { bindings[$0] == shortcut })
+            return owner(of: GlobalShortcut(keyCode: keyCode, modifiers: modifiers), in: bindings)
+        }
+
+        private static func railDigit(_ number: Int?) -> Int? {
+            guard let number, (1...shortcutLimit).contains(number) else { return nil }
+            return number
         }
 
         /// The rail slot a recorded key names, read from what the key types
@@ -1754,14 +1767,16 @@ enum ScreenshotSupport {
         /// through Caps Lock. Recording carries the actual lock state rather
         /// than trying to recover it from the stored shortcut's modifiers.
         static func shortcutDigit(_ shortcut: GlobalShortcut, capsLockOn: Bool = false) -> Int? {
-            guard !shortcut.modifiers.hasPrimaryModifier else { return nil }
-            let shifted = shortcut.modifiers.contains(.shift)
-            let typed = GlobalShortcut.layoutKeyLabel(for: shortcut.keyCode, usesCommand: false,
-                                                      usesShift: shifted, capsLockOn: capsLockOn)
-                ?? (shifted || capsLockOn ? nil : shortcut.displayString)
-            guard let typed, let digit = Int(typed), (1...shortcutLimit).contains(digit)
-            else { return nil }
-            return digit
+            let modifiers = shortcut.modifiers
+            guard !modifiers.hasPrimaryModifier else { return nil }
+            let shifted = modifiers.contains(.shift)
+            if let label = GlobalShortcut.layoutKeyLabel(for: shortcut.keyCode, usesCommand: false,
+                                                        usesShift: shifted, capsLockOn: capsLockOn) {
+                return railDigit(Int(label))
+            }
+            // A display label describes the unshifted, unlocked layout only.
+            guard !shifted, !capsLockOn else { return nil }
+            return railDigit(Int(shortcut.displayString))
         }
 
         /// What the rail badge and the recorder show for a tool: its own
@@ -1800,13 +1815,13 @@ enum ScreenshotSupport {
             systemConflict: (GlobalShortcut) -> Bool
         ) -> BindingRejection? {
             if isReservedEditorKey(shortcut) { return .reserved }
-            let bindings = bindings(from: bindingsRaw)
-            if let other = editorTools.first(where: { $0 != tool && bindings[$0] == shortcut }) {
+            if let other = owner(of: shortcut, in: bindings(from: bindingsRaw)), other != tool {
                 return .tool(other)
             }
-            if let role = roleConflict(shortcut) { return .role(role) }
-            if let title = windowLayoutConflict(shortcut) { return .windowLayout(title) }
-            return systemConflict(shortcut) ? .system : nil
+            // Coalescing stops at the first owner, keeping system lookup last.
+            return roleConflict(shortcut).map(BindingRejection.role)
+                ?? windowLayoutConflict(shortcut).map(BindingRejection.windowLayout)
+                ?? (systemConflict(shortcut) ? .system : nil)
         }
 
         /// A recorded digit moves the tool; clearing moves it below the first

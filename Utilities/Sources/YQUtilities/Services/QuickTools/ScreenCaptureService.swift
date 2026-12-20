@@ -193,25 +193,31 @@ final class ScreenCaptureService: ObservableObject {
     }
 
     private func tickCountdown(action: @escaping () -> Void) {
-        guard countdownRemaining > 0 else {
+        let remaining = countdownRemaining
+        if remaining <= 0 {
+            // Release the slot first so the action can start a fresh countdown.
             countdown = nil
             countdownTools = nil
             QuickToolHUD.endCountdown(for: .screenshot)
             action()
             return
         }
-        let generation = countdownGeneration
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.countdownGeneration == generation, self.countdown != nil else { return }
-            self.countdownRemaining -= 1
-            self.tickCountdown(action: action)
+
+        // Both the HUD and the clock can outlive the request that created them.
+        let current = { [weak self, generation = countdownGeneration] () -> ScreenCaptureService? in
+            guard let self, self.countdownGeneration == generation else { return nil }
+            return self
         }
-        countdown = work
-        QuickToolHUD.showCountdown(countdownRemaining, for: .screenshot) { [weak self] in
-            guard let self, self.countdownGeneration == generation else { return }
-            _ = self.cancelCountdownIfActive()
+        let tick = DispatchWorkItem {
+            guard let service = current(), service.countdown != nil else { return }
+            service.countdownRemaining -= 1
+            service.tickCountdown(action: action)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+        countdown = tick
+        QuickToolHUD.showCountdown(remaining, for: .screenshot) {
+            _ = current()?.cancelCountdownIfActive()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: tick)
     }
 
     private func beginSelection(tools: [ScreenCaptureTool], selected: ScreenCaptureTool,

@@ -111,47 +111,33 @@ final class ScreenshotService: ObservableObject {
             lastCaptureShortcutRegistrationFailed = false
             clipboardShortcutRegistrationFailed = false
             uploadShortcutRegistrationFailed = false
-            fullScreenHotkey.unregister()
-            lastCaptureHotkey.unregister()
-            clipboardHotkey.unregister()
-            uploadHotkey.unregister()
+            suspend()
             ScreenshotLastCaptureStore.clear()
             teardownSurfaces()
             return
         }
+
+        // Use the same preference key for lookup and registration. Publish
+        // each result before reading the next shortcut's preferences.
+        func registrationFailed(_ hotkey: QuickToolHotkey, enabled: Bool,
+                                key: String, fallback: GlobalShortcut) -> Bool {
+            let shortcut = GlobalShortcut.saved(for: key, fallback: fallback)
+            return !hotkey.sync(enabled: enabled, shortcut: shortcut, storageKey: key)
+        }
+
         let defaults = UserDefaults.standard
-        let fullScreenEnabled = defaults.bool(
-            forKey: DefaultsKey.screenshotFullScreenShortcutEnabled)
-        let fullScreenShortcut = GlobalShortcut.saved(
-            for: DefaultsKey.screenshotFullScreenShortcut,
-            fallback: .screenshotFullScreenDefault)
-        fullScreenShortcutRegistrationFailed = !fullScreenHotkey.sync(
-            enabled: fullScreenEnabled,
-            shortcut: fullScreenShortcut,
-            storageKey: DefaultsKey.screenshotFullScreenShortcut)
-        let lastCaptureEnabled = defaults.bool(
-            forKey: DefaultsKey.screenshotLastCaptureShortcutEnabled)
-        let lastCaptureShortcut = GlobalShortcut.saved(
-            for: DefaultsKey.screenshotLastCaptureShortcut,
-            fallback: .screenshotLastCaptureDefault)
-        lastCaptureShortcutRegistrationFailed = !lastCaptureHotkey.sync(
-            enabled: lastCaptureEnabled,
-            shortcut: lastCaptureShortcut,
-            storageKey: DefaultsKey.screenshotLastCaptureShortcut)
-        let clipboardEnabled = defaults.bool(
-            forKey: DefaultsKey.screenshotClipboardShortcutEnabled)
-        let clipboardShortcut = GlobalShortcut.saved(
-            for: DefaultsKey.screenshotClipboardShortcut,
-            fallback: .screenshotClipboardDefault)
-        clipboardShortcutRegistrationFailed = !clipboardHotkey.sync(
-            enabled: clipboardEnabled,
-            shortcut: clipboardShortcut,
-            storageKey: DefaultsKey.screenshotClipboardShortcut)
-        uploadShortcutRegistrationFailed = !uploadHotkey.sync(
-            enabled: ScreenshotSharingSupport.uploadShortcutEnabled(in: defaults),
-            shortcut: GlobalShortcut.saved(for: DefaultsKey.screenshotUploadShortcut,
-                                           fallback: .screenshotUploadDefault),
-            storageKey: DefaultsKey.screenshotUploadShortcut)
+        fullScreenShortcutRegistrationFailed = registrationFailed(
+            fullScreenHotkey, enabled: defaults.bool(forKey: DefaultsKey.screenshotFullScreenShortcutEnabled),
+            key: DefaultsKey.screenshotFullScreenShortcut, fallback: .screenshotFullScreenDefault)
+        lastCaptureShortcutRegistrationFailed = registrationFailed(
+            lastCaptureHotkey, enabled: defaults.bool(forKey: DefaultsKey.screenshotLastCaptureShortcutEnabled),
+            key: DefaultsKey.screenshotLastCaptureShortcut, fallback: .screenshotLastCaptureDefault)
+        clipboardShortcutRegistrationFailed = registrationFailed(
+            clipboardHotkey, enabled: defaults.bool(forKey: DefaultsKey.screenshotClipboardShortcutEnabled),
+            key: DefaultsKey.screenshotClipboardShortcut, fallback: .screenshotClipboardDefault)
+        uploadShortcutRegistrationFailed = registrationFailed(
+            uploadHotkey, enabled: ScreenshotSharingSupport.uploadShortcutEnabled(in: defaults),
+            key: DefaultsKey.screenshotUploadShortcut, fallback: .screenshotUploadDefault)
         syncLatestCapture(with: defaults)
     }
 
@@ -1026,35 +1012,41 @@ final class ScreenshotService: ObservableObject {
     static func saveDestination(strings: ScreenshotFeatureStrings,
                                 fileExtension: String = "png") -> (url: URL, consumedNumber: Int?) {
         let manager = FileManager.default
-        var folder: URL?
-        let stored = UserDefaults.standard.string(forKey: DefaultsKey.screenshotSaveFolder) ?? ""
-        if !stored.isEmpty {
-            let expanded = (stored as NSString).expandingTildeInPath
-            var isDirectory: ObjCBool = false
-            if manager.fileExists(atPath: expanded, isDirectory: &isDirectory),
-               isDirectory.boolValue {
-                folder = URL(fileURLWithPath: expanded)
+        let defaults = UserDefaults.standard
+
+        func configuredFolder() -> URL? {
+            guard let path = defaults.string(forKey: DefaultsKey.screenshotSaveFolder),
+                  !path.isEmpty else { return nil }
+            let expanded = (path as NSString).expandingTildeInPath
+            var directory: ObjCBool = false
+            guard manager.fileExists(atPath: expanded, isDirectory: &directory),
+                  directory.boolValue else { return nil }
+            return URL(fileURLWithPath: expanded)
+        }
+
+        func saveFolder(under base: URL) -> URL {
+            let pattern = defaults.string(forKey: DefaultsKey.screenshotSaveSubfolder) ?? ""
+            let path = ScreenshotSupport.expandSaveSubfolder(pattern, date: Date())
+            guard !path.isEmpty else { return base }
+            let nested = base.appendingPathComponent(path, isDirectory: true)
+            do {
+                try manager.createDirectory(at: nested, withIntermediateDirectories: true)
+                return nested
+            } catch {
+                return base
             }
         }
-        var destination = folder
+
+        let base = configuredFolder()
             ?? manager.urls(for: .desktopDirectory, in: .userDomainMask).first
             ?? manager.homeDirectoryForCurrentUser
-        let subfolderPattern = UserDefaults.standard.string(forKey: DefaultsKey.screenshotSaveSubfolder) ?? ""
-        let subfolder = ScreenshotSupport.expandSaveSubfolder(subfolderPattern, date: Date())
-        if !subfolder.isEmpty {
-            let dated = destination.appendingPathComponent(subfolder, isDirectory: true)
-            // Only descend into the dated subfolder if we can actually create
-            // it; otherwise fall back to the base folder rather than losing
-            // the screenshot.
-            if (try? manager.createDirectory(at: dated, withIntermediateDirectories: true)) != nil {
-                destination = dated
-            }
+        let folder = saveFolder(under: base)
+        // Allocate the sequence number once, even when the name collides.
+        let file = Self.fileName(strings: strings, fileExtension: fileExtension)
+        let unique = ScreenshotSupport.uniqueFileName(file.name) { candidate in
+            manager.fileExists(atPath: folder.appendingPathComponent(candidate).path)
         }
-        let (name, consumedNumber) = Self.fileName(strings: strings, fileExtension: fileExtension)
-        let unique = ScreenshotSupport.uniqueFileName(name) { candidate in
-            manager.fileExists(atPath: destination.appendingPathComponent(candidate).path)
-        }
-        return (destination.appendingPathComponent(unique), consumedNumber)
+        return (folder.appendingPathComponent(unique), file.consumedNumber)
     }
 
     /// The default localized "Screenshot yyyy-MM-dd at HH.mm.ss.png" name

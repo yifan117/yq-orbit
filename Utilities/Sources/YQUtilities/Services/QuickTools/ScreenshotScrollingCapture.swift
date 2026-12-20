@@ -289,20 +289,20 @@ enum ScreenshotScrollingCapture {
                                   region: RecorderSupport.Region,
                                   result: CompletedResult) -> Result {
         guard !Task.isCancelled else { return .cancelled }
-        let completedSlices = footerSlice.map { slices + [$0] } ?? slices
-        guard let image = stitch(completedSlices) else {
-            return Task.isCancelled ? .cancelled : .failed
-        }
+        var strips = slices
+        if let footerSlice { strips.append(footerSlice) }
+        let image = stitch(strips)
+        // Cancellation during stitching takes precedence even if stitching failed.
         guard !Task.isCancelled else { return .cancelled }
-        let capture = ScreenshotSelectionController.Capture(
-            image: image,
-            scale: region.scale,
-            anchorRect: region.anchorRect)
+        guard let image else { return .failed }
+
+        let wrap: (ScreenshotSelectionController.Capture) -> Result
         switch result {
-        case .success: return .success(capture)
-        case .partial: return .partial(capture)
-        case .limited: return .limited(capture)
+        case .success: wrap = Result.success
+        case .partial: wrap = Result.partial
+        case .limited: wrap = Result.limited
         }
+        return wrap(.init(image: image, scale: region.scale, anchorRect: region.anchorRect))
     }
 
     /// ScreenCaptureKit can pad a region with a transparent edge row. Keeping

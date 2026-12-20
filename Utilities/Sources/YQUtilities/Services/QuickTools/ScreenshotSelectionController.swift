@@ -1162,18 +1162,23 @@ private final class ScreenshotOverlayView: NSView {
     /// be visible through NSEvent.mouseLocation yet when this runs.
     func refreshPointerState(mouseLocation: CGPoint? = nil) {
         guard let panel else { return }
+        let frame = panel.screenFrame
         let global = mouseLocation ?? controller?.currentPointerLocation ?? NSEvent.mouseLocation
-        let point = CGPoint(x: global.x - panel.screenFrame.minX,
-                            y: panel.screenFrame.maxY - global.y)
-        pointerIsInside = bounds.contains(point)
-        if pointerIsInside {
-            updatePointerHover(point)
-        } else {
-            hoveredWindow = nil
+        let local = CGPoint(x: global.x - frame.minX, y: frame.maxY - global.y)
+
+        // Both entry and exit can change the full-screen control. Resolve
+        // its visibility before choosing the cursor or requesting a redraw.
+        defer {
+            refreshFullScreenControlVisibility()
+            if pointerIsInside { refreshCursor(at: local) }
+            needsDisplay = true
         }
-        refreshFullScreenControlVisibility()
-        if pointerIsInside { refreshCursor(at: point) }
-        needsDisplay = true
+        guard bounds.contains(local) else {
+            pointerIsInside = false
+            hoveredWindow = nil
+            return
+        }
+        updatePointerHover(local)
     }
 
     func updateLoupeImage(_ image: CGImage?) {

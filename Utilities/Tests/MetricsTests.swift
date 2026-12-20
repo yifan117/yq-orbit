@@ -187,6 +187,8 @@ struct MetricsTests {
                 OrbitHandoffRegressionTests.run(suite)
                 OrbitSelectionRegressionTests.run(suite)
                 OrbitSnapshotsRegressionTests.run(suite)
+                OrbitPicturesRegressionTests.run(suite)
+                OrbitBackdropsRegressionTests.run(suite)
             }),
             ("recorder", {
                 RecorderGIFWriterTests.run(suite)

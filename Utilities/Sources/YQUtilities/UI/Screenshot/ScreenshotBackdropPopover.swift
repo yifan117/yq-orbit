@@ -46,20 +46,28 @@ enum BackdropPickerAssets {
     }
 
 
+    static func savedThumbnail(for preset: ScreenshotSupport.BackdropStyle) -> NSImage? {
+        guard preset.kind == .image, let path = preset.imagePath else { return nil }
+        return thumbnail(for: URL(fileURLWithPath: path))
+    }
+
     static func thumbnail(for url: URL) -> NSImage? {
         let key = url.path as NSString
-        if let cached = BackdropPickerAssets.thumbnailCache.object(forKey: key) { return cached }
+        if let hit = thumbnailCache.object(forKey: key) { return hit }
+        guard let pixels = previewPixels(at: url) else { return nil }
+        let preview = NSImage(cgImage: pixels, size: .zero)
+        thumbnailCache.setObject(preview, forKey: key)
+        return preview
+    }
+
+    private static func previewPixels(at url: URL) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: 220,
             kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceCreateThumbnailFromImageAlways: true
         ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-        else { return nil }
-        let image = NSImage(cgImage: cgImage, size: .zero)
-        BackdropPickerAssets.thumbnailCache.setObject(image, forKey: key)
-        return image
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
 
@@ -188,16 +196,11 @@ struct ScreenshotBackdropPopover<Model: BackdropEditing>: View {
 
     private func savedSwatch(_ preset: ScreenshotSupport.BackdropStyle, index: Int) -> some View {
         swatch(for: preset, accessibility: strings.backdropCustomLabel) {
-            Group {
-                if preset.kind == .image, let path = preset.imagePath,
-                   let thumbnail = BackdropPickerAssets.thumbnail(for: URL(fileURLWithPath: path)) {
-                    Image(nsImage: thumbnail)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                } else {
-                    LinearGradient(colors: BackdropPickerAssets.previewColors(for: preset),
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                }
+            if let thumbnail = BackdropPickerAssets.savedThumbnail(for: preset) {
+                Image(nsImage: thumbnail).resizable().aspectRatio(contentMode: .fill)
+            } else {
+                LinearGradient(colors: BackdropPickerAssets.previewColors(for: preset),
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
             }
         }
         .contextMenu {

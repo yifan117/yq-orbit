@@ -41,18 +41,25 @@ final class ScreenshotEditorModel: ObservableObject, BackdropEditing {
     @Published var tool: ScreenshotSupport.Tool {
         didSet {
             UserDefaults.standard.set(tool.rawValue, forKey: DefaultsKey.screenshotLastTool)
-            if oldValue == .expandCanvas, tool != .expandCanvas { cancelCanvasExpansion() }
-            if tool != .select { clearTextSelection() }
-            if tool != oldValue, tool != .select {
-                selectedID = nil
-                editingTextID = nil
+            if oldValue == .expandCanvas && oldValue != tool { cancelCanvasExpansion() }
+            if tool != .select {
+                clearTextSelection()
+                if oldValue != tool {
+                    selectedID = nil
+                    editingTextID = nil
+                }
             }
-            if tool == .crop, oldValue != .crop {
-                selectedID = nil
-                cropDraft = CGRect(origin: .zero, size: imageSize)
-            } else if oldValue == .crop {
+
+            // Re-selecting Crop discards its draft, just like leaving it.
+            switch (oldValue, tool) {
+            case (.crop, _):
                 cropDraft = nil
                 cropLoupePoint = nil
+            case (_, .crop):
+                selectedID = nil
+                cropDraft = CGRect(origin: .zero, size: imageSize)
+            default:
+                break
             }
         }
     }
@@ -334,23 +341,19 @@ final class ScreenshotEditorModel: ObservableObject, BackdropEditing {
     /// canvas and the exporter.
     var backdropFill: ScreenshotRenderer.BackdropFill {
         let style = backdropStyle.sanitized()
+        let stops: [(red: Double, green: Double, blue: Double)]
         switch style.kind {
         case .none:
             return .none
-        case .preset:
-            guard let id = style.presetID,
-                  let preset = ScreenshotSupport.BackdropID(rawValue: id)
-            else { return .none }
-            return .colors(preset.stops)
-        case .solid, .gradient:
-            let colors = (style.colors ?? []).map {
-                (red: $0[0], green: $0[1], blue: $0[2])
-            }
-            return colors.isEmpty ? .none : .colors(colors)
         case .image:
-            guard let backdropImage else { return .none }
-            return .image(backdropImage)
+            return backdropImage.map(ScreenshotRenderer.BackdropFill.image) ?? .none
+        case .preset:
+            stops = style.presetID.flatMap(ScreenshotSupport.BackdropID.init(rawValue:))?.stops ?? []
+        case .solid, .gradient:
+            // Sanitization guarantees three finite components per stop.
+            stops = style.colors?.map { ($0[0], $0[1], $0[2]) } ?? []
         }
+        return stops.isEmpty ? .none : .colors(stops)
     }
 
     private func reloadBackdropImageIfNeeded() {
@@ -762,23 +765,22 @@ final class ScreenshotEditorModel: ObservableObject, BackdropEditing {
     }
 
     private func applyBlurToSelection() {
-        guard let selectedID,
-              let index = annotations.firstIndex(where: { $0.id == selectedID }),
-              annotations[index].tool == .pixelate
-        else { return }
+        guard let id = selectedID, let index = annotations.firstIndex(where: { $0.id == id }) else { return }
         let mark = annotations[index]
-        guard mark.blurLevel != blurLevel
-                || mark.blurStyle != blurStyle
-                || mark.blurTextOnly != blurTextOnly
-        else { return }
-        // The sample must exist before the mark points at it, or the redraw
-        // would show the area uncovered. Without one the area keeps its look.
+        guard mark.tool == .pixelate else { return }
+        let previous = (mark.blurLevel, mark.blurStyle, mark.blurTextOnly)
+        guard previous != (blurLevel, blurStyle, blurTextOnly) else { return }
+
+        // A redraw must never expose the area while a new sample is unavailable.
         guard ensureBlurSample(blurStyle, level: blurLevel) else {
-            self.selectedID = nil
+            // Restoring the controls fires their observers. Detach the selection
+            // for the entire rollback so they cannot start another edit.
+            selectedID = nil
+            defer { selectedID = id }
             syncControls(to: mark)
-            self.selectedID = selectedID
             return
         }
+
         registerUndo()
         annotations[index].blurLevel = blurLevel
         annotations[index].blurStyle = blurStyle

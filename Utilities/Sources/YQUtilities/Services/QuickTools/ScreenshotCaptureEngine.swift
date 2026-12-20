@@ -435,21 +435,29 @@ enum ScreenshotCaptureEngine {
               !candidates.isEmpty else { return nil }
         var content: SCShareableContent?
         func independentCapture(_ id: CGWindowID, frame: CGRect, scale: CGFloat) async -> CGImage? {
-            if content == nil {
-                content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            func snapshot() async throws -> SCShareableContent {
+                if let content { return content }
+                let fetched = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                content = fetched
+                return fetched
             }
-            guard let window = content?.windows.first(where: { $0.windowID == id }) else { return nil }
-            let configuration = SCStreamConfiguration()
-            configuration.width = max(1, Int((frame.width * scale).rounded()))
-            configuration.height = max(1, Int((frame.height * scale).rounded()))
-            configuration.captureResolution = .best
-            configuration.showsCursor = false
-            configuration.colorSpaceName = CGColorSpace.sRGB
-            // A desktop-independent window may extend beyond its source display.
-            // Requested dimensions alone do not restore pixels clipped there.
-            configuration.ignoreGlobalClipSingleWindow = true
-            return try? await SCScreenshotManager.captureImage(
-                contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration)
+
+            func pixels(_ length: CGFloat) -> Int {
+                max(1, Int((length * scale).rounded()))
+            }
+
+            guard let available = try? await snapshot(),
+                  let target = available.windows.first(where: { $0.windowID == id }) else { return nil }
+            let filter = SCContentFilter(desktopIndependentWindow: target)
+            let stream = SCStreamConfiguration()
+            stream.width = pixels(frame.width)
+            stream.height = pixels(frame.height)
+            stream.captureResolution = .best
+            stream.showsCursor = false
+            stream.colorSpaceName = CGColorSpace.sRGB
+            // The layer can span displays. Request all pixels beyond the display edge too.
+            stream.ignoreGlobalClipSingleWindow = true
+            return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: stream)
         }
 
         let first = await WindowPreviewProvider.captureViaWindowServer(targetID)

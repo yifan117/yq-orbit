@@ -286,27 +286,30 @@ final class ScreenshotQuickPreviewController {
         onClose()
     }
 
-    private func perform(_ requested: Action) {
-        guard !closed else { return }
-        // Keyboard shortcuts honor the grayed-out buttons: what the
-        // after-capture action already did is not done twice.
-        guard !model.disabledActions.contains(requested) else { return }
+    private func pauseAutoDismiss() {
         dismissWork?.cancel()
         dismissWork = nil
-        if requested == .edit {
-            // Release the island's non-activating key panel before promoting
-            // the app and constructing another SwiftUI window. Defer past the
-            // button's current update rather than nesting editor layout in it.
-            let action = action
+    }
+
+    private func finishAction(completed: Bool) {
+        if completed { close() } else { scheduleAutoDismiss() }
+    }
+
+    private func perform(_ requested: Action) {
+        // Keyboard shortcuts follow the same availability rules as buttons.
+        guard !closed, !model.disabledActions.contains(requested) else { return }
+        pauseAutoDismiss()
+        switch requested {
+        case .edit:
+            // Release the key panel before editor layout. Only the handler
+            // needs to survive until the next turn of the main queue.
+            let edit = action
             close()
-            DispatchQueue.main.async { _ = action(requested) }
-            return
+            DispatchQueue.main.async { _ = edit(.edit) }
+        default:
+            let performed = action(requested)
+            finishAction(completed: !performed.isEmpty)
         }
-        guard !action(requested).isEmpty else {
-            scheduleAutoDismiss()
-            return
-        }
-        close()
     }
 
     func shareLink() {
@@ -323,23 +326,22 @@ final class ScreenshotQuickPreviewController {
     /// target finishes it the way Copy does.
     private func performSystemShare() {
         guard !closed, !systemSharing else { return }
-        dismissWork?.cancel()
-        dismissWork = nil
+        pauseAutoDismiss()
         guard let url = shareFile() else {
             NSSound.beep()
             scheduleAutoDismiss()
             return
         }
-        systemSharing = true
-        let shown = shareAnchor.present([url]) { [weak self] chosen in
+
+        // A missing anchor has no completion callback. Resolve it exactly
+        // as if the user dismissed the sheet without choosing a destination.
+        let finish = { [weak self] (chosen: Bool) in
             guard let self else { return }
             self.systemSharing = false
-            if chosen { self.close() } else { self.scheduleAutoDismiss() }
+            self.finishAction(completed: chosen)
         }
-        if !shown {
-            systemSharing = false
-            scheduleAutoDismiss()
-        }
+        systemSharing = true
+        if !shareAnchor.present([url], completion: finish) { finish(false) }
     }
 
     private func performShare(_ duration: ScreenshotShareDuration) {

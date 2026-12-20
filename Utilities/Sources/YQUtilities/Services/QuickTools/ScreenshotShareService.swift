@@ -138,16 +138,26 @@ final class ScreenshotShareService: ObservableObject {
         if record.expiresAt > Date() {
             try await deleteRemote(record)
         }
-        removedRecordIDs.insert(record.id)
+        // The remote call can suspend. Reconcile against current state only
+        // after the link has expired or revocation has succeeded.
+        removeLocalLink(id: record.id)
+    }
+
+    private func removeLocalLink(id: String) {
+        removedRecordIDs.insert(id)
         let stored = try? loadRecords()
         let remaining = normalizedRecords((stored ?? []) + records)
         records = remaining
         scheduleExpiryRefresh()
-        // Remote deletion already succeeded (or expiration already removed
-        // the image), so a local cleanup problem must not report a false
-        // deletion failure to the person.
-        if stored != nil, (try? saveRecords(remaining)) != nil {
-            removedRecordIDs.remove(record.id)
+
+        // Never overwrite an unreadable index. A failed cleanup keeps this
+        // ID hidden until refresh can reconcile the store.
+        guard stored != nil else { return }
+        do {
+            try saveRecords(remaining)
+            removedRecordIDs.remove(id)
+        } catch {
+            return
         }
     }
 
@@ -199,13 +209,17 @@ final class ScreenshotShareService: ObservableObject {
     }
 
     private func saveRecords(_ records: [ScreenshotShareRecord]) throws {
-        guard let directory = storageDirectory else {
+        guard let directory = storageDirectory, PrivateFileStore.createDirectory(at: directory)
+        else { throw ScreenshotShareError.localStorage }
+
+        let index = directory.appendingPathComponent("records.json")
+        let data: Data
+        do {
+            data = try encoder.encode(records)
+        } catch {
             throw ScreenshotShareError.localStorage
         }
-        guard PrivateFileStore.createDirectory(at: directory),
-              let data = try? encoder.encode(records),
-              PrivateFileStore.write(data, to: directory.appendingPathComponent("records.json"))
-        else { throw ScreenshotShareError.localStorage }
+        guard PrivateFileStore.write(data, to: index) else { throw ScreenshotShareError.localStorage }
     }
 
     private func normalizedRecords(_ candidates: [ScreenshotShareRecord],
