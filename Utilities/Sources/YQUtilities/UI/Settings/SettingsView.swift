@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import SwiftUI
@@ -13,26 +14,33 @@ private final class SettingsDirectoryCache {
         let featureRevision: Int
     }
 
-    private var navigationKey: Key?
-    private(set) var sections: [SettingsSidebarSection] = []
-    private(set) var items: [SettingsSidebarItem] = []
-    private var searchKey: Key?
-    private var searchState: SettingsSearchState?
-    private var searchItems: [SettingsSearchItem] = []
+    private struct Navigation {
+        let key: Key
+        let sections: [SettingsSidebarSection]
+        let items: [SettingsSidebarItem]
+    }
+
+    private struct Search {
+        let key: Key
+        let state: SettingsSearchState
+        let items: [SettingsSearchItem]
+    }
+
+    private var sidebar: Navigation?
+    private var catalogue: Search?
+    var sections: [SettingsSidebarSection] { sidebar?.sections ?? [] }
+    var items: [SettingsSidebarItem] { sidebar?.items ?? [] }
 
     func navigation(strings: Strings, language: AppLanguage,
                     superKeySource: SuperKeySource, featureRevision: Int,
                     isAvailable: (AppFeature) -> Bool) -> [SettingsSidebarSection] {
         let key = Key(language: language, superKeySource: superKeySource,
                       featureRevision: featureRevision)
-        if navigationKey != key {
-            sections = SettingsDirectory.sidebarSections(
-                strings, language: language, superKeySource: superKeySource,
-                isAvailable: isAvailable)
-            items = sections.flatMap(\.items)
-            navigationKey = key
-        }
-        return sections
+        if let sidebar, sidebar.key == key { return sidebar.sections }
+        let groups = SettingsDirectory.sidebarSections(strings, language: language,
+                                                        superKeySource: superKeySource, isAvailable: isAvailable)
+        sidebar = Navigation(key: key, sections: groups, items: groups.flatMap(\.items))
+        return groups
     }
 
     func search(strings: Strings, language: AppLanguage,
@@ -40,13 +48,11 @@ private final class SettingsDirectoryCache {
                 state: SettingsSearchState) -> [SettingsSearchItem] {
         let key = Key(language: language, superKeySource: superKeySource,
                       featureRevision: featureRevision)
-        if searchKey != key || searchState != state {
-            searchItems = SettingsDirectory.searchItems(
-                strings, language: language, superKeySource: superKeySource, state: state)
-            searchKey = key
-            searchState = state
-        }
-        return searchItems
+        if let catalogue, catalogue.key == key, catalogue.state == state { return catalogue.items }
+        let results = SettingsDirectory.searchItems(strings, language: language,
+                                                    superKeySource: superKeySource, state: state)
+        catalogue = Search(key: key, state: state, items: results)
+        return results
     }
 }
 
@@ -80,13 +86,20 @@ struct SettingsView: View {
             query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
 
-        var items: [SettingsSearchSuggestion] {
-            groups.flatMap { group in
-                (group.parentMatches ? [group.parentSuggestion] : []) + group.suggestions
-            }
-        }
+        let items: [SettingsSearchSuggestion]
+        let ids: [SettingsSearchSuggestion.ID]
 
-        var ids: [SettingsSearchSuggestion.ID] { items.map(\.id) }
+        init(query: String, groups: [SettingsSearchGroup]) {
+            self.query = query
+            self.groups = groups
+            var rows: [SettingsSearchSuggestion] = []
+            for group in groups {
+                if group.parentMatches { rows.append(group.parentSuggestion) }
+                rows.append(contentsOf: group.suggestions)
+            }
+            items = rows
+            ids = rows.map(\.id)
+        }
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.query == rhs.query && lhs.ids == rhs.ids
@@ -501,25 +514,18 @@ struct SettingsView: View {
 
     private func handleSearchKey(_ keyCode: UInt16,
                                   searchResults: [SettingsSearchSuggestion]) -> Bool {
+        guard !searchResults.isEmpty else { return false }
         switch keyCode {
-        case 126: // Up
-            guard !searchResults.isEmpty else { return false }
+        case 125, 126:
+            let step = keyCode == 125 ? 1 : -1
             activeSearchIndex = SettingsSearchSupport.moveSelection(
-                index: activeSearchIndex, delta: -1, count: searchResults.count)
-            return true
-        case 125: // Down
-            guard !searchResults.isEmpty else { return false }
-            activeSearchIndex = SettingsSearchSupport.moveSelection(
-                index: activeSearchIndex, delta: 1, count: searchResults.count)
-            return true
-        case 36, 76: // Return / Keypad Enter
-            guard let index = activeSearchIndex,
-                  searchResults.indices.contains(index) else { return false }
-            requestSearchItem(searchResults[index])
-            return true
-        default:
-            return false
+                index: activeSearchIndex, delta: step, count: searchResults.count)
+        case 36, 76:
+            guard let selected = activeSearchIndex, searchResults.indices.contains(selected) else { return false }
+            requestSearchItem(searchResults[selected])
+        default: return false
         }
+        return true
     }
 
     private func updateSearchSelection(previous: SearchResultsSnapshot,
@@ -618,25 +624,19 @@ struct SettingsView: View {
     /// switched off in the hub; fall back to the hub itself, where the
     /// feature can be brought back.
     private func ensureVisiblePage() {
-        if !isPageVisible(router.page) {
+        let page = router.page
+        guard isPageVisible(page) else {
             router.page = .features
             return
         }
-        guard router.destination.sectionAnchor != nil,
-              !sidebarItems.contains(where: { $0.destination == router.destination }) else { return }
-        switch router.page {
-        case .general:
-            // General stays visible when one of its tools is uninstalled.
-            router.request(FeatureSettingsDestination(.general), replacingVisit: true)
-        case .energy:
-            // Energy has no overview row. A history visit to an uninstalled
-            // tool should show another available tool, not an empty detail.
-            if let available = sidebarItems.first(where: { $0.destination.page == .energy }) {
-                router.request(available.destination, replacingVisit: true)
-            }
-        default:
-            break
+        guard router.destination.sectionAnchor != nil, page == .general || page == .energy else { return }
+        // General has its own overview. Energy always needs a specific tool.
+        var replacement: FeatureSettingsDestination? = page == .general ? .init(.general) : nil
+        for row in sidebarItems where row.destination.page == page {
+            if row.destination == router.destination { return }
+            if replacement == nil { replacement = row.destination }
         }
+        if let replacement { router.request(replacement, replacingVisit: true) }
     }
 
     private func isPageVisible(_ page: SettingsPage) -> Bool {
@@ -987,23 +987,16 @@ struct ReleaseNotesSettings: View {
     }
 
     private func releaseNoteImage(_ image: ReleaseNoteImage) -> NSImage? {
-        var path = image.path
-        if let resourcesRange = path.range(of: "Resources/") {
-            path = String(path[resourcesRange.lowerBound...])
-        }
-        if path.hasPrefix("Resources/") {
-            path.removeFirst("Resources/".count)
-        }
-        let nsPath = path as NSString
-        let ext = nsPath.pathExtension
-        let name = (nsPath.deletingPathExtension as NSString).lastPathComponent
-        let directory = nsPath.deletingLastPathComponent
-        guard !name.isEmpty, !ext.isEmpty else { return nil }
-        let subdirectory = directory.isEmpty || directory == "." ? nil : directory
-        guard let url = Bundle.main.url(forResource: name,
-                                        withExtension: ext,
-                                        subdirectory: subdirectory) else { return nil }
-        return NSImage(contentsOf: url)
+        let marker = image.path.range(of: "Resources/")
+        let start = marker?.upperBound ?? image.path.startIndex
+        let resource = String(image.path[start...]) as NSString
+        let name = (resource.deletingPathExtension as NSString).lastPathComponent
+        let suffix = resource.pathExtension
+        guard !suffix.isEmpty, !name.isEmpty else { return nil }
+        let folder = resource.deletingLastPathComponent
+        return Bundle.main.url(forResource: name, withExtension: suffix,
+                               subdirectory: ["", "."].contains(folder) ? nil : folder)
+            .flatMap { NSImage(contentsOf: $0) }
     }
 
     private func iconName(for title: String) -> String {

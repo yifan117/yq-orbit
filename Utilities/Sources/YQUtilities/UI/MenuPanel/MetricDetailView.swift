@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share process loading and compute metric headlines from a single snapshot.
 
 import AppKit
 import SwiftUI
@@ -144,6 +145,63 @@ struct ActivityMonitorButton: View {
     }
 }
 
+/// Each panel has its own generation. A newer refresh retires both
+/// delayed starts and already running reads without cancelling the sampler.
+@MainActor
+struct PanelProcessFeed: DynamicProperty {
+    @State private(set) var rows: [ProcessUsage] = []
+    @State private(set) var loading = false
+    @State private var generation = 0
+    @State private var networkActive = false
+
+    func monitorNetwork(_ enabled: Bool) {
+        guard enabled != networkActive else { return }
+        networkActive = enabled
+        let service = ProcessUsageService.shared
+        if enabled { service.startNetworkMonitoring() }
+        else { service.stopNetworkMonitoring() }
+    }
+
+    func clear() {
+        generation &+= 1
+        rows = []
+        loading = false
+        monitorNetwork(false)
+    }
+
+    func refresh(_ kind: BreakdownKind, limit: Int, force: Bool, delay: TimeInterval,
+                 accepts: @escaping () -> Bool, willRead: @escaping () -> Void = {},
+                 sample: @escaping () -> [ProcessUsage], retry: @escaping () -> Void) {
+        if force {
+            let previous = ProcessUsageService.shared.cachedTop(kind, limit: limit)
+            rows = previous ?? []
+            loading = previous == nil
+        }
+
+        generation &+= 1
+        let ticket = generation
+        let current = { generation == ticket && accepts() }
+        let begin = {
+            guard current() else { return }
+            willRead()
+            loading = rows.isEmpty
+            DispatchQueue.global(qos: .utility).async {
+                let result = sample()
+                let warming = kind == .network && ProcessUsageService.shared.networkMonitoringIsWarmingUp
+                DispatchQueue.main.async {
+                    guard current() else { return }
+                    let needsRetry = result.isEmpty && warming
+                    loading = needsRetry
+                    if rows.isEmpty || !result.isEmpty { rows = result }
+                    if needsRetry { retry() }
+                }
+            }
+        }
+        guard delay > 0 else { begin(); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { begin() }
+    }
+}
+
 struct MetricDetailView: View {
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var monitor = SystemMonitor.shared
@@ -153,12 +211,13 @@ struct MetricDetailView: View {
     @AppStorage(DefaultsKey.monitorInterval) private var monitorInterval = 2
     @AppStorage(DefaultsKey.networkSpeedUnit) private var speedUnit = NetworkSpeedUnit.bytes
     let kind: MetricDetailKind
-    @State private var processRows: [ProcessUsage] = []
-    @State private var processRowsLoading = false
+    private var processes = PanelProcessFeed()
     @State private var lastProcessRefresh = Date.distantPast
-    @State private var refreshSerial = 0
-    @State private var networkMonitoringActive = false
     private let processLimit = 15
+
+    init(kind: MetricDetailKind) {
+        self.kind = kind
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -171,31 +230,20 @@ struct MetricDetailView: View {
                 processCard
             }
         }
-        .onAppear {
-            if kind == .network {
-                startNetworkMonitoringIfNeeded()
-            }
-            refreshProcessRows(force: true, delay: 0.2)
-        }
-        .onChange(of: kind) { oldKind, newKind in
-            if oldKind == .network, newKind != .network {
-                stopNetworkMonitoringIfNeeded()
-            } else if oldKind != .network, newKind == .network {
-                startNetworkMonitoringIfNeeded()
-            }
-            refreshProcessRows(force: true, delay: 0.2)
-        }
+        .onAppear { startDetail() }
+        .onChange(of: kind) { _, _ in startDetail() }
         .onReceive(monitor.$snapshot) { _ in refreshProcessRows(force: false) }
-        .onDisappear {
-            refreshSerial &+= 1
-            processRows = []
-            processRowsLoading = false
-            stopNetworkMonitoringIfNeeded()
-        }
+        .onDisappear { processes.clear() }
+    }
+
+    private func startDetail() {
+        processes.monitorNetwork(kind == .network)
+        refreshProcessRows(force: true, delay: 0.2)
     }
 
     private var summaryCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let headline = summary(monitor.snapshot)
+        return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: kind.symbolName)
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
@@ -203,11 +251,11 @@ struct MetricDetailView: View {
                     .frame(width: 30, height: 30)
                     .background(summaryColor.opacity(0.12), in: Circle())
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(primaryValue)
+                    Text(headline.value)
                         .contentTransition(.numericText())
                         .font(.system(size: 28, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                    Text(secondaryValue)
+                    Text(headline.subtitle)
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -354,12 +402,12 @@ struct MetricDetailView: View {
                 Spacer(minLength: 0)
                 ActivityMonitorButton()
             }
-            if processRows.isEmpty {
-                Text(processRowsLoading ? l10n.s.breakdownMeasuring : emptyProcessText)
+            if processes.rows.isEmpty {
+                Text(processes.loading ? l10n.s.breakdownMeasuring : emptyProcessText)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
             } else {
-                ForEach(processRows) { row in
+                ForEach(processes.rows) { row in
                     ProcessUsageRow(row: row, value: processValue(row))
                 }
             }
@@ -370,17 +418,16 @@ struct MetricDetailView: View {
     private var detailRows: [MetricDetailRow] {
         let snapshot = monitor.snapshot
         switch kind {
-        case .cpu:
-            return [
-                row(l10n.s.usageSection, snapshot.cpuUsage.map(MetricFormat.percent) ?? l10n.s.networkMeasuring),
-                row(l10n.s.temperatures, snapshot.cpuTemperature.map(formatTemperature) ?? l10n.s.monitorUnavailable),
-                row(l10n.s.systemUptime, SystemSection.uptimeString()),
+        case .cpu, .gpu:
+            let cpu = kind == .cpu
+            let usage = cpu ? snapshot.cpuUsage : snapshot.gpuUsage
+            let degrees = cpu ? snapshot.cpuTemperature : snapshot.gpuTemperature
+            var values = [
+                row(l10n.s.usageSection, usage.map(MetricFormat.percent) ?? l10n.s.networkMeasuring),
+                row(l10n.s.temperatures, degrees.map(formatTemperature) ?? l10n.s.monitorUnavailable)
             ]
-        case .gpu:
-            return [
-                row(l10n.s.usageSection, snapshot.gpuUsage.map(MetricFormat.percent) ?? l10n.s.networkMeasuring),
-                row(l10n.s.temperatures, snapshot.gpuTemperature.map(formatTemperature) ?? l10n.s.monitorUnavailable),
-            ]
+            if cpu { values.append(row(l10n.s.systemUptime, SystemSection.uptimeString())) }
+            return values
         case .memory:
             let metric = MonitorMemoryMetric.current
             let memoryValue = metric.value(in: snapshot)
@@ -390,14 +437,11 @@ struct MetricDetailView: View {
                 row(metric.title(in: l10n.s), "\(used) / \(total)"),
                 row(l10n.s.memoryPressure, pressureText(snapshot.memoryPressure), showsPressure: true),
             ]
-            if let compressed = snapshot.memoryCompressed {
-                rows.append(row(l10n.s.memoryCompressed, formatMemory(compressed)))
-            }
-            if let cached = snapshot.memoryCached {
-                rows.append(row(l10n.s.memoryCachedFiles, formatMemory(cached)))
-            }
-            if let swapUsed = snapshot.memorySwapUsed {
-                rows.append(row(l10n.s.memorySwapUsed, formatMemory(swapUsed)))
+            let extras = [(l10n.s.memoryCompressed, snapshot.memoryCompressed),
+                          (l10n.s.memoryCachedFiles, snapshot.memoryCached),
+                          (l10n.s.memorySwapUsed, snapshot.memorySwapUsed)]
+            for (title, bytes) in extras {
+                if let bytes { rows.append(row(title, formatMemory(bytes))) }
             }
             return rows
         case .network:
@@ -408,62 +452,9 @@ struct MetricDetailView: View {
                     snapshot.netUpBytesPerSec.map { MetricFormat.networkRate($0) } ?? l10n.s.networkMeasuring),
                 row(l10n.s.networkThisSession, sessionNetworkText(snapshot)),
             ]
-        case .disk:
-            guard let disk = primaryDisk(from: snapshot.disk) else {
-                return [row(l10n.s.diskSection, l10n.s.diskNoDisks)]
-            }
-            let activity = diskActivity(from: snapshot.disk)
-            var rows: [MetricDetailRow] = [
-                row(disk.name, "\(MetricFormat.percent(disk.usedFraction)) \(l10n.s.diskUsed)"),
-                row(l10n.s.diskAvailable, MetricFormat.diskBytes(disk.freeBytes)),
-            ]
-            if let purgeable = disk.purgeableBytes, purgeable >= 500_000_000 {
-                rows.append(row(l10n.s.diskPurgeable, MetricFormat.diskBytes(purgeable)))
-            }
-            rows.append(contentsOf: [
-                row(l10n.s.diskRead, activity.map { MetricFormat.bytesPerSec($0.read) } ?? l10n.s.networkMeasuring),
-                row(l10n.s.diskWrite, activity.map { MetricFormat.bytesPerSec($0.write) } ?? l10n.s.networkMeasuring),
-            ])
-            return rows
-        case .battery:
-            let power = snapshot.power
-            var rows: [MetricDetailRow] = []
-            if PowerSampler.hasInternalBattery {
-                rows.append(contentsOf: [
-                    row(l10n.s.batteryCharge, power?.chargePercent.map { "\($0)%" } ?? l10n.s.networkMeasuring),
-                    row(l10n.s.powerBattery, batteryFlowText(power)),
-                    row(l10n.s.temperatures, snapshot.batteryTemperature.map(formatTemperature) ?? l10n.s.monitorUnavailable),
-                    row(l10n.s.powerHealth, power?.healthPercent.map { "\(Int($0.rounded()))%" } ?? "-"),
-                    row(l10n.s.powerCycles, power?.cycleCount.map(String.init) ?? "-"),
-                ])
-            }
-            if snapshot.peripheralBatteries.isEmpty {
-                rows.append(row(l10n.s.monitorShowPeripheralBattery,
-                                l10n.s.peripheralBatteryNoDevices,
-                                wrapsValue: true))
-            } else {
-                for device in PeripheralBatterySupport.sorted(snapshot.peripheralBatteries).prefix(5) {
-                    rows.append(row(device.name, "\(device.percent)%"))
-                }
-            }
-            return rows
-        case .power:
-            let power = snapshot.power
-            var rows = [
-                row(l10n.s.powerSystem, power?.systemWatts.map(MetricFormat.watts) ?? l10n.s.networkMeasuring),
-                row(l10n.s.powerAdapter, adapterText(power)),
-            ]
-            if PowerSampler.hasInternalBattery {
-                rows.append(row(l10n.s.powerBattery, batteryFlowText(power)))
-                if let power, power.hasBattery,
-                   !power.externalConnected, !power.isCharging {
-                    let strings = FeatureStrings.batteryTime(l10n.language)
-                    rows.append(row(strings.title,
-                                    power.timeRemainingSeconds.flatMap(BatteryTimeSupport.formatted)
-                                        ?? strings.calculating))
-                }
-            }
-            return rows
+        case .disk: return diskRows(snapshot.disk)
+        case .battery: return batteryRows(snapshot)
+        case .power: return powerRows(snapshot.power)
         case .fan:
             let strings = FeatureStrings.fanControl(l10n.language)
             guard !snapshot.fanSpeeds.isEmpty else {
@@ -487,74 +478,45 @@ struct MetricDetailView: View {
         }
     }
 
-    private var primaryValue: String {
-        let snapshot = monitor.snapshot
+    private func summary(_ snapshot: SystemSnapshot) -> (value: String, subtitle: String) {
+        let s = l10n.s
+        let power = snapshot.power
         switch kind {
-        case .cpu:
-            return snapshot.cpuUsage.map(MetricFormat.percent) ?? "-"
-        case .gpu:
-            return snapshot.gpuUsage.map(MetricFormat.percent) ?? "-"
+        case .cpu, .gpu:
+            let usage = kind == .cpu ? snapshot.cpuUsage : snapshot.gpuUsage
+            let degrees = kind == .cpu ? snapshot.cpuTemperature : snapshot.gpuTemperature
+            return (usage.map(MetricFormat.percent) ?? "-", degrees.map(formatTemperature) ?? s.temperatures)
         case .memory:
-            let memoryValue = MonitorMemoryMetric.current.value(in: snapshot)
-            guard let used = memoryValue, let total = snapshot.memoryTotal, total > 0 else { return "-" }
-            return MetricFormat.percent(Double(used) / Double(total))
+            guard let used = MonitorMemoryMetric.current.value(in: snapshot),
+                  let total = snapshot.memoryTotal else { return ("-", s.memoryPressure) }
+            let ratio = total > 0 ? MetricFormat.percent(Double(used) / Double(total)) : "-"
+            return (ratio, "\(formatMemory(used)) / \(formatMemory(total))")
         case .network:
-            return snapshot.netDownBytesPerSec.map { MetricFormat.networkRateCompact($0) } ?? "-"
-        case .disk:
-            return primaryDisk(from: snapshot.disk).map { MetricFormat.percent($0.usedFraction) } ?? "-"
-        case .battery:
-            if PowerSampler.hasInternalBattery {
-                return snapshot.power?.chargePercent.map { "\($0)%" } ?? "-"
+            func rate(_ bytes: Double?) -> String {
+                bytes.map { MetricFormat.networkRateCompact($0) } ?? "-"
             }
-            return PeripheralBatterySupport.sorted(snapshot.peripheralBatteries).first
-                .map { "\($0.percent)%" } ?? "-"
-        case .power:
-            return snapshot.power?.systemWatts.map(MetricFormat.wattsCompact) ?? "-"
-        case .fan:
-            let strings = FeatureStrings.fanControl(l10n.language)
-            guard let rpm = snapshot.fanSpeeds.first else { return "-" }
-            return String(format: strings.rpmFormat, Int(rpm.rounded()))
-        case .connectedDevices:
-            return "\(snapshot.connectedDevices.count)"
-        }
-    }
-
-    private var secondaryValue: String {
-        let snapshot = monitor.snapshot
-        switch kind {
-        case .cpu:
-            return snapshot.cpuTemperature.map(formatTemperature) ?? l10n.s.temperatures
-        case .gpu:
-            return snapshot.gpuTemperature.map(formatTemperature) ?? l10n.s.temperatures
-        case .memory:
-            let memoryValue = MonitorMemoryMetric.current.value(in: snapshot)
-            guard let used = memoryValue, let total = snapshot.memoryTotal else { return l10n.s.memoryPressure }
-            return "\(formatMemory(used)) / \(formatMemory(total))"
-        case .network:
-            return "\(l10n.s.networkUpload) \(snapshot.netUpBytesPerSec.map { MetricFormat.networkRateCompact($0) } ?? "-")"
+            return (rate(snapshot.netDownBytesPerSec), "\(s.networkUpload) \(rate(snapshot.netUpBytesPerSec))")
         case .disk:
-            guard let disk = primaryDisk(from: snapshot.disk) else { return l10n.s.diskNoDisks }
-            return "\(MetricFormat.diskBytes(disk.freeBytes)) \(l10n.s.diskAvailable)"
+            guard let drive = primaryDisk(from: snapshot.disk) else { return ("-", s.diskNoDisks) }
+            return (MetricFormat.percent(drive.usedFraction), "\(MetricFormat.diskBytes(drive.freeBytes)) \(s.diskAvailable)")
         case .battery:
-            if PowerSampler.hasInternalBattery {
-                return powerStateText(BatteryPowerSupport.state(
-                    isCharging: snapshot.power?.isCharging ?? false,
-                    externalConnected: snapshot.power?.externalConnected ?? false,
-                    hasBattery: true))
+            guard PowerSampler.hasInternalBattery else {
+                let device = PeripheralBatterySupport.sorted(snapshot.peripheralBatteries).first
+                return (device.map { "\($0.percent)%" } ?? "-", device?.name ?? s.peripheralBatteryNoDevices)
             }
-            return PeripheralBatterySupport.sorted(snapshot.peripheralBatteries).first?.name
-                ?? l10n.s.peripheralBatteryNoDevices
+            let state = BatteryPowerSupport.state(isCharging: power?.isCharging == true,
+                                                   externalConnected: power?.externalConnected == true,
+                                                   hasBattery: true)
+            return (power?.chargePercent.map { "\($0)%" } ?? "-", powerStateText(state))
         case .power:
-            return powerSubtitle(snapshot.power)
+            return (power?.systemWatts.map(MetricFormat.wattsCompact) ?? "-", powerSubtitle(power))
         case .fan:
-            let strings = FeatureStrings.fanControl(l10n.language)
-            return snapshot.fanSpeeds.isEmpty
-                ? strings.menuBarTitle
-                : String(format: strings.fanNameFormat, 1)
+            let labels = FeatureStrings.fanControl(l10n.language)
+            guard let speed = snapshot.fanSpeeds.first else { return ("-", labels.menuBarTitle) }
+            return (String(format: labels.rpmFormat, Int(speed.rounded())), String(format: labels.fanNameFormat, 1))
         case .connectedDevices:
             let count = snapshot.connectedDevices.count
-            let strings = FeatureStrings.connectedDevices(l10n.language)
-            return strings.formattedCount(count)
+            return (String(count), FeatureStrings.connectedDevices(l10n.language).formattedCount(count))
         }
     }
 
@@ -649,72 +611,23 @@ struct MetricDetailView: View {
     }
 
     private func refreshProcessRows(force: Bool, delay: TimeInterval = 0) {
-        guard let processKind = kind.processKind else { return }
-        if force {
-            if let cached = ProcessUsageService.shared.cachedTop(processKind, limit: processLimit) {
-                processRows = cached
-                processRowsLoading = false
-            } else {
-                processRows = []
-                processRowsLoading = true
-            }
+        guard let source = kind.processKind else { return }
+        if !force {
+            let period = source.processRefreshInterval(configuredMonitorInterval: monitorInterval)
+            guard Date().timeIntervalSince(lastProcessRefresh) >= 0.8 * period else { return }
         }
-        guard force || Date().timeIntervalSince(lastProcessRefresh) >= processKind.processRefreshInterval(
-            configuredMonitorInterval: monitorInterval
-        ) * 0.8
-        else { return }
-
-        refreshSerial &+= 1
-        let serial = refreshSerial
-        let sampleInterval = percentageSampleInterval
-        let cpuPercentage = monitor.snapshot.cpuUsage.map { $0 * 100 }
-        let gpuPercentage = monitor.snapshot.gpuUsage.map { $0 * 100 }
-        let run = {
-            guard self.refreshSerial == serial,
-                  self.kind.processKind == processKind else { return }
-            self.lastProcessRefresh = Date()
-            self.processRowsLoading = self.processRows.isEmpty
-            DispatchQueue.global(qos: .utility).async {
-                let rows = ProcessUsageService.shared.top(processKind,
-                                                          limit: processLimit,
-                                                          sampleInterval: sampleInterval,
-                                                          cpuPercentage: cpuPercentage,
-                                                          gpuPercentage: gpuPercentage)
-                let isWarmingUp = processKind == .network && ProcessUsageService.shared.networkMonitoringIsWarmingUp
-                DispatchQueue.main.async {
-                    guard self.refreshSerial == serial,
-                          self.kind.processKind == processKind else { return }
-                    self.processRowsLoading = rows.isEmpty && isWarmingUp
-                    if !rows.isEmpty || self.processRows.isEmpty {
-                        self.processRows = rows
-                    }
-                    if rows.isEmpty && isWarmingUp {
-                        self.refreshProcessRows(force: true, delay: 1.0)
-                    }
-                }
-            }
-        }
-        if delay > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: run)
-        } else {
-            run()
-        }
-    }
-
-    private var percentageSampleInterval: TimeInterval {
-        TimeInterval(Defaults.sanitizedMonitorInterval(monitorInterval))
-    }
-
-    private func startNetworkMonitoringIfNeeded() {
-        guard !networkMonitoringActive else { return }
-        networkMonitoringActive = true
-        ProcessUsageService.shared.startNetworkMonitoring()
-    }
-
-    private func stopNetworkMonitoringIfNeeded() {
-        guard networkMonitoringActive else { return }
-        networkMonitoringActive = false
-        ProcessUsageService.shared.stopNetworkMonitoring()
+        let interval = TimeInterval(Defaults.sanitizedMonitorInterval(monitorInterval))
+        let snapshot = monitor.snapshot
+        let cpu = snapshot.cpuUsage.map { $0 * 100 }
+        let gpu = snapshot.gpuUsage.map { $0 * 100 }
+        let limit = processLimit
+        processes.refresh(source, limit: limit, force: force, delay: delay,
+                          accepts: { kind.processKind == source },
+                          willRead: { lastProcessRefresh = Date() },
+                          sample: {
+                              ProcessUsageService.shared.top(source, limit: limit, sampleInterval: interval,
+                                                             cpuPercentage: cpu, gpuPercentage: gpu)
+                          }, retry: { refreshProcessRows(force: true, delay: 1) })
     }
 
     private func processValue(_ row: ProcessUsage) -> String {
@@ -736,12 +649,15 @@ struct MetricDetailView: View {
     }
 
     private func diskActivity(from reading: DiskReading?) -> (read: Double, write: Double)? {
-        let devices = reading?.uniqueIODevices ?? []
-        guard !devices.isEmpty else { return nil }
-        let readValues = devices.compactMap(\.readBytesPerSec)
-        let writeValues = devices.compactMap(\.writeBytesPerSec)
-        guard !readValues.isEmpty || !writeValues.isEmpty else { return nil }
-        return (readValues.reduce(0, +), writeValues.reduce(0, +))
+        guard let reading else { return nil }
+        var totals: (read: Double, write: Double)?
+        for device in reading.uniqueIODevices {
+            guard device.readBytesPerSec != nil || device.writeBytesPerSec != nil else { continue }
+            let previous = totals ?? (read: 0, write: 0)
+            totals = (previous.read + (device.readBytesPerSec ?? 0),
+                      previous.write + (device.writeBytesPerSec ?? 0))
+        }
+        return totals
     }
 
     private func formatTemperature(_ celsius: Double) -> String {
@@ -799,6 +715,51 @@ struct MetricDetailView: View {
         case .onBattery: return l10n.s.powerOnBattery
         case .unavailable: return l10n.s.powerUnavailable
         }
+    }
+
+    private func diskRows(_ reading: DiskReading?) -> [MetricDetailRow] {
+        let s = l10n.s
+        guard let drive = primaryDisk(from: reading) else { return [row(s.diskSection, s.diskNoDisks)] }
+        let usage = MetricFormat.percent(drive.usedFraction)
+        var result = [row(drive.name, "\(usage) \(s.diskUsed)"),
+                      row(s.diskAvailable, MetricFormat.diskBytes(drive.freeBytes))]
+        if let bytes = drive.purgeableBytes, bytes >= 500_000_000 {
+            result.append(row(s.diskPurgeable, MetricFormat.diskBytes(bytes)))
+        }
+        let rates = diskActivity(from: reading)
+        for (label, rate) in [(s.diskRead, rates?.read), (s.diskWrite, rates?.write)] {
+            result.append(row(label, rate.map { MetricFormat.bytesPerSec($0) } ?? s.networkMeasuring))
+        }
+        return result
+    }
+
+    private func batteryRows(_ snapshot: SystemSnapshot) -> [MetricDetailRow] {
+        let s = l10n.s
+        let devices = snapshot.peripheralBatteries
+        let accessories = devices.isEmpty
+            ? [row(s.monitorShowPeripheralBattery, s.peripheralBatteryNoDevices, wrapsValue: true)]
+            : PeripheralBatterySupport.sorted(devices).prefix(5).map { row($0.name, "\($0.percent)%") }
+        guard PowerSampler.hasInternalBattery else { return accessories }
+        let battery = snapshot.power
+        let charge = battery?.chargePercent.map { "\($0)%" } ?? s.networkMeasuring
+        let health = battery?.healthPercent.map { "\(Int($0.rounded()))%" } ?? "-"
+        let temperature = snapshot.batteryTemperature.map(formatTemperature) ?? s.monitorUnavailable
+        return [row(s.batteryCharge, charge), row(s.powerBattery, batteryFlowText(battery)),
+                row(s.temperatures, temperature), row(s.powerHealth, health),
+                row(s.powerCycles, battery?.cycleCount.map(String.init) ?? "-")] + accessories
+    }
+
+    private func powerRows(_ power: PowerReading?) -> [MetricDetailRow] {
+        let s = l10n.s
+        let system = power?.systemWatts.map(MetricFormat.watts) ?? s.networkMeasuring
+        var result = [row(s.powerSystem, system), row(s.powerAdapter, adapterText(power))]
+        guard PowerSampler.hasInternalBattery else { return result }
+        result.append(row(s.powerBattery, batteryFlowText(power)))
+        guard let power, power.hasBattery, !power.isCharging, !power.externalConnected else { return result }
+        let labels = FeatureStrings.batteryTime(l10n.language)
+        let estimate = power.timeRemainingSeconds.flatMap(BatteryTimeSupport.formatted)
+        result.append(row(labels.title, estimate ?? labels.calculating))
+        return result
     }
 
     private func mbps(_ value: Double) -> String {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -158,18 +159,23 @@ struct CommandBarAppShortcutsView: View {
 
     private func visibleApps(shortcuts: [String: GlobalShortcut], aliases: [String: String],
                              pins: Set<String>) -> [CommandBarEntry] {
-        let query = CommandBarSearch.normalized(query)
-        // Several installed copies share one durable binding. Show that
-        // binding once, using the same last entry the service launches.
-        let entries = service.appEntries.reversed()
-        let unique = CommandBarSearch.firstOccurrences(of: entries.map(\.stableKey))
-        let candidates = Array(entries)
-        let visible = unique.map { candidates[$0] }.filter { entry in
-            let included = filter == .all
-                || (filter == .pinned && pins.contains(entry.stableKey))
-                || (filter == .shortcuts && shortcuts[entry.stableKey] != nil)
-            return included && (query.isEmpty || CommandBarSearch.normalized(
-                "\(entry.title) \(entry.keywords) \(aliases[entry.stableKey] ?? "")").contains(query))
+        let needle = CommandBarSearch.normalized(query)
+        // The last installed copy wins even when only an older copy matches.
+        var handled = Set<String>()
+        var visible: [CommandBarEntry] = []
+        for entry in service.appEntries.reversed() {
+            let key = entry.stableKey
+            guard handled.insert(key).inserted else { continue }
+            switch filter {
+            case .pinned where !pins.contains(key): continue
+            case .shortcuts where shortcuts[key] == nil: continue
+            default: break
+            }
+            if !needle.isEmpty {
+                let label = [entry.title, entry.keywords, aliases[key] ?? ""].joined(separator: " ")
+                guard CommandBarSearch.normalized(label).contains(needle) else { continue }
+            }
+            visible.append(entry)
         }
         let order = sortOrder.first ?? AppColumnOrder(column: .name)
         return CommandBarAppSort.sorted(visible, by: order.column, ascending: order.order == .forward,

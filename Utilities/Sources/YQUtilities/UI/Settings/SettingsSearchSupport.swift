@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 
@@ -24,21 +25,25 @@ struct SettingsSearchTerms {
 
     /// A feature can gate a control on another page, such as General's shortcut.
     func item(on parent: SettingsSearchItem) -> SettingsSearchItem {
-        if let notch {
-            let destination = FeatureSettingsDestination(notch: notch)
-            if let feature, feature.settingsDestination == destination {
-                return SettingsSearchItem(id: .feature(feature), destination: destination,
-                                          title: parent.title, icon: feature.symbolName, feature: feature)
+        let destination = notch.map { FeatureSettingsDestination(notch: $0) }
+        if let feature {
+            let target = feature.settingsDestination
+            let local: Bool
+            if let destination {
+                local = destination == target
+            } else if case .page(let page) = parent.id {
+                local = page != .features && page == target.page && parent.feature != feature
+            } else {
+                local = false
             }
-            return SettingsSearchItem(id: .notch(notch), destination: destination,
-                                      title: parent.title, icon: parent.icon, feature: feature)
+            if local {
+                return .init(id: .feature(feature), destination: target, title: parent.title,
+                             icon: feature.symbolName, feature: feature)
+            }
         }
-        if case .page(let page) = parent.id, page != .features, let feature,
-           feature.settingsDestination.page == page, feature != parent.feature {
-            return SettingsSearchItem(id: .feature(feature), destination: feature.settingsDestination,
-                                      title: parent.title, icon: feature.symbolName, feature: feature)
-        }
-        return parent
+        guard let notch, let destination else { return parent }
+        return .init(id: .notch(notch), destination: destination, title: parent.title,
+                     icon: parent.icon, feature: feature)
     }
 }
 
@@ -112,10 +117,47 @@ struct SettingsSearchGroup: Identifiable {
 /// Pure filtering for the Settings sidebar search field, so the matching
 /// rules (case, accents, word prefixes) are covered by the unit harness.
 enum SettingsSearchSupport {
-    private enum MatchRank {
-        case exactTitle
-        case title
-        case keyword
+    private enum MatchRank: CaseIterable { case exactTitle, title, keyword }
+
+    /// Fold and expand once per search. An alias can find a title but only the
+    /// original spelling can promote it into the exact-match tier.
+    private struct Query {
+        let literal: String
+        let expanded: String?
+
+        init(_ input: String) {
+            let text = fold(input)
+            literal = text
+            let words = text.split(separator: " ").map(String.init)
+            if words.contains(where: { synonyms[$0] != nil }) {
+                expanded = words.map { synonyms[$0] ?? $0 }.joined(separator: " ")
+            } else {
+                expanded = nil
+            }
+        }
+
+        func containsMatch(_ folded: String) -> Bool {
+            if folded.contains(literal) { return true }
+            guard let expanded else { return false }
+            return folded.contains(expanded)
+        }
+
+        func rank(_ title: String, keywords: @autoclosure () -> [String]) -> MatchRank? {
+            let name = fold(title)
+            if name == literal { return .exactTitle }
+            if containsMatch(name) { return .title }
+            return keywords().contains { containsMatch(fold($0)) } ? .keyword : nil
+        }
+
+        func ranked(_ items: [SettingsSearchItem]) -> [SettingsSearchItem] {
+            guard !literal.isEmpty else { return items }
+            var tiers: [MatchRank: [SettingsSearchItem]] = [:]
+            for item in items {
+                guard let tier = rank(item.title, keywords: item.keywords) else { continue }
+                tiers[tier, default: []].append(item)
+            }
+            return MatchRank.allCases.flatMap { tiers[$0] ?? [] }
+        }
     }
 
     /// Every feature contributes a localized label and exact Settings
@@ -174,33 +216,31 @@ enum SettingsSearchSupport {
     /// carrying the feature identity needed for unavailable-feature routing.
     static func combinedItems(pageItems: [SettingsSearchItem],
                                featureItems: [SettingsSearchItem]) -> [SettingsSearchItem] {
-        let mergedPageItems = pageItems.map { pageItem -> SettingsSearchItem in
-            guard let match = featureItems.first(where: {
-                shouldMerge(pageItem: pageItem, featureItem: $0)
-            }) else { return pageItem }
-            var merged = pageItem
-            merged.feature = match.feature
-            return merged
+        // Index only well-formed feature identities. A section can share a
+        // page without being another owner of its overview.
+        var candidates: [FeatureSettingsDestination: Set<AppFeature>] = [:]
+        for row in featureItems {
+            guard case .feature(let id) = row.id, row.feature == id else { continue }
+            candidates[row.destination, default: []].insert(id)
         }
-        let dedupedFeatureItems = featureItems.filter { featureItem in
-            !pageItems.contains { pageItem in
-                shouldMerge(pageItem: pageItem, featureItem: featureItem)
-            }
-        }
-        return mergedPageItems + dedupedFeatureItems
-    }
 
-    private static func shouldMerge(pageItem: SettingsSearchItem,
-                                    featureItem: SettingsSearchItem) -> Bool {
-        guard case .page(let page) = pageItem.id,
-              page == pageItem.destination.page,
-              case .feature(let feature) = featureItem.id,
-              featureItem.feature == feature,
-              pageItem.destination == featureItem.destination else { return false }
-        // A feature landing on its own section of the page (the green button
-        // override on Window Layout) keeps the page alive without owning it.
-        return FeatureVisibilitySupport.features(for: page)
-            .filter { $0.settingsDestination.page == page && $0.settingsDestination.sectionAnchor == nil } == [feature]
+        var absorbed: [FeatureSettingsDestination: AppFeature] = [:]
+        let pages = pageItems.map { row -> SettingsSearchItem in
+            let target = row.destination
+            guard row.id == .page(target.page), let ids = candidates[target] else { return row }
+            let owners = FeatureVisibilitySupport.features(for: target.page).filter {
+                $0.settingsDestination.page == target.page && $0.settingsDestination.sectionAnchor == nil
+            }
+            guard owners.count == 1, let owner = owners.first, ids.contains(owner) else { return row }
+            absorbed[target] = owner
+            var page = row
+            page.feature = owner
+            return page
+        }
+        return pages + featureItems.filter { row in
+            guard let owner = absorbed[row.destination] else { return true }
+            return row.feature != owner || row.id != .feature(owner)
+        }
     }
 
     /// Where a search or command-bar result should route right now. A
@@ -213,19 +253,15 @@ enum SettingsSearchSupport {
     static func route(for item: SettingsSearchItem,
                        isAvailable: (AppFeature) -> Bool = { $0.isAvailable })
         -> (destination: FeatureSettingsDestination, targetFeature: AppFeature?) {
+        let target = item.destination
+        let reachable: Bool
         if let feature = item.feature {
-            guard isAvailable(feature) || leadsToVisiblePage(item, isAvailable: isAvailable) else {
-                return (FeatureSettingsDestination(.features), feature)
-            }
-            if item.destination.page == .features {
-                return (item.destination, feature)
-            }
-            return (item.destination, nil)
+            reachable = isAvailable(feature) || leadsToVisiblePage(item, isAvailable: isAvailable)
+        } else {
+            reachable = FeatureVisibilitySupport.isPageVisible(target.page, isAvailable: isAvailable)
         }
-        guard FeatureVisibilitySupport.isPageVisible(item.destination.page, isAvailable: isAvailable) else {
-            return (FeatureSettingsDestination(.features), nil)
-        }
-        return (item.destination, nil)
+        let landing = reachable ? target : FeatureSettingsDestination(.features)
+        return (landing, landing.page == .features ? item.feature : nil)
     }
 
     /// A page row carrying its page's own feature, like Window Layout, still
@@ -251,32 +287,21 @@ enum SettingsSearchSupport {
     /// Keywords let a page match by what lives inside it ("lid" finds
     /// Energy, "quick panel" finds Quick tools), not just by its name.
     static func matches(query: String, title: String, keywords: [String] = []) -> Bool {
-        let foldedQuery = fold(query)
-        guard !foldedQuery.isEmpty else { return true }
-        return matchRank(foldedQuery: foldedQuery, title: title, keywords: keywords) != nil
+        matcher(for: query)(title, keywords)
+    }
+
+    static func matcher(for query: String) -> (String, [String]) -> Bool {
+        let search = Query(query)
+        return { title, keywords in
+            search.literal.isEmpty || search.rank(title, keywords: keywords) != nil
+        }
     }
 
     /// Filters and ranks one query in a single stable pass: exact normalized
     /// titles, then title containment, then keyword-only matches.
     static func matchingItems(query: String,
                                items: [SettingsSearchItem]) -> [SettingsSearchItem] {
-        let foldedQuery = fold(query)
-        guard !foldedQuery.isEmpty else { return items }
-
-        var exactTitleMatches: [SettingsSearchItem] = []
-        var titleMatches: [SettingsSearchItem] = []
-        var keywordMatches: [SettingsSearchItem] = []
-        for item in items {
-            switch matchRank(foldedQuery: foldedQuery,
-                             title: item.title,
-                             keywords: item.keywords) {
-            case .exactTitle: exactTitleMatches.append(item)
-            case .title: titleMatches.append(item)
-            case .keyword: keywordMatches.append(item)
-            case nil: break
-            }
-        }
-        return exactTitleMatches + titleMatches + keywordMatches
+        Query(query).ranked(items)
     }
 
     /// Groups ranked matches beneath their main Settings pages. Page keywords
@@ -286,93 +311,65 @@ enum SettingsSearchSupport {
                                      items: [SettingsSearchItem],
                                      isAvailable: (AppFeature) -> Bool = { $0.isAvailable })
         -> [SettingsSearchGroup] {
-        let foldedQuery = fold(query)
-        guard !foldedQuery.isEmpty else { return [] }
+        let search = Query(query)
+        guard !search.literal.isEmpty else { return [] }
 
-        let navigableItems = items.compactMap { item -> SettingsSearchItem? in
-            if let feature = item.feature, !isAvailable(feature),
-               !leadsToVisiblePage(item, isAvailable: isAvailable) {
-                if case .setting = item.id { return nil }
-                // The utility itself remains navigable through its Features
-                // row, but settings that do not exist until installation must
-                // not make that utility appear as a field-level match. A page
-                // that stays visible keeps the keywords of the features that
-                // are on; the loop below drops the others.
-                var fallbackItem = item
-                fallbackItem.terms = []
-                return fallbackItem
+        var pages: [SettingsPage: SettingsSearchItem] = [:]
+        var candidates: [SettingsSearchItem] = []
+        for var item in items {
+            let page = item.destination.page
+            let visible = FeatureVisibilitySupport.isPageVisible(page, isAvailable: isAvailable)
+            let parent = item.id == .page(page) && visible
+            if let owner = item.feature, !isAvailable(owner), !parent {
+                // An uninstalled tool is discoverable by name in Features.
+                // Its individual controls are absent until it is installed.
+                if case .setting = item.id { continue }
+                item.terms.removeAll()
+            } else if !visible {
+                continue
             }
-            guard FeatureVisibilitySupport.isPageVisible(
-                item.destination.page, isAvailable: isAvailable) else { return nil }
-            return item
+            if parent { pages[page] = item }
+            candidates.append(item)
         }
 
-        let pagePairs: [(SettingsPage, SettingsSearchItem)] = navigableItems.compactMap { item in
-            guard case .page(let page) = item.id,
-                  item.destination.page == page,
-                  FeatureVisibilitySupport.isPageVisible(page, isAvailable: isAvailable)
-            else { return nil }
-            return (page, item)
-        }
-        let pageItems = Dictionary(uniqueKeysWithValues: pagePairs)
-        var builders: [SettingsPage: SearchGroupBuilder] = [:]
-        var pageOrder: [SettingsPage] = []
-
-        for item in matchingItems(query: query, items: navigableItems) {
+        // Preserve the first ranked hit for each page even if that hit
+        // ultimately contributes only hidden keywords.
+        var order: [SettingsPage] = []
+        var hits: [SettingsPage: [SettingsSearchItem]] = [:]
+        for item in search.ranked(candidates) {
             let page = route(for: item, isAvailable: isAvailable).destination.page
-            guard let pageItem = pageItems[page] else { continue }
-            if builders[page] == nil {
-                builders[page] = SearchGroupBuilder(pageItem: pageItem)
-                pageOrder.append(page)
-            }
-            guard var builder = builders[page] else { continue }
-
-            let isPage = item.id == .page(page)
-            if isPage {
-                if matchRank(foldedQuery: foldedQuery, title: item.title, keywords: []) != nil {
-                    builder.parentMatches = true
-                }
-            } else if matches(query: query, title: item.title) {
-                appendSuggestion(
-                    SettingsSearchSuggestion(id: .item(page, item.id),
-                                             title: item.title,
-                                             icon: item.icon,
-                                             item: item),
-                    to: &builder)
-            }
-            for (groupIndex, group) in item.terms.enumerated() where group.isVisible(isAvailable) {
-                for (index, keyword) in group.titles.enumerated()
-                    where keywordMatches(keyword, foldedQuery: foldedQuery) {
-                    appendSuggestion(SettingsSearchSuggestion(
-                        id: .keyword(item.id, groupIndex, index), title: keyword, icon: item.icon,
-                        item: group.item(on: item),
-                        featureHubTarget: page == .features ? group.feature : nil), to: &builder)
-                }
-            }
-            builders[page] = builder
+            if hits[page] == nil { order.append(page) }
+            hits[page, default: []].append(item)
         }
 
-        return pageOrder.compactMap { page in
-            guard let builder = builders[page],
-                  builder.parentMatches || !builder.suggestions.isEmpty else { return nil }
-            return SettingsSearchGroup(pageItem: builder.pageItem,
-                                       parentMatches: builder.parentMatches,
-                                       suggestions: builder.suggestions)
+        return order.compactMap { page in
+            guard let parent = pages[page], let matches = hits[page] else { return nil }
+            var includeParent = false
+            var rows: [SettingsSearchSuggestion] = []
+            var titles = Set<String>()
+            for hit in matches {
+                let title = fold(hit.title)
+                if search.containsMatch(title) {
+                    if hit.id == parent.id {
+                        includeParent = true
+                    } else if titles.insert(title).inserted {
+                        rows.append(.init(id: .item(page, hit.id), title: hit.title,
+                                          icon: hit.icon, item: hit))
+                    }
+                }
+                for (section, terms) in hit.terms.enumerated() where terms.isVisible(isAvailable) {
+                    for (offset, label) in terms.titles.enumerated() {
+                        let key = fold(label)
+                        guard search.containsMatch(key), titles.insert(key).inserted else { continue }
+                        rows.append(.init(id: .keyword(hit.id, section, offset), title: label,
+                                          icon: hit.icon, item: terms.item(on: hit),
+                                          featureHubTarget: page == .features ? terms.feature : nil))
+                    }
+                }
+            }
+            guard includeParent || !rows.isEmpty else { return nil }
+            return SettingsSearchGroup(pageItem: parent, parentMatches: includeParent, suggestions: rows)
         }
-    }
-
-    private struct SearchGroupBuilder {
-        let pageItem: SettingsSearchItem
-        var parentMatches = false
-        var suggestions: [SettingsSearchSuggestion] = []
-    }
-
-    private static func appendSuggestion(_ suggestion: SettingsSearchSuggestion,
-                                         to builder: inout SearchGroupBuilder) {
-        guard !builder.suggestions.contains(where: {
-            fold($0.title) == fold(suggestion.title)
-        }) else { return }
-        builder.suggestions.append(suggestion)
     }
 
     /// Every former screen-tool page remains discoverable after those settings
@@ -412,8 +409,9 @@ enum SettingsSearchSupport {
     /// empty section never renders just its header.
     static func filteredIndices(query: String,
                                 sections: [[String]]) -> [[Int]] {
-        sections.map { titles in
-            titles.indices.filter { matches(query: query, title: titles[$0]) }
+        let search = Query(query)
+        return sections.map { labels in
+            labels.indices.filter { search.literal.isEmpty || search.containsMatch(fold(labels[$0])) }
         }
     }
 
@@ -437,43 +435,22 @@ enum SettingsSearchSupport {
 
     /// The command bar ranks its own catalog, including English aliases.
     static func commandKeywords(_ labels: [String]) -> String {
-        let folded = labels.map(fold)
-        let aliases = synonyms.keys.sorted().filter { alias in
-            guard let word = synonyms[alias] else { return false }
-            return folded.contains { $0.contains(word) }
+        let names = labels.map(fold)
+        let aliases = synonyms.compactMap { alias, term in
+            names.contains { $0.contains(term) } ? alias : nil
         }
-        return (labels + aliases).joined(separator: " ")
-    }
-
-    /// The query itself, then the query with each synonym word replaced.
-    private static func queryVariants(_ foldedQuery: String) -> [String] {
-        let words = foldedQuery.split(separator: " ").map(String.init)
-        let replaced = words.map { synonyms[$0] ?? $0 }
-        guard replaced != words else { return [foldedQuery] }
-        return [foldedQuery, replaced.joined(separator: " ")]
-    }
-
-    private static func keywordMatches(_ keyword: String, foldedQuery: String) -> Bool {
-        let foldedKeyword = fold(keyword)
-        return queryVariants(foldedQuery).contains { foldedKeyword.contains($0) }
-    }
-
-    private static func matchRank(foldedQuery: String,
-                                   title: String,
-                                   keywords: [String]) -> MatchRank? {
-        if fold(title) == foldedQuery { return .exactTitle }
-        if keywordMatches(title, foldedQuery: foldedQuery) { return .title }
-        if keywords.contains(where: { keywordMatches($0, foldedQuery: foldedQuery) }) { return .keyword }
-        return nil
+        return (labels + aliases.sorted()).joined(separator: " ")
     }
 
     /// Returns the next selection index with deterministic wrapping.
     static func moveSelection(index: Int?, delta: Int, count: Int) -> Int? {
         guard count > 0 else { return nil }
-        let current = clampedSelection(index: index, count: count)
-            ?? (delta >= 0 ? count - 1 : 0)
-        let remainder = (current + delta % count) % count
-        return remainder >= 0 ? remainder : remainder + count
+        let start = clampedSelection(index: index, count: count) ?? (delta < 0 ? 0 : count - 1)
+        let step = delta % count
+        // Split at the wrap point so the sum cannot overflow.
+        if step >= count - start { return step - (count - start) }
+        if step < -start { return count + (start + step) }
+        return start + step
     }
 
     static func clampedSelection(index: Int?, count: Int) -> Int? {
@@ -543,30 +520,27 @@ enum SettingsWindowSupport {
     static func tourPlacement(settingsSize: CGSize, tourSize: CGSize,
                               visibleFrame: CGRect) -> (settings: CGRect, tour: CGRect) {
         let area = visibleFrame.insetBy(dx: 20, dy: 20)
-        let gap: CGFloat = 16
-        var settings = CGRect(origin: area.origin, size: settingsSize)
-        var tour = CGRect(origin: area.origin, size: tourSize)
-        if settings.width + gap + tour.width <= area.width {
-            settings.origin.x = area.midX - (settings.width + gap + tour.width) / 2
-            tour.origin.x = settings.maxX + gap
-            settings.origin.y = area.midY - settings.height / 2
-            tour.origin.y = area.midY - tour.height / 2
-        } else if settings.height + gap + tour.height <= area.height {
-            settings.origin.y = area.midY - (settings.height + gap + tour.height) / 2
-            tour.origin.y = settings.maxY + gap
-            settings.origin.x = area.midX - settings.width / 2
-            tour.origin.x = area.midX - tour.width / 2
-        } else {
-            tour.origin.x = area.maxX - tour.width
-            tour.origin.y = area.maxY - tour.height
+        let a = CGRect(origin: .zero, size: settingsSize)
+        let b = CGRect(origin: .zero, size: tourSize)
+        let span = CGSize(width: a.width + 16 + b.width, height: a.height + 16 + b.height)
+        var first = area.origin
+        var second = CGPoint(x: area.maxX - b.width, y: area.maxY - b.height)
+        if span.width <= area.width {
+            first = CGPoint(x: area.midX - span.width / 2, y: area.midY - a.height / 2)
+            second = CGPoint(x: first.x + a.width + 16, y: area.midY - b.height / 2)
+        } else if span.height <= area.height {
+            first = CGPoint(x: area.midX - a.width / 2, y: area.midY - span.height / 2)
+            second = CGPoint(x: area.midX - b.width / 2, y: first.y + a.height + 16)
         }
-        func contained(_ frame: CGRect) -> CGRect {
-            var result = frame
-            result.origin.x = max(area.minX, min(frame.minX, area.maxX - frame.width))
-            result.origin.y = min(max(area.minY, frame.minY), area.maxY - frame.height)
-            return result
+
+        func place(_ rect: CGRect, at point: CGPoint) -> CGRect {
+            let frame = rect.offsetBy(dx: point.x, dy: point.y)
+            // Oversized presentations pin to the left and top edges.
+            let x = max(area.minX, min(area.maxX - frame.width, frame.minX))
+            let y = min(area.maxY - frame.height, max(area.minY, frame.minY))
+            return CGRect(origin: CGPoint(x: x, y: y), size: frame.size)
         }
-        return (contained(settings), contained(tour))
+        return (place(a, at: first), place(b, at: second))
     }
 
     static func panelPlacement(preferredFrame: CGRect,
@@ -580,28 +554,22 @@ enum SettingsWindowSupport {
 
     private static func frame(_ frame: CGRect, avoiding panelFrame: CGRect,
                               in visibleFrame: CGRect) -> CGRect {
-        let gap: CGFloat = 28
-        let margin: CGFloat = 20
-        var adjusted = frame
-
-        let leftX = panelFrame.minX - gap - frame.width
-        let rightX = panelFrame.maxX + gap
-        if panelFrame.midX >= visibleFrame.midX, leftX >= visibleFrame.minX + margin {
-            adjusted.origin.x = min(frame.origin.x, leftX)
-        } else if panelFrame.midX < visibleFrame.midX,
-                  rightX + frame.width <= visibleFrame.maxX - margin {
-            adjusted.origin.x = max(frame.origin.x, rightX)
-        } else {
-            let belowY = panelFrame.minY - gap - frame.height
-            let aboveY = panelFrame.maxY + gap
-            if belowY >= visibleFrame.minY + margin {
-                adjusted.origin.y = min(frame.origin.y, belowY)
-            } else if aboveY + frame.height <= visibleFrame.maxY - margin {
-                adjusted.origin.y = max(frame.origin.y, aboveY)
-            }
+        // Try the side facing the centre of the display before either
+        // vertical option. Only move a window as far as the chosen edge.
+        let clearance = panelFrame.insetBy(dx: -28, dy: -28)
+        let onRight = panelFrame.midX >= visibleFrame.midX
+        let side = onRight ? clearance.minX - frame.width : clearance.maxX
+        let fits = onRight ? side >= visibleFrame.minX + 20
+                           : side + frame.width <= visibleFrame.maxX - 20
+        var point = frame.origin
+        if fits {
+            point.x = onRight ? min(side, point.x) : max(side, point.x)
+        } else if clearance.minY - frame.height >= visibleFrame.minY + 20 {
+            point.y = min(point.y, clearance.minY - frame.height)
+        } else if clearance.maxY + frame.height <= visibleFrame.maxY - 20 {
+            point.y = max(point.y, clearance.maxY)
         }
-
-        return clamped(adjusted, to: visibleFrame)
+        return clamped(CGRect(origin: point, size: frame.size), to: visibleFrame)
     }
 
     private static func clamped(_ frame: CGRect, to visibleFrame: CGRect) -> CGRect {

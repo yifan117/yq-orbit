@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import Foundation
 
@@ -70,59 +71,55 @@ enum WhatsNewSupport {
                          title: (AppFeature) -> String,
                          generalTitle: String) -> WhatsNewSections {
         let introduced = Set(newFeatures)
-        func isInstalled(_ feature: AppFeature) -> Bool {
-            isAvailable(feature)
-                && (feature.group != .dynamicIsland || feature == .notch || isAvailable(.notch))
-        }
-        var installedChanges: [WhatsNewRow.ID: [ReleaseChange]] = [:]
-        var missingChanges: [AppFeature: [ReleaseChange]] = [:]
-        func add(_ change: ReleaseChange, to list: inout [ReleaseChange]?) {
-            if !(list ?? []).contains(change) { list = (list ?? []) + [change] }
-        }
+        let ids = Set(sidebarItems.map(\.id))
+        var entries: [WhatsNewRow.ID: [ReleaseChange]] = [:]
+        var seen: [WhatsNewRow.ID: Set<ReleaseChange>] = [:]
         for change in digest.changes {
-            if change.isAppWide {
-                add(change, to: &installedChanges[.general])
+            // New rows follow the digest verbatim, even across repeated entries.
+            // Elsewhere two features can resolve to one row, which lists a
+            // change just once in its first position.
+            var destinations = Set<WhatsNewRow.ID>()
+            if change.isAppWide { destinations.insert(.general) }
+            for feature in change.features {
+                if introduced.contains(feature) {
+                    destinations.insert(.newFeature(feature))
+                    continue
+                }
+                let needsIsland = feature.group == .dynamicIsland && feature != .notch
+                let installed = isAvailable(feature) && (!needsIsland || isAvailable(.notch))
+                destinations.insert(installed ? rowID(for: feature, ids: ids) : .notInstalled(feature))
             }
-            for feature in change.features where !introduced.contains(feature) {
-                if isInstalled(feature) {
-                    add(change, to: &installedChanges[rowID(for: feature, in: sidebarItems)])
-                } else {
-                    add(change, to: &missingChanges[feature])
+            for id in destinations {
+                if case .newFeature = id {
+                    entries[id, default: []].append(change)
+                } else if seen[id, default: []].insert(change).inserted {
+                    entries[id, default: []].append(change)
                 }
             }
         }
 
-        var sections = WhatsNewSections()
-        sections.newFeatures = newFeatures.map { feature in
-            WhatsNewRow(id: .newFeature(feature), title: title(feature), icon: feature.symbolName,
-                        feature: feature, destination: navigableDestination(of: feature),
-                        changes: digest.changes.filter { $0.features.contains(feature) })
+        func featureRow(_ feature: AppFeature, _ id: WhatsNewRow.ID) -> WhatsNewRow {
+            WhatsNewRow(id: id, title: title(feature), icon: feature.symbolName, feature: feature,
+                        destination: navigableDestination(of: feature), changes: entries[id] ?? [])
         }
-        for item in sidebarItems {
-            guard let changes = installedChanges[.settings(item.id)] else { continue }
-            let feature = representedFeature(of: item.id)
-            sections.yourFeatures.append(WhatsNewRow(
-                id: .settings(item.id), title: item.title, icon: item.icon, feature: feature,
-                destination: item.destination, changes: changes))
+        let added = newFeatures.map { featureRow($0, .newFeature($0)) }
+        var installed = sidebarItems.compactMap { item -> WhatsNewRow? in
+            let id = WhatsNewRow.ID.settings(item.id)
+            guard let changes = entries[id] else { return nil }
+            return WhatsNewRow(id: id, title: item.title, icon: item.icon,
+                               feature: representedFeature(of: item.id), destination: item.destination,
+                               changes: changes)
         }
-        for feature in AppFeature.allCases {
-            guard let changes = installedChanges[.feature(feature)] else { continue }
-            sections.yourFeatures.append(WhatsNewRow(
-                id: .feature(feature), title: title(feature), icon: feature.symbolName, feature: feature,
-                destination: navigableDestination(of: feature), changes: changes))
+        for feature in AppFeature.allCases where entries[.feature(feature)] != nil {
+            installed.append(featureRow(feature, .feature(feature)))
         }
-        if let changes = installedChanges[.general] {
-            sections.yourFeatures.append(WhatsNewRow(
-                id: .general, title: generalTitle, icon: "gearshape", feature: nil,
-                destination: nil, changes: changes))
+        if let general = entries[.general] {
+            installed.append(WhatsNewRow(id: .general, title: generalTitle, icon: "gearshape",
+                                         feature: nil, destination: nil, changes: general))
         }
-        sections.notInstalled = AppFeature.allCases.compactMap { feature in
-            missingChanges[feature].map {
-                WhatsNewRow(id: .notInstalled(feature), title: title(feature), icon: feature.symbolName,
-                            feature: feature, destination: navigableDestination(of: feature), changes: $0)
-            }
-        }
-        return sections
+        let missing = AppFeature.allCases.filter { entries[.notInstalled($0)] != nil }
+        return WhatsNewSections(newFeatures: added, yourFeatures: installed,
+                                notInstalled: missing.map { featureRow($0, .notInstalled($0)) })
     }
 
     /// The Settings sidebar row an installed feature belongs to. Dynamic
@@ -130,7 +127,10 @@ enum WhatsNewSupport {
     /// a feature Settings files under the General page, or keeps only in the
     /// Features page, gets a row of its own beside them.
     static func rowID(for feature: AppFeature, in items: [SettingsSidebarItem]) -> WhatsNewRow.ID {
-        let ids = Set(items.map(\.id))
+        rowID(for: feature, ids: Set(items.map(\.id)))
+    }
+
+    private static func rowID(for feature: AppFeature, ids: Set<SettingsSidebarItem.ID>) -> WhatsNewRow.ID {
         if ids.contains(.feature(feature)) { return .settings(.feature(feature)) }
         let page = feature.settingsDestination.page
         if page == .general { return .general }
@@ -143,16 +143,16 @@ enum WhatsNewSupport {
     /// rows were built with, so a language change mid-window relabels them.
     static func titles(of rows: [WhatsNewRow], sidebarItems: [SettingsSidebarItem],
                        title: (AppFeature) -> String, generalTitle: String) -> [WhatsNewRow.ID: String] {
-        Dictionary(rows.map { row -> (WhatsNewRow.ID, String) in
+        let labels = Dictionary(sidebarItems.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+        return rows.reduce(into: [:]) { result, row in
+            guard result[row.id] == nil else { return }
             switch row.id {
-            case .settings(let item):
-                return (row.id, sidebarItems.first { $0.id == item }?.title ?? row.title)
-            case .general:
-                return (row.id, generalTitle)
-            case .newFeature(let feature), .feature(let feature), .notInstalled(let feature):
-                return (row.id, title(feature))
+            case .general: result[row.id] = generalTitle
+            case .settings(let id): result[row.id] = labels[id] ?? row.title
+            case .feature(let feature), .notInstalled(let feature), .newFeature(let feature):
+                result[row.id] = title(feature)
             }
-        }, uniquingKeysWith: { first, _ in first })
+        }
     }
 
     /// The one feature a Settings row stands for, if any: a tool row, or a
@@ -179,9 +179,9 @@ enum WhatsNewSupport {
     /// Changes in the order the window lists them: new, then changed, then
     /// fixed, each keeping the newest version first.
     static func grouped(_ changes: [ReleaseChange]) -> [WhatsNewChangeGroup] {
-        ReleaseChangeKind.allCases.compactMap { kind in
-            let matching = changes.filter { $0.kind == kind }
-            return matching.isEmpty ? nil : WhatsNewChangeGroup(kind: kind, changes: matching)
+        let buckets = Dictionary(grouping: changes, by: \.kind)
+        return ReleaseChangeKind.allCases.compactMap { kind in
+            buckets[kind].map { WhatsNewChangeGroup(kind: kind, changes: $0) }
         }
     }
 }

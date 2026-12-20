@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import SwiftUI
 
@@ -747,8 +748,10 @@ struct SwitcherView: View {
     }
 
     private var selectedAppWindows: [(offset: Int, element: SwitcherItem)] {
-        guard let selectedWindow else { return [] }
-        return Array(switcher.windows.enumerated()).filter { $0.element.pid == selectedWindow.pid }
+        guard let owner = selectedWindow?.pid else { return [] }
+        return switcher.windows.enumerated().compactMap { index, candidate in
+            candidate.pid == owner ? (offset: index, element: candidate) : nil
+        }
     }
 
     private var appGroups: [SwitcherAppGroup] {
@@ -761,20 +764,26 @@ struct SwitcherView: View {
 
     private var selectedPreviewPlacement: SwitcherIconRowPreviewPlacement {
         let groups = appGroups
-        let selectedIndex = selectedWindow
-            .flatMap { selected in groups.firstIndex { $0.pid == selected.pid } }
-            ?? 0
+        let layout = switcher.iconRowLayout
+        var appIndex = 0
+        var ordinal = 0
+        var count = 0
+        // Placement only needs a count and an ordinal. Avoid materialising
+        // the selected application's preview array twice during layout.
+        if let owner = selectedWindow?.pid {
+            appIndex = groups.firstIndex { $0.pid == owner } ?? 0
+            for (index, window) in switcher.windows.enumerated() where window.pid == owner {
+                if index == switcher.selectedIndex { ordinal = count }
+                count += 1
+            }
+        }
         return SwitcherSupport.selectedPreviewPlacement(
-            appCount: groups.count,
-            selectedAppIndex: selectedIndex,
-            selectedWindowIndex: selectedAppWindows.firstIndex { $0.offset == switcher.selectedIndex } ?? 0,
-            selectedWindowCount: selectedAppWindows.count,
-            visibleIconCount: switcher.iconRowLayout.visibleIconCount,
-            appRowContentWidth: switcher.iconRowLayout.appRowContentWidth,
-            appRowSurfaceWidth: switcher.iconRowLayout.appRowSurfaceWidth,
-            previewContentWidth: switcher.iconRowLayout.previewContentWidth,
-            previewSurfaceWidth: switcher.iconRowLayout.previewSurfaceWidth,
-            columns: switcher.iconRowLayout.isWrapped ? switcher.iconRowLayout.columns : nil
+            appCount: groups.count, selectedAppIndex: appIndex,
+            selectedWindowIndex: ordinal, selectedWindowCount: count,
+            visibleIconCount: layout.visibleIconCount,
+            appRowContentWidth: layout.appRowContentWidth, appRowSurfaceWidth: layout.appRowSurfaceWidth,
+            previewContentWidth: layout.previewContentWidth, previewSurfaceWidth: layout.previewSurfaceWidth,
+            columns: layout.isWrapped ? layout.columns : nil
         )
     }
 }

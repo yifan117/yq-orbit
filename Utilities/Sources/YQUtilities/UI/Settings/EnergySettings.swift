@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -87,15 +88,16 @@ struct EnergySettings: View {
     }
 
     private func refreshVisibleServices() {
-        if focus == nil || focus == .keepAwake {
-            awake.refreshPasswordlessStatus()
-        }
-        if focus == nil || focus == .extraBrightness {
-            ExtraBrightnessService.shared.syncWithPreferences()
-        }
-        if focus == nil || focus == .brightness {
-            // Displays may have changed since launch (docked, clamshell).
-            BrightnessService.shared.refresh()
+        // On the overview, run the probes in the same order as a full
+        // refresh. An anchored page only refreshes the requested service.
+        let sections: [SettingsSectionAnchor] = focus.map { [$0] } ?? [.keepAwake, .extraBrightness, .brightness]
+        for section in sections {
+            switch section {
+            case .keepAwake: awake.refreshPasswordlessStatus()
+            case .extraBrightness: ExtraBrightnessService.shared.syncWithPreferences()
+            case .brightness: BrightnessService.shared.refresh()
+            default: break
+            }
         }
     }
 

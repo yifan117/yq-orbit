@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: capture one breakdown sample and skip folded CPU reads.
 
 import SwiftUI
 
@@ -103,12 +104,8 @@ struct SystemSection: View {
         (sysCPU && cpuAvailable) || (sysGPU && gpuAvailable)
     }
 
-    private var visibleBlocks: [Block] {
-        orderedBlocks.filter { isBlockAvailable($0) && isVisible($0) }
-    }
-
     private func blocks(editing: Bool) -> [Block] {
-        editing ? orderedBlocks.filter(isBlockAvailable) : visibleBlocks
+        orderedBlocks.filter { isBlockAvailable($0) && (editing || isVisible($0)) }
     }
 
     private func isBlockAvailable(_ block: Block) -> Bool {
@@ -241,24 +238,24 @@ struct SystemSection: View {
     }
 
     private func refreshBreakdown() {
-        guard let kind = expanded, kind != .cpu || !sysCPUCores || cpuAppsExpanded else { return }
+        guard let kind = expanded else { return }
+        if kind == .cpu && sysCPUCores && !cpuAppsExpanded { return }
+
         lastBreakdownRefresh = Date()
         breakdownIsLoading = breakdownRows.isEmpty
-        let sampleInterval = percentageSampleInterval
-        let cpuPercentage = monitor.snapshot.cpuUsage.map { $0 * 100 }
-        let gpuPercentage = monitor.snapshot.gpuUsage.map { $0 * 100 }
+        let snapshot = monitor.snapshot
+        let interval = percentageSampleInterval
+        let limit = breakdownLimit
+        let percentages = (cpu: snapshot.cpuUsage.map { 100 * $0 }, gpu: snapshot.gpuUsage.map { 100 * $0 })
         DispatchQueue.global(qos: .utility).async {
-            let rows = ProcessUsageService.shared.top(kind,
-                                                      limit: breakdownLimit,
-                                                      sampleInterval: sampleInterval,
-                                                      cpuPercentage: cpuPercentage,
-                                                      gpuPercentage: gpuPercentage)
+            let sample = ProcessUsageService.shared.top(kind, limit: limit, sampleInterval: interval,
+                                                       cpuPercentage: percentages.cpu, gpuPercentage: percentages.gpu)
             DispatchQueue.main.async {
                 guard expanded == kind else { return }
                 breakdownIsLoading = false
-                if !rows.isEmpty || breakdownRows.isEmpty {
-                    breakdownRows = rows
-                }
+                // A transient empty sample must not erase a populated list.
+                guard breakdownRows.isEmpty || !sample.isEmpty else { return }
+                breakdownRows = sample
             }
         }
     }

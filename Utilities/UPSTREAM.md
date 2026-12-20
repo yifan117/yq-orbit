@@ -50,6 +50,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Updated language selection, settings and support routines. Added regression checks for capture labels and preferences.
 
+**20 December 2026 · YQ Software Solutions.** Updated app startup, menu panel and settings interactions. Tested preference handling and panel behaviour.
+
 **20 December 2026 · YQ Software Solutions.** Reimplemented Finder transfer
 progress, move reconciliation, shortcut handling, rename focus checks and
 image paste delivery. Updated clipboard history writes and automatic clearing.

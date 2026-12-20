@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import SwiftUI
@@ -40,16 +41,16 @@ struct KillProcessView: View {
         .onChange(of: controlActiveState) { _, newValue in
             updateTimer(for: newValue)
         }
-        .alert(alertTitle,
+        .alert(pendingAction.map { confirmation(for: $0).title } ?? "",
                isPresented: Binding(get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } }),
                presenting: pendingAction) { action in
             Button(l10n.s.uninstallerCancel, role: .cancel) {}
-            Button(confirmButtonTitle(action), role: .destructive) {
+            Button(confirmation(for: action).button, role: .destructive) {
                 perform(action)
                 pendingAction = nil
             }
         } message: { action in
-            Text(alertMessage(for: action))
+            Text(confirmation(for: action).message)
         }
     }
 
@@ -234,31 +235,15 @@ struct KillProcessView: View {
 
     // MARK: Confirmation
 
-    private var alertTitle: String {
-        guard let pendingAction else { return "" }
-        switch pendingAction {
-        case let .kill(entry, force):
-            return String(format: force ? strings.confirmForceKillFormat : strings.confirmKillFormat, entry.name)
-        case let .killAll(name, _):
-            return String(format: strings.confirmKillAllFormat, name)
-        case let .killTree(entry, _):
-            return String(format: strings.confirmKillTreeFormat, entry.name)
-        }
-    }
-
-    private func alertMessage(for action: PendingAction) -> String {
+    private func confirmation(for action: PendingAction) -> (title: String, message: String, button: String) {
         switch action {
-        case let .kill(entry, _): return entry.path
-        case let .killTree(entry, _): return entry.path
-        case .killAll: return ""
-        }
-    }
-
-    private func confirmButtonTitle(_ action: PendingAction) -> String {
-        switch action {
-        case let .kill(_, force): return force ? strings.forceKillButton : strings.killButton
-        case .killAll: return strings.killButton
-        case .killTree: return strings.killTreeButton
+        case .kill(let entry, let force):
+            let prompt = force ? strings.confirmForceKillFormat : strings.confirmKillFormat
+            return (String(format: prompt, entry.name), entry.path, force ? strings.forceKillButton : strings.killButton)
+        case .killTree(let entry, _):
+            return (String(format: strings.confirmKillTreeFormat, entry.name), entry.path, strings.killTreeButton)
+        case .killAll(let name, _):
+            return (String(format: strings.confirmKillAllFormat, name), "", strings.killButton)
         }
     }
 

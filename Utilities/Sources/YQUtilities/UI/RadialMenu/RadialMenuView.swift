@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import SwiftUI
@@ -300,10 +301,10 @@ private struct RadialChipView: View {
         .offset(x: direction.dx * reach, y: -direction.dyUp * reach)
         // A chip born into an open wheel is a submenu arriving, and draws
         // itself in the same sweep the wheel itself did.
-        .onAppear { if open { bloom() } else { settled = false } }
-        .onChange(of: open) { _, isOpen in
-            if isOpen { bloom() } else { fold() }
+        .onAppear {
+            if open { transition(to: true) } else { settled = false }
         }
+        .onChange(of: open) { _, isOpen in transition(to: isOpen) }
     }
 
     /// How far out the chip sits: folded into the hub to begin with, then out
@@ -312,26 +313,15 @@ private struct RadialChipView: View {
         settled || !animates ? RadialMenuLayout.ringRadius : RadialMenuLayout.deadZoneRadius * 0.2
     }
 
-    private func bloom() {
+    private func transition(to expanded: Bool) {
         guard animates else {
-            settled = true
+            settled = expanded
             return
         }
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.75).delay(openDelay)) {
-            settled = true
-        }
-    }
-
-    /// Folding in is tighter than opening out: what is being dismissed should
-    /// not be waited for.
-    private func fold() {
-        guard animates else {
-            settled = false
-            return
-        }
-        withAnimation(.easeIn(duration: 0.1).delay(openDelay * 0.25)) {
-            settled = false
-        }
+        let motion: Animation = expanded
+            ? .spring(response: 0.36, dampingFraction: 0.75).delay(openDelay)
+            : .easeIn(duration: 0.1).delay(openDelay * 0.25)
+        withAnimation(motion) { settled = expanded }
     }
 
     @ViewBuilder
@@ -403,17 +393,26 @@ struct RadialWedgeShape: Shape {
 /// dead network mount would otherwise stall every highlight change).
 /// Configurations are tiny (a wheel holds 12 items), so entries accumulate.
 enum RadialMenuIconStore {
-    private static var icons: [String: NSImage] = [:]
-    private static var names: [String: String] = [:]
+    private struct FileEntry {
+        let path: String
+        var icon: NSImage?
+        var name: String?
+    }
+    private static var files: [String: FileEntry] = [:]
     private static var customIcons: [UUID: NSImage] = [:]
 
+    private static func entry(_ payload: String) -> FileEntry {
+        files[payload] ?? FileEntry(path: (payload as NSString).expandingTildeInPath)
+    }
+
     static func fileIcon(for payload: String) -> NSImage {
-        if let cached = icons[payload] { return cached }
-        let path = (payload as NSString).expandingTildeInPath
-        let icon = NSWorkspace.shared.icon(forFile: path)
-        icon.size = NSSize(width: 34, height: 34)
-        icons[payload] = icon
-        return icon
+        var file = entry(payload)
+        if let icon = file.icon { return icon }
+        let image = NSWorkspace.shared.icon(forFile: file.path)
+        image.size = NSSize(width: 34, height: 34)
+        file.icon = image
+        files[payload] = file
+        return image
     }
 
     static func customIcon(for item: RadialMenuItem) -> NSImage? {
@@ -426,21 +425,20 @@ enum RadialMenuIconStore {
     }
 
     static func fileName(for payload: String) -> String {
-        if let cached = names[payload] { return cached }
-        let path = (payload as NSString).expandingTildeInPath
-        let name = FileManager.default.displayName(atPath: path)
-        names[payload] = name
-        return name
+        var file = entry(payload)
+        if let name = file.name { return name }
+        let label = FileManager.default.displayName(atPath: file.path)
+        file.name = label
+        files[payload] = file
+        return label
     }
 
     static func invalidate(_ payload: String) {
-        icons.removeValue(forKey: payload)
-        names.removeValue(forKey: payload)
+        files[payload] = nil
     }
 
     static func invalidate(item: RadialMenuItem) {
-        icons.removeValue(forKey: item.payload)
-        names.removeValue(forKey: item.payload)
+        invalidate(item.payload)
         customIcons.removeValue(forKey: item.id)
     }
 }

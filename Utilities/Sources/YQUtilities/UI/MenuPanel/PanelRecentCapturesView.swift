@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share a single filtered list between rail sizing and rendering.
 
 import SwiftUI
 
@@ -36,11 +37,10 @@ struct RecentCapturesView: View {
     private var visibleEntries: [RecentCaptureEntry] { Self.visible(history.entries) }
 
     static func visible(_ entries: [RecentCaptureEntry]) -> [RecentCaptureEntry] {
-        entries.filter { entry in
-            entry.kind == .screenshot
-                ? AppFeature.screenshot.isAvailable
-                : AppFeature.screenRecorder.isAvailable
-        }
+        let screenshots = AppFeature.screenshot.isAvailable
+        let recordings = AppFeature.screenRecorder.isAvailable
+        if screenshots == recordings { return screenshots ? entries : [] }
+        return entries.filter { ($0.kind == .screenshot) == screenshots }
     }
 
     var body: some View {
@@ -104,7 +104,8 @@ struct RecentCapturesView: View {
 
     @ViewBuilder
     private var content: some View {
-        if visibleEntries.isEmpty {
+        let entries = visibleEntries
+        if entries.isEmpty {
             Text(text.empty)
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
@@ -114,17 +115,17 @@ struct RecentCapturesView: View {
                 .frame(maxHeight: notchSize == nil ? nil : .infinity)
                 .panelCard()
         } else if let notchSize {
-            let rows = NotchLayout.railRows(count: visibleEntries.count,
+            let rows = NotchLayout.railRows(count: entries.count,
                                             perRow: NotchLayout.railCapacity(width: notchSize.width, itemWidth: 236, spacing: 8),
                                             rowHeight: 88, spacing: 8, height: notchSize.height)
             let cardHeight = (notchSize.height - CGFloat(rows - 1) * 8) / CGFloat(rows)
-            NotchRail(items: visibleEntries, rows: rows, itemWidth: 236, width: notchSize.width) { entry in
+            NotchRail(items: entries, rows: rows, itemWidth: 236, width: notchSize.width) { entry in
                 row(entry).frame(height: cardHeight)
             }
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 7) {
-                    ForEach(visibleEntries) { entry in
+                    ForEach(entries) { entry in
                         row(entry)
                     }
                 }

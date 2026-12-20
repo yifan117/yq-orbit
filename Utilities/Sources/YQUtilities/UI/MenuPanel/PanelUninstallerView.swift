@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: reuse package prompt with the original removal confirmation.
 
 import SwiftUI
 
@@ -368,11 +369,9 @@ struct PanelUninstallerView: View {
         // The alert would hang from the island as a sheet; there it asks on its own.
         guard !inNotch else {
             DispatchQueue.main.async {
-                guard NSAlert.confirmAboveIsland(l10n.s.homebrewConfirmUninstallTitle,
-                                                 message: String(format: l10n.s.homebrewConfirmUninstallBodyFormat,
-                                                                 confirmation.package.displayName),
-                                                 action: l10n.s.homebrewUninstall, destructive: true,
-                                                 cancel: l10n.s.uninstallerCancel) else { return }
+                let request = HomebrewPendingAction(action: .uninstall, package: confirmation.package)
+                let prompt = PanelPackagePrompt(request, strings: l10n.s)
+                guard prompt.confirmed(cancel: l10n.s.uninstallerCancel) else { return }
                 uninstaller.removeSelectedWithHomebrew(confirmation: confirmation)
             }
             return

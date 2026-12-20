@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import SwiftUI
@@ -41,14 +42,12 @@ class ShelfPanelMoveView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let operation = dropOperation(for: sender)
-        ShelfService.shared.setDropTargeted(operation != [])
-        return operation
+        draggingUpdated(sender)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
         let operation = dropOperation(for: sender)
-        ShelfService.shared.setDropTargeted(operation != [])
+        ShelfService.shared.setDropTargeted(!operation.isEmpty)
         return operation
     }
 
@@ -113,13 +112,10 @@ struct ShelfTilesView: NSViewRepresentable {
         // strip lays out again on resize, keeping its tiles while one is dragged.
         let coordinator = context.coordinator
         scroll.sizeChanged = { [weak scroll, sideways] in
-            guard sideways, let scroll, let items = coordinator.lastRebuiltItems,
+            guard sideways, let scroll, let saved = coordinator.snapshot,
                   !ShelfService.shared.isInternalDragActive else { return }
-            Self.rebuildTiles(scroll: scroll, items: items,
-                              selection: coordinator.lastRebuiltSelection ?? [],
-                              expandedBatches: coordinator.lastRebuiltExpandedBatches ?? [],
-                              pinnedIDs: coordinator.lastRebuiltPinnedIDs ?? [],
-                              coordinator: coordinator)
+            Self.rebuildTiles(scroll: scroll, items: saved.items, selection: saved.selection,
+                              expandedBatches: saved.expanded, pinnedIDs: saved.pinned, coordinator: coordinator)
         }
         scroll.drawsBackground = false
         scroll.hasHorizontalScroller = false
@@ -185,61 +181,43 @@ struct ShelfTilesView: NSViewRepresentable {
                 : ShelfTileLayout.tileFrame(index: index, columns: columns, tileSize: tile, spacing: spacing, inset: inset)
         }
 
-        // Item.== is id-only (by design, for selection/lookup purposes
-        // elsewhere), which isn't the question this cache needs answered:
-        // ShelfService.replaceItem swaps in a same-id item with a healed
-        // URL/title/icon after a moved or renamed file's bookmark
-        // resolves, and an id-only comparison would call that "unchanged"
-        // and leave the tile showing the stale pre-heal name indefinitely.
-        let unchanged = coordinator.map {
-            items.count == $0.lastRebuiltItems?.count
-                && zip(items, $0.lastRebuiltItems ?? []).allSatisfy { $0.hasSameContent(as: $1) }
-                && selection == $0.lastRebuiltSelection
-                && expandedBatches == $0.lastRebuiltExpandedBatches
-                && pinnedIDs == $0.lastRebuiltPinnedIDs
-                && scroll.contentSize == $0.lastRebuiltContentSize
-        } ?? false
-        if unchanged {
-            // Revealing does not require rebuilding any tile, so keep the
-            // add-serial check independent from the redraw cache.
+        // A reveal belongs to the arrival, even on a cache hit.
+        defer {
             if let coordinator {
-                revealIfNeeded(in: document, frame: frame, items: items,
-                               revealID: revealID, revealSerial: revealSerial, coordinator: coordinator)
+                revealIfNeeded(in: document, frame: frame, items: items, revealID: revealID,
+                               revealSerial: revealSerial, coordinator: coordinator)
             }
-            return
         }
-        // Changing the selection retires the old gesture even if it still resolves
-        // to the same files (for example, when dragging an unselected tile).
-        let sameSelection = (coordinator?.lastRebuiltSelection ?? selection) == selection
-        coordinator?.lastRebuiltItems = items
-        coordinator?.lastRebuiltSelection = selection
-        coordinator?.lastRebuiltExpandedBatches = expandedBatches
-        coordinator?.lastRebuiltPinnedIDs = pinnedIDs
-        coordinator?.lastRebuiltContentSize = scroll.contentSize
+        let snapshot = Coordinator.Snapshot(items: items, selection: selection, expanded: expandedBatches,
+                                            pinned: pinnedIDs, size: scroll.contentSize)
+        let previous = coordinator?.snapshot
+        guard previous != snapshot else { return }
+        coordinator?.snapshot = snapshot
 
-        // AppKit sends the rest of a mouse gesture to the original view.
-        // Keep it attached through thumbnail updates, including a pile's new face.
-        let existing = document.subviews
+        // AppKit delivers a gesture to the original view. Permit in-place
+        // thumbnail repairs but retire that gesture on a selection change.
+        let reuse = previous.map { $0.selection == selection } ?? true
+        var slots = document.subviews.makeIterator()
         for (index, item) in items.enumerated() {
+            let old = slots.next()
             let selected = selection.contains(item.id)
             let expanded = expandedBatches.contains(item.id)
             let pinned = pinnedIDs.contains(item.id)
-            let old = index < existing.count ? existing[index] : nil
-            let view: ShelfTileView
-            if sameSelection, let tile = old as? ShelfTileView,
-               tile.updateContent(item, isSelected: selected, isExpanded: expanded, isPinned: pinned) {
-                view = tile
-            } else {
-                view = ShelfTileView(item: item, isSelected: selected, isExpanded: expanded, isPinned: pinned)
-                if let old {
-                    document.replaceSubview(old, with: view)
-                } else {
-                    document.addSubview(view)
-                }
+            let rect = frame(index)
+            if reuse, let existing = old as? ShelfTileView,
+               existing.updateContent(item, isSelected: selected, isExpanded: expanded, isPinned: pinned) {
+                existing.frame = rect
+                continue
             }
-            view.frame = frame(index)
+            let replacement = ShelfTileView(item: item, isSelected: selected, isExpanded: expanded, isPinned: pinned)
+            if let old {
+                document.replaceSubview(old, with: replacement)
+            } else {
+                document.addSubview(replacement)
+            }
+            replacement.frame = rect
         }
-        existing.dropFirst(items.count).forEach { $0.removeFromSuperview() }
+        while let leftover = slots.next() { leftover.removeFromSuperview() }
         if sideways {
             let size = ShelfTileLayout.sidewaysDocumentSize(itemCount: items.count, rows: rows,
                                                              visibleSize: scroll.contentSize, tileSize: tile,
@@ -254,10 +232,6 @@ struct ShelfTilesView: NSViewRepresentable {
                                     width: contentWidth,
                                     height: max(contentHeight, scroll.contentSize.height))
         }
-        if let coordinator {
-            revealIfNeeded(in: document, frame: frame, items: items,
-                           revealID: revealID, revealSerial: revealSerial, coordinator: coordinator)
-        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -269,11 +243,21 @@ struct ShelfTilesView: NSViewRepresentable {
     /// files land in the same collapsed pile back to back.
     final class Coordinator {
         var revealedSerial: Int?
-        var lastRebuiltItems: [ShelfService.Item]?
-        var lastRebuiltSelection: Set<UUID>?
-        var lastRebuiltExpandedBatches: Set<UUID>?
-        var lastRebuiltPinnedIDs: Set<UUID>?
-        var lastRebuiltContentSize: NSSize?
+        struct Snapshot: Equatable {
+            let items: [ShelfService.Item]
+            let selection, expanded, pinned: Set<UUID>
+            let size: NSSize
+
+            static func == (lhs: Self, rhs: Self) -> Bool {
+                // Item equality only covers identity. Resolving a moved file
+                // can also change its name, URL or icon under the same ID.
+                lhs.size == rhs.size && lhs.selection == rhs.selection &&
+                    lhs.expanded == rhs.expanded && lhs.pinned == rhs.pinned &&
+                    lhs.items.count == rhs.items.count &&
+                    lhs.items.elementsEqual(rhs.items, by: { $0.hasSameContent(as: $1) })
+            }
+        }
+        var snapshot: Snapshot?
     }
 
     /// Brings a newly added tile into view. scrollToVisible already does
@@ -601,73 +585,51 @@ final class ShelfTileView: NSView, NSDraggingSource {
     private func makeMenu(files: ShelfMenuFiles, applications: [ShelfMenuApplication]) -> NSMenu {
         let strings = L10n.shared.s
         let menu = NSMenu()
-        let pin = NSMenuItem(title: isPinned ? strings.shelfActionUnpin : strings.shelfActionPin,
-                             action: #selector(togglePin),
-                             keyEquivalent: "")
-        pin.target = self
+        func action(_ title: String, _ selector: Selector) -> NSMenuItem {
+            let command = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+            command.target = self
+            return command
+        }
+        let pin = action(isPinned ? strings.shelfActionUnpin : strings.shelfActionPin, #selector(togglePin))
         pin.image = NSImage(systemSymbolName: isPinned ? "pin.slash" : "pin", accessibilityDescription: nil)
         menu.addItem(pin)
-        // Notes and links have nothing to open or reveal.
         guard !files.urls.isEmpty else { return menu }
         menu.addItem(.separator())
+        menu.addItem(action(strings.shelfActionOpen, #selector(openFiles)))
 
-        let open = NSMenuItem(title: strings.shelfActionOpen,
-                              action: #selector(openFiles),
-                              keyEquivalent: "")
-        open.target = self
-        menu.addItem(open)
-
-        let openWith = NSMenuItem(title: strings.shelfActionOpenWith,
-                                  action: nil,
-                                  keyEquivalent: "")
+        let chooser = NSMenuItem(title: strings.shelfActionOpenWith, action: nil, keyEquivalent: "")
         if applications.isEmpty {
-            openWith.isEnabled = false
+            chooser.isEnabled = false
         } else {
-            let submenu = NSMenu(title: strings.shelfActionOpenWith)
-            for application in applications {
-                let entry = NSMenuItem(title: application.name,
-                                       action: #selector(openFilesWithApplication(_:)),
-                                       keyEquivalent: "")
-                entry.target = self
-                entry.representedObject = application.url
-                entry.image = application.icon
-                submenu.addItem(entry)
+            let choices = NSMenu(title: strings.shelfActionOpenWith)
+            applications.forEach { app in
+                let option = action(app.name, #selector(openFilesWithApplication(_:)))
+                option.image = app.icon
+                option.representedObject = app.url
+                choices.addItem(option)
             }
-            openWith.submenu = submenu
+            chooser.submenu = choices
         }
-        menu.addItem(openWith)
-
+        menu.addItem(chooser)
         if AppFeature.screenshot.isAvailable, ShelfInteractionSupport.editableImage(in: files.urls) != nil {
-            let edit = NSMenuItem(title: FeatureStrings.screenshot(L10n.shared.language).editButton,
-                                  action: #selector(editImage),
-                                  keyEquivalent: "")
-            edit.target = self
-            menu.addItem(edit)
+            let title = FeatureStrings.screenshot(L10n.shared.language).editButton
+            menu.addItem(action(title, #selector(editImage)))
         }
-
         menu.addItem(sharePresenter.shareMenuItem(for: files.currentReferences, title: strings.shelfActionShare))
         menu.addItem(.separator())
-
-        let reveal = NSMenuItem(title: strings.cleanerRevealInFinder,
-                                action: #selector(revealFiles),
-                                keyEquivalent: "")
-        reveal.target = self
-        menu.addItem(reveal)
+        menu.addItem(action(strings.cleanerRevealInFinder, #selector(revealFiles)))
         return menu
     }
 
     override func mouseDown(with event: NSEvent) {
         cancelDragPreparation()
+        let shelf = ShelfService.shared
         mouseDownModifiers = event.modifierFlags
-        if event.clickCount != 2 || event.modifierFlags.contains(.control) {
-            ShelfService.shared.firstFileClick = nil
-        }
-        handlingControlClick = event.modifierFlags.contains(.control)
-        if handlingControlClick {
-            presentContextMenu(with: event)
-            return
-        }
-        ShelfService.shared.noteInteraction()
+        handlingControlClick = mouseDownModifiers.contains(.control)
+        if handlingControlClick || event.clickCount != 2 { shelf.firstFileClick = nil }
+        guard !handlingControlClick else { return presentContextMenu(with: event) }
+
+        shelf.noteInteraction()
         window?.makeKey()
         ShelfTooltipPopover.shared.hide()
         mouseDownPoint = event.locationInWindow
@@ -678,11 +640,12 @@ final class ShelfTileView: NSView, NSDraggingSource {
         guard !handlingControlClick else { return }
         if pendingDragID != nil { pendingDragEvent = event }
         guard !didDrag else { return }
-        let point = event.locationInWindow
-        if hypot(point.x - mouseDownPoint.x, point.y - mouseDownPoint.y) > 4 {
-            didDrag = true
-            beginItemDrag(with: event)
-        }
+
+        let location = event.locationInWindow
+        let travel = hypot(location.x - mouseDownPoint.x, location.y - mouseDownPoint.y)
+        guard travel > 4 else { return }
+        didDrag = true
+        beginItemDrag(with: event)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -781,18 +744,22 @@ final class ShelfTileView: NSView, NSDraggingSource {
             guard let source, ShelfTilePresentation.isStillOnScreen(view: self, in: source),
                   NSEvent.pressedMouseButtons & 1 != 0, shelf.selection == selection else { return }
             let leaves = shelf.dragItemsForTile(self.item.id)
-            guard leaves.count == dragged.count,
-                  zip(leaves, dragged).allSatisfy({ $0.id == $1.id && $0.payload == $1.payload })
-            else { return }
+            guard leaves.elementsEqual(dragged, by: { $0.id == $1.id && $0.payload == $1.payload }) else {
+                return
+            }
 
             shelf.finishPreparingDrag(prepared)
             guard !prepared.living.isEmpty else { return }
-            self.draggedIDs = prepared.living.map(\.id)
-            let draggingItems = prepared.living.map { entry in
-                let draggingItem = NSDraggingItem(pasteboardWriter: shelf.pasteboardWriter(for: entry))
-                draggingItem.setDraggingFrame(self.bounds, contents: entry.icon)
-                return draggingItem
+            var ids = [UUID]()
+            var draggingItems = [NSDraggingItem]()
+            for entry in prepared.living {
+                let writer = shelf.pasteboardWriter(for: entry)
+                let tile = NSDraggingItem(pasteboardWriter: writer)
+                tile.setDraggingFrame(self.bounds, contents: entry.icon)
+                ids.append(entry.id)
+                draggingItems.append(tile)
             }
+            self.draggedIDs = ids
             shelf.beginInternalDrag(items: prepared.living, from: source,
                                     containsPackageContent: prepared.containsPackageContent)
             shelf.beginInteraction()
@@ -823,9 +790,8 @@ final class ShelfTileView: NSView, NSDraggingSource {
     // MARK: NSDraggingDestination
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let operation = mergeOperation(for: sender)
-        setDropTargeted(operation != [])
-        if operation != [] { ShelfService.shared.noteInteraction() }
+        let operation = draggingUpdated(sender)
+        if !operation.isEmpty { ShelfService.shared.noteInteraction() }
         return operation
     }
 

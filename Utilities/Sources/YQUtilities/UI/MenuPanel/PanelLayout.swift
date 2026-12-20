@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: restore saved tabs and share drop ordering.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -115,25 +116,35 @@ enum PanelLayout {
     /// The sections in display order: the user's saved order first, then any not
     /// yet listed, in their canonical order.
     static var order: [PanelSectionID] {
-        let saved = (defaults.string(forKey: DefaultsKey.panelSectionOrder) ?? "")
-            .split(separator: ",")
-            .compactMap { PanelSectionID(rawValue: String($0)) }
-        var seen = Set<PanelSectionID>()
-        var result: [PanelSectionID] = []
-        for id in saved where seen.insert(id).inserted { result.append(id) }
-        for id in PanelSectionID.allCases where seen.insert(id).inserted {
-            if id == .disk, let networkIndex = result.firstIndex(of: .network) {
-                result.insert(id, at: networkIndex + 1)
-            } else if id == .controls, let utilitiesIndex = result.firstIndex(of: .utilities) {
-                result.insert(id, at: utilitiesIndex + 1)
-            } else if id == .brightness, let keepAwakeIndex = result.firstIndex(of: .keepAwake) {
-                // New in 3.1.13: saved orders predate it, so it slots in at
-                // its canonical place instead of the end.
-                result.insert(id, at: keepAwakeIndex + 1)
-            } else {
-                result.append(id)
-            }
+        restoredOrder(defaults.string(forKey: DefaultsKey.panelSectionOrder) ?? "")
+    }
+
+    static func restoredOrder(_ raw: String) -> [PanelSectionID] {
+        var missing = Set(PanelSectionID.allCases)
+        let saved = raw.split(separator: ",").compactMap { token -> PanelSectionID? in
+            guard let section = PanelSectionID(rawValue: String(token)) else { return nil }
+            return missing.remove(section)
         }
+        // Place a newly introduced neighbour beside its anchor, even if
+        // the anchor was moved. An explicit position always takes priority.
+        let companions: [PanelSectionID: PanelSectionID] = [
+            .keepAwake: .brightness, .network: .disk, .utilities: .controls
+        ]
+        let standalone = missing.subtracting(companions.values)
+        let sequence = saved + PanelSectionID.allCases.filter(standalone.contains)
+        return sequence.reduce(into: []) { tabs, anchor in
+            tabs.append(anchor)
+            if let next = companions[anchor], missing.contains(next) { tabs.append(next) }
+        }
+    }
+
+    // The target is the final index, including when dragging downwards.
+    static func moving<Item: Equatable>(_ dragged: Item?, onto target: Item, in items: [Item]) -> [Item]? {
+        guard let dragged, dragged != target,
+              let start = items.firstIndex(of: dragged), let end = items.firstIndex(of: target) else { return nil }
+        var result = items
+        let value = result.remove(at: start)
+        result.insert(value, at: end)
         return result
     }
 
@@ -415,10 +426,7 @@ private struct PanelItemDropDelegate<Item: PanelOrderItem>: DropDelegate {
     @Binding var dragging: Item?
 
     func dropEntered(info: DropInfo) {
-        guard let dragging, dragging != item,
-              let from = order.firstIndex(of: dragging),
-              let to = order.firstIndex(of: item) else { return }
-        order.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
+        if let next = PanelLayout.moving(dragging, onto: item, in: order) { order = next }
     }
 
     func performDrop(info: DropInfo) -> Bool {

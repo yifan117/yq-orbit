@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: resolve the active fan command and prioritise control messages.
 
 import SwiftUI
 
@@ -293,45 +294,47 @@ struct FanControlCardContent: View {
 
     @ViewBuilder
     private var action: some View {
-        if error == .noFans || error == .unsupportedHardware || error == .alreadyControlled {
-            EmptyView()
-        } else if accessState == .notRegistered, !snapshot.fans.isEmpty {
-            Button(strings.allowControl, action: authorize)
+        if let command = command {
+            Button(command.title, action: command.perform)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(command.disabled)
                 .frame(maxWidth: .infinity)
-        } else if accessState == .requiresApproval, !snapshot.fans.isEmpty {
-            Button(strings.openSettings, action: authorize)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .frame(maxWidth: .infinity)
-        } else if accessState == .enabled, controlsCanAppear {
-            switch mode {
-            case .system:
-                if snapshot.isCooling {
-                    Button(strings.returnToSystem, action: stopCooling)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(isWorking)
-                        .frame(maxWidth: .infinity)
-                }
-            case .manual:
-                Button(strings.applyManual) {
-                    coolingLevel = selectedCoolingLevel
-                    applyConfiguration(.manual(level: selectedCoolingLevel))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(isWorking || systemControlUnconfirmed)
-                .frame(maxWidth: .infinity)
-            case .curve:
-                Button(strings.applyCurve) {
-                    applyConfiguration(.curve(curves))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(isWorking || systemControlUnconfirmed || !curveCanRun)
-                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private struct Command {
+        let title: String
+        var disabled = false
+        let perform: () -> Void
+    }
+
+    private var command: Command? {
+        guard !snapshot.fans.isEmpty else { return nil }
+        switch error {
+        case .noFans, .unsupportedHardware, .alreadyControlled: return nil
+        default: break
+        }
+        switch accessState {
+        case .notRegistered: return Command(title: strings.allowControl, perform: authorize)
+        case .requiresApproval: return Command(title: strings.openSettings, perform: authorize)
+        case .enabled where controlsCanAppear: break
+        default: return nil
+        }
+
+        let blocked = isWorking || systemControlUnconfirmed
+        switch mode {
+        case .system:
+            guard snapshot.isCooling else { return nil }
+            return Command(title: strings.returnToSystem, disabled: isWorking, perform: stopCooling)
+        case .manual:
+            return Command(title: strings.applyManual, disabled: blocked) {
+                coolingLevel = selectedCoolingLevel
+                applyConfiguration(.manual(level: selectedCoolingLevel))
+            }
+        case .curve:
+            return Command(title: strings.applyCurve, disabled: blocked || !curveCanRun) {
+                applyConfiguration(.curve(curves))
             }
         }
     }
@@ -358,18 +361,7 @@ struct FanControlCardContent: View {
     }
 
     private var stateMessage: String? {
-        if error == .noFans { return strings.noFans }
-        if accessState == .unavailable { return strings.unsupported }
-        switch error {
-        case .alreadyControlled: return strings.alreadyControlled
-        case .unsupportedHardware: return strings.unsupported
-        case .helperUnavailable: return strings.helperUnavailable
-        case .controlFailed where !systemControlUnconfirmed: return strings.failed
-        case .authorizationRequired: return strings.approvalCaption
-        case .controlFailed, .noFans, .none: break
-        }
-        if accessState == .notRegistered, !snapshot.fans.isEmpty { return strings.approvalCaption }
-        if accessState == .requiresApproval { return strings.approvalCaption }
+        if let warning = setupMessage { return warning }
         if systemControlUnconfirmed { return strings.awaitingSystemControl }
         guard !snapshot.isCooling else { return nil }
         switch interruption {
@@ -380,6 +372,19 @@ struct FanControlCardContent: View {
         case .stopped(.temperatureUnavailable): return strings.temperatureUnavailable
         case .stopped: return strings.safetyStopped
         case nil: return snapshot.stopReason == nil ? nil : strings.controlStopped
+        }
+    }
+
+    private var setupMessage: String? {
+        switch (error, accessState) {
+        case (.noFans, _): return strings.noFans
+        case (_, .unavailable), (.unsupportedHardware, _): return strings.unsupported
+        case (.alreadyControlled, _): return strings.alreadyControlled
+        case (.helperUnavailable, _): return strings.helperUnavailable
+        case (.controlFailed, _) where !systemControlUnconfirmed: return strings.failed
+        case (.authorizationRequired, _), (_, .requiresApproval): return strings.approvalCaption
+        case (_, .notRegistered) where !snapshot.fans.isEmpty: return strings.approvalCaption
+        default: return nil
         }
     }
 

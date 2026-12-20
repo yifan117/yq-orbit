@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -287,10 +288,10 @@ struct HomebrewSettings: View {
 
     @ViewBuilder
     private var installedPackagesSection: some View {
-        let folded = HomebrewDependencyGraph.display(filteredInstalled,
-                                                      installed: homebrew.installed,
+        let displayed = filteredInstalled
+        let folded = HomebrewDependencyGraph.display(displayed, installed: homebrew.installed,
                                                       groupDependencies: homebrewGroupDependencies)
-        packageSection(l10n.s.homebrewInstalled, count: filteredInstalled.count) {
+        packageSection(l10n.s.homebrewInstalled, count: displayed.count) {
             if homebrew.isLoadingInstalled {
                 loadingRow(l10n.s.homebrewLoading)
             } else if folded.rows.isEmpty && folded.orphans.isEmpty {
@@ -708,16 +709,15 @@ struct HomebrewSettings: View {
     }
 
     private var filteredInstalled: [HomebrewPackage] {
-        let packages: [HomebrewPackage]
+        let kind: HomebrewPackageKind?
         switch installedFilter {
-        case .all:
-            packages = homebrew.installed
-        case .formula:
-            packages = homebrew.installed.filter { $0.kind == .formula }
-        case .cask:
-            packages = homebrew.installed.filter { $0.kind == .cask }
+        case .all: kind = nil
+        case .formula: kind = .formula
+        case .cask: kind = .cask
         }
-        return HomebrewPackageOrdering.updatesFirst(packages)
+        let installed = homebrew.installed
+        let matches = kind.map { wanted in installed.filter { $0.kind == wanted } }
+        return HomebrewPackageOrdering.updatesFirst(matches ?? installed)
     }
 
     private var installedCaskCount: Int {
@@ -748,27 +748,17 @@ struct HomebrewSettings: View {
     }
 
     private func confirmationBody(for action: HomebrewPendingAction) -> String {
-        if action.action == .updateHomebrew {
-            return l10n.s.homebrewConfirmUpdateHomebrewBody
+        func message(_ format: String) -> String {
+            action.package.map { String(format: format, $0.displayName) } ?? ""
         }
-        if action.action == .upgradeAll {
-            return l10n.s.homebrewConfirmUpgradeAllBody
-        }
-        guard let package = action.package else { return "" }
-        let format: String
+        let strings = l10n.s
         switch action.action {
-        case .install:
-            format = l10n.s.homebrewConfirmInstallBodyFormat
-        case .uninstall:
-            format = l10n.s.homebrewConfirmUninstallBodyFormat
-        case .upgrade:
-            format = l10n.s.homebrewConfirmUpgradeBodyFormat
-        case .upgradeAll:
-            return l10n.s.homebrewConfirmUpgradeAllBody
-        case .updateHomebrew:
-            return l10n.s.homebrewConfirmUpdateHomebrewBody
+        case .install: return message(strings.homebrewConfirmInstallBodyFormat)
+        case .uninstall: return message(strings.homebrewConfirmUninstallBodyFormat)
+        case .upgrade: return message(strings.homebrewConfirmUpgradeBodyFormat)
+        case .upgradeAll: return strings.homebrewConfirmUpgradeAllBody
+        case .updateHomebrew: return strings.homebrewConfirmUpdateHomebrewBody
         }
-        return String(format: format, package.displayName)
     }
 
     private func actionTitle(for action: HomebrewPendingAction) -> String {
@@ -783,17 +773,13 @@ struct HomebrewSettings: View {
 
     private func run(_ action: HomebrewPendingAction) {
         pendingAction = nil
-        switch action.action {
-        case .install:
-            if let package = action.package { homebrew.install(package) }
-        case .uninstall:
-            if let package = action.package { homebrew.uninstall(package) }
-        case .upgrade:
-            if let package = action.package { homebrew.upgrade(package) }
-        case .upgradeAll:
-            homebrew.upgradeAll()
-        case .updateHomebrew:
-            homebrew.updateHomebrew()
+        switch (action.action, action.package) {
+        case (.updateHomebrew, _): homebrew.updateHomebrew()
+        case (.upgradeAll, _): homebrew.upgradeAll()
+        case (.install, let item?): homebrew.install(item)
+        case (.uninstall, let item?): homebrew.uninstall(item)
+        case (.upgrade, let item?): homebrew.upgrade(item)
+        case (_, nil): break
         }
     }
 
@@ -809,11 +795,10 @@ struct HomebrewSettings: View {
 
     private func clearSelectionIfHidden() {
         pendingAction = nil
-        guard let selected = homebrew.selectedPackage else { return }
-        let isVisible = (homebrew.searchResults + filteredInstalled).contains { $0.id == selected.id }
-        if !isVisible {
-            homebrew.clearSelection()
-        }
+        guard let id = homebrew.selectedPackage?.id,
+              !homebrew.searchResults.contains(where: { $0.id == id }),
+              !filteredInstalled.contains(where: { $0.id == id }) else { return }
+        homebrew.clearSelection()
     }
 
     private func activeStatus(for package: HomebrewPackage) -> HomebrewOperationStatus? {

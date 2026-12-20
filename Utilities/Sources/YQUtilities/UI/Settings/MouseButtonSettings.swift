@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -293,18 +294,24 @@ struct MouseButtonShortcutsSection: View {
 
     private func handleCapture(_ seen: Int64?) {
         guard capturing, let seen else { return }
-        if !MouseButtonShortcutSupport.canMap(seen) {
-            captureFeedback = text.captureUnsupported
-        } else if RadialMenuSupport.claimsMouseButton(seen) {
-            captureFeedback = text.captureWheel
-        } else if mappings[seen] != nil || pendingButton == seen
-                    || (spacesEnabled && Int64(spacesButton) == seen) {
-            captureFeedback = text.captureExists
-        } else {
-            pendingButton = seen
-            recordError = nil
-            stopCapture()
+        if let refusal = captureRefusal(seen, forSpaces: false) {
+            captureFeedback = refusal
+            return
         }
+        pendingButton = seen
+        recordError = nil
+        stopCapture()
+    }
+
+    private func captureRefusal(_ number: Int64, forSpaces: Bool) -> String? {
+        let supported = forSpaces ? MouseSpacesGestureSupport.canBind(number)
+                                  : MouseButtonShortcutSupport.canMap(number)
+        guard supported else { return forSpaces ? text.spacesCaptureUnsupported : text.captureUnsupported }
+        if RadialMenuSupport.claimsMouseButton(number) { return text.captureWheel }
+        let assigned = mappings[number] != nil || pendingButton == number
+        if forSpaces { return assigned ? text.spacesCaptureExists : nil }
+        let gesture = spacesEnabled && Int64(spacesButton) == number
+        return assigned || gesture ? text.captureExists : nil
     }
 
     private func startSpacesCapture() {
@@ -329,18 +336,13 @@ struct MouseButtonShortcutsSection: View {
     /// instead of leaving the press looking ignored.
     private func handleSpacesCapture(_ seen: Int64?) {
         guard spacesCapturing, let seen else { return }
-        if !MouseSpacesGestureSupport.canBind(seen) {
-            spacesFeedback = text.spacesCaptureUnsupported
-        } else if RadialMenuSupport.claimsMouseButton(seen) {
-            spacesFeedback = text.captureWheel
-        } else if mappings[seen] != nil || pendingButton == seen {
-            spacesFeedback = text.spacesCaptureExists
-        } else {
-            // Set before the capture ends, so the sync that ends it already
-            // sees the new button.
-            spacesButton = Int(seen)
-            stopSpacesCapture()
+        if let refusal = captureRefusal(seen, forSpaces: true) {
+            spacesFeedback = refusal
+            return
         }
+        // Ending the capture syncs the service with the new button.
+        spacesButton = Int(seen)
+        stopSpacesCapture()
     }
 
     // MARK: - Persistence

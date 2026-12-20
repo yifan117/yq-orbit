@@ -1,8 +1,50 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share package confirmation copy and group installed packages once.
 
 import AppKit
 import SwiftUI
+
+struct PanelPackagePrompt {
+    let title: String
+    let message: String
+    let button: String
+    let destructive: Bool
+
+    init(_ request: HomebrewPendingAction, strings s: Strings) {
+        func named(_ format: String) -> String {
+            request.package.map { String(format: format, $0.displayName) } ?? ""
+        }
+        destructive = request.action == .uninstall
+        switch request.action {
+        case .install:
+            title = s.homebrewConfirmInstallTitle
+            message = named(s.homebrewConfirmInstallBodyFormat)
+            button = s.homebrewInstall
+        case .uninstall:
+            title = s.homebrewConfirmUninstallTitle
+            message = named(s.homebrewConfirmUninstallBodyFormat)
+            button = s.homebrewUninstall
+        case .upgrade:
+            title = s.homebrewConfirmUpgradeTitle
+            message = named(s.homebrewConfirmUpgradeBodyFormat)
+            button = s.homebrewUpgrade
+        case .upgradeAll:
+            title = s.homebrewConfirmUpgradeAllTitle
+            message = s.homebrewConfirmUpgradeAllBody
+            button = s.homebrewUpgradeAll
+        case .updateHomebrew:
+            title = s.homebrewConfirmUpdateHomebrewTitle
+            message = s.homebrewConfirmUpdateHomebrewBody
+            button = s.homebrewUpdateHomebrew
+        }
+    }
+
+    @MainActor
+    func confirmed(cancel: String) -> Bool {
+        NSAlert.confirmAboveIsland(title, message: message, action: button, destructive: destructive, cancel: cancel)
+    }
+}
 
 struct PanelHomebrewView: View {
     private static let packageListTopID = "panel-homebrew-package-list-top"
@@ -33,8 +75,11 @@ struct PanelHomebrewView: View {
                                 isLoading: homebrew.isSearching
                                     || (!homebrew.searchResults.isEmpty && homebrew.isLoadingPopularity))
                 } else {
-                    installedControls
-                    packageList(filteredInstalled,
+                    let packages = homebrew.installed
+                    let groups = Dictionary(grouping: packages, by: \.kind)
+                    installedControls(total: packages.count, casks: groups[.cask]?.count ?? 0,
+                                      formulas: groups[.formula]?.count ?? 0)
+                    packageList(filteredInstalled(packages, groups: groups),
                                 emptyText: l10n.s.homebrewNoPackages,
                                 isLoading: homebrew.isLoadingInstalled)
                 }
@@ -59,7 +104,8 @@ struct PanelHomebrewView: View {
                             isPresented: confirmationPresented,
                             titleVisibility: .visible) {
             if let pendingAction {
-                Button(actionTitle(for: pendingAction), role: pendingAction.action == .uninstall ? .destructive : nil) {
+                let prompt = PanelPackagePrompt(pendingAction, strings: l10n.s)
+                Button(prompt.button, role: prompt.destructive ? .destructive : nil) {
                     run(pendingAction)
                 }
             }
@@ -68,7 +114,7 @@ struct PanelHomebrewView: View {
             }
         } message: {
             if let pendingAction {
-                Text(confirmationBody(for: pendingAction))
+                Text(PanelPackagePrompt(pendingAction, strings: l10n.s).message)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -210,11 +256,10 @@ struct PanelHomebrewView: View {
         .panelCard()
     }
 
-    private var installedControls: some View {
+    private func installedControls(total: Int, casks: Int, formulas: Int) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             PanelHomebrewFilterPicker(selection: $filter, strings: l10n.s,
-                                      totalCount: homebrew.installed.count,
-                                      caskCount: installedCaskCount, formulaCount: installedFormulaCount)
+                                      totalCount: total, caskCount: casks, formulaCount: formulas)
 
             HStack(spacing: 7) {
                 Button {
@@ -635,25 +680,15 @@ struct PanelHomebrewView: View {
             : l10n.s.homebrewSearchEmpty
     }
 
-    private var filteredInstalled: [HomebrewPackage] {
-        let packages: [HomebrewPackage]
+    private func filteredInstalled(_ all: [HomebrewPackage],
+                                   groups: [HomebrewPackageKind: [HomebrewPackage]]) -> [HomebrewPackage] {
+        let matches: [HomebrewPackage]
         switch filter {
-        case .all:
-            packages = homebrew.installed
-        case .formula:
-            packages = homebrew.installed.filter { $0.kind == .formula }
-        case .cask:
-            packages = homebrew.installed.filter { $0.kind == .cask }
+        case .all: matches = all
+        case .formula: matches = groups[.formula] ?? []
+        case .cask: matches = groups[.cask] ?? []
         }
-        return HomebrewPackageOrdering.updatesFirst(packages)
-    }
-
-    private var installedCaskCount: Int {
-        homebrew.installed.filter { $0.kind == .cask }.count
-    }
-
-    private var installedFormulaCount: Int {
-        homebrew.installed.filter { $0.kind == .formula }.count
+        return HomebrewPackageOrdering.updatesFirst(matches)
     }
 
     private var confirmationPresented: Binding<Bool> {
@@ -665,73 +700,19 @@ struct PanelHomebrewView: View {
     }
 
     private var confirmationTitle: String {
-        guard let pendingAction else { return "" }
-        return dialogTitle(for: pendingAction)
-    }
-
-    private func dialogTitle(for action: HomebrewPendingAction) -> String {
-        switch action.action {
-        case .install:
-            return l10n.s.homebrewConfirmInstallTitle
-        case .uninstall:
-            return l10n.s.homebrewConfirmUninstallTitle
-        case .upgrade:
-            return l10n.s.homebrewConfirmUpgradeTitle
-        case .upgradeAll:
-            return l10n.s.homebrewConfirmUpgradeAllTitle
-        case .updateHomebrew:
-            return l10n.s.homebrewConfirmUpdateHomebrewTitle
-        }
-    }
-
-    private func confirmationBody(for action: HomebrewPendingAction) -> String {
-        if action.action == .updateHomebrew {
-            return l10n.s.homebrewConfirmUpdateHomebrewBody
-        }
-        if action.action == .upgradeAll {
-            return l10n.s.homebrewConfirmUpgradeAllBody
-        }
-        guard let package = action.package else { return "" }
-        let format: String
-        switch action.action {
-        case .install:
-            format = l10n.s.homebrewConfirmInstallBodyFormat
-        case .uninstall:
-            format = l10n.s.homebrewConfirmUninstallBodyFormat
-        case .upgrade:
-            format = l10n.s.homebrewConfirmUpgradeBodyFormat
-        case .upgradeAll:
-            return l10n.s.homebrewConfirmUpgradeAllBody
-        case .updateHomebrew:
-            return l10n.s.homebrewConfirmUpdateHomebrewBody
-        }
-        return String(format: format, package.displayName)
-    }
-
-    private func actionTitle(for action: HomebrewPendingAction) -> String {
-        switch action.action {
-        case .install: return l10n.s.homebrewInstall
-        case .uninstall: return l10n.s.homebrewUninstall
-        case .upgrade: return l10n.s.homebrewUpgrade
-        case .upgradeAll: return l10n.s.homebrewUpgradeAll
-        case .updateHomebrew: return l10n.s.homebrewUpdateHomebrew
-        }
+        pendingAction.map { PanelPackagePrompt($0, strings: l10n.s).title } ?? ""
     }
 
     private func run(_ action: HomebrewPendingAction) {
-        switch action.action {
-        case .install:
-            if let package = action.package { homebrew.install(package) }
-        case .uninstall:
-            if let package = action.package { homebrew.uninstall(package) }
-        case .upgrade:
-            if let package = action.package { homebrew.upgrade(package) }
-        case .upgradeAll:
-            homebrew.upgradeAll()
-        case .updateHomebrew:
-            homebrew.updateHomebrew()
+        defer { dismissConfirmation() }
+        switch (action.action, action.package) {
+        case (.upgradeAll, _): homebrew.upgradeAll()
+        case (.updateHomebrew, _): homebrew.updateHomebrew()
+        case (.install, let package?): homebrew.install(package)
+        case (.uninstall, let package?): homebrew.uninstall(package)
+        case (.upgrade, let package?): homebrew.upgrade(package)
+        case (_, nil): break
         }
-        dismissConfirmation()
     }
 
     private func search() {
@@ -765,10 +746,8 @@ struct PanelHomebrewView: View {
         // The dialog would hang from the island as a sheet; there it asks on its own.
         guard !inNotch else {
             DispatchQueue.main.async {
-                guard NSAlert.confirmAboveIsland(dialogTitle(for: action), message: confirmationBody(for: action),
-                                                 action: actionTitle(for: action), destructive: action.action == .uninstall,
-                                                 cancel: l10n.s.uninstallerCancel) else { return }
-                run(action)
+                let prompt = PanelPackagePrompt(action, strings: l10n.s)
+                if prompt.confirmed(cancel: l10n.s.uninstallerCancel) { run(action) }
             }
             return
         }
@@ -845,20 +824,13 @@ private struct PanelHomebrewSearchField: NSViewRepresentable {
         func control(_ control: NSControl,
                      textView: NSTextView,
                      doCommandBy commandSelector: Selector) -> Bool {
-            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-                text = (control as? NSSearchField)?.stringValue ?? text
-                submit()
-                return true
-            }
-            return false
+            guard commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
+            submitFromSearchField(control as? NSSearchField)
+            return true
         }
 
-        @objc func submitFromSearchField(_ sender: NSSearchField) {
-            text = sender.stringValue
-            submit()
-        }
-
-        private func submit() {
+        @objc func submitFromSearchField(_ sender: NSSearchField?) {
+            text = sender?.stringValue ?? text
             onSubmit()
         }
 

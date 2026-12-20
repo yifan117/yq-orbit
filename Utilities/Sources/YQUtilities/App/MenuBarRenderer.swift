@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026, for menu bar drawing and layout.
 
 import AppKit
 
@@ -490,47 +491,35 @@ enum MenuBarRenderer {
                            metrics: [MenuBarMetric],
                            allowStacked: Bool = true,
                            linePrefix: String = "") -> NSAttributedString {
-        let result = NSMutableAttributedString()
         let stacked = usesStackedLayout(for: snapshot, metrics: metrics, allowStacked: allowStacked)
-        for segment in segments(for: snapshot, metrics: metrics, allowStacked: allowStacked) {
+        func render(_ segment: MenuBarSegment) -> NSAttributedString {
             switch segment {
-            case let .text(string):
-                let rendered = string == "\n" && !linePrefix.isEmpty ? "\n" + linePrefix : string
-                result.append(NSAttributedString(string: rendered))
-            case let .symbol(name):
-                result.append(symbolAttachment(named: name, stacked: stacked))
-            case let .largeSymbol(name):
-                result.append(symbolAttachment(named: name, stacked: stacked, enlarged: true))
-            case let .metricBlock(label, value, minimumValue, style, pressure, warning):
-                result.append(metricBlockAttachment(label: label,
-                                                    value: value,
-                                                    minimumValue: minimumValue,
-                                                    style: style,
-                                                    pressure: pressure,
-                                                    warning: warning))
+            case .text(let text):
+                return NSAttributedString(string: text == "\n" ? text + linePrefix : text)
+            case .symbol(let name):
+                return symbolAttachment(named: name, stacked: stacked)
+            case .largeSymbol(let name):
+                return symbolAttachment(named: name, stacked: stacked, enlarged: true)
+            case let .metricBlock(label, value, reserve, style, pressure, warning):
+                return metricBlockAttachment(label: label, value: value, minimumValue: reserve,
+                                             style: style, pressure: pressure, warning: warning)
             case let .usageBarBlock(label, fraction, style, pressure):
-                result.append(usageBarBlockAttachment(label: label,
-                                                      fraction: fraction,
-                                                      style: style,
-                                                      pressure: pressure))
+                return usageBarBlockAttachment(label: label, fraction: fraction, style: style, pressure: pressure)
             case let .networkBlock(down, up, style):
-                result.append(networkBlockAttachment(down: down, up: up, style: style))
+                return networkBlockAttachment(down: down, up: up, style: style)
             case let .diskActivityBlock(read, write, style):
-                result.append(diskActivityBlockAttachment(read: read, write: write, style: style))
-            case let .batteryBlock(percent, isCharging, externalConnected, warning, style):
-                result.append(batteryBlockAttachment(percent: percent,
-                                                     isCharging: isCharging,
-                                                     externalConnected: externalConnected,
-                                                     warning: warning,
-                                                     style: style))
-            case let .dot(pressure):
-                result.append(NSAttributedString(string: "●", attributes: [.foregroundColor: nsColor(for: pressure)]))
+                return diskActivityBlockAttachment(read: read, write: write, style: style)
+            case let .batteryBlock(percent, charging, connected, warning, style):
+                return batteryBlockAttachment(percent: percent, isCharging: charging, externalConnected: connected,
+                                              warning: warning, style: style)
+            case .dot(let pressure):
+                return NSAttributedString(string: "●", attributes: [.foregroundColor: nsColor(for: pressure)])
             case .separator:
-                result.append(NSAttributedString(string: " │ ",
-                                                 attributes: [.foregroundColor: NSColor.tertiaryLabelColor]))
+                return NSAttributedString(string: " │ ", attributes: [.foregroundColor: NSColor.tertiaryLabelColor])
             }
         }
-        return result
+        let parts = segments(for: snapshot, metrics: metrics, allowStacked: allowStacked)
+        return parts.reduce(into: NSMutableAttributedString()) { $0.append(render($1)) }
     }
 
     /// macOS 26 lays out button titles dominated by tall attachments about
@@ -655,39 +644,34 @@ enum MenuBarRenderer {
         let labelFont = NSFont.systemFont(ofSize: style == .readable ? 7.2 : 6.6, weight: .medium)
         let valueFont = NSFont.monospacedDigitSystemFont(ofSize: style == .readable ? 13.0 : 12.0,
                                                          weight: .semibold)
-        let sizingLabelAttrs: [NSAttributedString.Key: Any] = [.font: labelFont]
-        let sizingValueAttrs: [NSAttributedString.Key: Any] = [.font: valueFont]
-        let labelSize = (label as NSString).size(withAttributes: sizingLabelAttrs)
-        let valueSize = (value as NSString).size(withAttributes: sizingValueAttrs)
-        let minimumValueSize = (minimumValue as NSString).size(withAttributes: sizingValueAttrs)
-        let dotDiameter: CGFloat = pressure == nil ? 0 : (style == .readable ? 5.2 : 4.8)
-        let dotGap: CGFloat = pressure == nil || value.isEmpty ? 0 : 4
-        let reservedValueWidth = max(valueSize.width, minimumValueSize.width)
-        let reservedGroupWidth = dotDiameter + dotGap + reservedValueWidth
-        let drawnGroupWidth = dotDiameter + dotGap + valueSize.width
-        let width = ceil(max(labelSize.width, reservedGroupWidth) + (style == .readable ? 2 : 0.5))
-        let height: CGFloat = style == .readable ? 23 : 21
-        let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
+        let readable = style == .readable
+        func measure(_ text: String, font: NSFont) -> CGFloat {
+            (text as NSString).size(withAttributes: [.font: font]).width
+        }
+        let caption = measure(label, font: labelFont)
+        let reading = measure(value, font: valueFont)
+        let reserve = max(reading, measure(minimumValue, font: valueFont))
+        let diameter: CGFloat = pressure == nil ? 0 : (readable ? 5.2 : 4.8)
+        let prefix = diameter + (pressure == nil || value.isEmpty ? 0 : 4)
+        let width = ceil(max(caption, prefix + reserve) + (readable ? 2 : 0.5))
+        // Centre the actual run within the reserved column. The dot
+        // belongs to the run and is also valid as its only content.
+        let left = (width - (prefix + reading)) / 2
+        let dot = NSRect(x: left, y: readable ? 4.1 : 3.5, width: diameter, height: diameter)
+        let heading = NSPoint(x: (width - caption) / 2, y: readable ? 12.9 : 12)
+        let origin = NSPoint(x: left + prefix, y: readable ? -0.4 : -0.8)
+        let size = NSSize(width: width, height: readable ? 23 : 21)
+        let image = NSImage(size: size, flipped: false) { rect in
             NSColor.clear.setFill()
             rect.fill()
-            let labelAttrs = dynamicTextAttributes(font: labelFont)
-            var valueAttrs = dynamicTextAttributes(font: valueFont)
-            if let warningColor = nsColor(for: warning) { valueAttrs[.foregroundColor] = warningColor }
-            (label as NSString).draw(at: NSPoint(x: (width - labelSize.width) / 2,
-                                     y: style == .readable ? 12.9 : 12.0),
-                                     withAttributes: labelAttrs)
-            var valueX = (width - drawnGroupWidth) / 2
+            (label as NSString).draw(at: heading, withAttributes: dynamicTextAttributes(font: labelFont))
             if let pressure {
-                let dotRect = NSRect(x: valueX,
-                                     y: style == .readable ? 4.1 : 3.5,
-                                     width: dotDiameter,
-                                     height: dotDiameter)
                 nsColor(for: pressure).setFill()
-                NSBezierPath(ovalIn: dotRect).fill()
-                valueX += dotDiameter + dotGap
+                NSBezierPath(ovalIn: dot).fill()
             }
-            (value as NSString).draw(at: NSPoint(x: valueX, y: style == .readable ? -0.4 : -0.8),
-                                     withAttributes: valueAttrs)
+            var attributes = dynamicTextAttributes(font: valueFont)
+            if let color = nsColor(for: warning) { attributes[.foregroundColor] = color }
+            (value as NSString).draw(at: origin, withAttributes: attributes)
             return true
         }
         image.isTemplate = false
@@ -710,65 +694,53 @@ enum MenuBarRenderer {
         if let cached = blockImageCache.object(forKey: cacheKey) { return cached }
 
         let size = usageBarSize(style: style, showsPressure: pressure != nil)
-        let labelFont = NSFont.systemFont(ofSize: style == .readable ? 6.5 : 6.1, weight: .semibold)
-        let labelAttributes = dynamicTextAttributes(font: labelFont)
-        let labelWidth: CGFloat = style == .readable ? 6.5 : 6
-        let labelGap: CGFloat = 2
-        let dotDiameter: CGFloat = pressure == nil ? 0 : (style == .readable ? 4.8 : 4.4)
-        let dotGap: CGFloat = pressure == nil ? 0 : 2.2
-        let barWidth: CGFloat = style == .readable ? 10 : 9
-        let barHeight: CGFloat = style == .readable ? 20 : 18
-        let barX = labelWidth + labelGap + dotDiameter + dotGap
-        let barY = (size.height - barHeight) / 2
-
+        let readable = style == .readable
+        let font = NSFont.systemFont(ofSize: readable ? 6.5 : 6.1, weight: .semibold)
+        let attributes = dynamicTextAttributes(font: font)
+        let column: CGFloat = readable ? 6.5 : 6
+        let row = (size.height - 2) / 3
+        let letters = label.prefix(3).enumerated().map { index, letter -> (NSString, NSPoint) in
+            let text = String(letter) as NSString
+            let extent = text.size(withAttributes: attributes)
+            let bottom = size.height - 1 - row * CGFloat(index + 1)
+            return (text, NSPoint(x: (column - extent.width) / 2, y: bottom + (row - extent.height) / 2))
+        }
+        let diameter: CGFloat = readable ? 4.8 : 4.4
+        let dot = NSRect(x: column + 2, y: (size.height - diameter) / 2, width: diameter, height: diameter)
+        let x = pressure == nil ? dot.minX : dot.maxX + 2.2
+        let outline = NSRect(x: x + 0.5, y: 1.5, width: readable ? 9 : 8, height: size.height - 3)
+        let interior = outline.insetBy(dx: 1.6, dy: 1.6)
+        let fill = fillLevel.map { pixels -> NSRect in
+            let height = interior.height * CGFloat(pixels) / CGFloat(innerSteps)
+            var rect = interior
+            rect.size.height = pixels == 0 ? 0 : max(1, min(interior.height, height))
+            return rect
+        }
         let image = NSImage(size: size, flipped: false) { rect in
             NSColor.clear.setFill()
             rect.fill()
-
-            let characters = Array(label.prefix(3)).map(String.init)
-            let rowHeight = (size.height - 2) / 3
-            for (index, character) in characters.enumerated() {
-                let characterSize = (character as NSString).size(withAttributes: labelAttributes)
-                let x = (labelWidth - characterSize.width) / 2
-                let y = size.height - 1 - rowHeight * CGFloat(index + 1)
-                    + (rowHeight - characterSize.height) / 2
-                (character as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: labelAttributes)
-            }
-
+            for (text, point) in letters { text.draw(at: point, withAttributes: attributes) }
             if let pressure {
-                let dotRect = NSRect(x: labelWidth + labelGap,
-                                     y: (size.height - dotDiameter) / 2,
-                                     width: dotDiameter,
-                                     height: dotDiameter)
                 nsColor(for: pressure).setFill()
-                NSBezierPath(ovalIn: dotRect).fill()
+                NSBezierPath(ovalIn: dot).fill()
             }
-
-            let outlineRect = NSRect(x: barX + 0.5,
-                                     y: barY + 0.5,
-                                     width: barWidth - 1,
-                                     height: barHeight - 1)
-            let outline = NSBezierPath(roundedRect: outlineRect, xRadius: 2.2, yRadius: 2.2)
+            let border = NSBezierPath(roundedRect: outline, xRadius: 2.2, yRadius: 2.2)
+            border.lineWidth = 1.15
             NSColor.labelColor.setStroke()
-            outline.lineWidth = 1.15
-            outline.stroke()
+            border.stroke()
 
-            let innerRect = outlineRect.insetBy(dx: 1.6, dy: 1.6)
-            if let fillLevel, fillLevel > 0 {
-                let fillHeight = max(1, min(innerRect.height,
-                                            innerRect.height * CGFloat(fillLevel) / CGFloat(innerSteps)))
-                let fillRect = NSRect(x: innerRect.minX,
-                                      y: innerRect.minY,
-                                      width: innerRect.width,
-                                      height: fillHeight)
-                usageBarColor(hex: fillColorHex).setFill()
-                NSBezierPath(roundedRect: fillRect, xRadius: 1.2, yRadius: 1.2).fill()
-            } else if fillLevel == nil {
-                NSColor.secondaryLabelColor.setStroke()
+            // Zero is an empty gauge. An absent sample gets a dash.
+            if let fill {
+                if fill.height > 0 {
+                    usageBarColor(hex: fillColorHex).setFill()
+                    NSBezierPath(roundedRect: fill, xRadius: 1.2, yRadius: 1.2).fill()
+                }
+            } else {
                 let dash = NSBezierPath()
-                dash.move(to: NSPoint(x: innerRect.minX + 0.3, y: innerRect.midY))
-                dash.line(to: NSPoint(x: innerRect.maxX - 0.3, y: innerRect.midY))
+                dash.move(to: NSPoint(x: interior.minX + 0.3, y: interior.midY))
+                dash.line(to: NSPoint(x: interior.maxX - 0.3, y: interior.midY))
                 dash.lineWidth = 1
+                NSColor.secondaryLabelColor.setStroke()
                 dash.stroke()
             }
             return true
@@ -845,39 +817,29 @@ enum MenuBarRenderer {
         let valueFont = NSFont.monospacedDigitSystemFont(ofSize: style == .readable ? 13.0 : 12.0,
                                                          weight: .semibold)
         let value = "\(clampedPercent)%"
-        let sizingValueAttrs: [NSAttributedString.Key: Any] = [.font: valueFont]
-        let valueSize = (value as NSString).size(withAttributes: sizingValueAttrs)
-        let reservedValueSize = max(valueSize.width, ("100%" as NSString).size(withAttributes: sizingValueAttrs).width)
-        let symbolWidth: CGFloat = style == .readable ? 20 : 18
-        let gap: CGFloat = style == .readable ? 5 : 4
-        let height: CGFloat = style == .readable ? 22 : 20
-        let imageSize = NSSize(width: ceil(symbolWidth + gap + reservedValueSize), height: height)
-        let image = NSImage(size: imageSize, flipped: false) { rect in
+        let measure: [NSAttributedString.Key: Any] = [.font: valueFont]
+        let text = value as NSString
+        let textSize = text.size(withAttributes: measure)
+        let capacity = ("100%" as NSString).size(withAttributes: measure).width
+        let slot: CGFloat = style == .readable ? 20 : 18
+        let start = slot + (style == .readable ? 5 : 4)
+        let size = NSSize(width: ceil(start + max(capacity, textSize.width)), height: slot + 2)
+        let baseline = NSPoint(x: start, y: (size.height - textSize.height) / 2)
+        let image = NSImage(size: size, flipped: false) { rect in
             NSColor.clear.setFill()
             rect.fill()
-            let symbolConfig = NSImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .regular)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [warningColor ?? .labelColor]))
-            if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
-                .withSymbolConfiguration(symbolConfig) {
-                let symbolSize = symbol.size
-                // draw(in:) stretches the image to exactly fill the rect, so
-                // clamping only the width while leaving height at
-                // the symbol's full natural size squished wide glyphs like
-                // the battery icon. Scale both dimensions together to keep
-                // the glyph's own proportions.
-                let scale = min(symbolWidth / symbolSize.width, 1)
-                let drawSize = NSSize(width: symbolSize.width * scale, height: symbolSize.height * scale)
-                let symbolRect = NSRect(x: 0,
-                                        y: (height - drawSize.height) / 2,
-                                        width: drawSize.width,
-                                        height: drawSize.height)
-                symbol.draw(in: symbolRect)
+            let palette = NSImage.SymbolConfiguration(paletteColors: [warningColor ?? .labelColor])
+            let config = NSImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .regular).applying(palette)
+            if let glyph = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+                .withSymbolConfiguration(config) {
+                let scale = min(slot / glyph.size.width, 1)
+                let extent = NSSize(width: glyph.size.width * scale, height: glyph.size.height * scale)
+                let point = NSPoint(x: 0, y: (size.height - extent.height) / 2)
+                glyph.draw(in: NSRect(origin: point, size: extent))
             }
-            var valueAttrs = dynamicTextAttributes(font: valueFont)
-            if let warningColor { valueAttrs[.foregroundColor] = warningColor }
-            let valueY = (height - valueSize.height) / 2
-            (value as NSString).draw(at: NSPoint(x: symbolWidth + gap, y: valueY),
-                                     withAttributes: valueAttrs)
+            var attributes = dynamicTextAttributes(font: valueFont)
+            if let warningColor { attributes[.foregroundColor] = warningColor }
+            text.draw(at: baseline, withAttributes: attributes)
             return true
         }
         image.isTemplate = false

@@ -1,7 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
+
+/// Scroll after the first layout pass, then repeat once for grouped forms.
+/// The hub first needs its group onscreen before registering feature rows.
+@MainActor
+enum SettingsReveal {
+    static func schedule(current: @escaping () -> Bool, prepare: (() -> Void)? = nil,
+                         focus: @escaping () -> Void, clearAfter: TimeInterval,
+                         clear: @escaping () -> Void) {
+        func later(_ delay: TimeInterval, _ action: @escaping () -> Void) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                if current() { action() }
+            }
+        }
+        DispatchQueue.main.async {
+            guard current() else { return }
+            if let prepare {
+                prepare()
+                later(0.08) {
+                    focus()
+                    later(0.08, focus)
+                    later(clearAfter, clear)
+                }
+            } else {
+                focus()
+                later(0.08) {
+                    focus()
+                    later(clearAfter, clear)
+                }
+            }
+        }
+    }
+}
 
 private struct SettingsSectionBounds {
     let anchor: Anchor<CGRect>
@@ -93,25 +126,12 @@ private struct SettingsSectionFocusModifier: ViewModifier {
         }
         lastFocusedAnchor = anchor
 
-        // A page-changing request publishes before the replacement Form has
-        // completed layout. Retry once after the first run-loop turn because
-        // grouped Forms can register their section IDs on the following pass.
-        DispatchQueue.main.async {
-            guard self.highlightID == request.id else { return }
-            focus(anchor, using: proxy)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                guard self.highlightID == request.id else { return }
-                focus(anchor, using: proxy)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                    guard self.highlightID == request.id else { return }
-                    if reduceMotion {
-                        focusedAnchor = nil
-                    } else {
-                        withAnimation(.easeOut(duration: 0.4)) {
-                            focusedAnchor = nil
-                        }
-                    }
-                }
+        SettingsReveal.schedule(current: { highlightID == request.id },
+                                focus: { focus(anchor, using: proxy) }, clearAfter: 1.8) {
+            if reduceMotion {
+                focusedAnchor = nil
+            } else {
+                withAnimation(.easeOut(duration: 0.4)) { focusedAnchor = nil }
             }
         }
     }

@@ -1,8 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: centralise device selection and preserve unedited fractional levels.
 
 import AppKit
 import SwiftUI
+
+private enum PanelAudioRoutes {
+    static func picker(read: @escaping () -> String?, write: @escaping (String?) -> Void) -> Binding<String> {
+        let automatic = MixerRoutingSupport.systemDefaultSelectionID
+        return Binding(get: { read() ?? automatic }, set: { write($0 == automatic ? nil : $0) })
+    }
+
+    // Keep disconnected devices in saved order behind the current device list.
+    static func updating(_ saved: [String], uid: String, selected: Bool, devices: [String]) -> [String] {
+        var enabled = Set(saved)
+        if selected { enabled.insert(uid) } else { enabled.remove(uid) }
+        var result = devices.filter(enabled.contains)
+        enabled.subtract(devices)
+        result.append(contentsOf: saved.filter(enabled.contains))
+        if selected && enabled.contains(uid) && !saved.contains(uid) { result.append(uid) }
+        return result
+    }
+}
 
 /// Per-app volume sliders, the mixer macOS never shipped. Shows every app
 /// holding an audio connection (a green dot marks the ones playing right now).
@@ -247,13 +266,9 @@ struct MixerSection: View {
     }
 
     private var universalOutputSelectionBinding: Binding<String> {
-        Binding(
-            get: { mixer.currentOutputDeviceUID ?? MixerRoutingSupport.systemDefaultSelectionID },
-            set: { selection in
-                guard selection != MixerRoutingSupport.systemDefaultSelectionID else { return }
-                mixer.setUniversalOutputDeviceUID(selection)
-            }
-        )
+        PanelAudioRoutes.picker(read: { mixer.currentOutputDeviceUID }) { uid in
+            if let uid { mixer.setUniversalOutputDeviceUID(uid) }
+        }
     }
 
     private func setSystemOutputVolume(_ value: Double) {
@@ -273,16 +288,9 @@ struct MixerSection: View {
     }
 
     private var systemSoundOutputSelectionBinding: Binding<String> {
-        Binding(
-            get: {
-                mixer.currentSystemSoundOutputDeviceUID
-                    ?? MixerRoutingSupport.systemDefaultSelectionID
-            },
-            set: { selection in
-                guard selection != MixerRoutingSupport.systemDefaultSelectionID else { return }
-                mixer.setSystemSoundOutputDeviceUID(selection)
-            }
-        )
+        PanelAudioRoutes.picker(read: { mixer.currentSystemSoundOutputDeviceUID }) { uid in
+            if let uid { mixer.setSystemSoundOutputDeviceUID(uid) }
+        }
     }
 
     private var microphonePicker: some View {
@@ -373,24 +381,17 @@ struct MixerSection: View {
     }
 
     private var inputSelectionBinding: Binding<String> {
-        Binding(
-            get: {
-                return MixerRoutingSupport.selectedInputDeviceUID(
-                    preferredUID: inputManager.preferredInputDeviceUID,
-                    currentUID: inputManager.currentInputDeviceUID,
-                    priorityIsActive: audioPriority.inputPriorityEnabled)
-                    ?? MixerRoutingSupport.systemDefaultSelectionID
-            },
-            set: { selection in
-                if audioPriority.inputPriorityEnabled {
-                    guard selection != MixerRoutingSupport.systemDefaultSelectionID else { return }
-                    inputManager.setCurrentInputDeviceUID(selection)
-                } else {
-                    inputManager.setPreferredInputDeviceUID(
-                        selection == MixerRoutingSupport.systemDefaultSelectionID ? nil : selection)
-                }
+        PanelAudioRoutes.picker(read: {
+            MixerRoutingSupport.selectedInputDeviceUID(preferredUID: inputManager.preferredInputDeviceUID,
+                                                        currentUID: inputManager.currentInputDeviceUID,
+                                                        priorityIsActive: audioPriority.inputPriorityEnabled)
+        }) { uid in
+            switch (audioPriority.inputPriorityEnabled, uid) {
+            case (false, _): inputManager.setPreferredInputDeviceUID(uid)
+            case (true, let device?): inputManager.setCurrentInputDeviceUID(device)
+            case (true, nil): break
             }
-        )
+        }
     }
 
     private var inputVolumeBinding: Binding<Double> {
@@ -865,21 +866,10 @@ struct SoundOutputSwitcherControls: View {
     }
 
     private func selectionBinding(for uid: String) -> Binding<Bool> {
-        Binding(
-            get: { selectedUIDs.contains(uid) },
-            set: { selected in
-                var next = selectedUIDs
-                if selected {
-                    if !next.contains(uid) { next.append(uid) }
-                } else {
-                    next.removeAll { $0 == uid }
-                }
-                let visibleOrder = universalOutputDevices.map(\.uid)
-                let visible = visibleOrder.filter { next.contains($0) }
-                let unavailable = next.filter { !visibleOrder.contains($0) }
-                setSelectedUIDs(visible + unavailable)
-            }
-        )
+        Binding { selectedUIDs.contains(uid) } set: { selected in
+            setSelectedUIDs(PanelAudioRoutes.updating(selectedUIDs, uid: uid, selected: selected,
+                                                      devices: universalOutputDevices.map(\.uid)))
+        }
     }
 
     private func setSelectedUIDs(_ uids: [String]) {
@@ -1121,13 +1111,9 @@ private struct MixerRow: View {
     }
 
     private var outputSelectionBinding: Binding<String> {
-        Binding(
-            get: { app.selectedOutputDeviceUID ?? MixerRoutingSupport.systemDefaultSelectionID },
-            set: { selection in
-                mixer.setOutputDeviceUID(selection == MixerRoutingSupport.systemDefaultSelectionID ? nil : selection,
-                                         for: app)
-            }
-        )
+        PanelAudioRoutes.picker(read: { app.selectedOutputDeviceUID }) { uid in
+            mixer.setOutputDeviceUID(uid, for: app)
+        }
     }
 
     private func outputDeviceTitle(_ device: MixerOutputDevice) -> String {
@@ -1197,12 +1183,15 @@ struct EditableVolumePercent<Label: View>: View {
     }
 
     private func beginEditing() {
-        initialInputDraft = inputVolume.map { volume in
-            let percent = Float(volume) * 100
-            if percent == Float(currentPercent) { return String(currentPercent) }
-            return String(percent).replacingOccurrences(of: ".", with: Locale.current.decimalSeparator ?? ".")
+        var value = String(currentPercent)
+        if let inputVolume {
+            let exact = Float(inputVolume) * 100
+            if exact != Float(currentPercent) {
+                value = String(exact).replacingOccurrences(of: ".", with: Locale.current.decimalSeparator ?? ".")
+            }
         }
-        draft = initialInputDraft ?? String(currentPercent)
+        initialInputDraft = inputVolume == nil ? nil : value
+        draft = value
         editingID = editorID
     }
 
@@ -1210,18 +1199,14 @@ struct EditableVolumePercent<Label: View>: View {
     private func commit() -> Bool {
         // Keep the exact level, including any adjustment made externally
         // while the field was open, when the user leaves its text untouched.
-        if draft == initialInputDraft {
-            editingID = nil
-            return true
+        if draft != initialInputDraft {
+            guard let parsed = MixerRoutingSupport.volumeFraction(fromPercentageText: draft,
+                                                                  maximumPercent: maximumPercent) else {
+                NSSound.beep()
+                return false
+            }
+            onCommit(parsed)
         }
-        guard let volume = MixerRoutingSupport.volumeFraction(
-            fromPercentageText: draft,
-            maximumPercent: maximumPercent
-        ) else {
-            NSSound.beep()
-            return false
-        }
-        onCommit(volume)
         editingID = nil
         return true
     }
@@ -1313,11 +1298,11 @@ private struct AutofocusingVolumeTextField: NSViewRepresentable {
         }
 
         func controlTextDidEndEditing(_ notification: Notification) {
-            guard isActive, didFocus, !isFinishing,
-                  let field = notification.object as? NSTextField else { return }
+            guard isActive, didFocus, !isFinishing, let field = notification.object as? NSTextField else { return }
             text.wrappedValue = field.stringValue
-            isFinishing = true
-            if !onSubmit() { onCancel() }
+            finish {
+                if !onSubmit() { onCancel() }
+            }
         }
 
         func control(_ control: NSControl,

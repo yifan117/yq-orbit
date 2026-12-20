@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import Combine
@@ -34,13 +35,7 @@ final class PermissionGuideOverlay {
     func show(for kind: PermissionKind) {
         guard !Self.suppressed else { return }
         Permissions.shared.setActivePermissionSurface(pollingDemandID, visible: false)
-        dismissWork?.cancel()
-        dismissWork = nil
-        staleWork?.cancel()
-        staleWork = nil
-        grantWatcher = nil
-        panel?.orderOut(nil)
-        panel = nil
+        tearDownPresentation()
 
         let language = L10n.shared.language
         let guide = FeatureStrings.permissionGuide(language)
@@ -114,6 +109,11 @@ final class PermissionGuideOverlay {
     }
 
     func dismiss() {
+        tearDownPresentation()
+        Permissions.shared.setActivePermissionSurface(pollingDemandID, visible: false)
+    }
+
+    private func tearDownPresentation() {
         dismissWork?.cancel()
         dismissWork = nil
         staleWork?.cancel()
@@ -121,7 +121,6 @@ final class PermissionGuideOverlay {
         grantWatcher = nil
         panel?.orderOut(nil)
         panel = nil
-        Permissions.shared.setActivePermissionSurface(pollingDemandID, visible: false)
     }
 }
 

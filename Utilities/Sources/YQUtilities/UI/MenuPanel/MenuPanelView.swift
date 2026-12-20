@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: unify focus, tool routing, layout reporting and time formatting.
 
 import AppKit
 import Combine
@@ -31,22 +32,17 @@ final class MenuPanelFocus: ObservableObject {
 
     private init() {}
 
-    func showNormalPanel() {
-        serial += 1
-        activeMetric = nil
-        request = MenuPanelFocusRequest(target: .normal, serial: serial)
-    }
+    func showNormalPanel() { publish(.normal) }
+    func focus(_ section: PanelSectionID) { publish(.section(section)) }
+    func focus(_ metric: MetricDetailKind) { publish(.metric(metric)) }
 
-    func focus(_ section: PanelSectionID) {
+    private func publish(_ target: MenuPanelFocusTarget) {
         serial += 1
-        activeMetric = nil
-        request = MenuPanelFocusRequest(target: .section(section), serial: serial)
-    }
-
-    func focus(_ metric: MetricDetailKind) {
-        serial += 1
-        activeMetric = metric
-        request = MenuPanelFocusRequest(target: .metric(metric), serial: serial)
+        switch target {
+        case .metric(let kind): activeMetric = kind
+        case .section, .normal: activeMetric = nil
+        }
+        request = .init(target: target, serial: serial)
     }
 
     func clearMetricFocus() {
@@ -264,7 +260,8 @@ struct MenuPanelView: View {
     }
 
     private var activeSection: PanelSectionID {
-        visibleSections.contains(selectedSection) ? selectedSection : (visibleSections.first ?? .keepAwake)
+        let tabs = visibleSections
+        return tabs.contains(selectedSection) ? selectedSection : tabs.first ?? .keepAwake
     }
 
     private var navigableScrollHeight: CGFloat {
@@ -609,53 +606,18 @@ struct UtilitiesSection: View {
                      supportsEditing: true,
                      editButtonVisible: !isHostingUtility,
                      resetAction: resetPanelDefaults) { editing in
-            if showUninstaller {
-                PanelUninstallerView {
-                    showUninstaller = false
-                }
-            } else if showCleanerPanel {
-                PanelCleanerView {
-                    showCleanerPanel = false
-                }
-            } else if showURLCleaner {
-                PanelURLCleanerView {
-                    showURLCleaner = false
-                }
-            } else if showHomebrewPanel {
-                PanelHomebrewView {
-                    showHomebrewPanel = false
-                }
-            } else if showMediaPanel {
-                PanelMediaView(host: mediaHost) {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showMediaPanel = false
-                }
-            } else if showClipboardPanel {
-                PanelClipboardView {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showClipboardPanel = false
-                }
-            } else if showRecentCapturesPanel {
-                PanelRecentCapturesView {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showRecentCapturesPanel = false
-                }
-            } else if showWindowLayoutPanel {
-                PanelWindowLayoutView {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showWindowLayoutPanel = false
-                }
-            } else if showAppUpdatesPanel {
-                PanelAppUpdatesView {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showAppUpdatesPanel = false
-                }
-            } else if showPortManagerPanel {
-                PanelPortManagerView {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showPortManagerPanel = false
-                }
-            } else {
+            switch hostedSettingsPage {
+            case .uninstaller: PanelUninstallerView { showUninstaller = false }
+            case .cleaner: PanelCleanerView { showCleanerPanel = false }
+            case .urlCleaner: PanelURLCleanerView { showURLCleaner = false }
+            case .homebrew: PanelHomebrewView { showHomebrewPanel = false }
+            case .media: PanelMediaView(host: mediaHost) { closeTool($showMediaPanel) }
+            case .clipboard: PanelClipboardView { closeTool($showClipboardPanel) }
+            case .screenshot: PanelRecentCapturesView { closeTool($showRecentCapturesPanel) }
+            case .windowLayout: PanelWindowLayoutView { closeTool($showWindowLayoutPanel) }
+            case .appUpdates: PanelAppUpdatesView { closeTool($showAppUpdatesPanel) }
+            case .portManager: PanelPortManagerView { closeTool($showPortManagerPanel) }
+            default:
                 PanelRowGroup(items: items(editing: editing), showsDragHandles: editing) { item in
                     PanelReorderableItem(item: item,
                                          isEnabled: editing,
@@ -702,10 +664,11 @@ struct UtilitiesSection: View {
     /// True while the section is showing one of the tools instead of its own
     /// list. A hosted tool turns the panel into a work surface, so clicks
     /// elsewhere in the app must not dismiss it.
-    private var isHostingUtility: Bool {
-        showUninstaller || showCleanerPanel || showURLCleaner || showHomebrewPanel
-            || showMediaPanel || showClipboardPanel || showRecentCapturesPanel
-            || showWindowLayoutPanel || showAppUpdatesPanel || showPortManagerPanel
+    private var isHostingUtility: Bool { hostedSettingsPage != nil }
+
+    private func closeTool(_ presented: Binding<Bool>) {
+        PanelInteractionState.shared.viewKeepsPopoverOpen = false
+        presented.wrappedValue = false
     }
 
     /// Homebrew browsing behaves like an ordinary popover. Other hosted tools
@@ -1228,9 +1191,10 @@ struct QuickControlsSection: View {
         PanelSection(.controls, title: l10n.s.quickControlsSection, collapsible: collapsible,
                      supportsEditing: true,
                      resetAction: resetPanelDefaults) { editing in
+            let groups = Dictionary(grouping: items(editing: editing), by: ControlCategory.category(for:))
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(ControlCategory.allCases) { category in
-                    categoryView(category, editing: editing)
+                    categoryView(category, categoryItems: groups[category] ?? [], editing: editing)
                 }
             }
             .onAppear {
@@ -1240,8 +1204,7 @@ struct QuickControlsSection: View {
     }
 
     @ViewBuilder
-    private func categoryView(_ category: ControlCategory, editing: Bool) -> some View {
-        let categoryItems = items(editing: editing).filter { ControlCategory.category(for: $0) == category }
+    private func categoryView(_ category: ControlCategory, categoryItems: [ControlPanelItem], editing: Bool) -> some View {
         if !categoryItems.isEmpty {
             VStack(alignment: .leading, spacing: 7) {
                 categoryHeader(category, items: categoryItems, editing: editing)
@@ -2499,11 +2462,8 @@ private struct OverlayScrollView<Content: View>: NSViewRepresentable {
         scroll.scrollerStyle = .overlay
         guard let host = context.coordinator.host else { return }
         host.rootView = content
-        installReporter(on: host)               // re-bind to the latest measuredHeight
-        let h = host.fittingSize.height          // catch content changes with no new layout pass
-        if h > 1, abs(h - measuredHeight) > 0.5 {
-            DispatchQueue.main.async { measuredHeight = h }
-        }
+        installReporter(on: host)
+        host.onLayout?()
     }
 
     /// Wire the hosting view to report its natural height into `measuredHeight`
@@ -3043,13 +3003,33 @@ struct KeepAwakeCard: View {
     }
 
     /// "58:12" or "1:05:12" for the highlighted chip.
+    private struct Remaining {
+        let hours: Int
+        let minutes: Int
+        let seconds: Int
+
+        init(seconds total: Int) {
+            let (wholeMinutes, tail) = max(0, total).quotientAndRemainder(dividingBy: 60)
+            (hours, minutes) = wholeMinutes.quotientAndRemainder(dividingBy: 60)
+            seconds = tail
+        }
+
+        var clock: String {
+            let start = hours == 0 ? String(minutes) : String(format: "%d:%02d", hours, minutes)
+            return start + String(format: ":%02d", seconds)
+        }
+
+        var description: String {
+            switch (hours, minutes) {
+            case (0, 0): return "\(seconds) s"
+            case (0, _): return String(format: "%d min %02d s", minutes, seconds)
+            default: return String(format: "%d h %02d min", hours, minutes)
+            }
+        }
+    }
+
     static func countdownText(until end: Date) -> String {
-        let total = max(0, Int(end.timeIntervalSinceNow))
-        let hours = total / 3600
-        let minutes = (total % 3600) / 60
-        let seconds = total % 60
-        return hours > 0 ? String(format: "%d:%02d:%02d", hours, minutes, seconds)
-            : String(format: "%d:%02d", minutes, seconds)
+        Remaining(seconds: Int(end.timeIntervalSinceNow)).clock
     }
 
     private func batteryNote(_ percent: Int) -> String {
@@ -3166,13 +3146,7 @@ struct KeepAwakeCard: View {
 
     /// "1 h 05 min" style countdown, shared with the Energy page's status line.
     static func remainingText(until end: Date) -> String {
-        let total = max(0, Int(end.timeIntervalSinceNow))
-        let hours = total / 3600
-        let minutes = (total % 3600) / 60
-        let seconds = total % 60
-        if hours > 0 { return String(format: "%d h %02d min", hours, minutes) }
-        if minutes > 0 { return String(format: "%d min %02d s", minutes, seconds) }
-        return "\(seconds) s"
+        Remaining(seconds: Int(end.timeIntervalSinceNow)).description
     }
 }
 

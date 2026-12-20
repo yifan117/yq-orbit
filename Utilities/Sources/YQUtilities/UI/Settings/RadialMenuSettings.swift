@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import SwiftUI
@@ -32,17 +33,11 @@ struct RadialMenuSettings: View {
     private var text: RadialMenuFeatureStrings { FeatureStrings.radialMenu(l10n.language) }
 
     private var selectedProfileIndex: Int {
-        if let selectedProfileID, let idx = profiles.firstIndex(where: { $0.id == selectedProfileID }) {
-            return idx
-        }
-        return 0
+        selectedProfileID.flatMap { id in profiles.firstIndex { $0.id == id } } ?? 0
     }
 
     private var selectedProfile: RadialMenuProfile {
-        if profiles.indices.contains(selectedProfileIndex) {
-            return profiles[selectedProfileIndex]
-        }
-        return profiles.first ?? RadialMenuProfilePreset.general.createProfile()
+        profiles.isEmpty ? RadialMenuProfilePreset.general.createProfile() : profiles[selectedProfileIndex]
     }
 
     private var currentProfileItems: [RadialMenuItem] {
@@ -278,47 +273,38 @@ struct RadialMenuSettings: View {
         }
     }
 
+    private func field<Value>(_ key: WritableKeyPath<RadialMenuProfile, Value>,
+                              at index: Int, snapshot: RadialMenuProfile) -> Binding<Value> {
+        Binding {
+            snapshot[keyPath: key]
+        } set: { value in
+            guard profiles.indices.contains(index) else { return }
+            profiles[index][keyPath: key] = value
+            persist()
+        }
+    }
+
     @ViewBuilder
     private var profileConfigurationRows: some View {
         let profile = selectedProfile
         let pIndex = selectedProfileIndex
 
-        TextField(text.profileNameLabel, text: Binding(
-            get: { profile.name },
-            set: { newName in
-                guard profiles.indices.contains(pIndex) else { return }
-                profiles[pIndex].name = newName
-                persist()
-            }
-        ), prompt: Text(text.presetGeneral))
-        .disabled(!enabled)
+        TextField(text.profileNameLabel, text: field(\.name, at: pIndex, snapshot: profile),
+                  prompt: Text(text.presetGeneral))
+            .disabled(!enabled)
 
         HStack {
             Text(text.profileColorLabel)
             Spacer()
             RadialMenuColorPicker(
-                selection: Binding(
-                    get: { profile.color },
-                    set: { newColor in
-                        guard profiles.indices.contains(pIndex) else { return }
-                        profiles[pIndex].color = newColor
-                        persist()
-                    }
-                ),
+                selection: field(\.color, at: pIndex, snapshot: profile),
                 strings: text
             )
         }
         .disabled(!enabled)
 
         ProfileShortcutRow(
-            shortcutValue: Binding(
-                get: { profile.shortcut },
-                set: { newShortcut in
-                    guard profiles.indices.contains(pIndex) else { return }
-                    profiles[pIndex].shortcut = newShortcut
-                    persist()
-                }
-            ),
+            shortcutValue: field(\.shortcut, at: pIndex, snapshot: profile),
             isEnabled: enabled,
             text: text,
             l10n: l10n,
@@ -368,8 +354,12 @@ struct RadialMenuSettings: View {
             get: { profile.trackpadTap },
             set: { on in
                 guard profiles.indices.contains(pIndex) else { return }
-                // One wheel owns the tap: claiming it here releases the others.
-                for index in profiles.indices { profiles[index].trackpadTap = on && index == pIndex }
+                // Assign the tap in one update so observers never see two owners.
+                profiles = profiles.enumerated().map { index, original in
+                    var next = original
+                    next.trackpadTap = on && index == pIndex
+                    return next
+                }
                 persist()
                 if on, !permissions.accessibility { permissions.requestAccessibility() }
             }
@@ -390,18 +380,21 @@ struct RadialMenuSettings: View {
 
     private func addProfile(preset: RadialMenuProfilePreset) {
         let name = preset == .general ? "\(text.presetGeneral) \(profiles.count + 1)" : preset.title(text)
-        let newProfile = preset.createProfile(name: name)
-        profiles.append(newProfile)
-        selectedProfileID = newProfile.id
-        openSubmenuID = nil
-        dragging = nil
-        persist()
+        appendProfile(preset.createProfile(name: name))
     }
 
     private func duplicateProfile() {
-        let copy = selectedProfile.duplicate(named: "\(selectedProfile.displayName(text)) 2")
-        profiles.append(copy)
-        selectedProfileID = copy.id
+        let original = selectedProfile
+        appendProfile(original.duplicate(named: "\(original.displayName(text)) 2"))
+    }
+
+    private func appendProfile(_ profile: RadialMenuProfile) {
+        profiles.append(profile)
+        selectedProfileID = profile.id
+        finishProfileChange()
+    }
+
+    private func finishProfileChange() {
         openSubmenuID = nil
         dragging = nil
         persist()
@@ -410,10 +403,11 @@ struct RadialMenuSettings: View {
     /// Deletes the profile the user confirmed, which the selection may no
     /// longer point at by the time the dialog closes.
     private func deleteProfile(id: UUID) {
-        guard profiles.count > 1, let index = profiles.firstIndex(where: { $0.id == id }) else { return }
-        profiles.remove(at: index)
-        let nextIndex = min(index, profiles.count - 1)
-        selectedProfileID = profiles[nextIndex].id
+        guard profiles.count >= 2, let slot = profiles.firstIndex(where: { $0.id == id }) else { return }
+        let successor = slot + 1 < profiles.count ? slot + 1 : slot - 1
+        let nextID = profiles[successor].id
+        profiles.remove(at: slot)
+        selectedProfileID = nextID
         openSubmenuID = nil
         dragging = nil
         persist()
@@ -442,55 +436,66 @@ struct RadialMenuSettings: View {
     private var canResetProfile: Bool { openSubmenuID == nil && resolvedPreset != nil }
 
     private func resetToPresetDefaults() {
-        guard profiles.indices.contains(selectedProfileIndex),
-              let preset = resolvedPreset else { return }
-        profiles[selectedProfileIndex].items = preset.makeItems()
-        openSubmenuID = nil
-        dragging = nil
-        persist()
+        let index = selectedProfileIndex
+        guard profiles.indices.contains(index), let preset = resolvedPreset else { return }
+        profiles[index].items = preset.makeItems()
+        finishProfileChange()
     }
 
-    private func setLevel(_ new: [RadialMenuItem]) {
-        guard profiles.indices.contains(selectedProfileIndex) else { return }
-        if let openSubmenuID, let index = profiles[selectedProfileIndex].items.firstIndex(where: { $0.id == openSubmenuID }) {
-            profiles[selectedProfileIndex].items[index].children = new
+    // Resolve the destination once per edit. An obsolete submenu selection
+    // edits the root, just as it does when rendering the current level.
+    private func editLevel(_ change: (inout [RadialMenuItem]) -> Bool) {
+        let index = selectedProfileIndex
+        guard profiles.indices.contains(index) else { return }
+        var root = profiles[index].items
+        if let id = openSubmenuID, let slot = root.firstIndex(where: { $0.id == id }) {
+            guard change(&root[slot].children) else { return }
         } else {
-            profiles[selectedProfileIndex].items = new
+            guard change(&root) else { return }
         }
+        profiles[index].items = root
         persist()
     }
 
     private func upsert(_ item: RadialMenuItem) {
         RadialMenuIconStore.invalidate(item.payload)
-        var new = level
-        if let index = new.firstIndex(where: { $0.id == item.id }) {
-            new[index] = item
-        } else {
-            new.append(item)
+        editLevel { items in
+            let start = items.firstIndex { $0.id == item.id } ?? items.endIndex
+            let end = start == items.endIndex ? start : start + 1
+            items.replaceSubrange(start..<end, with: CollectionOfOne(item))
+            return true
         }
-        setLevel(new)
     }
 
     private func remove(id: UUID) {
-        setLevel(level.filter { $0.id != id })
+        editLevel { items in
+            items.removeAll { $0.id == id }
+            return true
+        }
     }
 
     private func move(_ moved: RadialMenuItem, before target: RadialMenuItem) {
-        var new = level
-        guard let from = new.firstIndex(where: { $0.id == moved.id }),
-              let to = new.firstIndex(where: { $0.id == target.id }),
-              from != to else { return }
-        new.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
-        setLevel(new)
+        reorder(moved.id, target.id, exchanging: false)
     }
 
     private func swap(_ first: RadialMenuItem, with second: RadialMenuItem) {
-        var new = level
-        guard let from = new.firstIndex(where: { $0.id == first.id }),
-              let to = new.firstIndex(where: { $0.id == second.id }),
-              from != to else { return }
-        new.swapAt(from, to)
-        setLevel(new)
+        reorder(first.id, second.id, exchanging: true)
+    }
+
+    private func reorder(_ source: UUID, _ target: UUID, exchanging: Bool) {
+        guard source != target else { return }
+        editLevel { items in
+            guard let start = items.firstIndex(where: { $0.id == source }),
+                  let end = items.firstIndex(where: { $0.id == target }) else { return false }
+            if exchanging {
+                items.swapAt(start, end)
+            } else {
+                // The list drops into the target's original numeric slot.
+                let item = items.remove(at: start)
+                items.insert(item, at: end)
+            }
+            return true
+        }
     }
 
     private func persist() {
@@ -943,19 +948,25 @@ private struct RadialItemEditor: View {
     private var kindBinding: Binding<RadialMenuItem.Kind> {
         Binding(get: { item.kind }, set: { kind in
             guard kind != item.kind else { return }
-            item.kind = kind
+            var edited = item
+            edited.kind = kind
+            if kind != .url { edited.customIconData = nil }
+            if kind != .submenu { edited.children.removeAll() }
+            edited.payload = initialPayload(for: kind)
             shortcutMessage = nil
             faviconStatus = nil
-            if kind != .url { item.customIconData = nil }
-            switch kind {
-            case .tool: item.payload = availableTools.first?.rawValue ?? ""
-            case .quickToggle: item.payload = availableQuickToggles.first?.rawValue ?? ""
-            case .windowLayout: item.payload = WindowLayoutAction.leftHalf.rawValue
-            case .media: item.payload = RadialMenuMediaKey.playPause.rawValue
-            default: item.payload = ""
-            }
-            if kind != .submenu { item.children = [] }
+            item = edited
         })
+    }
+
+    private func initialPayload(for kind: RadialMenuItem.Kind) -> String {
+        switch kind {
+        case .media: return RadialMenuMediaKey.playPause.rawValue
+        case .windowLayout: return WindowLayoutAction.leftHalf.rawValue
+        case .quickToggle: return availableQuickToggles.first?.rawValue ?? ""
+        case .tool: return availableTools.first?.rawValue ?? ""
+        default: return ""
+        }
     }
 
     @ViewBuilder

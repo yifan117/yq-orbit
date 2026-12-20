@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 
@@ -42,20 +43,16 @@ enum SettingsSidebarSupport {
         let pageItem = SettingsSidebarItem(id: .page(page),
                                            destination: FeatureSettingsDestination(page),
                                            title: title, icon: icon)
-        var rows = includePage ? [pageItem] : []
-        var seenFeatures: Set<AppFeature> = []
-        for feature in preferredFeatures + AppFeature.allCases {
-            guard seenFeatures.insert(feature).inserted else { continue }
-            let destination = feature.settingsDestination
-            guard destination.page == page, destination.sectionAnchor != nil,
-                  isAvailable(feature) else { continue }
-            rows.append(SettingsSidebarItem(id: .feature(feature),
-                                            destination: destination,
-                                            title: featureTitle(feature),
-                                            icon: feature.symbolName))
+        var seen = Set<AppFeature>()
+        let ordered = preferredFeatures.filter { seen.insert($0).inserted }
+            + AppFeature.allCases.filter { !seen.contains($0) }
+        let tools = ordered.compactMap { feature -> SettingsSidebarItem? in
+            let target = feature.settingsDestination
+            guard target.page == page, target.sectionAnchor != nil, isAvailable(feature) else { return nil }
+            return .init(id: .feature(feature), destination: target,
+                         title: featureTitle(feature), icon: feature.symbolName)
         }
-        if rows.isEmpty { rows.append(pageItem) }
-        return rows
+        return includePage || tools.isEmpty ? [pageItem] + tools : tools
     }
 
     /// Scrolling capture shares screenshot ownership but has its own destination.
@@ -85,30 +82,46 @@ enum SettingsSidebarSupport {
             if case .feature(let feature) = item.id { return feature.group }
             return AppFeature.allCases.first { $0.settingsDestination == item.destination }?.group
         }
-        func moved(_ target: FeatureGroup) -> [SettingsSidebarItem] {
-            utilities.filter { group($0) == target }
+        var windows: [SettingsSidebarItem] = []
+        var controls: [SettingsSidebarItem] = []
+        var files: [SettingsSidebarItem] = []
+        var sound: [SettingsSidebarItem] = []
+        var other: [SettingsSidebarItem] = []
+        for item in windowsControls {
+            if group(item) == .windowsDock { windows.append(item) }
+            else { controls.append(item) }
         }
-        return (windowsControls.filter { group($0) == .windowsDock },
-                windowsControls.filter { group($0) != .windowsDock } + moved(.mouseKeyboard),
-                moved(.clipboardFiles), moved(.sound),
-                utilities.filter { ![.mouseKeyboard, .clipboardFiles, .sound].contains(group($0)) })
+        for item in utilities {
+            switch group(item) {
+            case .mouseKeyboard: controls.append(item)
+            case .clipboardFiles: files.append(item)
+            case .sound: sound.append(item)
+            default: other.append(item)
+            }
+        }
+        return (windows, controls, files, sound, other)
     }
 
     static func selection(for destination: FeatureSettingsDestination,
                           in items: [SettingsSidebarItem],
                           preferredID: SettingsSidebarItem.ID? = nil)
         -> SettingsSidebarItem.ID? {
-        if let preferredID,
-           items.contains(where: { $0.id == preferredID && $0.destination == destination }) {
-            return preferredID
+        var best: SettingsSidebarItem.ID?
+        var priority = 0
+        let overview = SettingsSidebarItem.ID.page(destination.page)
+        for row in items {
+            let exact = row.destination == destination
+            if exact && row.id == preferredID { return row.id }
+            let score: Int
+            if exact && destination.sectionAnchor != nil { score = 3 }
+            else if row.id == overview { score = 2 }
+            else if row.destination.page == destination.page { score = 1 }
+            else { continue }
+            if score > priority {
+                priority = score
+                best = row.id
+            }
         }
-        if destination.sectionAnchor != nil,
-           let tool = items.first(where: { $0.destination == destination }) {
-            return tool.id
-        }
-        if items.contains(where: { $0.id == .page(destination.page) }) {
-            return .page(destination.page)
-        }
-        return items.first(where: { $0.destination.page == destination.page })?.id
+        return best
     }
 }

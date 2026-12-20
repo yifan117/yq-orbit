@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import SwiftUI
 
@@ -184,10 +185,10 @@ struct UninstallerView: View {
         VStack(spacing: 0) {
             targetHeader
             Divider()
+            let groups = Dictionary(grouping: uninstaller.items, by: \.category)
             List {
                 ForEach(AppUninstaller.Category.allCases, id: \.self) { category in
-                    let group = uninstaller.items.filter { $0.category == category }
-                    if !group.isEmpty {
+                    if let group = groups[category] {
                         Section(label(for: category)) {
                             ForEach(group) { item in row(item) }
                         }

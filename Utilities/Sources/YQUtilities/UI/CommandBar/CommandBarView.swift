@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import SwiftUI
@@ -808,19 +809,19 @@ struct CommandBarView: View {
     /// Everything the eye gets from a row, said in words: the name, where it
     /// lives, its value or shortcut, and the states that are only a colour.
     private func accessibilityLabel(_ entry: CommandBarEntry) -> String {
-        var parts = [entry.title, entry.subtitle]
-        if let value = entry.answerValue { parts.append(value) }
-        if let shortcut = service.rowShortcut(for: entry)?.displayString
-            ?? entry.shortcut?.displayString ?? entry.menuShortcut { parts.append(shortcut) }
-        if entry.isActive { parts.append(text.stateOn) }
-        if service.isPinned(entry) { parts.append(text.pinnedTitle) }
+        let shortcut = service.rowShortcut(for: entry)?.displayString
+            ?? entry.shortcut?.displayString ?? entry.menuShortcut
+        let state = entry.isActive ? text.stateOn : nil
+        let pin = service.isPinned(entry) ? text.pinnedTitle : nil
+        let notice: String?
         switch entry.trouble {
-        case .needsSetup(let feature, _): parts.append(String(format: text.needsSetupFormat, feature))
-        case .needsPermission: parts.append(text.needsPermissionHint)
-        case .warning(let message): parts.append(message)
-        case nil: break
+        case .warning(let message): notice = message
+        case .needsPermission: notice = text.needsPermissionHint
+        case .needsSetup(let feature, _): notice = String(format: text.needsSetupFormat, feature)
+        case nil: notice = nil
         }
-        return parts.filter { !$0.isEmpty }.joined(separator: ", ")
+        let fields: [String?] = [entry.title, entry.subtitle, entry.answerValue, shortcut, state, pin, notice]
+        return fields.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     /// The title with the letters that actually matched in accent, so the row
@@ -855,17 +856,30 @@ struct CommandBarView: View {
     }
 
     private func highlighted(_ title: String, offsets: Set<Int>) -> AttributedString {
+        // Append a whole run at once. Offsets count user-visible characters.
         var result = AttributedString()
-        for (index, character) in title.enumerated() {
-            var piece = AttributedString(String(character))
-            if offsets.contains(index) {
-                piece.foregroundColor = UtilityStyle.accent
-                piece.font = .system(size: 13, weight: .bold)
+        var start = title.startIndex
+        var highlighted = offsets.contains(0)
+        func flush(to end: String.Index) {
+            guard start != end else { return }
+            var run = AttributedString(String(title[start..<end]))
+            if highlighted {
+                run.foregroundColor = UtilityStyle.accent
+                run.font = .system(size: 13, weight: .bold)
             } else {
-                piece.foregroundColor = .primary
+                run.foregroundColor = .primary
             }
-            result.append(piece)
+            result.append(run)
+            start = end
         }
+        for (offset, index) in title.indices.enumerated() {
+            let next = offsets.contains(offset)
+            if next != highlighted {
+                flush(to: index)
+                highlighted = next
+            }
+        }
+        flush(to: title.endIndex)
         return result
     }
 
@@ -1091,9 +1105,9 @@ struct CommandBarView: View {
             uninstallReviewHeader
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
+                    let groups = Dictionary(grouping: uninstaller.items, by: \.category)
                     ForEach(AppUninstaller.Category.allCases, id: \.self) { category in
-                        let group = uninstaller.items.filter { $0.category == category }
-                        if !group.isEmpty {
+                        if let group = groups[category] {
                             uninstallCategoryGroup(group, category: category)
                         }
                     }

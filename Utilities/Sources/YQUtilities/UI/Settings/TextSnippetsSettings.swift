@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import SwiftUI
@@ -262,12 +263,13 @@ private struct SnippetEditor: View {
     }
 
     private var duplicateTrigger: Bool {
-        others.contains { other in
-            if snippet.ignoresCase || other.ignoresCase {
-                return other.trigger.compare(sanitizedTrigger, options: .caseInsensitive) == .orderedSame
-            }
-            return other.trigger == sanitizedTrigger
+        let trigger = sanitizedTrigger
+        for entry in others {
+            if entry.trigger == trigger { return true }
+            guard entry.ignoresCase || snippet.ignoresCase else { continue }
+            if entry.trigger.compare(trigger, options: .caseInsensitive) == .orderedSame { return true }
         }
+        return false
     }
 
     private var folderSuggestions: [String] {
@@ -290,19 +292,19 @@ private struct SnippetEditor: View {
     /// through the binding replaces the whole string, which drops the
     /// caret at the end and discards everything the user could undo.
     private func insertDateToken(_ tokenText: String) {
-        let text = snippet.replacement
-        let range = TextSnippetSupport.selectionRange(
-            in: text, offsets: dateBuilderInitial?.offsets ?? replacementSelection)
-        guard let textView = replacementEditor.view else {
-            snippet.replacement.replaceSubrange(range, with: tokenText)
-            return
+        let original = snippet.replacement
+        let selection = dateBuilderInitial?.offsets ?? replacementSelection
+        let range = TextSnippetSupport.selectionRange(in: original, offsets: selection)
+        if let editor = replacementEditor.view {
+            let target = NSRange(range, in: original)
+            let cursor = target.location + tokenText.utf16.count
+            guard editor.shouldChangeText(in: target, replacementString: tokenText) else { return }
+            editor.replaceCharacters(in: target, with: tokenText)
+            editor.didChangeText()
+            editor.setSelectedRange(NSRange(location: cursor, length: 0))
+        } else {
+            snippet.replacement = original.replacingCharacters(in: range, with: tokenText)
         }
-        let target = NSRange(range, in: text)
-        guard textView.shouldChangeText(in: target, replacementString: tokenText) else { return }
-        textView.replaceCharacters(in: target, with: tokenText)
-        textView.didChangeText()
-        textView.setSelectedRange(
-            NSRange(location: target.location + (tokenText as NSString).length, length: 0))
     }
 
     var body: some View {

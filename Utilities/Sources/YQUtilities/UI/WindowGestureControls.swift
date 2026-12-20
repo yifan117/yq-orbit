@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import SwiftUI
 
@@ -200,16 +201,17 @@ struct WindowEdgeSnapZonePicker: View {
 
     /// Choosing a placement for an area that is off also turns it on.
     private func choose(_ action: WindowLayoutAction, for zone: WindowEdgeSnapZone, part: Int) {
-        var layout = layout
-        layout.setAction(action, for: zone, part: part)
-        zoneActionsStorage = layout.storageValue
-        setZone(zone, on: true)
+        update(zone) { $0.setAction(action, for: zone, part: part) }
     }
 
     private func split(_ zone: WindowEdgeSnapZone, into count: Int) {
-        var layout = layout
-        layout.setPartCount(count, for: zone)
-        zoneActionsStorage = layout.storageValue
+        update(zone) { $0.setPartCount(count, for: zone) }
+    }
+
+    private func update(_ zone: WindowEdgeSnapZone, change: (inout WindowEdgeSnapLayout) -> Void) {
+        var edited = layout
+        change(&edited)
+        zoneActionsStorage = edited.storageValue
         setZone(zone, on: true)
     }
 
@@ -307,11 +309,13 @@ private enum WindowEdgeSnapMenuEntry {
 /// area keeps its own drawing on every supported macOS.
 private final class WindowEdgeSnapMenuAnchor: NSObject {
     weak var view: NSView?
-    private var handlers: [() -> Void] = []
+    private final class Command {
+        let perform: () -> Void
+        init(_ perform: @escaping () -> Void) { self.perform = perform }
+    }
 
     func popUp(_ entries: [WindowEdgeSnapMenuEntry]) {
         guard let view else { return }
-        handlers = []
         makeMenu(entries).popUp(positioning: nil, at: .zero, in: view)
     }
 
@@ -325,9 +329,8 @@ private final class WindowEdgeSnapMenuAnchor: NSObject {
             case .item(let title, let checked, let perform):
                 let item = NSMenuItem(title: title, action: #selector(choose(_:)), keyEquivalent: "")
                 item.target = self
-                item.tag = handlers.count
+                item.representedObject = Command(perform)
                 item.state = checked ? .on : .off
-                handlers.append(perform)
                 menu.addItem(item)
             case .submenu(let title, let checked, let children):
                 let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
@@ -340,8 +343,7 @@ private final class WindowEdgeSnapMenuAnchor: NSObject {
     }
 
     @objc private func choose(_ sender: NSMenuItem) {
-        guard handlers.indices.contains(sender.tag) else { return }
-        handlers[sender.tag]()
+        (sender.representedObject as? Command)?.perform()
     }
 }
 
@@ -418,14 +420,8 @@ struct WindowGestureModifierPicker: View {
     }
 
     private func toggle(_ modifier: GlobalShortcutModifiers) {
-        var next = modifiers
-        if next.contains(modifier) {
-            next.remove(modifier)
-        } else {
-            next.insert(modifier)
-        }
-        // At least one deliberate modifier stays selected. Shift is reserved
-        // for the resize variant and is shown in the action hint below.
+        let current = modifiers
+        let next = current.contains(modifier) ? current.subtracting(modifier) : current.union(modifier)
         guard next.hasPrimaryModifier else { return }
         storageValue = WindowGestureSupport.storageValue(for: next)
     }

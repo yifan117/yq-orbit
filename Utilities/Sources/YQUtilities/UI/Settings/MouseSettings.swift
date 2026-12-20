@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -662,49 +663,40 @@ struct MouseSettings: View {
         pinchZoomEnabled && ScrollZoomModifier(storageValue: pinchZoomModifier) != .none
     }
 
+    private func slider(_ value: Binding<Int>, read: @escaping (Int) -> Int,
+                        changed: @escaping () -> Void = {}) -> Binding<Double> {
+        Binding {
+            Double(read(value.wrappedValue))
+        } set: { amount in
+            value.wrappedValue = Int(amount)
+            changed()
+        }
+    }
+
     private var smoothScrollStepBinding: Binding<Double> {
-        Binding(
-            get: { Double(SmoothScrollSupport.sanitizedStep(smoothScrollStep)) },
-            set: { smoothScrollStep = Int($0) }
-        )
+        slider($smoothScrollStep, read: SmoothScrollSupport.sanitizedStep)
     }
 
     private var smoothScrollResponseBinding: Binding<Double> {
-        Binding(
-            get: { Double(SmoothScrollSupport.sanitizedResponse(smoothScrollResponse)) },
-            set: { smoothScrollResponse = Int($0) }
-        )
+        slider($smoothScrollResponse, read: SmoothScrollSupport.sanitizedResponse)
     }
 
     private var smoothScrollCoastBinding: Binding<Double> {
-        Binding(
-            get: { Double(SmoothScrollSupport.sanitizedCoast(smoothScrollCoast)) },
-            set: { smoothScrollCoast = Int($0) }
-        )
+        slider($smoothScrollCoast, read: SmoothScrollSupport.sanitizedCoast)
     }
 
     private var linearScrollLinesBinding: Binding<Double> {
-        Binding(
-            get: { Double(ScrollWheelSupport.sanitizedLinesPerNotch(linearScrollLines)) },
-            set: { linearScrollLines = Int($0) }
-        )
+        slider($linearScrollLines, read: ScrollWheelSupport.sanitizedLinesPerNotch)
     }
 
     private var scrollSpeedMultiplierBinding: Binding<Double> {
-        Binding(
-            get: { Double(ScrollWheelSupport.sanitizedSpeedMultiplier(scrollSpeedMultiplier)) },
-            set: { scrollSpeedMultiplier = Int($0) }
-        )
+        slider($scrollSpeedMultiplier, read: ScrollWheelSupport.sanitizedSpeedMultiplier)
     }
 
     private var focusFollowsMouseDelayBinding: Binding<Double> {
-        Binding(
-            get: { Double(FocusFollowsMouseSupport.sanitizedDelay(focusFollowsMouseDelay)) },
-            set: {
-                focusFollowsMouseDelay = Int($0)
-                FocusFollowsMouseService.shared.preferencesDidChange()
-            }
-        )
+        slider($focusFollowsMouseDelay, read: FocusFollowsMouseSupport.sanitizedDelay) {
+            FocusFollowsMouseService.shared.preferencesDidChange()
+        }
     }
 
     private var mouseClickDebounceWindowBinding: Binding<Int> {

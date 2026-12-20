@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import Combine
@@ -135,31 +136,33 @@ struct FinderNewFileSettings: View {
 
     private func save(_ item: FinderNewFileItem) -> Bool {
         guard FinderNewFileService.acceptsTemplateEdits else { return false }
-        var updated = items
-        var previous: FinderNewFileItem.Template?
-        if let index = updated.firstIndex(where: { $0.id == item.id }) {
-            previous = updated[index].template
-            updated[index] = item
+        var entries = items
+        let previous: FinderNewFileItem.Template?
+        if let slot = entries.firstIndex(where: { $0.id == item.id }) {
+            previous = entries[slot].template
+            entries[slot] = item
         } else {
-            guard item.canDelete, updated.filter(\.canDelete).count < FinderNewFileItem.maximum else { return false }
-            updated.append(item)
+            guard item.canDelete else { return false }
+            var remaining = FinderNewFileItem.maximum
+            for entry in entries where entry.canDelete { remaining -= 1 }
+            guard remaining > 0 else { return false }
+            previous = nil
+            entries.append(item)
         }
-        persist(updated)
-        if let previous, previous.id != item.template?.id,
-           !updated.contains(where: { $0.template?.id == previous.id }) {
-            FinderNewFileService.removeTemplate(previous)
-        }
+        commitEntries(entries, releasing: previous)
         return true
     }
 
     private func remove(_ item: FinderNewFileItem) {
         guard FinderNewFileService.acceptsNewWork, item.canDelete else { return }
-        let updated = items.filter { $0.id != item.id }
-        persist(updated)
-        if let template = item.template,
-           !updated.contains(where: { $0.template?.id == template.id }) {
-            FinderNewFileService.removeTemplate(template)
-        }
+        commitEntries(items.filter { $0.id != item.id }, releasing: item.template)
+    }
+
+    private func commitEntries(_ entries: [FinderNewFileItem], releasing template: FinderNewFileItem.Template?) {
+        persist(entries)
+        guard let template else { return }
+        for entry in entries where entry.template?.id == template.id { return }
+        FinderNewFileService.removeTemplate(template)
     }
 }
 
@@ -354,24 +357,22 @@ private struct FinderNewFileDocumentEditor: View {
     private func commit() {
         guard !isSaving, FinderNewFileService.acceptsNewWork, let item = candidate else { return }
         error = nil
-        guard let selectedFile else {
-            if !save(item) { error = strings.invalidItem }
-            return
+        func store(_ entry: FinderNewFileItem?, imported: FinderNewFileItem.Template?) {
+            if let entry, save(entry) { return }
+            if let imported { FinderNewFileService.removeTemplate(imported) }
+            error = strings.invalidItem
         }
+        guard let file = selectedFile else { store(item, imported: nil); return }
         isSaving = true
-        FinderNewFileService.importTemplate(selectedFile) { result in
+        FinderNewFileService.importTemplate(file) { result in
             isSaving = false
-            switch result {
-            case .success(let template):
-                var updated = item
-                updated.template = template
-                updated.useBuiltInContent = false
-                guard let normalized = updated.normalized, save(normalized) else {
-                    FinderNewFileService.removeTemplate(template)
-                    error = strings.invalidItem
-                    return
-                }
-            case .failure(let failure):
+            do {
+                let imported = try result.get()
+                var candidate = item
+                candidate.useBuiltInContent = false
+                candidate.template = imported
+                store(candidate.normalized, imported: imported)
+            } catch let failure {
                 error = failure.localizedDescription
             }
         }

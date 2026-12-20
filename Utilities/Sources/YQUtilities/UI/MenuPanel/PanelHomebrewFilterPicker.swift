@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: use one sizing decision for measurement and focus transfer.
 
 import AppKit
 import SwiftUI
@@ -114,28 +115,34 @@ private struct FilterControl: NSViewRepresentable {
             }
         }
 
+        private func fits(_ width: CGFloat) -> Bool { width >= segmentSize.width }
+
         func size(forWidth proposed: CGFloat?) -> CGSize {
-            let width = proposed.flatMap { $0.isFinite ? $0 : nil } ?? segmentSize.width
-            return CGSize(width: width, height: width >= segmentSize.width ? segmentSize.height : radios.fittingSize.height)
+            guard let width = proposed, width.isFinite else { return segmentSize }
+            let content = fits(width) ? segmentSize : radios.fittingSize
+            return CGSize(width: width, height: content.height)
         }
 
         override func layout() {
             super.layout()
-            let showSegments = bounds.width >= segmentSize.width
-            let next: NSView = showSegments ? segments : radios
-            next.frame = NSRect(origin: .zero, size: showSegments ? segmentSize : bounds.size)
-            guard next.superview == nil else { return }
-
-            let old: NSView = showSegments ? radios : segments
-            addSubview(next)
-            // While both controls are attached, the current responder tells us
-            // whether the user is still in the outgoing control.
-            if old.superview === self, let window, let responder = window.firstResponder as? NSView,
-               responder === old || responder.isDescendant(of: old) {
-                window.makeFirstResponder(showSegments ? segments : buttons[selection.wrappedValue.rawValue])
+            if fits(bounds.width) {
+                display(segments, size: segmentSize, replacing: radios, focus: segments)
+            } else {
+                let selected = buttons[selection.wrappedValue.rawValue]
+                display(radios, size: bounds.size, replacing: segments, focus: selected)
             }
-            old.removeFromSuperview()
-            // The island's panel keeps its key view loop when subviews change.
+        }
+
+        private func display(_ view: NSView, size: CGSize, replacing previous: NSView, focus: NSView) {
+            view.frame = NSRect(origin: .zero, size: size)
+            guard view.superview == nil else { return }
+            addSubview(view)
+            // Transfer focus only when the outgoing control owns it.
+            if previous.superview === self, let responder = window?.firstResponder as? NSView,
+               responder === previous || responder.isDescendant(of: previous) {
+                window?.makeFirstResponder(focus)
+            }
+            previous.removeFromSuperview()
             if let window, !window.autorecalculatesKeyViewLoop { window.recalculateKeyViewLoop() }
         }
 

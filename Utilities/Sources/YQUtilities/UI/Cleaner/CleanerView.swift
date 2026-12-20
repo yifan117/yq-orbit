@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import SwiftUI
 import UserNotifications
@@ -243,12 +244,17 @@ struct CleanerView: View {
     }
 
     private func items(for group: DisplayGroup) -> [JunkCleaner.Item] {
+        let categories = group.categories
+        let recommendation: Bool?
         switch group {
-        case .safeCaches: return cleaner.items.filter { $0.category == .caches && $0.recommended }
-        case .otherCaches: return cleaner.items.filter { $0.category == .caches && !$0.recommended }
-        case .developer, .optionalDeveloper:
-            return cleaner.items.filter { $0.category == .developer && $0.recommended == group.isSafe }
-        default: return cleaner.items.filter { group.categories.contains($0.category) }
+        case .safeCaches, .otherCaches, .developer, .optionalDeveloper:
+            recommendation = group.isSafe
+        default:
+            recommendation = nil
+        }
+        return cleaner.items.filter { item in
+            guard categories.contains(item.category) else { return false }
+            return recommendation.map { $0 == item.recommended } ?? true
         }
     }
 
@@ -504,12 +510,8 @@ struct CleanerView: View {
 
     /// Five minute steps, plus the stored value when it falls off the grid.
     private var minuteChoices: [Int] {
-        var minutes = Array(stride(from: 0, through: 55, by: 5))
-        if !minutes.contains(scheduleMinute), (0...59).contains(scheduleMinute) {
-            minutes.append(scheduleMinute)
-            minutes.sort()
-        }
-        return minutes
+        let saved = scheduleMinute
+        return (0..<60).filter { $0.isMultiple(of: 5) || $0 == saved }
     }
 
     private static let nextRunFormatter: DateFormatter = {
@@ -1058,15 +1060,21 @@ struct CleanerView: View {
     /// the first is the whole group, the second only tells part from none.
     /// A click on the mixed mark selects the whole group.
     private func groupMarks(_ group: DisplayGroup) -> [Binding<Bool>] {
-        let whole = groupBinding(group)
-        let hasSelection = { items(for: group).contains(where: \.include) }
-        return [
-            Binding(get: { whole.wrappedValue },
-                    set: { include in
-                        whole.wrappedValue = include || (hasSelection() && !whole.wrappedValue)
-                    }),
-            Binding(get: hasSelection, set: { _ in }),
-        ]
+        let all = groupBinding(group)
+        let any = Binding<Bool>(get: { items(for: group).contains(where: \.include) },
+                                set: { _ in })
+        let control = Binding<Bool>(get: { all.wrappedValue }, set: { requested in
+            // SwiftUI can send false on a mixed checkbox. In that state
+            // the first click completes the selection.
+            if requested {
+                all.wrappedValue = true
+            } else {
+                let members = items(for: group)
+                let mixed = members.contains(where: \.include) && members.contains { !$0.include }
+                all.wrappedValue = mixed
+            }
+        })
+        return [control, any]
     }
 
     private func prettyPath(_ url: URL) -> String {

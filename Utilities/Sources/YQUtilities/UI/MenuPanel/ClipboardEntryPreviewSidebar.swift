@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: isolate image sizing and decoding from recognition.
 
 import ImageIO
 import SwiftUI
@@ -332,24 +333,30 @@ struct ClipboardEntryPreviewSidebar: View {
         let pasteboardChangeCount = NSPasteboard.general.changeCount
         Task { @MainActor in
             let outcome = await Task.detached(priority: .userInitiated) { () -> ScreenTextService.Outcome in
-                // Full size, as Screen OCR reads its capture, so small text
-                // survives; only a picture past the area bound is scaled down.
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                      let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                      let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-                      let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue
-                else { return .empty }
-                let maxPixelSize = ClipboardImageRecognition.decodeMaxPixelSize(width: width, height: height)
-                let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                               kCGImageSourceCreateThumbnailWithTransform: true,
-                               kCGImageSourceThumbnailMaxPixelSize: maxPixelSize] as CFDictionary
-                guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return .empty }
+                guard let image = Self.decodeForRecognition(url) else { return .empty }
                 return ScreenTextService.outcome(for: image, detectQRCodes: false,
                                                  removeLineBreaks: removeLineBreaks,
                                                  fallbackLanguages: languages)
             }.value
             finishCopyText(outcome, entryID: entry.id, pasteboardChangeCount: pasteboardChangeCount)
         }
+    }
+
+    nonisolated private static func decodeForRecognition(_ url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return nil }
+        func pixels(_ key: CFString) -> Int? { (metadata[key] as? NSNumber)?.intValue }
+        guard let width = pixels(kCGImagePropertyPixelWidth),
+              let height = pixels(kCGImagePropertyPixelHeight) else { return nil }
+
+        // Decode at native resolution inside the recognition area budget.
+        let limit = ClipboardImageRecognition.decodeMaxPixelSize(width: width, height: height)
+        let options: [CFString: Any] = [
+            kCGImageSourceThumbnailMaxPixelSize: limit,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceCreateThumbnailFromImageAlways: true
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     private func finishCopyText(_ outcome: ScreenTextService.Outcome, entryID: UUID,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: resolve selection once and present available SMART fields in order.
 
 import AppKit
 import SwiftUI
@@ -64,30 +65,24 @@ struct DiskSection: View {
     }
 
     private var selectedDisk: DiskDeviceReading? {
-        if let selectedDiskID,
-           let disk = disks.first(where: { $0.id == selectedDiskID }) {
-            return disk
-        }
-        return disks.first
+        let available = disks
+        let selected = selectedDiskID.flatMap { id in available.first { $0.id == id } }
+        return selected ?? available.first
     }
 
     private var ejectableDisks: [DiskDeviceReading] {
-        var seen = Set<String>()
-        return disks.filter { disk in
-            guard disk.canEject, let id = disk.ejectBSDName else { return false }
-            guard !protection.isExcluded(disk: disk) else { return false }
-            return seen.insert(id).inserted
+        var names = Set<String>()
+        var candidates = [DiskDeviceReading]()
+        for volume in disks where volume.canEject {
+            guard let drive = volume.ejectBSDName, !protection.isExcluded(disk: volume) else { continue }
+            if names.insert(drive).inserted { candidates.append(volume) }
         }
+        return candidates
     }
 
     private func ensureSelectedDisk() {
-        guard !disks.isEmpty else {
-            selectedDiskID = nil
-            return
-        }
-        if selectedDiskID == nil || !disks.contains(where: { $0.id == selectedDiskID }) {
-            selectedDiskID = disks.first?.id
-        }
+        let resolved = selectedDisk?.id
+        if selectedDiskID != resolved { selectedDiskID = resolved }
     }
 
     private var orderedBlocks: [Block] {
@@ -334,26 +329,19 @@ struct DiskSection: View {
 
     @ViewBuilder
     private func smartRows(_ smart: DiskSMARTReading) -> some View {
-        if let status = smart.status {
-            smartRow(l10n.s.diskSMARTStatus, status)
-        }
-        if let written = smart.totalWrittenBytes {
-            smartRow(l10n.s.diskTotalWritten, MetricFormat.diskBytesPrecise(written))
-        }
-        if let read = smart.totalReadBytes {
-            smartRow(l10n.s.diskTotalRead, MetricFormat.diskBytesPrecise(read))
-        }
-        if let temp = smart.temperatureCelsius {
-            smartRow(l10n.s.diskTemperature, MetricFormat.temperature(temp, unit: displayTemperatureUnit))
-        }
-        if let health = smart.healthPercent {
-            smartRow(l10n.s.diskHealth, "\(health)%")
-        }
-        if let cycles = smart.powerCycles {
-            smartRow(l10n.s.diskPowerCycles, "\(cycles)")
-        }
-        if let hours = smart.powerOnHours {
-            smartRow(l10n.s.diskPowerOnHours, "\(hours)")
+        let s = l10n.s
+        let fields: [(String, String?)] = [
+            (s.diskSMARTStatus, smart.status),
+            (s.diskTotalWritten, smart.totalWrittenBytes.map(MetricFormat.diskBytesPrecise)),
+            (s.diskTotalRead, smart.totalReadBytes.map(MetricFormat.diskBytesPrecise)),
+            (s.diskTemperature, smart.temperatureCelsius.map { MetricFormat.temperature($0, unit: displayTemperatureUnit) }),
+            (s.diskHealth, smart.healthPercent.map { "\($0)%" }),
+            (s.diskPowerCycles, smart.powerCycles.map(String.init)),
+            (s.diskPowerOnHours, smart.powerOnHours.map(String.init))
+        ]
+        ForEach(fields.indices, id: \.self) { index in
+            let (name, value) = fields[index]
+            if let value { smartRow(name, value) }
         }
     }
 

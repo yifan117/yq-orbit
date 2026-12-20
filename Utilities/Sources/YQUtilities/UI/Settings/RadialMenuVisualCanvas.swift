@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import SwiftUI
@@ -216,33 +217,24 @@ struct RadialMenuVisualCanvas: View {
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("RadialCanvas"))
                     .onChanged { value in
-                        let distance = hypot(value.translation.width, value.translation.height)
-                        if distance > 6 {
-                            draggingIndex = index
-                            dragPosition = value.location
-
-                            let dx = value.location.x - center.x
-                            let dyUp = center.y - value.location.y
-                            let angle = RadialMenuGeometry.angle(dx: dx, dyUp: dyUp)
-                            if let slot = RadialMenuGeometry.index(forAngle: angle, itemCount: count) {
-                                targetIndex = slot
-                            }
-                        }
+                        guard !isClick(value.translation) else { return }
+                        draggingIndex = index
+                        dragPosition = value.location
+                        let angle = RadialMenuGeometry.angle(dx: value.location.x - center.x,
+                                                             dyUp: center.y - value.location.y)
+                        targetIndex = RadialMenuGeometry.index(forAngle: angle, itemCount: count) ?? targetIndex
                     }
                     .onEnded { value in
-                        let distance = hypot(value.translation.width, value.translation.height)
-                        if distance <= 6 {
-                            onSelect(item)
-                        } else if let from = draggingIndex, let to = targetIndex, from != to,
-                                  items.indices.contains(from), items.indices.contains(to) {
-                            let source = items[from]
-                            let dest = items[to]
-                            withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.8)) {
-                                onReorder(source, dest)
-                            }
+                        defer {
+                            draggingIndex = nil
+                            targetIndex = nil
                         }
-                        draggingIndex = nil
-                        targetIndex = nil
+                        guard !isClick(value.translation) else { onSelect(item); return }
+                        guard let start = draggingIndex, let end = targetIndex, start != end,
+                              items.indices.contains(start), items.indices.contains(end) else { return }
+                        let pair = (items[start], items[end])
+                        let motion = Animation.spring(response: 0.25, dampingFraction: 0.8)
+                        withAnimation(reduceMotion ? nil : motion) { onReorder(pair.0, pair.1) }
                     }
             )
             .contextMenu {
@@ -261,6 +253,10 @@ struct RadialMenuVisualCanvas: View {
             }
             .accessibilityLabel(item.displayName(text))
         }
+    }
+
+    private func isClick(_ delta: CGSize) -> Bool {
+        hypot(delta.width, delta.height) <= 6
     }
 
     // MARK: - Center Hub

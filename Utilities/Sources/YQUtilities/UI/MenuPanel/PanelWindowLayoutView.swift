@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: derive the result label, colour and symbol together.
 
 import SwiftUI
 
@@ -51,10 +52,10 @@ struct PanelWindowLayoutView: View {
             actionGroup(title: text.other, actions: [
                 .maximize, .marginMaximize, .fullScreen, .center, .previousDisplay, .nextDisplay, .restore,
             ])
-            if let message = resultMessage {
-                Label(message, systemImage: resultSymbol)
+            if let result = actionResult {
+                Label(result.message, systemImage: result.symbol)
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(resultColor)
+                    .foregroundStyle(result.color)
                     .panelCard()
             }
         }
@@ -264,30 +265,20 @@ struct PanelWindowLayoutView: View {
         action.title(text)
     }
 
-    private var resultMessage: String? {
+    private var actionResult: (message: String, symbol: String, color: Color)? {
         switch service.lastResult {
-        case .success(let restored): return restored ? text.restored : text.done
-        case .failure(.missingAccessibility): return text.missingPermission
-        case .failure(.noWindow): return text.noWindow
-        case .failure(.noRestore): return text.noRestore
-        case .failure(.failed): return text.failed
         case nil: return nil
-        }
-    }
-
-    private var resultColor: Color {
-        switch service.lastResult {
-        case .success: return .green
-        case .failure: return .orange
-        case nil: return .secondary
-        }
-    }
-
-    private var resultSymbol: String {
-        switch service.lastResult {
-        case .success: return "checkmark.circle.fill"
-        case .failure: return "exclamationmark.triangle.fill"
-        case nil: return "info.circle"
+        case .success(let restored):
+            return (restored ? text.restored : text.done, "checkmark.circle.fill", .green)
+        case .failure(let reason):
+            let message: String
+            switch reason {
+            case .missingAccessibility: message = text.missingPermission
+            case .noWindow: message = text.noWindow
+            case .noRestore: message = text.noRestore
+            case .failed: message = text.failed
+            }
+            return (message, "exclamationmark.triangle.fill", .orange)
         }
     }
 }

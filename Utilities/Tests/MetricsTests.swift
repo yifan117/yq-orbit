@@ -217,6 +217,9 @@ struct MetricsTests {
                 OrbitFoundationRegressionTests.run(suite)
                 OrbitSystemRegressionTests.run(suite)
                 OrbitAppearanceRegressionTests.run(suite)
+                OrbitStartupRegressionTests.run(suite)
+                OrbitMenusRegressionTests.run(suite)
+                OrbitPanelsRegressionTests.run(suite)
             }),
             ("settings", {
                 SettingsFeatureTests.run(suite)
@@ -225,6 +228,7 @@ struct MetricsTests {
                 SettingsWindowTests.run { suite.expect($0, $1) }
                 NotchSettingsChoiceTests.run(suite)
                 MonitorTokenTests.run(suite)
+                OrbitSettingsRegressionTests.run(suite)
             }),
             ("feature-hub-layout", { FeatureHubLayoutTests.run(suite) }),
             ("display-restoration", {

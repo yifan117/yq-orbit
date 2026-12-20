@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 import CoreGraphics
@@ -70,18 +71,13 @@ enum StatusItemAnchorSupport {
     static func statusItemPoint(_ screenPoint: CGPoint, on screen: CGRect,
                                 accessibilityFrame: CGRect, reportedFrame: CGRect?,
                                 bounds: CGRect, flipped: Bool) -> CGPoint? {
-        let frame: CGRect
-        if isTrustworthyStatusFrame(accessibilityFrame, screenFrames: [screen]) {
-            frame = accessibilityFrame
-        } else if let reportedFrame, isTrustworthyStatusFrame(reportedFrame, screenFrames: [screen]) {
-            frame = reportedFrame
-        } else {
-            return nil
-        }
-        guard frame.insetBy(dx: -4, dy: -8).contains(screenPoint) else { return nil }
-        let dy = screenPoint.y - frame.midY
-        return CGPoint(x: bounds.midX + screenPoint.x - frame.midX,
-                       y: bounds.midY + (flipped ? -dy : dy))
+        // Pick the authoritative frame before testing the pointer. A miss
+        // on the accessibility frame must not fall through to a stale slot.
+        let candidates = [accessibilityFrame, reportedFrame].compactMap { $0 }
+        guard let target = candidates.first(where: { isTrustworthyStatusFrame($0, screenFrames: [screen]) }),
+              target.insetBy(dx: -4, dy: -8).contains(screenPoint) else { return nil }
+        let vertical = flipped ? target.midY - screenPoint.y : screenPoint.y - target.midY
+        return CGPoint(x: bounds.midX + screenPoint.x - target.midX, y: bounds.midY + vertical)
     }
 
     /// A freshly created status item is born with a zero-height window and
@@ -104,14 +100,17 @@ enum StatusItemAnchorSupport {
                                   event: NSEvent?,
                                   secondsSinceLastReopen: TimeInterval,
                                   uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        guard !closedByApp,
-              secondsSinceLastReopen > panelReopenCooldown,
-              let lastFrame, let panelWindowNumber, panelWindowNumber > 0,
-              let event, event.windowNumber == panelWindowNumber,
-              event.type == .leftMouseDown || event.type == .leftMouseUp
-                || event.type == .rightMouseDown || event.type == .rightMouseUp,
-              (0...0.25).contains(uptime - event.timestamp) else { return false }
-        return CGRect(origin: .zero, size: lastFrame.size).contains(event.locationInWindow)
+        guard !closedByApp, secondsSinceLastReopen > panelReopenCooldown,
+              let event, let size = lastFrame?.size,
+              isPanelSelfClick(eventWindowNumber: event.windowNumber, panelWindowNumber: panelWindowNumber)
+        else { return false }
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
+            let age = uptime - event.timestamp
+            return (0...0.25).contains(age) && CGRect(origin: .zero, size: size).contains(event.locationInWindow)
+        default:
+            return false
+        }
     }
 
     static func isPanelSelfClick(eventWindowNumber: Int, panelWindowNumber: Int?) -> Bool {
@@ -147,10 +146,14 @@ enum StatusItemAnchorSupport {
     static func handbackWouldSwitchDesktop(windowSpaces: [[UInt64]],
                                            visibleSpaces: Set<UInt64>?) -> Bool {
         guard let visibleSpaces else { return false }
-        let windows = windowSpaces.filter { !$0.isEmpty }
-        return !windows.isEmpty && windows.allSatisfy {
-            SpaceHopSupport.isParkedOnHiddenSpace(windowSpaces: $0, visibleSpaces: visibleSpaces)
+        var foundWindow = false
+        for spaces in windowSpaces where !spaces.isEmpty {
+            if !SpaceHopSupport.isParkedOnHiddenSpace(windowSpaces: spaces, visibleSpaces: visibleSpaces) {
+                return false
+            }
+            foundWindow = true
         }
+        return foundWindow
     }
 
     /// The app to hand activation back to after a change seen while the panel
@@ -180,21 +183,22 @@ enum StatusItemAnchorSupport {
                                  anchorTop: CGFloat,
                                  visibleFrame: CGRect,
                                  margin: CGFloat = panelEdgeMargin) -> CGRect {
-        let lowestMidX = visibleFrame.minX + size.width / 2 + margin
-        let highestMidX = visibleFrame.maxX - size.width / 2 - margin
-        let midX = lowestMidX <= highestMidX
-            ? min(max(anchorMidX, lowestMidX), highestMidX)
-            : visibleFrame.midX
-        // A screen too short to hold the panel keeps it at the top; the panel
-        // caps its own height, so the overflow only shows on odd layouts.
-        let lowestTop = visibleFrame.minY + size.height + margin
-        let top = lowestTop <= visibleFrame.maxY
-            ? min(max(anchorTop, lowestTop), visibleFrame.maxY)
-            : visibleFrame.maxY
-        return CGRect(x: (midX - size.width / 2).rounded(),
-                      y: (top - size.height).rounded(),
-                      width: size.width,
-                      height: size.height)
+        // The axes have different fallback positions when the panel
+        // cannot fit. Keep the top accessible and centre excess width.
+        func fit(_ proposed: CGFloat, from lower: CGFloat, to upper: CGFloat,
+                 overflow: CGFloat) -> CGFloat {
+            guard lower <= upper else { return overflow }
+            if proposed < lower { return lower }
+            if proposed > upper { return upper }
+            return proposed
+        }
+        let halfWidth = size.width / 2
+        let center = fit(anchorMidX, from: visibleFrame.minX + halfWidth + margin,
+                         to: visibleFrame.maxX - halfWidth - margin, overflow: visibleFrame.midX)
+        let top = fit(anchorTop, from: visibleFrame.minY + size.height + margin,
+                      to: visibleFrame.maxY, overflow: visibleFrame.maxY)
+        let origin = CGPoint(x: (center - halfWidth).rounded(), y: (top - size.height).rounded())
+        return CGRect(origin: origin, size: size)
     }
 }
 

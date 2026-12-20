@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import SwiftUI
@@ -155,44 +156,27 @@ struct FeatureHubSettings: View {
         searchQuery = ""
         if tab == .permissions { tab = .features }
         expandedGroups.insert(request.feature.group)
-        DispatchQueue.main.async {
-            guard self.revealID == request.id else { return }
-            proxy.scrollTo(request.feature.group, anchor: .top)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                guard self.revealID == request.id else { return }
-                reveal(request.feature, using: proxy)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    guard self.revealID == request.id else { return }
-                    reveal(request.feature, using: proxy)
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                    guard self.revealID == request.id else { return }
-                    clearHighlight()
-                }
+        let feature = request.feature
+        SettingsReveal.schedule(current: { revealID == request.id },
+                                prepare: { proxy.scrollTo(feature.group, anchor: .top) },
+                                focus: {
+                                    if reduceMotion {
+                                        reveal(feature, using: proxy)
+                                    } else {
+                                        withAnimation(.easeInOut(duration: 0.3)) { reveal(feature, using: proxy) }
+                                    }
+                                }, clearAfter: 1.2) {
+            if reduceMotion {
+                highlightedFeature = nil
+            } else {
+                withAnimation(.easeOut(duration: 0.25)) { highlightedFeature = nil }
             }
         }
     }
 
     private func reveal(_ feature: AppFeature, using proxy: ScrollViewProxy) {
-        if reduceMotion {
-            proxy.scrollTo(feature, anchor: .center)
-            highlightedFeature = feature
-        } else {
-            withAnimation(.easeInOut(duration: 0.3)) {
-                proxy.scrollTo(feature, anchor: .center)
-                highlightedFeature = feature
-            }
-        }
-    }
-
-    private func clearHighlight() {
-        if reduceMotion {
-            highlightedFeature = nil
-        } else {
-            withAnimation(.easeOut(duration: 0.25)) {
-                highlightedFeature = nil
-            }
-        }
+        proxy.scrollTo(feature, anchor: .center)
+        highlightedFeature = feature
     }
 
     private var featureSearchField: some View {
@@ -218,14 +202,14 @@ struct FeatureHubSettings: View {
 
     @ViewBuilder
     private var searchResults: some View {
-        let groups = FeatureGroup.allCases.filter { $0 != .dynamicIsland }
-        let matches = groups.compactMap { group -> (group: FeatureGroup, features: [AppFeature])? in
-            let title = groupTitle(group)
-            let features = AppFeature.features(in: group).filter { feature in
-                SettingsSearchSupport.matches(query: searchQuery, title: feature.hubTitle(l10n.s, hub: hub),
-                                              keywords: [feature.hubDescription(hub), feature.toolCopy.alias, title])
+        let matchesQuery = SettingsSearchSupport.matcher(for: searchQuery)
+        let matches = FeatureGroup.allCases.compactMap { group -> (group: FeatureGroup, features: [AppFeature])? in
+            guard group != .dynamicIsland else { return nil }
+            let category = groupTitle(group)
+            let results = AppFeature.features(in: group).filter {
+                matchesQuery($0.hubTitle(l10n.s, hub: hub), [$0.hubDescription(hub), $0.toolCopy.alias, category])
             }
-            return features.isEmpty ? nil : (group, features)
+            return results.isEmpty ? nil : (group, results)
         }
         if matches.isEmpty {
             Text(FeatureStrings.clipboard(l10n.language).noResults)
@@ -529,20 +513,19 @@ private struct FeatureHubScrollAnchor: NSViewRepresentable {
 
         private func scrolled() {
             guard !restoring, let current = readGeometry() else { return }
-            if let previous = geometry,
-               previous.documentSize != current.documentSize
-                || previous.prefixBottom != current.prefixBottom {
-                // Remember the actual clamp. If a second layout grows the
-                // document before restore(), its new limit cannot tell us
-                // how far AppKit already moved the viewport.
-                if current.viewport.minY < previous.viewport.minY,
-                   current.viewport == scroll?.contentView.constrainBoundsRect(previous.viewport) {
-                    geometry?.bottomClamp = current.viewport
-                }
-                schedule()
+            guard var snapshot = geometry,
+                  snapshot.documentSize != current.documentSize || snapshot.prefixBottom != current.prefixBottom
+            else {
+                geometry = current
                 return
             }
-            geometry = current
+            // Capture the actual clamp while it can still be measured.
+            if current.viewport.minY < snapshot.viewport.minY,
+               scroll?.contentView.constrainBoundsRect(snapshot.viewport) == current.viewport {
+                snapshot.bottomClamp = current.viewport
+                geometry = snapshot
+            }
+            schedule()
         }
 
         private func restore() {
@@ -568,55 +551,64 @@ private struct FeatureHubScrollAnchor: NSViewRepresentable {
                     ) { [weak self] _ in self?.schedule() }
                 }
             }
-            var pendingGeometry: Geometry?
-            defer {
-                geometry = pendingGeometry ?? readGeometry()
-                adjustment = nil
-            }
+            defer { adjustment = nil }
             enclosing.layoutSubtreeIfNeeded()
-            guard let previous = geometry, let current = readGeometry(),
-                  previous.viewport.minY >= previous.prefixBottom,
-                  previous.viewport.size == current.viewport.size,
-                  previous.documentSize.width == current.documentSize.width else { return }
+            guard let prior = geometry, let measured = readGeometry() else {
+                geometry = readGeometry()
+                return
+            }
             let clip = enclosing.contentView
-            let expected = clip.constrainBoundsRect(previous.bottomClamp ?? previous.viewport)
-            // Keep an intentional scroll or navigation performed after the
-            // snapshot, while accepting the document's automatic bottom clamp.
-            guard abs(current.viewport.minY - expected.minY) < 0.5,
-                  abs(current.viewport.minX - expected.minX) < 0.5 else { return }
-            let delta = current.prefixBottom - previous.prefixBottom
-            let headerReturned = previous.headerResized && previous.bottomClamp != nil
-            guard abs(delta) > 0.01 || headerReturned else {
-                // A group can shrink independently of the header. Accept
-                // the new viewport, keeping the old offset only for a
-                // matching header measurement on this same document size.
-                let shrink = current.documentSize.height - previous.documentSize.height
-                if previous.bottomClamp != nil, shrink < 0 {
-                    pendingGeometry = current
-                    pendingGeometry?.pendingShrink = (shrink, previous.viewport.minY)
-                }
-                return
+            switch correction(from: prior, to: measured, constrain: { clip.constrainBoundsRect($0) }) {
+            case .accept:
+                geometry = readGeometry()
+            case .wait(let snapshot):
+                geometry = snapshot
+            case .scroll(let point):
+                restoring = true
+                clip.scroll(to: point)
+                enclosing.reflectScrolledClipView(clip)
+                restoring = false
+                geometry = readGeometry()
             }
-            var target = previous.viewport
-            if let shrink = previous.pendingShrink, previous.documentSize == current.documentSize,
-               abs(shrink.delta - delta) < 0.5 {
-                target.origin.y = shrink.originalY
+        }
+
+        private enum Correction {
+            case accept
+            case wait(Geometry)
+            case scroll(NSPoint)
+        }
+
+        /// A change may arrive as two layout passes in either order.
+        /// Resolve geometry before touching AppKit, and never move a viewport
+        /// that the user has scrolled since the snapshot.
+        private func correction(from old: Geometry, to new: Geometry,
+                                constrain: (NSRect) -> NSRect) -> Correction {
+            let start = old.viewport
+            guard start.minY >= old.prefixBottom, start.size == new.viewport.size,
+                  old.documentSize.width == new.documentSize.width else { return .accept }
+            let expected = constrain(old.bottomClamp ?? start)
+            let drift = max(abs(expected.minX - new.viewport.minX), abs(expected.minY - new.viewport.minY))
+            guard drift < 0.5 else { return .accept }
+
+            let shift = new.prefixBottom - old.prefixBottom
+            let resized = new.documentSize.height - old.documentSize.height
+            if abs(shift) <= 0.01 && !(old.headerResized && old.bottomClamp != nil) {
+                guard resized < 0, old.bottomClamp != nil else { return .accept }
+                var snapshot = new
+                snapshot.pendingShrink = (resized, start.minY)
+                return .wait(snapshot)
             }
-            target.origin.y += delta
-            let constrained = clip.constrainBoundsRect(target)
-            if delta > 0,
-               current.documentSize.height == previous.documentSize.height,
-               target.minY > constrained.minY + 0.5 {
-                // The prefix can resize before SwiftUI grows its document.
-                // Keep the snapshot until that frame change permits the new
-                // offset, instead of losing it against the old bottom limit.
-                pendingGeometry = previous
-                return
+
+            var proposed = start
+            if resized == 0, let shrink = old.pendingShrink, abs(shift - shrink.delta) < 0.5 {
+                proposed.origin.y = shrink.originalY
             }
-            restoring = true
-            clip.scroll(to: constrained.origin)
-            enclosing.reflectScrolledClipView(clip)
-            restoring = false
+            proposed.origin.y += shift
+            let result = constrain(proposed)
+            if resized == 0 && shift > 0 && proposed.minY > result.minY + 0.5 {
+                return .wait(old)
+            }
+            return .scroll(result.origin)
         }
 
         func stop() {
@@ -956,6 +948,10 @@ struct PermissionsPortalSections: View {
     }
 
     private func status(for permission: AppPermission) -> PermissionPortalRow.Status {
+        func authorization<State: Equatable>(_ value: State, granted: State, unknown: State) -> PermissionPortalRow.Status {
+            if value == unknown { return .unknown }
+            return value == granted ? .granted : .missing
+        }
         switch permission {
         case .accessibility: return permissions.accessibility ? .granted : .missing
         case .screenRecording: return permissions.screenRecording ? .granted : .missing
@@ -965,17 +961,9 @@ struct PermissionsPortalSections: View {
                   WhatsAppDownloadSupport.isEnabled else {
                 return .unknown
             }
-            switch WhatsAppDownloadManager.shared.accessStatus {
-            case .available: return .granted
-            case .denied: return .missing
-            case .unknown: return .unknown
-            }
+            return authorization(WhatsAppDownloadManager.shared.accessStatus, granted: .available, unknown: .unknown)
         case .notifications:
-            switch permissions.notifications {
-            case .granted: return .granted
-            case .denied, .undetermined: return .missing
-            case .unknown: return .unknown
-            }
+            return authorization(permissions.notifications, granted: .granted, unknown: .unknown)
         case .automationFinder: return automationStatus(.finder)
         case .automationPlayback: return .unknown
         case .audioCapture:
@@ -986,20 +974,12 @@ struct PermissionsPortalSections: View {
             }
             return .unknown
         case .microphone:
-            switch permissions.microphone {
-            case .granted: return .granted
-            case .denied, .undetermined: return .missing
-            case .unknown: return .unknown
-            }
+            return authorization(permissions.microphone, granted: .granted, unknown: .unknown)
         case .calendar:
             guard let access = permissions.calendarAccess else { return .unknown }
             return access == .fullAccess ? .granted : .missing
         case .camera:
-            switch permissions.camera {
-            case .granted: return .granted
-            case .denied, .undetermined: return .missing
-            case .unknown: return .unknown
-            }
+            return authorization(permissions.camera, granted: .granted, unknown: .unknown)
         case .appManagement:
             // macOS has no public preflight API for this permission. The
             // system records the app only after its first protected write.

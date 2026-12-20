@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: derive paging and gallery height from one visible item list.
 
 import AppKit
 import ImageIO
@@ -21,16 +22,19 @@ struct WallpaperSection: View {
 
     private var allItems: [WallpaperSupport.Entry] { service.visibleEntries }
 
-    private var pageCount: Int {
-        WallpaperSupport.pageCount(itemCount: allItems.count)
-    }
+    private struct Page {
+        let number: Int
+        let total: Int
+        let entries: [WallpaperSupport.Entry]
+        let rows: Int
 
-    private var currentPage: Int {
-        WallpaperSupport.clampedPage(page, itemCount: allItems.count)
-    }
-
-    private var pageItems: [WallpaperSupport.Entry] {
-        WallpaperSupport.pageSlice(allItems, page: currentPage)
+        init(_ items: [WallpaperSupport.Entry], requested: Int, columns: Int) {
+            total = WallpaperSupport.pageCount(itemCount: items.count)
+            number = WallpaperSupport.clampedPage(requested, itemCount: items.count)
+            entries = WallpaperSupport.pageSlice(items, page: number)
+            let capacity = total > 1 ? WallpaperSupport.pageSize : items.count
+            rows = capacity == 0 ? 2 : (capacity + columns - 1) / columns
+        }
     }
 
     private var canManageSources: Bool {
@@ -41,13 +45,14 @@ struct WallpaperSection: View {
         PanelSection(.wallpaper,
                      title: text.pageTitle,
                      collapsible: collapsible) {
+            let visible = Page(allItems, requested: page, columns: Self.columnCount)
             VStack(alignment: .leading, spacing: 10) {
                 controls
                 if isRemovingSources, !service.removableChipSources.isEmpty {
                     sourceRemoveStrip
                 }
-                gallery
-                pager
+                gallery(visible)
+                pager(currentPage: visible.number, pageCount: visible.total)
                 if service.isDownloading {
                     Text(text.downloading)
                         .font(.caption)
@@ -66,7 +71,7 @@ struct WallpaperSection: View {
                 isRemovingSources = false
                 service.endViewing(viewerID)
             }
-            .onChange(of: currentPage) { _, newPage in
+            .onChange(of: visible.number) { _, newPage in
                 service.preparePageThumbs(for: service.filter, around: newPage)
             }
             .onChange(of: service.filter) { _, _ in
@@ -173,22 +178,15 @@ struct WallpaperSection: View {
     private static let thumbHeight: CGFloat = 54
     private static let gridSpacing: CGFloat = 8
     private static let columnCount = 3
-    private static var rowCount: Int {
-        (WallpaperSupport.pageSize + columnCount - 1) / columnCount
-    }
     private static func galleryHeight(rows: Int) -> CGFloat {
         CGFloat(rows) * thumbHeight + CGFloat(max(0, rows - 1)) * gridSpacing
     }
-    private var galleryRows: Int {
-        if pageCount > 1 { return Self.rowCount }
-        if allItems.isEmpty { return 2 }
-        return (allItems.count + Self.columnCount - 1) / Self.columnCount
-    }
 
     @ViewBuilder
-    private var gallery: some View {
+    private func gallery(_ visible: Page) -> some View {
+        let height = Self.galleryHeight(rows: visible.rows)
         ZStack(alignment: .topLeading) {
-            if allItems.isEmpty {
+            if visible.entries.isEmpty {
                 Group {
                     if service.isLoading {
                         ProgressView()
@@ -206,7 +204,7 @@ struct WallpaperSection: View {
                     GridItem(.flexible(), spacing: Self.gridSpacing),
                     GridItem(.flexible(), spacing: Self.gridSpacing),
                 ], spacing: Self.gridSpacing) {
-                    ForEach(pageItems) { entry in
+                    ForEach(visible.entries) { entry in
                         WallpaperThumbButton(
                             entry: entry,
                             isApplied: service.appliedPath == entry.imageURL.path,
@@ -226,12 +224,11 @@ struct WallpaperSection: View {
             }
         }
         .frame(maxWidth: .infinity,
-               minHeight: Self.galleryHeight(rows: galleryRows),
-               maxHeight: Self.galleryHeight(rows: galleryRows),
+               minHeight: height, maxHeight: height,
                alignment: .topLeading)
     }
 
-    private var pager: some View {
+    private func pager(currentPage: Int, pageCount: Int) -> some View {
         HStack(spacing: 12) {
             if pageCount > 1 {
                 Button {

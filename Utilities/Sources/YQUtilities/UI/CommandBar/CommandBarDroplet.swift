@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import QuartzCore
@@ -249,47 +250,47 @@ final class CommandBarDroplet {
 
     private func play(_ motion: CommandBarDropletMotion, edge: CGFloat, centerX: CGFloat, begin: CFTimeInterval,
                       completion: (() -> Void)?) {
-        guard let last = motion.frames.last, motion.duration > 0 else { completion?(); return }
+        guard !motion.frames.isEmpty, motion.duration > 0 else { completion?(); return }
         let times = motion.keyTimes.map { NSNumber(value: $0) }
-        func animation(_ key: String, _ values: [Any]) -> CAKeyframeAnimation {
-            let animation = CAKeyframeAnimation(keyPath: key)
-            animation.values = values
-            animation.keyTimes = times
-            animation.duration = motion.duration
-            animation.beginTime = begin
-            animation.calculationMode = .linear
-            animation.fillMode = .backwards
-            return animation
+        let shift = NotchMascotGeometry.figureOffset(mascot.look) * mascot.size
+        // Sample the geometry once per frame. The model layers and all six
+        // animation tracks consume the very same values, including the final
+        // offset of the companion's figure inside its bounding box.
+        let samples = motion.frames.map { frame in
+            (path: CommandBarDropletMotion.neckPath(frame, edge: edge, centerX: centerX),
+             bounds: CGRect(origin: .zero, size: frame.bead.size),
+             center: CGPoint(x: frame.bead.midX, y: frame.bead.midY),
+             radius: frame.radius,
+             figure: CGPoint(x: frame.mascot.x, y: frame.mascot.y - shift * frame.mascotScale),
+             scale: CATransform3DMakeScale(frame.mascotScale, frame.mascotScale, 1))
+        }
+        guard let end = samples.last else { completion?(); return }
+        func track(_ layer: CALayer, _ property: String, _ name: String, _ values: [Any]) {
+            let keyframes = CAKeyframeAnimation(keyPath: property)
+            keyframes.values = values
+            keyframes.keyTimes = times
+            keyframes.duration = motion.duration
+            keyframes.beginTime = begin
+            keyframes.calculationMode = .linear
+            keyframes.fillMode = .backwards
+            layer.add(keyframes, forKey: name)
         }
         CATransaction.begin()
+        defer { CATransaction.commit() }
         CATransaction.setDisableActions(true)
         if let completion { CATransaction.setCompletionBlock(completion) }
-        neck.add(animation("path", motion.frames.map {
-            CommandBarDropletMotion.neckPath($0, edge: edge, centerX: centerX)
-        }), forKey: "drop")
-        bead.add(animation("bounds", motion.frames.map { NSValue(rect: CGRect(origin: .zero, size: $0.bead.size)) }),
-                 forKey: "dropBounds")
-        bead.add(animation("position", motion.frames.map { NSValue(point: CGPoint(x: $0.bead.midX, y: $0.bead.midY)) }),
-                 forKey: "dropPosition")
-        bead.add(animation("cornerRadius", motion.frames.map { NSNumber(value: Double($0.radius)) }), forKey: "dropRadius")
-        // The island and the bar centre the companion's figure, not its box,
-        // so each point the drop carries it to is the figure's own middle.
-        let shift = NotchMascotGeometry.figureOffset(mascot.look) * mascot.size
-        func figure(_ frame: CommandBarDropletFrame) -> CGPoint {
-            CGPoint(x: frame.mascot.x, y: frame.mascot.y - shift * frame.mascotScale)
-        }
-        mascot.root.add(animation("position", motion.frames.map { NSValue(point: figure($0)) }), forKey: "dropPosition")
-        mascot.root.add(animation("transform", motion.frames.map {
-            NSValue(caTransform3D: CATransform3DMakeScale($0.mascotScale, $0.mascotScale, 1))
-        }), forKey: "dropScale")
-        // Where the last frame leaves everything, once the animations are gone.
-        neck.path = CommandBarDropletMotion.neckPath(last, edge: edge, centerX: centerX)
-        bead.bounds = CGRect(origin: .zero, size: last.bead.size)
-        bead.position = CGPoint(x: last.bead.midX, y: last.bead.midY)
-        bead.cornerRadius = last.radius
-        mascot.root.position = figure(last)
-        mascot.root.transform = CATransform3DMakeScale(last.mascotScale, last.mascotScale, 1)
-        CATransaction.commit()
+        track(neck, "path", "drop", samples.map { $0.path })
+        track(bead, "bounds", "dropBounds", samples.map { NSValue(rect: $0.bounds) })
+        track(bead, "position", "dropPosition", samples.map { NSValue(point: $0.center) })
+        track(bead, "cornerRadius", "dropRadius", samples.map { NSNumber(value: Double($0.radius)) })
+        track(mascot.root, "position", "dropPosition", samples.map { NSValue(point: $0.figure) })
+        track(mascot.root, "transform", "dropScale", samples.map { NSValue(caTransform3D: $0.scale) })
+        neck.path = end.path
+        bead.bounds = end.bounds
+        bead.position = end.center
+        bead.cornerRadius = end.radius
+        mascot.root.position = end.figure
+        mascot.root.transform = end.scale
     }
 
     /// The bar is in place under the drop, and the drop fades off it.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: separate drag identity checks from insertion geometry.
 
 import AppKit
 import SwiftUI
@@ -48,8 +49,9 @@ struct MixerAppDragSource: NSViewRepresentable {
         override func mouseUp(with event: NSEvent) { start = nil }
 
         override func mouseDragged(with event: NSEvent) {
-            guard let start, let source, let id = source.id,
-                  hypot(event.locationInWindow.x - start.x, event.locationInWindow.y - start.y) >= 4 else { return }
+            guard let start, let source, let id = source.id else { return }
+            let cursor = event.locationInWindow
+            guard MixerAppDropTarget.canBegin(from: start, to: cursor) else { return }
             self.start = nil
             let item = NSPasteboardItem()
             item.setString(id, forType: MixerAppDragSource.pasteboardType)
@@ -62,17 +64,19 @@ struct MixerAppDragSource: NSViewRepresentable {
 
         // The native overlay receiving the mouse must also receive the drop.
         // A SwiftUI drop target underneath it never gets the destination callbacks.
+        private func draggedID(_ sender: NSDraggingInfo, excluding target: String) -> String? {
+            guard let view = sender.draggingSource as? DragView, let id = view.source?.id,
+                  id != target, sender.draggingSourceOperationMask.contains(.move) else { return nil }
+            let payload = sender.draggingPasteboard.string(forType: MixerAppDragSource.pasteboardType)
+            return payload == id ? id : nil
+        }
+
         private func destination(_ sender: NSDraggingInfo) -> (sourceID: String, target: MixerAppDropTarget)? {
-            guard let source, let targetID = source.id,
-                  let origin = sender.draggingSource as? DragView,
-                  let sourceID = origin.source?.id, sourceID != targetID,
-                  sender.draggingSourceOperationMask.contains(.move),
-                  sender.draggingPasteboard.string(forType: MixerAppDragSource.pasteboardType) == sourceID,
-                  source.canMove(sourceID, targetID) else { return nil }
-            let point = convert(sender.draggingLocation, from: nil)
-            guard bounds.contains(point) else { return nil }
-            let after = source.sideways ? point.x > bounds.midX : point.y > bounds.midY
-            return (sourceID, MixerAppDropTarget(id: targetID, after: after))
+            guard let source, let id = source.id, let dragged = draggedID(sender, excluding: id),
+                  source.canMove(dragged, id) else { return nil }
+            let local = convert(sender.draggingLocation, from: nil)
+            return MixerAppDropTarget.hit(id, at: local, bounds: bounds, sideways: source.sideways)
+                .map { (dragged, $0) }
         }
 
         override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -114,6 +118,16 @@ struct MixerAppDragSource: NSViewRepresentable {
 struct MixerAppDropTarget: Equatable {
     let id: String
     let after: Bool
+    static func canBegin(from start: CGPoint, to end: CGPoint) -> Bool {
+        hypot(end.x - start.x, end.y - start.y) >= 4
+    }
+
+    static func hit(_ id: String, at point: CGPoint, bounds: CGRect, sideways: Bool) -> Self? {
+        guard bounds.contains(point) else { return nil }
+        let axis: KeyPath<CGPoint, CGFloat> = sideways ? \.x : \.y
+        let centre = CGPoint(x: bounds.midX, y: bounds.midY)
+        return Self(id: id, after: point[keyPath: axis] > centre[keyPath: axis])
+    }
 }
 
 struct MixerAppReorderModifier: ViewModifier {

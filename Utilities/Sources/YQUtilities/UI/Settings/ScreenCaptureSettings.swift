@@ -1,7 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
+
+@MainActor
+enum CaptureFolderSettings {
+    static func label(for path: String) -> String {
+        let manager = FileManager.default
+        let location = (path as NSString).expandingTildeInPath
+        var directory: ObjCBool = false
+        guard !path.isEmpty, manager.fileExists(atPath: location, isDirectory: &directory),
+              directory.boolValue else {
+            guard let desktop = manager.urls(for: .desktopDirectory, in: .userDomainMask).first else {
+                return "Desktop"
+            }
+            return manager.displayName(atPath: desktop.path)
+        }
+        return manager.displayName(atPath: location)
+    }
+
+    static func choose() -> String? {
+        let picker = NSOpenPanel()
+        picker.canCreateDirectories = true
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.allowsMultipleSelection = false
+        return picker.runModal() == .OK ? picker.url?.path : nil
+    }
+}
 
 /// One Settings destination for every tool that starts from the screen. The
 /// tool picker at the top changes the feature-specific options shown
@@ -85,19 +112,19 @@ struct ScreenCaptureSettings: View {
     }
 
     private func reconcileSelection(withDestination: Bool) {
-        if withDestination {
-            if let anchor = router.destination.sectionAnchor,
-               let requestedTool = anchor.screenCaptureTool,
-               availableTools.contains(requestedTool) {
-                selectedTool = requestedTool
-            } else if router.destination.sectionAnchor == nil,
-                      let first = availableTools.first {
-                selectedTool = first
-            }
+        let tools = availableTools
+        guard let first = tools.first else { return }
+        if !withDestination {
+            if !tools.contains(selectedTool) { selectedTool = first }
             return
         }
-        if !availableTools.contains(selectedTool), let first = availableTools.first {
+        guard let anchor = router.destination.sectionAnchor else {
             selectedTool = first
+            return
+        }
+        // A stale deep link should leave the current selection alone.
+        if let requested = anchor.screenCaptureTool, tools.contains(requested) {
+            selectedTool = requested
         }
     }
 }

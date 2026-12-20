@@ -1,7 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
+
+/// Resolve each display name once. The shared picker uses identity for
+/// equal names, while the other lists retain their source order for ties.
+@MainActor
+enum SettingsAppOrder {
+    static func byName<S: Sequence>(_ ids: S, breakTies: Bool = false) -> [String] where S.Element == String {
+        let entries = ids.map { (id: $0, title: InstalledApps.name(for: $0)) }
+        return entries.sorted { left, right in
+            switch left.title.localizedCaseInsensitiveCompare(right.title) {
+            case .orderedAscending: return true
+            case .orderedSame: return breakTies && left.id < right.id
+            case .orderedDescending: return false
+            }
+        }.map { $0.id }
+    }
+}
 
 /// The "apps this feature treats differently" block four Settings pages carry:
 /// a disclosure row with a count, one line per app with its icon and a minus
@@ -128,13 +145,7 @@ struct AppBundleList<Accessory: View>: View {
     }
 
     private var sortedBundleIDs: [String] {
-        bundleIDs.sorted {
-            let byName = InstalledApps.name(for: $0)
-                .localizedCaseInsensitiveCompare(InstalledApps.name(for: $1))
-            // Equal display names — three runtimes all named "java" — fall
-            // back to the identity so the rows hold one order between renders.
-            return byName == .orderedSame ? $0 < $1 : byName == .orderedAscending
-        }
+        SettingsAppOrder.byName(bundleIDs, breakTies: true)
     }
 
     private var appPickerSheet: some View {

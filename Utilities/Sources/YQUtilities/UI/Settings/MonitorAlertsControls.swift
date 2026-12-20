@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 import UserNotifications
@@ -231,13 +232,16 @@ struct MonitorAlertsControls: View {
     }
 
     private func sanitizeAlertValues() {
-        alertCPUThreshold = Defaults.sanitizedPercent(alertCPUThreshold, fallback: 90, range: 50...100)
-        alertCPUTemperatureThreshold = Defaults.sanitizedPercent(alertCPUTemperatureThreshold, fallback: 90, range: 70...105)
-        alertBatteryTemperatureThreshold = Defaults.sanitizedPercent(alertBatteryTemperatureThreshold,
-                                                                     fallback: 40,
-                                                                     range: 30...50)
-        alertDiskFreePercent = Defaults.sanitizedPercent(alertDiskFreePercent, fallback: 10, range: 5...30)
-        alertBatteryPercent = Defaults.sanitizedPercent(alertBatteryPercent, fallback: 15, range: 5...50)
+        let limits: [(Binding<Int>, Int, ClosedRange<Int>)] = [
+            ($alertCPUThreshold, 90, 50...100),
+            ($alertCPUTemperatureThreshold, 90, 70...105),
+            ($alertBatteryTemperatureThreshold, 40, 30...50),
+            ($alertDiskFreePercent, 10, 5...30),
+            ($alertBatteryPercent, 15, 5...50)
+        ]
+        for (setting, fallback, range) in limits {
+            setting.wrappedValue = Defaults.sanitizedPercent(setting.wrappedValue, fallback: fallback, range: range)
+        }
         alertCooldown = Defaults.sanitizedMonitorAlertCooldown(alertCooldown)
     }
 }

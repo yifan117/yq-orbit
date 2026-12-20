@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import SwiftUI
@@ -27,8 +28,7 @@ struct WindowVisibilityReader: NSViewRepresentable {
 final class WindowVisibilityView: NSView {
     var includeOccluded = false
     var onChange: ((Bool) -> Void)?
-    private var observer: NSObjectProtocol?
-    private var closeObserver: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
     private var pending: DispatchWorkItem?
     private var reported: Bool?
     private var pendingClose = false
@@ -42,29 +42,20 @@ final class WindowVisibilityView: NSView {
 
     deinit {
         pending?.cancel()
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+        for token in observers { NotificationCenter.default.removeObserver(token) }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
-        closeObserver = nil
-        observer = window.map { window in
-            NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
-                                                   object: window, queue: .main) { [weak self] _ in
-                self?.reportVisibility()
-            }
-        }
-        if includeOccluded, let window {
-            // A window closed behind a dialog is already occluded, so
-            // closing it need not send a second occlusion notification.
-            closeObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification, object: window, queue: .main
-            ) { [weak self] _ in
-                self?.pendingClose = true
-                self?.reportVisibility()
+        detachObservers()
+        if let host = window {
+            var events = [NSWindow.didChangeOcclusionStateNotification]
+            if includeOccluded { events.append(NSWindow.willCloseNotification) }
+            observers = events.map { name in
+                NotificationCenter.default.addObserver(forName: name, object: host, queue: .main) { [weak self] _ in
+                    if name == NSWindow.willCloseNotification { self?.pendingClose = true }
+                    self?.reportVisibility()
+                }
             }
         }
         reportVisibility()
@@ -78,24 +69,33 @@ final class WindowVisibilityView: NSView {
             pendingClose = true
         }
         pending?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, let onChange = self.onChange else { return }
-            if self.pendingClose {
-                self.pendingClose = false
-                if self.includeOccluded && self.reported == true {
-                    self.reported = false
-                    onChange(false)
-                }
-            }
-            let visible = !self.isHiddenOrHasHiddenAncestor
-                && self.window?.isVisible == true
-                && (self.includeOccluded || self.window?.occlusionState.contains(.visible) == true)
-            guard self.reported != visible else { return }
-            self.reported = visible
-            onChange(visible)
-        }
+        let work = DispatchWorkItem { [weak self] in self?.deliverVisibility() }
         pending = work
         DispatchQueue.main.async(execute: work)
+    }
+
+    private func deliverVisibility() {
+        guard let notify = onChange else { return }
+        func publish(_ visible: Bool) {
+            guard reported != visible else { return }
+            reported = visible
+            notify(visible)
+        }
+
+        // A close and reopen can share a run loop turn. Publish the
+        // transition before reading the possibly reopened window.
+        let closed = pendingClose && includeOccluded && reported == true
+        pendingClose = false
+        if closed { publish(false) }
+        guard !isHiddenOrHasHiddenAncestor, let host = window, host.isVisible else {
+            return publish(false)
+        }
+        publish(includeOccluded || host.occlusionState.contains(.visible))
+    }
+
+    private func detachObservers() {
+        for token in observers { NotificationCenter.default.removeObserver(token) }
+        observers.removeAll()
     }
 
     func stop() {
@@ -103,10 +103,7 @@ final class WindowVisibilityView: NSView {
         pending = nil
         pendingClose = false
         onChange = nil
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
-        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
-        closeObserver = nil
+        detachObservers()
     }
 }
 

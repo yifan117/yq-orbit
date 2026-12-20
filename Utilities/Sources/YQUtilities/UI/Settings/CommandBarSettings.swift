@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import SwiftUI
@@ -484,9 +485,17 @@ struct CommandBarSettings: View {
     private var links: [CommandBarLink] { CommandBarLinks.decode(linksData) }
 
     private var boundRows: [NamedRow] {
-        CommandBarRowShortcuts.decode(rowShortcutsRaw)
-            .map { NamedRow(key: $0.key, title: title(forKey: $0.key), alias: $0.value.displayString) }
-            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        rows(CommandBarRowShortcuts.decode(rowShortcutsRaw), sortedBy: \.title) { $0.displayString }
+    }
+
+    private func rows<Value>(_ values: [String: Value], sortedBy field: KeyPath<NamedRow, String>,
+                             label: (Value) -> String) -> [NamedRow] {
+        let resolved = values.map { key, value in
+            NamedRow(key: key, title: title(forKey: key), alias: label(value))
+        }
+        return resolved.sorted {
+            $0[keyPath: field].localizedStandardCompare($1[keyPath: field]) == .orderedAscending
+        }
     }
 
     private func removeRowShortcut(_ key: String) {
@@ -527,9 +536,7 @@ struct CommandBarSettings: View {
     }
 
     private var named: [NamedRow] {
-        CommandBarPreferences.decodeAliases(aliasesRaw)
-            .map { NamedRow(key: $0.key, title: title(forKey: $0.key), alias: $0.value) }
-            .sorted { $0.alias.localizedStandardCompare($1.alias) == .orderedAscending }
+        rows(CommandBarPreferences.decodeAliases(aliasesRaw), sortedBy: \.alias) { $0 }
     }
 
     private var pinned: [NamedRow] {

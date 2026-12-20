@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -190,21 +191,15 @@ struct SuperKeySettings: View {
     }
 
     private func toggle(_ modifier: GlobalShortcutModifiers) {
-        var next = selectedModifiers
-        if next.contains(modifier) {
-            next.remove(modifier)
-        } else {
-            next.insert(modifier)
-        }
+        let current = selectedModifiers
+        let next = current.contains(modifier) ? current.subtracting(modifier) : current.union(modifier)
         guard next.hasPrimaryModifier else { return }
         modifierStorage = SuperKeySupport.storageValue(for: next)
         SuperKeyService.shared.syncWithPreferences()
     }
 
     private func canRemove(_ modifier: GlobalShortcutModifiers) -> Bool {
-        var remaining = selectedModifiers
-        remaining.remove(modifier)
-        return remaining.hasPrimaryModifier
+        selectedModifiers.subtracting(modifier).hasPrimaryModifier
     }
 
     private var soloBinding: Binding<SuperKeySoloAction> {

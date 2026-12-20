@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 
@@ -60,30 +61,24 @@ class SettingsWindow: NSWindow {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if !handlesNavigation(event) { super.sendEvent(event) }
+    }
+
+    private func handlesNavigation(_ event: NSEvent) -> Bool {
+        // Only a down event starts ownership. Focus may change before
+        // release, so drag and up follow the recorded button alone.
         switch event.type {
-        case .otherMouseDown:
-            let button = Int64(event.buttonNumber)
-            guard canNavigate,
-                  let direction = MouseNavigationSupport.direction(forButtonNumber: button),
-                  !RadialMenuSupport.claimsMouseButton(button),
-                  !MouseButtonShortcutSupport.claimsButton(button) else {
-                super.sendEvent(event)
-                return
-            }
-            navigationButtons.insert(event.buttonNumber)
-            switch direction {
-            case .back: goBack(nil)
-            case .forward: goForward(nil)
-            }
-        case .otherMouseUp:
-            // Keep the entire gesture together, even if navigation changes focus.
-            if navigationButtons.remove(event.buttonNumber) != nil { return }
-            super.sendEvent(event)
-        case .otherMouseDragged:
-            if navigationButtons.contains(event.buttonNumber) { return }
-            super.sendEvent(event)
-        default:
-            super.sendEvent(event)
+        case .otherMouseDragged: return navigationButtons.contains(event.buttonNumber)
+        case .otherMouseUp: return navigationButtons.remove(event.buttonNumber) != nil
+        case .otherMouseDown: break
+        default: return false
         }
+        let number = Int64(event.buttonNumber)
+        guard canNavigate, let action = MouseNavigationSupport.direction(forButtonNumber: number),
+              !RadialMenuSupport.claimsMouseButton(number),
+              !MouseButtonShortcutSupport.claimsButton(number) else { return false }
+        navigationButtons.insert(event.buttonNumber)
+        if action == .back { goBack(nil) } else { goForward(nil) }
+        return true
     }
 }

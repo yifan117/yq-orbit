@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import SwiftUI
@@ -239,16 +240,17 @@ struct URLCleanerSettings: View {
 
     private func enabledBinding(site: String, name: String) -> Binding<Bool> {
         Binding {
-            !(URLCleaning.tokens(from: disabledNames)[site] ?? []).contains(name)
-        } set: { isOn in
-            var disabled = URLCleaning.tokens(from: disabledNames)
-            if isOn {
-                disabled[site]?.remove(name)
-            } else {
-                disabled[site, default: []].insert(name)
-            }
-            disabledNames = URLCleaning.storageValue(forTokens: disabled)
+            URLCleaning.tokens(from: disabledNames)[site]?.contains(name) != true
+        } set: { enabled in
+            setDisabled(!enabled, site: site, name: name)
         }
+    }
+
+    private func setDisabled(_ disabled: Bool, site: String, name: String) {
+        var table = URLCleaning.tokens(from: disabledNames)
+        let existing = table[site] ?? []
+        table[site] = disabled ? existing.union([name]) : existing.subtracting([name])
+        disabledNames = URLCleaning.storageValue(forTokens: table)
     }
 
     private func addSite() {
@@ -266,18 +268,15 @@ struct URLCleanerSettings: View {
         parameterDrafts[site] = ""
         // A name switched off earlier and then typed back in is the same
         // request as switching it on again.
-        var disabled = URLCleaning.tokens(from: disabledNames)
-        disabled[site]?.remove(name)
-        disabledNames = URLCleaning.storageValue(forTokens: disabled)
-        if site == URLCleaning.allSites {
-            var names = URLCleaning.customParameters(from: globalNames)
-            names.insert(name)
-            globalNames = URLCleaning.storageValue(forNames: names)
-        } else {
-            var added = URLCleaning.tokens(from: siteNames)
-            added[site, default: []].insert(name)
-            siteNames = URLCleaning.storageValue(forTokens: added)
+        setDisabled(false, site: site, name: name)
+        guard site != URLCleaning.allSites else {
+            let existing = URLCleaning.customParameters(from: globalNames)
+            globalNames = URLCleaning.storageValue(forNames: existing.union([name]))
+            return
         }
+        let existing = URLCleaning.tokens(from: siteNames)
+        let merged = existing.merging([site: [name]]) { $0.union($1) }
+        siteNames = URLCleaning.storageValue(forTokens: merged)
     }
 
     /// Off switches off every name the row lists, the user's own included,
@@ -292,18 +291,18 @@ struct URLCleanerSettings: View {
     private func remove(_ name: String, from site: String) {
         // A deleted name takes its switched off record with it, so adding it
         // again later brings it back on, as typing it back in already does.
-        var disabled = URLCleaning.tokens(from: disabledNames)
-        disabled[site]?.remove(name)
-        disabledNames = URLCleaning.storageValue(forTokens: disabled)
-        if site == URLCleaning.allSites {
-            var names = URLCleaning.customParameters(from: globalNames)
-            names.remove(name)
-            globalNames = URLCleaning.storageValue(forNames: names)
-        } else {
-            var added = URLCleaning.tokens(from: siteNames)
-            added[site]?.remove(name)
-            siteNames = URLCleaning.storageValue(forTokens: added)
+        let disabled = URLCleaning.tokens(from: disabledNames)
+        var active = disabled
+        active[site] = disabled[site]?.subtracting([name])
+        disabledNames = URLCleaning.storageValue(forTokens: active)
+        if site != URLCleaning.allSites {
+            var sites = URLCleaning.tokens(from: siteNames)
+            sites[site] = sites[site]?.subtracting([name])
+            siteNames = URLCleaning.storageValue(forTokens: sites)
+            return
         }
+        let names = URLCleaning.customParameters(from: globalNames)
+        globalNames = URLCleaning.storageValue(forNames: names.subtracting([name]))
     }
 
     /// Through the shared lane: a direct read here would both race the

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -548,38 +549,11 @@ private struct WindowLayoutActionRow: View {
     }
 
     private func clear() {
-        rawValue = WindowLayoutAction.clearedShortcutStorageValue
-        errorText = nil
-        pendingTakeOver = nil
-        SystemShortcutTakeover.setTakeOver(action.shortcutKey, false)
-        WindowLayoutService.shared.syncWithPreferences()
+        SettingsShortcutEditor.clearLayout(action, value: $rawValue, error: $errorText, offer: $pendingTakeOver)
     }
 
     private func save(_ shortcut: GlobalShortcut) {
-        if let conflict = GlobalShortcutRole.conflict(for: shortcut, excluding: nil) {
-            errorText = String(format: l10n.s.shortcutConflictFormat, conflict.title(l10n.s))
-            return
-        }
-        if let conflict = WindowLayoutService.shared.shortcutConflictTitle(shortcut, excluding: action) {
-            errorText = String(format: l10n.s.shortcutConflictFormat, conflict)
-            return
-        }
-        // The offer is the last word on a combination: every other check has
-        // already passed, so accepting it writes exactly what a save writes.
-        switch SystemShortcutTakeoverSupport.recorderDecision(
-            shortcut: shortcut,
-            conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(shortcut),
-            takenOver: SystemShortcutTakeover.isTakenOver(action.shortcutKey),
-            current: GlobalShortcut(storageValue: rawValue)) {
-        case .offer:
-            pendingTakeOver = shortcut
-            errorText = nil
-            return
-        case .save(let clearTakeOver):
-            rawValue = shortcut.storageValue
-            errorText = nil
-            if clearTakeOver { SystemShortcutTakeover.setTakeOver(action.shortcutKey, false) }
-        }
-        WindowLayoutService.shared.syncWithPreferences()
+        SettingsShortcutEditor.record(shortcut, for: .layout(action, includeInactive: false),
+                                      strings: l10n.s, value: $rawValue, error: $errorText, offer: $pendingTakeOver)
     }
 }

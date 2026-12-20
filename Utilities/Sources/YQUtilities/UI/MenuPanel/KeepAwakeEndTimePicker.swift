@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: batch wheel steps and carry fractional scrolling.
 
 import AppKit
 import SwiftUI
@@ -210,13 +211,10 @@ private struct TimeDigitWheel: View {
             guard event.momentumPhase.isEmpty else { return nil }
             // Trackpads report fine deltas; a mouse wheel reports whole notches.
             let threshold: CGFloat = event.hasPreciseScrollingDeltas ? 8 : 1
-            accumulated += event.scrollingDeltaY
-            while abs(accumulated) >= threshold {
-                // Content follows the finger, as in a scroll view: moving it up
-                // brings the next (larger) value into the middle.
-                step(accumulated < 0 ? 1 : -1)
-                accumulated += accumulated < 0 ? threshold : -threshold
-            }
+            let total = accumulated + event.scrollingDeltaY
+            let ticks = (total / threshold).rounded(.towardZero)
+            accumulated = total.truncatingRemainder(dividingBy: threshold)
+            if ticks != 0 { step(-Int(ticks.truncatingRemainder(dividingBy: CGFloat(range)))) }
             return nil
         }
     }

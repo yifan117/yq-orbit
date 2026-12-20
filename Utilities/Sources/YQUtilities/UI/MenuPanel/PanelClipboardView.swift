@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share file captions across clipboard layouts.
 
 import SwiftUI
 
@@ -224,9 +225,7 @@ struct PanelClipboardView: View {
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
                     // A count of several files is no text the search reads.
-                    SearchHighlightText.text(entry.filePaths.count == 1
-                                                ? (entry.fileNames.first ?? entry.preview)
-                                                : String(format: text.fileCountFormat, entry.filePaths.count),
+                    SearchHighlightText.text(ClipboardCardAppearance.fileTitle(entry, text: text),
                                              tokens: entry.filePaths.count == 1 ? searchTokens : [],
                                              fontSize: 10.5)
                         .font(.system(size: 10.5))

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import SwiftUI
@@ -439,145 +440,82 @@ private struct ScratchpadResizeOverlay: NSViewRepresentable {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func resetCursorRects() {
-            guard bounds.width > cornerSize * 2, bounds.height > cornerSize * 2 else { return }
-
-            let bottomLeft = NSRect(x: 0, y: 0, width: cornerSize, height: cornerSize)
-            let bottomRight = NSRect(x: bounds.maxX - cornerSize, y: 0, width: cornerSize, height: cornerSize)
-            let topLeft = NSRect(x: 0, y: bounds.maxY - cornerSize, width: cornerSize, height: cornerSize)
-            let topRight = NSRect(x: bounds.maxX - cornerSize, y: bounds.maxY - cornerSize, width: cornerSize, height: cornerSize)
-
-            let left = NSRect(x: 0, y: cornerSize, width: borderThickness, height: bounds.height - cornerSize * 2)
-            let right = NSRect(x: bounds.maxX - borderThickness, y: cornerSize, width: borderThickness, height: bounds.height - cornerSize * 2)
-            let bottom = NSRect(x: cornerSize, y: 0, width: bounds.width - cornerSize * 2, height: borderThickness)
-            let top = NSRect(x: cornerSize, y: bounds.maxY - borderThickness, width: bounds.width - cornerSize * 2, height: borderThickness)
-
-            addCursorRect(left, cursor: .resizeLeftRight)
-            addCursorRect(right, cursor: .resizeLeftRight)
-            addCursorRect(top, cursor: .resizeUpDown)
-            addCursorRect(bottom, cursor: .resizeUpDown)
-
-            addCursorRect(topLeft, cursor: .resizeLeftRight)
-            addCursorRect(topRight, cursor: .resizeLeftRight)
-            addCursorRect(bottomLeft, cursor: .resizeLeftRight)
-            addCursorRect(bottomRight, cursor: .resizeLeftRight)
+            let inner = bounds.insetBy(dx: cornerSize, dy: cornerSize)
+            guard bounds.width > 2 * cornerSize, bounds.height > 2 * cornerSize else { return }
+            for x in [CGFloat.zero, bounds.maxX - borderThickness] {
+                addCursorRect(NSRect(x: x, y: cornerSize, width: borderThickness, height: inner.height),
+                              cursor: .resizeLeftRight)
+            }
+            for y in [bounds.maxY - borderThickness, CGFloat.zero] {
+                addCursorRect(NSRect(x: cornerSize, y: y, width: inner.width, height: borderThickness),
+                              cursor: .resizeUpDown)
+            }
+            for y in [bounds.maxY - cornerSize, CGFloat.zero] {
+                for x in [CGFloat.zero, bounds.maxX - cornerSize] {
+                    addCursorRect(NSRect(x: x, y: y, width: cornerSize, height: cornerSize),
+                                  cursor: .resizeLeftRight)
+                }
+            }
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
-            let local = superview != nil ? convert(point, from: superview) : convert(point, from: nil)
-            guard bounds.contains(local) else { return nil }
-
-            let isLeft = local.x <= borderThickness
-            let isRight = local.x >= bounds.width - borderThickness
-            let isBottom = local.y <= borderThickness
-            let isTop = local.y >= bounds.height - borderThickness
-
-            let isCornerLeft = local.x <= cornerSize
-            let isCornerRight = local.x >= bounds.width - cornerSize
-            let isCornerBottom = local.y <= cornerSize
-            let isCornerTop = local.y >= bounds.height - cornerSize
-
-            let isCorner = (isCornerLeft && (isCornerTop || isCornerBottom))
-                || (isCornerRight && (isCornerTop || isCornerBottom))
-
-            if isLeft || isRight || isBottom || isTop || isCorner {
-                return self
-            }
-            return nil
+            let local = convert(point, from: superview)
+            return bounds.contains(local) && resizeEdge(at: local) != nil ? self : nil
         }
 
-        private enum ResizeEdge {
-            case left, right, top, bottom, topLeft, topRight, bottomLeft, bottomRight
+        // A corner simply activates both axes. Resolve the wider corner
+        // regions first so a press and the ensuing drag agree at the seams.
+        private struct ResizeEdge {
+            enum Side { case low, high }
+            let horizontal: Side?
+            let vertical: Side?
+
+            func frame(from start: NSRect, anchor: NSPoint, mouse: NSPoint) -> NSRect {
+                func resize(_ side: Side?, _ origin: inout CGFloat, _ length: inout CGFloat,
+                            minimum: CGFloat, delta: CGFloat) {
+                    switch side {
+                    case .low:
+                        let travel = min(length - minimum, delta)
+                        origin += travel
+                        length -= travel
+                    case .high: length = max(minimum, length + delta)
+                    case nil: break
+                    }
+                }
+                var origin = start.origin
+                var size = start.size
+                resize(horizontal, &origin.x, &size.width, minimum: 280, delta: mouse.x - anchor.x)
+                resize(vertical, &origin.y, &size.height, minimum: 220, delta: mouse.y - anchor.y)
+                return NSRect(origin: origin, size: size)
+            }
         }
 
         private func resizeEdge(at point: NSPoint) -> ResizeEdge? {
-            let isLeft = point.x <= borderThickness
-            let isRight = point.x >= bounds.width - borderThickness
-            let isBottom = point.y <= borderThickness
-            let isTop = point.y >= bounds.height - borderThickness
-
-            let isCornerLeft = point.x <= cornerSize
-            let isCornerRight = point.x >= bounds.width - cornerSize
-            let isCornerBottom = point.y <= cornerSize
-            let isCornerTop = point.y >= bounds.height - cornerSize
-
-            if isCornerLeft && isCornerTop { return .topLeft }
-            if isCornerRight && isCornerTop { return .topRight }
-            if isCornerLeft && isCornerBottom { return .bottomLeft }
-            if isCornerRight && isCornerBottom { return .bottomRight }
-
-            if isLeft { return .left }
-            if isRight { return .right }
-            if isTop { return .top }
-            if isBottom { return .bottom }
-
-            return nil
+            func horizontal(_ margin: CGFloat) -> ResizeEdge.Side? {
+                if point.x <= margin { return .low }
+                return point.x >= bounds.width - margin ? .high : nil
+            }
+            func vertical(_ margin: CGFloat) -> ResizeEdge.Side? {
+                if point.y >= bounds.height - margin { return .high }
+                return point.y <= margin ? .low : nil
+            }
+            if let x = horizontal(cornerSize), let y = vertical(cornerSize) {
+                return ResizeEdge(horizontal: x, vertical: y)
+            }
+            if let x = horizontal(borderThickness) { return ResizeEdge(horizontal: x, vertical: nil) }
+            return vertical(borderThickness).map { ResizeEdge(horizontal: nil, vertical: $0) }
         }
 
         override func mouseDown(with event: NSEvent) {
-            let point = convert(event.locationInWindow, from: nil)
-            guard let window, let edge = resizeEdge(at: point) else {
-                super.mouseDown(with: event)
-                return
+            guard let host = window, let edge = resizeEdge(at: convert(event.locationInWindow, from: nil)) else {
+                return super.mouseDown(with: event)
             }
-
-            let initialFrame = window.frame
-            let initialMouse = NSEvent.mouseLocation
-            let minWidth: CGFloat = 280
-            let minHeight: CGFloat = 220
-
-            while true {
-                guard let nextEvent = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) else { break }
-                if nextEvent.type == .leftMouseUp { break }
-
-                let currentMouse = NSEvent.mouseLocation
-                let deltaX = currentMouse.x - initialMouse.x
-                let deltaY = currentMouse.y - initialMouse.y
-
-                var newFrame = initialFrame
-
-                switch edge {
-                case .left:
-                    let clampedDeltaX = min(deltaX, initialFrame.width - minWidth)
-                    newFrame.origin.x = initialFrame.origin.x + clampedDeltaX
-                    newFrame.size.width = initialFrame.width - clampedDeltaX
-
-                case .right:
-                    newFrame.size.width = max(minWidth, initialFrame.width + deltaX)
-
-                case .top:
-                    newFrame.size.height = max(minHeight, initialFrame.height + deltaY)
-
-                case .bottom:
-                    let clampedDeltaY = min(deltaY, initialFrame.height - minHeight)
-                    newFrame.origin.y = initialFrame.origin.y + clampedDeltaY
-                    newFrame.size.height = initialFrame.height - clampedDeltaY
-
-                case .topLeft:
-                    let clampedDeltaX = min(deltaX, initialFrame.width - minWidth)
-                    newFrame.origin.x = initialFrame.origin.x + clampedDeltaX
-                    newFrame.size.width = initialFrame.width - clampedDeltaX
-                    newFrame.size.height = max(minHeight, initialFrame.height + deltaY)
-
-                case .topRight:
-                    newFrame.size.width = max(minWidth, initialFrame.width + deltaX)
-                    newFrame.size.height = max(minHeight, initialFrame.height + deltaY)
-
-                case .bottomLeft:
-                    let clampedDeltaX = min(deltaX, initialFrame.width - minWidth)
-                    let clampedDeltaY = min(deltaY, initialFrame.height - minHeight)
-                    newFrame.origin.x = initialFrame.origin.x + clampedDeltaX
-                    newFrame.size.width = initialFrame.width - clampedDeltaX
-                    newFrame.origin.y = initialFrame.origin.y + clampedDeltaY
-                    newFrame.size.height = initialFrame.height - clampedDeltaY
-
-                case .bottomRight:
-                    let clampedDeltaY = min(deltaY, initialFrame.height - minHeight)
-                    newFrame.size.width = max(minWidth, initialFrame.width + deltaX)
-                    newFrame.origin.y = initialFrame.origin.y + clampedDeltaY
-                    newFrame.size.height = initialFrame.height - clampedDeltaY
-                }
-
-                window.setFrame(newFrame, display: true, animate: false)
+            let start = host.frame
+            let anchor = NSEvent.mouseLocation
+            while let next = host.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]),
+                  next.type != .leftMouseUp {
+                host.setFrame(edge.frame(from: start, anchor: anchor, mouse: NSEvent.mouseLocation),
+                              display: true, animate: false)
             }
         }
     }
@@ -664,16 +602,16 @@ struct MarkdownPreview: NSViewRepresentable {
                                  base: CGFloat,
                                  taskStates: (done: String, notDone: String)) -> NSAttributedString {
         let result = NSMutableAttributedString()
-        // The latest item at each depth of the list being drawn.
-        var levels: [ListLevel] = []
-        for (index, block) in blocks.enumerated() {
-            if index > 0 {
-                let sameContainer = block.containerID != nil
-                    && block.containerID == blocks[index - 1].containerID
-                result.append(NSAttributedString(string: sameContainer ? "\n" : "\n\n"))
-                if !sameContainer { levels = [] }
+        var levels = [ListLevel]()
+        var previous: ScratchpadMarkdownBlock?
+        for block in blocks {
+            if let previous {
+                let continues = previous.containerID.map { $0 == block.containerID } ?? false
+                if !continues { levels.removeAll(keepingCapacity: true) }
+                result.append(NSAttributedString(string: continues ? "\n" : "\n\n"))
             }
             result.append(rendered(block, base: base, taskStates: taskStates, levels: &levels))
+            previous = block
         }
         return result
     }
@@ -731,32 +669,40 @@ struct MarkdownPreview: NSViewRepresentable {
         var quoteGap: CGFloat = 0
         if listDepth > 0 {
             func width(_ string: String) -> CGFloat { (string as NSString).size(withAttributes: [.font: font]).width }
-            // The items above this one. A list can open below depth 1, as
-            // `- - [ ] a` does; the levels it skips hold no text, so each
-            // takes two spaces, as bullets do, and the item still lands at
-            // its own depth for its siblings to find.
-            levels = Array(levels.prefix(listDepth - 1))
-            while levels.count < listDepth - 1 {
-                let above = levels.last ?? ListLevel(column: width(quote), indented: false)
-                levels.append(ListLevel(column: above.column + width("  "), indented: above.indented))
+            let ancestors = listDepth - 1
+            let quoteWidth = width(quote)
+            // Retain the shared ancestry. Missing parents still contribute
+            // a bullet's worth of space when Markdown skips a level.
+            if levels.count > ancestors {
+                levels.removeLast(levels.count - ancestors)
+            } else if levels.count < ancestors {
+                let step = width("  ")
+                var column = levels.last?.column ?? quoteWidth
+                let hanging = levels.last?.indented ?? false
+                for _ in levels.count..<ancestors {
+                    column += step
+                    levels.append(ListLevel(column: column, indented: hanging))
+                }
             }
-            let parent = levels.last
-            if checkbox != nil || parent?.indented == true {
-                // As in Notes, a task's circle, or an item under a task, sits
-                // under its parent's text, and a task's wrapped lines hang
-                // under its own text rather than under the circle. A quote's
-                // bar can be wider than a parent's marker, and then the item
-                // starts after the bar.
-                let lead = max(parent?.column ?? 0, width(quote))
-                let column = lead + (checkbox != nil ? boxSize + width(" ") : width(marker))
-                if quote.isEmpty { paragraph.firstLineHeadIndent = lead } else { quoteGap = lead - width(quote) }
-                paragraph.headIndent = checkbox != nil ? column : lead
+
+            let hanging = checkbox != nil || levels.last?.indented == true
+            let textColumn: CGFloat
+            if hanging {
+                let start = max(quoteWidth, levels.last?.column ?? 0)
+                let advance = checkbox == nil ? width(marker) : boxSize + width(" ")
+                textColumn = start + advance
+                paragraph.headIndent = checkbox == nil ? start : textColumn
+                if quote.isEmpty {
+                    paragraph.firstLineHeadIndent = start
+                } else {
+                    quoteGap = start - quoteWidth
+                }
                 prefix = quote + marker
-                levels.append(ListLevel(column: column, indented: true))
             } else {
-                prefix = quote + String(repeating: "  ", count: listDepth - 1) + marker
-                levels.append(ListLevel(column: width(prefix), indented: false))
+                prefix = quote + String(repeating: "  ", count: ancestors) + marker
+                textColumn = width(prefix)
             }
+            levels.append(ListLevel(column: textColumn, indented: hanging))
         }
 
         let result = NSMutableAttributedString()
@@ -810,34 +756,35 @@ struct MarkdownPreview: NSViewRepresentable {
 
     private static func applyInlineFormatting(to content: NSMutableAttributedString,
                                               baseFont: NSFont) {
-        let fullRange = NSRange(location: 0, length: content.length)
-        var intents: [(InlinePresentationIntent, NSRange)] = []
-        content.enumerateAttribute(.inlinePresentationIntent, in: fullRange) { value, range, _ in
-            guard let rawValue = (value as? NSNumber)?.uintValue else { return }
-            intents.append((InlinePresentationIntent(rawValue: rawValue), range))
-        }
-
-        for (intent, range) in intents {
-            var font = intent.contains(.code)
-                ? NSFont.monospacedSystemFont(ofSize: max(9, baseFont.pointSize - 1), weight: .regular)
-                : baseFont
+        // Many runs share the same style. Resolve fonts once per distinct
+        // combination and apply all attributes together to each run.
+        var styles: [UInt: [NSAttributedString.Key: Any]] = [:]
+        let span = NSRange(location: 0, length: content.length)
+        content.enumerateAttribute(.inlinePresentationIntent, in: span) { value, range, _ in
+            guard let key = (value as? NSNumber)?.uintValue else { return }
+            if let cached = styles[key] {
+                content.addAttributes(cached, range: range)
+                return
+            }
+            let intent = InlinePresentationIntent(rawValue: key)
+            var attributes: [NSAttributedString.Key: Any] = [:]
+            var face = baseFont
+            if intent.contains(.code) {
+                face = .monospacedSystemFont(ofSize: max(9, baseFont.pointSize - 1), weight: .regular)
+                attributes[.backgroundColor] = NSColor.labelColor.withAlphaComponent(0.07)
+            }
             if intent.contains(.stronglyEmphasized) {
-                font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+                face = NSFontManager.shared.convert(face, toHaveTrait: .boldFontMask)
             }
             if intent.contains(.emphasized) {
-                font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+                face = NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask)
             }
-            content.addAttribute(.font, value: font, range: range)
-            if intent.contains(.code) {
-                content.addAttribute(.backgroundColor,
-                                     value: NSColor.labelColor.withAlphaComponent(0.07),
-                                     range: range)
-            }
+            attributes[.font] = face
             if intent.contains(.strikethrough) {
-                content.addAttribute(.strikethroughStyle,
-                                     value: NSUnderlineStyle.single.rawValue,
-                                     range: range)
+                attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             }
+            styles[key] = attributes
+            content.addAttributes(attributes, range: range)
         }
     }
 
@@ -851,26 +798,27 @@ struct MarkdownPreview: NSViewRepresentable {
         /// checkbox attachments, and two attachments never compare equal, so
         /// the drawn text cannot tell an unchanged reading from a new one;
         /// replacing it on every view update would drop its selection.
-        private var shown: (source: String, blocks: [ScratchpadMarkdownBlock], base: CGFloat,
-                            done: String, notDone: String)?
+        private struct Preview: Equatable {
+            let blocks: [ScratchpadMarkdownBlock]
+            let base: CGFloat
+            let done: String
+            let notDone: String
+        }
+        private var lastSource: NSString?
+        private var shown: Preview?
 
         func show(_ source: String, base: CGFloat, taskStates: (done: String, notDone: String),
                   in textView: NSTextView,
                   parse: (String) -> [ScratchpadMarkdownBlock] = ScratchpadSupport.markdownPreview) {
-            // SwiftUI updates a preview again just after making it. Task offsets
-            // are in UTF-16, so even equivalent spellings can need a new parse.
-            let blocks: [ScratchpadMarkdownBlock]
-            if let shown, (shown.source as NSString).isEqual(to: source) {
-                blocks = shown.blocks
-            } else {
-                blocks = parse(source)
-            }
-            // Keep the latest spelling for the next redraw even if the
-            // rendered blocks compare equal and the selection can stay put.
-            let previous = shown
-            shown = (source, blocks, base, taskStates.done, taskStates.notDone)
-            if let previous, previous.blocks == blocks, previous.base == base,
-               previous.done == taskStates.done, previous.notDone == taskStates.notDone { return }
+            // Task offsets use UTF-16. Retain the exact spelling even if
+            // a new parse produces an identical visual representation.
+            let reuse = lastSource?.isEqual(to: source) == true
+            let blocks = (reuse ? shown?.blocks : nil) ?? parse(source)
+            lastSource = source as NSString
+            let next = Preview(blocks: blocks, base: base, done: taskStates.done, notDone: taskStates.notDone)
+            let needsRedraw = next != shown
+            shown = next
+            guard needsRedraw else { return }
             textView.textStorage?.setAttributedString(MarkdownPreview.rendered(blocks, base: base, taskStates: taskStates))
         }
 
@@ -973,25 +921,35 @@ final class TaskPreviewTextView: NSTextView {
         listingChildren = true
         defer { listingChildren = false }
         let text = storage.string as NSString
-        var boxes: [BoxElement] = []
+        let previous = boxElements
+        var live = [Int: BoxElement]()
+        var ordered = [BoxElement]()
         storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
-            guard let attachment = value as? TaskBoxAttachment,
-                  let url = storage.attribute(.link, at: range.location, effectiveRange: nil) as? URL,
-                  url.scheme == ScratchpadSupport.taskScheme, let box = url.host.flatMap(Int.init) else { return }
-            let element = boxElements[box] ?? BoxElement(view: self)
-            let line = text.paragraphRange(for: range)
-            let task = NSRange(location: range.upperBound, length: line.upperBound - range.upperBound)
-            element.box = box
+            guard let task = value as? TaskBoxAttachment,
+                  let offset = Self.taskOffset(in: storage, at: range.location) else { return }
+            let element = previous[offset] ?? BoxElement(view: self)
+            let end = text.paragraphRange(for: range).upperBound
+            let label = text.substring(with: NSRange(range.upperBound..<end))
             element.character = range.location
-            element.setAccessibilityLabel(text.substring(with: task).trimmingCharacters(in: .whitespacesAndNewlines))
-            element.setAccessibilityValue(attachment.checked ? 1 : 0)
-            element.setAccessibilityValueDescription(attachment.image?.accessibilityDescription)
-            boxes.append(element)
+            element.box = offset
+            element.setAccessibilityLabel(label.trimmingCharacters(in: .whitespacesAndNewlines))
+            element.setAccessibilityValue(task.checked ? 1 : 0)
+            element.setAccessibilityValueDescription(task.image?.accessibilityDescription)
+            if live[offset] == nil { live[offset] = element }
+            ordered.append(element)
         }
-        boxElements = Dictionary(boxes.map { ($0.box, $0) }, uniquingKeysWith: { first, _ in first })
-        return children.filter {
-            ($0 as? NSAccessibilityElement)?.accessibilityURL()?.scheme != ScratchpadSupport.taskScheme
-        } + boxes
+        boxElements = live
+        let ordinary = children.filter { child in
+            let link = (child as? NSAccessibilityElement)?.accessibilityURL()
+            return link?.scheme != ScratchpadSupport.taskScheme
+        }
+        return ordinary + ordered
+    }
+
+    private static func taskOffset(in storage: NSTextStorage, at index: Int) -> Int? {
+        guard let url = storage.attribute(.link, at: index, effectiveRange: nil) as? URL,
+              url.scheme == ScratchpadSupport.taskScheme else { return nil }
+        return url.host.flatMap(Int.init)
     }
 
     /// The text offset of the box whose checkbox is under `point`.
@@ -1004,10 +962,7 @@ final class TaskPreviewTextView: NSTextView {
         guard glyph < layout.numberOfGlyphs,
               layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(inContainer)
         else { return nil }
-        let character = layout.characterIndexForGlyph(at: glyph)
-        guard let url = storage.attribute(.link, at: character, effectiveRange: nil) as? URL,
-              url.scheme == ScratchpadSupport.taskScheme else { return nil }
-        return url.host.flatMap(Int.init)
+        return Self.taskOffset(in: storage, at: layout.characterIndexForGlyph(at: glyph))
     }
 
     override func mouseDown(with event: NSEvent) {

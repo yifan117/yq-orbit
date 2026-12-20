@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -158,27 +159,27 @@ struct ClipboardSettings: View {
             menuBarPreviewLength = Defaults.sanitizedClipboardMenuBarPreviewLength(menuBarPreviewLength)
         }
         .onChange(of: limit) { _, value in
-            let sanitized = Defaults.sanitizedClipboardHistoryLimit(value)
-            if sanitized != value { limit = sanitized }
-            ClipboardHistoryService.shared.trimToLimit()
+            update($limit, to: value, sanitize: Defaults.sanitizedClipboardHistoryLimit, trim: true)
         }
         .onChange(of: retentionDays) { _, value in
-            let sanitized = Defaults.sanitizedClipboardHistoryRetentionDays(value)
-            if sanitized != value { retentionDays = sanitized }
-            ClipboardHistoryService.shared.trimToLimit()
+            update($retentionDays, to: value, sanitize: Defaults.sanitizedClipboardHistoryRetentionDays, trim: true)
         }
         // No syncWithPreferences() here, unlike the auto-clear toggles: the
         // running poll reads this value from UserDefaults on every tick, so a
         // new delay takes effect on the next one. Syncing would just tear the
         // timer down and restart the wait.
         .onChange(of: autoClearDelay) { _, value in
-            let sanitized = Defaults.sanitizedClipboardAutoClearDelay(value)
-            if sanitized != value { autoClearDelay = sanitized }
+            update($autoClearDelay, to: value, sanitize: Defaults.sanitizedClipboardAutoClearDelay)
         }
         .onChange(of: menuBarPreviewLength) { _, value in
-            let sanitized = Defaults.sanitizedClipboardMenuBarPreviewLength(value)
-            if sanitized != value { menuBarPreviewLength = sanitized }
+            update($menuBarPreviewLength, to: value, sanitize: Defaults.sanitizedClipboardMenuBarPreviewLength)
         }
+    }
+
+    private func update(_ stored: Binding<Int>, to value: Int, sanitize: (Int) -> Int, trim: Bool = false) {
+        let corrected = sanitize(value)
+        if value != corrected { stored.wrappedValue = corrected }
+        if trim { ClipboardHistoryService.shared.trimToLimit() }
     }
 
     @ViewBuilder

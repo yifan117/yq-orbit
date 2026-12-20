@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import AVKit
@@ -407,13 +408,9 @@ struct ReleaseNotesContent: View {
     }
 
     private func releaseNoteImage(_ image: ReleaseNoteImage) -> NSImage? {
-        var path = image.path
-        if let resourcesRange = path.range(of: "Resources/") {
-            path = String(path[resourcesRange.lowerBound...])
-        }
-        if path.hasPrefix("Resources/") {
-            path.removeFirst("Resources/".count)
-        }
+        let source = image.path
+        let start = source.range(of: "Resources/")?.upperBound ?? source.startIndex
+        let path = String(source[start...])
         let nsPath = path as NSString
         let ext = nsPath.pathExtension
         let name = (nsPath.deletingPathExtension as NSString).lastPathComponent

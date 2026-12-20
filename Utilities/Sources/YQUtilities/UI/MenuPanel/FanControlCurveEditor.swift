@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share sensor eligibility and constrain each dragged coordinate.
 
 import SwiftUI
 
@@ -173,43 +174,39 @@ struct FanControlCurveEditor: View {
     }
 
     private func temperatureRange(curveIndex: Int, pointIndex: Int) -> ClosedRange<Int> {
-        let points = curves[curveIndex].points
-        let lower = pointIndex == 0
-            ? FanControlPolicy.minimumCurveTemperature
-            : points[pointIndex - 1].temperature + 1
-        let upper = pointIndex == points.count - 1
-            ? FanControlPolicy.maximumCurveTemperature
-            : points[pointIndex + 1].temperature - 1
-        return lower...max(lower, upper)
+        bounds(curves[curveIndex].points, at: pointIndex, key: \.temperature,
+               limits: FanControlPolicy.minimumCurveTemperature...FanControlPolicy.maximumCurveTemperature,
+               separation: 1)
     }
 
     private func levelRange(curveIndex: Int, pointIndex: Int) -> ClosedRange<Int> {
-        let points = curves[curveIndex].points
-        let lower = pointIndex == 0
-            ? FanControlPolicy.minimumCoolingLevel
-            : points[pointIndex - 1].coolingLevel
-        let upper = pointIndex == points.count - 1
-            ? FanControlPolicy.maximumCoolingLevel
-            : points[pointIndex + 1].coolingLevel
-        return lower...max(lower, upper)
+        bounds(curves[curveIndex].points, at: pointIndex, key: \.coolingLevel,
+               limits: FanControlPolicy.minimumCoolingLevel...FanControlPolicy.maximumCoolingLevel,
+               separation: 0)
+    }
+
+    private func bounds(_ points: [FanControlCurvePoint], at index: Int, key: KeyPath<FanControlCurvePoint, Int>,
+                        limits: ClosedRange<Int>, separation: Int) -> ClosedRange<Int> {
+        let previous = points[..<index].last.map { $0[keyPath: key] + separation }
+        let next = points.dropFirst(index + 1).first.map { $0[keyPath: key] - separation }
+        let lower = previous ?? limits.lowerBound
+        return lower...max(lower, next ?? limits.upperBound)
+    }
+
+    private func availableSensors(keeping current: FanControlTemperatureSource?) -> [FanControlTemperatureSource] {
+        var candidates = snapshot.availableTemperatureSources
+        if candidates.isEmpty { candidates.formUnion(FanControlTemperatureSource.allCases) }
+        candidates.subtract(curves.map(\.sensor))
+        if let current { candidates.insert(current) }
+        return FanControlTemperatureSource.allCases.filter(candidates.contains)
     }
 
     private func sourceOptions(at index: Int) -> [FanControlTemperatureSource] {
-        let current = curves[index].sensor
-        let detected = snapshot.availableTemperatureSources
-        let base = detected.isEmpty ? Set(FanControlTemperatureSource.allCases) : detected
-        let used = Set(curves.enumerated().compactMap { $0.offset == index ? nil : $0.element.sensor })
-        return FanControlTemperatureSource.allCases.filter {
-            ($0 == current || (base.contains($0) && !used.contains($0)))
-        }
+        availableSensors(keeping: curves[index].sensor)
     }
 
     private var nextAvailableSource: FanControlTemperatureSource? {
-        let used = Set(curves.map(\.sensor))
-        let detected = snapshot.availableTemperatureSources
-        let candidates = detected.isEmpty ? FanControlTemperatureSource.allCases
-                                          : FanControlTemperatureSource.allCases.filter(detected.contains)
-        return candidates.first { !used.contains($0) }
+        availableSensors(keeping: nil).first
     }
 
     private func temperature(for source: FanControlTemperatureSource) -> Double? {
@@ -312,10 +309,13 @@ private struct FanControlCurveGraph: View {
     }
 
     private func nearestPoint(to location: CGPoint, in size: CGSize) -> Int? {
-        points.indices.min { left, right in
-            squaredDistance(position(for: points[left], in: size), location)
-                < squaredDistance(position(for: points[right], in: size), location)
+        var winner: (index: Int, distance: CGFloat)?
+        for (index, point) in points.enumerated() {
+            let d = squaredDistance(position(for: point, in: size), location)
+            if let winner, !(d < winner.distance) { continue }
+            winner = (index, d)
         }
+        return winner?.index
     }
 
     private func squaredDistance(_ lhs: CGPoint, _ rhs: CGPoint) -> CGFloat {
@@ -337,23 +337,22 @@ private struct FanControlCurveGraph: View {
         guard points.indices.contains(index) else { return }
         let height = max(1, size.height - 12)
         let y = min(1, max(0, (location.y - 6) / height))
-        var temperature = temperature(at: location.x, in: size)
-        var level = Int(((1 - y) * CGFloat(FanControlPolicy.maximumCoolingLevel)
-                         / CGFloat(FanControlPolicy.coolingLevelStep)).rounded())
-            * FanControlPolicy.coolingLevelStep
+        func constrain(_ raw: Int, key: KeyPath<FanControlCurvePoint, Int>, gap: Int,
+                       minimum: Int, maximum: Int) -> Int {
+            let previous = points[..<index].last.map { $0[keyPath: key] + gap }
+            let next = points.dropFirst(index + 1).first.map { $0[keyPath: key] - gap }
+            let bounded = min(next ?? Int.max, max(previous ?? Int.min, raw))
+            return min(maximum, max(minimum, bounded))
+        }
 
-        if index > 0 {
-            temperature = max(temperature, points[index - 1].temperature + 1)
-            level = max(level, points[index - 1].coolingLevel)
-        }
-        if index + 1 < points.count {
-            temperature = min(temperature, points[index + 1].temperature - 1)
-            level = min(level, points[index + 1].coolingLevel)
-        }
-        temperature = min(FanControlPolicy.maximumCurveTemperature,
-                          max(FanControlPolicy.minimumCurveTemperature, temperature))
-        level = min(FanControlPolicy.maximumCoolingLevel,
-                    max(FanControlPolicy.minimumCoolingLevel, level))
-        points[index] = FanControlCurvePoint(temperature: temperature, coolingLevel: level)
+        let step = FanControlPolicy.coolingLevelStep
+        let steps = (1 - y) * CGFloat(FanControlPolicy.maximumCoolingLevel) / CGFloat(step)
+        let level = constrain(Int(steps.rounded()) * step, key: \.coolingLevel, gap: 0,
+                              minimum: FanControlPolicy.minimumCoolingLevel,
+                              maximum: FanControlPolicy.maximumCoolingLevel)
+        let degrees = constrain(temperature(at: location.x, in: size), key: \.temperature, gap: 1,
+                                minimum: FanControlPolicy.minimumCurveTemperature,
+                                maximum: FanControlPolicy.maximumCurveTemperature)
+        points[index] = FanControlCurvePoint(temperature: degrees, coolingLevel: level)
     }
 }

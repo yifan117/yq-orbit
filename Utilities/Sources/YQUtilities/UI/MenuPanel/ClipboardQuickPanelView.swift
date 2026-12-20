@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: resolve clipboard clicks, scrolling and per-app appearance.
 
 import SwiftUI
 
@@ -244,24 +245,21 @@ struct ClipboardQuickPanelView: View {
 
     @ViewBuilder
     private var content: some View {
-        if filtered.isEmpty {
+        let matches = filtered
+        if matches.isEmpty {
             emptyState(history.entries.isEmpty ? text.empty : text.noResults)
         } else {
+            let context = renderContext(for: matches)
+            let eager = matches.count <= Self.eagerRowLimit
             ScrollViewReader { proxy in
-                // A plain stack for an ordinary history: with every entry
-                // already laid out, scrolling is the clip view moving and
-                // nothing else, which is what makes it smooth. Only a very
-                // large history goes lazy, where building every entry (and
-                // decoding every thumbnail) on open would cost more than the
-                // placement work a lazy stack does per tick.
                 Group {
                     if layout == .list {
                         ScrollView {
                             Group {
-                                if filtered.count <= Self.eagerRowLimit {
-                                    VStack(alignment: .leading, spacing: 0) { topAnchor; sections }
+                                if eager {
+                                    VStack(alignment: .leading, spacing: 0) { topAnchor; sections(context) }
                                 } else {
-                                    LazyVStack(alignment: .leading, spacing: 0) { topAnchor; sections }
+                                    LazyVStack(alignment: .leading, spacing: 0) { topAnchor; sections(context) }
                                 }
                             }
                             .padding(.horizontal, 10)
@@ -271,10 +269,10 @@ struct ClipboardQuickPanelView: View {
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             Group {
-                                if filtered.count <= Self.eagerRowLimit {
-                                    HStack(spacing: Self.cardSpacing) { topAnchor; sections }
+                                if eager {
+                                    HStack(spacing: Self.cardSpacing) { topAnchor; sections(context) }
                                 } else {
-                                    LazyHStack(spacing: Self.cardSpacing) { topAnchor; sections }
+                                    LazyHStack(spacing: Self.cardSpacing) { topAnchor; sections(context) }
                                 }
                             }
                             .padding(.trailing, Self.listInset)
@@ -283,7 +281,7 @@ struct ClipboardQuickPanelView: View {
                             // A copy made while the shelf is open slides in at
                             // the front and pushes the others along.
                             .animation(.spring(response: 0.35, dampingFraction: 0.86),
-                                       value: filtered.map(\.id))
+                                       value: matches.map(\.id))
                         }
                     }
                 }
@@ -340,8 +338,7 @@ struct ClipboardQuickPanelView: View {
     /// heads each group with its name. A search lists its matches by
     /// relevance with no rule.
     @ViewBuilder
-    private var sections: some View {
-        let context = renderContext
+    private func sections(_ context: RenderContext) -> some View {
         if history.quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let pinned = history.pinnedEntries
             let recent = history.recentEntries
@@ -373,8 +370,7 @@ struct ClipboardQuickPanelView: View {
         let tokens: [String]
     }
 
-    private var renderContext: RenderContext {
-        let filtered = self.filtered
+    private func renderContext(for filtered: [ClipboardHistoryEntry]) -> RenderContext {
         let selected = history.selectedQuickEntryID
         let showsShortcuts = layout == .list || history.quickCommandHeld
         return RenderContext(
@@ -815,33 +811,31 @@ private struct QuickEntryView: View, Equatable {
             }
         } else if let url = entry.linkURL {
             LinkCardBody(url: url, tint: headerColor, tokens: tokens)
-        } else {
-            switch entry.kind {
-            case .text:
-                textCardBody
-            case .image:
-                if let name = entry.imageFile {
-                    ClipboardThumbnailImage(source: .stored(name: name),
-                                            aspectRatio: entry.imageAspectRatio)
-                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(10)
-                        .help("\(text.imageEntryLabel) · \(entry.imageDimensionsLabel)")
-                }
-            case .files:
-                if entry.filePaths.count == 1, let path = entry.filePaths.first,
-                   ClipboardImageStore.isImageFile(atPath: path) {
-                    ClipboardThumbnailImage(source: .file(path: path),
-                                            aspectRatio: ClipboardImageStore.imageAspectRatio(atPath: path))
-                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(10)
-                        .help(path)
-                } else {
-                    entryBody(entry)
-                        .padding(11)
-                }
-            }
+        } else if entry.kind == .text {
+            textCardBody
+        } else if let picture = picture(for: entry) {
+            picture.thumbnail
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(10)
+                .help(picture.hint)
+        } else if entry.kind == .files {
+            entryBody(entry).padding(11)
+        }
+    }
+
+    private func picture(for entry: ClipboardHistoryEntry) -> (thumbnail: ClipboardThumbnailImage, hint: String)? {
+        switch entry.kind {
+        case .text: return nil
+        case .image:
+            guard let name = entry.imageFile else { return nil }
+            let thumbnail = ClipboardThumbnailImage(source: .stored(name: name), aspectRatio: entry.imageAspectRatio)
+            return (thumbnail, "\(text.imageEntryLabel) · \(entry.imageDimensionsLabel)")
+        case .files:
+            guard entry.filePaths.count == 1, let path = entry.filePaths.first,
+                  ClipboardImageStore.isImageFile(atPath: path) else { return nil }
+            let aspect = ClipboardImageStore.imageAspectRatio(atPath: path)
+            return (ClipboardThumbnailImage(source: .file(path: path), aspectRatio: aspect), path)
         }
     }
 
@@ -986,9 +980,8 @@ private struct QuickEntryView: View, Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
         case .image:
             pictureStack {
-                if let name = entry.imageFile {
-                    ClipboardThumbnailImage(source: .stored(name: name),
-                                            aspectRatio: entry.imageAspectRatio)
+                if let picture = picture(for: entry) {
+                    picture.thumbnail
                         .frame(maxWidth: pictureMaxSize.width, maxHeight: pictureMaxSize.height)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
@@ -1000,12 +993,10 @@ private struct QuickEntryView: View, Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
             .help("\(text.imageEntryLabel) · \(entry.imageDimensionsLabel)")
         case .files:
-            if entry.filePaths.count == 1,
-               let path = entry.filePaths.first,
-               ClipboardImageStore.isImageFile(atPath: path) {
+            if let picture = picture(for: entry) {
+                let path = picture.hint
                 pictureStack {
-                    ClipboardThumbnailImage(source: .file(path: path),
-                                            aspectRatio: ClipboardImageStore.imageAspectRatio(atPath: path))
+                    picture.thumbnail
                         .frame(maxWidth: pictureMaxSize.width, maxHeight: pictureMaxSize.height)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
@@ -1025,7 +1016,7 @@ private struct QuickEntryView: View, Equatable {
             } else {
                 VStack(alignment: .leading, spacing: 2) {
                     // A count of several files is no text the search reads.
-                    SearchHighlightText.text(fileTitle(entry),
+                    SearchHighlightText.text(ClipboardCardAppearance.fileTitle(entry, text: text),
                                              tokens: entry.filePaths.count == 1 ? tokens : [],
                                              fontSize: 12)
                         .font(.system(size: 12))
@@ -1136,30 +1127,30 @@ private struct QuickEntryView: View, Equatable {
         }
     }
 
-    private func activate(_ entry: ClipboardHistoryEntry) {
-        let modifiers = NSEvent.modifierFlags.intersection([.command, .shift, .option, .control])
-        if !isRow {
-            history.activateQuickCard(entry, selectingOnly: !modifiers.isEmpty)
-            return
-        }
-        // Finder muscle memory: ⌘-click and ⇧-click build a selection.
-        // A plain click pastes; on a selected row it pastes the selection.
-        if modifiers.contains(.command) {
-            history.toggleQuickBatchSelection(entry)
-        } else if modifiers.contains(.shift) {
-            history.extendQuickBatchSelection(to: entry)
-        } else if history.isQuickBatchSelected(entry) {
-            history.copySelectedQuickEntry()
-        } else {
-            history.copyQuickEntry(entry)
+    private enum Click {
+        case card(selectOnly: Bool), toggle, extend, copy
+
+        init(row: Bool, flags: NSEvent.ModifierFlags) {
+            if row {
+                switch (flags.contains(.command), flags.contains(.shift)) {
+                case (true, _): self = .toggle
+                case (false, true): self = .extend
+                default: self = .copy
+                }
+            } else {
+                self = .card(selectOnly: !flags.isDisjoint(with: [.command, .shift, .control, .option]))
+            }
         }
     }
 
-    private func fileTitle(_ entry: ClipboardHistoryEntry) -> String {
-        if entry.filePaths.count == 1 {
-            return entry.fileNames.first ?? entry.preview
+    private func activate(_ entry: ClipboardHistoryEntry) {
+        switch Click(row: isRow, flags: NSEvent.modifierFlags) {
+        case .card(let selectOnly): history.activateQuickCard(entry, selectingOnly: selectOnly)
+        case .toggle: history.toggleQuickBatchSelection(entry)
+        case .extend: history.extendQuickBatchSelection(to: entry)
+        case .copy where history.isQuickBatchSelected(entry): history.copySelectedQuickEntry()
+        case .copy: history.copyQuickEntry(entry)
         }
-        return String(format: text.fileCountFormat, entry.filePaths.count)
     }
 
     @ViewBuilder
@@ -1260,18 +1251,25 @@ private struct ScrollBounceDisabler: NSViewRepresentable {
             apply()
         }
 
+        static func horizontalOffset(in viewport: CGRect, width: CGFloat,
+                                     dx: CGFloat, dy: CGFloat, precise: Bool) -> CGFloat? {
+            guard abs(dy) > abs(dx) else { return nil }
+            let limit = max(0, width - viewport.width)
+            let proposed = viewport.minX - dy * (precise ? 1 : 12)
+            return min(limit, max(0, proposed))
+        }
+
         private func turnWheel(_ event: NSEvent) -> Bool {
             guard turnsVerticalWheel, let window, event.window === window,
-                  let scrollView = enclosingScrollView, let documentView = scrollView.documentView,
-                  abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX),
-                  scrollView.bounds.contains(scrollView.convert(event.locationInWindow, from: nil))
-            else { return false }
-            let clip = scrollView.contentView
-            let step = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 12
-            var origin = clip.bounds.origin
-            origin.x = max(0, min(origin.x - step, documentView.frame.width - clip.bounds.width))
-            clip.scroll(to: origin)
-            scrollView.reflectScrolledClipView(clip)
+                  let scroll = enclosingScrollView, let document = scroll.documentView else { return false }
+            let clip = scroll.contentView
+            let point = scroll.convert(event.locationInWindow, from: nil)
+            guard scroll.bounds.contains(point),
+                  let x = Self.horizontalOffset(in: clip.bounds, width: document.frame.width,
+                                                dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
+                                                precise: event.hasPreciseScrollingDeltas) else { return false }
+            clip.scroll(to: CGPoint(x: x, y: clip.bounds.origin.y))
+            scroll.reflectScrolledClipView(clip)
             return true
         }
 
@@ -1326,29 +1324,37 @@ enum ClipboardCardAppearance {
     /// Looked up once per app. An app removed since the copy has nothing to
     /// show, and the card keeps the kind's symbol. A miss is not kept, so an
     /// app installed later shows up without a restart.
-    private static var sourceApps: [String: (name: String, icon: NSImage)] = [:]
-    /// The source app's color, read once per app from its icon.
-    private static var appTints: [String: Color] = [:]
+    private final class Source {
+        let info: (name: String, icon: NSImage)
+        var color: Color?
 
-    static func sourceApp(for entry: ClipboardHistoryEntry) -> (name: String, icon: NSImage)? {
-        guard let bundleID = entry.sourceBundleID else { return nil }
-        if let cached = sourceApps[bundleID] { return cached }
-        let app = InstalledApps.url(for: bundleID).map {
-            (name: InstalledApps.name(for: bundleID), icon: NSWorkspace.shared.icon(forFile: $0.path))
+        init?(_ id: String) {
+            guard let url = InstalledApps.url(for: id) else { return nil }
+            info = (InstalledApps.name(for: id), NSWorkspace.shared.icon(forFile: url.path))
         }
-        if let app { sourceApps[bundleID] = app }
-        return app
     }
 
-    /// A copy with no known app, or an app whose icon has no color, takes
-    /// its kind's.
+    private static var sources: [String: Source] = [:]
+
+    private static func source(_ entry: ClipboardHistoryEntry) -> Source? {
+        guard let id = entry.sourceBundleID else { return nil }
+        if sources[id] == nil { sources[id] = Source(id) }
+        return sources[id]
+    }
+
+    static func sourceApp(for entry: ClipboardHistoryEntry) -> (name: String, icon: NSImage)? {
+        source(entry)?.info
+    }
+
+    static func fileTitle(_ entry: ClipboardHistoryEntry, text: ClipboardFeatureStrings) -> String {
+        guard entry.filePaths.count == 1 else { return String(format: text.fileCountFormat, entry.filePaths.count) }
+        return entry.fileNames.first ?? entry.preview
+    }
+
     static func headerColor(for entry: ClipboardHistoryEntry) -> Color {
-        if let bundleID = entry.sourceBundleID {
-            if let cached = appTints[bundleID] { return cached }
-            if let app = sourceApp(for: entry), let tint = tint(of: app.icon) {
-                appTints[bundleID] = tint
-                return tint
-            }
+        if let app = source(entry) {
+            if app.color == nil { app.color = tint(of: app.info.icon) }
+            if let color = app.color { return color }
         }
         let fallback: NSColor
         if entry.linkURL != nil {
@@ -1382,19 +1388,19 @@ enum ClipboardCardAppearance {
 
     private static func tint(of icon: NSImage) -> Color? {
         let side = 24
-        var pixels = [UInt8](repeating: 0, count: side * side * 4)
-        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(data: buffer.baseAddress, width: side, height: side,
-                                          bitsPerComponent: 8, bytesPerRow: side * 4,
-                                          space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-                  let image = icon.cgImage(forProposedRect: nil, context: nil, hints: nil)
-            else { return false }
-            context.interpolationQuality = .medium
-            context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
-            return true
+        let stride = side * 4
+        guard let image = icon.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let bitmap = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+                                     bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        bitmap.clear(CGRect(x: 0, y: 0, width: side, height: side))
+        bitmap.interpolationQuality = .medium
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        guard let storage = bitmap.data else { return nil }
+        let pixels = withExtendedLifetime(bitmap) {
+            Array(UnsafeRawBufferPointer(start: storage, count: side * stride))
         }
-        guard drawn, let color = ClipboardCardTint.headerColor(rgba: pixels) else { return nil }
+        guard let color = ClipboardCardTint.headerColor(rgba: pixels) else { return nil }
         return Color(.sRGB, red: color.red, green: color.green, blue: color.blue, opacity: 1)
     }
 }
