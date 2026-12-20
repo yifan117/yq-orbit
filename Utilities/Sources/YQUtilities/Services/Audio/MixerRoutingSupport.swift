@@ -675,16 +675,13 @@ enum MixerRoutingSupport {
                                targetOutputDeviceUID: String?,
                                defaultOutputDeviceUID: String?,
                                universalOutputRouteUID: String? = nil) -> Bool {
-        guard hasAudioObjects else { return false }
-        guard let targetOutputDeviceUID else { return false }
+        guard hasAudioObjects, let target = targetOutputDeviceUID else { return false }
         if !isUnity(volume) { return true }
-        if let selectedOutputDeviceUID {
-            // An explicit route still matters when it happens to be the
-            // system default: a Wine game may keep its old device open.
-            return selectedOutputDeviceUID == targetOutputDeviceUID
-        }
-        return universalOutputRouteUID == targetOutputDeviceUID
-            && targetOutputDeviceUID == defaultOutputDeviceUID
+
+        // An explicit choice outranks the universal route, even for the system
+        // default. A Wine game may still have its previous device open.
+        let activeUniversalRoute = universalOutputRouteUID == defaultOutputDeviceUID ? universalOutputRouteUID : nil
+        return (selectedOutputDeviceUID ?? activeUniversalRoute) == target
     }
 
     /// Whether a tap already playing an app stays up when its slider lands on
@@ -1075,14 +1072,17 @@ enum MixerRoutingSupport {
                                          isCurrent: Bool,
                                          tier: (String) -> PriorityTier) -> [String] {
         guard let uid = sanitizedDeviceUID(rawUID), !list.contains(uid) else { return list }
-        if isCurrent { return [uid] + list }
-        guard tier(uid) != .virtual,
-              let firstVirtual = list.firstIndex(where: { tier($0) == .virtual }) else {
-            return list + [uid]
+        let position: Int
+        if isCurrent {
+            position = list.startIndex
+        } else if tier(uid) == .virtual {
+            position = list.endIndex
+        } else {
+            position = list.firstIndex { tier($0) == .virtual } ?? list.endIndex
         }
-        var placed = list
-        placed.insert(uid, at: firstVirtual)
-        return placed
+        var ordered = list
+        ordered.insert(uid, at: position)
+        return ordered
     }
 
     /// The reported AirPlay session UIDs have the form <receiver UUID>-<session number>-Audio.

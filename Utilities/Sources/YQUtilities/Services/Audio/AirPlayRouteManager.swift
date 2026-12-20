@@ -540,22 +540,24 @@ struct AirPlayIdleTimer {
     /// fresh one; repeated reports of the same state answer false.
     @discardableResult
     mutating func update(active: Bool, now: TimeInterval, rendererStartedAt: TimeInterval?) -> Bool {
-        guard active else {
-            if silentSince == nil {
-                silentSince = now
-            }
+        if !active {
+            // Only the leading edge of silence starts a countdown.
+            silentSince = silentSince ?? now
             return false
         }
-        let pauseBegan = silentSince
-        silentSince = nil
+
+        // Consume the gap even if there is no renderer to replace.
+        defer { silentSince = nil }
         if isPaused {
             isPaused = false
             return true
         }
-        // Only a renderer that played through the pause can feed a session
-        // the speaker paused. One started since, for an app routed meanwhile
-        // or a rebuild, is fresh already: replacing it would only open a
-        // second session on the speaker.
+        return Self.needsFreshStream(afterSilenceSince: silentSince, now: now, rendererStartedAt: rendererStartedAt)
+    }
+
+    // A renderer created during the gap already opened a new session.
+    private static func needsFreshStream(afterSilenceSince pauseBegan: TimeInterval?, now: TimeInterval,
+                                         rendererStartedAt: TimeInterval?) -> Bool {
         guard let pauseBegan, let rendererStartedAt, rendererStartedAt < pauseBegan else { return false }
         return now - pauseBegan >= Self.freshStreamAfter
     }
@@ -1033,13 +1035,18 @@ struct AirPlayRendererWatch {
     mutating func shouldReport(failed: Bool, ready: Bool, playing: Bool, now: TimeInterval) -> Bool {
         guard !reported else { return false }
         if startedAt == nil { startedAt = now }
-        hasPlayed = hasPlayed || playing
-        if ready || !playing || lastReady == nil { lastReady = now }
-        let stalled = now - (lastReady ?? now) > Self.stallLimit
-        let neverStarted = !hasPlayed && now - (startedAt ?? now) > Self.startLimit
-        guard failed || stalled || neverStarted else { return false }
-        reported = true
-        return true
+
+        // A stopped clock ends a stall, but never restarts the connection timeout.
+        if playing {
+            hasPlayed = true
+            let progress = ready ? now : (lastReady ?? now)
+            lastReady = progress
+            reported = failed || now - progress > Self.stallLimit
+        } else {
+            lastReady = now
+            reported = failed || (!hasPlayed && now - (startedAt ?? now) > Self.startLimit)
+        }
+        return reported
     }
 }
 
