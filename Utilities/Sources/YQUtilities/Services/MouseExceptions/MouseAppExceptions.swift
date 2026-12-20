@@ -100,13 +100,18 @@ final class MouseAppExceptions: ObservableObject {
                 defaults.set(sanitized, forKey: scope.defaultsKey)
             }
             lists[scope] = sanitized
-            lock.withLock { lookups[scope] = Set(sanitized) }
+            let index = Set(sanitized)
+            lock.withLock { lookups[scope] = index }
         }
+
+        // Only the main thread writes these lists. Keep hashing and the
+        // executable-path scan out of the lock shared with pointer callbacks.
+        let scopes = lists.values
+        let empty = scopes.allSatisfy(\.isEmpty)
+        let needsPaths = scopes.contains { $0.contains(where: MouseAppExceptionSupport.isExecutablePathIdentity) }
         lock.withLock {
-            allEmpty = lookups.values.allSatisfy(\.isEmpty)
-            listsNamePath = lookups.values.contains {
-                $0.contains(where: MouseAppExceptionSupport.isExecutablePathIdentity)
-            }
+            allEmpty = empty
+            listsNamePath = needsPaths
         }
         invalidateCache()
         refreshSourceTracking()

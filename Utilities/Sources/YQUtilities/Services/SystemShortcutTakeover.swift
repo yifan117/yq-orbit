@@ -49,16 +49,15 @@ enum SystemShortcutTakeover {
 
     /// The recorder's choice, kept as a preference so it survives a relaunch.
     static func setTakeOver(_ storageKey: String, _ on: Bool, shortcut: GlobalShortcut? = nil) {
-        lock.lock()
-        if storageKey == DefaultsKey.commandBarEmojiShortcut {
-            // A declarative settings file can change the binding without the recorder.
-            // Only the combination shown in the accepted offer may take a key over.
-            UserDefaults.standard.set(on ? shortcut?.storageValue : nil, forKey: DefaultsKey.commandBarEmojiApprovedShortcut)
-        } else {
+        lock.withLock {
+            let defaults = UserDefaults.standard
+            if let key = approvedCombinationKey(for: storageKey) {
+                defaults.set(on ? shortcut?.storageValue : nil, forKey: key)
+                return
+            }
             if on { takeOverKeys.insert(storageKey) } else { takeOverKeys.remove(storageKey) }
-            UserDefaults.standard.set(takeOverKeys.sorted(), forKey: DefaultsKey.systemShortcutTakeOverKeys)
+            defaults.set(takeOverKeys.sorted(), forKey: DefaultsKey.systemShortcutTakeOverKeys)
         }
-        lock.unlock()
         refresh(storageKey)
     }
 
@@ -68,12 +67,18 @@ enum SystemShortcutTakeover {
         return hasAgreement(storageKey, for: shortcut)
     }
 
+    // The settings file can rebind emoji without a recorder prompt. Its
+    // approval follows only the exact combination the user accepted.
+    private static func approvedCombinationKey(for storageKey: String) -> String? {
+        storageKey == DefaultsKey.commandBarEmojiShortcut ? DefaultsKey.commandBarEmojiApprovedShortcut : nil
+    }
+
     private static func hasAgreement(_ storageKey: String, for shortcut: GlobalShortcut?) -> Bool {
-        if storageKey == DefaultsKey.commandBarEmojiShortcut {
-            guard let shortcut else { return false }
-            return UserDefaults.standard.string(forKey: DefaultsKey.commandBarEmojiApprovedShortcut) == shortcut.storageValue
+        guard let key = approvedCombinationKey(for: storageKey) else {
+            return takeOverKeys.contains(storageKey)
         }
-        return takeOverKeys.contains(storageKey)
+        guard let shortcut else { return false }
+        return UserDefaults.standard.string(forKey: key) == shortcut.storageValue
     }
 
     /// What a shortcut field must ask before it decides. A key this service is

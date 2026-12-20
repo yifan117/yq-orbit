@@ -298,6 +298,7 @@ struct MetricsTests {
                 OrbitHistoryRegressionTests.run(suite)
                 OrbitTypingRegressionTests.run(suite)
                 OrbitBindingsRegressionTests.run(suite)
+                OrbitHotkeysRegressionTests.run(suite)
             }),
             ("settings", {
                 SettingsFeatureTests.run(suite)

@@ -1091,26 +1091,25 @@ final class SuperKeyService: ObservableObject {
 
     private static func classify(type: CGEventType, source: SuperKeySource,
                                  event: CGEvent) -> SuperKeySupport.Event {
-        // A mouse press while the key is held behaves like any other key: the
-        // modifiers ride along and the press cancels the solo action. Answered
-        // above the keycode read on purpose: a mouse event carries no keycode
-        // and the field reads back as 0 on one, which is the keycode for A.
-        // Kept here, no caller can hand that phantom key to anything.
+        // A mouse press cancels solo mode. Reading its keycode would yield A.
         if mouseDownTypes.contains(type) { return .otherKey }
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        if type == .flagsChanged {
-            return keyCode == source.keyCode ? .sourceKey : .otherModifier
+        let code = event.getIntegerValueField(.keyboardEventKeycode)
+        switch (type, code) {
+        case (.flagsChanged, source.keyCode):
+            return .sourceKey
+        case (.flagsChanged, _):
+            return .otherModifier
+        case (.keyDown, SuperKeySupport.triggerKeyCode):
+            let timestamp = EventTimestamp.nanoseconds(of: event)
+            let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            let modifiers = GlobalShortcutModifiers(cgFlags: event.flags)
+            return .triggerDown(isRepeat: repeating, hasPrimaryModifiers: !modifiers.isEmpty,
+                                timestamp: timestamp)
+        case (_, SuperKeySupport.triggerKeyCode):
+            return .triggerUp(timestamp: EventTimestamp.nanoseconds(of: event))
+        default:
+            return .otherKey
         }
-        guard keyCode == SuperKeySupport.triggerKeyCode else { return .otherKey }
-        let timestamp = EventTimestamp.nanoseconds(of: event)
-        if type == .keyDown {
-            return .triggerDown(
-                isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
-                hasPrimaryModifiers: !GlobalShortcutModifiers(cgFlags: event.flags).isEmpty,
-                timestamp: timestamp
-            )
-        }
-        return .triggerUp(timestamp: timestamp)
     }
 
     // MARK: - Tapped on its own
