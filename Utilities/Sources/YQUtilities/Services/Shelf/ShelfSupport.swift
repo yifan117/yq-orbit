@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 
+// Updated 20 December 2026 by YQ Software Solutions. Rework Shelf selection,
+// drag gestures, reveal order, tile layout and click handling.
+
 import AppKit
 import Foundation
 import ImageIO
@@ -19,10 +22,18 @@ enum ShelfSelectionSupport {
     static func rangeSelectionIDs<ID: Equatable>(allIDs: [ID],
                                                  anchorID: ID?,
                                                  targetID: ID) -> [ID] {
-        guard let target = allIDs.firstIndex(of: targetID) else { return [] }
-        let anchor = anchorID.flatMap { allIDs.firstIndex(of: $0) } ?? target
-        let bounds = min(anchor, target)...max(anchor, target)
-        return Array(allIDs[bounds])
+        // Stop once both endpoints have appeared. The first occurrence of
+        // each ID determines the range, even if a tile is listed twice.
+        var anchor: Int?
+        var target: Int?
+        for (index, id) in allIDs.enumerated() {
+            if target == nil, id == targetID { target = index }
+            if anchor == nil, let anchorID, id == anchorID { anchor = index }
+            if target != nil, anchor != nil || anchorID == nil { break }
+        }
+        guard let target else { return [] }
+        guard let anchor else { return [allIDs[target]] }
+        return Array(allIDs[min(anchor, target)...max(anchor, target)])
     }
 }
 
@@ -37,19 +48,17 @@ struct ShelfShortcutSelectionRequests {
         case add([URL])
     }
 
-    private var lastTicket: UInt64 = 0
-    private var pendingTicket: UInt64?
-
-    var hasPending: Bool { pendingTicket != nil }
+    private var generation: UInt64 = 0
+    private(set) var hasPending = false
 
     mutating func begin() -> UInt64 {
-        lastTicket &+= 1
-        pendingTicket = lastTicket
-        return lastTicket
+        generation &+= 1
+        hasPending = true
+        return generation
     }
 
     mutating func invalidate() {
-        pendingTicket = nil
+        hasPending = false
     }
 
     /// Settles a reply once. `stillAllowed` is the feature state rechecked when
@@ -60,11 +69,15 @@ struct ShelfShortcutSelectionRequests {
     /// second press is the ordinary way to close it.
     mutating func resolve(_ ticket: UInt64, urls: [URL], stillAllowed: Bool,
                           shelvedPaths: Set<String> = []) -> Outcome {
-        guard ticket == pendingTicket else { return .discard }
-        pendingTicket = nil
+        guard hasPending, generation == ticket else { return .discard }
+        invalidate()
         guard stillAllowed else { return .discard }
-        let fresh = urls.filter { !shelvedPaths.contains($0.standardizedFileURL.path) }
-        return fresh.isEmpty ? .toggle : .add(fresh)
+
+        var additions = urls
+        if !shelvedPaths.isEmpty {
+            additions.removeAll { shelvedPaths.contains($0.standardizedFileURL.path) }
+        }
+        return additions.isEmpty ? .toggle : .add(additions)
     }
 }
 
@@ -75,14 +88,17 @@ enum ShelfDragGesture {
 
     /// A press opens once. Check the pasteboard only for a pending press.
     mutating func shouldOpenWithShift(shiftDown: Bool, contentDrag: () -> Bool) -> Bool {
-        guard self != .idle else { return false }
-        guard shiftDown else {
-            self = .tracking
+        switch self {
+        case .idle:
             return false
+        case .openedWithShift:
+            if !shiftDown { self = .tracking }
+            return false
+        case .tracking:
+            guard shiftDown && contentDrag() else { return false }
+            self = .openedWithShift
+            return true
         }
-        guard self == .tracking, contentDrag() else { return false }
-        self = .openedWithShift
-        return true
     }
 }
 
@@ -108,13 +124,21 @@ enum ShelfRevealSupport {
     static func visibleAncestorID(of target: UUID,
                                   in nodes: [ShelfRevealNode],
                                   expanded: Set<UUID>) -> UUID? {
-        for node in nodes {
-            if node.id == target { return node.id }
-            guard !node.children.isEmpty else { continue }
-            guard let deeper = visibleAncestorID(of: target,
-                                                 in: node.children,
-                                                 expanded: expanded) else { continue }
-            return expanded.contains(node.id) ? deeper : node.id
+        // Visit each pile before its following siblings. Carry the first
+        // collapsed pile down its branch and restore the previous one when
+        // returning to siblings. Only unfinished levels need stack entries.
+        typealias Level = (remaining: ArraySlice<ShelfRevealNode>, collapsed: UUID?)
+        var pending: [Level] = [(nodes[...], nil)]
+        while var level = pending.popLast() {
+            while let node = level.remaining.popFirst() {
+                if node.id == target { return level.collapsed ?? node.id }
+                guard !node.children.isEmpty else { continue }
+                if !level.remaining.isEmpty { pending.append(level) }
+                if level.collapsed == nil, !expanded.contains(node.id) {
+                    level.collapsed = node.id
+                }
+                level.remaining = node.children[...]
+            }
         }
         return nil
     }
@@ -130,14 +154,27 @@ enum ShelfRevealSupport {
 }
 
 enum ShelfTileLayout {
+    // Both axes use the same spacing, with no gap after the final tile.
+    private static func capacity(_ extent: CGFloat, tile: CGFloat, spacing: CGFloat, inset: CGFloat) -> Int {
+        let available = extent - 2 * inset + spacing
+        let stride = tile + spacing
+        guard stride > 0, let count = Int(exactly: (available / stride).rounded(.down)) else { return 1 }
+        return max(1, count)
+    }
+
+    private static func frame(column: Int, row: Int, size: CGSize, spacing: CGFloat, inset: CGFloat) -> CGRect {
+        let origin = CGPoint(x: inset + CGFloat(column) * (size.width + spacing),
+                             y: inset + CGFloat(row) * (size.height + spacing))
+        return CGRect(origin: origin, size: size)
+    }
+
     /// How many tile columns fit a given width, never fewer than one so a
     /// narrow panel still lays out.
     static func columnCount(contentWidth: CGFloat,
                             tileWidth: CGFloat,
                             spacing: CGFloat,
                             inset: CGFloat) -> Int {
-        let usable = contentWidth - inset * 2 + spacing
-        return max(1, Int(usable / (tileWidth + spacing)))
+        capacity(contentWidth, tile: tileWidth, spacing: spacing, inset: inset)
     }
 
     /// How many tile rows fit a given height, for a strip that flows sideways.
@@ -145,8 +182,7 @@ enum ShelfTileLayout {
                          tileHeight: CGFloat,
                          spacing: CGFloat,
                          inset: CGFloat) -> Int {
-        let usable = contentHeight - inset * 2 + spacing
-        return max(1, Int(usable / (tileHeight + spacing)))
+        capacity(contentHeight, tile: tileHeight, spacing: spacing, inset: inset)
     }
 
     /// Where the tile at `index` sits when tiles fill each column top to
@@ -156,13 +192,9 @@ enum ShelfTileLayout {
                                   tileSize: CGSize,
                                   spacing: CGFloat,
                                   inset: CGFloat) -> CGRect {
-        let safeRows = max(1, rows)
-        let column = index / safeRows
-        let row = index % safeRows
-        return CGRect(x: inset + CGFloat(column) * (tileSize.width + spacing),
-                      y: inset + CGFloat(row) * (tileSize.height + spacing),
-                      width: tileSize.width,
-                      height: tileSize.height)
+        let position = index.quotientAndRemainder(dividingBy: max(1, rows))
+        return frame(column: position.quotient, row: position.remainder,
+                     size: tileSize, spacing: spacing, inset: inset)
     }
 
     /// The document size for a sideways strip: wide enough for every column
@@ -173,12 +205,15 @@ enum ShelfTileLayout {
                                      tileSize: CGSize,
                                      spacing: CGFloat,
                                      inset: CGFloat) -> CGSize {
-        let safeRows = max(1, rows)
-        let columns = max(1, Int(ceil(Double(itemCount) / Double(safeRows))))
-        let filledRows = min(safeRows, max(1, itemCount))
-        let width = inset * 2 + CGFloat(columns) * tileSize.width + CGFloat(columns - 1) * spacing
-        let height = inset * 2 + CGFloat(filledRows) * tileSize.height + CGFloat(filledRows - 1) * spacing
-        return CGSize(width: max(width, visibleSize.width), height: max(height, visibleSize.height))
+        // Keep one slot even before any tiles or viewport bounds arrive.
+        let slots = max(1, itemCount)
+        let heightInTiles = min(slots, max(1, rows))
+        let widthInTiles = 1 + (slots - 1) / heightInTiles
+        func extent(_ count: Int, tile: CGFloat) -> CGFloat {
+            2 * inset + CGFloat(count) * tile + CGFloat(count - 1) * spacing
+        }
+        return CGSize(width: max(extent(widthInTiles, tile: tileSize.width), visibleSize.width),
+                      height: max(extent(heightInTiles, tile: tileSize.height), visibleSize.height))
     }
 
     /// Where the tile at `index` sits in the flipped document view.
@@ -187,13 +222,9 @@ enum ShelfTileLayout {
                           tileSize: CGSize,
                           spacing: CGFloat,
                           inset: CGFloat) -> CGRect {
-        let safeColumns = max(1, columns)
-        let column = index % safeColumns
-        let row = index / safeColumns
-        return CGRect(x: inset + CGFloat(column) * (tileSize.width + spacing),
-                      y: inset + CGFloat(row) * (tileSize.height + spacing),
-                      width: tileSize.width,
-                      height: tileSize.height)
+        let position = index.quotientAndRemainder(dividingBy: max(1, columns))
+        return frame(column: position.remainder, row: position.quotient,
+                     size: tileSize, spacing: spacing, inset: inset)
     }
 }
 
@@ -215,16 +246,17 @@ enum ShelfInteractionSupport {
                                 isBatch: Bool,
                                 holdsFile: Bool,
                                 modifiers: NSEvent.ModifierFlags) -> ShelfTileClickAction {
-        if isBatch, clickCount >= 2 { return .toggleBatchExpansion }
-        if modifiers.contains(.shift) { return .extendSelection }
-        if holdsFile, modifiers.isDisjoint(with: fileClickModifiers) {
-            switch clickCount {
-            case 2: return .openFile
-            case 3...: return .ignore
-            default: break
-            }
+        let keys = modifiers.intersection(fileClickModifiers)
+        switch clickCount {
+        case 2... where isBatch:
+            return .toggleBatchExpansion
+        case _ where keys.contains(.shift):
+            return .extendSelection
+        case 2... where holdsFile && keys.isEmpty:
+            return clickCount == 2 ? .openFile : .ignore
+        default:
+            return .toggleSelection
         }
-        return .toggleSelection
     }
 
     /// App exclusions only suppress automatic Shelf appearances. A deliberate
@@ -252,8 +284,13 @@ enum ShelfInteractionSupport {
                               beganInDock: Bool,
                               hasDroppableContent: () -> Bool) -> Bool {
         let baseline = beganInDock ? restingChangeCount : gestureChangeCount
-        guard changeCount != baseline else { return false }
-        return hasDroppableContent()
+        return changeCount != baseline && hasDroppableContent()
+    }
+
+    // Dismissal counts every tile that left the panel. Removal counts
+    // only those that are unprotected. Neither applies to an internal merge.
+    private static func acceptedDrop(_ accepted: Bool, count: Int) -> Bool {
+        accepted && count > 0
     }
 
     /// A successful drag that really left the Shelf can dismiss it. Cancelled
@@ -262,7 +299,7 @@ enum ShelfInteractionSupport {
                                      draggedItemCount: Int,
                                      closeAfterDrop: Bool,
                                      pinned: Bool) -> Bool {
-        dropAccepted && draggedItemCount > 0 && closeAfterDrop && !pinned
+        closeAfterDrop && !pinned && acceptedDrop(dropAccepted, count: draggedItemCount)
     }
 
     /// Keeping an item after it was dragged out is safe only when the source
@@ -271,13 +308,14 @@ enum ShelfInteractionSupport {
     static func shouldRemoveAfterDrag(dropAccepted: Bool,
                                       draggedItemCount: Int,
                                       removeAfterDrop: Bool) -> Bool {
-        dropAccepted && draggedItemCount > 0 && removeAfterDrop
+        removeAfterDrop && acceptedDrop(dropAccepted, count: draggedItemCount)
     }
 
     /// The dragged tiles that may leave the Shelf after a drop. A pinned item,
     /// or anything inside a pinned pile, is reused across sessions and stays.
     static func removableAfterDrag(_ draggedIDs: [UUID], protectedIDs: Set<UUID>) -> [UUID] {
-        draggedIDs.filter { !protectedIDs.contains($0) }
+        guard !protectedIDs.isEmpty else { return draggedIDs }
+        return draggedIDs.filter { !protectedIDs.contains($0) }
     }
 
     /// A pinned item is dragged out again and again, so a destination must
@@ -705,8 +743,7 @@ struct ShelfActionOrigin {
     let generation: UUID?
 
     init?(_ view: NSView?) {
-        guard let view, let window = view.window,
-              ShelfTilePresentation.isStillOnScreen(view: view, in: window) else { return nil }
+        guard let view, let window = ShelfTilePresentation.visibleWindow(of: view) else { return nil }
         self.view = view
         self.window = window
         identity = ObjectIdentifier(view)
@@ -728,9 +765,15 @@ struct ShelfActionOrigin {
 /// its panel out and leaves the tiles attached to it, so a non-nil window alone
 /// would let a menu or a drag appear over a shelf the user already closed.
 enum ShelfTilePresentation {
+    // Finder may have keyboard focus throughout a valid Shelf gesture.
+    fileprivate static func visibleWindow(of view: NSView) -> NSWindow? {
+        guard let host = view.window, host.isVisible, !view.isHiddenOrHasHiddenAncestor else { return nil }
+        return host
+    }
+
     static func isStillOnScreen(view: NSView, in window: NSWindow?) -> Bool {
-        guard let window, view.window === window, window.isVisible else { return false }
-        return !view.isHiddenOrHasHiddenAncestor
+        guard let window else { return false }
+        return visibleWindow(of: view) === window
     }
 }
 

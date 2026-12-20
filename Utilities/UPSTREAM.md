@@ -24,6 +24,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Updated window placement, screenshot canvas resizing and image grip selection. Added tests for display boundaries, padding and transparency.
 
+**20 December 2026 · YQ Software Solutions.** Reworked Finder file creation and Shelf selection, drag and reveal handling. Added regression tests for file conflicts, cancellation and multi-item interactions.
+
 **20 December 2026 · YQ Software Solutions.** Reimplemented Finder transfer
 progress, move reconciliation, shortcut handling, rename focus checks and
 image paste delivery. Updated clipboard history writes and automatic clearing.

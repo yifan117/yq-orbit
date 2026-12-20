@@ -105,7 +105,10 @@ struct MetricsTests {
                 MixerFeatureTests.run(suite)
             }),
             ("audio-priority", { AudioPriorityTests.run(suite) }),
-            ("shelf", { ShelfFeatureTests.run(suite) }),
+            ("shelf", {
+                ShelfFeatureTests.run(suite)
+                OrbitShelfRefactorTests.run(suite)
+            }),
             ("overlays", { OverlayPanelTests.run(suite) }),
             ("updates", {
                 UpdateFeatureTests.run(suite)
@@ -178,6 +181,7 @@ struct MetricsTests {
             ("shortcut-clearing", { ShortcutClearingTests.run(suite) }),
             ("utilities", {
                 UtilitiesFeatureTests.run(suite)
+                OrbitFinderRefactorTests.run(suite)
                 TextSnippetExpansionTests.run(suite)
                 QuickTogglesAlertTests.run(suite)
                 MenuPanelHoldContract.run(suite)
