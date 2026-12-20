@@ -640,20 +640,28 @@ final class BrightnessService: ObservableObject {
     }
 
     private func stepDisplayBrightness(delta: Double) {
-        guard running, AppFeature.brightness.isAvailable, SessionActivity.shared.isActive,
-              UserDefaults.standard.bool(forKey: DefaultsKey.displayBrightnessShortcutsEnabled)
-        else { return }
-        let pointer = NSEvent.mouseLocation
-        let pointerDisplay = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) }
-            .flatMap { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }
-        let eligible = Set(displays.filter { $0.isActive && $0.method != nil
-            && !pendingDisplayIDs.contains($0.id) }.map(\.id))
-        guard let id = BrightnessSupport.shortcutDisplay(
-            followsPointer: UserDefaults.standard.bool(forKey: DefaultsKey.brightnessKeysEnabled),
-            pointerDisplay: pointerDisplay, primaryDisplay: CGMainDisplayID(), eligible: eligible),
+        guard running, AppFeature.brightness.isAvailable, SessionActivity.shared.isActive else { return }
+        let settings = UserDefaults.standard
+        guard settings.bool(forKey: DefaultsKey.displayBrightnessShortcutsEnabled) else { return }
+
+        let followsPointer = settings.bool(forKey: DefaultsKey.brightnessKeysEnabled)
+        var pointerID: CGDirectDisplayID?
+        if followsPointer {
+            let point = NSEvent.mouseLocation
+            guard let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }),
+                  let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            else { return }
+            pointerID = number.uint32Value
+        }
+
+        let eligible = Set(displays.compactMap { row in
+            row.isActive && row.method != nil && !pendingDisplayIDs.contains(row.id) ? row.id : nil
+        })
+        guard let id = BrightnessSupport.shortcutDisplay(followsPointer: followsPointer, pointerDisplay: pointerID,
+                                                         primaryDisplay: CGMainDisplayID(), eligible: eligible),
               let method = displays.first(where: { $0.id == id })?.method else { return }
         step(id, method: method, delta: keyStep.limited(delta),
-             showOSD: UserDefaults.standard.bool(forKey: DefaultsKey.brightnessOSDEnabled))
+             showOSD: settings.bool(forKey: DefaultsKey.brightnessOSDEnabled))
     }
 
     /// Read at each press, like the other key options.
@@ -703,75 +711,82 @@ final class BrightnessService: ObservableObject {
     }
 
     private func tearDownDisplayControls() {
-        // Keep the reset guard intact while preferences or feature state
-        // changes during the asynchronous permission teardown. The reset
-        // owner releases it explicitly through resumeInputTaps().
-        keyboardNoticeWork?.cancel(); keyboardNoticeWork = nil
-        keyboardLevelWork?.cancel(); keyboardLevelWork = nil
+        func cancel(_ item: inout DispatchWorkItem?) {
+            item?.cancel()
+            item = nil
+        }
+
+        // Keyboard work can exist even with display control off. Only the
+        // permission reset owner may lift inputTapsSuspended.
+        cancel(&keyboardNoticeWork)
+        cancel(&keyboardLevelWork)
         keyboardDragStart = nil
         removeKeyTap()
-        displayBrightnessDecreaseHotkey.unregister()
-        displayBrightnessIncreaseHotkey.unregister()
+        for hotkey in [displayBrightnessDecreaseHotkey, displayBrightnessIncreaseHotkey] {
+            hotkey.unregister()
+        }
         displayBrightnessShortcutRegistrationFailed = false
         guard running else { return }
+
         running = false
         systemRouteRechecks = .init()
         incompleteScans = 0
         removeFunctionKeyTap()
         removeAudioOutputObserver()
-        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
-        screenObserver = nil
-        if let screenUnlockObserver { DistributedNotificationCenter.default().removeObserver(screenUnlockObserver) }
-        screenUnlockObserver = nil
+        if let token = screenObserver {
+            NotificationCenter.default.removeObserver(token)
+            screenObserver = nil
+        }
+        if let token = screenUnlockObserver {
+            DistributedNotificationCenter.default().removeObserver(token)
+            screenUnlockObserver = nil
+        }
         removeWakeObservers()
-        rebuildDebounce?.cancel()
-        rebuildDebounce = nil
-        stateLock.lock()
-        rebuildingTopology = nil
-        routes = [:]
-        pendingLevels = [:]
-        speakerLevelRevisions.removeAll()
-        scannedAudio = false
-        audioScanQueued = nil
-        writeSequence = 0
-        systemWritesInFlight = [:]
-        levelKnownAt = [:]
-        backlights = .init()
-        lastApplied = [:]
-        knownTopology = []
-        knownActiveTopology = []
-        knownMirrorSources = [:]
-        stateLock.unlock()
+        cancel(&rebuildDebounce)
+
+        // Retire the scan and all readings as a unit before publishing empty rows.
+        stateLock.withLock {
+            rebuildingTopology = nil
+            knownTopology.removeAll()
+            knownActiveTopology.removeAll()
+            knownMirrorSources.removeAll()
+            routes.removeAll()
+            pendingLevels.removeAll()
+            systemWritesInFlight.removeAll()
+            writeSequence = 0
+            backlights = .init()
+            lastApplied.removeAll()
+            levelKnownAt.removeAll()
+            speakerLevelRevisions.removeAll()
+            scannedAudio = false
+            audioScanQueued = nil
+        }
         cancelPendingAudio()
         workQueue.async { [weak self] in
-            self?.pendingSpeakerUnmutes = [:]
-            self?.confirmedZeroUnmutes = [:]
+            self?.pendingSpeakerUnmutes.removeAll()
+            self?.confirmedZeroUnmutes.removeAll()
         }
-        ddcPendingSteps = [:]
+        ddcPendingSteps.removeAll()
         pendingDisplayIDs = []
         displayControlFailure = nil
         brightnessOSDSupported = false
         BrightnessOSD.teardown()
         if !displays.isEmpty { displays = [] }
         if !drawableDisplays.isEmpty { drawableDisplays = [] }
-        // Queue on the work queue first so this lands AFTER any operation
-        // already in flight, then hand the reconfigurations to the main
-        // thread, which is the only place they may run (see
-        // `configureDisplay`), and put the gamma curves back behind them.
-        // Normal app termination uses the synchronous restoration below;
-        // gamma also reverts with the process.
-        workQueue.async { [weak self] in
-            DispatchQueue.main.async { [weak self] in
+
+        // Wait for prior writes, reconfigure on main, then let the serial
+        // queue restore the curves for the reconnected displays.
+        let reconnect = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.restoreManagedDisplays()
+            self.workQueue.async { [weak self] in
                 guard let self else { return }
-                self.restoreManagedDisplays()
-                self.workQueue.async { [weak self] in
-                    guard let self else { return }
-                    self.restoreAllGamma()
-                    self.ddcCommandEnds = [:]
-                    Self.log.log("brightness service stopped; displays and gamma restored")
-                }
+                self.restoreAllGamma()
+                self.ddcCommandEnds.removeAll()
+                Self.log.log("brightness service stopped; displays and gamma restored")
             }
         }
+        workQueue.async { DispatchQueue.main.async(execute: reconnect) }
     }
 
     private func publishDisplayNames(_ rows: [BrightnessDisplay], keys: [UInt32: String]) {
@@ -1069,35 +1084,36 @@ final class BrightnessService: ObservableObject {
             log.error("refused to reconfigure display \(id) off the main thread")
             return .failed
         }
-        guard let configure = DisplayConfigurationBridge.configureEnabled else { return .failed }
-        guard BrightnessSupport.canConfigureDisplay(
-            enabled: enabled, isBuiltIn: CGDisplayIsBuiltin(id) != 0,
-            lidClosed: enabled ? lidClosed() : nil) else { return .closedLid }
-        // The lid read can itself outlast a connection change. Validate the
-        // target here, including the immediate recheck after subscribing.
-        let validation = validate()
-        guard validation == .success else { return validation }
-        // Each refusal names its step and code: the panel can only say that
-        // the display did not change, and the step is what tells a display
-        // number macOS no longer knows from a transaction it would not finish.
-        var reference: CGDisplayConfigRef?
-        let began = CGBeginDisplayConfiguration(&reference)
-        guard began == .success, let configuration = reference else {
-            log.error("display \(id) enabled=\(enabled): transaction did not begin (\(began.rawValue))")
+        guard let setEnabled = DisplayConfigurationBridge.configureEnabled else { return .failed }
+        let builtIn = CGDisplayIsBuiltin(id) != 0
+        let lid = enabled ? lidClosed() : nil
+        guard BrightnessSupport.canConfigureDisplay(enabled: enabled, isBuiltIn: builtIn, lidClosed: lid)
+        else { return .closedLid }
+
+        // Identity can change even during the lid read. A veto owns no transaction.
+        switch validate() {
+        case .success: break
+        case let refusal: return refusal
+        }
+        var transaction: CGDisplayConfigRef?
+        let begin = CGBeginDisplayConfiguration(&transaction)
+        guard begin == .success, let transaction else {
+            log.error("display \(id) enabled=\(enabled): transaction did not begin (\(begin.rawValue))")
             return .failed
         }
-        let configured = configure(configuration, id, enabled)
-        guard configured == 0 else {
-            CGCancelDisplayConfiguration(configuration)
-            log.error("display \(id) enabled=\(enabled): change refused (\(configured))")
-            return .failed
+
+        // Completion consumes the transaction even on failure. Only a rejected
+        // edit still belongs to us and needs cancellation.
+        let status = setEnabled(transaction, id, enabled)
+        if status == 0 {
+            let result = CGCompleteDisplayConfiguration(transaction, .forAppOnly)
+            if result == .success { return .success }
+            log.error("display \(id) enabled=\(enabled): transaction did not complete (\(result.rawValue))")
+        } else {
+            CGCancelDisplayConfiguration(transaction)
+            log.error("display \(id) enabled=\(enabled): change refused (\(status))")
         }
-        let completed = CGCompleteDisplayConfiguration(configuration, .forAppOnly)
-        guard completed == .success else {
-            log.error("display \(id) enabled=\(enabled): transaction did not complete (\(completed.rawValue))")
-            return .failed
-        }
-        return .success
+        return .failed
     }
 
     static func lidClosed() -> Bool? {
@@ -1578,44 +1594,47 @@ final class BrightnessService: ObservableObject {
 
     private func runFunctionKeyTap() {
         autoreleasepool {
-            let runLoop = CFRunLoopGetCurrent()
-            keyThreadLock.withLock { functionKeyRunLoop = runLoop }
-            let stopBeforeCreating = keyThreadLock.withLock { shouldStopFunctionKeyThread }
-            guard !stopBeforeCreating else {
-                if clearFunctionKeyThread() { installFunctionKeyTap() }
+            let loop = CFRunLoopGetCurrent()
+            let stopped = keyThreadLock.withLock {
+                functionKeyRunLoop = loop
+                return shouldStopFunctionKeyThread || inputTapsSuspended
+            }
+            // A failed creation clears the slot but must not spin up another attempt.
+            var allowRestart = true
+            defer {
+                if clearFunctionKeyThread(), allowRestart { installFunctionKeyTap() }
+            }
+            guard !stopped else { return }
+
+            let callback: CGEventTapCallBack = { _, type, event, context in
+                guard let context else { return Unmanaged.passUnretained(event) }
+                let owner = Unmanaged<BrightnessService>.fromOpaque(context).takeUnretainedValue()
+                return owner.routeFunctionKey(type: type, event: event)
+            }
+            let keys: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+            guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+                                              options: .defaultTap, eventsOfInterest: keys,
+                                              callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque())
+            else {
+                allowRestart = false
                 return
             }
-            let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
-                | CGEventMask(1 << CGEventType.keyUp.rawValue)
-            guard let tap = CGEvent.tapCreate(
-                tap: .cgSessionEventTap,
-                place: .headInsertEventTap,
-                options: .defaultTap,
-                eventsOfInterest: mask,
-                callback: { _, type, event, userInfo in
-                    guard let userInfo else { return Unmanaged.passUnretained(event) }
-                    let service = Unmanaged<BrightnessService>.fromOpaque(userInfo)
-                        .takeUnretainedValue()
-                    return service.routeFunctionKey(type: type, event: event)
-                },
-                userInfo: Unmanaged.passUnretained(self).toOpaque()
-            ) else {
-                _ = clearFunctionKeyThread()
-                return
-            }
+
             let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-            keyThreadLock.withLock { functionKeyTap = tap }
-            CFRunLoopAddSource(runLoop, source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-            if keyThreadLock.withLock({ shouldStopFunctionKeyThread }) {
+            CFRunLoopAddSource(loop, source, .commonModes)
+            defer {
                 CGEvent.tapEnable(tap: tap, enable: false)
-            } else {
-                CFRunLoopRun()
+                CFRunLoopRemoveSource(loop, source, .commonModes)
+                CFMachPortInvalidate(tap)
             }
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFRunLoopRemoveSource(runLoop, source, .commonModes)
-            CFMachPortInvalidate(tap)
-            if clearFunctionKeyThread() { installFunctionKeyTap() }
+            // Publish and enable together so a stop during creation wins.
+            let started = keyThreadLock.withLock {
+                guard !shouldStopFunctionKeyThread, !inputTapsSuspended else { return false }
+                functionKeyTap = tap
+                CGEvent.tapEnable(tap: tap, enable: true)
+                return true
+            }
+            if started { CFRunLoopRun() }
         }
     }
 
@@ -1989,40 +2008,39 @@ final class BrightnessService: ObservableObject {
     /// window from the first event: resetting it for every notification made
     /// a newly connected display wait behind the whole storm.
     private func screensChanged() {
-        guard running, !displayPowerIsSuspended, rebuildDebounce == nil else { return }
-        let work = DispatchWorkItem { [weak self] in
+        guard rebuildDebounce == nil, running, !displayPowerIsSuspended else { return }
+        let settle = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.rebuildDebounce = nil
             guard self.running, !self.displayPowerIsSuspended else { return }
-            // Discovery may already have cached an active monitor before
-            // this notification settles. Enforce the choice independently
-            // of whether the cached topology still looks different.
+
+            // Reapply first. A scan may already have recorded a panel that came back on.
             let reapplied = self.reapplyManagedDisplayDisables()
-            let topology = Self.currentTopology()
-            self.stateLock.lock()
-            let changed = topology.online != self.knownTopology
-                || topology.active != self.knownActiveTopology
-                || topology.mirrorSources != self.knownMirrorSources
-                || topology.online.contains { id in
-                    guard let previous = self.backlights.online[id] else { return false }
-                    return previous != Self.displayFingerprint(id)
+            let live = Self.currentTopology()
+            let needsScan = self.stateLock.withLock {
+                let known = BrightnessSupport.DisplayTopology(online: self.knownTopology,
+                                                             active: self.knownActiveTopology,
+                                                             mirrorSources: self.knownMirrorSources)
+                if reapplied || live != known { return true }
+                // A replacement can inherit the old monitor's number.
+                for id in live.online {
+                    if let old = self.backlights.online[id], old != Self.displayFingerprint(id) {
+                        return true
+                    }
                 }
-            self.stateLock.unlock()
-            if changed || reapplied {
-                Self.log.log("topology changed to \(topology.online.sorted().map(String.init).joined(separator: ","), privacy: .public); rebuilding")
-                let drawable = Self.drawableDisplayIDs(online: topology.online,
-                                                       active: topology.active)
-                // Closing the lid is allowed to leave no drawable displays.
-                // It is not a request to bring an intentionally disabled
-                // external monitor back onto this Mac's input.
-                if Self.lidClosed() == true
-                    || !self.restoreManagedDisplayIfHeadless(drawableDisplayIDs: drawable) {
-                    self.refresh()
-                }
+                return false
             }
+            guard needsScan else { return }
+
+            Self.log.log("topology changed to \(live.online.sorted().map(String.init).joined(separator: ","), privacy: .public); rebuilding")
+            let drawable = Self.drawableDisplayIDs(online: live.online, active: live.active)
+            // Closing the lid can intentionally leave the Mac without a screen.
+            if Self.lidClosed() != true,
+               self.restoreManagedDisplayIfHeadless(drawableDisplayIDs: drawable) { return }
+            self.refresh()
         }
-        rebuildDebounce = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+        rebuildDebounce = settle
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: settle)
     }
 
     /// A user can intentionally turn off the built-in panel while an external
@@ -2994,36 +3012,38 @@ final class BrightnessService: ObservableObject {
     /// Keeps the ordinary DDC route above the monitor's minimum and adds a
     /// software range below it only for this monitor on this connection.
     func setExtendedDimmingPreferred(_ preferred: Bool, for id: CGDirectDisplayID) {
-        stateLock.lock()
-        let pathKey = routes[id]?.ddcPathKey
-        if pathKey != nil {
-            pendingLevels.removeValue(forKey: id)
-        }
-        if pathKey != nil && !preferred {
-            lastApplied[id] = nil
-            levelKnownAt[id] = nil
-        }
-        stateLock.unlock()
-        guard let pathKey else { return }
-        ddcPendingSteps.removeValue(forKey: id)
-        let defaults = UserDefaults.standard
-        let stored = defaults.stringArray(forKey: DefaultsKey.brightnessExtendedDimmingPaths) ?? []
-        let updated = BrightnessSupport.updatedRememberedPaths(
-            stored, path: pathKey, remembered: preferred)
-        if updated != stored {
-            defaults.set(updated, forKey: DefaultsKey.brightnessExtendedDimmingPaths)
-        }
-        Self.log.log("display \(id) extended dimming preferred \(preferred)")
-        guard !preferred else {
-            refresh(force: true)
-            return
-        }
-        workQueue.async { [weak self] in
-            guard let self else { return }
-            if self.dimmedDisplays.contains(id) {
-                _ = self.applySoftwareDim(id, value: 1)
+        // A request without a stable connection key must leave even queued writes alone.
+        let connection = stateLock.withLock { () -> String? in
+            guard let path = routes[id]?.ddcPathKey else { return nil }
+            pendingLevels[id] = nil
+            if !preferred {
+                // The extended scale is no longer a valid hardware reading.
+                lastApplied[id] = nil
+                levelKnownAt[id] = nil
             }
-            DispatchQueue.main.async { [weak self] in self?.refresh(force: true) }
+            return path
+        }
+        guard let connection else { return }
+        ddcPendingSteps[id] = nil
+
+        let key = DefaultsKey.brightnessExtendedDimmingPaths
+        let store = UserDefaults.standard
+        let paths = store.stringArray(forKey: key) ?? []
+        let selection = BrightnessSupport.updatedRememberedPaths(paths, path: connection, remembered: preferred)
+        if selection != paths { store.set(selection, forKey: key) }
+        Self.log.log("display \(id) extended dimming preferred \(preferred)")
+
+        if preferred {
+            refresh(force: true)
+        } else {
+            // Check on the serial queue, after the last write on the old scale.
+            workQueue.async { [weak self] in
+                guard let self else { return }
+                if self.dimmedDisplays.contains(id) {
+                    _ = self.applySoftwareDim(id, value: 1)
+                }
+                DispatchQueue.main.async { [weak self] in self?.refresh(force: true) }
+            }
         }
     }
 

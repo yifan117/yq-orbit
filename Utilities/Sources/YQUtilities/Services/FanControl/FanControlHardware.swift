@@ -179,13 +179,14 @@ final class FanControlHardware {
         guard FanControlPolicy.validCoolingLevel(level) else {
             throw FanControlHardwareError.operationFailed
         }
-        do {
-            try holdCooling(level: level)
-            return try readings(for: fans)
-        } catch {
+        // Past preflight, both a verified write and a complete sample are
+        // required to keep manual control.
+        guard (try? holdCooling(level: level)) != nil,
+              let sample = try? readings(for: fans) else {
             _ = restoreAutomatic()
             throw FanControlHardwareError.operationFailed
         }
+        return sample
     }
 
     func validateAutomaticControl() throws {

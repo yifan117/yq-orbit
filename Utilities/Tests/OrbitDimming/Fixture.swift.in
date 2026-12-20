@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// Modified by YQ Software Solutions, 20 December 2026.
+
+import Foundation
+
+// SUITE
+
+enum BrightnessSupport {
+    // MODEL
+}
+
+typealias CGDirectDisplayID = UInt32
+enum AppFeature { static let brightness = AppFeatureState() }
+final class AppFeatureState { var isAvailable = true }
+enum SessionActivity { static let shared = Session() }
+final class Session { var isActive = true }
+enum DefaultsKey { case displayBrightnessShortcutsEnabled, brightnessKeysEnabled, brightnessOSDEnabled }
+final class UserDefaults {
+    static let standard = UserDefaults()
+    var enabled: Set<DefaultsKey> = [.displayBrightnessShortcutsEnabled]
+    func bool(forKey key: DefaultsKey) -> Bool { enabled.contains(key) }
+}
+func CGMainDisplayID() -> UInt32 { 1 }
+enum NSEvent { static var mouseLocation = 12 }
+typealias NSDeviceDescriptionKey = String
+struct NSScreen {
+    static var screens = [NSScreen()]
+    let frame = 10..<20
+    let deviceDescription: [String: Any] = ["NSScreenNumber": NSNumber(value: 2)]
+}
+func NSMouseInRect(_ point: Int, _ frame: Range<Int>, _ flipped: Bool) -> Bool { frame.contains(point) }
+struct Display {
+    enum Method { case system, ddc }
+    let id: UInt32
+    var method: Method?
+    var isActive = true
+}
+
+// No event ports or threads. Drive the callback during construction and record
+// the relative order of registration, stop, release and restart.
+typealias CGEventMask = UInt64
+enum CGEventType: UInt32 { case keyDown = 10, keyUp }
+typealias CGEventTapCallBack = (Int, CGEventType, CGEvent, UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>?
+final class CGEvent {
+    enum Location { case cgSessionEventTap }
+    enum Placement { case headInsertEventTap }
+    enum Options { case defaultTap }
+    static var events: [String] = []
+    static var onCreate: (() -> Void)?
+    static var refused = false
+    static func tapCreate(tap: Location, place: Placement, options: Options, eventsOfInterest: CGEventMask,
+                          callback: CGEventTapCallBack, userInfo: UnsafeMutableRawPointer) -> Int? {
+        events.append("create")
+        precondition(eventsOfInterest == 0xc00)
+        onCreate?()
+        if refused { return nil }
+        let event = CGEvent()
+        precondition(callback(0, .keyUp, event, nil)?.takeUnretainedValue() === event)
+        precondition(callback(0, .keyDown, event, userInfo) == nil)
+        return 1
+    }
+    static func tapEnable(tap: Int, enable: Bool) { events.append(enable ? "enable" : "disable") }
+}
+enum Modes { case commonModes }
+final class Queue {
+    var jobs: [() -> Void] = []
+    func async(execute job: @escaping () -> Void) { jobs.append(job) }
+    func async(execute item: DispatchWorkItem) { jobs.append { item.perform() } }
+    func drain() { while !jobs.isEmpty { jobs.removeFirst()() } }
+}
+enum DispatchQueue { static let main = Queue() }
+final class NotificationCenter {
+    static let `default` = NotificationCenter()
+    var removed: [Int] = []
+    func removeObserver(_ token: Int) { removed.append(token) }
+}
+enum DistributedNotificationCenter {
+    static let center = NotificationCenter()
+    static func `default`() -> NotificationCenter { center }
+}
+final class Shortcut {
+    var registered = true
+    func unregister() { registered = false }
+}
+enum BrightnessOSD {
+    static var stops = 0
+    static func teardown() { stops += 1 }
+}
+struct Log { func log(_ text: String) {} }
+
+final class BrightnessService {
+    static let log = Log()
+    var running = true
+    var displays = [Display(id: 1, method: .system), Display(id: 2, method: .ddc)]
+    var pendingDisplayIDs = Set<UInt32>()
+    var keyStep = BrightnessSupport.KeyStep.quarter
+    var steps: [(id: UInt32, method: Display.Method, delta: Double, osd: Bool)] = []
+    func step(_ id: UInt32, method: Display.Method, delta: Double, showOSD: Bool) {
+        steps.append((id, method, delta, showOSD))
+    }
+
+    let keyThreadLock = NSLock()
+    var inputTapsSuspended = false, shouldStopFunctionKeyThread = false, pendingFunctionKeyRestart = false
+    var functionKeyThread: Int? = 1, functionKeyTap: Int?, functionKeyRunLoop: Int?
+    var swallowedKeyCodes = [15]
+    func installFunctionKeyTap() {
+        precondition(functionKeyTap == nil && functionKeyRunLoop == nil && functionKeyThread == nil)
+        CGEvent.events.append("restart")
+    }
+    func routeFunctionKey(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        CGEvent.events.append("route")
+        return nil
+    }
+
+    var keyboardNoticeWork: DispatchWorkItem? = DispatchWorkItem {}
+    var keyboardLevelWork: DispatchWorkItem? = DispatchWorkItem {}
+    var keyboardDragStart: Float?? = 1
+    let displayBrightnessDecreaseHotkey = Shortcut(), displayBrightnessIncreaseHotkey = Shortcut()
+    var displayBrightnessShortcutRegistrationFailed = true
+    var systemRouteRechecks = 1, incompleteScans = 1
+    var screenObserver: Int? = 8, screenUnlockObserver: Int? = 9
+    var rebuildDebounce: DispatchWorkItem? = DispatchWorkItem {}
+    let stateLock = NSLock(), workQueue = Queue()
+    var rebuildingTopology: Int? = 1, audioScanQueued: Int? = 1, displayControlFailure: Int? = 1
+    var knownTopology = [1], knownActiveTopology = [1], knownMirrorSources = [2: 1]
+    var routes = [1: 1], pendingLevels = [1: 1], systemWritesInFlight = [1: 1]
+    var lastApplied = [1: 1], levelKnownAt = [1: 1], speakerLevelRevisions = [1: 1]
+    var scannedAudio = true, brightnessOSDSupported = true
+    var writeSequence = 1, backlights = 1
+    var pendingSpeakerUnmutes = [1: 1], confirmedZeroUnmutes = [1: 1], ddcPendingSteps = [1: 1]
+    var drawableDisplays = Set([1]), ddcCommandEnds = [1: 1]
+    var events: [String] = []
+    func removeKeyTap() { events.append("media") }
+    func removeFunctionKeyTap() { events.append("function") }
+    func removeAudioOutputObserver() { events.append("audio") }
+    func removeWakeObservers() { events.append("wake") }
+    func cancelPendingAudio() { events.append("cancel") }
+    func restoreManagedDisplays() { events.append("displays") }
+    func restoreAllGamma() { events.append("gamma") }
+
+    let kCFAllocatorDefault = 0
+    func CFRunLoopGetCurrent() -> Int { 1 }
+    func CFMachPortCreateRunLoopSource(_ allocator: Int, _ tap: Int, _ order: Int) -> Int { 2 }
+    func CFRunLoopAddSource(_ loop: Int, _ source: Int, _ mode: Modes) { CGEvent.events.append("attach") }
+    func CFRunLoopRun() { CGEvent.events.append("run") }
+    func CFRunLoopRemoveSource(_ loop: Int, _ source: Int, _ mode: Modes) { CGEvent.events.append("detach") }
+    func CFMachPortInvalidate(_ tap: Int) { CGEvent.events.append("invalidate") }
+
+    // METHODS
+
+    func checkShortcut(_ suite: TestSuite) {
+        let prefs = UserDefaults.standard
+        stepDisplayBrightness(delta: -1)
+        prefs.enabled.formUnion([.brightnessKeysEnabled, .brightnessOSDEnabled])
+        stepDisplayBrightness(delta: 0.001)
+        suite.expect(steps.count == 2 && steps[0].id == 1 && steps[0].method == .system
+                     && steps[0].delta == -1.0 / 64 && !steps[0].osd && steps[1].id == 2
+                     && steps[1].method == .ddc && steps[1].delta == 0.001 && steps[1].osd,
+                     "each press uses current routing, overlay and signed step limits")
+        pendingDisplayIDs = [2]
+        stepDisplayBrightness(delta: 1)
+        pendingDisplayIDs = []
+        displays[1].isActive = false
+        stepDisplayBrightness(delta: 1)
+        displays[1].isActive = true
+        displays[1].method = nil
+        stepDisplayBrightness(delta: 1)
+        displays[1].method = .ddc
+        NSEvent.mouseLocation = .zero
+        stepDisplayBrightness(delta: 1)
+        prefs.enabled = [.displayBrightnessShortcutsEnabled]
+        SessionActivity.shared.isActive = false
+        stepDisplayBrightness(delta: 1)
+        SessionActivity.shared.isActive = true
+        AppFeature.brightness.isAvailable = false
+        stepDisplayBrightness(delta: 1)
+        AppFeature.brightness.isAvailable = true
+        prefs.enabled = []
+        stepDisplayBrightness(delta: 1)
+        suite.expect(steps.count == 2, "unusable pointer targets never fall through and disabled shortcuts stay silent")
+    }
+
+    func checkTap(_ suite: TestSuite) {
+        inputTapsSuspended = true
+        runFunctionKeyTap()
+        suite.expect(CGEvent.events.isEmpty && functionKeyRunLoop == nil,
+                     "a permission reset before startup leaves the session tap untouched")
+        inputTapsSuspended = false
+        shouldStopFunctionKeyThread = true
+        pendingFunctionKeyRestart = true
+        runFunctionKeyTap()
+        suite.expect(CGEvent.events == ["restart"] && swallowedKeyCodes.isEmpty,
+                     "a stop before setup clears ownership before one pending restart")
+        CGEvent.events = []
+        CGEvent.onCreate = { self.pendingFunctionKeyRestart = true }
+        CGEvent.refused = true
+        runFunctionKeyTap()
+        suite.expect(CGEvent.events == ["create"] && !pendingFunctionKeyRestart && functionKeyRunLoop == nil,
+                     "a refused port clears the pending restart without retrying")
+        CGEvent.refused = false
+        CGEvent.events = []
+        CGEvent.onCreate = { self.inputTapsSuspended = true }
+        runFunctionKeyTap()
+        suite.expect(!CGEvent.events.contains("enable") && !CGEvent.events.contains("run")
+                     && CGEvent.events.last == "invalidate", "a reset during creation blocks activation")
+        inputTapsSuspended = false
+        CGEvent.events = []
+        CGEvent.onCreate = { self.shouldStopFunctionKeyThread = true }
+        runFunctionKeyTap()
+        suite.expect(!CGEvent.events.contains("run") && !CGEvent.events.contains("enable")
+                     && CGEvent.events.suffix(2) == ["detach", "invalidate"]
+                     && functionKeyTap == nil, "a concurrent stop retires the source without serving keys")
+        CGEvent.events = []
+        CGEvent.onCreate = { self.pendingFunctionKeyRestart = true }
+        runFunctionKeyTap()
+        CGEvent.onCreate = nil
+        suite.expect(CGEvent.events == ["create", "route", "attach", "enable", "run", "disable",
+                                         "detach", "invalidate", "restart"],
+                     "the callback routes only a supplied context and port retirement precedes restart")
+    }
+
+    func checkStop(_ suite: TestSuite) {
+        inputTapsSuspended = true
+        let notice = keyboardNoticeWork, level = keyboardLevelWork, scan = rebuildDebounce
+        workQueue.async { self.events.append("write") }
+        tearDownDisplayControls()
+        suite.expect(!running && inputTapsSuspended && notice?.isCancelled == true && level?.isCancelled == true
+                     && scan?.isCancelled == true && keyboardDragStart == nil && !displayBrightnessDecreaseHotkey.registered
+                     && !displayBrightnessIncreaseHotkey.registered, "stop cancels inputs without lifting the reset guard")
+        suite.expect(NotificationCenter.default.removed == [8] && DistributedNotificationCenter.center.removed == [9]
+                     && routes.isEmpty && pendingLevels.isEmpty && knownMirrorSources.isEmpty && displays.isEmpty
+                     && drawableDisplays.isEmpty && !scannedAudio && !brightnessOSDSupported && BrightnessOSD.stops == 1,
+                     "observers leave their owning centers and cached routes disappear immediately")
+        let late = DispatchWorkItem {}
+        keyboardNoticeWork = late
+        tearDownDisplayControls()
+        suite.expect(late.isCancelled && events == ["media", "function", "audio", "wake", "cancel", "media"]
+                     && DispatchQueue.main.jobs.isEmpty, "repeat stop still cancels keyboard work without a second restore")
+        workQueue.drain()
+        suite.expect(events.last == "write" && pendingSpeakerUnmutes.isEmpty && confirmedZeroUnmutes.isEmpty
+                     && DispatchQueue.main.jobs.count == 1, "prior writes finish before reconnect reaches main")
+        DispatchQueue.main.drain()
+        suite.expect(events.last == "displays" && !ddcCommandEnds.isEmpty, "power returns before gamma and pacing reset")
+        workQueue.drain()
+        suite.expect(events.suffix(3) == ["write", "displays", "gamma"] && ddcCommandEnds.isEmpty,
+                     "the worker restores curves once after display power")
+    }
+}
+
+let suite = TestSuite()
+BrightnessService().checkShortcut(suite)
+BrightnessService().checkTap(suite)
+BrightnessService().checkStop(suite)
+suite.finish()
