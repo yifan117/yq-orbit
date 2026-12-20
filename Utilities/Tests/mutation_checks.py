@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vorssaint
-# Modified 20 December 2026 by YQ Software Solutions. Exercise the shared mixer mute threshold.
+# Modified 20 December 2026 by YQ Software Solutions. Exercise current mixer and recording paths.
 
 """Verify that selected real regressions fail their existing tests.
 
@@ -30,7 +30,9 @@ MUTATIONS = [
      "a playing app keeps its tap when the slider passes through 100%, so the sound does not drop"),
     ("call audio protection accepts an old engine build", "mixer",
      "Sources/YQUtilities/Services/Audio/AppVolumeMixer.swift",
-     "        builds.invalidate(app.id)\n", "",
+     "        current.cancelHandoff(on: engines[current.id], builds: &builds)\n"
+     "        var allowed = savedCallAppVolumeEnabled()\n",
+     "        var allowed = savedCallAppVolumeEnabled()\n",
      "com.hnc.Discord rejects late reads and builds without cancelling another app's build"),
     ("YQUtilities named as the secure input lead", "repository",
      "Sources/YQUtilities/Core/SecureInputSupport.swift",
@@ -424,7 +426,7 @@ MUTATIONS = [
      "chunk boundaries never let an earlier frame show through"),
     ("window recording hears the whole Mac", "recorder",
      "Sources/YQUtilities/Services/Recorder/ScreenRecorderService.swift",
-     "RecorderSystemAudioTap.make(hearing: Self.windowOwner(of: region))",
+     "RecorderSystemAudioTap.make(hearing: region.flatMap(Self.windowOwner))",
      "RecorderSystemAudioTap.make(hearing: nil)",
      "a window recording hears the app that owns the window, found by its window number"),
     ("app tap gives up before the app plays", "recorder",
@@ -1314,9 +1316,9 @@ MUTATIONS = [
      "Codex account text uses the formal register in ru"),
     ("an engine plays the slider without the loudness curve", "mixer",
      "Sources/YQUtilities/Services/Audio/AppVolumeMixer.swift",
-     "engine.gain = MixerRoutingSupport.gain(forVolume: latestApp.volume)",
+     "engine.gain = latestApp.gain",
      "engine.gain = Float(latestApp.volume)",
-     "every engine plays an app's slider through the same loudness curve"),
+     "both engines use the current slider curve and the pending build's gain box"),
     ("saved app volumes are not moved onto the new curve", "mixer",
      "Sources/YQUtilities/Core/Defaults.swift",
      "case .legacyGain, .gain: return MixerRoutingSupport.volume(forGain: level)",
@@ -1442,8 +1444,8 @@ MUTATIONS = [
      "the confirmation tells the forwarding rule whether the extra modifier is still held"),
     ("a refresh pass publishes the rows as it read them", "mixer",
      "Sources/YQUtilities/Services/Audio/AppVolumeMixer.swift",
-     "        let next = applyingCurrentVolumes(to: readApps)\n",
-     "        let next = readApps\n",
+     "        var next = applyingCurrentVolumes(to: readApps)\n",
+     "        var next = readApps\n",
      "a refresh pass publishes and reconciles the current saved volumes, not the ones captured at request time"),
     ("a row without a persistence key publishes the volume the pass captured", "mixer",
      "Sources/YQUtilities/Services/Audio/AppVolumeMixer.swift",
