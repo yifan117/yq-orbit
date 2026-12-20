@@ -558,29 +558,34 @@ final class AppVolumeMixer: ObservableObject {
         stopAll()
         sessionVolumes.removeAll()
         sessionRoutes.removeAll()
-        // A refresh already reading the HAL must not publish into a mixer that
-        // is no longer watching, nor re-register the listeners just removed.
+
+        // Invalidate the reader before removing any of its subscriptions.
         refresh.discardInFlight()
         pruneRunningListeners(keeping: [])
         removeGlobalListeners()
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            self.wakeObserver = nil
+        if let observer = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            wakeObserver = nil
         }
         if airPlayActive {
             AirPlayRouteManager.shared.deactivate()
             airPlayActive = false
         }
-        if !apps.isEmpty { apps = [] }
-        if !hiddenApps.isEmpty { hiddenApps = [] }
-        if !outputDevices.isEmpty { outputDevices = [] }
-        if currentOutputDeviceUID != nil { currentOutputDeviceUID = nil }
-        if currentSystemSoundOutputDeviceUID != nil { currentSystemSoundOutputDeviceUID = nil }
-        if coreAudioOutputVolume != nil { coreAudioOutputVolume = nil }
-        if coreAudioOutputMuted != nil { coreAudioOutputMuted = nil }
+
+        // Published properties and output observers fire even on equal assignments.
+        func reset<Value: Equatable>(_ path: ReferenceWritableKeyPath<AppVolumeMixer, Value>, to empty: Value) {
+            if self[keyPath: path] != empty { self[keyPath: path] = empty }
+        }
+        reset(\.apps, to: [])
+        reset(\.hiddenApps, to: [])
+        reset(\.outputDevices, to: [])
+        reset(\.currentOutputDeviceUID, to: nil)
+        reset(\.currentSystemSoundOutputDeviceUID, to: nil)
+        reset(\.coreAudioOutputVolume, to: nil)
+        reset(\.coreAudioOutputMuted, to: nil)
         refreshMonitorOutput()
-        if outputSwitchError != nil { outputSwitchError = nil }
-        if needsPermission { needsPermission = false }
+        reset(\.outputSwitchError, to: nil)
+        reset(\.needsPermission, to: false)
         processMonitoringEnabled = false
     }
 
@@ -875,42 +880,42 @@ final class AppVolumeMixer: ObservableObject {
                                          step: OutputStep? = nil,
                                          completion: @escaping (OutputKeyResult) -> Void) {
         guard let device = outputControlListenerDevice,
-              volume?.isFinite != false,
-              volume == nil || coreAudioOutputVolume != nil,
-              muted == nil || coreAudioOutputMuted != nil else { completion(.fallback); return }
-        // A direct control change supersedes keys pressed before it. The HAL
-        // read for those keys may still finish later, so invalidate its value.
-        if step == nil {
+              volume == nil || (volume?.isFinite == true && coreAudioOutputVolume != nil),
+              muted == nil || coreAudioOutputMuted != nil else {
+            completion(.fallback)
+            return
+        }
+
+        let direct = step == nil
+        if direct {
+            // Invalidate both the pending read and any key already on the HAL queue.
             outputStepReadGeneration &+= 1
             outputControlLock.withLock { outputKeyGeneration &+= 1 }
             settleQueuedOutputSteps(result: .superseded)
         }
         outputControlRefreshGeneration &+= 1
+
+        // Keep the original destination and any omitted field when combining
+        // requests. A key waits for readback before publishing either value.
         let previous = pendingOutputAdjustment
-        var adjustment = previous ?? OutputAdjustment(device: device,
-            lifetime: outputControlLock.withLock { outputControlLifetime },
-            keyGeneration: outputControlLock.withLock { outputKeyGeneration }, completion: completion)
-        adjustment.completion = completion
-        adjustment.step = step
-        if let volume {
-            let value = min(1, max(0, volume))
-            adjustment.volume = value
-            if step == nil { coreAudioOutputVolume = value }
-            // Many outputs still play faintly at a scalar of zero; macOS mutes
-            // there, so do the same. A level the percent labels show as 0%
-            // counts: a key steps from the level the output reports, so a
-            // coarse step from a hair above one step lands just above zero.
-            if coreAudioOutputMuted != nil, muted == nil {
+        let (lifetime, generation) = previous.map { ($0.lifetime, $0.keyGeneration) }
+            ?? outputControlLock.withLock { (outputControlLifetime, outputKeyGeneration) }
+        let level = volume.map { min(1, max(0, $0)) }
+        var requestedMute = muted
+        if let value = level {
+            if direct { coreAudioOutputVolume = value }
+            if requestedMute == nil, coreAudioOutputMuted != nil {
+                // Coarse hardware can land just above zero while displaying 0%.
                 let mutes = MixerRoutingSupport.mutesOutput(atVolume: value)
-                adjustment.muted = mutes
-                if step == nil { coreAudioOutputMuted = mutes }
+                requestedMute = mutes
             }
         }
-        if let muted {
-            adjustment.muted = muted
-            if step == nil { coreAudioOutputMuted = muted }
-        }
-        pendingOutputAdjustment = adjustment
+        if direct, let requestedMute { coreAudioOutputMuted = requestedMute }
+
+        pendingOutputAdjustment = OutputAdjustment(
+            device: previous?.device ?? device, lifetime: lifetime, keyGeneration: generation,
+            volume: level ?? previous?.volume,
+            muted: requestedMute ?? previous?.muted, step: step, completion: completion)
         previous?.completion(.superseded)
         drainOutputAdjustment()
     }
@@ -1115,47 +1120,47 @@ final class AppVolumeMixer: ObservableObject {
 
     private func finishOutputAdjustment(_ adjustment: OutputAdjustment, result: OutputKeyResult,
                                         volume: Double? = nil, muted: Bool? = nil) {
-        // This method runs on the HAL queue. A listener may not have reached
-        // main yet when the default changes during a read or a failed write.
-        let result = Self.defaultOutputDeviceID() == adjustment.device ? result : .superseded
-        if result == .unconfirmed || (adjustment.step != nil && result == .fallback) {
-            // Unconfirmed writes must not leave future keys on an ineffective
-            // path. Later presses go native; never replay a key whose write
-            // was accepted and may still arrive late.
+        let isKey = adjustment.step != nil
+        // The HAL queue can see a changed default before the listener reaches main.
+        let outcome: OutputKeyResult = Self.defaultOutputDeviceID() == adjustment.device ? result : .superseded
+        if outcome == .unconfirmed || (isKey && outcome == .fallback) {
             outputControlLock.withLock {
-                if outputControlLifetime == adjustment.lifetime,
-                   adjustment.step == nil || outputKeyGeneration == adjustment.keyGeneration {
-                    nativeOutputKeyLifetime = adjustment.lifetime
-                }
+                guard outputControlLifetime == adjustment.lifetime,
+                      !isKey || outputKeyGeneration == adjustment.keyGeneration else { return }
+                nativeOutputKeyLifetime = adjustment.lifetime
             }
         }
+
         DispatchQueue.main.async {
             self.outputWriteInFlight = nil
-            let current = adjustment.step == nil ? self.isCurrentOutputAdjustment(adjustment)
-                : self.isCurrentOutputKey(adjustment)
-            let result = current ? result : .superseded
-            if adjustment.step == nil, result == .unconfirmed, self.pendingOutputAdjustment == nil {
-                // These keys arrived while the slider was awaiting an ACK.
-                // Consume them before its callback can enqueue a new press.
-                // New presses use the native path, without an indefinite
-                // barrier that depends on matching an old slider target.
-                self.settleQueuedOutputSteps(result: .unconfirmed)
+            let current = isKey ? self.isCurrentOutputKey(adjustment) : self.isCurrentOutputAdjustment(adjustment)
+            let delivery: OutputKeyResult = current ? outcome : .superseded
+            if self.pendingOutputAdjustment == nil {
+                switch (delivery, isKey) {
+                case (.applied, true):
+                    self.applyOutputControls(volume: volume, muted: muted)
+                case (.unconfirmed, false):
+                    // Consume keys behind the unconfirmed slider before its
+                    // callback can submit a fresh press.
+                    self.settleQueuedOutputSteps(result: .unconfirmed)
+                default:
+                    break
+                }
             }
-            if result == .applied, adjustment.step != nil, self.pendingOutputAdjustment == nil {
-                self.applyOutputControls(volume: volume, muted: muted)
-            }
-            adjustment.completion(result)
-            if self.pendingOutputAdjustment != nil {
+
+            adjustment.completion(delivery)
+            // The callback may have replaced the pending request.
+            guard self.pendingOutputAdjustment == nil else {
                 self.drainOutputAdjustment()
-            } else if current, result != .superseded {
-                self.readOutputForQueuedKeys()
-                self.scheduleOutputControlRefresh(for: adjustment.device)
-            } else {
-                // The default changed before its listener arrived. These
-                // queued keys still belong to the same, superseded output.
+                return
+            }
+            guard delivery != .superseded else {
                 if current { self.settleQueuedOutputSteps(result: .superseded) }
                 self.scheduleListenerRefresh()
+                return
             }
+            self.readOutputForQueuedKeys()
+            self.scheduleOutputControlRefresh(for: adjustment.device)
         }
     }
 
@@ -1453,33 +1458,34 @@ final class AppVolumeMixer: ObservableObject {
     }
 
     func setOutputDeviceUID(_ uid: String?, for app: MixerApp) {
-        guard !stopped, let index = apps.firstIndex(where: { $0.id == app.id }),
-              apps[index].accepts(app) else { return }
-        if uid == MixerRoutingSupport.airPlaySpeakerChoiceID {
+        guard !stopped, let index = apps.firstIndex(where: { $0.id == app.id }) else { return }
+        let current = apps[index]
+        guard current.accepts(app) else { return }
+        guard uid != MixerRoutingSupport.airPlaySpeakerChoiceID else {
             chooseAirPlaySpeaker(for: app)
             return
         }
-        engineRecovery.clear(app.id)
-        let sanitized = Defaults.sanitizedAppOutputDeviceUID(uid)
-        var updated = apps[index]
-        applyOutputRoute(to: &updated,
-                         selectedUID: sanitized,
-                         availableUIDs: MixerRoutingSupport.routableOutputUIDs(
-                            outputDevices.map(\.uid),
-                            airPlayConnected: AirPlayRouteManager.isSpeakerConnected),
-                         defaultUID: currentOutputDeviceUID)
-        if !updated.hasSameControls(as: app) || updated.defaultChange != nil {
-            apps[index].cancelHandoff(on: engines[app.id], builds: &builds)
-            updated.changeOutput()
+
+        engineRecovery.clear(current.id)
+        let selection = Defaults.sanitizedAppOutputDeviceUID(uid)
+        let outputs = MixerRoutingSupport.routableOutputUIDs(
+            outputDevices.map(\.uid), airPlayConnected: AirPlayRouteManager.isSpeakerConnected)
+        var next = current
+        applyOutputRoute(to: &next, selectedUID: selection, availableUIDs: outputs, defaultUID: currentOutputDeviceUID)
+
+        // A manual selection ends a pending default switch even if the
+        // destination still resolves to the same physical device.
+        if current.defaultChange != nil || !current.hasSameControls(as: next) {
+            current.cancelHandoff(on: engines[current.id], builds: &builds)
+            next.changeOutput()
         }
-        persistOutputDeviceUID(sanitized, for: app)
+        persistOutputDeviceUID(selection, for: app)
         refresh.discardInFlight()
-        if let sanitized, MixerRoutingSupport.isAirPlaySentinel(sanitized), !AirPlayRouteManager.shared.isConnected {
-            // After the menu that asked for it closes, so the list opens at the pointer.
+        if selection.map(MixerRoutingSupport.isAirPlaySentinel) == true && !AirPlayRouteManager.shared.isConnected {
             DispatchQueue.main.async { AirPlayRouteManager.shared.presentPicker() }
         }
-        apps[index] = updated
-        applyRouting(for: updated, keepingUnityTap: false)
+        apps[index] = next
+        applyRouting(for: next, keepingUnityTap: false)
         refreshApps()
     }
 
@@ -1504,36 +1510,32 @@ final class AppVolumeMixer: ObservableObject {
     /// universal picker, this must not erase explicit per-app routes or
     /// block the main thread while a device is being reconfigured.
     func setPriorityOutputDeviceUID(_ uid: String) {
-        guard let sanitized = Defaults.sanitizedAppOutputDeviceUID(uid),
-              let device = outputDevices.first(where: {
-                  $0.uid == sanitized && $0.canBeDefaultOutput
-              }) else {
+        let target = Defaults.sanitizedAppOutputDeviceUID(uid).flatMap { selection in
+            outputDevices.first { $0.canBeDefaultOutput && $0.uid == selection }
+        }
+        guard let target else {
             outputSwitchError = L10n.shared.s.mixerOutputUnavailable
             refreshApps()
             return
         }
 
         halQueue.async { [weak self] in
-            let status = Self.setDefaultDevice(
-                device.audioObjectID,
-                selector: kAudioHardwarePropertyDefaultOutputDevice)
+            let status = Self.setDefaultDevice(target.audioObjectID, selector: kAudioHardwarePropertyDefaultOutputDevice)
+            let failure = status == noErr ? nil : "OSStatus \(status)"
             DispatchQueue.main.async {
                 guard let self, self.listenerInstalled else { return }
-                if status == noErr {
-                    if self.outputSwitchError != nil { self.outputSwitchError = nil }
-                    self.apps = MixerApp.switchingDefault(self.apps, from: self.currentOutputDeviceUID,
-                                                          to: device.uid, keepingSelections: true,
-                                                          engines: self.engines, builds: &self.builds)
-                    self.reconcileAfterOutputSwitch = true
-                } else {
-                    let message = "OSStatus \(status)"
-                    if self.outputSwitchError != message { self.outputSwitchError = message }
+                // Only a fresh snapshot can confirm the new default. Even a
+                // successful write may take time to appear in the device list.
+                defer {
+                    self.refresh.discardInFlight()
+                    self.refreshApps()
                 }
-                // Let the HAL snapshot publish the actual default. Some
-                // devices apply a successful write after a short delay, so an
-                // immediate read-back would report a false picker error.
-                self.refresh.discardInFlight()
-                self.refreshApps()
+                if self.outputSwitchError != failure { self.outputSwitchError = failure }
+                guard status == noErr else { return }
+                self.apps = MixerApp.switchingDefault(
+                    self.apps, from: self.currentOutputDeviceUID, to: target.uid,
+                    keepingSelections: true, engines: self.engines, builds: &self.builds)
+                self.reconcileAfterOutputSwitch = true
             }
         }
     }
@@ -3406,28 +3408,29 @@ final class LevelCompensationWatch {
                         onSoleOutputChange: ((AudioObjectID?) -> Void)? = nil,
                         store: @escaping (Float) -> Void) -> LevelCompensationWatch {
         let watch = LevelCompensationWatch(objects: objects, onSoleOutputChange: onSoleOutputChange, store: store)
-        let client = AudioListenerClients.reserve(for: watch)
-        for object in objects {
-            var address = Self.address
-            guard AudioObjectAddPropertyListener(object, &address, Self.listener, client) == noErr else { continue }
+        let token = AudioListenerClients.reserve(for: watch)
+        func subscribe(_ object: AudioObjectID, to property: AudioObjectPropertyAddress) -> Bool {
+            var address = property
+            return AudioObjectAddPropertyListener(object, &address, Self.listener, token) == noErr
+        }
+
+        // Only a multi-process route needs to distinguish an idle helper from
+        // one whose destination is unknown. Track successful subscriptions only.
+        let trackActivity = objects.count > 1 && onSoleOutputChange != nil
+        for object in objects where subscribe(object, to: Self.address) {
             watch.listenedObjects.append(object)
-            // One process can start while another already keeps the row
-            // playing, without a change to either process's device list.
-            if onSoleOutputChange != nil, objects.count > 1 {
-                var running = Self.runningAddress
-                if AudioObjectAddPropertyListener(object, &running, Self.listener, client) == noErr {
-                    _ = watch.listenLock.withLock { watch.runningListeners.insert(object) }
-                }
-            }
+            guard trackActivity, subscribe(object, to: Self.runningAddress) else { continue }
+            _ = watch.listenLock.withLock { watch.runningListeners.insert(object) }
         }
         if watch.listenedObjects.isEmpty {
-            AudioListenerClients.forget(client)
+            AudioListenerClients.forget(token)
         } else {
-            watch.client = client
+            watch.client = token
         }
+
         watch.queue.async {
+            defer { watch.firstRead.signal() }
             watch.read()
-            watch.firstRead.signal()
         }
         return watch
     }
@@ -3696,39 +3699,42 @@ private final class MixerTapConfiguration {
 
     @discardableResult
     func start() -> Bool {
-        let client = Unmanaged.passRetained(self).toOpaque()
-        self.client = client
-        var properties: [(AudioObjectID, AudioObjectPropertySelector, AudioObjectPropertyScope)] = [
-            (tap, kAudioTapPropertyFormat, kAudioObjectPropertyScopeGlobal),
-            (aggregate, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal),
-            (aggregate, kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput),
-            (aggregate, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput),
-        ]
-        properties += outputFormats.keys.map {
-            ($0, kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal)
-        }
-        if let source {
-            if outputFormats[source.stream] == nil {
-                properties.append((source.stream, kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal))
-            }
-            properties += objects.map { ($0, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput) }
-        }
-        for (object, selector, scope) in properties {
+        let retained = Unmanaged.passRetained(self)
+        let token = retained.toOpaque()
+        client = token
+        var complete = registrations.isEmpty
+        func observe(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                     scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) {
             var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope,
                                                      mElement: kAudioObjectPropertyElementMain)
-            if AudioObjectAddPropertyListener(object, &address, Self.listener, client) == noErr {
-                registrations.append((object, address))
+            guard AudioObjectAddPropertyListener(object, &address, Self.listener, token) == noErr else {
+                complete = false
+                return
+            }
+            registrations.append((object, address))
+        }
+
+        observe(tap, kAudioTapPropertyFormat)
+        observe(aggregate, kAudioDevicePropertyNominalSampleRate)
+        observe(aggregate, kAudioDevicePropertyStreamConfiguration, scope: kAudioObjectPropertyScopeOutput)
+        observe(aggregate, kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeOutput)
+        for stream in outputFormats.keys { observe(stream, kAudioStreamPropertyVirtualFormat) }
+        if let source {
+            if outputFormats[source.stream] == nil { observe(source.stream, kAudioStreamPropertyVirtualFormat) }
+            for process in objects {
+                observe(process, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput)
             }
         }
-        if registrations.isEmpty {
-            self.client = nil
-            Unmanaged<MixerTapConfiguration>.fromOpaque(client).release()
-        }
-        guard registrations.count == properties.count else {
+
+        // Any installed listener keeps the client alive through asynchronous removal.
+        guard complete else {
+            if registrations.isEmpty {
+                client = nil
+                retained.release()
+            }
             stop()
             return false
         }
-        // Close the interval between the initial reads and registration.
         refresh(immediately: true, suspend: true)
         return true
     }

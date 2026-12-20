@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vorssaint
+# Modified 20 December 2026 by YQ Software Solutions. Exercise the shared mixer mute threshold.
 
 """Verify that selected real regressions fail their existing tests.
 
@@ -1410,9 +1411,11 @@ MUTATIONS = [
      "              cover.host != nil else { return nil }\n",
      "album art loads only from Apple's image servers, whatever the reply names"),
     ("an output level the labels show as 0% stays unmuted", "mixer",
-     "Sources/YQUtilities/Services/Audio/AppVolumeMixer.swift",
-     "                let mutes = MixerRoutingSupport.mutesOutput(atVolume: value)\n",
-     "                let mutes = value == 0\n",
+     "Sources/YQUtilities/Services/Audio/MixerRoutingSupport.swift",
+     "    static func mutesOutput(atVolume volume: Double) -> Bool {\n"
+     "        volume < 0.005\n",
+     "    static func mutesOutput(atVolume volume: Double) -> Bool {\n"
+     "        volume == 0\n",
      "a coarse key step from a reading a hair above one step lands on 0% and mutes"),
     ("the panel and command bar leave a zero level unmuted", "mixer",
      "Sources/YQUtilities/Services/Audio/AppVolumeMixer.swift",

@@ -121,6 +121,8 @@ struct MetricsTests {
                 OrbitMixingRegressionTests.run(suite)
                 OrbitMicrophoneRegressionTests.run(suite)
                 OrbitFeedbacksRegressionTests.run(suite)
+                OrbitDevicesRegressionTests.run(suite)
+                OrbitOutputsRegressionTests.run(suite)
             }),
             ("audio-priority", { AudioPriorityTests.run(suite) }),
             ("shelf", {
