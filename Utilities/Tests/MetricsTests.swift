@@ -165,6 +165,9 @@ struct MetricsTests {
             ("notch-music", { NotchMusicExtrasTests.run(suite) }),
             ("notch", {
                 NotchTests.run(suite)
+                OrbitDownloadsRefactorTests.run(suite)
+                OrbitCalendarRefactorTests.run(suite)
+                OrbitTimerRefactorTests.run(suite)
                 NotchCompactTests.run(suite)
                 NotchCapsuleTests.run(suite)
                 PlainTextLineMoverTests.run(suite)
