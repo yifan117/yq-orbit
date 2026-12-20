@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Select routed bridges without building two intermediate interface lists.
 // Modified by YQ Software Solutions on 2026-12-20: share quantity formatting and use full-width clock conversion.
 
 import Foundation
@@ -418,12 +419,11 @@ enum MetricFormat {
     /// A VPN tunnel as primary keeps the usual rule, which counts the
     /// physical interface underneath it.
     static func countedNetworkInterfaces(_ names: [String], primaries: [String]) -> Set<String> {
-        let available = Set(names)
-        let routed = primaries.filter { available.contains($0) }
-        guard routed.contains(where: { $0.hasPrefix("bridge") }) else {
-            return available.filter(includeNetworkInterface)
+        let routes = Set(primaries).intersection(names)
+        if routes.contains(where: { $0.hasPrefix("bridge") }) {
+            return routes.filter { name in name.hasPrefix("bridge") || includeNetworkInterface(name) }
         }
-        return Set(routed.filter { $0.hasPrefix("bridge") || includeNetworkInterface($0) })
+        return Set(names.lazy.filter(includeNetworkInterface))
     }
 }
 

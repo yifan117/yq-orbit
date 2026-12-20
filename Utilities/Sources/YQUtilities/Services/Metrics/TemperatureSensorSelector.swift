@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Express invalid sample retention as a bounded cache update.
 // Modified by YQ Software Solutions on 2026-12-20: select the hottest available mapped region in one pass.
 
 import Darwin
@@ -184,16 +185,12 @@ enum TemperatureSensorSelector {
                                       minimum: Double = 1) -> Double? {
         if let reading, reading > 1, reading >= minimum, reading < 125 {
             cache = CachedSensorReading(value: reading, updatedAt: now, missedSamples: 0)
-            return reading
+        } else if let held = cache, held.missedSamples < 4, now - held.updatedAt <= maxAge {
+            cache?.missedSamples += 1
+        } else {
+            cache = nil
         }
-        guard var cached = cache else { return nil }
-        cached.missedSamples += 1
-        if cached.missedSamples <= 4, now - cached.updatedAt <= maxAge {
-            cache = cached
-            return cached.value
-        }
-        cache = nil
-        return nil
+        return cache?.value
     }
 
     private static func appleSiliconGeneration(in brand: String) -> Int? {

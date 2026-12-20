@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20: Evaluate window evidence with a per-scan snapshot.
+// Modified by YQ Software Solutions on 2026-12-20: isolate role checks and window visibility evidence.
 
 import ApplicationServices
 import Foundation
@@ -124,17 +125,30 @@ enum AutoQuitSupport {
         }
     }
 
+    /// Once a close is vetoed, only newly minimized windows still need observation.
+    static func needsRoleCheck(beforeQuit: Bool, minimized: Bool?, evidence: inout WindowEvidence,
+                               hasTrackedWindow: @autoclosure () -> Bool) -> Bool {
+        if !beforeQuit || minimized == true { return true }
+        if minimized == nil { evidence = .uncertain }
+        switch evidence {
+        case .present, .uncertain: return false
+        case .empty, .unsupported: return !hasTrackedWindow()
+        }
+    }
+
     /// A missed restore notification must not leave a permanent veto. Ask
     /// for a tag only after matching the visible window to its owner.
     static func confirmsRestore(windowID: CGWindowID, pid: pid_t, windows: [[String: Any]],
                                 minimized: @autoclosure () -> Bool?) -> Bool {
-        guard windows.contains(where: { row in
-            (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID
-                && (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
-                && (row[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true
-                && ((row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0) > 0
-        }) else { return false }
-        return minimized() == false
+        for row in windows {
+            func value(_ key: CFString) -> NSNumber? { row[key as String] as? NSNumber }
+            guard value(kCGWindowNumber)?.uint32Value == windowID,
+                  value(kCGWindowOwnerPID)?.int32Value == pid,
+                  value(kCGWindowIsOnscreen)?.boolValue == true,
+                  let opacity = value(kCGWindowAlpha)?.doubleValue, opacity > 0 else { continue }
+            return minimized() == false
+        }
+        return false
     }
 
     /// Only use the layout-area exception for a minimized window named by
@@ -311,13 +325,13 @@ enum AutoQuitSupport {
                                        isOnScreen: Bool,
                                        isAppsOwnWindow: Bool,
                                        countsEverythingShown: Bool) -> WindowServerWindowRole {
-        guard alpha > 0, width >= 80, height >= 80 else { return .unrelated }
-        if isAppsOwnWindow, layer == 0 {
-            return isOnScreen ? .shownOnScreen : .normalWindowOffScreen
+        guard width >= 80 && height >= 80 && alpha > 0 else { return .unrelated }
+        switch (layer, isAppsOwnWindow, isOnScreen) {
+        case (0, true, false): return .normalWindowOffScreen
+        case (0, true, true): return .shownOnScreen
+        case (0..., _, true) where countsEverythingShown: return .shownOnScreen
+        default: return .unrelated
         }
-        // Below layer 0 are the desktop's own levels, never an app in use.
-        guard countsEverythingShown, isOnScreen, layer >= 0 else { return .unrelated }
-        return .shownOnScreen
     }
 
     /// Whether a window the screen is not showing still counts as a window the

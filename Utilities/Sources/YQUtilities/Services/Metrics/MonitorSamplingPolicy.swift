@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Share the three-miss allowance between CPU, GPU and fan sampling.
 // Modified by YQ Software Solutions on 2026-12-20: pair foreground and background cadences and calculate strides in whole ticks.
 
 import Foundation
@@ -32,6 +33,13 @@ enum MonitorSamplingKind: String {
 }
 
 enum MonitorSamplingPolicy {
+    /// Called once per attempted read. A held sample survives three misses.
+    static func expiresAfterMiss(_ misses: inout Int) -> Bool {
+        guard misses < 3 else { return true }
+        misses += 1
+        return false
+    }
+
     /// `forced` kinds sample on any tick: an event that changed them (a power
     /// source change) should not wait out a slow background stride.
     static func shouldSample(_ kind: MonitorSamplingKind,

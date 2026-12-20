@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions on 2026-12-20. Separate click capture, restore choice and delayed frame verification.
 
 import AppKit
 import ApplicationServices
@@ -107,31 +108,23 @@ final class WindowMaximizer: ObservableObject {
         // permissions") would make the AX hit-test below hang and freeze input.
         guard AXIsProcessTrusted() else { return Unmanaged.passUnretained(event) }
 
-        switch type {
-        case .leftMouseDown:
-            guard event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty,
-                  let target = target(at: event.location)
-            else {
-                pendingClick = nil
-                return Unmanaged.passUnretained(event)
-            }
-            pendingClick = target
-            return nil
-
-        case .leftMouseUp:
-            guard let target = pendingClick else { return Unmanaged.passUnretained(event) }
-            pendingClick = nil
-            guard target.acceptsMouseUp(at: event.location, tolerance: clickTolerance) else { return nil }
-            guard let hit = self.target(at: event.location), hit.windowID == target.windowID else {
-                pressNativeButtonIfSafe(target)
-                return nil
-            }
-            if !toggle(hit) { pressNativeButtonIfSafe(hit) }
-            return nil
-
-        default:
-            return Unmanaged.passUnretained(event)
+        let pass = Unmanaged.passUnretained(event)
+        if type == .leftMouseDown {
+            let shortcuts: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+            pendingClick = event.flags.intersection(shortcuts).isEmpty ? target(at: event.location) : nil
+            return pendingClick == nil ? pass : nil
         }
+        guard type == .leftMouseUp, let down = pendingClick else { return pass }
+        pendingClick = nil
+        // Once the down was swallowed the release must never reach the app alone.
+        let point = event.location
+        guard down.acceptsMouseUp(at: point, tolerance: clickTolerance) else { return nil }
+        if let up = target(at: point), up.windowID == down.windowID {
+            if !toggle(up) { pressNativeButtonIfSafe(up) }
+        } else {
+            pressNativeButtonIfSafe(down)
+        }
+        return nil
     }
 
     private func target(at point: CGPoint) -> ClickTarget? {
@@ -174,26 +167,32 @@ final class WindowMaximizer: ObservableObject {
         let id = target.windowID
         let layout = axFrame(fromAppKit: screen.windowLayoutVisibleFrame)
         // The Stage Manager strip may have changed since we applied the frame.
-        let atMaximum = current.isClose(to: layout, tolerance: frameTolerance)
-            || maximizedFrames[id].map { current.isClose(to: $0, tolerance: frameTolerance) } == true
-        let restore = originalFrames[id].flatMap { frame in
-            atMaximum && frame.size.width > 80 && frame.size.height > 80 ? frame : nil
-        }
-        if restore == nil {
+        let destination: AXFrame
+        let restoring: Bool
+        if let saved = originalFrames[id], saved.size.width > 80, saved.size.height > 80,
+           current.isClose(to: layout, tolerance: frameTolerance)
+            || maximizedFrames[id].map({ current.isClose(to: $0, tolerance: frameTolerance) }) == true {
+            destination = saved
+            restoring = true
+        } else {
+            destination = layout
+            restoring = false
             originalFrames[id] = current
             maximizedFrames[id] = layout
         }
 
-        // Keep the pair only after a successful maximise or failed restore.
-        let restoring = restore != nil
-        let finish: (Bool) -> Void = { [weak self] succeeded in
-            guard succeeded == restoring else { return }
-            self?.originalFrames[id] = nil
-            self?.maximizedFrames[id] = nil
+        // Keep the pair on a successful zoom or a failed restore so the user can retry.
+        let finished: (Bool) -> Void = { [weak self] success in
+            if restoring ? success : !success {
+                self?.originalFrames.removeValue(forKey: id)
+                self?.maximizedFrames.removeValue(forKey: id)
+            }
         }
-        let started = changeFrame(to: restore ?? layout, of: target, completion: finish)
-        if !started { finish(false) }
-        return started
+        guard changeFrame(to: destination, of: target, completion: finished) else {
+            finished(false)
+            return false
+        }
+        return true
     }
 
     // The suspension lives in a dictionary rather than in the completion so a
@@ -248,18 +247,14 @@ final class WindowMaximizer: ObservableObject {
     }
 
     private func canSetFrame(on window: AXUIElement) -> Bool {
-        var positionSettable = DarwinBoolean(false)
-        var sizeSettable = DarwinBoolean(false)
-        let positionStatus = AXUIElementIsAttributeSettable(window,
-                                                            kAXPositionAttribute as CFString,
-                                                            &positionSettable)
-        let sizeStatus = AXUIElementIsAttributeSettable(window,
-                                                        kAXSizeAttribute as CFString,
-                                                        &sizeSettable)
-        return positionStatus == .success
-            && sizeStatus == .success
-            && positionSettable.boolValue
-            && sizeSettable.boolValue
+        func writable(_ name: String) -> Bool {
+            var flag = DarwinBoolean(false)
+            return AXUIElementIsAttributeSettable(window, name as CFString, &flag) == .success
+                && flag.boolValue
+        }
+        let position = writable(kAXPositionAttribute)
+        let size = writable(kAXSizeAttribute)
+        return position && size
     }
 
     private func elementAt(point: CGPoint) -> AXUIElement? {
@@ -357,43 +352,35 @@ final class WindowMaximizer: ObservableObject {
                              fallback: AXFrame,
                              attempt: Int,
                              completion: @escaping (Bool) -> Void) {
-        guard applyFrame(target, on: window) else {
+        func rollback() {
             restoreFrame(fallback, on: window)
             completion(false)
-            return
         }
-        if let actual = frame(of: window),
-           WindowMaximizerSupport.overshoots(actual.size, target: target.size) {
-            _ = applyFrame(AXFrame(origin: WindowMaximizerSupport.approachOrigin(for: target.origin,
-                                                                                 tolerance: frameTolerance),
-                                   size: target.size),
-                           on: window)
+        guard applyFrame(target, on: window) else { return rollback() }
+        if let observed = frame(of: window),
+           WindowMaximizerSupport.overshoots(observed.size, target: target.size) {
+            var approach = target
+            approach.origin = WindowMaximizerSupport.approachOrigin(for: target.origin, tolerance: frameTolerance)
+            _ = applyFrame(approach, on: window)
             _ = applyFrame(target, on: window)
         }
-        if let actual = frame(of: window), actual.isClose(to: target, tolerance: frameTolerance) {
-            completion(true)
-            return
+
+        func settled(_ owner: WindowMaximizer) -> Bool {
+            owner.frame(of: window)?.isClose(to: target, tolerance: owner.frameTolerance) == true
         }
-        guard attempt < 2 else {
-            restoreFrame(fallback, on: window)
-            completion(false)
-            return
+        if settled(self) { return completion(true) }
+        guard attempt < 2 else { return rollback() }
+
+        // Check again after the app has processed its pending resize notifications.
+        let retry = Timer(timeInterval: 0.15, repeats: false) { [weak self] _ in
+            guard let self else { return completion(false) }
+            self.frameAnimations.removeValue(forKey: windowID)
+            if settled(self) { return completion(true) }
+            self.settleFrame(target, on: window, windowID: windowID,
+                             fallback: fallback, attempt: attempt + 1, completion: completion)
         }
-        let timer = Timer(timeInterval: 0.15, repeats: false) { [weak self] _ in
-            guard let self else {
-                completion(false)
-                return
-            }
-            self.frameAnimations[windowID] = nil
-            if let actual = self.frame(of: window), actual.isClose(to: target, tolerance: self.frameTolerance) {
-                completion(true)
-            } else {
-                self.settleFrame(target, on: window, windowID: windowID,
-                                 fallback: fallback, attempt: attempt + 1, completion: completion)
-            }
-        }
-        frameAnimations[windowID] = timer
-        RunLoop.main.add(timer, forMode: .common)
+        frameAnimations[windowID] = retry
+        RunLoop.main.add(retry, forMode: .common)
     }
 
     private func applyFrame(_ frame: AXFrame, on window: AXUIElement) -> Bool {
@@ -471,10 +458,18 @@ final class WindowMaximizer: ObservableObject {
     }
 
     private func bestScreen(for frame: AXFrame) -> NSScreen? {
-        let appKitFrame = appKitFrame(fromAX: frame)
-        return NSScreen.screens.max { lhs, rhs in
-            lhs.frame.intersection(appKitFrame).area < rhs.frame.intersection(appKitFrame).area
-        } ?? NSScreen.main ?? NSScreen.screens.first
+        let rect = appKitFrame(fromAX: frame)
+        let screens = NSScreen.screens
+        var winner: NSScreen?
+        var area: CGFloat = -1
+        for screen in screens {
+            let intersection = screen.frame.intersection(rect).area
+            if intersection > area {
+                winner = screen
+                area = intersection
+            }
+        }
+        return winner ?? NSScreen.main ?? NSScreen.screens.first
     }
 
     private func axFrame(fromAppKit rect: NSRect) -> AXFrame {
@@ -542,10 +537,12 @@ private struct AXFrame: Equatable {
     }
 
     func interpolated(to other: AXFrame, progress: CGFloat) -> AXFrame {
-        AXFrame(origin: CGPoint(x: origin.x + (other.origin.x - origin.x) * progress,
-                                y: origin.y + (other.origin.y - origin.y) * progress),
-                size: CGSize(width: size.width + (other.size.width - size.width) * progress,
-                             height: size.height + (other.size.height - size.height) * progress))
+        func mix(_ start: CGFloat, _ end: CGFloat) -> CGFloat {
+            start + (end - start) * progress
+        }
+        let position = CGPoint(x: mix(origin.x, other.origin.x), y: mix(origin.y, other.origin.y))
+        let dimensions = CGSize(width: mix(size.width, other.size.width), height: mix(size.height, other.size.height))
+        return AXFrame(origin: position, size: dimensions)
     }
 }
 

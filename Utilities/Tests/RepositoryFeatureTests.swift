@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Verify shared refresh, tap cleanup and volume queries.
 
 import AppKit
 import Carbon.HIToolbox
@@ -874,11 +875,24 @@ enum RepositoryFeatureTests {
             .split(separator: "\n", omittingEmptySubsequences: false)
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
             .joined(separator: "\n")
-        let refreshCalls = managerCode
-            .components(separatedBy: "self.refreshInstalled(clearingError: false)").count - 1
-        suite.expect(refreshCalls == 3,
-               "the cancelled, needs-terminal and failed operation paths all re-read, "
-               + "found \(refreshCalls)")
+        // Ordinary failures share one refresh. Only success and a pending
+        // trust prompt may return before it.
+        let completion = managerCode.components(separatedBy: "private func complete(_ command: HomebrewCommand,")
+            .dropFirst().first?.components(separatedBy: "\n    }").first ?? ""
+        let failurePaths = completion.components(separatedBy: "let phase = operationStatus?.phase")
+            .dropFirst().first ?? ""
+        let exits = failurePaths.split(separator: "\n").filter {
+            $0.trimmingCharacters(in: .whitespaces).hasPrefix("return")
+        }
+        suite.expect(failurePaths.contains("markOperationComplete(result: .cancelled,")
+                && failurePaths.contains("markOperationComplete(result: .needsTerminal,")
+                && failurePaths.contains("markOperationComplete(result: .failed, phase: phase, activity: errorMessage)")
+                && failurePaths.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .hasSuffix("}\n        refreshInstalled(clearingError: false)"),
+               "cancelled, needs-terminal and failed operations share a banner-preserving refresh")
+        suite.expect(exits.count == 1 && failurePaths.contains(
+            "presentUntrustedTap(tap, retry: retry)\n            markOperationComplete(result: .failed, phase: phase, activity: nil)\n            return"),
+               "only a pending trust prompt bypasses the failed-operation refresh")
         let guardedBannerClears = managerCode
             .components(separatedBy: "if clearingError { errorMessage = nil }").count - 1
         suite.expect(guardedBannerClears == 2,
@@ -1644,8 +1658,24 @@ enum RepositoryFeatureTests {
             let taps = creations.count
             guard taps > 0 else { continue }
             tapOwners += 1
-            let invalidations = code.components(separatedBy: "CFMachPortInvalidate").count - 1
+            // Count a shared teardown once per enrolled port. Check the two
+            // registrations and the deferred loop together so dropping either
+            // one cannot be hidden by the other tap's cleanup.
+            var invalidations = code.components(separatedBy: "CFMachPortInvalidate(").count - 1
                 + (code.components(separatedBy: "PointerTapRunLoop.remove(").count - 1)
+            if code.contains("CFMachPortInvalidate(registration.port)") {
+                invalidations -= 1
+                let compact = code.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                if compact.contains("func install(_ port: CFMachPort) { let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) registrations.append((port, source))"),
+                   compact.contains("defer { for registration in registrations {"),
+                   compact.contains("CFMachPortInvalidate(registration.port) } if clearEventTapThread()"),
+                   compact.contains("guard let tap = CGEvent.tapCreate("),
+                   compact.contains("self.tap = tap } install(tap)"),
+                   compact.contains("let mouseTap = CGEvent.tapCreate("),
+                   compact.contains("if let mouseTap { install(mouseTap) }") {
+                    invalidations += 2
+                }
+            }
             if invalidations < taps {
                 tapOwnersWithoutInvalidate.append("\(file) (\(taps) taps, \(invalidations) invalidated)")
             }
@@ -1756,12 +1786,17 @@ enum RepositoryFeatureTests {
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
             .joined(separator: "\n")
         suite.expect(!samplerCode.isEmpty, "the disk sampler reads back for its shape check")
-        let bulkKeys = samplerCode.components(separatedBy: "let keys: Set<URLResourceKey>")
+        let bulkKeys = samplerCode.components(separatedBy: "let properties: Set<URLResourceKey>")
             .dropFirst().first?.components(separatedBy: "]").first ?? ""
         suite.expect(!bulkKeys.contains("volumeAvailableCapacityForImportantUsageKey")
-                && bulkKeys.contains("volumeIsReadOnlyKey"),
+                && bulkKeys.contains("volumeIsReadOnlyKey")
+                && samplerCode.contains("mountedVolumeURLs(includingResourceValuesForKeys: Array(properties)")
+                && samplerCode.contains("mount.resourceValues(forKeys: properties)"),
                "the bulk volume fetch asks nothing that only a writable volume can answer")
-        suite.expect(samplerCode.contains("guard !isReadOnly,"),
+        let compactSampler = samplerCode.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        suite.expect(compactSampler.contains("importantFree(for: mount, isReadOnly: resource.volumeIsReadOnly == true)")
+                && compactSampler.contains("guard !isReadOnly, let values = try? url.resourceValues( forKeys: [.volumeAvailableCapacityForImportantUsageKey])")
+                && samplerCode.components(separatedBy: "volumeAvailableCapacityForImportantUsageKey").count == 2,
                "purgeable space is read only where there is something to purge")
 
         // Only localized fields that reach String(format:) need matching

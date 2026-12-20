@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Deduplicate USB entries during discovery and stop at the first usable device class.
 // Modified by YQ Software Solutions on 2026-12-20: decode USB properties and select the strongest available device identity.
 
 import Foundation
@@ -21,27 +22,22 @@ struct ConnectedUSBDevice: Identifiable, Equatable, Hashable {
 /// internal sensors and root controllers are excluded).
 final class USBDeviceSampler {
     func sample() -> [ConnectedUSBDevice] {
-        var devices: [ConnectedUSBDevice] = []
-
-        func scan(className: String) {
-            guard let matching = IOServiceMatching(className) else { return }
-            var iterator: io_iterator_t = 0
-            guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else { return }
-            defer { IOObjectRelease(iterator) }
-
-            while case let entry = IOIteratorNext(iterator), entry != 0 {
+        for service in ["IOUSBHostDevice", kIOUSBDeviceClassName] {
+            guard let query = IOServiceMatching(service) else { continue }
+            var matches = io_iterator_t()
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, query, &matches) == KERN_SUCCESS else { continue }
+            defer { IOObjectRelease(matches) }
+            var devices: [ConnectedUSBDevice] = []
+            var identifiers = Set<String>()
+            while case let entry = IOIteratorNext(matches), entry != 0 {
                 defer { IOObjectRelease(entry) }
-                guard let device = parseDevice(entry) else { continue }
-                devices.append(device)
+                if let item = parseDevice(entry), identifiers.insert(item.id).inserted { devices.append(item) }
+            }
+            if !devices.isEmpty {
+                return devices.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             }
         }
-
-        scan(className: "IOUSBHostDevice")
-        if devices.isEmpty {
-            scan(className: kIOUSBDeviceClassName)
-        }
-
-        return Self.deduplicated(devices).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return []
     }
 
     static func deduplicated(_ devices: [ConnectedUSBDevice]) -> [ConnectedUSBDevice] {

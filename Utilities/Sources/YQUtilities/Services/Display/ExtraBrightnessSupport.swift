@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Overlay geometry decisions.
 
 import AppKit
 import CoreGraphics
@@ -237,6 +238,19 @@ enum ExtraBrightnessSupport {
     }
 
     // MARK: - Overlay geometry
+
+    enum GeometryChange: Equatable {
+        case unchanged
+        case replace
+        case resize([CGRect])
+    }
+
+    static func geometryChange(sameDisplay: Bool, existing: [CGRect], screen: CGRect) -> GeometryChange {
+        guard sameDisplay, !existing.isEmpty else { return .replace }
+        let required = overlayFrames(for: screen)
+        return required == existing ? .unchanged : .resize(required)
+    }
+
 
     /// The multiply overlay is two windows, the lower and upper half of the
     /// screen, never one over the whole display. AppKit tells the window

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: derive visibility and selection from the same cache policy.
 
 import Foundation
 
@@ -93,16 +94,24 @@ enum CleanerPolicy {
         "ms-playwright",
     ]
 
+    private enum CacheDisposition { case hidden, optional, selected }
+
+    private static func cacheDisposition(_ name: String, audioPluginIDs: Set<String>) -> CacheDisposition {
+        let key = name.lowercased()
+        if key.hasSuffix(".localized") || hiddenCachePrefixes.contains(where: { key.hasPrefix($0.lowercased()) }) {
+            return .hidden
+        }
+        let identifier = CleanerSupport.looksLikeBundleID(name)
+        if identifier && !audioPluginIDs.isEmpty && CleanerSupport.isOwned(candidate: name, byInstalled: audioPluginIDs) {
+            return .hidden
+        }
+        if sensitiveCachePrefixes.contains(where: { key.hasPrefix($0.lowercased()) }) { return .optional }
+        let selected = identifier ? !key.hasPrefix("com.apple.") : safePlainNameCaches.contains(key)
+        return selected ? .selected : .optional
+    }
+
     static func isExcludedCacheEntry(_ name: String, audioPluginIDs: Set<String> = []) -> Bool {
-        let lowered = name.lowercased()
-        // A localization name is not evidence of disposable data. Keep the
-        // leftover exclusion when the same entry is visited as caches or logs.
-        if lowered.hasSuffix(".localized") { return true }
-        if hiddenCachePrefixes.contains(where: { lowered.hasPrefix($0.lowercased()) }) { return true }
-        // A plugin can keep its activation in a cache named for its bundle.
-        // Other apps from the same vendor still have ordinary caches.
-        return !audioPluginIDs.isEmpty && CleanerSupport.looksLikeBundleID(name)
-            && CleanerSupport.isOwned(candidate: name, byInstalled: audioPluginIDs)
+        cacheDisposition(name, audioPluginIDs: audioPluginIDs) == .hidden
     }
 
     /// Plain named cache folders known to be pure downloads or build junk;
@@ -120,12 +129,6 @@ enum CleanerPolicy {
     /// checked unless they hold content worth keeping, and plain named
     /// folders only when they are known download or build caches.
     static func precheckCacheEntry(_ name: String, audioPluginIDs: Set<String> = []) -> Bool {
-        guard !isExcludedCacheEntry(name, audioPluginIDs: audioPluginIDs) else { return false }
-        let lowered = name.lowercased()
-        if sensitiveCachePrefixes.contains(where: { lowered.hasPrefix($0.lowercased()) }) { return false }
-        if CleanerSupport.looksLikeBundleID(name) {
-            return !lowered.hasPrefix("com.apple.")
-        }
-        return safePlainNameCaches.contains(lowered)
+        cacheDisposition(name, audioPluginIDs: audioPluginIDs) == .selected
     }
 }

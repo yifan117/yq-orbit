@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Merge legacy corrections with the shipped tier list within the model limit.
 // YQ modification 2026-12-20 — Validate rate tables and calculate charges by request category.
 
 import Foundation
@@ -219,20 +220,20 @@ struct AgentPriceList: Equatable {
     /// The newer of the list inside the app and the last one downloaded. On
     /// the same day the download wins, since it may carry a correction.
     static func newer(_ shipped: AgentPriceList?, _ downloaded: AgentPriceList?) -> AgentPriceList? {
-        guard var downloaded else { return shipped }
-        guard let shipped else { return downloaded }
-        guard downloaded.updated >= shipped.updated else { return shipped }
-        // A legacy cache can carry corrections from the same day but lack the
-        // new section. An explicitly empty section withdraws the tiered models.
-        if downloaded.tieredModelCount == nil, let count = shipped.tieredModelCount {
-            let tiered = shipped.codex.suffix(count)
-            let ids = Set(tiered.map(\.id))
-            let regular = downloaded.codex.filter { !ids.contains($0.id) }
-            guard regular.count + count <= maximumModels else { return downloaded }
-            downloaded.codex = regular + tiered
-            downloaded.tieredModelCount = count
-        }
-        return downloaded
+        guard var result = downloaded else { return shipped }
+        guard let shipped else { return result }
+        if shipped.updated > result.updated { return shipped }
+        // An explicit empty section withdraws the tier. Only fill an absent section.
+        guard result.tieredModelCount == nil, let count = shipped.tieredModelCount else { return result }
+        let tiers = shipped.codex.suffix(count)
+        let reserved = Set(tiers.lazy.map(\.id))
+        var combined = result.codex
+        combined.removeAll { reserved.contains($0.id) }
+        guard combined.count <= maximumModels - count else { return result }
+        combined.append(contentsOf: tiers)
+        result.codex = combined
+        result.tieredModelCount = count
+        return result
     }
 
     /// "2026-09-22", read as that day in UTC.

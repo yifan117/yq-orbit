@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate tap notices from gated replies and drain posted events in a batch.
 
 import CoreGraphics
 import Foundation
@@ -81,52 +82,38 @@ enum MainHandledTap {
         /// Answers one callback of the tap. Runs on the thread serving it.
         func receive(_ link: Link, proxy: CGEventTapProxy?, type: CGEventType,
                      event: CGEvent) -> Unmanaged<CGEvent>? {
-            guard !link.isRetired else { return Unmanaged.passUnretained(event) }
-
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                // Nothing waits for the answer to a notice, and the proxy is
-                // gone by the time the main thread reads it.
+            let original = Unmanaged.passUnretained(event)
+            guard !link.isRetired else { return original }
+            switch type {
+            case .tapDisabledByTimeout, .tapDisabledByUserInput:
+                // The proxy only lives for this callback.
                 schedule {
-                    guard !link.isRetired else { return }
-                    _ = link.callback(nil, type, event, link.userInfo)
+                    if !link.isRetired { _ = link.callback(nil, type, event, link.userInfo) }
                 }
-                return Unmanaged.passUnretained(event)
+                return original
+            default: break
             }
 
-            // What the system gets if the handler is still busy with the
-            // event when the wait ends: the handler may be changing it.
-            let untouched = event.copy()
-            let outcome = gate.run(
-                for: link,
-                discardingLate: { (late: Unmanaged<CGEvent>?) in
-                    // An event the handler made is owned by whoever receives
-                    // it, and nobody will.
-                    if let late, late.toOpaque() != Unmanaged.passUnretained(event).toOpaque() {
-                        late.release()
-                    }
-                },
-                { () -> Unmanaged<CGEvent>? in
-                    guard !link.isRetired else { return Unmanaged.passUnretained(event) }
-                    return link.callback(proxy, type, event, link.userInfo)
-                })
-            // What the handler asked to have posted ahead of its answer goes
-            // out here, on the thread the proxy belongs to. Nothing more is
-            // taken for this event once the wait above has ended.
-            let queued = postsLock.withLock { () -> [(event: CGEvent, proxy: CGEventTapProxy)] in
-                defer { posts.removeAll() }
-                return posts
+            let fallback = event.copy()
+            let outcome = gate.run(for: link, discardingLate: { (answer: Unmanaged<CGEvent>?) in
+                // A replacement arrives retained. An echo of the input is borrowed.
+                guard let answer, answer.toOpaque() != original.toOpaque() else { return }
+                answer.release()
+            }) { () -> Unmanaged<CGEvent>? in
+                if link.isRetired { return original }
+                return link.callback(proxy, type, event, link.userInfo)
             }
-            for post in queued {
-                postThroughProxy(post.event, post.proxy)
-            }
+
+            // Move the batch off the shared queue before calling through the
+            // tap proxy. This must finish on the serving thread before return.
+            var batch: [(event: CGEvent, proxy: CGEventTapProxy)] = []
+            postsLock.withLock { swap(&batch, &posts) }
+            for (queued, destination) in batch { postThroughProxy(queued, destination) }
+
             switch outcome {
-            case .completed(let verdict):
-                return verdict
-            case .skipped:
-                return Unmanaged.passUnretained(event)
-            case .overran:
-                guard let untouched else { return Unmanaged.passUnretained(event) }
-                return Unmanaged.passRetained(untouched)
+            case .completed(let answer): return answer
+            case .skipped: return original
+            case .overran: return fallback.map { Unmanaged.passRetained($0) } ?? original
             }
         }
 

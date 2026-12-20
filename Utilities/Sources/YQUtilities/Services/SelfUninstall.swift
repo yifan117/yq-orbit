@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate permission reset outcomes and full removal with helper recovery.
 
 import AppKit
 import ServiceManagement
@@ -20,56 +21,37 @@ enum SelfUninstall {
     /// on the main queue with whether the rule and permissions were removed.
     /// Used by "Clear all permissions".
     static func clearPermissions(completion: @escaping (Bool) -> Void) {
-        func stop(sleepRestored: Bool = false) {
+        // Keep failure before a reset distinct from a partial privacy reset.
+        // The latter needs fresh permissions before Awake resumes.
+        func finish(sleepRestored: Bool, reset: Bool? = nil) {
             DispatchQueue.main.async {
+                if reset != nil { Permissions.shared.refresh() }
                 if sleepRestored { KeepAwakeManager.shared.resumeAfterSystemTeardown() }
-                Permissions.shared.refresh()
+                if reset == nil { Permissions.shared.refresh() }
                 FinderNewFileService.endSystemTeardown()
-                FeatureRuntime.shared.sync(AppFeature.allCases)
+                if reset != true { FeatureRuntime.shared.sync(AppFeature.allCases) }
                 BrightnessService.shared.resumeInputTaps()
-                completion(false)
+                completion(reset == true)
             }
         }
-        // Stop every input interceptor FIRST (on the main thread), then revoke.
-        // Revoking Accessibility while a tap is live makes the tap callback hang
-        // on an AX call and freezes the whole machine's input — see the note on
-        // `suspendInputInterceptors`.
-        DispatchQueue.main.async {
-            // Mouse acceleration keeps its recovery journal and guard here.
-            // Only a full uninstall deletes that journal, so only it must wait
-            // for a disconnected device to be restored.
-            _ = suspendInputInterceptors()
-            DispatchQueue.global(qos: .userInitiated).async {
-                FinderNewFileService.waitForPendingIO()
-                // Finder's user election is independent of TCC and the
-                // system helpers. Clear it even when a later recovery step
-                // fails, and before revoking the host's privacy grants.
-                let finderReset = FinderNewFileService.clearExtensionPermission()
-                guard restoreSleepBeforeRemoval() else { stop(); return }
-                guard detachFromSystem() else {
-                    stop(sleepRestored: true)
-                    return
-                }
-                removeSudoersRuleIfPresent { ruleRemoved in    // may show one admin prompt
-                    let tccReset = resetTCC()
-                    let reset = finderReset && tccReset
-                    DispatchQueue.main.async {
-                        // The published permissions still say granted. Read the
-                        // reset state now, or a grant made before the next poll
-                        // looks unchanged and the suspended taps never resume.
-                        Permissions.shared.refresh()
-                        // Sleep was restored directly, so the closed-lid session
-                        // state is stale whether or not the reset finished.
-                        KeepAwakeManager.shared.resumeAfterSystemTeardown()
-                        FinderNewFileService.endSystemTeardown()
-                        if !ruleRemoved || !reset {
-                            FeatureRuntime.shared.sync(AppFeature.allCases)
-                        }
-                        BrightnessService.shared.resumeInputTaps()
-                        completion(ruleRemoved && reset)
-                    }
-                }
+
+        func revoke() {
+            FinderNewFileService.waitForPendingIO()
+            let finder = FinderNewFileService.clearExtensionPermission()
+            guard restoreSleepBeforeRemoval() else { return finish(sleepRestored: false) }
+            guard detachFromSystem() else { return finish(sleepRestored: true) }
+            removeSudoersRuleIfPresent { removed in
+                // Revocation still runs when the optional rule could not be removed.
+                let privacy = resetTCC()
+                finish(sleepRestored: true, reset: removed && finder && privacy)
             }
+        }
+
+        DispatchQueue.main.async {
+            // Stop Accessibility clients before revocation. The recovery
+            // journal for a disconnected mouse survives a permission reset.
+            _ = suspendInputInterceptors()
+            DispatchQueue.global(qos: .userInitiated).async { revoke() }
         }
     }
 
@@ -89,54 +71,37 @@ enum SelfUninstall {
                 onFailure(body)
             }
         }
-        DispatchQueue.main.async {
-            guard suspendInputInterceptors() else {
-                stop(L10n.shared.s.advancedUninstallFailedBody)
-                return
+        func finishRemoval(_ ruleRemoved: Bool) {
+            guard ruleRemoved else {
+                return stop(L10n.shared.s.advancedClearFailed, sleepRestored: true)
             }
+            let registered = FanControlService.hasRegisteredHelperForRemoval
+            guard detachFanControl() else {
+                return stop(L10n.shared.s.advancedUninstallFailedBody, sleepRestored: true)
+            }
+
+            // Both resets must run. A partial reset leaves the app installed.
+            let finder = FinderNewFileService.clearExtensionPermission()
+            let privacy = resetTCC()
+            if !finder || !privacy {
+                let ready = !registered || FanControlService.restoreRegistrationAfterFailedRemoval()
+                let warning = ready ? "" : "\n" + FeatureStrings.fanControl(L10n.shared.language).helperUnavailable
+                return stop(L10n.shared.s.advancedClearFailed + warning, sleepRestored: true)
+            }
+            detachLoginItem()
+            removePreferences()
+            DispatchQueue.main.async { trashOwnBundleAndQuit() }
+        }
+
+        DispatchQueue.main.async {
+            guard suspendInputInterceptors() else { return stop(L10n.shared.s.advancedUninstallFailedBody) }
             DispatchQueue.global(qos: .userInitiated).async {
                 FinderNewFileService.waitForPendingIO()
-                // Sleep may still be restored through the rule, and a refused
-                // rule removal must stop before anything else is removed. The
-                // Space arrangement marker goes with the preferences, so that
-                // setting is put back first too.
+                // Restore both settings before releasing recovery authority.
                 guard SpacesOrderHold.restoreForRemoval(), restoreSleepBeforeRemoval() else {
-                    stop(L10n.shared.s.advancedUninstallFailedBody)
-                    return
+                    return stop(L10n.shared.s.advancedUninstallFailedBody)
                 }
-                removeSudoersRuleIfPresent { ruleRemoved in
-                    guard ruleRemoved else {
-                        stop(L10n.shared.s.advancedClearFailed, sleepRestored: true)
-                        return
-                    }
-                    // The helper must be safely removed before permissions go;
-                    // a failure here keeps the app's existing grants intact.
-                    let fanHelperWasRegistered = FanControlService.hasRegisteredHelperForRemoval
-                    guard detachFanControl() else {
-                        stop(L10n.shared.s.advancedUninstallFailedBody, sleepRestored: true)
-                        return
-                    }
-                    let finderReset = FinderNewFileService.clearExtensionPermission()
-                    let tccReset = resetTCC()
-                    guard finderReset && tccReset else {
-                        // The app stays installed, so restore a helper that was
-                        // registered before the attempted uninstall.
-                        let fanReady = !fanHelperWasRegistered
-                            || FanControlService.restoreRegistrationAfterFailedRemoval()
-                        if fanReady {
-                            stop(L10n.shared.s.advancedClearFailed, sleepRestored: true)
-                        } else {
-                            let warning = FeatureStrings.fanControl(L10n.shared.language).helperUnavailable
-                            stop("\(L10n.shared.s.advancedClearFailed)\n\(warning)", sleepRestored: true)
-                        }
-                        return
-                    }
-                    // Do not clear the launch choice while a failed reset
-                    // could still leave this app installed.
-                    detachLoginItem()
-                    removePreferences()
-                    DispatchQueue.main.async { trashOwnBundleAndQuit() }
-                }
+                removeSudoersRuleIfPresent(then: finishRemoval)
             }
         }
     }

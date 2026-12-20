@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions on 2026-12-20. Use a single cache insertion for branded and process icons.
 
 import AppKit
 import Darwin
@@ -86,15 +87,15 @@ enum ResponsibleProcess {
         let key = "\(pid)@\(Int(pointSize))" as NSString
         let cost = ImageThumbnailer.estimatedBitmapCost(pointSize: pointSize)
         if let cached = iconCache.object(forKey: key) { return cached }
-        if isCurrentApp(pid: pid), let image = currentAppIcon(pointSize: pointSize) {
-            iconCache.setObject(image, forKey: key, cost: cost)
-            return image
+        func loadIcon() -> NSImage {
+            if isCurrentApp(pid: pid), let brand = currentAppIcon(pointSize: pointSize) { return brand }
+            let fullSize = NSRunningApplication(processIdentifier: pid)?.icon
+                ?? NSWorkspace.shared.icon(for: .unixExecutable)
+            return ImageThumbnailer.thumbnail(for: fullSize, pointSize: pointSize) ?? fullSize
         }
-        let source = NSRunningApplication(processIdentifier: pid)?.icon
-            ?? NSWorkspace.shared.icon(for: .unixExecutable)
-        let image = ImageThumbnailer.thumbnail(for: source, pointSize: pointSize) ?? source
-        iconCache.setObject(image, forKey: key, cost: cost)
-        return image
+        let result = loadIcon()
+        iconCache.setObject(result, forKey: key, cost: cost)
+        return result
     }
 
     static func clearIconCache() {

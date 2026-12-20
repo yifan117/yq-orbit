@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Share profile metadata checks and keep cancellation separate from account decoding.
 
 import Darwin
 import Foundation
@@ -35,22 +36,25 @@ struct CodexAccountProfile: Codable, Equatable, Identifiable {
         guard directory.hasPrefix("/") else { return nil }
         let manager = FileManager.default
         let url = URL(fileURLWithPath: directory, isDirectory: true).resolvingSymlinksInPath()
-        guard url.path != "/", url != manager.homeDirectoryForCurrentUser.resolvingSymlinksInPath(),
-              let root = try? manager.attributesOfItem(atPath: url.path),
-              root[.type] as? FileAttributeType == .typeDirectory,
-              (root[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-              let mode = root[.posixPermissions] as? NSNumber, mode.intValue & 0o022 == 0 else { return nil }
-        let auth = url.appendingPathComponent("auth.json")
-        if let metadata = try? manager.attributesOfItem(atPath: auth.path) {
-            // A symbolic or hard link would make two homes one account.
-            guard metadata[.type] as? FileAttributeType == .typeRegular,
-                  (metadata[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-                  let permissions = metadata[.posixPermissions] as? NSNumber, permissions.intValue & 0o077 == 0,
-                  (metadata[.referenceCount] as? NSNumber)?.intValue == 1 else { return nil }
-            return url
+        func accepts(_ attributes: [FileAttributeKey: Any], type: FileAttributeType, forbidden: Int) -> Bool {
+            guard attributes[.type] as? FileAttributeType == type,
+                  let owner = attributes[.ownerAccountID] as? NSNumber, owner.uint32Value == getuid(),
+                  let mode = attributes[.posixPermissions] as? NSNumber else { return false }
+            return mode.intValue & forbidden == 0
         }
-        guard let config = try? manager.attributesOfItem(atPath: url.appendingPathComponent("config.toml").path),
-              config[.type] as? FileAttributeType == .typeRegular else { return nil }
+        func metadata(_ file: String) -> [FileAttributeKey: Any]? {
+            try? manager.attributesOfItem(atPath: url.appendingPathComponent(file).path)
+        }
+        guard url.path != "/", url != manager.homeDirectoryForCurrentUser.resolvingSymlinksInPath(),
+              let folder = try? manager.attributesOfItem(atPath: url.path),
+              accepts(folder, type: .typeDirectory, forbidden: 0o022) else { return nil }
+        if let signIn = metadata("auth.json") {
+            // Never fall back to the config when the sign-in file is linked or exposed.
+            guard accepts(signIn, type: .typeRegular, forbidden: 0o077),
+                  (signIn[.referenceCount] as? NSNumber)?.intValue == 1 else { return nil }
+        } else {
+            guard metadata("config.toml")?[.type] as? FileAttributeType == .typeRegular else { return nil }
+        }
         return url
     }
 
@@ -145,17 +149,24 @@ enum CodexAccountUsageReader {
                   timeout: timeout, cancellation: cancellation)
         else { return .failure(cancellation.isCancelled ? .cancelled : .unavailable) }
         defer { conversation.end() }
-        let reading = conversation.start()
-            .flatMap { _ in conversation.ask("account/read", ["refreshToken": false]) }
-            .mapError(failure)
-            .flatMap { account -> Result<CodexAccountReading, CodexAccountUsageError> in
-                if AgentCodexServer.signInFailure(account) != nil { return .failure(.needsSignIn) }
-                return conversation.ask("account/rateLimits/read").mapError(failure).flatMap { result in
-                    guard let limits = AgentCodexServer.limits(result, observed: Date()) else { return .failure(.unavailable) }
-                    return .success(CodexAccountReading(limits: limits, plan: plan(account)))
-                }
-            }
+        let reading = query(conversation)
         return cancellation.isCancelled ? .failure(.cancelled) : reading
+    }
+
+    private static func query(_ conversation: AgentCodexConversation) -> Result<CodexAccountReading, CodexAccountUsageError> {
+        if case .failure(let reason) = conversation.start() { return .failure(failure(reason)) }
+        let account: [String: Any]
+        switch conversation.ask("account/read", ["refreshToken": false]) {
+        case .failure(let reason): return .failure(failure(reason))
+        case .success(let info): account = info
+        }
+        guard AgentCodexServer.signInFailure(account) == nil else { return .failure(.needsSignIn) }
+        switch conversation.ask("account/rateLimits/read") {
+        case .failure(let reason): return .failure(failure(reason))
+        case .success(let snapshot):
+            guard let limits = AgentCodexServer.limits(snapshot, observed: Date()) else { return .failure(.unavailable) }
+            return .success(CodexAccountReading(limits: limits, plan: plan(account)))
+        }
     }
 
     private static func failure(_ failure: AgentCodexServer.Failure) -> CodexAccountUsageError {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Classify file systems with a label table and ordered FAT variants.
 // Modified by YQ Software Solutions on 2026-12-20: compute physical usage and validate NVMe counts before conversion.
 
 import Foundation
@@ -117,29 +118,20 @@ enum DiskSupport {
     /// token (statfs f_fstypename / diskutil FilesystemType); `name` is the
     /// verbose diskutil FilesystemName, used only to tell FAT widths apart.
     static func fileSystemLabel(type: String?, name: String? = nil) -> String? {
-        guard let type = type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !type.isEmpty else { return nil }
-        switch type {
-        case "apfs": return "APFS"
-        case "hfs": return "HFS+"
-        case "exfat": return "exFAT"
-        case "ntfs": return "NTFS"
-        case "msdos":
-            if let name {
-                if name.contains("32") { return "FAT32" }
-                if name.contains("16") { return "FAT16" }
-                if name.contains("12") { return "FAT12" }
-            }
-            return "FAT"
-        case "cd9660": return "ISO 9660"
-        default:
-            // Unknown formats only earn a tag when the token already reads
-            // like an acronym; anything longer is driver noise, not a format.
-            guard (2...6).contains(type.count),
-                  type.allSatisfy({ $0.isLetter || $0.isNumber }),
-                  type.contains(where: \.isLetter) else { return nil }
-            return type.uppercased()
+        guard let token = type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
+        if token == "msdos" {
+            let variants = ["32", "16", "12"]
+            return "FAT" + (variants.first { name?.contains($0) == true } ?? "")
         }
+        let labels = ["apfs": "APFS", "hfs": "HFS+", "exfat": "exFAT", "ntfs": "NTFS", "cd9660": "ISO 9660"]
+        if let label = labels[token] { return label }
+        guard (2...6).contains(token.count) else { return nil }
+        var acronym = false
+        for character in token {
+            if character.isLetter { acronym = true }
+            else if !character.isNumber { return nil }
+        }
+        return acronym ? token.uppercased() : nil
     }
 
     static func nvmeBytes(low: UInt64?, high: UInt64?) -> UInt64? {

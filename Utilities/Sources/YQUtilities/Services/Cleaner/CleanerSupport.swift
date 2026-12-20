@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: stream identifier validation and decode cleanup metadata.
 
 import Foundation
 
@@ -16,11 +17,9 @@ final class CleanupPresentations {
     }
 
     func update(_ id: UUID, visible: Bool, dismissSuccess: () -> Void) {
-        if visible {
-            if viewers.insert(id).inserted && viewers.count == 1 { dismissSuccess() }
-        } else if viewers.remove(id) != nil && viewers.isEmpty {
-            dismissSuccess()
-        }
+        let wasVisible = hasViewers
+        if visible { viewers.insert(id) } else { viewers.remove(id) }
+        if wasVisible != hasViewers { dismissSuccess() }
     }
 }
 
@@ -96,17 +95,20 @@ enum CleanerSupport {
     /// identifier characters). Anything else, including a plain vendor folder,
     /// is never matched by name because it is too easy to hit living app data.
     static func looksLikeBundleID(_ name: String) -> Bool {
-        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count >= 2 else { return false }
-        for part in parts {
-            guard !part.isEmpty else { return false }
-            for scalar in part.unicodeScalars {
-                let ok = (scalar >= "a" && scalar <= "z") || (scalar >= "A" && scalar <= "Z")
-                    || (scalar >= "0" && scalar <= "9") || scalar == "-" || scalar == "_"
-                guard ok else { return false }
+        var hasSeparator = false
+        var hasContent = false
+        for byte in name.utf8 {
+            switch byte {
+            case 46: // dot
+                guard hasContent else { return false }
+                hasSeparator = true
+                hasContent = false
+            case 48...57, 65...90, 97...122, 45, 95: // ASCII letters, digits, hyphen, underscore
+                hasContent = true
+            default: return false
             }
         }
-        return true
+        return hasContent && hasSeparator
     }
 
     /// Apple team identifiers are ten uppercase letters and digits. Used to
@@ -120,26 +122,23 @@ enum CleanerSupport {
         }
     }
 
+    private static let payloadExtensions: Set<String> = [
+        "plist", "log", "savedstate", "binarycookies", "prefpane", "qlgenerator", "mdimporter", "service",
+        "appex", "plugin", "webplugin", "saver", "colorpicker", "wdgt", "app", "framework", "component",
+        "vst", "vst3", "clap", "dpm", "aaxplugin", "dictionary", "safariextz", "mailbundle",
+    ]
+
     /// Extracts the owning bundle identifier from a Library entry name:
     /// strips the well known wrappers (group. prefix, a leading team ID)
     /// and payload suffixes (.plist, .savedState, .binarycookies, preference
     /// panes, plugins, a trailing ByHost UUID) and validates the shape.
     /// Returns nil when the name does not clearly belong to one bundle.
     static func bundleIDCandidate(fromEntryName rawName: String) -> String? {
+        // Remove only the final payload type. A preceding "Service" or "app" can be part of the ID.
         var name = rawName
-        // An entry has one extension. Removing every match in turn also took
-        // an identifier's last component when it is spelled like one, so
-        // com.vendor.Service.plist was credited to com.vendor.
-        // A log file is a payload too: kept, its extension made a plain name
-        // such as MCXTools.log pass for a two component identifier.
-        let lowered = name.lowercased()
-        if let suffix = [".plist", ".log", ".savedState", ".binarycookies", ".prefPane",
-                         ".qlgenerator", ".mdimporter", ".service", ".appex",
-                         ".plugin", ".webplugin", ".saver", ".colorPicker",
-                         ".wdgt", ".app", ".framework", ".component", ".vst",
-                         ".vst3", ".clap", ".dpm", ".aaxplugin", ".dictionary",
-                         ".safariextz", ".mailbundle"].first(where: { lowered.hasSuffix($0.lowercased()) }) {
-            name.removeLast(suffix.count)
+        if let dot = rawName.lastIndex(of: ".") {
+            let suffix = rawName[rawName.index(after: dot)...].lowercased()
+            if payloadExtensions.contains(suffix) { name = String(rawName[..<dot]) }
         }
         name = strippingTrailingUUIDComponent(name)
         for prefix in ["group.", "systemgroup."] where name.hasPrefix(prefix) {
@@ -192,32 +191,12 @@ enum CleanerSupport {
 
     /// Whether the name carries a dashed UUID (8-4-4-4-12 hex groups).
     static func containsUUIDComponent(_ name: String) -> Bool {
-        let lengths = [8, 4, 4, 4, 12]
-        let scalars = Array(name.unicodeScalars)
-        var index = 0
-        while index < scalars.count {
-            var cursor = index
-            var matched = true
-            for (group, length) in lengths.enumerated() {
-                for _ in 0..<length {
-                    guard cursor < scalars.count, isHexDigit(scalars[cursor]) else { matched = false; break }
-                    cursor += 1
-                }
-                guard matched else { break }
-                if group < lengths.count - 1 {
-                    guard cursor < scalars.count, scalars[cursor] == "-" else { matched = false; break }
-                    cursor += 1
-                }
-            }
-            if matched { return true }
-            index += 1
-        }
-        return false
+        let range = NSRange(location: 0, length: name.utf16.count)
+        return uuidPattern?.firstMatch(in: name, range: range) != nil
     }
 
-    private static func isHexDigit(_ scalar: Unicode.Scalar) -> Bool {
-        (scalar >= "0" && scalar <= "9") || (scalar >= "a" && scalar <= "f") || (scalar >= "A" && scalar <= "F")
-    }
+    private static let uuidPattern = try? NSRegularExpression(
+        pattern: #"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"#)
 
     /// Namespaces whose second component names a code hosting site, where
     /// unrelated developers share the prefix; two matching components mean
@@ -250,12 +229,10 @@ enum CleanerSupport {
     /// com.maker.App keeps com.maker.App.helper (embedded helpers register
     /// no app of their own) and com.maker keeps com.maker.App.
     static func isOwned(candidate: String, byInstalled installed: Set<String>) -> Bool {
-        let lowered = candidate.lowercased()
-        if installed.contains(lowered) { return true }
-        for id in installed {
-            if lowered.hasPrefix(id + ".") || id.hasPrefix(lowered + ".") { return true }
-        }
-        return false
+        let key = candidate.lowercased()
+        if installed.contains(key) { return true }
+        let prefix = key + "."
+        return installed.contains { $0.hasPrefix(prefix) || key.hasPrefix($0 + ".") }
     }
 
     /// Vendors sometimes use their domain as the support directory name.
@@ -276,21 +253,9 @@ enum CleanerSupport {
     /// this app cannot see from its own folder; it says nothing about an app
     /// being gone, so only absolute paths count.
     static func executablePaths(inLaunchPlist plist: [String: Any]) -> [String] {
-        var paths: [String] = []
-        if let program = plist["Program"] as? String, program.hasPrefix("/") {
-            paths.append(program)
-        }
-        if let arguments = plist["ProgramArguments"] as? [Any],
-           let first = arguments.first as? String, first.hasPrefix("/") {
-            paths.append(first)
-        }
-        // BundleProgram is relative to the bundle the plist ships in; when it
-        // reaches the launchd folders it travels with an absolute sibling, so
-        // a bare relative path cannot be resolved and is ignored here.
-        if let bundleProgram = plist["BundleProgram"] as? String, bundleProgram.hasPrefix("/") {
-            paths.append(bundleProgram)
-        }
-        return paths
+        let argument = (plist["ProgramArguments"] as? [Any])?.first
+        let candidates: [Any?] = [plist["Program"], argument, plist["BundleProgram"]]
+        return candidates.compactMap { $0 as? String }.filter { $0.hasPrefix("/") }
     }
 
     /// Whether an orphaned launchd plist may be offered for cleaning at all.
@@ -339,14 +304,13 @@ enum CleanerSupport {
 
     static func lastUsedDate(fromAttribute data: Data) -> Date? {
         guard data.count >= 16 else { return nil }
-        var seconds: Int64 = 0
-        var nanoseconds: Int64 = 0
-        for index in 0..<8 {
-            seconds |= Int64(data[data.startIndex + index]) << (8 * index)
-            nanoseconds |= Int64(data[data.startIndex + 8 + index]) << (8 * index)
+        func signedWord(_ bytes: Data.SubSequence) -> Int64 {
+            bytes.reversed().reduce(Int64.zero) { ($0 << 8) | Int64($1) }
         }
+        let seconds = signedWord(data.prefix(8))
         guard seconds > 0 else { return nil }
-        return Date(timeIntervalSince1970: TimeInterval(seconds) + TimeInterval(nanoseconds) / 1e9)
+        let nanos = signedWord(data.dropFirst(8).prefix(8))
+        return Date(timeIntervalSince1970: Double(seconds) + Double(nanos) / 1e9)
     }
 
     /// The clock time macOS ends a capture name with, its hour, and whatever
@@ -426,22 +390,24 @@ enum CleanerSupport {
 
         let base = strippingCaptureCopyIndex((name as NSString).deletingPathExtension)
         guard let captureTimePattern else { return true }
-        let range = NSRange(base.startIndex..<base.endIndex, in: base)
-        guard let match = captureTimePattern.firstMatch(in: base, range: range),
-              NSMaxRange(match.range) == range.length,
-              let hourRange = Range(match.range(at: 1), in: base),
-              let hour = Int(base[hourRange]),
-              let trailing = Range(match.range(at: 2), in: base) else { return false }
-        return isCaptureDayPeriod(String(base[trailing]), hour: hour)
+        guard let match = terminalMatch(captureTimePattern, in: base),
+              let hours = Range(match.range(at: 1), in: base), let hour = Int(base[hours]),
+              let period = Range(match.range(at: 2), in: base) else { return false }
+        return isCaptureDayPeriod(String(base[period]), hour: hour)
+    }
+
+    private static func terminalMatch(_ pattern: NSRegularExpression, in name: String) -> NSTextCheckingResult? {
+        let range = NSRange(location: 0, length: name.utf16.count)
+        guard let result = pattern.firstMatch(in: name, range: range),
+              NSMaxRange(result.range) == range.length else { return nil }
+        return result
     }
 
     static func strippingCaptureCopyIndex(_ name: String) -> String {
-        guard let captureCopyIndexPattern else { return name }
-        let range = NSRange(name.startIndex..<name.endIndex, in: name)
-        guard let match = captureCopyIndexPattern.firstMatch(in: name, range: range),
-              NSMaxRange(match.range) == range.length,
+        guard let pattern = captureCopyIndexPattern,
+              let match = terminalMatch(pattern, in: name),
               let suffix = Range(match.range, in: name) else { return name }
-        return String(name[name.startIndex..<suffix.lowerBound])
+        return String(name[..<suffix.lowerBound])
     }
 
     /// A capture is forgotten when nothing happened to it for `days`: not

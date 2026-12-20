@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Snapshot battery inputs under lock and reserve one Bluetooth refresh per interval.
 
 import Foundation
 import CoreBluetooth
@@ -80,49 +81,44 @@ final class PeripheralBatterySampler {
     }
 
     func sample(now: TimeInterval) -> PeripheralBatterySample {
-        lock.lock()
-        guard enabled else { lock.unlock(); return PeripheralBatterySample() }
-        let sampleGeneration = generation
-        lock.unlock()
+        guard let token = lock.withLock({ enabled ? generation : nil }) else { return PeripheralBatterySample() }
         startBluetoothRefreshIfNeeded(now: now)
-
-        lock.lock()
-        guard enabled, generation == sampleGeneration else { lock.unlock(); return PeripheralBatterySample() }
-        if now - cachedAt < fastCacheInterval {
-            let result = cached
-            lock.unlock()
-            return result
+        enum Input {
+            case ready(PeripheralBatterySample)
+            case combine([PeripheralBatteryDevice], TimeInterval)
         }
-        let bluetoothDevices = cachedBluetoothDevices
-        let bluetoothTime = bluetoothObservedAt
-        lock.unlock()
-
-        let fastDevices = readFast()
-        let devices = Self.uniqueDevices(from: fastDevices + bluetoothDevices)
-        var observedAt = Dictionary(fastDevices.map { ($0.id, now) }, uniquingKeysWith: { max($0, $1) })
-        for device in bluetoothDevices { observedAt[device.id] = bluetoothTime }
-        let result = PeripheralBatterySample(devices: devices, observedAt: observedAt)
-
-        lock.lock()
-        defer { lock.unlock() }
-        guard enabled, generation == sampleGeneration else { return PeripheralBatterySample() }
-        cached = result
-        cachedAt = now
-        return result
+        let input: Input = lock.withLock {
+            guard enabled, token == generation else { return .ready(PeripheralBatterySample()) }
+            if now - cachedAt < fastCacheInterval { return .ready(cached) }
+            return .combine(cachedBluetoothDevices, bluetoothObservedAt)
+        }
+        switch input {
+        case .ready(let sample): return sample
+        case .combine(let wireless, let timestamp):
+            let local = readFast()
+            var times = [String: TimeInterval]()
+            for device in local { times[device.id] = now }
+            for device in wireless { times[device.id] = timestamp }
+            let sample = PeripheralBatterySample(devices: Self.uniqueDevices(from: local + wireless), observedAt: times)
+            return lock.withLock {
+                guard enabled, token == generation else { return PeripheralBatterySample() }
+                cachedAt = now
+                cached = sample
+                return sample
+            }
+        }
     }
 
     private func startBluetoothRefreshIfNeeded(now: TimeInterval) {
-        lock.lock()
-        guard enabled, PeripheralBatteryRefreshPolicy.shouldStartBluetoothRefresh(
-            now: now, lastStartedAt: bluetoothStartedAt, lastFinishedAt: bluetoothFinishedAt,
-            isRunning: request != nil, interval: bluetoothCacheInterval) else {
-            lock.unlock()
-            return
+        let reservation: BoundedProcessCancellation? = lock.withLock {
+            guard enabled, PeripheralBatteryRefreshPolicy.shouldStartBluetoothRefresh(
+                now: now, lastStartedAt: bluetoothStartedAt, lastFinishedAt: bluetoothFinishedAt,
+                isRunning: request != nil, interval: bluetoothCacheInterval) else { return nil }
+            bluetoothStartedAt = now
+            request = BoundedProcessCancellation()
+            return request
         }
-        let request = BoundedProcessCancellation()
-        self.request = request
-        bluetoothStartedAt = now
-        lock.unlock()
+        guard let request = reservation else { return }
 
         bluetoothQueue.async { [weak self] in
             guard let self, !request.isCancelled else { return }
@@ -147,15 +143,15 @@ final class PeripheralBatterySampler {
 
     private func finishBluetoothRefresh(with devices: [PeripheralBatteryDevice],
                                         request: BoundedProcessCancellation, observedAt: TimeInterval) {
-        lock.lock()
-        guard enabled, self.request === request, !request.isCancelled else { lock.unlock(); return }
-        cachedBluetoothDevices = devices
-        bluetoothObservedAt = observedAt
-        bluetoothFinishedAt = currentTime()
-        self.request = nil
-        cachedAt = -.greatestFiniteMagnitude
-        let onRefresh = onBluetoothRefresh
-        lock.unlock()
+        let onRefresh: (() -> Void)? = lock.withLock {
+            guard enabled, self.request === request, !request.isCancelled else { return nil }
+            self.request = nil
+            cachedAt = -.greatestFiniteMagnitude
+            cachedBluetoothDevices = devices
+            bluetoothObservedAt = observedAt
+            bluetoothFinishedAt = currentTime()
+            return onBluetoothRefresh
+        }
         onRefresh?()
     }
 
@@ -247,19 +243,11 @@ final class PeripheralBatterySampler {
     }
 
     private static func uniqueDevices(from devices: [PeripheralBatteryDevice]) -> [PeripheralBatteryDevice] {
-        var byID: [String: PeripheralBatteryDevice] = [:]
-        for device in devices {
-            byID[device.id] = device
+        let latest = Dictionary(devices.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        var seen: [PeripheralBatteryKind: Set<String>] = [:]
+        return PeripheralBatterySupport.sorted(Array(latest.values)).filter { device in
+            seen[device.kind, default: []].insert(device.name.lowercased()).inserted
         }
-
-        var seenNames = Set<String>()
-        var result: [PeripheralBatteryDevice] = []
-        for device in PeripheralBatterySupport.sorted(Array(byID.values)) {
-            let key = "\(device.name.lowercased())|\(device.kind.rawValue)"
-            guard seenNames.insert(key).inserted else { continue }
-            result.append(device)
-        }
-        return result
     }
 }
 

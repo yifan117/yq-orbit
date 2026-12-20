@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Separate log validation from bounded streaming and batch turn expiry.
 // YQ modification 2026-12-20 — Reconcile streamed readings and isolate log and turn transitions.
 
 import CoreServices
@@ -398,12 +399,14 @@ final class AgentUsageStore {
     /// It waits aside for a while, since work can resume after an approval
     /// or a long command.
     func closeIdleTurns(now: Date, after idle: TimeInterval) {
-        for (file, turn) in turns where now.timeIntervalSince(turn.lastActivity) >= idle {
-            turns[file] = nil
-            waiting[file] = turn
+        let idleFiles = turns.compactMap { file, session in
+            now.timeIntervalSince(session.lastActivity) >= idle ? file : nil
         }
-        waiting = waiting.filter { now.timeIntervalSince($0.value.lastActivity) < Self.resumeWindow(for: $0.value.provider) }
-        replies = replies.filter { turns[$0.key] != nil || waiting[$0.key] != nil }
+        for file in idleFiles { waiting[file] = turns.removeValue(forKey: file) }
+        waiting = waiting.filter { _, session in
+            now.timeIntervalSince(session.lastActivity) < Self.resumeWindow(for: session.provider)
+        }
+        replies = replies.filter { file, _ in turns[file] != nil || waiting[file] != nil }
     }
 
     /// A turn whose last step ended expecting more, with nothing after it
@@ -412,13 +415,16 @@ final class AgentUsageStore {
     /// True when one was showing.
     @discardableResult
     func closeSettledTurns(now: Date) -> Bool {
-        var removed = false
-        for (file, date) in settled where now.timeIntervalSince(date) >= AgentLogParser.openCodeSettle {
-            settled[file] = nil
-            waiting[file] = nil
-            if turns.removeValue(forKey: file) != nil { removed = true }
+        let expired = settled.compactMap { key, stamp in
+            now.timeIntervalSince(stamp) >= AgentLogParser.openCodeSettle ? key : nil
         }
-        return removed
+        let count = turns.count
+        for key in expired {
+            turns.removeValue(forKey: key)
+            waiting.removeValue(forKey: key)
+            settled.removeValue(forKey: key)
+        }
+        return turns.count != count
     }
 
     /// A Claude session quit or killed in the middle of a turn, as when its
@@ -571,19 +577,19 @@ final class AgentUsageStore {
     @discardableResult
     func forgetUsage(files: Set<String>) -> Bool {
         guard !files.isEmpty else { return false }
-        var emptied = false
-        var replaced = false
-        for position in sources.indices where sources[position].contains(where: files.contains) {
-            sources[position].removeAll(where: files.contains)
-            if cursorCopies[position] != nil {
-                cursorCopies[position] = cursorCopies[position]?.filter { !files.contains($0.key) }
-                if selectCursorCopy(at: position) { replaced = true }
-                if sources[position].count < 2 { cursorCopies[position] = nil }
-            }
-            emptied = emptied || sources[position].isEmpty
+        var compact = false
+        var updated = false
+        for slot in sources.indices where sources[slot].contains(where: files.contains) {
+            sources[slot].removeAll(where: files.contains)
+            if sources[slot].isEmpty { compact = true }
+            guard var copies = cursorCopies[slot] else { continue }
+            for path in copies.keys where files.contains(path) { copies.removeValue(forKey: path) }
+            cursorCopies[slot] = copies
+            if selectCursorCopy(at: slot) { updated = true }
+            if sources[slot].count < 2 { cursorCopies.removeValue(forKey: slot) }
         }
-        if emptied { keepRecords { !sources[$0].isEmpty } }
-        return emptied || replaced
+        if compact { keepRecords { !sources[$0].isEmpty } }
+        return compact || updated
     }
 
     /// The logs holding a response that one of `files` also holds.
@@ -673,20 +679,21 @@ struct AgentLogRoot: Equatable {
 
     /// Discovery and live file events admit the same provider-specific logs.
     func accepts(_ path: String) -> Bool {
-        let prefix = url.path + "/"
-        guard path.hasPrefix(prefix) else { return false }
+        let root = url.path + "/"
+        guard path.hasPrefix(root) else { return false }
         if provider == .opencode { return path == url.appending(path: AgentOpenCodeReader.database).path }
         guard path.hasSuffix(".jsonl") else { return false }
-        let parts = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false)
-        if provider == .copilot {
-            return parts.count == 2 && !parts[0].isEmpty && !parts[0].hasPrefix(".") && parts[1] == "events.jsonl"
-        }
-        if provider == .cursor {
-            guard (3...4).contains(parts.count), !parts[0].isEmpty, !parts[0].hasPrefix("."),
-                  parts[1] == "agent-transcripts", !parts[2].isEmpty, !parts[2].hasPrefix(".") else { return false }
+        guard provider == .cursor || provider == .copilot else { return true }
+        let parts = path.dropFirst(root.count).split(separator: "/", omittingEmptySubsequences: false)
+        func visible(_ component: Substring) -> Bool { !component.isEmpty && component.first != "." }
+        guard let folder = parts.first, visible(folder) else { return false }
+        switch (provider, parts.count) {
+        case (.copilot, 2): return parts[1] == "events.jsonl"
+        case (.cursor, 3), (.cursor, 4):
+            guard parts[1] == "agent-transcripts", visible(parts[2]) else { return false }
             return parts.count == 3 || parts[3] == parts[2] + ".jsonl"
+        default: return false
         }
-        return true
     }
 }
 
@@ -953,22 +960,7 @@ final class AgentLogCursor {
     /// saved offset: replaced by another file, or cut short and written
     /// again in place.
     convenience init?(saved: Saved, cursorRoot: URL? = nil, shouldContinue: () -> Bool = { true }) {
-        let sample: UInt64
-        if saved.provider == .cursor {
-            guard let cursorRoot, let file = CursorTranscriptAccess(root: cursorRoot).openFile(at: saved.path),
-                  UInt64(file.info.st_ino) == saved.identity,
-                  let edges = file.fingerprint(upTo: saved.offset) else { return nil }
-            let unchanged = UInt64(max(0, file.info.st_size)) == saved.offset
-                && Self.modificationDate(file.info) == saved.modified && saved.cursorSample == edges
-            guard unchanged || CursorTranscriptPrefix.matches(file, upTo: saved.offset, checksum: saved.fingerprint,
-                                                              shouldContinue: shouldContinue) == true else { return nil }
-            sample = edges
-        } else {
-            var info = stat()
-            guard stat(saved.path, &info) == 0, UInt64(info.st_ino) == saved.identity,
-                  AgentLogReader.fingerprint(saved.path, upTo: saved.offset) == saved.fingerprint else { return nil }
-            sample = saved.fingerprint
-        }
+        guard let sample = Self.verifiedSample(saved, root: cursorRoot, shouldContinue: shouldContinue) else { return nil }
         self.init(path: saved.path, provider: saved.provider, cursorRoot: cursorRoot)
         offset = saved.offset
         identity = saved.identity
@@ -977,6 +969,24 @@ final class AgentLogCursor {
         state = saved.state
         fingerprinted = (saved.offset, saved.identity, sample)
         if provider == .cursor { cursorPrefix = CursorTranscriptPrefix(restoring: saved.fingerprint) }
+    }
+
+    private static func verifiedSample(_ checkpoint: Saved, root: URL?, shouldContinue: () -> Bool) -> UInt64? {
+        guard checkpoint.provider == .cursor else {
+            var metadata = stat()
+            guard stat(checkpoint.path, &metadata) == 0, UInt64(metadata.st_ino) == checkpoint.identity,
+                  let digest = AgentLogReader.fingerprint(checkpoint.path, upTo: checkpoint.offset),
+                  digest == checkpoint.fingerprint else { return nil }
+            return digest
+        }
+        guard let root, let log = CursorTranscriptAccess(root: root).openFile(at: checkpoint.path),
+              UInt64(log.info.st_ino) == checkpoint.identity,
+              let sampled = log.fingerprint(upTo: checkpoint.offset) else { return nil }
+        if checkpoint.cursorSample == sampled, checkpoint.offset == UInt64(max(0, log.info.st_size)),
+           checkpoint.modified == modificationDate(log.info) { return sampled }
+        let matches = CursorTranscriptPrefix.matches(log, upTo: checkpoint.offset, checksum: checkpoint.fingerprint,
+                                                     shouldContinue: shouldContinue)
+        return matches == true ? sampled : nil
     }
 
     /// Claude Code keeps a session's subagents in `<session>/subagents/`,
@@ -1248,27 +1258,23 @@ enum AgentLogReader {
                              shouldContinue: () -> Bool = { true },
                              including: ((Data, Range<Int>) -> Bool)? = nil, line: (Data) -> Void) {
         guard shouldContinue() else { return }
-        if cursor.provider == .opencode {
+        let secured: CursorTranscriptAccess.File?
+        switch cursor.provider {
+        case .opencode:
             AgentOpenCodeReader.readAppended(cursor, since: horizon, shouldContinue: shouldContinue, line: line)
             return
-        }
-        if cursor.provider == .cursor {
+        case .cursor:
             guard let file = cursor.cursorAccess?.openFile(at: cursor.path) else { return }
-            readRegularFile(cursor, secured: file, shouldContinue: shouldContinue, including: including, line: line)
-        } else {
-            readRegularFile(cursor, secured: nil, shouldContinue: shouldContinue, including: including, line: line)
+            secured = file
+        default: secured = nil
         }
+        readRegularFile(cursor, secured: secured, shouldContinue: shouldContinue, including: including, line: line)
     }
 
     private static func readRegularFile(_ cursor: AgentLogCursor, secured: CursorTranscriptAccess.File?,
                                         shouldContinue: () -> Bool, onRestart: () -> Bool = { true },
                                         including: ((Data, Range<Int>) -> Bool)? = nil, line: (Data) -> Void) {
-        var info = stat()
-        if let secured {
-            info = secured.info
-        } else {
-            guard cursor.provider != .cursor, stat(cursor.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return }
-        }
+        guard let info = metadata(for: cursor, secured: secured) else { return }
         let size = UInt64(max(0, info.st_size))
         let identity = UInt64(info.st_ino)
         let modified = AgentLogCursor.modificationDate(info)
@@ -1289,20 +1295,31 @@ enum AgentLogReader {
         defer { cursor.fingerprintRead(descriptor: secured?.handle.fileDescriptor) }
         guard size > cursor.offset, let handle = secured?.handle ?? FileHandle(forReadingAtPath: cursor.path) else { return }
         defer { if secured == nil { try? handle.close() } }
-        do { try handle.seek(toOffset: cursor.offset) } catch { return }
-        while cursor.offset < size, shouldContinue() {
-            let wanted = Int(min(UInt64(chunkSize), size - cursor.offset))
-            // A first read can cover gigabytes; each chunk and what was parsed
-            // from it are released before the next one.
-            let read: Bool = autoreleasepool {
-                guard let chunk = try? handle.read(upToCount: wanted), !chunk.isEmpty else { return false }
-                cursor.offset += UInt64(chunk.count)
-                split(chunk, cursor: cursor, including: including, line: line)
-                if secured != nil { cursor.cursorPrefix.append(chunk, pending: cursor.pending.count) }
-                return true
+        do {
+            try handle.seek(toOffset: cursor.offset)
+            while cursor.offset < size, shouldContinue() {
+                let limit = Int(min(size - cursor.offset, UInt64(chunkSize)))
+                let consumed = try autoreleasepool { () throws -> Int in
+                    guard let bytes = try handle.read(upToCount: limit), !bytes.isEmpty else { return 0 }
+                    cursor.offset += UInt64(bytes.count)
+                    split(bytes, cursor: cursor, including: including, line: line)
+                    if secured != nil { cursor.cursorPrefix.append(bytes, pending: cursor.pending.count) }
+                    return bytes.count
+                }
+                if consumed == 0 { return }
             }
-            guard read else { break }
+        } catch {
+            // Preserve the last consumed offset for the next poll.
+            return
         }
+    }
+
+    private static func metadata(for log: AgentLogCursor, secured: CursorTranscriptAccess.File?) -> stat? {
+        if let secured { return secured.info }
+        var result = stat()
+        guard log.provider != .cursor, stat(log.path, &result) == 0,
+              result.st_mode & S_IFMT == S_IFREG else { return nil }
+        return result
     }
 
     /// Skip unrelated payloads before copying a line. Only top-level event

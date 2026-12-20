@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Read processor topology through separate level, slot and registry queries.
 // Modified by YQ Software Solutions on 2026-12-20: compute tick deltas directly and pack balanced core groups by sampler slot.
 
 import Darwin
@@ -202,39 +203,47 @@ enum CPUCoreTopology {
 
     private static func read() -> [CPUCoreGroup] {
         #if arch(arm64)
-        guard let levelCount = integer("hw.nperflevels"), (1...8).contains(levelCount) else { return [] }
-        let recordStride = MemoryLayout<processor_basic_info>.stride / MemoryLayout<integer_t>.stride
-        guard let slots = processorInfo(PROCESSOR_BASIC_INFO, stride: recordStride, { info, processors in
-            let records = UnsafeRawPointer(info).assumingMemoryBound(to: processor_basic_info.self)
-            return (0..<processors).map { Int(records[$0].slot_num) }
+        guard let count = integer("hw.nperflevels"), (1...8).contains(count) else { return [] }
+        let stride = MemoryLayout<processor_basic_info>.stride / MemoryLayout<integer_t>.stride
+        guard let slots = processorInfo(PROCESSOR_BASIC_INFO, stride: stride, { buffer, size in
+            let base = UnsafeRawPointer(buffer).assumingMemoryBound(to: processor_basic_info.self)
+            return UnsafeBufferPointer(start: base, count: size).map { Int($0.slot_num) }
         }) else { return [] }
         var levels: [(name: String, count: Int)] = []
-        for level in 0..<levelCount {
-            guard let name = string("hw.perflevel\(level).name"),
-                  let cpuCount = integer("hw.perflevel\(level).logicalcpu_max") else { return [] }
-            levels.append((name, cpuCount))
+        for index in 0..<count {
+            let prefix = "hw.perflevel\(index)."
+            guard let label = string(prefix + "name"), let width = integer(prefix + "logicalcpu_max") else { return [] }
+            levels.append((label, width))
         }
-        let root = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus")
-        guard root != 0 else { return [] }
-        defer { IOObjectRelease(root) }
-        var iterator: io_iterator_t = 0
-        guard IORegistryEntryGetChildIterator(root, kIODeviceTreePlane, &iterator) == KERN_SUCCESS else { return [] }
-        defer { IOObjectRelease(iterator) }
-        var cores: [(id: Int, type: String)] = []
-        while case let entry = IOIteratorNext(iterator), entry != 0 {
-            defer { IOObjectRelease(entry) }
-            guard let id = IORegistryEntryCreateCFProperty(entry, "logical-cpu-id" as CFString,
-                                                           kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber,
-                  let data = IORegistryEntryCreateCFProperty(entry, "cluster-type" as CFString,
-                                                             kCFAllocatorDefault, 0)?.takeRetainedValue() as? Data,
-                  let type = String(data: data.prefix(while: { $0 != 0 }), encoding: .utf8) else { continue }
-            cores.append((id.intValue, type))
-        }
+        guard let cores = registryCores() else { return [] }
         return groups(levels: levels, cores: cores, slots: slots)
         #else
         return []
         #endif
     }
+
+    #if arch(arm64)
+    private static func registryCores() -> [(id: Int, type: String)]? {
+        let root = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/cpus")
+        guard root != 0 else { return nil }
+        defer { IOObjectRelease(root) }
+        var children = io_iterator_t()
+        guard IORegistryEntryGetChildIterator(root, kIODeviceTreePlane, &children) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(children) }
+        var records: [(Int, String)] = []
+        while case let node = IOIteratorNext(children), node != 0 {
+            defer { IOObjectRelease(node) }
+            func property(_ key: String) -> Any? {
+                IORegistryEntryCreateCFProperty(node, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+            }
+            guard let number = property("logical-cpu-id") as? NSNumber,
+                  let bytes = property("cluster-type") as? Data,
+                  let cluster = String(bytes: bytes.prefix { $0 != 0 }, encoding: .utf8) else { continue }
+            records.append((number.intValue, cluster))
+        }
+        return records
+    }
+    #endif
 
     private static func integer(_ key: String) -> Int? {
         var value: Int32 = 0

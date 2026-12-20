@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions on 2026-12-20. Prepare tile identities and completeness before reconciling process history.
 
 import AppKit
 import ApplicationServices
@@ -155,25 +156,20 @@ enum DockTileResolver {
                                 launchDate: $0.launchDate))
         }
         let hit = TileKey(element: tile)
-        let paired = pairingLock.withLock { () -> [DockTilePairing<TileKey>] in
-            let previous = pairings[bundlePath] ?? []
-            // Without the whole, settled tile list only a pairing this tile
-            // already has holds, and nothing is stored.
-            let tiles = list?.tiles.map(TileKey.init(element:)) ?? [hit]
-            let complete = list?.complete ?? false
-            let made = DockClickSupport.pairTiles(tiles,
-                                                  instances: described,
-                                                  previous: previous,
-                                                  complete: complete)
-            if DockClickSupport.canPairByOrder(tileCount: tiles.count,
-                                               instanceCount: described.count,
-                                               complete: complete) {
-                pairings[bundlePath] = made
-            }
-            return made
+        let keys = list?.tiles.map(TileKey.init(element:)) ?? [hit]
+        let complete = list?.complete == true
+        let stable = DockClickSupport.canPairByOrder(tileCount: keys.count, instanceCount: described.count,
+                                                    complete: complete)
+        // Only the read and potential replacement of this bundle's history
+        // need serialization. An incomplete list may reuse a previous pair.
+        let selected: pid_t? = pairingLock.withLock {
+            let matches = DockClickSupport.pairTiles(keys, instances: described,
+                                                     previous: pairings[bundlePath] ?? [], complete: complete)
+            if stable { pairings[bundlePath] = matches }
+            return matches.first { $0.tile == hit }?.pid
         }
-        guard let pid = paired.first(where: { $0.tile == hit })?.pid else { return nil }
-        return instances.first { $0.processIdentifier == pid }
+        guard let selected else { return nil }
+        return instances.first { $0.processIdentifier == selected }
     }
 
     // MARK: - Accessibility reads

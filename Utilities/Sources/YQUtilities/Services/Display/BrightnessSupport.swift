@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Key capture and display retries.
 
 import AppKit
 import CoreAudio
@@ -338,9 +339,13 @@ enum BrightnessSupport {
                                        remembered: Bool,
                                        limit: Int = 16) -> [String] {
         guard !path.isEmpty, limit > 0 else { return [] }
-        var updated = stored.filter { !$0.isEmpty && $0 != path }
-        if remembered { updated.append(path) }
-        return Array(updated.suffix(limit))
+        // Only the newest surviving entries can affect this bounded list.
+        var newest = remembered ? [path] : []
+        for entry in stored.reversed() {
+            if newest.count == limit { break }
+            if !entry.isEmpty && entry != path { newest.append(entry) }
+        }
+        return newest.reversed()
     }
 
     static func shouldProbe(pathKey: String?, rememberedPaths: Set<String>) -> Bool {
@@ -381,17 +386,23 @@ enum BrightnessSupport {
     /// with another panel. Opening Settings can probe early without spending
     /// another scheduled attempt.
     struct ServiceDiscoveryRetries {
-        private var deadlines: [UInt32: (attempt: Int, due: TimeInterval)] = [:]
+        private struct Schedule {
+            var remaining = ddcRetryDelays[...]
+            var deadline = -TimeInterval.infinity
 
-        mutating func found(_ display: UInt32) { deadlines[display] = nil }
+            mutating func wait(at now: TimeInterval) -> TimeInterval? {
+                if now < deadline { return deadline - now }
+                guard let interval = remaining.popFirst() else { return nil }
+                deadline = now + interval
+                return interval
+            }
+        }
+        private var schedules: [UInt32: Schedule] = [:]
+
+        mutating func found(_ display: UInt32) { schedules[display] = nil }
 
         mutating func missing(_ display: UInt32, now: TimeInterval) -> TimeInterval? {
-            if let previous = deadlines[display], now < previous.due { return previous.due - now }
-            let attempt = deadlines[display]?.attempt ?? 0
-            guard ddcRetryDelays.indices.contains(attempt) else { return nil }
-            let delay = ddcRetryDelays[attempt]
-            deadlines[display] = (attempt + 1, now + delay)
-            return delay
+            schedules[display, default: Schedule()].wait(at: now)
         }
     }
 
@@ -403,39 +414,34 @@ enum BrightnessSupport {
     /// Published system routes stay eligible across a wake and unrelated display changes.
     /// A disconnected or replaced monitor cannot pass its retry budget to its successor.
     struct SystemRouteRechecks {
-        private struct SystemDisplay {
-            var fingerprint: String?
-
-            func matches(_ current: String?) -> Bool {
-                guard let fingerprint, let current else { return true }
-                return fingerprint == current
-            }
-        }
-        private var known: [UInt32: SystemDisplay] = [:]
+        // A successful read establishes eligibility even before EDID is available.
+        private var eligible = Set<UInt32>()
+        private var identities: [UInt32: String] = [:]
         private var retries = ServiceDiscoveryRetries()
 
         mutating func resetDeadlines() { retries = ServiceDiscoveryRetries() }
 
         mutating func record(online: Set<UInt32>, fingerprints: [UInt32: String],
                              responses: [UInt32: Bool], now: TimeInterval) -> TimeInterval? {
-            for (id, display) in known {
-                if !online.contains(id) || !display.matches(fingerprints[id]) {
-                    known[id] = nil
+            var earliest: TimeInterval?
+            for id in eligible.union(responses.keys) {
+                let current = fingerprints[id]
+                if !online.contains(id) || (current != nil && identities[id] != nil && current != identities[id]) {
+                    eligible.remove(id)
+                    identities[id] = nil
                     retries.found(id)
-                } else if let fingerprint = fingerprints[id] {
-                    known[id]?.fingerprint = fingerprint
+                }
+                if responses[id] == true {
+                    eligible.insert(id)
+                    retries.found(id)
+                }
+                guard eligible.contains(id) else { continue }
+                if let current { identities[id] = current }
+                if responses[id] == false, let wait = retries.missing(id, now: now) {
+                    earliest = min(wait, earliest ?? wait)
                 }
             }
-            var nextDelay: TimeInterval?
-            for (id, answered) in responses {
-                if answered {
-                    known[id] = SystemDisplay(fingerprint: fingerprints[id] ?? known[id]?.fingerprint)
-                    retries.found(id)
-                } else if known[id] != nil, let delay = retries.missing(id, now: now) {
-                    nextDelay = min(nextDelay ?? delay, delay)
-                }
-            }
-            return nextDelay
+            return earliest
         }
     }
 
@@ -724,6 +730,21 @@ enum BrightnessSupport {
     enum BrightnessKeyOwner: Equatable {
         case system
         case app(delta: Double)
+    }
+
+    // Both keyboard transports may replace a complete press. An initial
+    // down is undecided until the caller finds a route. Only a replaced
+    // down permits further repeats, and owns the matching key up.
+    enum KeyDisposition {
+        case forward, consume, decide
+    }
+
+    static func keyDisposition<Key: Hashable>(for key: Key, down: Bool, repeated: Bool,
+                                               captured: inout Set<Key>) -> KeyDisposition {
+        if !down { return captured.remove(key) == nil ? .forward : .consume }
+        if repeated { return captured.contains(key) ? .decide : .forward }
+        captured.remove(key)
+        return .decide
     }
 
     struct BrightnessKeyOwnership {

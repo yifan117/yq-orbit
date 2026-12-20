@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Route draining events separately from active shortcut capture.
+// Modified by YQ Software Solutions on 2026-12-20. Handle live recording tap reuse separately from installation.
 
 import ApplicationServices
 import Carbon.HIToolbox
@@ -55,30 +56,29 @@ enum ShortcutRecordingTap {
             SessionActivity.shared.onChange { if !$0 { tearDown(); ShortcutCapture.end() } }
         }
         drainGeneration += 1  // a re-begin owns the drain's next generation
-        // A tap the system disabled behind our back reads as dead; rebuild.
-        if let tap, !CGEvent.tapIsEnabled(tap: tap) {
+        // A live tap can switch handlers immediately. A dead port must
+        // relinquish its callback before we ask the system for another.
+        if let existing = tap {
+            if CGEvent.tapIsEnabled(tap: existing) {
+                handler = newHandler
+                return true
+            }
             tearDown()
         }
-        if tap == nil {
-            guard AXIsProcessTrusted() else { return false }
-            let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
-                | (CGEventMask(1) << CGEventType.keyUp.rawValue)
-            guard let created = MainHandledTap.create(
-                tap: .cghidEventTap,
-                place: .headInsertEventTap,
-                options: .defaultTap,
-                eventsOfInterest: mask,
-                callback: { _, type, event, _ in
-                    ShortcutRecordingTap.handle(type: type, event: event)
-                },
-                userInfo: nil
-            ) else { return false }
-            tap = created
-            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0)
-            runLoopSource = source
-            MainHandledTap.serve(source)
-            CGEvent.tapEnable(tap: created, enable: true)
-        }
+        guard AXIsProcessTrusted() else { return false }
+        let events: [CGEventType] = [.keyDown, .keyUp]
+        let mask = events.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        guard let port = MainHandledTap.create(
+            tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, _ in ShortcutRecordingTap.handle(type: type, event: event) },
+            userInfo: nil
+        ) else { return false }
+        tap = port
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        runLoopSource = source
+        MainHandledTap.serve(source)
+        CGEvent.tapEnable(tap: port, enable: true)
         handler = newHandler
         return true
     }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Aggregate per-owner process and network readings and scope accelerator resources.
 // Modified by YQ Software Solutions on 2026-12-20: unify process sampling reservations and counter baselines.
 
 import AppKit
@@ -508,31 +509,20 @@ final class ProcessUsageService {
     /// the heaviest `limit` rows. The row's pid becomes the responsible pid,
     /// so the app's proper name and icon are shown.
     private func groupedByApp(_ rows: [ProcessUsage], sampleStartedAt: UInt64?) -> [ProcessUsage] {
-        var totals: [pid_t: Double] = [:]
-        var fallbackNames: [pid_t: String] = [:]
-        var unsafeOwners: Set<pid_t> = []
-        let identityCutoff = AppFeature.killProcess.isAvailable ? sampleStartedAt : nil
-
-        for row in rows {
-            let owner = ResponsibleProcess.owner(of: row.pid)
-            if let identityCutoff, !Self.processExisted(row.pid, before: identityCutoff) {
-                unsafeOwners.insert(owner)
-            }
-            totals[owner, default: 0] += row.value
-            if fallbackNames[owner] == nil {
-                fallbackNames[owner] = row.name
-            }
+        let cutoff = AppFeature.killProcess.isAvailable ? sampleStartedAt : nil
+        var unsafe = Set<pid_t>()
+        var owners: [pid_t: (name: String, total: Double)] = [:]
+        for process in rows {
+            let pid = ResponsibleProcess.owner(of: process.pid)
+            if let cutoff, !Self.processExisted(process.pid, before: cutoff) { unsafe.insert(pid) }
+            owners[pid, default: (process.name, 0)].total += process.value
         }
-
-        let grouped = totals
-            .sorted { $0.value > $1.value }
-            .map { owner, value in
-                ProcessUsage(pid: owner,
-                             name: ResponsibleProcess.displayName(pid: owner,
-                                                                  fallback: fallbackNames[owner] ?? "pid \(owner)"),
-                             value: value)
-            }
-        return withForceQuitIdentity(grouped, sampleStartedAt: identityCutoff, unsafeOwners: unsafeOwners)
+        let ranked = owners.sorted { $0.value.total > $1.value.total }
+        let grouped = ranked.map { pid, group in
+            ProcessUsage(pid: pid, name: ResponsibleProcess.displayName(pid: pid, fallback: group.name),
+                         value: group.total)
+        }
+        return withForceQuitIdentity(grouped, sampleStartedAt: cutoff, unsafeOwners: unsafe)
     }
 
     private func reconciledUsageRows(_ rows: [ProcessUsage],
@@ -549,37 +539,24 @@ final class ProcessUsageService {
     }
 
     private func groupedNetworkByApp(_ samples: [NetworkProcessSample], sampleStartedAt: UInt64?) -> [ProcessUsage] {
-        var totals: [pid_t: (down: Double, up: Double)] = [:]
-        var fallbackNames: [pid_t: String] = [:]
-        var unsafeOwners: Set<pid_t> = []
-        let identityCutoff = AppFeature.killProcess.isAvailable ? sampleStartedAt : nil
-
-        for sample in samples {
-            let owner = ResponsibleProcess.owner(of: sample.pid)
-            if let identityCutoff, !Self.processExisted(sample.pid, before: identityCutoff) {
-                unsafeOwners.insert(owner)
-            }
-            var total = totals[owner] ?? (0, 0)
-            total.down += sample.bytesIn
-            total.up += sample.bytesOut
-            totals[owner] = total
-            if fallbackNames[owner] == nil {
-                fallbackNames[owner] = sample.name
-            }
+        var owners: [pid_t: (name: String, down: Double, up: Double)] = [:]
+        var unsafe = Set<pid_t>()
+        let cutoff = AppFeature.killProcess.isAvailable ? sampleStartedAt : nil
+        for row in samples {
+            let pid = ResponsibleProcess.owner(of: row.pid)
+            if let cutoff, !Self.processExisted(row.pid, before: cutoff) { unsafe.insert(pid) }
+            var group = owners[pid] ?? (name: row.name, down: 0, up: 0)
+            group.down += row.bytesIn
+            group.up += row.bytesOut
+            owners[pid] = group
         }
-
-        let grouped = totals
-            .map { owner, value in
-                ProcessUsage(pid: owner,
-                             name: ResponsibleProcess.displayName(pid: owner,
-                                                                  fallback: fallbackNames[owner] ?? "pid \(owner)"),
-                             value: value.down + value.up,
-                             networkDownBytesPerSec: value.down,
-                             networkUpBytesPerSec: value.up)
-            }
-            .filter { $0.value > 0 }
-            .sorted { $0.value > $1.value }
-        return withForceQuitIdentity(grouped, sampleStartedAt: identityCutoff, unsafeOwners: unsafeOwners)
+        let grouped = owners.compactMap { pid, group -> ProcessUsage? in
+            let rate = group.down + group.up
+            guard rate > 0 else { return nil }
+            return ProcessUsage(pid: pid, name: ResponsibleProcess.displayName(pid: pid, fallback: group.name),
+                                value: rate, networkDownBytesPerSec: group.down, networkUpBytesPerSec: group.up)
+        }.sorted { $0.value > $1.value }
+        return withForceQuitIdentity(grouped, sampleStartedAt: cutoff, unsafeOwners: unsafe)
     }
 
     /// Bind only processes that existed before sampling began. A new process
@@ -669,54 +646,37 @@ final class ProcessUsageService {
     /// Walks the accelerator's user clients and sums `accumulatedGPUTime`
     /// (nanoseconds of GPU work since the context was created) per process.
     private static func gpuTimePerPid() -> [pid_t: Double] {
-        var perPid: [pid_t: Double] = [:]
-
-        var accelIterator = io_iterator_t()
-        guard IOServiceGetMatchingServices(kIOMainPortDefault,
-                                           IOServiceMatching("IOAccelerator"),
-                                           &accelIterator) == kIOReturnSuccess else { return perPid }
-        defer { IOObjectRelease(accelIterator) }
-
-        var accelerator = IOIteratorNext(accelIterator)
-        while accelerator != 0 {
-            defer {
-                IOObjectRelease(accelerator)
-                accelerator = IOIteratorNext(accelIterator)
+        // Each successful lookup transfers ownership of the iterator and its entries.
+        func visit(_ iterator: io_iterator_t, _ consume: (io_object_t) -> Void) {
+            defer { IOObjectRelease(iterator) }
+            while case let entry = IOIteratorNext(iterator), entry != 0 {
+                defer { IOObjectRelease(entry) }
+                consume(entry)
             }
-
+        }
+        func property(_ client: io_object_t, _ key: String) -> Any? {
+            IORegistryEntryCreateCFProperty(client, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+        var services = io_iterator_t()
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"),
+                                            &services) == kIOReturnSuccess else { return [:] }
+        var totals = [pid_t: Double]()
+        visit(services) { accelerator in
             var clients = io_iterator_t()
-            guard IORegistryEntryGetChildIterator(accelerator, kIOServicePlane, &clients) == kIOReturnSuccess
-            else { continue }
-            defer { IOObjectRelease(clients) }
-
-            var client = IOIteratorNext(clients)
-            while client != 0 {
-                defer {
-                    IOObjectRelease(client)
-                    client = IOIteratorNext(clients)
-                }
-
-                guard let creatorRef = IORegistryEntryCreateCFProperty(
-                          client, "IOUserClientCreator" as CFString, kCFAllocatorDefault, 0),
-                      let creator = creatorRef.takeRetainedValue() as? String,
-                      let pid = Self.pid(fromCreator: creator)
-                else { continue }
-
-                guard let usageRef = IORegistryEntryCreateCFProperty(
-                          client, "AppUsage" as CFString, kCFAllocatorDefault, 0),
-                      let usage = usageRef.takeRetainedValue() as? [[String: Any]]
-                else { continue }
-
-                for entry in usage {
-                    if let time = entry["accumulatedGPUTime"] as? Double {
-                        perPid[pid, default: 0] += time
-                    } else if let time = entry["accumulatedGPUTime"] as? Int64 {
-                        perPid[pid, default: 0] += Double(time)
+            guard IORegistryEntryGetChildIterator(accelerator, kIOServicePlane, &clients) == kIOReturnSuccess else { return }
+            visit(clients) { client in
+                guard let creator = property(client, "IOUserClientCreator") as? String,
+                      let owner = Self.pid(fromCreator: creator),
+                      let rows = property(client, "AppUsage") as? [[String: Any]] else { return }
+                for row in rows {
+                    let raw = row["accumulatedGPUTime"]
+                    if let time = raw as? Double ?? (raw as? Int64).map(Double.init) {
+                        totals[owner, default: 0] += time
                     }
                 }
             }
         }
-        return perPid
+        return totals
     }
 
     /// "pid 437, WindowServer" → 437

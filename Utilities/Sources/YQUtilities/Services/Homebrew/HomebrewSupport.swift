@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: rebuild dependency grouping, command construction and output decoding.
 
 import Darwin
 import Foundation
@@ -36,16 +37,16 @@ struct HomebrewPackage: Identifiable, Hashable {
 enum HomebrewSearchResults {
     static func reconciled(_ results: [HomebrewPackage],
                            installed: [HomebrewPackage]) -> [HomebrewPackage] {
-        let installedByID = Dictionary(uniqueKeysWithValues: installed.map { ($0.id, $0) })
-        return results.map { result in
-            if var current = installedByID[result.id] {
-                current.popularity = result.popularity ?? current.popularity
-                return current
+        let inventory = Dictionary(uniqueKeysWithValues: installed.map { ($0.id, $0) })
+        return results.map { hit in
+            let local = inventory[hit.id]
+            var package = local ?? hit
+            if local == nil {
+                package.installedVersion = nil
+                package.update = nil
             }
-            var current = result
-            current.installedVersion = nil
-            current.update = nil
-            return current
+            if let rank = hit.popularity { package.popularity = rank }
+            return package
         }
     }
 }
@@ -102,23 +103,19 @@ enum HomebrewOwnershipSupport {
     /// for a destructive command.
     static func packageManagingApplication(atPath rawPath: String,
                                            installed: [HomebrewCaskRecord]) -> Result<HomebrewPackage?, HomebrewOwnershipError> {
-        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
-        let exact = installed.filter { record in
-            record.appPaths.contains {
-                URL(fileURLWithPath: $0).standardizedFileURL.path == path
+        let app = URL(fileURLWithPath: rawPath).standardizedFileURL
+        var owner: HomebrewCaskRecord?
+        var unresolved = false
+        for record in installed {
+            if record.appPaths.isEmpty {
+                unresolved = unresolved || record.appFileNames.contains(app.lastPathComponent)
+            } else if record.appPaths.contains(where: { URL(fileURLWithPath: $0).standardizedFileURL.path == app.path }) {
+                guard owner == nil else { return .failure(.unavailable) }
+                owner = record
             }
         }
-        if exact.count == 1 {
-            return .success(package(from: exact[0]))
-        }
-        let name = URL(fileURLWithPath: path).lastPathComponent
-        guard exact.isEmpty,
-              !installed.contains(where: { $0.appPaths.isEmpty && $0.appFileNames.contains(name) }) else {
-            // A missing target or multiple owners cannot authorize either a
-            // package command or ordinary removal of a possibly managed app.
-            return .failure(.unavailable)
-        }
-        return .success(nil)
+        if let owner { return .success(package(from: owner)) }
+        return unresolved ? .failure(.unavailable) : .success(nil)
     }
 
     private static func package(from record: HomebrewCaskRecord) -> HomebrewPackage {
@@ -153,46 +150,60 @@ enum HomebrewDependencyGraph {
                      installed: [HomebrewPackage]) -> (rows: [HomebrewPackage],
                                                        dependencies: [String: [HomebrewPackage]],
                                                        orphans: [HomebrewPackage]) {
-        guard installed.contains(where: { $0.installedOnRequest != nil }) else { return (visible, [:], []) }
-        var byName: [String: HomebrewPackage] = [:]
-        for package in installed where package.kind == .formula {
-            byName[package.name] = package
-            // Dependency lists name core formulae by their short token.
+        if installed.allSatisfy({ $0.installedOnRequest == nil }) { return (visible, [:], []) }
+
+        // Exact names take precedence over the first matching tap alias.
+        var aliases: [String: Int] = [:]
+        for (index, package) in installed.enumerated() where package.kind == .formula {
             let short = (package.name as NSString).lastPathComponent
-            if byName[short] == nil { byName[short] = package }
+            if aliases[short] == nil { aliases[short] = index }
+            aliases[package.name] = index
+        }
+        let links = installed.map { package in package.requires.compactMap { aliases[$0] } }
+        let shown = Set(visible.map(\.id))
+        var children: [String: [HomebrewPackage]] = [:]
+        var referenced = Set<String>()
+        var grouped = Set<String>()
+        for (index, root) in installed.enumerated() where root.installedOnRequest != false {
+            var stack = links[index]
+            var visited: Set<String> = [root.id]
+            var members = [HomebrewPackage]()
+            let expanded = shown.contains(root.id)
+            while let child = stack.popLast() {
+                let dependency = installed[child]
+                guard visited.insert(dependency.id).inserted else { continue }
+                stack.append(contentsOf: links[child])
+                referenced.insert(dependency.id)
+                if expanded {
+                    grouped.insert(dependency.id)
+                    members.append(dependency)
+                }
+            }
+            if !members.isEmpty {
+                children[root.id] = members.sorted {
+                    $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+                }
+            }
         }
 
-        let visibleIDs = Set(visible.map(\.id))
-        var dependencies: [String: [HomebrewPackage]] = [:]
-        var reached: Set<String> = []
-        var needed: Set<String> = []
-        for root in installed where root.installedOnRequest != false {
-            var seen: Set<String> = [root.id]
-            var found: [HomebrewPackage] = []
-            var queue = root.requires
-            while let next = queue.popLast() {
-                guard let package = byName[next], seen.insert(package.id).inserted else { continue }
-                found.append(package)
-                queue += package.requires
+        var priority = [HomebrewPackage]()
+        var other = [HomebrewPackage]()
+        var unused = [HomebrewPackage]()
+        for package in visible {
+            if package.installedOnRequest == false {
+                if !referenced.contains(package.id) {
+                    unused.append(package)
+                    continue
+                }
+                if grouped.contains(package.id) { continue }
             }
-            needed.formUnion(found.map(\.id))
-            guard visibleIDs.contains(root.id), !found.isEmpty else { continue }
-            dependencies[root.id] = found.sorted {
-                $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+            if package.hasUpdateAvailable || children[package.id]?.contains(where: \.hasUpdateAvailable) == true {
+                priority.append(package)
+            } else {
+                other.append(package)
             }
-            reached.formUnion(found.map(\.id))
         }
-        let listed = visible.filter {
-            $0.installedOnRequest != false || (needed.contains($0.id) && !reached.contains($0.id))
-        }
-        let hasUpdates: (HomebrewPackage) -> Bool = { package in
-            package.hasUpdateAvailable || dependencies[package.id]?.contains(where: \.hasUpdateAvailable) == true
-        }
-        let rows = listed.filter(hasUpdates) + listed.filter { !hasUpdates($0) }
-        let orphans = visible.filter {
-            $0.installedOnRequest == false && !needed.contains($0.id)
-        }
-        return (rows, dependencies, orphans)
+        return (priority + other, children, unused)
     }
 }
 
@@ -423,25 +434,21 @@ enum HomebrewCommandBuilder {
         return HomebrewCommand(executable: brewPath, arguments: ["info", "--json=v2", flag, package.name])
     }
 
+    private static func packageCommand(_ verb: String, path: String, package: HomebrewPackage) -> HomebrewCommand {
+        let operands = package.kind == .cask ? ["--cask", package.name] : [package.name]
+        return HomebrewCommand(executable: path, arguments: [verb] + operands)
+    }
+
     static func install(brewPath: String, package: HomebrewPackage) -> HomebrewCommand {
-        var args = ["install"]
-        if package.kind == .cask { args.append("--cask") }
-        args.append(package.name)
-        return HomebrewCommand(executable: brewPath, arguments: args)
+        packageCommand("install", path: brewPath, package: package)
     }
 
     static func uninstall(brewPath: String, package: HomebrewPackage) -> HomebrewCommand {
-        var args = ["uninstall"]
-        if package.kind == .cask { args.append("--cask") }
-        args.append(package.name)
-        return HomebrewCommand(executable: brewPath, arguments: args)
+        packageCommand("uninstall", path: brewPath, package: package)
     }
 
     static func upgrade(brewPath: String, package: HomebrewPackage) -> HomebrewCommand {
-        var args = ["upgrade"]
-        if package.kind == .cask { args.append("--cask") }
-        args.append(package.name)
-        return HomebrewCommand(executable: brewPath, arguments: args)
+        packageCommand("upgrade", path: brewPath, package: package)
     }
 
     static func upgradeAll(brewPath: String) -> HomebrewCommand {
@@ -480,12 +487,9 @@ enum HomebrewCommandBuilder {
     }
 
     static func needsTerminalFallback(output: String) -> Bool {
-        let lower = output.lowercased()
-        return lower.contains("sudo:")
-            || lower.contains("a terminal is required")
-            || lower.contains("password is required")
-            || lower.contains("password:")
-            || lower.contains("administrator privileges")
+        let message = output.lowercased()
+        return ["sudo:", "a terminal is required", "password is required", "password:", "administrator privileges"]
+            .contains { message.contains($0) }
     }
 
     static func shellQuote(_ value: String) -> String {
@@ -520,19 +524,8 @@ enum HomebrewCommandBuilder {
     static func shellProfilePathsToCheck(homeDirectory: String = NSHomeDirectory(),
                                          shellPath: String = HomebrewCommandBuilder.currentShellPath) -> [String] {
         let primary = shellProfilePath(homeDirectory: homeDirectory, shellPath: shellPath)
-        let common = [
-            "\(homeDirectory)/.config/fish/config.fish",
-            "\(homeDirectory)/.zprofile",
-            "\(homeDirectory)/.zshrc",
-            "\(homeDirectory)/.bash_profile",
-            "\(homeDirectory)/.bashrc",
-            "\(homeDirectory)/.profile",
-        ]
-        return ([primary] + common).reduce(into: [String]()) { result, path in
-            if !result.contains(path) {
-                result.append(path)
-            }
-        }
+        let profiles = [".config/fish/config.fish", ".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"]
+        return [primary] + profiles.map { homeDirectory + "/" + $0 }.filter { $0 != primary }
     }
 
     static func shellConfigCommand(brewPath: String,
@@ -567,51 +560,44 @@ enum HomebrewAnalytics {
     static func parse(_ data: Data,
                       kind: HomebrewPackageKind,
                       days: Int = defaultDays) throws -> [String: HomebrewPopularity] {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        let totals = counts(from: object, kind: kind)
+        let ordered = totals.sorted { a, b in
+            if a.value == b.value { return a.key.localizedCaseInsensitiveCompare(b.key) == .orderedAscending }
+            return a.value > b.value
         }
-        let counts = counts(from: root, kind: kind)
-        let rankedTokens = counts.sorted { lhs, rhs in
-            if lhs.value != rhs.value { return lhs.value > rhs.value }
-            return lhs.key.localizedCaseInsensitiveCompare(rhs.key) == .orderedAscending
+        var table = [String: HomebrewPopularity]()
+        for (token, downloads) in ordered {
+            table[token] = HomebrewPopularity(count: downloads, rank: table.count + 1, days: days)
         }
-        return Dictionary(uniqueKeysWithValues: rankedTokens.enumerated().map { index, element in
-            (element.key, HomebrewPopularity(count: element.value, rank: index + 1, days: days))
-        })
+        return table
     }
 
     static func enrichAndSort(_ packages: [HomebrewPackage],
                               popularity: [String: HomebrewPopularity]) -> [HomebrewPackage] {
-        packages
-            .map { package in
-                var copy = package
-                copy.popularity = popularity[package.name]
-                return copy
+        var ranked = packages
+        for index in ranked.indices {
+            ranked[index].popularity = popularity[ranked[index].name]
+        }
+        ranked.sort { left, right in
+            let a = left.popularity?.count
+            let b = right.popularity?.count
+            if a == b {
+                return left.displayName.localizedCaseInsensitiveCompare(right.displayName) == .orderedAscending
             }
-            .sorted { lhs, rhs in
-                switch (lhs.popularity?.count, rhs.popularity?.count) {
-                case let (left?, right?) where left != right:
-                    return left > right
-                case (_?, nil):
-                    return true
-                case (nil, _?):
-                    return false
-                default:
-                    return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
-                }
-            }
+            guard let a else { return false }
+            guard let b else { return true }
+            return a > b
+        }
+        return ranked
     }
 
     static func compactCount(_ count: Int) -> String {
-        if count >= 1_000_000 {
-            let value = Double(count) / 1_000_000
-            return value >= 10 ? "\(Int(value.rounded()))M" : String(format: "%.1fM", locale: MetricFormat.locale, value)
-        }
-        if count >= 1_000 {
-            let value = Double(count) / 1_000
-            return value >= 10 ? "\(Int(value.rounded()))K" : String(format: "%.1fK", locale: MetricFormat.locale, value)
-        }
-        return "\(max(count, 0))"
+        guard count >= 1_000 else { return String(max(0, count)) }
+        let millions = count >= 1_000_000
+        let amount = Double(count) / (millions ? 1_000_000 : 1_000)
+        let number = amount < 10 ? String(format: "%.1f", locale: MetricFormat.locale, amount) : String(Int(amount.rounded()))
+        return number + (millions ? "M" : "K")
     }
 
     static func decimalCount(_ count: Int) -> String {
@@ -620,40 +606,22 @@ enum HomebrewAnalytics {
 
     private static func counts(from root: [String: Any],
                                kind: HomebrewPackageKind) -> [String: Int] {
-        if let grouped = root["formulae"] as? [String: [[String: Any]]] {
-            let nameKey = kind == .formula ? "formula" : "cask"
-            return grouped.reduce(into: [String: Int]()) { result, entry in
-                guard HomebrewCommandBuilder.isValidToken(entry.key) else { return }
-                let count = countForGroupedRecords(entry.value, token: entry.key, nameKey: nameKey)
-                if count > 0 {
-                    result[entry.key] = count
-                }
+        let key = kind.rawValue
+        var totals = [String: Int]()
+        if let groups = root["formulae"] as? [String: [[String: Any]]] {
+            for (token, rows) in groups where HomebrewCommandBuilder.isValidToken(token) {
+                let exact = rows.first { $0[key] as? String == token }
+                let total = intCount(exact?["count"]) ?? rows.compactMap { intCount($0["count"]) }.reduce(0, +)
+                if total > 0 { totals[token] = total }
+            }
+        } else if let rows = root["items"] as? [[String: Any]] {
+            for row in rows {
+                guard let token = row[key] as? String, HomebrewCommandBuilder.isValidToken(token),
+                      let count = intCount(row["count"]) else { continue }
+                totals[token, default: 0] += count
             }
         }
-
-        if let items = root["items"] as? [[String: Any]] {
-            let nameKey = kind == .formula ? "formula" : "cask"
-            return items.reduce(into: [String: Int]()) { result, item in
-                guard let token = item[nameKey] as? String,
-                      HomebrewCommandBuilder.isValidToken(token),
-                      let count = intCount(item["count"]) else { return }
-                result[token, default: 0] += count
-            }
-        }
-
-        return [:]
-    }
-
-    private static func countForGroupedRecords(_ records: [[String: Any]],
-                                               token: String,
-                                               nameKey: String) -> Int {
-        if let exact = records.first(where: { ($0[nameKey] as? String) == token }),
-           let count = intCount(exact["count"]) {
-            return count
-        }
-        return records.reduce(0) { total, record in
-            total + (intCount(record["count"]) ?? 0)
-        }
+        return totals
     }
 
     private static func intCount(_ value: Any?) -> Int? {
@@ -669,106 +637,56 @@ enum HomebrewProgressParser {
     private static let ansiRegex = try? NSRegularExpression(pattern: #"\u001B\[[0-9;?]*[ -/]*[@-~]"#)
 
     static func progressFraction(in output: String) -> Double? {
-        var latest: Double?
-        guard let regex = percentageRegex else { return nil }
-        let range = NSRange(output.startIndex..<output.endIndex, in: output)
-        regex.enumerateMatches(in: output, range: range) { match, _, _ in
-            guard let match,
-                  let valueRange = Range(match.range(at: 1), in: output),
-                  let value = Double(output[valueRange]) else { return }
-            latest = min(max(value / 100, 0), 1)
-        }
-        return latest
-    }
-
-    static func phase(in output: String,
-                      action: HomebrewOperation.Action) -> HomebrewOperationPhase? {
-        let lower = stripANSI(output).lowercased()
-        if lower.contains("downloading")
-            || lower.contains("fetching")
-            || lower.contains("downloaded") {
-            return .downloading
-        }
-        if lower.contains("uninstalling")
-            || lower.contains("zap")
-            || lower.contains("purging") {
-            return .uninstalling
-        }
-        if lower.contains("upgrading")
-            || lower.contains("upgraded") {
-            return .upgrading
-        }
-        if action == .updateHomebrew,
-           (lower.contains("updating")
-            || lower.contains("updated")
-            || lower.contains("already up-to-date")
-            || lower.contains("already up to date")) {
-            return .refreshing
-        }
-        if lower.contains("installing")
-            || lower.contains("pouring")
-            || lower.contains("moving app")
-            || lower.contains("linking") {
-            switch action {
-            case .uninstall:
-                return .uninstalling
-            case .upgrade, .upgradeAll:
-                return .upgrading
-            case .updateHomebrew:
-                return .refreshing
-            case .install:
-                return .installing
+        let range = NSRange(location: 0, length: output.utf16.count)
+        guard let matches = percentageRegex?.matches(in: output, range: range) else { return nil }
+        for match in matches.reversed() {
+            if let digits = Range(match.range(at: 1), in: output), let percent = Double(output[digits]) {
+                return min(1, percent / 100)
             }
-        }
-        if lower.contains("cleanup")
-            || lower.contains("cleaning")
-            || lower.contains("caveats")
-            || lower.contains("summary")
-            || lower.contains("installed!")
-            || lower.contains("uninstalled") {
-            return .finalizing
         }
         return nil
     }
 
-    static func activity(in output: String) -> String? {
-        lines(in: output).reversed().first { line in
-            let stripped = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !stripped.isEmpty,
-                  !stripped.hasPrefix("$ "),
-                  !isMostlyProgressSymbols(stripped) else { return false }
-            return true
+    static func phase(in output: String,
+                      action: HomebrewOperation.Action) -> HomebrewOperationPhase? {
+        let message = stripANSI(output).lowercased()
+        func mentions(_ terms: String...) -> Bool { terms.contains { message.contains($0) } }
+        if mentions("downloading", "fetching", "downloaded") { return .downloading }
+        if mentions("uninstalling", "zap", "purging") { return .uninstalling }
+        if mentions("upgrading", "upgraded") { return .upgrading }
+        if action == .updateHomebrew && mentions("updating", "updated", "already up-to-date", "already up to date") {
+            return .refreshing
         }
+        if mentions("installing", "pouring", "moving app", "linking") {
+            switch action {
+            case .install: return .installing
+            case .uninstall: return .uninstalling
+            case .upgrade, .upgradeAll: return .upgrading
+            case .updateHomebrew: return .refreshing
+            }
+        }
+        return mentions("cleanup", "cleaning", "caveats", "summary", "installed!", "uninstalled") ? .finalizing : nil
+    }
+
+    static func activity(in output: String) -> String? {
+        lines(in: output).last
     }
 
     static func visibleError(from output: String) -> String {
-        let candidates = lines(in: output).filter { line in
-            let stripped = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !stripped.isEmpty
-                && !stripped.hasPrefix("$ ")
-                && !isMostlyProgressSymbols(stripped)
-        }
-        return candidates.suffix(3).joined(separator: "\n")
+        lines(in: output).suffix(3).joined(separator: "\n")
     }
 
     private static func lines(in output: String) -> [String] {
-        stripANSI(output)
-            .replacingOccurrences(of: "\r", with: "\n")
-            .split(whereSeparator: \.isNewline)
-            .map(cleanLine)
-    }
-
-    private static func cleanLine(_ line: Substring) -> String {
-        var value = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
-        while value.hasPrefix("==>") {
-            value.removeFirst(3)
-            value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        stripANSI(output).split(whereSeparator: \.isNewline).compactMap { raw in
+            var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            for prefix in ["==>", "->"] {
+                while line.hasPrefix(prefix) {
+                    line = line.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            if line.hasPrefix("$ ") || isMostlyProgressSymbols(line) { return nil }
+            return line
         }
-        while value.hasPrefix("->") {
-            value.removeFirst(2)
-            value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return value
     }
 
     private static func stripANSI(_ value: String) -> String {
@@ -780,198 +698,151 @@ enum HomebrewProgressParser {
     }
 
     private static func isMostlyProgressSymbols(_ value: String) -> Bool {
-        let allowed = CharacterSet(charactersIn: "#=-> .:%0123456789")
-        let scalars = value.unicodeScalars.filter { !$0.properties.isWhitespace }
-        guard !scalars.isEmpty else { return true }
-        let progressCount = scalars.filter { allowed.contains($0) }.count
-        return Double(progressCount) / Double(scalars.count) > 0.85
+        let symbols = CharacterSet(charactersIn: "#=-> .:%0123456789")
+        var total = 0
+        var matched = 0
+        for scalar in value.unicodeScalars where !scalar.properties.isWhitespace {
+            total += 1
+            if symbols.contains(scalar) { matched += 1 }
+        }
+        return total == 0 || Double(matched) / Double(total) > 0.85
     }
 }
 
 enum HomebrewParser {
-    static func parseInfoJSON(_ data: Data) throws -> [HomebrewPackage] {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return []
-        }
-        let formulae = (root["formulae"] as? [[String: Any]] ?? []).compactMap(parseFormula)
-        let casks = (root["casks"] as? [[String: Any]] ?? []).compactMap(parseCask)
-        return (formulae + casks).sorted { lhs, rhs in
-            if lhs.kind != rhs.kind { return lhs.kind == .cask }
-            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
-        }
-    }
-
-    static func parseInfoCommandOutput(_ output: String) throws -> [HomebrewPackage] {
-        let data = Data(output.utf8)
+    private static func decodeOutput<T>(_ output: String, accepts: (Data) -> Bool,
+                                        decode: (Data) throws -> T) throws -> T {
         do {
-            return try parseInfoJSON(data)
+            return try decode(Data(output.utf8))
         } catch {
-            for json in balancedJSONObjects(in: output) {
-                let jsonData = Data(json.utf8)
-                guard isInfoJSONObject(jsonData) else { continue }
-                if let packages = try? parseInfoJSON(jsonData) {
-                    return packages
-                }
+            for candidate in balancedJSONObjects(in: output) where accepts(candidate) {
+                if let decoded = try? decode(candidate) { return decoded }
             }
             throw error
         }
+    }
+
+    static func parseInfoJSON(_ data: Data) throws -> [HomebrewPackage] {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        func section(_ key: String, parse: ([String: Any]) -> HomebrewPackage?) -> [HomebrewPackage] {
+            let values = object[key] as? [[String: Any]] ?? []
+            return values.compactMap(parse).sorted {
+                $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+            }
+        }
+        return section("casks", parse: parseCask) + section("formulae", parse: parseFormula)
+    }
+
+    static func parseInfoCommandOutput(_ output: String) throws -> [HomebrewPackage] {
+        try decodeOutput(output, accepts: isInfoJSONObject, decode: parseInfoJSON)
     }
 
     static func parseSearchOutput(_ output: String,
                                   kind: HomebrewPackageKind,
                                   installed: [HomebrewPackage]) -> [HomebrewPackage] {
-        let installedByID = Dictionary(uniqueKeysWithValues: installed.map { ($0.id, $0) })
-        var seen: Set<String> = []
-        return output
-            .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { HomebrewCommandBuilder.isValidToken($0) }
-            .compactMap { token -> HomebrewPackage? in
-                let id = "\(kind.rawValue):\(token)"
-                guard seen.insert(id).inserted else { return nil }
-                if let installedPackage = installedByID[id] { return installedPackage }
-                return HomebrewPackage(kind: kind,
-                                       name: token,
-                                       displayName: token,
-                                       desc: nil,
-                                       installedVersion: nil,
-                                       stableVersion: nil,
-                                       homepage: nil)
-            }
+        let local = Dictionary(uniqueKeysWithValues: installed.map { ($0.id, $0) })
+        var tokens = Set<String>()
+        var matches = [HomebrewPackage]()
+        for line in output.split(whereSeparator: \.isNewline) {
+            let name = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard HomebrewCommandBuilder.isValidToken(name), tokens.insert(name).inserted else { continue }
+            matches.append(local["\(kind.rawValue):\(name)"] ?? HomebrewPackage(kind: kind, name: name, displayName: name))
+        }
+        return matches
     }
 
     /// Installed casks with the app bundles they install, so a package token
     /// can be traced back to the app on disk.
     static func parseInstalledCaskRecords(_ output: String) throws -> [HomebrewCaskRecord] {
-        for json in [output] + balancedJSONObjects(in: output) {
-            let data = Data(json.utf8)
-            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let casks = root["casks"] as? [[String: Any]] else { continue }
-            guard casks.allSatisfy({ ($0["installed"] as? String)?.isEmpty == false
-                && $0["artifacts"] is [[String: Any]] }) else {
-                throw HomebrewOwnershipError.unavailable
-            }
-            let records = casks.compactMap(parseCaskRecord)
-            guard records.count == casks.count else { throw HomebrewOwnershipError.unavailable }
-            return records
+        func caskRows(_ data: Data) -> [[String: Any]]? {
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            return object?["casks"] as? [[String: Any]]
         }
-        throw HomebrewOwnershipError.unavailable
+        guard let rows = caskRows(Data(output.utf8)) ?? balancedJSONObjects(in: output).lazy.compactMap(caskRows).first else {
+            throw HomebrewOwnershipError.unavailable
+        }
+        return try rows.map { row in
+            guard let record = parseCaskRecord(row) else { throw HomebrewOwnershipError.unavailable }
+            return record
+        }
     }
 
     private static func parseCaskRecord(_ item: [String: Any]) -> HomebrewCaskRecord? {
-        guard let token = item["token"] as? String,
-              HomebrewCommandBuilder.isValidToken(token) else { return nil }
-        let displayName = (item["name"] as? [String])?.first(where: { !$0.isEmpty }) ?? token
-        let installed = item["installed"] as? String
-        var appFileNames: [String] = []
-        var appPaths: [String] = []
-        for artifact in (item["artifacts"] as? [Any] ?? []) {
-            guard let entry = artifact as? [String: Any],
-                  let apps = entry["app"] as? [Any] else { continue }
-            // A package can rename the bundle it installs. Prefer that target
-            // name, then keep the source name as a fallback for older output.
-            var targets: [String] = []
-            var sources: [String] = []
-            if let target = entry["target"] as? String { targets.append(target) }
-            for app in apps {
-                if let source = app as? String {
-                    sources.append(source)
-                } else if let mapping = app as? [String: Any],
-                          let target = mapping["target"] as? String {
-                    targets.append(target)
-                }
+        guard let token = item["token"] as? String, HomebrewCommandBuilder.isValidToken(token),
+              let version = item["installed"] as? String, !version.isEmpty,
+              let artifacts = item["artifacts"] as? [[String: Any]] else { return nil }
+        let title = (item["name"] as? [String])?.first { !$0.isEmpty }
+        var names = [String]()
+        var paths = [String]()
+        var knownNames = Set<String>()
+        var knownPaths = Set<String>()
+        for entry in artifacts {
+            guard let values = entry["app"] as? [Any] else { continue }
+            let sources = values.compactMap { $0 as? String }
+            let targets = [entry["target"] as? String].compactMap { $0 } + values.compactMap {
+                ($0 as? [String: Any])?["target"] as? String
             }
-            for candidate in targets.isEmpty ? sources : targets {
-                let fileName = URL(fileURLWithPath: candidate).lastPathComponent
-                if fileName.hasSuffix(".app"), !appFileNames.contains(fileName) {
-                    appFileNames.append(fileName)
-                }
+            // A renamed app has a single display filename but either absolute path can prove ownership.
+            for source in targets.isEmpty ? sources : targets {
+                let name = URL(fileURLWithPath: source).lastPathComponent
+                if name.hasSuffix(".app") && knownNames.insert(name).inserted { names.append(name) }
             }
-            for candidate in targets + sources where candidate.hasPrefix("/") {
-                let path = URL(fileURLWithPath: candidate).standardizedFileURL.path
-                if path.hasSuffix(".app"), !appPaths.contains(path) {
-                    appPaths.append(path)
-                }
+            for absolute in (targets + sources) where absolute.first == "/" {
+                let path = URL(fileURLWithPath: absolute).standardizedFileURL.path
+                if path.hasSuffix(".app") && knownPaths.insert(path).inserted { paths.append(path) }
             }
         }
-        return HomebrewCaskRecord(token: token,
-                                  displayName: displayName,
-                                  installedVersion: installed?.isEmpty == false ? installed : nil,
-                                  appFileNames: appFileNames,
-                                  appPaths: appPaths)
+        return HomebrewCaskRecord(token: token, displayName: title ?? token, installedVersion: version,
+                                  appFileNames: names, appPaths: paths)
     }
 
     static func parseOutdatedJSON(_ data: Data) throws -> [String: HomebrewPackageUpdate] {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        let updates = HomebrewPackageKind.allCases.flatMap { kind -> [HomebrewPackageUpdate] in
+            let section = kind == .formula ? "formulae" : "casks"
+            let rows = object[section] as? [[String: Any]] ?? []
+            return rows.compactMap { parseOutdatedItem($0, kind: kind) }
         }
-        let formulae = (root["formulae"] as? [[String: Any]] ?? [])
-            .compactMap { parseOutdatedItem($0, kind: .formula) }
-        let casks = (root["casks"] as? [[String: Any]] ?? [])
-            .compactMap { parseOutdatedItem($0, kind: .cask) }
-        return Dictionary(uniqueKeysWithValues: (formulae + casks).map { ($0.id, $0) })
+        return Dictionary(uniqueKeysWithValues: updates.map { ($0.id, $0) })
     }
 
     static func parseOutdatedCommandOutput(_ output: String) throws -> [String: HomebrewPackageUpdate] {
-        let data = Data(output.utf8)
-        do {
-            return try parseOutdatedJSON(data)
-        } catch {
-            for json in balancedJSONObjects(in: output) {
-                let jsonData = Data(json.utf8)
-                guard isOutdatedJSONObject(jsonData) else { continue }
-                if let updates = try? parseOutdatedJSON(jsonData) {
-                    return updates
-                }
-            }
-            throw error
-        }
+        try decodeOutput(output, accepts: isOutdatedJSONObject, decode: parseOutdatedJSON)
     }
 
     private static func parseFormula(_ item: [String: Any]) -> HomebrewPackage? {
-        guard let name = item["name"] as? String,
-              HomebrewCommandBuilder.isValidToken(name) else { return nil }
-        let fullName = item["full_name"] as? String
-        let identifier = fullName.flatMap { fullName in
-            HomebrewCommandBuilder.isValidToken(fullName) ? fullName : nil
-        } ?? name
-        let installed = item["installed"] as? [[String: Any]] ?? []
-        let installedVersions = installed.compactMap { $0["version"] as? String }
-        let stable = (item["versions"] as? [String: Any])?["stable"] as? String
-        let onRequestFlags = installed.compactMap { $0["installed_on_request"] as? Bool }
-        let requires = installed
-            .flatMap { $0["runtime_dependencies"] as? [[String: Any]] ?? [] }
-            .compactMap { $0["full_name"] as? String }
-        return HomebrewPackage(kind: .formula,
-                               name: identifier,
-                               displayName: fullName ?? name,
-                               desc: item["desc"] as? String,
-                               installedVersion: installedVersions.isEmpty ? nil : installedVersions.joined(separator: ", "),
-                               stableVersion: stable,
-                               homepage: item["homepage"] as? String,
-                               installedOnRequest: onRequestFlags.isEmpty ? nil : onRequestFlags.contains(true),
-                               requires: requires)
+        guard let short = item["name"] as? String, HomebrewCommandBuilder.isValidToken(short) else { return nil }
+        let title = item["full_name"] as? String ?? short
+        var package = HomebrewPackage(kind: .formula,
+                                      name: HomebrewCommandBuilder.isValidToken(title) ? title : short,
+                                      displayName: title, desc: item["desc"] as? String,
+                                      stableVersion: (item["versions"] as? [String: Any])?["stable"] as? String,
+                                      homepage: item["homepage"] as? String)
+        var versions = [String]()
+        for receipt in item["installed"] as? [[String: Any]] ?? [] {
+            if let version = receipt["version"] as? String { versions.append(version) }
+            if let flag = receipt["installed_on_request"] as? Bool {
+                package.installedOnRequest = flag || package.installedOnRequest == true
+            }
+            if let runtime = receipt["runtime_dependencies"] as? [[String: Any]] {
+                package.requires.append(contentsOf: runtime.compactMap { $0["full_name"] as? String })
+            }
+        }
+        if !versions.isEmpty { package.installedVersion = versions.joined(separator: ", ") }
+        return package
     }
 
     private static func parseCask(_ item: [String: Any]) -> HomebrewPackage? {
-        guard let token = item["token"] as? String,
-              HomebrewCommandBuilder.isValidToken(token) else { return nil }
-        let displayName: String
-        if let names = item["name"] as? [String], let first = names.first, !first.isEmpty {
-            displayName = first
-        } else {
-            displayName = token
+        guard let token = item["token"] as? String, HomebrewCommandBuilder.isValidToken(token) else { return nil }
+        let title = (item["name"] as? [String])?.first ?? ""
+        var cask = HomebrewPackage(kind: .cask, name: token, displayName: title.isEmpty ? token : title,
+                                   desc: item["desc"] as? String, stableVersion: item["version"] as? String,
+                                   homepage: item["homepage"] as? String)
+        if let version = item["installed"] as? String, !version.isEmpty { cask.installedVersion = version }
+        if let dependencies = item["depends_on"] as? [String: Any] {
+            cask.requires = dependencies["formula"] as? [String] ?? []
         }
-        let installed = item["installed"] as? String
-        let dependsOn = item["depends_on"] as? [String: Any]
-        return HomebrewPackage(kind: .cask,
-                               name: token,
-                               displayName: displayName,
-                               desc: item["desc"] as? String,
-                               installedVersion: installed?.isEmpty == false ? installed : nil,
-                               stableVersion: item["version"] as? String,
-                               homepage: item["homepage"] as? String,
-                               requires: dependsOn?["formula"] as? [String] ?? [])
+        return cask
     }
 
     private static func parseOutdatedItem(_ item: [String: Any],
@@ -1008,57 +879,39 @@ enum HomebrewParser {
         }
     }
 
-    private static func balancedJSONObjects(in output: String) -> [String] {
-        var objects: [String] = []
-        var start: String.Index?
-        var depth = 0
-        var inString = false
-        var escaping = false
-
-        var index = output.startIndex
-        while index < output.endIndex {
-            let character = output[index]
-
-            if start == nil {
-                if character == "{" {
-                    start = index
-                    depth = 1
-                    inString = false
-                    escaping = false
-                }
-                index = output.index(after: index)
-                continue
-            }
-
-            if inString {
-                if escaping {
-                    escaping = false
-                } else if character == "\\" {
-                    escaping = true
-                } else if character == "\"" {
-                    inString = false
-                }
-            } else if character == "\"" {
-                inString = true
-            } else if character == "{" {
-                depth += 1
-            } else if character == "}" {
-                depth -= 1
-                if depth == 0, let objectStart = start {
-                    let end = output.index(after: index)
-                    objects.append(String(output[objectStart..<end]))
-                    start = nil
-                    depth = 0
-                }
-                if depth < 0 {
-                    start = nil
-                    depth = 0
+    private static func balancedJSONObjects(in output: String) -> [Data] {
+        enum State { case outside, object, string, escaped }
+        var state = State.outside
+        var start = output.startIndex
+        var nesting = 0
+        var result = [Data]()
+        for index in output.indices {
+            let char = output[index]
+            switch state {
+            case .outside:
+                guard char == "{" else { continue }
+                state = .object
+                start = index
+                nesting = 1
+            case .escaped:
+                state = .string
+            case .string:
+                if char == "\\" { state = .escaped }
+                if char == "\"" { state = .object }
+            case .object:
+                switch char {
+                case "\"": state = .string
+                case "{": nesting += 1
+                case "}":
+                    nesting -= 1
+                    if nesting == 0 {
+                        result.append(Data(output[start...index].utf8))
+                        state = .outside
+                    }
+                default: break
                 }
             }
-
-            index = output.index(after: index)
         }
-
-        return objects
+        return result
     }
 }

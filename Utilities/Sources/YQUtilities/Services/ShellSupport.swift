@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Share AppleScript quoting and separate prompt admission from probe resumption.
 
 import AppKit
 import CoreServices
@@ -50,18 +51,15 @@ enum AdminShell {
     }
 
     private static func runSync(_ command: String, prompt: String, origin: RequestOrigin) -> Bool {
-        promptLock.lock()
-        if prompting {
-            promptLock.unlock()
-            return false
+        // The dialog must not hold a mutex that another main-thread
+        // caller could block on. Reserve the slot and release it on all exits.
+        let admitted = promptLock.withLock {
+            guard !prompting else { return false }
+            prompting = true
+            return true
         }
-        prompting = true
-        promptLock.unlock()
-        defer {
-            promptLock.lock()
-            prompting = false
-            promptLock.unlock()
-        }
+        guard admitted else { return false }
+        defer { promptLock.withLock { prompting = false } }
 
         bringAppToFront()
         let source = appleScriptSource(command: command, prompt: prompt)
@@ -109,15 +107,9 @@ enum AdminShell {
     }
 
     static func appleScriptSource(command: String, prompt: String) -> String {
-        "do shell script \(appleScriptString(command)) with administrator privileges with prompt \(appleScriptString(prompt))"
+        "do shell script \(AppleScriptRunner.literal(command)) with administrator privileges with prompt \(AppleScriptRunner.literal(prompt))"
     }
 
-    private static func appleScriptString(_ value: String) -> String {
-        let escaped = value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "\"\(escaped)\""
-    }
 }
 
 /// NOPASSWD rule restricted to `pmset disablesleep 0/1`, so closed-lid mode can
@@ -208,25 +200,21 @@ enum Sudoers {
                                               completion: @escaping (Bool) -> Void) {
         sleepStateQueue.async {
             sleepStateProbeSuspensions += 1
-            let finish: (Bool) -> Void = { ok in
+            func resumeProbes(_ restored: Bool) {
                 sleepStateQueue.async {
                     sleepStateProbeSuspensions -= 1
-                    completion(ok)
+                    completion(restored)
                 }
             }
-            // A failed enable may never have set the override. Once probes
-            // are suspended, a confirmed off needs no further authorization.
             let report = Shell.run("/usr/bin/pmset", ["-g"])
-            if report.status == 0, !SudoersSupport.sleepDisabled(inPmsetOutput: report.output) {
-                finish(true)
-                return
-            }
-            DispatchQueue.main.async {
-                guard shouldProceed() else {
-                    finish(false)
-                    return
+            let needsPrompt = report.status != 0 || SudoersSupport.sleepDisabled(inPmsetOutput: report.output)
+            if needsPrompt {
+                DispatchQueue.main.async {
+                    guard shouldProceed() else { return resumeProbes(false) }
+                    AdminShell.run("pmset disablesleep 0", prompt: prompt, completion: resumeProbes)
                 }
-                AdminShell.run("pmset disablesleep 0", prompt: prompt, completion: finish)
+            } else {
+                resumeProbes(true)
             }
         }
     }

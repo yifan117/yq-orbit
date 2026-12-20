@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Separate local volume eligibility from capacity and device metadata.
 // Modified by YQ Software Solutions on 2026-12-20: track per-disk activity and share registry traversal.
 
 import Darwin
@@ -144,50 +145,32 @@ final class DiskSampler {
     }
 
     private static func mountedVolumes() -> [MountedVolume] {
-        let keys: Set<URLResourceKey> = [
-            .volumeNameKey,
-            .volumeLocalizedNameKey,
-            .volumeTotalCapacityKey,
-            .volumeAvailableCapacityKey,
-            .volumeIsInternalKey,
-            .volumeIsReadOnlyKey,
-            .volumeIsRemovableKey,
-            .volumeIsEjectableKey,
-            .volumeIsLocalKey,
-            .volumeUUIDStringKey,
+        let properties: Set<URLResourceKey> = [
+            .volumeNameKey, .volumeLocalizedNameKey, .volumeUUIDStringKey, .volumeIsLocalKey,
+            .volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeIsReadOnlyKey,
+            .volumeIsInternalKey, .volumeIsRemovableKey, .volumeIsEjectableKey
         ]
-        guard let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys),
-                                                               options: [.skipHiddenVolumes]) else {
-            return []
+        let mounts = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(properties),
+                                                           options: [.skipHiddenVolumes]) ?? []
+        var result: [MountedVolume] = []
+        result.reserveCapacity(mounts.count)
+        for mount in mounts {
+            guard let resource = try? mount.resourceValues(forKeys: properties), resource.volumeIsLocal != false,
+                  let size = positiveUInt(resource.volumeTotalCapacity), size > 0 else { continue }
+            // A missing free space measurement must never trigger a full disk alert.
+            let free = positiveUInt(resource.volumeAvailableCapacity)
+            let important = importantFree(for: mount, isReadOnly: resource.volumeIsReadOnly == true)
+            guard let capacity = DiskSupport.capacity(total: size, rawFree: free, importantFree: important) else { continue }
+            let identity = statfsIdentity(for: mount.path)
+            let label = resource.volumeLocalizedName ?? resource.volumeName ?? mount.lastPathComponent
+            result.append(MountedVolume(
+                name: label.isEmpty ? mount.path : label, mountPath: mount.path, volumeUUID: resource.volumeUUIDString,
+                totalBytes: size, freeBytes: capacity.free, purgeableBytes: capacity.purgeable, usedBytes: capacity.used,
+                isInternal: resource.volumeIsInternal == true, isRemovable: resource.volumeIsRemovable == true,
+                isEjectable: resource.volumeIsEjectable == true, bsdName: identity.bsdName,
+                fileSystemType: identity.fileSystemType))
         }
-
-        return urls.compactMap { url in
-            guard let values = try? url.resourceValues(forKeys: keys),
-                  values.volumeIsLocal != false,
-                  let total = positiveUInt(values.volumeTotalCapacity),
-                  total > 0 else { return nil }
-            // Missing capacity is not evidence that a volume is full. As with
-            // a missing total, leave it out until a current reading is available.
-            guard let capacity = DiskSupport.capacity(
-                total: total,
-                rawFree: positiveUInt(values.volumeAvailableCapacity),
-                importantFree: importantFree(for: url, isReadOnly: values.volumeIsReadOnly == true)
-            ) else { return nil }
-            let name = values.volumeLocalizedName ?? values.volumeName ?? url.lastPathComponent
-            let identity = statfsIdentity(for: url.path)
-            return MountedVolume(name: name.isEmpty ? url.path : name,
-                                 mountPath: url.path,
-                                 volumeUUID: values.volumeUUIDString,
-                                 totalBytes: total,
-                                 freeBytes: capacity.free,
-                                 purgeableBytes: capacity.purgeable,
-                                 usedBytes: capacity.used,
-                                 isInternal: values.volumeIsInternal ?? false,
-                                 isRemovable: values.volumeIsRemovable ?? false,
-                                 isEjectable: values.volumeIsEjectable ?? false,
-                                 bsdName: identity.bsdName,
-                                 fileSystemType: identity.fileSystemType)
-        }
+        return result
     }
 
     private static func statfsIdentity(for mountPath: String) -> (bsdName: String?, fileSystemType: String?) {
@@ -347,14 +330,9 @@ final class DiskSampler {
         }
         defer { IOObjectRelease(iterator) }
 
-        var child = IOIteratorNext(iterator)
-        while child != 0 {
-            if let name = wholeDiskBSDName(descendingFrom: child) {
-                IOObjectRelease(child)
-                return name
-            }
-            IOObjectRelease(child)
-            child = IOIteratorNext(iterator)
+        while case let child = IOIteratorNext(iterator), child != 0 {
+            defer { IOObjectRelease(child) }
+            if let disk = wholeDiskBSDName(descendingFrom: child) { return disk }
         }
         return nil
     }

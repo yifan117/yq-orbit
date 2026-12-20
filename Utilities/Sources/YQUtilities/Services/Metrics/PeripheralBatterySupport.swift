@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Normalise numeric battery fields and select the lowest accessory in one pass.
 // Modified by YQ Software Solutions on 2026-12-20: resolve composite HID priority and decode connected Bluetooth accessories.
 
 import Foundation
@@ -45,39 +46,18 @@ enum PeripheralBatterySupport {
     ]
 
     static func percent(from value: Any?) -> Int? {
-        let raw: Double?
-        switch value {
-        case let number as NSNumber:
-            raw = number.doubleValue
-        case let int as Int:
-            raw = Double(int)
-        case let double as Double:
-            raw = double
-        case let float as Float:
-            raw = Double(float)
-        case let string as String:
-            let cleaned = string
-                .replacingOccurrences(of: "%", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            raw = Double(cleaned)
-        default:
-            raw = nil
+        let number: Double?
+        if let text = value as? String {
+            number = Double(text.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespacesAndNewlines))
+        } else {
+            number = (value as? NSNumber)?.doubleValue
         }
-        guard let raw, raw.isFinite else { return nil }
-        // Failable, not clamping: a value past Int.max is a device lying, not a
-        // 0...100 reading, so it returns nil like every other unusable input.
-        guard let rounded = Int(exactly: raw.rounded()) else { return nil }
-        guard (0...100).contains(rounded) else { return nil }
-        return rounded
+        guard let rounded = number?.rounded(), (0...100).contains(rounded) else { return nil }
+        return Int(rounded)
     }
 
     static func percent(in properties: [String: Any]) -> Int? {
-        for key in percentKeys {
-            if let percent = percent(from: properties[key]) {
-                return percent
-            }
-        }
-        return nil
+        percentKeys.lazy.compactMap { percent(from: properties[$0]) }.first
     }
 
     static func bool(from value: Any?) -> Bool {
@@ -112,21 +92,12 @@ enum PeripheralBatterySupport {
     }
 
     static func name(in properties: [String: Any]) -> String? {
-        for key in ["Product", "ProductName", "DeviceName", "IOProviderClass"] {
-            if let name = string(from: properties[key]) {
-                return name
-            }
-        }
-        return nil
+        ["Product", "ProductName", "DeviceName", "IOProviderClass"].lazy
+            .compactMap { string(from: properties[$0]) }.first
     }
 
     static func isBuiltIn(_ properties: [String: Any]) -> Bool {
-        for key in ["Built-In", "BuiltIn", "Builtin", "built-in"] {
-            if bool(from: properties[key]) {
-                return true
-            }
-        }
-        return false
+        ["Built-In", "BuiltIn", "Builtin", "built-in"].contains { bool(from: properties[$0]) }
     }
 
     static func usagePairs(from value: Any?) -> [[String: Any]] {
@@ -280,17 +251,19 @@ enum PeripheralBatterySupport {
         return nil
     }
 
-    static func sorted(_ devices: [PeripheralBatteryDevice]) -> [PeripheralBatteryDevice] {
-        devices.sorted {
-            if $0.percent != $1.percent { return $0.percent < $1.percent }
-            if $0.kind != $1.kind { return $0.kind < $1.kind }
-            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+    private static func precedes(_ left: PeripheralBatteryDevice, _ right: PeripheralBatteryDevice) -> Bool {
+        if left.percent == right.percent, left.kind == right.kind {
+            return left.name.localizedCaseInsensitiveCompare(right.name) == .orderedAscending
         }
+        return (left.percent, left.kind) < (right.percent, right.kind)
+    }
+
+    static func sorted(_ devices: [PeripheralBatteryDevice]) -> [PeripheralBatteryDevice] {
+        devices.sorted(by: precedes)
     }
 
     static func menuBarMetric(for devices: [PeripheralBatteryDevice]) -> (label: String, value: String)? {
-        let devices = sorted(devices)
-        guard let first = devices.first else { return nil }
+        guard let first = devices.min(by: precedes) else { return nil }
         let extra = devices.count > 1 ? "+\(min(9, devices.count - 1))" : ""
         return (first.kind.menuLabel, "\(first.percent)%\(extra)")
     }

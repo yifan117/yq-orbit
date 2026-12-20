@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ Software Solutions, 2026-12-20. Reworked process snapshots, ordering and action scheduling.
+// Modified by YQ Software Solutions on 2026-12-20: isolate administrator fallback and recheck process identity.
 
 import AppKit
 import Darwin
@@ -248,37 +249,36 @@ final class KillProcessService: ObservableObject {
                            force: Bool,
                            adminPromptProcessName: String) -> Set<pid_t> {
         var removed = Set<pid_t>()
-        var needsAdmin: [AdminKillTarget] = []
-        for target in targets {
-            guard !Self.isProtected(pid: target.pid), Self.identityMatches(target) else { continue }
+        let pending = targets.compactMap { target -> AdminKillTarget? in
+            guard !Self.isProtected(pid: target.pid), Self.identityMatches(target) else { return nil }
             switch Self.attemptDirectKill(target: target, force: force) {
-            case .killed, .alreadyGone:
+            case .failed, .stale: return nil
+            case .alreadyGone, .killed:
                 removed.insert(target.pid)
+                return nil
             case .needsAdmin:
-                if let description = Self.currentStartDescription(pid: target.pid),
-                   Self.identityMatches(target) {
-                    needsAdmin.append(AdminKillTarget(target: target,
-                                                      startDescription: description))
-                }
-            case .failed, .stale:
-                break
+                guard let start = Self.currentStartDescription(pid: target.pid),
+                      Self.identityMatches(target) else { return nil }
+                return AdminKillTarget(target: target, startDescription: start)
             }
         }
-        guard !needsAdmin.isEmpty else { return removed }
-
-        let signalFlag = force ? "-9" : "-15"
-        let command = needsAdmin.map { candidate in
-            let pid = candidate.target.pid
-            return "if [ \"$(LC_ALL=C /bin/ps -p \(pid) -o lstart= | /usr/bin/xargs)\" = '\(candidate.startDescription)' ]; then /bin/kill \(signalFlag) \(pid); fi"
-        }.joined(separator: "; ")
-        let prompt = String(format: FeatureStrings.killProcess(L10n.shared.language).adminPromptFormat,
-                            adminPromptProcessName)
-        if AdminShell.runSync(command, prompt: prompt) {
-            for candidate in needsAdmin where !Self.identityMatches(candidate.target) {
-                removed.insert(candidate.target.pid)
-            }
+        if !pending.isEmpty {
+            removed.formUnion(Self.requestAdminTermination(pending, force: force, name: adminPromptProcessName))
         }
         return removed
+    }
+
+    private static func requestAdminTermination(_ pending: [AdminKillTarget], force: Bool, name: String) -> Set<pid_t> {
+        let flag = force ? "-9" : "-15"
+        let commands = pending.map { item in
+            let pid = item.target.pid
+            let stamp = "$(LC_ALL=C /bin/ps -p \(pid) -o lstart= | /usr/bin/xargs)"
+            return "if [ \"\(stamp)\" = '\(item.startDescription)' ]; then /bin/kill \(flag) \(pid); fi"
+        }
+        let format = FeatureStrings.killProcess(L10n.shared.language).adminPromptFormat
+        let prompt = String(format: format, name)
+        guard AdminShell.runSync(commands.joined(separator: "; "), prompt: prompt) else { return [] }
+        return Set(pending.compactMap { identityMatches($0.target) ? nil : $0.target.pid })
     }
 
     private static func attemptDirectKill(target: KillTarget, force: Bool) -> DirectKillResult {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Unify wheel conversion, gesture state and target lookup.
+// Modified by YQ Software Solutions on 2026-12-20. Classify wheel phases and search the timestamp ring by distance.
 
 import Foundation
 import CoreGraphics
@@ -377,22 +378,14 @@ enum ScrollWheelSupport {
 
     static func isMouseWheel(_ traits: ScrollWheelEventTraits,
                              secondsSinceLastGesturePhase: TimeInterval?) -> Bool {
-        if !traits.isContinuous {
-            return true
+        guard traits.isContinuous else { return true }
+        switch (traits.momentumPhase, traits.scrollPhase, traits.scrollCount) {
+        case (0, 0, 0): return true
+        case (0, 0, _):
+            // Preserve touch classification across the gap before momentum.
+            return secondsSinceLastGesturePhase.map { !($0 <= touchGestureGraceSeconds) } ?? true
+        default: return false
         }
-        guard traits.momentumPhase == 0, traits.scrollPhase == 0 else {
-            return false
-        }
-        // Trackpads/Magic Mouse can emit a phaseless transition event between
-        // gesture end and momentum start that still carries the gesture's
-        // scrollCount. Mouse wheels that report continuous never emit phases,
-        // so only events right after a phased one are treated as touch.
-        if traits.scrollCount != 0,
-           let elapsed = secondsSinceLastGesturePhase,
-           elapsed <= touchGestureGraceSeconds {
-            return false
-        }
-        return true
     }
 
     /// Shift redirects a discrete vertical wheel tick sideways above the event tap.
@@ -403,14 +396,14 @@ enum ScrollWheelSupport {
                               shiftRedirectsVertical: Bool,
                               invertVertical: Bool,
                               invertHorizontal: Bool) -> ScrollWheelInversionPlan {
-        let shiftRedirectsVertically = shiftRedirectsVertical
-            && hasVerticalMovement
-            && !hasHorizontalMovement
-        return ScrollWheelInversionPlan(
-            vertical: hasVerticalMovement
-                && (shiftRedirectsVertically ? invertHorizontal : invertVertical),
-            horizontal: hasHorizontalMovement && invertHorizontal
-        )
+        switch (hasVerticalMovement, hasHorizontalMovement) {
+        case (true, false):
+            return .init(vertical: shiftRedirectsVertical ? invertHorizontal : invertVertical, horizontal: false)
+        case (true, true):
+            return .init(vertical: invertVertical, horizontal: invertHorizontal)
+        case (false, _):
+            return .init(vertical: false, horizontal: hasHorizontalMovement && invertHorizontal)
+        }
     }
 }
 
@@ -473,8 +466,7 @@ extension ScrollWheelSupport {
     /// fraction, and the sign is untouched.
     static func linearLines(ticks: Double, linesPerNotch: Int) -> Double {
         guard ticks.isFinite, ticks != 0 else { return 0 }
-        let lines = min(abs(ticks), 1) * Double(sanitizedLinesPerNotch(linesPerNotch))
-        return ticks < 0 ? -lines : lines
+        return max(-1, min(1, ticks)) * Double(sanitizedLinesPerNotch(linesPerNotch))
     }
 
     /// The fields to write back into a wheel event under linear scrolling,
@@ -640,12 +632,18 @@ struct ScrollWheelHIDStageLedger {
         guard sourceProcessID != 0 else { return true }
         guard raw != 0 else { return false }
         let nanoseconds = EventTimestamp.nanoseconds(raw: raw, nowTicks: nowTicks, timebase: timebase)
-        // Search recent arrivals first without assuming timestamp order.
-        let lower = nanoseconds > Self.tolerance ? nanoseconds - Self.tolerance : 1
-        let upper = min(nanoseconds, UInt64.max - Self.tolerance) + Self.tolerance
-        let range = lower...upper
-        return timestamps[..<next].reversed().contains(where: range.contains)
-            || timestamps[next...].reversed().contains(where: range.contains)
+        // Walk backwards through the ring. Compare absolute distances without
+        // constructing an overflowing range near UInt64.max.
+        var cursor = next
+        for _ in timestamps.indices {
+            if cursor == 0 { cursor = timestamps.endIndex }
+            cursor -= 1
+            let candidate = timestamps[cursor]
+            if candidate == 0 { continue }
+            let gap = max(candidate, nanoseconds) - min(candidate, nanoseconds)
+            if gap <= Self.tolerance { return true }
+        }
+        return false
     }
 
     mutating func reset() {
@@ -780,13 +778,17 @@ final class ScrollWheelTargetCache {
 
     static func windows(in windows: [[String: Any]], ownProcessID: Int32,
                         clickThroughWindowIDs: Set<CGWindowID>) -> [Window] {
-        windows.compactMap { window in
-            guard let frame = WindowServerSupport.bounds(from: window),
-                  (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0 else { return nil }
-            let isOwn = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == ownProcessID
-            if isOwn, let number = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-               clickThroughWindowIDs.contains(number) { return nil }
-            return Window(frame: frame, isOwn: isOwn)
+        var visible: [Window] = []
+        visible.reserveCapacity(windows.count)
+        for row in windows {
+            let opacity = (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            guard opacity > 0, let rect = WindowServerSupport.bounds(from: row) else { continue }
+            let owner = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+            if owner == ownProcessID,
+               let id = (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+               clickThroughWindowIDs.contains(id) { continue }
+            visible.append(Window(frame: rect, isOwn: owner == ownProcessID))
         }
+        return visible
     }
 }

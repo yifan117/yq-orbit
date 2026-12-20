@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Overlay lifecycle.
 
 import AppKit
 import Metal
@@ -73,17 +74,7 @@ final class ExtraBrightnessService: ObservableObject {
     private init() {}
 
     func syncWithPreferences() {
-        refreshSupported()
-        let enabled = AppFeature.extraBrightness.isAvailable
-            && UserDefaults.standard.bool(forKey: DefaultsKey.extraBrightnessEnabled)
-        if enabled, supported {
-            start()
-        } else if enabled {
-            installObserver()
-            stop(preservingObservers: true)
-        } else {
-            stop()
-        }
+        reconcileScreen(preferencesChanged: true)
     }
 
     /// Re-applies a level change immediately instead of waiting for the poll.
@@ -136,16 +127,9 @@ final class ExtraBrightnessService: ObservableObject {
         return NSScreen.screens.first { Self.displayID(of: $0) == overlayDisplayID }
     }
 
-    private func refreshSupported() {
-        let now = Self.builtInXDRScreen() != nil
-        if supported != now { supported = now }
-    }
-
     // MARK: - Lifecycle
 
-    private func start() {
-        guard pollTimer == nil else { return }
-        guard let screen = Self.builtInXDRScreen() else { return }
+    private func start(on screen: NSScreen) {
         showOverlay(on: screen)
         installObserver()
         // Four presents a second: the headroom grant follows recent extended
@@ -229,56 +213,53 @@ final class ExtraBrightnessService: ObservableObject {
             handleScreenChange()
             return
         }
-        if !overlayWindows.isEmpty, let triggerWindow,
-           ExtraBrightnessSupport.canReuseSpaceWindows(
-               sameDisplay: overlayDisplayID == Self.displayID(of: screen),
-               inOwnSpace: overlaySpace != nil,
-               overlayOnActiveSpace: overlayWindows.allSatisfy(\.isOnActiveSpace),
-               triggerOnActiveSpace: triggerWindow.isOnActiveSpace) {
-            renderIfNeeded()
-            return
-        }
-        showOverlay(on: screen)
+        let windows = overlayWindows
+        let reusable = !windows.isEmpty && triggerWindow.map { trigger in
+            ExtraBrightnessSupport.canReuseSpaceWindows(
+                sameDisplay: overlayDisplayID == Self.displayID(of: screen), inOwnSpace: overlaySpace != nil,
+                overlayOnActiveSpace: windows.allSatisfy(\.isOnActiveSpace),
+                triggerOnActiveSpace: trigger.isOnActiveSpace)
+        } == true
+        if !reusable { showOverlay(on: screen) }
         renderIfNeeded()
     }
 
     private func handleScreenChange() {
-        refreshSupported()
-        let enabled = AppFeature.extraBrightness.isAvailable
-            && UserDefaults.standard.bool(forKey: DefaultsKey.extraBrightnessEnabled)
-        guard enabled else {
+        reconcileScreen(preferencesChanged: false)
+    }
+
+    private func reconcileScreen(preferencesChanged: Bool) {
+        let panel = Self.builtInXDRScreen()
+        if supported != (panel != nil) { supported = panel != nil }
+        guard AppFeature.extraBrightness.isAvailable,
+              UserDefaults.standard.bool(forKey: DefaultsKey.extraBrightnessEnabled) else {
             stop()
             return
         }
-        guard let screen = Self.builtInXDRScreen() else {
-            // Built-in display gone (clamshell): release everything; the
-            // preference stays on and a later screen change brings it back.
+        guard let panel else {
+            // Keep listening while the lid is closed.
+            if preferencesChanged { installObserver() }
             stop(preservingObservers: true)
             return
         }
         guard pollTimer != nil else {
-            start()
+            start(on: panel)
             return
         }
-        // The same panel re-announces itself in storms: an EDR headroom ramp
-        // alone fires this notification over a hundred times in two seconds
-        // (measured), and HDR video starting or going fullscreen ramps the
-        // headroom every time. Rebuilding the overlay for each one blinked
-        // the boost off and on; with the panel and frame unchanged nothing
-        // happens here at all and the poll keeps its own pace.
-        if !overlayWindows.isEmpty, overlayDisplayID == Self.displayID(of: screen) {
-            let frames = ExtraBrightnessSupport.overlayFrames(for: screen.frame)
-            if overlayWindows.map(\.frame) != frames {
-                for (window, frame) in zip(overlayWindows, frames) {
-                    window.setFrame(frame, display: false)
-                }
-                triggerWindow?.setFrame(Self.triggerFrame(on: screen), display: false)
-                renderIfNeeded()
-            }
-        } else {
-            showOverlay(on: screen)
-            renderIfNeeded()
+        guard !preferencesChanged else { return }
+        let windows = overlayWindows
+        switch ExtraBrightnessSupport.geometryChange(sameDisplay: overlayDisplayID == Self.displayID(of: panel),
+                                                     existing: windows.map(\.frame), screen: panel.frame) {
+        case .unchanged:
+            // A headroom notification alone must never restart the boost.
+            return
+        case .replace:
+            showOverlay(on: panel)
+        case .resize(let frames):
+            for (window, frame) in zip(windows, frames) { window.setFrame(frame, display: false) }
+            triggerWindow?.setFrame(Self.triggerFrame(on: panel), display: false)
         }
+        renderIfNeeded()
     }
 
     private static func displayID(of screen: NSScreen) -> UInt32? {

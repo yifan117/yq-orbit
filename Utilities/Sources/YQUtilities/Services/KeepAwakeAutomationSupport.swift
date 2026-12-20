@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions on 2026-12-20. Model automation transitions and anchor grace to the disconnect edge.
 
 import Foundation
 
@@ -24,18 +25,14 @@ struct KeepAwakePowerDisconnectGrace {
                            onPower: Bool,
                            delaySeconds: Int,
                            now: ContinuousClock.Instant = .now) -> ContinuousClock.Instant? {
-        guard powerEnabled, !onPower, delaySeconds > 0 else {
-            disconnectedAt = nil
-            return nil
-        }
-        if wasOnPower { disconnectedAt = now }
-        guard let disconnectedAt else { return nil }
-        let deadline = disconnectedAt + .seconds(delaySeconds)
-        guard now < deadline else {
-            self.disconnectedAt = nil
-            return nil
-        }
-        return deadline
+        // Recalculate from the unplug edge when the user edits the delay.
+        let origin = wasOnPower ? now : disconnectedAt
+        disconnectedAt = nil
+        guard powerEnabled, !onPower, delaySeconds > 0, let origin else { return nil }
+        let expiry = origin + .seconds(delaySeconds)
+        guard expiry > now else { return nil }
+        disconnectedAt = origin
+        return expiry
     }
 }
 
@@ -77,8 +74,7 @@ enum KeepAwakeAutomationSupport {
     static func selectedAppsAreRunning(selectedBundleIDs: [String],
                                        runningBundleIDs: [String]) -> Bool {
         guard !selectedBundleIDs.isEmpty else { return false }
-        let selected = Set(selectedBundleIDs)
-        return runningBundleIDs.contains(where: selected.contains)
+        return !Set(selectedBundleIDs).isDisjoint(with: runningBundleIDs)
     }
 
     static func matchingConditions(externalDisplayEnabled: Bool,
@@ -105,13 +101,11 @@ enum KeepAwakeAutomationSupport {
                                   powerEnabled: Bool,
                                   runningAppsEnabled: Bool,
                                   hasSelectedApps: Bool = true) -> Set<KeepAwakeAutomationCondition> {
-        Set(KeepAwakeAutomationCondition.allCases.filter { condition in
-            switch condition {
-            case .externalDisplay: return externalDisplayEnabled
-            case .power: return powerEnabled
-            case .runningApps: return runningAppsEnabled && hasSelectedApps
-            }
-        })
+        var rules: Set<KeepAwakeAutomationCondition> = []
+        if externalDisplayEnabled { rules.insert(.externalDisplay) }
+        if powerEnabled { rules.insert(.power) }
+        if runningAppsEnabled && hasSelectedApps { rules.insert(.runningApps) }
+        return rules
     }
 
     /// Whether the automation should hold a session open. Any (the default,
@@ -162,12 +156,12 @@ enum KeepAwakeAutomationSupport {
                        requireAll: Bool = false,
                        sessionActive: Bool,
                        automaticSessionActive: Bool) -> KeepAwakeAutomationAction {
-        guard featureAvailable,
-              conditionsSatisfied(matching: matchingConditions,
-                                  enabled: enabledConditions,
-                                  requireAll: requireAll) else {
-            return automaticSessionActive ? .deactivate : .none
+        let eligible = featureAvailable && conditionsSatisfied(
+            matching: matchingConditions, enabled: enabledConditions, requireAll: requireAll)
+        switch (eligible, sessionActive, automaticSessionActive) {
+        case (true, false, _): return .activate
+        case (false, _, true): return .deactivate
+        default: return .none
         }
-        return sessionActive ? .none : .activate
     }
 }

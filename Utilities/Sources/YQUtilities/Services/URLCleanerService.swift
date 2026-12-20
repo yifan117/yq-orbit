@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Use one poll token for startup and edits and reject mismatched anchors early.
 
 import AppKit
 import Combine
@@ -39,7 +40,6 @@ final class URLCleanerService: ObservableObject {
 
     private var timer: Timer?
     private var lastChangeCount = 0
-    private var pollInFlight = false
     private var pollToken: PollToken?
 
     private init() {}
@@ -100,43 +100,29 @@ final class URLCleanerService: ObservableObject {
     /// same serial lane as Clipboard History, so neither service can race
     /// AppKit's pasteboard type cache while starting up.
     private func baselinePasteboard() {
-        guard !pollInFlight else { return }
-        let token = PollToken()
-        pollToken = token
-        pollInFlight = true
-        GeneralPasteboardAccess.shared.async { [weak self] in
-            guard !token.isCancelled else { return }
-            let changeCount = NSPasteboard.general.changeCount
-            DispatchQueue.main.async {
-                guard let self, self.pollToken === token else { return }
-                self.pollToken = nil
-                self.pollInFlight = false
-                guard self.isRunning else { return }
-                self.lastChangeCount = changeCount
-            }
-        }
+        enqueuePoll(since: nil)
     }
 
     private func cleanClipboardIfNeeded() {
-        guard !pollInFlight else { return }
-        let sinceChangeCount = lastChangeCount
+        enqueuePoll(since: lastChangeCount)
+    }
+
+    private func enqueuePoll(since count: Int?) {
+        guard pollToken == nil else { return }
         let token = PollToken()
         pollToken = token
-        pollInFlight = true
-        GeneralPasteboardAccess.shared.async { [weak self] in
-            guard !token.isCancelled else { return }
-            let result = Self.pollPasteboard(sinceChangeCount: sinceChangeCount, token: token)
-            DispatchQueue.main.async {
-                guard let self, self.pollToken === token else { return }
-                self.pollToken = nil
-                self.pollInFlight = false
-                guard self.isRunning, let result else { return }
-                self.lastChangeCount = result.changeCount
-                if let cleaned = result.cleaned {
-                    self.lastCleaned = cleaned.url
-                    self.lastRemoved = cleaned.removed
-                }
-            }
+        GeneralPasteboardAccess.shared.async({ () -> PollResult? in
+            guard !token.isCancelled else { return nil }
+            if let count { return Self.pollPasteboard(sinceChangeCount: count, token: token) }
+            return PollResult(changeCount: NSPasteboard.general.changeCount, cleaned: nil)
+        }) { [weak self] result in
+            guard let self, self.pollToken === token else { return }
+            self.pollToken = nil
+            guard self.isRunning, let result else { return }
+            self.lastChangeCount = result.changeCount
+            guard let cleaned = result.cleaned else { return }
+            self.lastCleaned = cleaned.url
+            self.lastRemoved = cleaned.removed
         }
     }
 
@@ -205,20 +191,27 @@ final class URLCleanerService: ObservableObject {
                 options: .caseInsensitive) else {
                 return PollResult(changeCount: changeCount, cleaned: nil)
             }
-            let targets = href.matches(in: shown, range: NSRange(shown.startIndex..., in: shown))
-                .compactMap { match -> String? in
-                    (1...3).compactMap { Range(match.range(at: $0), in: shown) }.first.map {
-                        URLCleanerLinkMetadata.address(String(shown[$0]).replacingOccurrences(of: "&amp;", with: "&"))
-                    }
-                }
-            let html = rawHTML.lowercased()
-            let visible = shown.replacingOccurrences(of: "&amp;", with: "&")
-                .replacingOccurrences(of: "<[^<>]*>", with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
             let media = ["<img", "<video", "<audio", "<picture", "<svg", "<iframe", "<object", "<embed"]
-            guard !media.contains(where: html.contains), targets.allSatisfy({ $0 == linkAddress }),
-                  !targets.isEmpty || visible.isEmpty || visible == link else {
-                return PollResult(changeCount: changeCount, cleaned: nil)
+            let lower = rawHTML.lowercased()
+            let unchanged = PollResult(changeCount: changeCount, cleaned: nil)
+            if media.contains(where: lower.contains) { return unchanged }
+
+            var foundLink = false
+            for anchor in href.matches(in: shown, range: NSRange(shown.startIndex..., in: shown)) {
+                for group in 1..<anchor.numberOfRanges {
+                    guard let range = Range(anchor.range(at: group), in: shown) else { continue }
+                    let address = String(shown[range]).replacingOccurrences(of: "&amp;", with: "&")
+                    guard URLCleanerLinkMetadata.address(address) == linkAddress else { return unchanged }
+                    foundLink = true
+                    break
+                }
+            }
+            // Only copies without an anchor need the text compared as well.
+            if !foundLink {
+                let label = shown.replacingOccurrences(of: "&amp;", with: "&")
+                    .replacingOccurrences(of: "<[^<>]*>", with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !label.isEmpty && label != link { return unchanged }
             }
         }
         var linkMetadata: Data?
@@ -275,6 +268,5 @@ final class URLCleanerService: ObservableObject {
     private func cancelPoll() {
         pollToken?.cancel()
         pollToken = nil
-        pollInFlight = false
     }
 }

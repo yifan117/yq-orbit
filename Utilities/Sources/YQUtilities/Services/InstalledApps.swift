@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions on 2026-12-20. Index the first app per identity before sorting duplicate display names.
 
 import AppKit
 import CoreServices
@@ -384,20 +385,18 @@ enum InstalledApps {
 
     static func deduplicatedAndFiltered(_ apps: [InstalledApp],
                                         excluding excludedIdentities: Set<String>) -> [InstalledApp] {
-        var seen = Set<String>()
-        return apps.filter { app in
-            guard let identity = app.identity,
-                  !excludedIdentities.contains(identity),
-                  seen.insert(identity).inserted else { return false }
-            return true
-        }.sorted {
-            let byName = $0.name.localizedCaseInsensitiveCompare($1.name)
-            // Equal display names — three runtimes all named "java" — fall
-            // back to the identity so the rows hold one order between renders.
-            return byName == .orderedSame
-                ? ($0.identity ?? "") < ($1.identity ?? "")
-                : byName == .orderedAscending
+        var first: [String: InstalledApp] = [:]
+        for app in apps {
+            guard let key = app.identity, !excludedIdentities.contains(key), first[key] == nil else { continue }
+            first[key] = app
         }
+        return first.sorted { left, right in
+            switch left.value.name.localizedCaseInsensitiveCompare(right.value.name) {
+            case .orderedSame: return left.key < right.key
+            case .orderedAscending: return true
+            case .orderedDescending: return false
+            }
+        }.map(\.value)
     }
 
     static func installedBundleApplications(excluding excludedBundleIDs: Set<String>,

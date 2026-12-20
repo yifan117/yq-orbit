@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Complete telemetry validation.
 
 import Foundation
 
@@ -427,17 +428,23 @@ enum FanControlPolicy {
 
     static func telemetryReadings(expectedCount: Int,
                                   readings: [Double?]) -> [Double]? {
-        guard (1...maximumFanCount).contains(expectedCount),
-              readings.count == expectedCount else { return nil }
-        let values = readings.compactMap { $0 }
-        guard values.count == expectedCount,
-              values.allSatisfy(validReading) else { return nil }
-        return values
+        guard readings.count == expectedCount, (1...maximumFanCount).contains(expectedCount) else { return nil }
+        var speeds: [Double] = []
+        for reading in readings {
+            guard let reading, validReading(reading) else { return nil }
+            speeds.append(reading)
+        }
+        return speeds
     }
 
     static func menuBarValue(for speeds: [Double]) -> String? {
-        guard !speeds.isEmpty, speeds.allSatisfy(validReading) else { return nil }
-        return speeds.map { String(Int($0.rounded())) }.joined(separator: "/")
+        var label = ""
+        for speed in speeds {
+            guard validReading(speed) else { return nil }
+            if !label.isEmpty { label.append("/") }
+            label += String(Int(speed.rounded()))
+        }
+        return label.isEmpty ? nil : label
     }
 
     static func menuBarWidthUnits(fanCount: Int) -> Int {

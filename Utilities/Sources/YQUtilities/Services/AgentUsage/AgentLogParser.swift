@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Search ambiguous project slugs iteratively with longest existing components first.
 // YQ modification 2026-12-20: Rework coverage tracking, allowance decoding and ISO date arithmetic.
 
 import Darwin
@@ -292,19 +293,20 @@ enum AgentLogParser {
     /// Cursor replaces both separators and literal hyphens with the same
     /// character. Only accept a reconstruction when the full directory exists.
     private static func resolveHyphenatedPath(base: String, encoded: String) -> String? {
-        let tokens = encoded.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
-        return resolveHyphenatedPath(base: base, tokens: ArraySlice(tokens))
-    }
-
-    private static func resolveHyphenatedPath(base: String, tokens: ArraySlice<String>) -> String? {
-        guard !tokens.isEmpty else { return base }
-        for length in (1...tokens.count).reversed() {
-            let name = tokens.prefix(length).joined(separator: "-")
-            guard !name.isEmpty, name != ".", name != ".." else { continue }
-            let next = (base as NSString).appendingPathComponent(name)
+        // Each frame records the next shorter component to try if a directory dead-ends.
+        let pieces = encoded.split(separator: "-", omittingEmptySubsequences: false)
+        var stack = [(folder: base, start: 0, end: pieces.count)]
+        while let frame = stack.popLast() {
+            if frame.start == pieces.count { return frame.folder }
+            guard frame.end > frame.start else { continue }
+            stack.append((frame.folder, frame.start, frame.end - 1))
+            let component = pieces[frame.start..<frame.end].joined(separator: "-")
+            guard !component.isEmpty, component != ".", component != ".." else { continue }
+            let path = (frame.folder as NSString).appendingPathComponent(component)
             var directory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: next, isDirectory: &directory), directory.boolValue,
-               let found = resolveHyphenatedPath(base: next, tokens: tokens.dropFirst(length)) { return found }
+            if FileManager.default.fileExists(atPath: path, isDirectory: &directory), directory.boolValue {
+                stack.append((path, frame.end, pieces.count))
+            }
         }
         return nil
     }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Separate transcript turn transitions from prompt time bounds.
 // YQ modification 2026-12-20: Distinguish dated and undated reply gaps and validate wall clock offsets.
 
 import Foundation
@@ -19,33 +20,33 @@ struct CursorReader: AgentHarnessReader {
             return [.turnEnded(now, completed: envelope.string("status") == "success", duration: nil)]
         }
 
+        guard let role = envelope.string("role"), role == "user" || role == "assistant" else { return [] }
         let context = AgentLogEntry.turnContext(model: state.model, project: state.project)
-        switch envelope.string("role") {
-        case "user":
-            state.cursorPromptCount += 1
-            let timestamp = Self.promptTimestamp(envelope)
-            state.cursorPromptTimestamp = timestamp?.date
-            // Cursor's prompt tag has minute precision. Measure a new turn
-            // from observation so a short task cannot earn a long-task alert.
-            // When attaching mid-turn, the latest possible start within that
-            // minute gives a lower bound on the elapsed time.
-            let date = replaying ? min(timestamp?.latest ?? now, now) : now
-            var entries: [AgentLogEntry] = []
-            if state.turnOpen { entries.append(.turnEnded(date, completed: false, duration: nil)) }
-            state.turnOpen = true
-            state.cursorLastActivity = replaying ? min(timestamp?.date ?? now, now) : now
-            entries.append(.turnBegan(date))
-            entries.append(context)
-            return entries
-        case "assistant":
-            let event: AgentLogEntry = state.turnOpen ? .turnActive(now) : .turnBegan(now)
-            state.turnOpen = true
+        let continuing = state.turnOpen
+        state.turnOpen = true
+        if role == "assistant" {
             state.cursorLastActivity = now
-            if let usage = response(envelope, state: &state, observedAt: now) { return [event, context, usage] }
-            return [event, context]
-        default:
-            return []
+            var events: [AgentLogEntry] = [continuing ? .turnActive(now) : .turnBegan(now), context]
+            if let record = response(envelope, state: &state, observedAt: now) { events.append(record) }
+            return events
         }
+
+        let prompt = Self.promptTimestamp(envelope)
+        state.cursorPromptCount += 1
+        state.cursorPromptTimestamp = prompt?.date
+        // The observation starts live turns. Replayed minutes bound both duration and activity.
+        let start: Date
+        if replaying, let prompt {
+            start = min(prompt.latest, now)
+            state.cursorLastActivity = min(prompt.date, now)
+        } else {
+            start = now
+            state.cursorLastActivity = now
+        }
+        if continuing {
+            return [.turnEnded(start, completed: false, duration: nil), .turnBegan(start), context]
+        }
+        return [.turnBegan(start), context]
     }
 
     private func response(_ envelope: AgentLogObject, state: inout AgentLogState, observedAt now: Date) -> AgentLogEntry? {

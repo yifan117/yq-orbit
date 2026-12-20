@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Separate bounded group listing from child profile checks.
 // YQ modification 2026-12-20: Separate metadata validation from descriptor checks and prioritise direct profiles.
 
 import Darwin
@@ -208,34 +209,39 @@ struct ClaudeAccountProfile: Equatable, Identifiable {
         guard fstatat(fd, ".claude.json", &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT,
               let stream = fdopendir(fd) else { close(fd); return [] }
         defer { closedir(stream) }
-        // Bound enumeration and child lookups. A partial listing would make
-        // the set of accounts depend on filesystem order, so skip that group.
-        var remainingEntries = 128
-        var names: [String] = []
-        while true {
-            errno = 0
-            guard let entry = readdir(stream) else {
-                guard errno == 0 else { return [] }
-                break
-            }
-            let length = Int(entry.pointee.d_namlen)
-            let name = withUnsafeBytes(of: &entry.pointee.d_name) { String(bytes: $0.prefix(length), encoding: .utf8) }
-            if name == "." || name == ".." { continue }
-            guard remainingEntries > 0 else { return [] }
-            remainingEntries -= 1
-            let type = Int32(entry.pointee.d_type)
-            guard type == DT_DIR || type == DT_UNKNOWN else { continue }
-            if let name, !name.hasPrefix(".") { names.append(name) }
-        }
-        var found: [Self] = []
+        guard let names = groupCandidates(stream) else { return [] }
+        var profiles: [Self] = []
         for name in names.sorted() {
-            guard let child = openDirectory(name, in: dirfd(stream)) else { continue }
-            defer { close(child) }
-            guard hasProfile(in: child) else { continue }
-            found.append(Self(directory: folder.appending(path: name, directoryHint: .isDirectory).path))
-            if found.count == limit { break }
+            guard let fd = openDirectory(name, in: dirfd(stream)) else { continue }
+            defer { close(fd) }
+            if hasProfile(in: fd) {
+                let url = folder.appending(path: name, directoryHint: .isDirectory)
+                profiles.append(Self(directory: url.path))
+                if profiles.count == limit { break }
+            }
         }
-        return found
+        return profiles
+    }
+
+    // Include hidden and non-directory entries in the work limit. Never return a partial listing.
+    private static func groupCandidates(_ stream: UnsafeMutablePointer<DIR>) -> [String]? {
+        var names: [String] = []
+        var visited = 0
+        repeat {
+            errno = 0
+            guard let pointer = readdir(stream) else { return errno == 0 ? names : nil }
+            var entry = pointer.pointee
+            let size = Int(entry.d_namlen)
+            let name = withUnsafeBytes(of: &entry.d_name) { String(bytes: $0.prefix(size), encoding: .utf8) }
+            if name == "." || name == ".." { continue }
+            visited += 1
+            guard visited <= 128 else { return nil }
+            guard let name, !name.hasPrefix(".") else { continue }
+            switch Int32(entry.d_type) {
+            case DT_UNKNOWN, DT_DIR: names.append(name)
+            default: continue
+            }
+        } while true
     }
 
     private static func text(_ value: Any?) -> String? {

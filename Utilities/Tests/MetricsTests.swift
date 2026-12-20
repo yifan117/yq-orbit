@@ -35,6 +35,7 @@ struct MetricsTests {
                 SystemSectionBreakdownTests.run(suite)
                 OrbitMetricsRegressionTests.run(suite)
                 OrbitPowerRegressionTests.run(suite)
+                OrbitMonitorRegressionTests.run(suite)
             }),
             ("clipboard", {
                 ClipboardFeatureTests.run(suite)
@@ -80,6 +81,7 @@ struct MetricsTests {
                 DiskImageHomebrewTests.run(suite)
                 AppUsageMeasurementTests.run(suite)
                 OrbitMaintenanceRegressionTests.run(suite)
+                OrbitCleanupRegressionTests.run(suite)
             }),
             ("window-layout", {
                 WindowLayoutFeatureTests.run(suite)
@@ -242,6 +244,7 @@ struct MetricsTests {
                 OrbitPanelsRegressionTests.run(suite)
                 OrbitQuickRegressionTests.run(suite)
                 OrbitFilesRegressionTests.run(suite)
+                OrbitToolsRegressionTests.run(suite)
             }),
             ("settings", {
                 SettingsFeatureTests.run(suite)
@@ -258,6 +261,8 @@ struct MetricsTests {
                 BrightnessStepTests.run(suite)
                 BrightnessKeyRoutingTests.run(suite)
                 OrbitDisplaysRegressionTests.run(suite)
+                OrbitBrightnessRegressionTests.run(suite)
+                OrbitExternalRegressionTests.run(suite)
             }),
             ("speaker-volume", {
                 DisplaySpeakerVolumeTests.run(suite)

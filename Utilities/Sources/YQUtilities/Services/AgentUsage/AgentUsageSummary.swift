@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Find the upper time boundary and index prior windows once per comparison.
 // YQ modification 2026-12-20 — Share calendar aggregation and separate rolling usage and transcript coverage.
 
 import Foundation
@@ -265,13 +266,16 @@ enum AgentUsageSummary {
 
     /// The last start at or before `date`, by bisection.
     static func index(of date: Date, in starts: [Date]) -> Int? {
-        guard let first = starts.first, date >= first else { return nil }
-        var low = 0, high = starts.count - 1
-        while low < high {
-            let middle = (low + high + 1) / 2
-            if starts[middle] <= date { low = middle } else { high = middle - 1 }
+        var range = starts.indices
+        while !range.isEmpty {
+            let pivot = range.lowerBound + range.count / 2
+            if starts[pivot] <= date {
+                range = (pivot + 1)..<range.upperBound
+            } else {
+                range = range.lowerBound..<pivot
+            }
         }
-        return low
+        return range.lowerBound == 0 ? nil : range.lowerBound - 1
     }
 
     /// Only the final chain of requests can still be active. Locate its
@@ -554,10 +558,10 @@ enum AgentLimitSupport {
     /// Windows that reached `threshold` percent between two readings of the
     /// same account. A renewed window starts again from zero.
     static func crossings(previous: AgentLimits?, current: AgentLimits, threshold: Double) -> [AgentLimitWindow] {
-        guard threshold > 0 else { return [] }
+        guard threshold > 0, let previous else { return [] }
+        let readings = Dictionary(previous.windows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return current.windows.filter { window in
-            guard window.usedPercent >= threshold else { return false }
-            guard let previous, let before = previous.windows.first(where: { $0.id == window.id }) else { return false }
+            guard window.usedPercent >= threshold, let before = readings[window.id] else { return false }
             return before.usedPercent < threshold || renewed(before, to: window, observedAt: current.observedAt)
                 || current.source == .account && began(window, after: previous.observedAt)
         }

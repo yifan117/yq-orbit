@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Control and telemetry discovery.
 
 import Foundation
 
@@ -68,19 +69,12 @@ final class FanControlHardware {
         ) else {
             throw FanControlHardwareError.operationFailed
         }
-        let readings = zip(fans, speeds).map { fan, actual in
-            FanControlFanReading(index: fan.index,
-                                    actualRPM: actual,
-                                    minimumRPM: 0,
-                                    maximumRPM: 0,
-                                    targetRPM: 0,
-                                    isManuallyControlled: false)
+        var snapshot = FanControlSnapshot.empty
+        snapshot.fans = speeds.enumerated().map { position, speed in
+            FanControlFanReading(index: fans[position].index, actualRPM: speed, minimumRPM: 0,
+                                 maximumRPM: 0, targetRPM: 0, isManuallyControlled: false)
         }
-        return FanControlSnapshot(fans: readings, isCooling: false,
-                                  endsAt: nil, stopReason: nil,
-                                  coolingLevel: nil,
-                                  configuration: nil,
-                                  temperatures: nil)
+        return snapshot
     }
 
     // Bind each validated speed to its fan before attempting any write.
@@ -279,50 +273,50 @@ final class FanControlHardware {
         return count
     }
 
-    private func discoverControlledFans() throws -> [Fan] {
-        if let controlledFans { return controlledFans }
-        let count = try fanCount()
-        var fans: [Fan] = []
-        for index in 0..<count {
-            guard let actual = client.key(named: "F\(index)Ac"),
-                  let minimum = client.key(named: "F\(index)Mn"),
-                  let maximum = client.key(named: "F\(index)Mx"),
-                  let target = client.key(named: "F\(index)Tg"),
-                  let mode = modeKey(for: index),
-                  mode.dataSize == 1,
-                  let minimumRPM = client.readValue(minimum),
-                  let maximumRPM = client.readValue(maximum),
-                  FanControlPolicy.validBounds(minimum: minimumRPM, maximum: maximumRPM),
-                  SMCValueCodec.encode(maximumRPM, type: target.dataType,
-                                       size: Int(target.dataSize)) != nil else {
-                throw FanControlHardwareError.unsupported
-            }
-            fans.append(Fan(index: index, actual: actual, minimum: minimum,
-                            maximum: maximum, target: target, mode: mode,
-                            minimumRPM: minimumRPM, maximumRPM: maximumRPM))
-        }
-        controlledFans = fans
-        return fans
+    // Both discovery paths require a tachometer. Keep independent caches:
+    // an incomplete control set can still supply every actual speed.
+    private func tachometer(_ index: Int) throws -> TelemetryFan {
+        guard let key = client.key(named: "F\(index)Ac") else { throw FanControlHardwareError.unsupported }
+        return TelemetryFan(index: index, actual: key)
     }
 
     private func discoverTelemetryFans() throws -> [TelemetryFan] {
         if let telemetryFans { return telemetryFans }
-        let count = try fanCount()
-        let fans = try (0..<count).map { index -> TelemetryFan in
-            guard let actual = client.key(named: "F\(index)Ac") else {
-                throw FanControlHardwareError.unsupported
-            }
-            return TelemetryFan(index: index, actual: actual)
-        }
-        telemetryFans = fans
-        return fans
+        let inventory = try (0..<fanCount()).map(tachometer)
+        telemetryFans = inventory
+        return inventory
     }
 
-    private func modeKey(for index: Int) -> SMCClient.Key? {
-        for name in ["F\(index)md", "F\(index)Md"] {
-            if let key = client.key(named: name), client.readBytes(key) != nil { return key }
+    private func discoverControlledFans() throws -> [Fan] {
+        if let controlledFans { return controlledFans }
+        let inventory = try (0..<fanCount()).map { try controls(for: tachometer($0)) }
+        controlledFans = inventory
+        return inventory
+    }
+
+    private func controls(for sensor: TelemetryFan) throws -> Fan {
+        let prefix = "F\(sensor.index)"
+        func required(_ suffix: String) throws -> SMCClient.Key {
+            guard let key = client.key(named: prefix + suffix) else { throw FanControlHardwareError.unsupported }
+            return key
         }
-        return nil
+        let lower = try required("Mn")
+        let upper = try required("Mx")
+        let target = try required("Tg")
+        var mode: SMCClient.Key?
+        for suffix in ["md", "Md"] {
+            guard let key = try? required(suffix), client.readBytes(key) != nil else { continue }
+            mode = key
+            break
+        }
+        guard let mode, mode.dataSize == 1,
+              let low = client.readValue(lower), let high = client.readValue(upper),
+              FanControlPolicy.validBounds(minimum: low, maximum: high),
+              SMCValueCodec.encode(high, type: target.dataType, size: Int(target.dataSize)) != nil else {
+            throw FanControlHardwareError.unsupported
+        }
+        return Fan(index: sensor.index, actual: sensor.actual, minimum: lower, maximum: upper,
+                   target: target, mode: mode, minimumRPM: low, maximumRPM: high)
     }
 
     private func forceTestKey() -> SMCClient.Key? {
@@ -335,19 +329,18 @@ final class FanControlHardware {
 
     private func discoverTemperatureKeys() -> TemperatureKeys {
         if let temperatureKeys { return temperatureKeys }
-        let keys = client.keys { name in
+        func cpuSensor(_ name: String) -> Bool {
             TemperatureSensorSelector.isCPUTemperatureKey(name, platform: temperaturePlatform)
-                || name.hasPrefix("Tg")
         }
-        let result = TemperatureKeys(
-            cpu: keys.filter {
-                TemperatureSensorSelector.isCPUTemperatureKey($0.name,
-                                                              platform: temperaturePlatform)
-            },
-            gpu: keys.filter { $0.name.hasPrefix("Tg") }
-        )
-        temperatureKeys = result
-        return result
+        var cpu: [SMCClient.Key] = []
+        var gpu: [SMCClient.Key] = []
+        for key in client.keys(where: { cpuSensor($0) || $0.hasPrefix("Tg") }) {
+            if cpuSensor(key.name) { cpu.append(key) }
+            if key.name.hasPrefix("Tg") { gpu.append(key) }
+        }
+        let inventory = TemperatureKeys(cpu: cpu, gpu: gpu)
+        temperatureKeys = inventory
+        return inventory
     }
 
     private func temperatureReadings(_ keys: [SMCClient.Key]) -> [(key: String, value: Double)] {
@@ -362,24 +355,25 @@ final class FanControlHardware {
     // MARK: - Reads and writes
 
     private func readings(for fans: [Fan]) throws -> [FanControlFanReading] {
+        // Read all four registers before validating. Each sample uses the
+        // current bounds independently of the cached write configuration.
         try fans.map { fan in
-            guard let actual = client.readValue(fan.actual),
-                  let minimum = client.readValue(fan.minimum),
-                  let maximum = client.readValue(fan.maximum),
-                  let target = client.readValue(fan.target),
-                  FanControlPolicy.validReading(actual),
-                  FanControlPolicy.validReading(target),
+            func sample(_ key: SMCClient.Key) throws -> Double {
+                guard let rpm = client.readValue(key) else { throw FanControlHardwareError.operationFailed }
+                return rpm
+            }
+            let actual = try sample(fan.actual)
+            let minimum = try sample(fan.minimum)
+            let maximum = try sample(fan.maximum)
+            let requested = try sample(fan.target)
+            guard FanControlPolicy.validReading(actual), FanControlPolicy.validReading(requested),
                   FanControlPolicy.validBounds(minimum: minimum, maximum: maximum) else {
                 throw FanControlHardwareError.operationFailed
             }
-            return FanControlFanReading(index: fan.index,
-                                        actualRPM: max(0, actual),
-                                        minimumRPM: minimum,
-                                        maximumRPM: maximum,
-                                        targetRPM: max(0, target),
-                                        isManuallyControlled: try !FanControlPolicy.isAutomaticMode(
-                                            byteValue(fan.mode)
-                                        ))
+            let automatic = try FanControlPolicy.isAutomaticMode(byteValue(fan.mode))
+            return FanControlFanReading(index: fan.index, actualRPM: max(0, actual), minimumRPM: minimum,
+                                        maximumRPM: maximum, targetRPM: max(0, requested),
+                                        isManuallyControlled: !automatic)
         }
     }
 

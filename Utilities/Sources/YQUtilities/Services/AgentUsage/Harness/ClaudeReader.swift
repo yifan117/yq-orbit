@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Validate one command header while skipping message and argument text.
 // YQ modification 2026-12-20: Classify user controls once and separate Claude billing fields from turn handling.
 
 import Foundation
@@ -138,21 +139,26 @@ struct ClaudeReader: AgentHarnessReader {
 
     private func localCommand(_ text: String) -> LocalCommand? {
         guard text.hasPrefix("<command-") else { return nil }
-        // Arguments can contain other command names, including on a new line.
-        var header = text[...]
-        if let args = text.range(of: "<command-args>") {
-            guard text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("</command-args>") else { return nil }
-            header = text[..<args.lowerBound]
+        let args = text.range(of: "<command-args>")
+        if args != nil && !text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("</command-args>") {
+            return nil
         }
-        let fields = header.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-        let names = fields.filter { !$0.isEmpty && !($0.hasPrefix("<command-message>") && $0.hasSuffix("</command-message>")) }
-        guard names.count == 1, let name = names.first else { return nil }
-        switch name {
-        case "<command-name>/clear</command-name>", "<command-name>/reset</command-name>",
-             "<command-name>/new</command-name>": return .clear
-        case "<command-name>/model</command-name>": return .model
-        default: return nil
+        let header = text[..<(args?.lowerBound ?? text.endIndex)]
+        var command: LocalCommand?
+        for line in header.split(whereSeparator: \.isNewline) {
+            let field = line.trimmingCharacters(in: .whitespaces)
+            if field.isEmpty || (field.hasPrefix("<command-message>") && field.hasSuffix("</command-message>")) {
+                continue
+            }
+            guard command == nil else { return nil }
+            switch field {
+            case "<command-name>/model</command-name>": command = .model
+            case "<command-name>/clear</command-name>", "<command-name>/new</command-name>",
+                 "<command-name>/reset</command-name>": command = .clear
+            default: return nil
+            }
         }
+        return command
     }
 
     private func isLocalOutput(_ text: String) -> Bool {

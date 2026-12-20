@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: separate matching evidence, scoped discovery and shared owner checks.
 
 import Darwin
 import Foundation
@@ -210,37 +211,34 @@ enum UninstallerSupport {
 
     /// The selection, or the rule that refused it.
     static func evaluate(_ appURL: URL) -> Result<Selection, Refusal> {
-        // Browser links are not bundles on disk and must be refused before loading one.
         guard appURL.isFileURL else { return .failure(.notAnApp) }
-        // An app inside another app's bundle, a tool it ships or a helper,
-        // belongs to that app: removing it alone would break the app.
-        guard !appURL.standardizedFileURL.pathComponents.dropLast().contains(where: {
-            $0.lowercased().hasSuffix(".app")
-        }) else { return .failure(.insideAnotherApp) }
-        // Something named like an app that does not read as one is still
-        // reported as an app, never as a stray document.
+        let path = appURL.standardizedFileURL
+        for parent in path.pathComponents.dropLast() where parent.lowercased().hasSuffix(".app") {
+            return .failure(.insideAnotherApp)
+        }
         let unreadable: Refusal = appURL.pathExtension.lowercased() == "app" ? .unidentified : .notAnApp
         guard let info = infoDictionary(of: appURL) else { return .failure(unreadable) }
-        // System apps are SIP-protected and their support data is live OS
-        // state; removing either would be wrong, so refuse the selection.
-        guard !InstalledApps.isSystemApplication(at: appURL) else { return .failure(.systemApp) }
-        // Only a verified bundle identifier becomes a path component. A
-        // display name is presentation only and can never claim user data.
-        guard let rawBundleID = info["CFBundleIdentifier"] as? String,
-              CleanerSupport.looksLikeBundleID(rawBundleID) else { return .failure(unreadable) }
-        guard let bundleID = verifiedBundleID(rawBundleID) else {
-            return .failure(isOwnBundleID(rawBundleID) ? .thisApp : .sharedIdentifier)
+        if InstalledApps.isSystemApplication(at: appURL) { return .failure(.systemApp) }
+        guard let identifier = info["CFBundleIdentifier"] as? String,
+              CleanerSupport.looksLikeBundleID(identifier) else { return .failure(unreadable) }
+        if CleanerSupport.isProtectedBundleID(identifier) {
+            return .failure(isOwnBundleID(identifier) ? .thisApp : .sharedIdentifier)
         }
-        let selectedURL = appURL.standardizedFileURL
-        guard selectedURL == selectedURL.resolvingSymlinksInPath() else { return .failure(.link) }
-        guard selectedURL != Bundle.main.bundleURL.standardizedFileURL else { return .failure(.thisApp) }
-        guard !isSymbolicLink(appURL) else { return .failure(.link) }
-        guard let selectedIdentity = fileIdentity(at: selectedURL) else { return .failure(unreadable) }
-        let infoURL = infoPlistURL(in: selectedURL)
-        guard let selectedInfoIdentity = fileIdentity(at: infoURL),
-              removalPathIsSafe(infoURL, within: selectedURL) else { return .failure(.unidentified) }
-        return .success(Selection(bundleID: bundleID, url: selectedURL,
-                                  identity: selectedIdentity, infoIdentity: selectedInfoIdentity))
+        return verifyLocation(of: appURL, path: path, identifier: identifier, unreadable: unreadable)
+    }
+
+    // Only bind the selection to disk after the app and identifier checks have succeeded.
+    private static func verifyLocation(of source: URL, path: URL, identifier: String,
+                                       unreadable: Refusal) -> Result<Selection, Refusal> {
+        if path.resolvingSymlinksInPath() != path { return .failure(.link) }
+        if path == Bundle.main.bundleURL.standardizedFileURL { return .failure(.thisApp) }
+        if isSymbolicLink(source) { return .failure(.link) }
+        guard let bundle = fileIdentity(at: path) else { return .failure(unreadable) }
+        let plist = infoPlistURL(in: path)
+        guard let metadata = fileIdentity(at: plist), removalPathIsSafe(plist, within: path) else {
+            return .failure(.unidentified)
+        }
+        return .success(.init(bundleID: identifier, url: path, identity: bundle, infoIdentity: metadata))
     }
 
     /// The Info.plist that holds the identifier a selection verified. A Mac
@@ -357,23 +355,25 @@ enum UninstallerSupport {
     static func sharedDataIsExclusive(selectedURL: URL,
                                       bundleID: String,
                                       knownApplications: [(url: URL, bundleID: String)]) -> Bool {
-        let selectedPath = selectedURL.resolvingSymlinksInPath().standardizedFileURL.path
-        return !knownApplications.contains { application in
-            let applicationPath = application.url.resolvingSymlinksInPath().standardizedFileURL.path
-            return application.bundleID.caseInsensitiveCompare(bundleID) == .orderedSame
-                && applicationPath != selectedPath
-                && !applicationPath.hasPrefix(selectedPath + "/")
-        }
+        exclusiveBundleIDs([bundleID], selectedURL: selectedURL, knownApplications: knownApplications).contains(bundleID)
     }
 
     static func exclusiveBundleIDs(_ candidates: Set<String>,
                                    selectedURL: URL,
                                    knownApplications: [(url: URL, bundleID: String)]) -> Set<String> {
-        Set(candidates.filter {
-            sharedDataIsExclusive(selectedURL: selectedURL,
-                                  bundleID: $0,
-                                  knownApplications: knownApplications)
-        })
+        guard !candidates.isEmpty else { return [] }
+        let selected = selectedURL.resolvingSymlinksInPath().standardizedFileURL.path
+        var available = candidates
+        for other in knownApplications {
+            let ids = available.filter { $0.caseInsensitiveCompare(other.bundleID) == .orderedSame }
+            if ids.isEmpty { continue }
+            let path = other.url.resolvingSymlinksInPath().standardizedFileURL.path
+            if path != selected && !path.hasPrefix(selected + "/") {
+                available.subtract(ids)
+                if available.isEmpty { break }
+            }
+        }
+        return available
     }
 
     static func applicationIsInTrustedInstallRoot(_ url: URL, home: URL) -> Bool {
@@ -486,21 +486,22 @@ enum UninstallerSupport {
                          teamIDs: Set<String> = [],
                          groupIDs: Set<String> = []) -> Identity {
         var names = Set<String>()
-        for name in displayNames {
-            let token = normalizedToken(name)
-            if token.count >= 3, !ignoredLastComponents.contains(token) { names.insert(token) }
-            let withoutVersion = normalizedToken(nameWithoutTrailingVersion(name))
-            if withoutVersion.count >= 3, !ignoredLastComponents.contains(withoutVersion) { names.insert(withoutVersion) }
+        func consider(_ raw: String, minimum: Int) {
+            let key = normalizedToken(raw)
+            guard key.count >= minimum, !ignoredLastComponents.contains(key) else { return }
+            names.insert(key)
+        }
+        for title in displayNames {
+            consider(title, minimum: 3)
+            consider(nameWithoutTrailingVersion(title), minimum: 3)
         }
         let primary = primaryBundleID ?? (bundleIDs.count == 1 ? bundleIDs.first : nil)
-        if let primary, let last = primary.split(separator: ".").last {
-            let token = normalizedToken(String(last))
-            if token.count >= 4, !ignoredLastComponents.contains(token) {
-                names.insert(token)
-            }
+        if let component = primary?.split(separator: ".").last { consider(String(component), minimum: 4) }
+        let teams = teamIDs.compactMap { id -> String? in
+            let code = id.uppercased()
+            return CleanerSupport.isTeamIdentifier(code) ? code : nil
         }
-        let teams = Set(teamIDs.map { $0.uppercased() }.filter(CleanerSupport.isTeamIdentifier))
-        return Identity(bundleIDs: bundleIDs, nameTokens: names, teamIDs: teams, groupIDs: groupIDs)
+        return Identity(bundleIDs: bundleIDs, nameTokens: names, teamIDs: Set(teams), groupIDs: groupIDs)
     }
 
     static func technicalIdentity(_ identity: Identity) -> Identity {
@@ -511,66 +512,41 @@ enum UninstallerSupport {
     static func leftoverMatch(_ rawName: String,
                               identity: Identity,
                               crashReporter: Bool = false) -> LeftoverMatch {
-        guard !rawName.hasPrefix("."),
-              !rawName.contains(".."),
-              !rawName.contains("/") else { return .none }
-        let stripped = stripKnownSuffix(rawName)
-        if identity.groupIDs.contains(stripped) || identity.groupIDs.contains(rawName) {
-            return .exact
-        }
-        let lowerRaw = rawName.lowercased()
-        let lowerStripped = stripped.lowercased()
-        for id in identity.bundleIDs {
-            let lowerID = id.lowercased()
-            if lowerStripped == lowerID || lowerRaw == lowerID { return .exact }
-            if byHostPreference(rawName, belongsTo: id) { return .exact }
-            if hasTeamPrefix(stripped, remainder: id, teamIDs: identity.teamIDs)
-                || hasTeamPrefix(rawName, remainder: id, teamIDs: identity.teamIDs) {
+        if rawName.hasPrefix(".") || rawName.contains("/") || rawName.contains("..") { return .none }
+        let base = stripKnownSuffix(rawName)
+        let variants = base == rawName ? [rawName] : [base, rawName]
+        if variants.contains(where: identity.groupIDs.contains) { return .exact }
+
+        let folded = variants.map { $0.lowercased() }
+        var descendant = false
+        for bundle in identity.bundleIDs {
+            let id = bundle.lowercased()
+            if folded.contains(id) || byHostPreference(rawName, belongsTo: bundle) { return .exact }
+            if variants.contains(where: { hasTeamPrefix($0, remainder: bundle, teamIDs: identity.teamIDs) }) {
                 return .exact
             }
+            // Keep checking for a more specific exact match before suggesting a descendant.
+            descendant = descendant || folded.contains { $0.hasPrefix(id + ".") }
         }
-        for id in identity.bundleIDs {
-            let lowerID = id.lowercased()
-            if lowerStripped.hasPrefix(lowerID + ".") || lowerRaw.hasPrefix(lowerID + ".") {
-                return .related
-            }
-        }
-        let normalizedStripped = normalizedToken(stripped)
-        if normalizedStripped.count >= 3, identity.nameTokens.contains(normalizedStripped) {
-            return .related
-        }
-        let normalizedRaw = normalizedToken(rawName)
-        if normalizedRaw.count >= 3, identity.nameTokens.contains(normalizedRaw) {
-            return .related
-        }
+        if descendant { return .related }
+
+        func known(_ key: String) -> Bool { key.count >= 3 && identity.nameTokens.contains(key) }
+        let keys = variants.map(normalizedToken)
+        if keys.contains(where: known) { return .related }
         if crashReporter {
-            let prefix = rawName.split { $0 == "_" || $0 == "-" }.first.map(String.init) ?? ""
-            let prefixToken = normalizedToken(prefix)
-            if prefixToken.count >= 3, identity.nameTokens.contains(prefixToken) { return .related }
-            if identity.bundleIDs.contains(where: { rawName.hasPrefix($0) }) { return .exact }
+            let stem = rawName.split { $0 == "_" || $0 == "-" }.first ?? ""
+            if known(normalizedToken(String(stem))) { return .related }
+            if identity.bundleIDs.contains(where: rawName.hasPrefix) { return .exact }
         }
-        // A reverse-DNS name is never claimed by a display-name fragment:
-        // com.vendor.editor2 must not follow from uninstalling Editor.
-        // Crash dumps are handled only in crash-reporter folders, by prefix.
-        let looksLikeIdentifier = CleanerSupport.looksLikeBundleID(stripped)
-            || CleanerSupport.looksLikeBundleID(rawName)
-        let looksLikeCrashDump = rawName.range(of: #"_\d{4}-\d{2}-\d{2}"#, options: .regularExpression) != nil
-            || rawName.range(of: #"-\d{4}-\d{2}-\d{2}"#, options: .regularExpression) != nil
-        if !looksLikeIdentifier, !looksLikeCrashDump {
-            for token in identity.nameTokens where token.count >= 5 {
-                if normalizedStripped.hasPrefix(token) || normalizedRaw.hasPrefix(token) {
-                    return .related
-                }
+        if !variants.contains(where: CleanerSupport.looksLikeBundleID),
+           rawName.range(of: #"[_-]\d{4}-\d{2}-\d{2}"#, options: .regularExpression) == nil {
+            for key in keys {
+                if identity.nameTokens.contains(where: { $0.count >= 5 && key.hasPrefix($0) }) { return .related }
             }
         }
+        let upper = variants.map { $0.uppercased() }
         for team in identity.teamIDs {
-            let upperStripped = stripped.uppercased()
-            let upperRaw = rawName.uppercased()
-            if upperStripped == team
-                || upperStripped.hasPrefix(team + ".")
-                || upperRaw.hasPrefix(team + ".") {
-                return .related
-            }
+            if base.uppercased() == team || upper.contains(where: { $0.hasPrefix(team + ".") }) { return .related }
         }
         return .none
     }
@@ -600,19 +576,14 @@ enum UninstallerSupport {
     static func ownerBundleID(for entry: String,
                               identity: Identity,
                               crashReporter: Bool = false) -> String? {
-        let byLength = identity.bundleIDs.sorted { $0.count > $1.count }
-        for id in byLength {
-            if leftoverEntryMatches(entry,
-                                    identity: Identity(bundleIDs: [id], nameTokens: [],
-                                                       teamIDs: [], groupIDs: []),
-                                    crashReporter: crashReporter) {
-                return id
-            }
+        let candidates = identity.bundleIDs.sorted { $0.count > $1.count }
+        let direct = candidates.first { bundle in
+            let isolated = Identity(bundleIDs: [bundle], nameTokens: [], teamIDs: [], groupIDs: [])
+            return leftoverMatch(entry, identity: isolated, crashReporter: crashReporter) != .none
         }
-        guard leftoverEntryMatches(entry, identity: identity, crashReporter: crashReporter) else {
-            return nil
-        }
-        return identity.bundleIDs.min(by: { $0.count < $1.count })
+        if let direct { return direct }
+        if leftoverMatch(entry, identity: identity, crashReporter: crashReporter) == .none { return nil }
+        return identity.bundleIDs.min { $0.count < $1.count }
     }
 
     /// Relative leftover names from one folder listing. Extra depth records
@@ -622,122 +593,62 @@ enum UninstallerSupport {
                                    extraChildDepth: Int,
                                    crashReporter: Bool = false,
                                    prefix: String = "") -> [Hit] {
-        var hits: [Hit] = []
-        for listing in listings {
-            let path = prefix.isEmpty ? listing.name : prefix + "/" + listing.name
-            let identifierMatch = listing.bundleIdentifier.map {
-                leftoverMatch($0, identity: identity, crashReporter: crashReporter)
-            } ?? .none
-            let nameMatch = leftoverMatch(listing.name, identity: identity,
-                                          crashReporter: crashReporter)
-            let match: LeftoverMatch
-            if identifierMatch == .exact || nameMatch == .exact {
-                match = .exact
-            } else if identifierMatch == .related || nameMatch == .related {
-                match = .related
-            } else {
-                match = .none
-            }
-            if match == .related, extraChildDepth > 0, !listing.children.isEmpty {
-                let nested = leftoverHitRecords(
-                    listings: listing.children,
-                    identity: identity,
-                    extraChildDepth: extraChildDepth - 1,
-                    crashReporter: crashReporter,
-                    prefix: path)
-                if !nested.isEmpty {
-                    hits.append(contentsOf: nested)
-                    continue
-                }
-            }
-            if match != .none {
-                hits.append(Hit(path: path, confidence: match,
-                                bundleIdentifier: identifierMatch == .none
-                                    ? nil : listing.bundleIdentifier))
-                continue
-            }
-            if extraChildDepth > 0 {
-                hits.append(contentsOf: leftoverHitRecords(
-                    listings: listing.children,
-                    identity: identity,
-                    extraChildDepth: extraChildDepth - 1,
-                    crashReporter: crashReporter,
-                    prefix: path))
-            }
+        var results = [Hit]()
+        func classify(_ value: String) -> LeftoverMatch {
+            leftoverMatch(value, identity: identity, crashReporter: crashReporter)
         }
-        return hits
+        func visit(_ item: DirListing, under parent: String, depth: Int) {
+            let path = parent.isEmpty ? item.name : parent + "/" + item.name
+            let metadata = item.bundleIdentifier.map(classify) ?? .none
+            let filename = classify(item.name)
+            let exact = metadata == .exact || filename == .exact
+            if !exact && depth > 0 {
+                // Prefer the most specific matching children over a related enclosing folder.
+                let before = results.count
+                for child in item.children { visit(child, under: path, depth: depth - 1) }
+                if before != results.count { return }
+            }
+            guard metadata != .none || filename != .none else { return }
+            results.append(Hit(path: path, confidence: exact ? .exact : .related,
+                               bundleIdentifier: metadata == .none ? nil : item.bundleIdentifier))
+        }
+        for item in listings { visit(item, under: prefix, depth: extraChildDepth) }
+        return results
     }
 
     static func searchFolders(home: URL,
                               darwinCache: URL?,
                               darwinTemp: URL?) -> [SearchFolder] {
-        var result: [SearchFolder] = []
-        let userLibrary = home.appendingPathComponent("Library", isDirectory: true)
-        let systemLibrary = URL(fileURLWithPath: "/Library", isDirectory: true)
-        for spec in sharedLibraryFolders {
-            result.append(folder(spec, under: userLibrary))
-            result.append(folder(spec, under: systemLibrary))
+        let user = home.appendingPathComponent("Library", isDirectory: true)
+        let system = URL(fileURLWithPath: "/Library", isDirectory: true)
+        var roots = sharedLibraryFolders.flatMap { record in
+            [folder(record, under: user), folder(record, under: system)]
         }
-        for spec in userLibraryFolders {
-            result.append(folder(spec, under: userLibrary))
+        roots += userLibraryFolders.map { folder($0, under: user) }
+        roots += systemLibraryFolders.map { folder($0, under: system) }
+        for record in [spec(".config", .support, names: false), spec(".cache", .caches, names: false),
+                       spec(".local/share", .support, names: false)] {
+            roots.append(folder(record, under: home))
         }
-        for spec in systemLibraryFolders {
-            result.append(folder(spec, under: systemLibrary))
+        for directory in [darwinCache, darwinTemp].compactMap({ $0 }) {
+            roots.append(folder(spec("", .caches, names: false), under: directory))
         }
-        result.append(SearchFolder(url: home.appendingPathComponent(".config", isDirectory: true),
-                                   kind: .support, extraChildDepth: 0, crashReporter: false,
-                                   readsContainerMetadata: false, allowsNameMatches: false,
-                                   requiresSignedGroup: false))
-        result.append(SearchFolder(url: home.appendingPathComponent(".cache", isDirectory: true),
-                                   kind: .caches, extraChildDepth: 0, crashReporter: false,
-                                   readsContainerMetadata: false, allowsNameMatches: false,
-                                   requiresSignedGroup: false))
-        result.append(SearchFolder(
-            url: home.appendingPathComponent(".local", isDirectory: true)
-                .appendingPathComponent("share", isDirectory: true),
-            kind: .support, extraChildDepth: 0, crashReporter: false,
-            readsContainerMetadata: false, allowsNameMatches: false,
-            requiresSignedGroup: false))
-        if let darwinCache {
-            result.append(SearchFolder(url: darwinCache, kind: .caches,
-                                       extraChildDepth: 0, crashReporter: false,
-                                       readsContainerMetadata: false, allowsNameMatches: false,
-                                       requiresSignedGroup: false))
-        }
-        if let darwinTemp {
-            result.append(SearchFolder(url: darwinTemp, kind: .caches,
-                                       extraChildDepth: 0, crashReporter: false,
-                                       readsContainerMetadata: false, allowsNameMatches: false,
-                                       requiresSignedGroup: false))
-        }
-        result.append(SearchFolder(url: URL(fileURLWithPath: "/private/var/db/receipts",
-                                            isDirectory: true),
-                                   kind: .other, extraChildDepth: 0, crashReporter: false,
-                                   readsContainerMetadata: false, allowsNameMatches: false,
-                                   requiresSignedGroup: false))
-        result.append(SearchFolder(
-            url: URL(fileURLWithPath: "/Users/Shared/Library/Application Support", isDirectory: true),
-            kind: .support, extraChildDepth: 2, crashReporter: false,
-            readsContainerMetadata: false, allowsNameMatches: true,
-            requiresSignedGroup: false))
-        return result
+        let filesystem = URL(fileURLWithPath: "/", isDirectory: true)
+        roots.append(folder(spec("private/var/db/receipts", .other, names: false), under: filesystem))
+        roots.append(folder(spec("Users/Shared/Library/Application Support", .support, depth: 2), under: filesystem))
+        return roots
     }
 
     /// Spotlight query scoped later to Library-like roots. Bundle identifiers
     /// and display-name tokens match as prefixes so `.plist` siblings and
     /// app containers come back. Never queries personal folders.
     static func leftoverSpotlightExpression(identity: Identity) -> String? {
-        var clauses: [String] = []
-        for id in identity.bundleIDs.sorted() {
-            clauses.append("kMDItemFSName == \"\(spotlightEscape(id))*\"cd")
-            if clauses.count >= 16 { break }
-        }
-        for token in identity.nameTokens.sorted() where token.count >= 4 {
-            clauses.append("kMDItemFSName == \"\(spotlightEscape(token))*\"cd")
-            if clauses.count >= 24 { break }
-        }
-        guard !clauses.isEmpty else { return nil }
-        return clauses.joined(separator: " || ")
+        let identifiers = identity.bundleIDs.sorted().prefix(16)
+        let names = identity.nameTokens.filter { $0.count >= 4 }.sorted().prefix(24 - identifiers.count)
+        if identifiers.isEmpty && names.isEmpty { return nil }
+        return (identifiers + names).map { word in
+            "kMDItemFSName == \"\(spotlightEscape(word))*\"cd"
+        }.joined(separator: " || ")
     }
 
     static func leftoverSpotlightPathIsAllowed(_ path: String, roots: [URL]) -> Bool {
@@ -917,12 +828,10 @@ enum UninstallerSupport {
     private static func hasTeamPrefix(_ rawName: String,
                                       remainder: String,
                                       teamIDs: Set<String>) -> Bool {
-        guard let dot = rawName.firstIndex(of: ".") else { return false }
-        let prefix = String(rawName[..<dot])
-        let suffix = String(rawName[rawName.index(after: dot)...])
-        return CleanerSupport.isTeamIdentifier(prefix)
-            && teamIDs.contains(where: { $0.caseInsensitiveCompare(prefix) == .orderedSame })
-            && suffix.caseInsensitiveCompare(remainder) == .orderedSame
+        let pair = rawName.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        guard pair.count == 2, CleanerSupport.isTeamIdentifier(String(pair[0])),
+              String(pair[1]).caseInsensitiveCompare(remainder) == .orderedSame else { return false }
+        return teamIDs.contains { $0.caseInsensitiveCompare(String(pair[0])) == .orderedSame }
     }
 
     private static func byHostPreference(_ rawName: String, belongsTo bundleID: String) -> Bool {
@@ -937,13 +846,9 @@ enum UninstallerSupport {
     }
 
     private static func spotlightEscape(_ word: String) -> String {
-        var result = ""
-        for character in word {
-            if character == "\\" || character == "\"" || character == "*" || character == "?" {
-                result.append("\\")
-            }
-            result.append(character)
+        word.reduce(into: "") { escaped, character in
+            if "\\\"*?".contains(character) { escaped.append("\\") }
+            escaped.append(character)
         }
-        return result
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Helper reply and release decisions.
 
 import Foundation
 
@@ -70,6 +71,43 @@ enum FanControlRequest {
 }
 
 enum FanControlResumePolicy {
+    enum Release {
+        case wait, disconnect, automatic, owned, status
+    }
+
+    // A manual return to System may request a global restore. An implicit
+    // handoff can release only the session accepted on this connection.
+    static func release(request: FanControlRequest?, busy: Bool, supersede: Bool,
+                        explicit: Bool, ownership: Bool?, connected: Bool) -> Release {
+        if request == .restore || (busy && !supersede) { return .wait }
+        if request == .apply { return .disconnect }
+        if explicit { return .automatic }
+        switch ownership {
+        case false: return .disconnect
+        case true: return connected ? .owned : .status
+        case nil: return .status
+        }
+    }
+
+    enum ApplyOutcome {
+        case accepted(owned: Bool)
+        case contested
+        case refused(observe: Bool)
+    }
+
+    static func outcome(of response: FanControlResponse, active: Bool, resuming: Bool) -> ApplyOutcome {
+        if response.succeeded && response.snapshot.isCooling {
+            return .accepted(owned: response.supportsOwnedRestore == true)
+        }
+        if response.error == .alreadyControlled { return .contested }
+        let uncertain = active || response.localStopReason != nil || (resuming && response.retryableApply != true)
+        return .refused(observe: uncertain && response.error == .controlFailed && !response.snapshot.isCooling)
+    }
+
+    static func canRetry(_ response: FanControlResponse) -> Bool {
+        response.retryableApply == true && response.error == .controlFailed && response.localStopReason == nil
+    }
+
     /// Right after a wake the SMC can refuse a curve for a moment, before the
     /// fans and temperature sensors answer again. A refused resume is tried
     /// again on this schedule, about two minutes in all, before the card

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20: Consolidate process observation and route close events.
+// Modified by YQ Software Solutions on 2026-12-20: separate window inspection, restoration and close button geometry.
 
 import AppKit
 import ApplicationServices
@@ -465,75 +466,78 @@ final class AutoQuitService: ObservableObject {
                                  beforeQuit: Bool = false, onWindow: (AXUIElement) -> Void = { _ in })
         -> (windows: [AXUIElement], evidence: AutoQuitSupport.WindowEvidence) {
         guard AXWindowResolver.prepareForRequest(appElement, deadline: deadline) else { return ([], .uncertain) }
-        var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value)
-        let listed = status == .success ? value as? [AXUIElement] : nil
-        lazy var bundleIdentifier = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
-        lazy var onScreen = WindowServerSupport.onScreenWindowInfo()
-        var visited: [AXUIElement] = []
-        var result: [AXUIElement] = []
-        let evidence = AutoQuitSupport.WindowEvidence.scan(status: status, listed: listed, fallback: { attribute, failed in
-            guard AXWindowResolver.prepareForRequest(appElement, deadline: deadline) else {
-                failed()
-                return nil
+        var payload: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &payload)
+        let list = status == .success ? payload as? [AXUIElement] : nil
+        lazy var appID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+        lazy var visible = WindowServerSupport.onScreenWindowInfo()
+        var seen = [AXUIElement]()
+        var accepted = [AXUIElement]()
+
+        func fallback(_ key: String, _ failed: () -> Void) -> AXUIElement? {
+            if AXWindowResolver.prepareForRequest(appElement, deadline: deadline) {
+                return Self.windowAttribute(appElement, key, onFailure: failed)
             }
-            return Self.windowAttribute(appElement, attribute, onFailure: failed)
-        }) { window, evidence in
-            guard ProcessInfo.processInfo.systemUptime < deadline else {
+            failed()
+            return nil
+        }
+
+        func inspect(_ window: AXUIElement, evidence: inout AutoQuitSupport.WindowEvidence) {
+            if ProcessInfo.processInfo.systemUptime >= deadline {
                 evidence = .uncertain
                 return
             }
-            guard !visited.contains(where: { CFEqual($0, window) }) else { return }
-            visited.append(window)
-            if beforeQuit, minimizedWindows[pid]?.contains(window) == true { return }
+            if seen.contains(where: { CFEqual($0, window) }) { return }
+            seen.append(window)
+            if beforeQuit && minimizedWindows[pid]?.contains(window) == true { return }
             guard AXWindowResolver.prepareForRequest(window, deadline: deadline) else {
                 evidence = .uncertain
                 return
             }
+
             let minimized = Self.boolAttribute(window, kAXMinimizedAttribute as String)
-            // After a veto only the remaining minimized windows matter for
-            // later checks. Skip the role and fullscreen reads for the rest.
-            if beforeQuit, minimized != true {
-                if minimized == nil { evidence = .uncertain }
-                if evidence == .present || evidence == .uncertain || minimizedWindows[pid]?.entries.isEmpty == false {
-                    return
-                }
+            guard AutoQuitSupport.needsRoleCheck(beforeQuit: beforeQuit, minimized: minimized, evidence: &evidence,
+                                                 hasTrackedWindow: minimizedWindows[pid]?.entries.isEmpty == false) else { return }
+            // A restored project may already report a dialog role.
+            if !beforeQuit && minimized == false {
+                reconcileRestore(window, pid: pid, listed: list, deadline: deadline, onScreen: visible)
             }
-            // A restored media project can already have reverted to a dialog
-            // subrole. Reconcile it before filtering out nonstandard windows.
-            if !beforeQuit, minimized == false,
-               let tracked = minimizedWindows[pid]?.entries.first(where: { CFEqual($0.element, window) }),
-               listed?.contains(where: { CFEqual($0, window) }) == true,
-               Self.ownerPID(of: window) == pid, AXWindowResolver.prepareForRequest(window, deadline: deadline),
-               let id = AXWindowResolver.windowID(for: window),
-               tracked.id == nil || tracked.id == id,
-               AutoQuitSupport.confirmsRestore(windowID: id, pid: pid, windows: onScreen,
-                                               minimized: Self.minimizedTagForRestore(id)) {
-                clearMinimizedWindow(pid: pid, element: window)
-            }
-            guard let standard = Self.isStandardWindow(window, minimized: minimized, pid: pid, deadline: deadline,
-                                                       bundleIdentifier: bundleIdentifier) else {
-                evidence = .uncertain
-                return
-            }
-            guard standard else { return }
-            evidence = .present
-            result.append(window)
-            onWindow(window)
-            if minimized == true {
-                // A project may first be recognizable once minimized. If a
-                // close check discovers it, watch for the restore or close
-                // that will clear its entry just as a normal refresh would.
-                let id = AXWindowResolver.prepareForRequest(window, deadline: deadline)
-                    ? AXWindowResolver.windowID(for: window) : nil
-                let added = minimizedWindows[pid, default: .init()].record(window, id: id)
-                if beforeQuit, added, let observer = observers[pid] {
-                    _ = watch(window: window, observer: observer, refcon: Unmanaged.passUnretained(self).toOpaque(),
-                              deadline: deadline)
-                }
+            switch Self.isStandardWindow(window, minimized: minimized, pid: pid, deadline: deadline, bundleIdentifier: appID) {
+            case nil: evidence = .uncertain
+            case false: break
+            case true:
+                evidence = .present
+                accepted.append(window)
+                onWindow(window)
+                if minimized == true { trackMinimized(window, pid: pid, deadline: deadline, beforeQuit: beforeQuit) }
             }
         }
-        return (result, evidence)
+
+        let evidence = AutoQuitSupport.WindowEvidence.scan(status: status, listed: list, fallback: fallback, inspect: inspect)
+        return (accepted, evidence)
+    }
+
+    private func reconcileRestore(_ window: AXUIElement, pid: pid_t, listed: [AXUIElement]?,
+                                  deadline: TimeInterval, onScreen: @autoclosure () -> [[String: Any]]) {
+        guard let tracked = minimizedWindows[pid]?.entries.first(where: { CFEqual($0.element, window) }),
+              listed?.contains(where: { CFEqual($0, window) }) == true,
+              Self.ownerPID(of: window) == pid,
+              AXWindowResolver.prepareForRequest(window, deadline: deadline),
+              let number = AXWindowResolver.windowID(for: window),
+              tracked.id == nil || tracked.id == number else { return }
+        if AutoQuitSupport.confirmsRestore(windowID: number, pid: pid, windows: onScreen(),
+                                            minimized: Self.minimizedTagForRestore(number)) {
+            clearMinimizedWindow(pid: pid, element: window)
+        }
+    }
+
+    private func trackMinimized(_ window: AXUIElement, pid: pid_t, deadline: TimeInterval, beforeQuit: Bool) {
+        let prepared = AXWindowResolver.prepareForRequest(window, deadline: deadline)
+        let number = prepared ? AXWindowResolver.windowID(for: window) : nil
+        guard minimizedWindows[pid, default: .init()].record(window, id: number),
+              beforeQuit, let observer = observers[pid] else { return }
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        _ = watch(window: window, observer: observer, refcon: context, deadline: deadline)
     }
 
     private static func minimizedTagForRestore(_ id: CGWindowID) -> Bool? {
@@ -781,15 +785,17 @@ final class AutoQuitService: ObservableObject {
         if pid == 0 { return unconfirmedClose() }
         guard pid == candidate.pid else { return nil }
 
-        guard Self.isStandardWindow(window, minimized: Self.boolAttribute(window, kAXMinimizedAttribute as String),
-                                    pid: pid,
-                                    bundleIdentifier: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) == true,
-              let closeButton = Self.windowAttribute(window, kAXCloseButtonAttribute as String),
-              Self.boolAttribute(closeButton, kAXEnabledAttribute as String) != false,
-              let buttonFrame = Self.frame(of: closeButton)
-        else { return unconfirmedClose() }
+        guard let hitArea = Self.closeButtonArea(in: window, pid: pid) else { return unconfirmedClose() }
+        return hitArea.contains(point) ? pid : nil
+    }
 
-        return buttonFrame.insetBy(dx: -4, dy: -4).contains(point) ? pid : nil
+    private static func closeButtonArea(in window: AXUIElement, pid: pid_t) -> AutoQuitAXFrame? {
+        let minimized = boolAttribute(window, kAXMinimizedAttribute as String)
+        guard isStandardWindow(window, minimized: minimized, pid: pid,
+                               bundleIdentifier: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) == true,
+              let button = windowAttribute(window, kAXCloseButtonAttribute as String),
+              boolAttribute(button, kAXEnabledAttribute as String) != false else { return nil }
+        return frame(of: button)?.insetBy(dx: -4, dy: -4)
     }
 
     private static func isOtherWindowButton(_ element: AXUIElement) -> Bool {
@@ -829,13 +835,9 @@ final class AutoQuitService: ObservableObject {
     private static func topLevelWindow(from element: AXUIElement) -> AXUIElement? {
         guard !isApplicationElement(element) else { return nil }
         if role(of: element) == (kAXWindowRole as String) { return element }
-        if let window = windowAttribute(element, kAXWindowAttribute as String),
-           role(of: window) == (kAXWindowRole as String) {
-            return window
-        }
-        if let window = windowAttribute(element, kAXTopLevelUIElementAttribute as String),
-           role(of: window) == (kAXWindowRole as String) {
-            return window
+        for key in [kAXWindowAttribute, kAXTopLevelUIElementAttribute] {
+            if let candidate = windowAttribute(element, key as String),
+               role(of: candidate) == (kAXWindowRole as String) { return candidate }
         }
 
         // The chain above a window is the application element itself, so an
@@ -862,28 +864,24 @@ final class AutoQuitService: ObservableObject {
         return AutoQuitAXFrame(origin: origin, size: size)
     }
 
+    private static func geometry(_ element: AXUIElement, key: String, type: AXValueType) -> AXValue? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, key as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        let geometry = raw as! AXValue
+        return AXValueGetType(geometry) == type ? geometry : nil
+    }
+
     private static func pointAttribute(_ element: AXUIElement, _ attribute: String) -> CGPoint? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cgPoint else { return nil }
+        guard let value = geometry(element, key: attribute, type: .cgPoint) else { return nil }
         var point = CGPoint.zero
-        guard AXValueGetValue(axValue, .cgPoint, &point) else { return nil }
-        return point
+        return AXValueGetValue(value, .cgPoint, &point) ? point : nil
     }
 
     private static func sizeAttribute(_ element: AXUIElement, _ attribute: String) -> CGSize? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cgSize else { return nil }
+        guard let value = geometry(element, key: attribute, type: .cgSize) else { return nil }
         var size = CGSize.zero
-        guard AXValueGetValue(axValue, .cgSize, &size) else { return nil }
-        return size
+        return AXValueGetValue(value, .cgSize, &size) ? size : nil
     }
 
     private static func role(of element: AXUIElement, attribute: String = kAXRoleAttribute as String) -> String? {
