@@ -177,30 +177,28 @@ enum PeripheralBatterySupport {
     static func mergingBluetoothReadings(_ readings: [BluetoothBatteryReading],
                                          into devices: [PeripheralBatteryDevice],
                                          knownKinds: [String: PeripheralBatteryKind]) -> [PeripheralBatteryDevice] {
-        var result = devices
-        var seenIDs = Set(devices.map(\.id))
-        var seenNames = Set(devices.map { normalizedBluetoothName($0.name) })
+        var ids = Set(devices.map(\.id))
+        var names = Set(devices.map { normalizedBluetoothName($0.name) })
 
-        for reading in readings {
-            let normalizedName = normalizedBluetoothName(reading.name)
+        func additionalDevice(_ reading: BluetoothBatteryReading) -> PeripheralBatteryDevice? {
+            guard (0...100).contains(reading.percent) else { return nil }
+            let key = normalizedBluetoothName(reading.name)
+            guard !key.isEmpty else { return nil }
+
+            // The first valid reading claims its ID even when the profiler
+            // already supplies the name. Duplicate IDs never claim new names.
             let id = "BluetoothGATT:\(reading.id)"
-            guard !normalizedName.isEmpty,
-                  (0...100).contains(reading.percent),
-                  seenIDs.insert(id).inserted,
-                  seenNames.insert(normalizedName).inserted else {
-                continue
-            }
-            let kind = knownKinds[normalizedName]
-                ?? kind(product: reading.name,
-                        primaryUsagePage: nil,
-                        primaryUsage: nil,
-                        usagePairs: [])
-            result.append(PeripheralBatteryDevice(id: id,
-                                                  name: reading.name,
-                                                  percent: reading.percent,
-                                                  kind: kind))
+            guard ids.insert(id).inserted, names.insert(key).inserted else { return nil }
+            let category = knownKinds[key] ?? kind(product: reading.name, primaryUsagePage: nil,
+                                                    primaryUsage: nil, usagePairs: [])
+            return PeripheralBatteryDevice(id: id, name: reading.name, percent: reading.percent, kind: category)
         }
-        return sorted(result)
+
+        var merged = devices
+        for reading in readings {
+            if let extra = additionalDevice(reading) { merged.append(extra) }
+        }
+        return sorted(merged)
     }
 
     private struct Accessory {

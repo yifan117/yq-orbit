@@ -676,56 +676,62 @@ final class FanControlService: ObservableObject {
 
     private func send(_ operation: @escaping (FanControlXPCProtocol, @escaping (Data) -> Void) -> Void,
                       completion: @escaping (FanControlResponse?) -> Void) {
-        var finished = false
-        let finish: (FanControlResponse?) -> Void = { response in
+        // Reply and transport errors can race. Consume the callback on main
+        // before invoking it so a reentrant call cannot deliver a second result.
+        var waiting: ((FanControlResponse?) -> Void)? = completion
+        func deliver(_ response: FanControlResponse?) {
             DispatchQueue.main.async {
-                guard !finished else { return }
-                finished = true
-                completion(response)
+                let callback = waiting
+                waiting = nil
+                callback?(response)
             }
         }
-        guard let proxy = proxy(errorHandler: { [weak self] failedConnection in
+
+        let remote = proxy { [weak self] failed in
             DispatchQueue.main.async {
-                if self?.connection === failedConnection {
-                    failedConnection.invalidate()
-                    self?.connectionLost(failedConnection)
-                }
-                finish(nil)
+                self?.retireConnection(failed)
+                deliver(nil)
             }
-        }) else {
-            finish(nil)
-            return
         }
-        operation(proxy) { data in
-            finish(FanControlIPC.decode(data))
+        guard let remote else { deliver(nil); return }
+        operation(remote) { data in deliver(FanControlIPC.decode(data)) }
+    }
+
+    private func retireConnection(_ failed: NSXPCConnection) {
+        guard connection === failed else { return }
+        failed.invalidate()
+        connectionLost(failed)
+    }
+
+    private func openHelperConnection() -> NSXPCConnection {
+        let link = NSXPCConnection(machServiceName: FanControlIdentifiers.helperID, options: .privileged)
+        link.remoteObjectInterface = NSXPCInterface(with: FanControlXPCProtocol.self)
+        link.setCodeSigningRequirement(FanControlIdentifiers.helperCodeRequirement)
+        link.interruptionHandler = { [weak self, weak link] in
+            DispatchQueue.main.async {
+                if let link { self?.retireConnection(link) }
+            }
         }
+        link.invalidationHandler = { [weak self, weak link] in
+            DispatchQueue.main.async {
+                if let link { self?.connectionLost(link) }
+            }
+        }
+        link.activate()
+        return link
     }
 
     private func proxy(errorHandler: @escaping (NSXPCConnection) -> Void) -> FanControlXPCProtocol? {
-        if connection == nil {
-            let connection = NSXPCConnection(machServiceName: FanControlIdentifiers.helperID,
-                                             options: .privileged)
-            connection.remoteObjectInterface = NSXPCInterface(with: FanControlXPCProtocol.self)
-            connection.setCodeSigningRequirement(FanControlIdentifiers.helperCodeRequirement)
-            connection.interruptionHandler = { [weak self, weak connection] in
-                DispatchQueue.main.async {
-                    guard let connection, self?.connection === connection else { return }
-                    connection.invalidate()
-                    self?.connectionLost(connection)
-                }
-            }
-            connection.invalidationHandler = { [weak self, weak connection] in
-                DispatchQueue.main.async {
-                    guard let connection else { return }
-                    self?.connectionLost(connection)
-                }
-            }
-            connection.activate()
-            self.connection = connection
+        let link: NSXPCConnection
+        if let connection {
+            link = connection
+        } else {
+            link = openHelperConnection()
+            connection = link
         }
-        guard let connection else { return nil }
-        return connection.remoteObjectProxyWithErrorHandler { _ in errorHandler(connection) }
-            as? FanControlXPCProtocol
+        // Always bind errors to the link used for this specific request.
+        let remote = link.remoteObjectProxyWithErrorHandler { _ in errorHandler(link) }
+        return remote as? FanControlXPCProtocol
     }
 
     private func connectionLost(_ lost: NSXPCConnection) {

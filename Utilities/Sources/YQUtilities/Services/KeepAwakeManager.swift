@@ -483,26 +483,29 @@ final class KeepAwakeManager: ObservableObject {
     }
 
     private func setPowerMonitoringEnabled(_ enabled: Bool) {
-        if enabled {
-            guard powerSourceRunLoopSource == nil else { return }
-            let context = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-            powerSourceRunLoopSource = IOPSNotificationCreateRunLoopSource({ context in
-                guard let context else { return }
-                let manager = Unmanaged<KeepAwakeManager>.fromOpaque(context).takeUnretainedValue()
-                // This source runs on the main run loop. Read the source now so
-                // a brief reconnect between two drops starts a fresh deadline.
-                if manager.powerDisconnectDelay > 0 {
-                    manager.evaluateAutomation()
-                } else {
-                    manager.scheduleAutomationEvaluation(after: 0.1)
-                }
-            }, context)?.takeRetainedValue()
-            if let powerSourceRunLoopSource {
-                CFRunLoopAddSource(CFRunLoopGetMain(), powerSourceRunLoopSource, .commonModes)
+        func powerChanged(_ context: UnsafeMutableRawPointer?) {
+            guard let context else { return }
+            let owner = Unmanaged<KeepAwakeManager>.fromOpaque(context).takeUnretainedValue()
+            // With a grace period, even a brief reconnect resets the deadline.
+            guard owner.powerDisconnectDelay > 0 else {
+                owner.scheduleAutomationEvaluation(after: 0.1)
+                return
             }
-        } else if let powerSourceRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), powerSourceRunLoopSource, .commonModes)
-            self.powerSourceRunLoopSource = nil
+            owner.evaluateAutomation()
+        }
+
+        switch (enabled, powerSourceRunLoopSource) {
+        case (true, nil):
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            guard let source = IOPSNotificationCreateRunLoopSource(powerChanged, context)?.takeRetainedValue()
+            else { return }
+            powerSourceRunLoopSource = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        case (false, let source?):
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            powerSourceRunLoopSource = nil
+        default:
+            break
         }
     }
 
@@ -736,22 +739,29 @@ final class KeepAwakeManager: ObservableObject {
     }
 
     private func continueAutomaticallyAfterTimerIfNeeded() -> Bool {
-        guard sessionTrigger == .manual || sessionTrigger == .launch,
-              AppFeature.keepAwake.isAvailable,
-              !automationSuppressedUntilConditionsClear else { return false }
-        // The same full match the automation itself would need to start a
-        // session: under All, a timed session must not be handed over on one
-        // condition the automation would never have acted on (issue #1587).
-        let enabled = currentEnabledAutomationConditions()
-        let battery = batterySnapshot(powerEnabled: enabled.contains(.power))
-        guard batteryProtectionPercent(for: battery) == nil else { return false }
+        // Carry the same power sample through protection, matching and activation.
+        func candidate() -> (Set<KeepAwakeAutomationCondition>, BatteryInfo?)? {
+            switch sessionTrigger {
+            case .manual, .launch: break
+            default: return nil
+            }
+            guard AppFeature.keepAwake.isAvailable, !automationSuppressedUntilConditionsClear else { return nil }
+            let rules = currentEnabledAutomationConditions()
+            let sample = batterySnapshot(powerEnabled: rules.contains(.power))
+            guard batteryProtectionPercent(for: sample) == nil else { return nil }
+            return (rules, sample)
+        }
+
+        guard let (enabled, battery) = candidate() else { return false }
         let matches = currentMatchingAutomationConditions(enabled: enabled, battery: battery)
+        // Apply the full match mode even on handoff (issue #1587).
         guard KeepAwakeAutomationSupport.conditionsSatisfied(
                 matching: matches,
                 enabled: enabled,
                 requireAll: automationRequiresAllConditions()) else { return false }
+
         activeAutomationConditions = matches
-        // The timer has expired even if the automatic session cannot take over.
+        // Activation owns teardown on assertion failure. The timer must not end it twice.
         activate(end: nil, trigger: .automation, assertionFailureReason: .timer, battery: battery)
         return true
     }
@@ -1009,27 +1019,29 @@ final class KeepAwakeManager: ObservableObject {
     }
 
     private static func lidSleepIsAllowed() -> Bool {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault,
-                                                  IOServiceMatching("IOPMrootDomain"))
-        guard service != 0 else { return false }
-        defer { IOObjectRelease(service) }
-        let allowsSleep = IORegistryEntryCreateCFProperty(
-            service, kAppleClamshellCausesSleepKey as CFString,
-            kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool
-        guard allowsSleep == true else { return false }
+        // Consume the returned reference even if IOKit reports a failed copy.
+        func liveAssertions() -> [AnyHashable: [[String: Any]]]? {
+            var snapshot: Unmanaged<CFDictionary>?
+            let status = IOPMCopyAssertionsByProcess(&snapshot)
+            let dictionary = snapshot?.takeRetainedValue()
+            guard status == kIOReturnSuccess else { return nil }
+            return dictionary as? [AnyHashable: [[String: Any]]]
+        }
 
-        // The kernel does not republish its lid policy for every assertion
-        // change. Read live protections as well, especially display hot-plug.
-        var snapshot: Unmanaged<CFDictionary>?
-        let result = IOPMCopyAssertionsByProcess(&snapshot)
-        let values = snapshot?.takeRetainedValue()
-        guard result == kIOReturnSuccess,
-              let assertions = values as? [AnyHashable: [[String: Any]]]
-        else { return false }
+        let domain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard domain != 0 else { return false }
+        defer { IOObjectRelease(domain) }
+
+        // Hot-plug assertions can change without a new published lid policy.
+        let policy = IORegistryEntryCreateCFProperty(
+            domain, kAppleClamshellCausesSleepKey as CFString, kCFAllocatorDefault, 0)
+        guard let allowed = policy?.takeRetainedValue() as? Bool, allowed,
+              let processes = liveAssertions() else { return false }
+        let display = hasExternalDisplay()
+        let onAC = SystemInfo.batterySnapshot().map { !$0.isOnBattery }
         return KeepAwakeAutomationSupport.lidSleepIsAllowed(
-            systemAllowsSleep: allowsSleep, externalDisplayConnected: hasExternalDisplay(),
-            connectedToPower: SystemInfo.batterySnapshot().map { !$0.isOnBattery },
-            assertions: assertions.values.flatMap { $0 })
+            systemAllowsSleep: allowed, externalDisplayConnected: display,
+            connectedToPower: onAC, assertions: Array(processes.values.joined()))
     }
 
     /// If the app died unexpectedly while sleep was disabled, restores normal
@@ -1288,27 +1300,28 @@ final class KeepAwakeManager: ObservableObject {
     }
 
     private func jiggleMousePointer() {
-        guard isActive,
-              UserDefaults.standard.bool(forKey: DefaultsKey.keepAwakeMouseJiggleEnabled),
-              let original = Self.currentMouseLocation(),
-              let target = Self.mouseJiggleTarget(from: original)
-        else {
-            syncMouseJiggleTimer()
-            return
+        func move() -> (origin: CGPoint, target: CGPoint)? {
+            guard isActive, UserDefaults.standard.bool(forKey: DefaultsKey.keepAwakeMouseJiggleEnabled),
+                  let origin = Self.currentMouseLocation(),
+                  let target = Self.mouseJiggleTarget(from: origin) else {
+                syncMouseJiggleTimer()
+                return nil
+            }
+            return Self.postMouseMove(to: target) ? (origin, target) : nil
         }
 
-        guard Self.postMouseMove(to: target) else { return }
-
+        // A failed post leaves the previous return work intact.
+        guard let trip = move() else { return }
         pendingMouseReturn?.cancel()
-        let returnMove = DispatchWorkItem { [weak self] in
+        let restore = DispatchWorkItem { [weak self] in
             self?.pendingMouseReturn = nil
-            guard let current = Self.currentMouseLocation() else { return }
-            guard abs(current.x - target.x) <= 2,
-                  abs(current.y - target.y) <= 2 else { return }
-            _ = Self.postMouseMove(to: original)
+            guard let position = Self.currentMouseLocation() else { return }
+            let dx = abs(position.x - trip.target.x)
+            let dy = abs(position.y - trip.target.y)
+            if dx <= 2 && dy <= 2 { _ = Self.postMouseMove(to: trip.origin) }
         }
-        pendingMouseReturn = returnMove
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: returnMove)
+        pendingMouseReturn = restore
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: restore)
     }
 
     private static func currentMouseLocation() -> CGPoint? {

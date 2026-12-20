@@ -165,23 +165,28 @@ final class ProcessUsageService {
         let strings = FeatureStrings.killProcess(L10n.shared.language)
         let title = String(format: strings.confirmForceKillFormat, row.name)
         let cancel = L10n.shared.s.uninstallerCancel
+        let action = strings.forceKillButton
+
+        func confirmInPanel() -> Bool {
+            let panel = NSAlert()
+            panel.alertStyle = .critical
+            panel.messageText = title
+            panel.addButton(withTitle: action).hasDestructiveAction = true
+            panel.addButton(withTitle: cancel).keyEquivalent = "\u{1b}"
+            NSApp.activate(ignoringOtherApps: true)
+            return panel.runModal() == .alertFirstButtonReturn
+        }
+
+        // The island defers presentation. The panel completes before the caller returns.
         if inNotch {
             DispatchQueue.main.async { [weak self] in
-                guard NSAlert.confirmAboveIsland(title, message: "", action: strings.forceKillButton,
-                                                 destructive: true, cancel: cancel) else { return }
-                self?.forceQuit(row, startedAt: startedAt)
+                let confirmed = NSAlert.confirmAboveIsland(title, message: "", action: action,
+                                                          destructive: true, cancel: cancel)
+                if confirmed { self?.forceQuit(row, startedAt: startedAt) }
             }
-            return
+        } else if confirmInPanel() {
+            forceQuit(row, startedAt: startedAt)
         }
-        let alert = NSAlert()
-        alert.alertStyle = .critical
-        alert.messageText = title
-        alert.addButton(withTitle: strings.forceKillButton).hasDestructiveAction = true
-        // Escape cancels in every language, as in the island's confirmation.
-        alert.addButton(withTitle: cancel).keyEquivalent = "\u{1b}"
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        forceQuit(row, startedAt: startedAt)
     }
 
     private func forceQuit(_ row: ProcessUsage, startedAt: UInt64) {
@@ -419,33 +424,32 @@ final class ProcessUsageService {
     private static func cpuTimePerPid() -> [pid_t: UInt64] {
         var timebase = mach_timebase_info_data_t()
         guard mach_timebase_info(&timebase) == KERN_SUCCESS else { return [:] }
-        let estimatedCount = max(1, Int(proc_listallpids(nil, 0)))
-        var pids = [pid_t](repeating: 0, count: estimatedCount + 32)
-        let count = pids.withUnsafeMutableBytes { buffer in
-            proc_listallpids(buffer.baseAddress, Int32(buffer.count))
-        }
-        guard count > 0 else { return [:] }
 
-        var perPid: [pid_t: UInt64] = [:]
-        perPid.reserveCapacity(Int(count))
-        for pid in pids.prefix(min(Int(count), pids.count)) where pid > 0 {
-            var info = rusage_info_current()
-            let status = withUnsafeMutablePointer(to: &info) { pointer in
-                pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
-                    proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, rebound)
+        func nanoseconds(for pid: pid_t) -> UInt64? {
+            var usage = rusage_info_current()
+            let status = withUnsafeMutablePointer(to: &usage) {
+                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                    proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, $0)
                 }
             }
-            guard status == 0 else { continue }
-            let total = info.ri_user_time.addingReportingOverflow(info.ri_system_time)
-            guard !total.overflow,
-                  let nanoseconds = MetricFormat.machTimeNanoseconds(
-                      total.partialValue,
-                      numerator: timebase.numer,
-                      denominator: timebase.denom
-                  ) else { continue }
-            perPid[pid] = nanoseconds
+            guard status == 0 else { return nil }
+            let (ticks, overflow) = usage.ri_user_time.addingReportingOverflow(usage.ri_system_time)
+            guard !overflow else { return nil }
+            return MetricFormat.machTimeNanoseconds(ticks, numerator: timebase.numer, denominator: timebase.denom)
         }
-        return perPid
+
+        // Allow for launches between the sizing and fill calls. A short read
+        // or an oversized result must never expose slots outside the buffer.
+        let capacity = max(1, Int(proc_listallpids(nil, 0))) + 32
+        var buffer = [pid_t](repeating: 0, count: capacity)
+        let count = buffer.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard count > 0 else { return [:] }
+        let pids = buffer.prefix(Int(count))
+        var samples = [pid_t: UInt64](minimumCapacity: pids.count)
+        for pid in pids where pid > 0 {
+            if let value = nanoseconds(for: pid) { samples[pid] = value }
+        }
+        return samples
     }
 
     // MARK: - Memory

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Snapshot battery inputs under lock and reserve one Bluetooth refresh per interval.
+// Modified by YQ Software Solutions on 2026-12-20. Separate Bluetooth teardown from locked cache transitions.
 
 import Foundation
 import CoreBluetooth
@@ -52,32 +53,34 @@ final class PeripheralBatterySampler {
 
     /// SystemMonitor supplies the combined demand, not one surface's demand.
     func setEnabled(_ enabled: Bool) {
-        lock.lock()
-        guard self.enabled != enabled else { lock.unlock(); return }
-        self.enabled = enabled
-        generation = UUID()
-        cachedAt = -.greatestFiniteMagnitude
-        let oldRequest = request
-        request = nil
-        if oldRequest != nil {
-            bluetoothStartedAt = -.greatestFiniteMagnitude
-            bluetoothFinishedAt = -.greatestFiniteMagnitude
-        }
-        // Devices read before a pause longer than the refresh interval may
-        // have been disconnected or recharged since. The refresh that the
-        // first sample starts brings back the ones still connected.
-        if enabled, currentTime() - bluetoothObservedAt >= bluetoothCacheInterval {
-            cachedBluetoothDevices = []
-        }
-        if let oldRequest {
+        let interrupted: BoundedProcessCancellation? = lock.withLock {
+            guard enabled != self.enabled else { return nil }
+            self.enabled = enabled
+            generation = UUID()
+            cachedAt = -.greatestFiniteMagnitude
+
+            let previous = request
+            request = nil
+            if previous != nil {
+                // An interrupted refresh must be immediately eligible on resume.
+                bluetoothStartedAt = -.greatestFiniteMagnitude
+                bluetoothFinishedAt = -.greatestFiniteMagnitude
+            }
+            if enabled, currentTime() - bluetoothObservedAt >= bluetoothCacheInterval {
+                cachedBluetoothDevices.removeAll()
+            }
+
+            guard let previous else { return nil }
+            // Enqueue before another generation can reserve a reader.
             bluetoothQueue.async { [weak self] in
-                guard let self, self.bluetoothBatteryRead?.request === oldRequest else { return }
-                self.bluetoothBatteryRead?.reader.cancel()
+                guard let self, let active = self.bluetoothBatteryRead, active.request === previous else { return }
+                active.reader.cancel()
                 self.bluetoothBatteryRead = nil
             }
+            return previous
         }
-        lock.unlock()
-        oldRequest?.cancel()
+        // Cancelling a profiler process can call back into the sampler.
+        interrupted?.cancel()
     }
 
     func sample(now: TimeInterval) -> PeripheralBatterySample {
@@ -288,27 +291,27 @@ private final class BluetoothBatteryRead: NSObject, PeripheralBluetoothReading, 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         guard !finished, !cancellation.isCancelled else { return }
         switch central.state {
-        case .poweredOn:
-            guard !didRetrieve else { return }
-            didRetrieve = true
-            let connected = central.retrieveConnectedPeripherals(withServices: [Self.batteryService])
-            guard !connected.isEmpty else {
-                finish()
-                return
-            }
-            for peripheral in connected {
-                guard !cancellation.isCancelled else { finish(); return }
-                peripherals[peripheral.identifier] = peripheral
-                pending.insert(peripheral.identifier)
-                peripheral.delegate = self
-                central.connect(peripheral)
-            }
         case .unknown, .resetting:
+            return
+        case .poweredOn:
             break
-        case .unsupported, .unauthorized, .poweredOff:
+        default:
             finish()
-        @unknown default:
-            finish()
+            return
+        }
+
+        // A reset may deliver another poweredOn while connections are pending.
+        guard !didRetrieve else { return }
+        didRetrieve = true
+        let devices = central.retrieveConnectedPeripherals(withServices: [Self.batteryService])
+        guard !devices.isEmpty else { finish(); return }
+        for device in devices {
+            guard !cancellation.isCancelled else { finish(); return }
+            let id = device.identifier
+            peripherals[id] = device
+            pending.insert(id)
+            device.delegate = self
+            central.connect(device)
         }
     }
 

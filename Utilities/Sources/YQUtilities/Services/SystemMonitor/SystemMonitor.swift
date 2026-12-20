@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Build demand by available metric family and share sampling and cache policy.
+// Modified by YQ Software Solutions on 2026-12-20. Scope GPU statistics reads to one accelerator at a time.
 
 import Combine
 import Darwin
@@ -1076,31 +1077,26 @@ final class SystemMonitor: ObservableObject {
     /// "Device Utilization %" published by the graphics accelerator
     /// (AGXAccelerator on Apple Silicon).
     private static func readGPUUsage() -> Double? {
-        var iterator = io_iterator_t()
-        guard IOServiceGetMatchingServices(kIOMainPortDefault,
-                                           IOServiceMatching("IOAccelerator"),
-                                           &iterator) == kIOReturnSuccess else { return nil }
-        defer { IOObjectRelease(iterator) }
-
-        // The advance lives in the `while` condition so the `defer` only
-        // releases. With the advance inside the defer, returning from the loop
-        // ran it: it released the entry it was done with and then took a
-        // reference on the next service that nothing released. Machines with a
-        // second IOAccelerator (Intel dual graphics, an eGPU) leaked one
-        // io_object_t per sampling tick that way.
-        while case let entry = IOIteratorNext(iterator), entry != 0 {
+        // Own exactly one accelerator per call and copy only its statistics.
+        func utilization(of entry: io_object_t) -> Double? {
             defer { IOObjectRelease(entry) }
-            // Fetch ONLY PerformanceStatistics, not the whole (large) property
-            // tree. Copying every property each tick is what made continuous GPU
-            // sampling for the menu bar expensive.
-            guard let ref = IORegistryEntryCreateCFProperty(entry, "PerformanceStatistics" as CFString,
-                                                            kCFAllocatorDefault, 0),
-                  let stats = ref.takeRetainedValue() as? [String: Any],
-                  let utilization = stats["Device Utilization %"] as? Int
-            else { continue }
-            return Double(utilization) / 100.0
+            let property = IORegistryEntryCreateCFProperty(
+                entry, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)
+            let stats = property?.takeRetainedValue() as? [String: Any]
+            return (stats?["Device Utilization %"] as? Int).map { Double($0) / 100 }
         }
-        return nil
+
+        var iterator = io_iterator_t()
+        let status = IOServiceGetMatchingServices(
+            kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator)
+        guard status == kIOReturnSuccess else { return nil }
+        defer { IOObjectRelease(iterator) }
+        // Stop before acquiring another service on multi-GPU Macs.
+        while true {
+            let entry = IOIteratorNext(iterator)
+            guard entry != 0 else { return nil }
+            if let reading = utilization(of: entry) { return reading }
+        }
     }
 
     // MARK: - Memory pressure

@@ -35,25 +35,26 @@ final class CPUCoreSampler {
     /// One value per logical core, in Mach processor order; nil until a core
     /// has a fresh interval. After a gap the old ticks only become a baseline.
     func sample(now: TimeInterval) -> [Double?] {
-        let stride = Int(CPU_STATE_MAX)
-        guard let ticks = processorInfo(PROCESSOR_CPU_LOAD_INFO, stride: stride, { info, processors in
-            (0..<processors).map { index in
-                let base = index * stride
-                return CPUCoreTicks(user: UInt32(bitPattern: info[base + Int(CPU_STATE_USER)]),
-                                    system: UInt32(bitPattern: info[base + Int(CPU_STATE_SYSTEM)]),
-                                    idle: UInt32(bitPattern: info[base + Int(CPU_STATE_IDLE)]),
-                                    nice: UInt32(bitPattern: info[base + Int(CPU_STATE_NICE)]))
+        let width = Int(CPU_STATE_MAX)
+        func decode(_ info: processor_info_array_t, _ count: Int) -> [CPUCoreTicks] {
+            (0..<count).map { slot in
+                let row = info.advanced(by: slot * width)
+                func ticks(_ state: Int32) -> UInt32 { UInt32(bitPattern: row[Int(state)]) }
+                return CPUCoreTicks(user: ticks(CPU_STATE_USER), system: ticks(CPU_STATE_SYSTEM),
+                                    idle: ticks(CPU_STATE_IDLE), nice: ticks(CPU_STATE_NICE))
             }
-        }) else {
-            previous = nil
-            return []
         }
-        defer { previous = (ticks, now) }
-        guard let previous, previous.ticks.count == ticks.count,
-              now > previous.time, now - previous.time <= 12.5 else {
-            return Array(repeating: nil, count: ticks.count)
+
+        let baseline = previous
+        let current = processorInfo(PROCESSOR_CPU_LOAD_INFO, stride: width, decode)
+        // Every successful read starts the next interval, including stale or resized samples.
+        previous = current.map { (ticks: $0, time: now) }
+        guard let current else { return [] }
+        guard let baseline, baseline.ticks.count == current.count,
+              now > baseline.time, now - baseline.time <= 12.5 else {
+            return Array(repeating: nil, count: current.count)
         }
-        return zip(ticks, previous.ticks).map { $0.usage(since: $1) }
+        return current.indices.map { current[$0].usage(since: baseline.ticks[$0]) }
     }
 
     /// Drops the baseline, so the first sample after a pause only sets a new one.

@@ -412,13 +412,10 @@ final class FanControlHardware {
     // target must be attempted, then checked independently by the caller.
     private func writeManualPair(for fan: Fan, target: Double) -> Bool {
         guard target.isFinite else { return false }
-        _ = try? client.writeBytes([1], to: fan.mode)
-        do {
-            try client.writeValue(target, to: fan.target)
-            return true
-        } catch {
-            return false
-        }
+        // Mode is best effort. Only the target write decides whether the
+        // caller can proceed to verification.
+        try? client.writeBytes([1], to: fan.mode)
+        return (try? client.writeValue(target, to: fan.target)) != nil
     }
 
     private func setMode(_ value: UInt8, for fan: Fan, untilUptime deadline: TimeInterval) -> Bool {
