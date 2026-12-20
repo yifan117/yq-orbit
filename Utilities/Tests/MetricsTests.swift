@@ -146,6 +146,7 @@ struct MetricsTests {
                 ScreenshotScrollingCaptureTests.run(suite)
                 ScreenshotAttachedCaptureTests.run(suite)
                 ScreenCaptureToolPickerTests.run(suite)
+                OrbitCaptureRegressionTests.run(suite)
             }),
             ("recorder", {
                 RecorderGIFWriterTests.run(suite)
@@ -160,6 +161,8 @@ struct MetricsTests {
                 RecorderExportControlsTests.run(suite)
                 RecorderExportRenderingTests.run(suite)
                 RecorderFastGIFExportTests.run(suite)
+                OrbitTimelineRegressionTests.run(suite)
+                OrbitEffectsRegressionTests.run(suite)
             }),
             ("command-bar", {
                 CommandBarFeatureTests.run(suite)

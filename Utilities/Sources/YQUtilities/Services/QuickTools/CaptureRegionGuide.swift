@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Precomputed the display-local cutout and mask for redraws.
 
 import AppKit
 
@@ -17,15 +18,12 @@ final class CaptureRegionGuide {
               let screen = NSScreen.screens.first(where: { $0.displayID == region.displayID })
         else { return }
 
-        let selection = CGRect(x: region.anchorRect.minX - screen.frame.minX,
-                               y: region.anchorRect.minY - screen.frame.minY,
-                               width: region.anchorRect.width,
-                               height: region.anchorRect.height)
-            .intersection(CGRect(origin: .zero, size: screen.frame.size))
+        let canvas = CGRect(origin: .zero, size: screen.frame.size)
+        let local = region.anchorRect.standardized.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+        let selection = canvas.intersection(local)
         guard selection.width >= 1, selection.height >= 1 else { return }
 
-        let guide = RegionGuideView(frame: CGRect(origin: .zero, size: screen.frame.size),
-                                    selection: selection)
+        let guide = RegionGuideView(frame: canvas, selection: selection)
         let panel = OverlayPanel(contentRect: screen.frame,
                                  styleMask: [.borderless, .nonactivatingPanel],
                                  backing: .buffered,
@@ -50,10 +48,14 @@ final class CaptureRegionGuide {
     }
 
     private final class RegionGuideView: NSView {
-        private let selection: CGRect
+        private let mask: CGPath
+        private let border: CGRect
 
         init(frame frameRect: NSRect, selection: CGRect) {
-            self.selection = selection
+            let path = CGMutablePath()
+            path.addRects([frameRect, selection])
+            mask = path
+            border = selection.insetBy(dx: 1, dy: 1)
             super.init(frame: frameRect)
         }
 
@@ -63,15 +65,11 @@ final class CaptureRegionGuide {
         override func draw(_ dirtyRect: NSRect) {
             guard let context = NSGraphicsContext.current?.cgContext else { return }
             context.beginPath()
-            context.addRect(bounds)
-            context.addRect(selection)
+            context.addPath(mask)
             context.setFillColor(CGColor(gray: 0, alpha: 0.3))
             context.fillPath(using: .evenOdd)
-
-            context.addRect(selection.insetBy(dx: 1, dy: 1))
             context.setStrokeColor(CGColor(srgbRed: 0.18, green: 0.55, blue: 1, alpha: 0.95))
-            context.setLineWidth(2)
-            context.strokePath()
+            context.stroke(border, width: 2)
         }
     }
 }

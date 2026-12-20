@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Manage the panel and controls as a single presentation with synchronised button labels.
 
 import AppKit
 import QuartzCore
@@ -13,8 +14,12 @@ import QuartzCore
 /// video.
 final class RecorderIndicator {
 
-    private var panel: NSPanel?
-    private var pill: PillView?
+    private struct Presentation {
+        let panel: OverlayPanel
+        let pill: PillView
+    }
+
+    private var visible: Presentation?
     private let regionGuide = CaptureRegionGuide()
     private let onPause: () -> Void
     private let onStop: () -> Void
@@ -23,7 +28,7 @@ final class RecorderIndicator {
     /// on screen, the panel, the settings, the command bar, belongs in the
     /// recording: showing the app itself is a thing people record.
     var excludedWindowNumbers: [Int] {
-        [panel?.windowNumber, regionGuide.windowNumber].compactMap { number in
+        [visible?.panel.windowNumber, regionGuide.windowNumber].compactMap { number in
             guard let number, number > 0 else { return nil }
             return number
         }
@@ -46,15 +51,8 @@ final class RecorderIndicator {
               pauseTooltip: String,
               resumeTooltip: String,
               stopTooltip: String) {
-        guard panel == nil else { return }
-        let host = screen ?? NSScreen.main ?? NSScreen.screens.first
-        guard let host else { return }
-
-        let pill = PillView(frame: CGRect(origin: .zero, size: PillView.size))
-        pill.toolTip = tooltip
-        pill.pauseTooltip = pauseTooltip
-        pill.resumeTooltip = resumeTooltip
-        pill.stopTooltip = stopTooltip
+        guard visible == nil, let host = screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let pill = PillView(tooltip: tooltip, pause: pauseTooltip, resume: resumeTooltip, stop: stopTooltip)
         pill.onPause = { [weak self] in self?.onPause() }
         pill.onStop = { [weak self] in self?.onStop() }
 
@@ -81,23 +79,23 @@ final class RecorderIndicator {
             panel.animator().alphaValue = 1
         }
 
-        self.panel = panel
-        self.pill = pill
+        visible = Presentation(panel: panel, pill: pill)
     }
 
     func update(elapsed: String) {
-        pill?.setTime(elapsed)
+        visible?.pill.setTime(elapsed)
     }
 
     func update(paused: Bool) {
-        pill?.setPaused(paused)
+        visible?.pill.setPaused(paused)
     }
 
     func hide() {
         regionGuide.hide()
-        guard let panel else { return }
-        self.panel = nil
-        pill = nil
+        // A subsequent show can already own a different panel by the time
+        // the dismissal animation completes.
+        guard let panel = visible?.panel else { return }
+        visible = nil
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.16
             panel.animator().alphaValue = 0
@@ -113,23 +111,24 @@ final class RecorderIndicator {
 
         var onPause: (() -> Void)?
         var onStop: (() -> Void)?
-        var pauseTooltip = ""
-        var resumeTooltip = ""
-        var stopTooltip = ""
+        private let pauseTooltip: String
+        private let resumeTooltip: String
 
         private let dot = CALayer()
         private let label = NSTextField(labelWithString: "0:00")
         private let pauseButton = IndicatorButton()
         private let stopButton = IndicatorButton()
 
-        override init(frame frameRect: NSRect) {
-            super.init(frame: frameRect)
+        init(tooltip: String, pause: String, resume: String, stop: String) {
+            pauseTooltip = pause
+            resumeTooltip = resume
+            super.init(frame: CGRect(origin: .zero, size: Self.size))
+            toolTip = tooltip
             wantsLayer = true
 
             dot.backgroundColor = NSColor.systemRed.cgColor
             dot.cornerRadius = 4
             dot.frame = CGRect(x: 12, y: (Self.size.height - 8) / 2, width: 8, height: 8)
-            addPulse()
             layer?.addSublayer(dot)
 
             label.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
@@ -138,15 +137,11 @@ final class RecorderIndicator {
             label.frame = CGRect(x: 25, y: 6, width: 50, height: 18)
             addSubview(label)
 
-            configure(pauseButton,
-                      symbol: "pause.fill",
-                      frame: CGRect(x: 82, y: 3, width: 30, height: 26),
-                      action: #selector(pausePressed))
-            configure(stopButton,
-                      symbol: "stop.fill",
-                      frame: CGRect(x: 116, y: 3, width: 30, height: 26),
-                      action: #selector(stopPressed))
+            install(pauseButton, at: 82, action: #selector(pausePressed))
+            install(stopButton, at: 116, action: #selector(stopPressed))
             stopButton.contentTintColor = .systemRed
+            stopButton.present(symbol: "stop.fill", description: stop)
+            setPaused(false)
         }
 
         @available(*, unavailable)
@@ -158,10 +153,8 @@ final class RecorderIndicator {
         }
 
         func setPaused(_ paused: Bool) {
-            let symbol = paused ? "play.fill" : "pause.fill"
-            pauseButton.image = symbolImage(symbol)
-            pauseButton.toolTip = paused ? resumeTooltip : pauseTooltip
-            pauseButton.setAccessibilityLabel(paused ? resumeTooltip : pauseTooltip)
+            pauseButton.present(symbol: paused ? "play.fill" : "pause.fill",
+                                description: paused ? resumeTooltip : pauseTooltip)
             if paused {
                 dot.removeAnimation(forKey: "pulse")
                 dot.opacity = 0.4
@@ -192,24 +185,15 @@ final class RecorderIndicator {
             context.strokePath()
         }
 
-        private func configure(_ button: NSButton,
-                               symbol: String,
-                               frame: CGRect,
-                               action: Selector) {
-            button.frame = frame
+        private func install(_ button: IndicatorButton, at x: CGFloat, action: Selector) {
+            button.frame = CGRect(x: x, y: 3, width: 30, height: 26)
             button.isBordered = false
             button.imagePosition = .imageOnly
-            button.image = symbolImage(symbol)
             button.contentTintColor = .white
             button.focusRingType = .none
             button.target = self
             button.action = action
             addSubview(button)
-        }
-
-        private func symbolImage(_ name: String) -> NSImage? {
-            NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(
-                NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
         }
 
         private func addPulse() {
@@ -227,18 +211,17 @@ final class RecorderIndicator {
 
         @objc private func pausePressed() { onPause?() }
         @objc private func stopPressed() { onStop?() }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            pauseButton.toolTip = pauseTooltip
-            pauseButton.setAccessibilityLabel(pauseTooltip)
-            stopButton.toolTip = stopTooltip
-            stopButton.setAccessibilityLabel(stopTooltip)
-        }
     }
 
     private final class IndicatorButton: NSButton {
         private var hovering = false { didSet { needsDisplay = true } }
+
+        func present(symbol: String, description: String) {
+            let style = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(style)
+            toolTip = description
+            setAccessibilityLabel(description)
+        }
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()

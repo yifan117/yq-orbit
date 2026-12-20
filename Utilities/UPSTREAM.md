@@ -38,6 +38,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Reworked Notch activities, layout and playback helpers and audio processing. Added tests for gestures, activities and sound.
 
+**20 December 2026 · YQ Software Solutions.** Updated capture tools, recording timelines and export handling. Added regression tests for overlays and media processing.
+
 **20 December 2026 · YQ Software Solutions.** Reimplemented Finder transfer
 progress, move reconciliation, shortcut handling, rename focus checks and
 image paste delivery. Updated clipboard history writes and automatic clearing.

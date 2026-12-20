@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Bounded menu traversal and classified pasteboard types in one pass.
 
 import AppKit
 import ApplicationServices
@@ -107,12 +108,12 @@ final class PastePlainService: ObservableObject {
     /// re-walked on every single press. An app gets another chance after a
     /// relaunch (the pid changes) — menus rarely grow the item mid-run, and
     /// the synthesized fallback covers it if they do.
-    private var noMatchStyleItem: [pid_t: Bool] = [:]
+    private var noMatchStyleItem = Set<pid_t>()
 
     private func pressNativeMatchStyleItem() -> Bool {
         guard let app = NSWorkspace.shared.frontmostApplication else { return false }
         let pid = app.processIdentifier
-        if noMatchStyleItem[pid] == true { return false }
+        guard !noMatchStyleItem.contains(pid) else { return false }
         let application = AXUIElementCreateApplication(pid)
         // A busy target must not hold the main thread for AX's default
         // multi-second timeout; every traversed element gets the same bound.
@@ -120,9 +121,8 @@ final class PastePlainService: ObservableObject {
         guard let menuBar: AXUIElement = Self.attribute(kAXMenuBarAttribute, from: application) else {
             return false
         }
-        var visited = 0
-        guard let item = Self.findMatchStyleItem(in: menuBar, depth: 0, visited: &visited) else {
-            noMatchStyleItem[pid] = true
+        guard let item = Self.findMatchStyleItem(in: menuBar) else {
+            noMatchStyleItem.insert(pid)
             if noMatchStyleItem.count > 64 { noMatchStyleItem.removeAll() }
             return false
         }
@@ -133,27 +133,28 @@ final class PastePlainService: ObservableObject {
     /// item), where every app keeps its paste commands; anything deeper is
     /// out of reach on purpose, and the visited cap keeps a pathological
     /// menu bar from stalling the press.
-    private static func findMatchStyleItem(in element: AXUIElement,
-                                           depth: Int,
-                                           visited: inout Int) -> AXUIElement? {
-        guard depth <= 3, visited < 600 else { return nil }
-        visited += 1
-        AXUIElementSetMessagingTimeout(element, 0.35)
-
-        let command: String? = attribute(kAXMenuItemCmdCharAttribute, from: element)
-        let modifiers: NSNumber? = attribute(kAXMenuItemCmdModifiersAttribute, from: element)
-        let enabled: NSNumber? = attribute(kAXEnabledAttribute, from: element)
-        if QuickToolsSupport.isMatchStyleEquivalent(commandCharacter: command,
-                                                    modifierMask: modifiers?.uint32Value,
-                                                    isEnabled: enabled?.boolValue != false) {
-            return element
-        }
-
-        guard depth < 3 else { return nil }
-        let children: [AXUIElement] = attribute(kAXChildrenAttribute, from: element) ?? []
-        for child in children {
-            if let match = findMatchStyleItem(in: child, depth: depth + 1, visited: &visited) {
-                return match
+    private static func findMatchStyleItem(in menuBar: AXUIElement) -> AXUIElement? {
+        // Keep a cursor per open submenu. Advance in menu order, stopping
+        // immediately at the budget even for a wide, malformed menu.
+        var path = [[menuBar][...]]
+        var budget = 600
+        while budget > 0, !path.isEmpty {
+            guard let item = path[path.count - 1].popFirst() else {
+                path.removeLast()
+                continue
+            }
+            budget -= 1
+            AXUIElementSetMessagingTimeout(item, 0.35)
+            let key: String? = attribute(kAXMenuItemCmdCharAttribute, from: item)
+            let mask: NSNumber? = attribute(kAXMenuItemCmdModifiersAttribute, from: item)
+            let enabled: NSNumber? = attribute(kAXEnabledAttribute, from: item)
+            if QuickToolsSupport.isMatchStyleEquivalent(commandCharacter: key,
+                                                        modifierMask: mask?.uint32Value,
+                                                        isEnabled: enabled?.boolValue != false) {
+                return item
+            }
+            if path.count < 4, let children: [AXUIElement] = attribute(kAXChildrenAttribute, from: item) {
+                path.append(children[...])
             }
         }
         return nil
@@ -177,32 +178,29 @@ final class PastePlainService: ObservableObject {
             "com.apple.NSFilePromiseItemMetaData", "Apple files promise pasteboard type",
             "com.apple.pasteboard.promised-file-url",
         ]
-        let types = pasteboard.types ?? []
-        guard !types.contains(where: { raw in
-            fileTypes.contains(raw.rawValue) || UTType(raw.rawValue)?.conforms(to: .fileURL) == true
-        }) else { return nil }
-        let carriesMedia = types.contains { raw in
-            guard let type = UTType(raw.rawValue) else { return false }
-            return type.conforms(to: .image) || type.conforms(to: .movie) || type.conforms(to: .video)
-                || type.conforms(to: .audio) || type.conforms(to: .pdf)
+        let media: [UTType] = [.image, .movie, .video, .audio, .pdf]
+        let rich: [UTType] = [.rtf, .rtfd, .flatRTFD]
+        var hasMedia = false
+        var hasFormatting = false
+        for offered in pasteboard.types ?? [] {
+            if fileTypes.contains(offered.rawValue) { return nil }
+            guard let type = UTType(offered.rawValue) else { continue }
+            if type.conforms(to: .fileURL) { return nil }
+            hasMedia = hasMedia || media.contains { type.conforms(to: $0) }
+            hasFormatting = hasFormatting || rich.contains { type.conforms(to: $0) }
         }
-        if carriesMedia {
-            // A picture or clip copied on its own may name its link or file
-            // as text, which is not text the user asked us to strip. Cells,
-            // slides and documents also carry a picture or PDF of what was
-            // copied, often with their rich text, and their text still
-            // pastes plain.
-            guard let plain = pasteboard.string(forType: .string),
-                  !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            let carriesRichText = types.contains { raw in
-                guard let type = UTType(raw.rawValue) else { return false }
-                return type.conforms(to: .rtf) || type.conforms(to: .rtfd) || type.conforms(to: .flatRTFD)
-            }
-            return carriesRichText || !QuickToolsSupport.isMediaTextFallback(plain) ? plain : nil
-        }
+
+        // Delay any data request until we have ruled out promised files.
+        // Formatted document selections can include a preview alongside
+        // genuine text. A lone link accompanying media is a fallback.
         if let plain = pasteboard.string(forType: .string) {
+            if hasMedia {
+                if plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+                if !hasFormatting && QuickToolsSupport.isMediaTextFallback(plain) { return nil }
+            }
             return plain
         }
+        guard !hasMedia else { return nil }
         if let rtf = pasteboard.data(forType: .rtf),
            let attributed = NSAttributedString(rtf: rtf, documentAttributes: nil) {
             return attributed.string

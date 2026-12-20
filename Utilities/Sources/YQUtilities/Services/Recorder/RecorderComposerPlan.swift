@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Project the source tracks onto a shared edit clock and solve camera motion separately.
 
 import AppKit
 import CoreImage
@@ -65,162 +66,25 @@ extension RecorderComposer {
             || !texts.isEmpty || !images.isEmpty || !blurs.isEmpty
         guard hasEdits || scale != 1 else { return nil }
 
-        // Everything the pointer track knows is in the RECORDING's own time,
-        // and every frame drawn is in the FINISHED video's time. The path is
-        // solved once over the recording, and each output frame then reaches
-        // back through the trim and the cuts to the moment it came from.
-        let trim = document.trim(duration: duration)
-        let cuts = RecorderTimeline.normalized(cuts: document.cuts, duration: duration)
-        let outputDuration = RecorderTimeline.outputDuration(trim: trim, cuts: cuts)
+        let clock = document.timeMap(duration: duration)
+        let outputDuration = clock.duration
         guard outputDuration > 0 else { return nil }
-        let frames = max(1, Int((outputDuration * Double(max(1, frameRate))).rounded()))
-        let step = 1.0 / Double(max(1, frameRate))
+        let fps = Double(max(1, frameRate))
+        let frames = max(1, Int((outputDuration * fps).rounded()))
+        let step = 1 / fps
+        let times = (0..<frames).map { clock.source(at: Double($0) * step) }
 
-        let sourceRaw = RecorderMotion.resampled(track.samples,
-                                                 frameRate: frameRate,
-                                                 duration: duration)
-        var sourcePositions = sourceRaw
-        if showsPointer {
-            var smoothed = RecorderMotion.smoothedPath(sourceRaw,
-                                                       smoothing: document.resolvedSmoothing,
-                                                       frameRate: frameRate)
-            smoothed = RecorderMotion.anchored(smoothed,
-                                               raw: sourceRaw,
-                                               clicks: track.clicks,
-                                               frameRate: frameRate)
-            // Shaking the mouse to find the pointer is a gesture, not noise.
-            for index in smoothed.indices
-            where RecorderMotion.isShaking(sourceRaw, around: index, frameRate: frameRate) {
-                smoothed[index] = sourceRaw[index]
-            }
-            sourcePositions = smoothed
-        }
-        let sourceShapes = RecorderMotion.resampledShapes(track.samples,
-                                                          frameRate: frameRate,
-                                                          duration: duration)
-        let clusters = RecorderMotion.focusClusters(sourcePositions,
-                                                    frameRate: frameRate,
-                                                    zoom: RecorderSupport.sanitizedZoomAmount(
-                                                        document.zoomAmount))
+        let path = pointerPath(track, document: document, visible: showsPointer,
+                               rate: frameRate, duration: duration)
+        let camera = cameraPath(times: times, segments: segments, path: path,
+                                amount: document.zoomAmount, rate: frameRate)
+        let pointer = pointerFrames(track, times: times, path: path, visible: showsPointer,
+                                    rings: document.showsClickRing, rate: frameRate, duration: duration)
 
-        // The moment of the recording each finished frame shows.
-        var sourceTimes = [Double](repeating: 0, count: frames)
-        for index in 0..<frames {
-            sourceTimes[index] = RecorderTimeline.sourceTime(forOutput: Double(index) * step,
-                                                             trim: trim,
-                                                             cuts: cuts)
-        }
-        func sourceIndex(_ time: Double) -> Int {
-            min(max(0, Int((time * Double(frameRate)).rounded())), max(0, sourcePositions.count - 1))
-        }
-
-        let sourceVisible = RecorderMotion.resampledVisibility(track.samples,
-                                                               frameRate: frameRate,
-                                                               duration: duration)
-        var positions = [CGPoint](repeating: .zero, count: frames)
-        var shapeIndex = [Int](repeating: 0, count: frames)
-        var visible = [Bool](repeating: true, count: frames)
-        for index in 0..<frames {
-            let source = sourceIndex(sourceTimes[index])
-            positions[index] = sourcePositions.indices.contains(source)
-                ? sourcePositions[source] : .zero
-            shapeIndex[index] = sourceShapes.indices.contains(source) ? sourceShapes[source] : 0
-            visible[index] = sourceVisible.indices.contains(source) ? sourceVisible[source] : true
-        }
-
-        var zoom = [Double](repeating: 1, count: frames)
-        var travel = [CGPoint](repeating: CGPoint(x: 0.5, y: 0.5), count: frames)
-        if !segments.isEmpty {
-            var amountTargets = [Double](repeating: 1, count: frames)
-            var travelX = [Double](repeating: 0.5, count: frames)
-            var travelY = [Double](repeating: 0.5, count: frames)
-            // `sourceTimes` is ascending, so each lookup walks its list once
-            // across the loop instead of once per frame.
-            var focusCursor = 0
-            for index in 0..<frames {
-                let time = sourceTimes[index]
-                let state = RecorderTimeline.zoomState(at: time, segments: segments)
-                amountTargets[index] = 1 + (state.amount - 1) * state.progress
-                // A zoom that was aimed by hand lands exactly where it was
-                // put; one left on automatic follows where the pointer was
-                // working, through the calmer edge-band formula.
-                if let aimed = state.focus {
-                    travelX[index] = RecorderMotion.travelParameter(exactFocus: Double(aimed.x),
-                                                                    zoom: state.amount)
-                    travelY[index] = RecorderMotion.travelParameter(exactFocus: Double(aimed.y),
-                                                                    zoom: state.amount)
-                } else {
-                    let focus = RecorderMotion.focus(at: time,
-                                                     clusters: clusters,
-                                                     cursor: &focusCursor)
-                    travelX[index] = RecorderMotion.travelParameter(focus: Double(focus.x))
-                    travelY[index] = RecorderMotion.travelParameter(focus: Double(focus.y))
-                }
-            }
-            // A spring carries its speed through a re-aim, so the picture
-            // never restarts a movement it was already making.
-            let springedAmount = RecorderMotion.springed(amountTargets, frameRate: frameRate)
-            let springedX = RecorderMotion.springed(travelX, frameRate: frameRate)
-            let springedY = RecorderMotion.springed(travelY, frameRate: frameRate)
-            for index in 0..<frames {
-                zoom[index] = max(1, springedAmount[index])
-                travel[index] = CGPoint(x: springedX[index], y: springedY[index])
-            }
-        }
-
-        var pointerOpacity = [Double](repeating: 1, count: frames)
-        if showsPointer {
-            let sourceOpacity = RecorderMotion.pointerOpacity(sourcePositions,
-                                                              frameRate: frameRate)
-            for index in 0..<frames {
-                let source = sourceIndex(sourceTimes[index])
-                pointerOpacity[index] = sourceOpacity.indices.contains(source)
-                    ? sourceOpacity[source] : 1
-            }
-        }
-
-        var pressScale = [Double](repeating: 1, count: frames)
-        var ring = [Double](repeating: -1, count: frames)
-        if showsPointer {
-            var punchCursor = 0
-            var ringCursor = 0
-            for index in 0..<frames {
-                let time = sourceTimes[index]
-                pressScale[index] = RecorderMotion.pressScale(at: time,
-                                                              clicks: track.clicks,
-                                                              cursor: &punchCursor)
-                if document.showsClickRing,
-                   let progress = RecorderMotion.ringProgress(at: time,
-                                                              clicks: track.clicks,
-                                                              cursor: &ringCursor) {
-                    ring[index] = progress
-                }
-            }
-        }
-
-        var textOpacity: [[Double]] = []
-        if !texts.isEmpty {
-            textOpacity = texts.map { overlay in
-                (0..<frames).map { overlay.opacity(at: sourceTimes[$0]) }
-            }
-        }
-
-        var imageOpacity: [[Double]] = []
-        var imageSprites: [CGImage?] = []
-        if !images.isEmpty {
-            imageOpacity = images.map { overlay in
-                (0..<frames).map { overlay.opacity(at: sourceTimes[$0]) }
-            }
-            // Read and resized here, once, at the canvas this plan draws on.
-            imageSprites = images.map { RecorderImageRenderer.image(for: $0, canvas: canvas) }
-        }
-
-        var blurCovers: [[Bool]] = []
-        if !blurs.isEmpty {
-            blurCovers = blurs.map { region in
-                (0..<frames).map { region.covers(sourceTimes[$0]) }
-            }
-        }
+        let textOpacity = texts.map { times.map($0.opacity(at:)) }
+        let imageOpacity = images.map { times.map($0.opacity(at:)) }
+        let imageSprites = images.map { RecorderImageRenderer.image(for: $0, canvas: canvas) }
+        let blurCovers = blurs.map { times.map($0.covers) }
 
         let corner = hasBackdrop
             ? RecorderSupport.cardCorner(style.cornerRadius, cardSize: card.size)
@@ -237,16 +101,16 @@ extension RecorderComposer {
                     isScaleOnly: !hasEdits,
                     cardRect: card,
                     frameRate: frameRate,
-                    positions: positions,
-                    zoom: zoom,
-                    travel: travel,
-                    pressScale: pressScale,
-                    ring: ring,
+                    positions: pointer.positions,
+                    zoom: camera.zoom,
+                    travel: camera.travel,
+                    pressScale: pointer.press,
+                    ring: pointer.ring,
                     showsPointer: showsPointer,
                     pointerShapes: track.shapes,
-                    pointerShapeIndex: shapeIndex,
-                    pointerVisible: visible,
-                    pointerOpacity: pointerOpacity,
+                    pointerShapeIndex: pointer.shapes,
+                    pointerVisible: pointer.visibility,
+                    pointerOpacity: pointer.opacity,
                     // One pointer bitmap pixel is one point on screen, measured
                     // against real captures, so the whole conversion is the
                     // recorded display's own scale times what the window server
@@ -269,6 +133,87 @@ extension RecorderComposer {
                     imageOpacity: imageOpacity,
                     blurs: blurs,
                     blurCovers: blurCovers)
+    }
+
+    /// Smooth before cutting. Gestures and the time spent idle are properties
+    /// of the original track, including its discarded portions.
+    private static func pointerPath(_ track: RecorderPointerTrack, document: RecorderEditDocument,
+                                    visible: Bool, rate: Int, duration: Double) -> [CGPoint] {
+        let raw = RecorderMotion.resampled(track.samples, frameRate: rate, duration: duration)
+        guard visible else { return raw }
+        let filtered = RecorderMotion.smoothedPath(raw, smoothing: document.resolvedSmoothing,
+                                                  frameRate: rate)
+        var path = RecorderMotion.anchored(filtered, raw: raw, clicks: track.clicks, frameRate: rate)
+        for i in path.indices where RecorderMotion.isShaking(raw, around: i, frameRate: rate) {
+            path[i] = raw[i]
+        }
+        return path
+    }
+
+    private struct PointerFrames {
+        let positions: [CGPoint]
+        let shapes: [Int]
+        let visibility: [Bool]
+        let opacity: [Double]
+        let press: [Double]
+        let ring: [Double]
+    }
+
+    private static func pointerFrames(_ track: RecorderPointerTrack, times: [Double], path: [CGPoint],
+                                      visible: Bool, rings: Bool, rate: Int, duration: Double) -> PointerFrames {
+        // Track channels use the nearest source frame. Click feedback instead
+        // uses the exact source time, even when a cut falls between samples.
+        let indices = times.map { min(path.count - 1, max(0, Int(($0 * Double(rate)).rounded()))) }
+        func project<T>(_ values: [T]) -> [T] { indices.map { values[$0] } }
+        let shapes = project(RecorderMotion.resampledShapes(track.samples, frameRate: rate, duration: duration))
+        let visibility = project(RecorderMotion.resampledVisibility(track.samples, frameRate: rate, duration: duration))
+        var pressCursor = 0
+        var ringCursor = 0
+        return PointerFrames(
+            positions: project(path), shapes: shapes, visibility: visibility,
+            opacity: visible ? project(RecorderMotion.pointerOpacity(path, frameRate: rate))
+                             : Array(repeating: 1, count: times.count),
+            press: visible ? times.map {
+                RecorderMotion.pressScale(at: $0, clicks: track.clicks, cursor: &pressCursor)
+            } : Array(repeating: 1, count: times.count),
+            ring: visible && rings ? times.map {
+                RecorderMotion.ringProgress(at: $0, clicks: track.clicks, cursor: &ringCursor) ?? -1
+            } : Array(repeating: -1, count: times.count))
+    }
+
+    private static func cameraPath(times: [Double], segments: [RecorderTimeline.ZoomSegment],
+                                   path: [CGPoint], amount: Double, rate: Int)
+        -> (zoom: [Double], travel: [CGPoint]) {
+        guard !segments.isEmpty else {
+            return (Array(repeating: 1, count: times.count),
+                    Array(repeating: CGPoint(x: 0.5, y: 0.5), count: times.count))
+        }
+        let clusters = RecorderMotion.focusClusters(path, frameRate: rate,
+                                                     zoom: RecorderSupport.sanitizedZoomAmount(amount))
+        var focusCursor = 0
+        var zoomCursor = 0
+        var x: [Double] = []
+        var y: [Double] = []
+        x.reserveCapacity(times.count)
+        y.reserveCapacity(times.count)
+        let targets = times.map { time in
+            let state = RecorderTimeline.zoomState(at: time, normalized: segments, cursor: &zoomCursor)
+            let manual = state.focus
+            let focus = manual ?? RecorderMotion.focus(at: time, clusters: clusters, cursor: &focusCursor)
+            func travel(_ component: CGFloat) -> Double {
+                manual == nil ? RecorderMotion.travelParameter(focus: Double(component))
+                    : RecorderMotion.travelParameter(exactFocus: Double(component), zoom: state.amount)
+            }
+            x.append(travel(focus.x))
+            y.append(travel(focus.y))
+            return 1 + (state.amount - 1) * state.progress
+        }
+        // Integrate on the output clock so a cut preserves the camera's velocity.
+        let horizontal = RecorderMotion.springed(x, frameRate: rate)
+        let vertical = RecorderMotion.springed(y, frameRate: rate)
+        let travel = zip(horizontal, vertical).map { CGPoint(x: $0, y: $1) }
+        let zoom = RecorderMotion.springed(targets, frameRate: rate).map { max(1, $0) }
+        return (zoom, travel)
     }
 
     // MARK: - Plate

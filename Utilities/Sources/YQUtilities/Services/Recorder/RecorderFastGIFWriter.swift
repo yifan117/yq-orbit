@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Pair previews with sources, refine ordered palettes and distribute compression dynamically.
 
 import AVFoundation
 import CoreImage
@@ -21,9 +22,12 @@ final class RecorderFastGIFWriter {
     let framesPerBatch: Int
     private let sourceByteLimit: Int
     private let isCancelled: @Sendable () -> Bool
-    private var pending: [CIImage] = []
+    private struct Source {
+        let frame: CIImage
+        let preview: CGImage
+    }
+    private var pending: [Source] = []
     private var pendingSourceBytes = 0
-    private var thumbnails: [CGImage] = []
     private var inFlight: Compression?
     private var lastIndexed: (colors: [UInt32], pixels: MTLBuffer)?
 
@@ -66,11 +70,9 @@ final class RecorderFastGIFWriter {
             resources.context.createCGImage(
                 image.transformed(by: CGAffineTransform(scaleX: scale, y: scale)), from: bounds)
         }
-        guard let picture
-        else { throw Failure.unavailable }
-        pending.append(image)
+        guard let picture else { throw Failure.unavailable }
+        pending.append(Source(frame: image, preview: picture))
         pendingSourceBytes += sourceBytes
-        thumbnails.append(picture)
         if pending.count >= framesPerBatch { try flush() }
     }
 
@@ -98,42 +100,83 @@ final class RecorderFastGIFWriter {
         try autoreleasepool { try flushBatch() }
     }
 
+    /// Indices 0...254 are opaque. Keep discovery order even when ImageIO
+    /// pads a table with repeated colours. A superset from the last batch
+    /// can be reused without invalidating its pixel indices.
+    private struct Palette {
+        private(set) var colors: [UInt32]
+        private var used: Set<UInt32>
+
+        init(table: Data, previous: [UInt32]?) throws {
+            guard (6...768).contains(table.count), table.count.isMultiple(of: 3) else {
+                throw Failure.unavailable
+            }
+            var ordered: [UInt32] = []
+            var seen = Set<UInt32>()
+            var bytes = table.makeIterator()
+            while ordered.count < 255, let r = bytes.next(), let g = bytes.next(), let b = bytes.next() {
+                let rgb = (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
+                if seen.insert(rgb).inserted { ordered.append(rgb) }
+            }
+            if let previous, seen.isSubset(of: previous) {
+                colors = previous
+                used = Set(previous)
+            } else {
+                colors = ordered
+                used = seen
+            }
+        }
+
+        /// A nonzero bin holds RGB + 1. Only the first pass may grow
+        /// the table. The second must prove all colours meet tolerance.
+        mutating func refine(_ bins: UnsafeBufferPointer<UInt32>, retry: Bool) throws -> Bool {
+            guard bins.first == 0 else { throw Failure.unavailable }
+            let original = colors.count
+            for value in bins.dropFirst() where value != 0 {
+                guard !retry, colors.count < 255, used.insert(value - 1).inserted else {
+                    throw Failure.unavailable
+                }
+                colors.append(value - 1)
+            }
+            return colors.count > original
+        }
+
+        mutating func codecTable() -> Data {
+            if colors.count == 1 { colors.append(colors[0]) }
+            var table = Data(capacity: colors.count * 3)
+            for color in colors {
+                table.append(UInt8(truncatingIfNeeded: color >> 16))
+                table.append(UInt8(truncatingIfNeeded: color >> 8))
+                table.append(UInt8(truncatingIfNeeded: color))
+            }
+            return table
+        }
+    }
+
     private func flushBatch() throws {
         try checkCancellation()
-        let sampled: Data
-        do { sampled = try RecorderGIFWriter.palette(for: thumbnails) }
-        catch { throw Failure.unavailable }
-        guard sampled.count >= 6, sampled.count <= 768, sampled.count % 3 == 0 else { throw Failure.unavailable }
-        let bytes = [UInt8](sampled)
-        var palette: [UInt32] = []
-        for i in stride(from: 0, to: bytes.count, by: 3) {
-            let rgb = UInt32(bytes[i]) << 16 | UInt32(bytes[i + 1]) << 8 | UInt32(bytes[i + 2])
-            if palette.count < 255, !palette.contains(rgb) { palette.append(rgb) }
+        guard let table = try? RecorderGIFWriter.palette(for: pending.map(\.preview)) else {
+            throw Failure.unavailable
         }
-        if let previous = lastIndexed?.colors, palette.allSatisfy(previous.contains) {
-            palette = previous
-        }
-        var lookup = try makeLookup(palette)
-        var indexed: [MTLBuffer] = []
-        for image in pending {
+        var palette = try Palette(table: table, previous: lastIndexed?.colors)
+        var lookup = try makeLookup(palette.colors)
+        let indexed = try pending.map { source in
             try checkCancellation()
-            let pixels = try autoreleasepool { try indices(for: image, palette: &palette, lookup: &lookup) }
-            indexed.append(pixels)
+            return try autoreleasepool {
+                try indices(for: source.frame, palette: &palette, lookup: &lookup)
+            }
         }
         pending.removeAll(keepingCapacity: true)
         pendingSourceBytes = 0
-        thumbnails.removeAll(keepingCapacity: true)
-        // The C encoder needs at least two entries. Opaque pixels never use 255.
-        if palette.count == 1 { palette.append(palette[0]) }
-        let table = Data(palette.flatMap { rgb in
-            [UInt8(rgb >> 16), UInt8(truncatingIfNeeded: rgb >> 8), UInt8(truncatingIfNeeded: rgb)]
-        })
+        let bytes = palette.codecTable()
+
+        // Keep at most one compression job alive and commit in producer order.
         try drain()
         try checkCancellation()
-        let previous = lastIndexed.flatMap { palette.starts(with: $0.colors) ? $0.pixels : nil }
-        inFlight = Compression(buffers: indexed, previous: previous, width: width, height: height,
-                               palette: table, isCancelled: isCancelled)
-        if let last = indexed.last { lastIndexed = (palette, last) }
+        let reference = lastIndexed.flatMap { palette.colors.starts(with: $0.colors) ? $0.pixels : nil }
+        inFlight = Compression(buffers: indexed, previous: reference, width: width, height: height,
+                               palette: bytes, isCancelled: isCancelled)
+        if let last = indexed.last { lastIndexed = (palette.colors, last) }
     }
 
     private func makeLookup(_ palette: [UInt32]) throws -> MTLBuffer {
@@ -157,14 +200,15 @@ final class RecorderFastGIFWriter {
         return lookup
     }
 
-    private func indices(for image: CIImage, palette: inout [UInt32], lookup: inout MTLBuffer) throws -> MTLBuffer {
+    private func indices(for image: CIImage, palette: inout Palette, lookup: inout MTLBuffer) throws -> MTLBuffer {
         // The first word flags transparency. The remaining 8×8×8 bins collect
         // actual colors that the thumbnail palette could not represent.
         let wordCount = 1 + 8 * 8 * 8
         guard let pixels = resources.device.makeBuffer(length: width * height, options: .storageModeShared),
               let misses = resources.device.makeBuffer(length: wordCount * MemoryLayout<UInt32>.stride,
                                                        options: .storageModeShared) else { throw Failure.unavailable }
-        let words = misses.contents().bindMemory(to: UInt32.self, capacity: wordCount)
+        let words = UnsafeBufferPointer(start: misses.contents().bindMemory(to: UInt32.self, capacity: wordCount),
+                                        count: wordCount)
         for pass in 0...1 {
             try checkCancellation()
             memset(misses.contents(), 0, misses.length)
@@ -183,24 +227,16 @@ final class RecorderFastGIFWriter {
             encoder.setBuffer(pixels, offset: 0, index: 1)
             encoder.setBuffer(misses, offset: 0, index: 2)
             // A sparse palette can afford to recover subtler screen details.
-            var tolerance: UInt32 = pass == 0 && palette.count <= 16 ? 4 : 31
+            var tolerance: UInt32 = pass == 0 && palette.colors.count <= 16 ? 4 : 31
             encoder.setBytes(&tolerance, length: MemoryLayout<UInt32>.size, index: 3)
             encoder.dispatchThreads(MTLSize(width: width, height: height, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             encoder.endEncoding()
             command.commit()
             command.waitUntilCompleted()
-            guard command.status == .completed, words[0] == 0 else { throw Failure.unavailable }
-            let count = palette.count
-            for i in 1..<wordCount where words[i] != 0 {
-                let rgb = words[i] - 1
-                guard pass == 0, palette.count < 255, !palette.contains(rgb) else { throw Failure.unavailable }
-                palette.append(rgb)
-            }
-            if palette.count == count { return pixels }
-            // Only append colors: indices already mapped with this batch's
-            // palette remain valid. Recheck every pixel before accepting it.
-            lookup = try makeLookup(palette)
+            guard command.status == .completed else { throw Failure.unavailable }
+            guard try palette.refine(words, retry: pass != 0) else { return pixels }
+            lookup = try makeLookup(palette.colors)
         }
         throw Failure.unavailable
     }
@@ -280,62 +316,69 @@ final class RecorderFastGIFWriter {
         // of the cooperative task threads waiting for an ordered result.
         private static let queue = DispatchQueue(label: "recorder.gif.compression", qos: .userInitiated)
         private let group = DispatchGroup()
-        private var result: Result<[RecorderGIFWriter.Chunk], Error>?
+        // Workers claim the next frame as soon as they finish. This avoids
+        // assigning all of the expensive frames to one worker on periodic edits.
+        private let lock = NSLock()
+        private var next = 0
+        private var results: [Result<RecorderGIFWriter.Chunk, Error>?]
 
         init(buffers: [MTLBuffer], previous: MTLBuffer?, width: Int, height: Int, palette: Data,
              isCancelled: @escaping @Sendable () -> Bool) {
-            group.enter()
-            Self.queue.async { [self] in
-                defer { group.leave() }
-                let results = FrameResults(count: buffers.count)
-                let workers = min(8, buffers.count)
-                DispatchQueue.concurrentPerform(iterations: workers) { worker in
-                    for index in stride(from: worker, to: buffers.count, by: workers) {
-                        let frame = autoreleasepool { Result { () throws -> RecorderGIFWriter.Chunk in
-                            if isCancelled() { throw Failure.cancelled }
-                            let pixels = buffers[index].contents().assumingMemoryBound(to: UInt8.self)
-                            let prior = index == 0 ? previous : buffers[index - 1]
-                            let old = prior.map { UnsafePointer($0.contents().assumingMemoryBound(to: UInt8.self)) }
-                            var length = 0
-                            let pointer = palette.withUnsafeBytes { colors in
-                                RecorderGIFCodecEncode(pixels, old, width * height,
-                                    UInt32(width), UInt32(height),
-                                    colors.baseAddress?.assumingMemoryBound(to: UInt8.self), colors.count, &length)
-                            }
-                            guard let pointer, length > 0 else { throw Failure.unavailable }
-                            let data = Data(bytesNoCopy: pointer, count: length, deallocator: .free)
-                            do { return try RecorderGIFWriter.chunk(from: data) }
-                            catch { throw Failure.unavailable }
-                        } }
-                        results.set(frame, at: index)
+            // Keep the inputs only until all workers join. The producer
+            // retains the final indexed frame separately for the next delta.
+            let batch = Batch(buffers: buffers, previous: previous, width: width, height: height,
+                              palette: palette, isCancelled: isCancelled)
+            results = Array(repeating: nil, count: buffers.count)
+            Self.queue.async(group: group) { [self] in
+                DispatchQueue.concurrentPerform(iterations: min(8, batch.buffers.count)) { _ in
+                    while let index = self.claim() {
+                        let frame = autoreleasepool { Result { try batch.encode(index) } }
+                        self.lock.withLock { self.results[index] = frame }
                     }
                 }
-                result = Result { try results.ordered() }
+            }
+        }
+
+        private func claim() -> Int? {
+            lock.withLock {
+                guard next < results.count else { return nil }
+                defer { next += 1 }
+                return next
+            }
+        }
+
+        private struct Batch: @unchecked Sendable {
+            let buffers: [MTLBuffer]
+            let previous: MTLBuffer?
+            let width: Int
+            let height: Int
+            let palette: Data
+            let isCancelled: @Sendable () -> Bool
+
+            func encode(_ index: Int) throws -> RecorderGIFWriter.Chunk {
+                if isCancelled() { throw Failure.cancelled }
+                let reference = index == 0 ? previous : buffers[index - 1]
+                let current = buffers[index].contents().assumingMemoryBound(to: UInt8.self)
+                let prior = reference.map { UnsafePointer($0.contents().assumingMemoryBound(to: UInt8.self)) }
+                var count = 0
+                let output = palette.withUnsafeBytes { raw in
+                    RecorderGIFCodecEncode(current, prior, width * height, UInt32(width), UInt32(height),
+                                           raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count, &count)
+                }
+                guard let output, count > 0 else { throw Failure.unavailable }
+                let gif = Data(bytesNoCopy: output, count: count, deallocator: .free)
+                guard let chunk = try? RecorderGIFWriter.chunk(from: gif) else { throw Failure.unavailable }
+                return chunk
             }
         }
 
         func wait() { group.wait() }
+
         func frames() throws -> [RecorderGIFWriter.Chunk] {
             wait()
-            guard let result else { throw Failure.unavailable }
-            return try result.get()
-        }
-    }
-
-    private final class FrameResults: @unchecked Sendable {
-        private let lock = NSLock()
-        private var frames: [Result<RecorderGIFWriter.Chunk, Error>?]
-        init(count: Int) { frames = Array(repeating: nil, count: count) }
-        func set(_ frame: Result<RecorderGIFWriter.Chunk, Error>, at index: Int) {
-            lock.lock()
-            defer { lock.unlock() }
-            frames[index] = frame
-        }
-        func ordered() throws -> [RecorderGIFWriter.Chunk] {
-            // All workers have joined before the consumer calls this method.
-            try frames.map { frame in
-                guard let frame else { throw Failure.unavailable }
-                return try frame.get()
+            return try results.map { result in
+                guard let result else { throw Failure.unavailable }
+                return try result.get()
             }
         }
     }

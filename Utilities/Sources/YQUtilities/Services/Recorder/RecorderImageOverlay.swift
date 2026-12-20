@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Use shared clipping and fit the requested mark inside the frame inset.
 
 import CoreGraphics
 import Foundation
@@ -60,19 +61,11 @@ struct RecorderImageOverlay: Codable, Equatable, Identifiable, RecorderTimelineB
     }
 
     func sanitized(duration recordingDuration: Double) -> RecorderImageOverlay? {
-        guard recordingDuration > 0, start.isFinite, end.isFinite else { return nil }
-        var copy = self
-        guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
-        copy.start = max(0, min(start, recordingDuration))
-        copy.end = max(0, min(end, recordingDuration))
-        copy.size = size.isFinite
-            ? min(Self.sizeRange.upperBound, max(Self.sizeRange.lowerBound, size))
-            : Self.defaultSize
-        copy.opacity = opacity.isFinite
-            ? min(Self.opacityRange.upperBound, max(Self.opacityRange.lowerBound, opacity))
-            : 1
-        guard copy.duration >= 0.2 else { return nil }
-        return copy
+        guard path.hasPrefix("/"), !path.contains("\0"),
+              var picture = clippedOverlay(to: recordingDuration) else { return nil }
+        picture.size = Self.overlayValue(size, in: Self.sizeRange, fallback: Self.defaultSize)
+        picture.opacity = Self.overlayValue(opacity, in: Self.opacityRange, fallback: 1)
+        return picture
     }
 
     static func normalized(_ overlays: [RecorderImageOverlay],
@@ -84,20 +77,17 @@ struct RecorderImageOverlay: Codable, Equatable, Identifiable, RecorderTimelineB
     /// The size the picture is drawn at, from its own proportions, never
     /// larger than the frame it sits on.
     static func drawnSize(source: CGSize, size: Double, canvas: CGSize) -> CGSize? {
-        guard source.width.isFinite, source.height.isFinite,
-              canvas.width.isFinite, canvas.height.isFinite, size.isFinite,
-              source.width > 0, source.height > 0,
-              canvas.width > 0, canvas.height > 0, size > 0 else { return nil }
-        let margin = min(canvas.width, canvas.height) * 0.05
-        let available = CGSize(width: canvas.width - 2 * margin,
-                               height: canvas.height - 2 * margin)
-        var width = canvas.width * CGFloat(size)
-        var height = width * source.height / source.width
-        let scale = min(1, min(available.width / width, available.height / height))
-        width *= scale
-        height *= scale
-        let drawn = CGSize(width: width.rounded(), height: height.rounded())
-        guard drawn.width >= 1, drawn.height >= 1 else { return nil }
-        return drawn
+        let dimensions = [source.width, source.height, canvas.width, canvas.height, CGFloat(size)]
+        guard dimensions.allSatisfy({ $0 > 0 && $0.isFinite }) else { return nil }
+
+        // Reserve 5% of the short side at each edge. Fit the unrounded
+        // request first so that tall images keep the same aspect ratio.
+        let inset = min(canvas.width, canvas.height) * 0.1
+        let requested = canvas.width * size
+        let proportional = requested * source.height / source.width
+        let fit = min((canvas.width - inset) / requested, (canvas.height - inset) / proportional)
+        let factor = min(1, fit)
+        let result = CGSize(width: (requested * factor).rounded(), height: (proportional * factor).rounded())
+        return result.width >= 1 && result.height >= 1 ? result : nil
     }
 }

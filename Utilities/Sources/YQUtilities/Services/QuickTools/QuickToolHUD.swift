@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Scoped dismissals to each presentation and moved the finish guard into the scrolling model.
 
 import AppKit
 import SwiftUI
@@ -10,16 +11,24 @@ enum QuickToolHUD {
     private static var panel: NSPanel?
     private static var scrollingPanel: ScrollingCapturePanel?
     private static var scrollingModel: ScrollingCaptureHUDModel?
+
+    private final class Presentation {
+        let collapses: Bool
+        var timeout: DispatchWorkItem?
+
+        init(collapses: Bool) { self.collapses = collapses }
+
+        func cancelTimeout() {
+            timeout?.cancel()
+            timeout = nil
+        }
+    }
+
+    private static var current: Presentation?
     private static var countdowns: [ScreenCaptureTool: CountdownHUD] = [:]
-    private static var dismissWork: DispatchWorkItem?
     /// Confirmations size to their text up to this width. Persistent capture
     /// instructions wrap at this width and grow vertically to remain readable.
     fileprivate static let messageWidthLimit: CGFloat = 360
-    /// Bumped by every show(). A dismiss whose fade-out was overtaken by a
-    /// newer show() must not order the panel out from its completion handler.
-    private static var generation = 0
-    private static var collapsesOnDismiss = false
-
     /// The confirmation panel, when one is on screen. A recording in progress
     /// leaves it out of the picture; nothing else needs to know it exists.
     static var currentWindowNumber: Int? {
@@ -149,11 +158,7 @@ enum QuickToolHUD {
         let content = ScrollingCaptureHUDView(model: model,
                                               finishTitle: finishTitle,
                                               cancelTitle: cancelTitle,
-                                              onFinish: {
-                                                  guard !model.isFinishing else { return }
-                                                  model.isFinishing = true
-                                                  onFinish()
-                                              },
+                                              onFinish: { model.finish(onFinish) },
                                               onCancel: onCancel)
         let host = FirstMouseHostingView(rootView: AnyView(content))
         host.layoutSubtreeIfNeeded()
@@ -198,7 +203,9 @@ enum QuickToolHUD {
 
         let panel = ensurePanel()
         panel.ignoresMouseEvents = !acceptsMouse
-        collapsesOnDismiss = collapses
+        current?.cancelTimeout()
+        let presentation = Presentation(collapses: collapses)
+        current = presentation
         panel.contentViewController = host
 
         let frame = NSScreen.pointerVisibleFrame
@@ -207,7 +214,6 @@ enum QuickToolHUD {
                               width: size.width,
                               height: size.height),
                        display: true)
-        generation += 1
         panel.alphaValue = 0
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { context in
@@ -215,35 +221,33 @@ enum QuickToolHUD {
             panel.animator().alphaValue = 1
         }
 
-        dismissWork?.cancel()
-        let work = DispatchWorkItem { dismiss() }
-        dismissWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + dismissAfter, execute: work)
+        let timeout = DispatchWorkItem { [weak presentation] in
+            guard let presentation, current === presentation else { return }
+            dismiss()
+        }
+        presentation.timeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + dismissAfter, execute: timeout)
     }
 
     private static func dismiss() {
-        guard let panel else { return }
-        let dismissed = generation
-        let collapse = collapsesOnDismiss
-        let start = panel.frame
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = collapse ? 0.28 : 0.22
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        guard let panel, let presentation = current else { return }
+        presentation.cancelTimeout()
+        let frame = panel.frame
+        NSAnimationContext.runAnimationGroup({ animation in
+            animation.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            animation.duration = presentation.collapses ? 0.28 : 0.22
             panel.animator().alphaValue = 0
-            if collapse {
-                panel.animator().setFrame(NSRect(x: start.minX,
-                                                 y: start.maxY - 8,
-                                                 width: start.width,
-                                                 height: 8),
-                                          display: true)
+            if presentation.collapses {
+                let strip = CGRect(x: frame.minX, y: frame.maxY - 8, width: frame.width, height: 8)
+                panel.animator().setFrame(strip, display: true)
             }
         }, completionHandler: {
-            guard generation == dismissed else { return }
+            // The panel may already have been reused by the next confirmation.
+            guard current === presentation else { return }
+            current = nil
             panel.orderOut(nil)
             panel.contentViewController = nil
             panel.ignoresMouseEvents = true
-            collapsesOnDismiss = false
-            dismissWork = nil
         })
     }
 
@@ -462,6 +466,12 @@ private final class ScrollingCaptureHUDModel: ObservableObject {
 
     init(message: String) {
         self.message = message
+    }
+
+    func finish(_ action: () -> Void) {
+        guard !isFinishing else { return }
+        isFinishing = true
+        action()
     }
 }
 

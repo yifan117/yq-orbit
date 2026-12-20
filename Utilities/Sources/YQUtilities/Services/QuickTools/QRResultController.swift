@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Centralised panel monitor ownership and outside-click handling.
 
 import AppKit
 import Carbon.HIToolbox
@@ -13,9 +14,7 @@ final class QRResultController {
     static let shared = QRResultController()
 
     private var panel: QRResultPanel?
-    private var keyMonitor: Any?
-    private var localMonitor: Any?
-    private var globalMonitor: Any?
+    private var monitors: [Any] = []
 
     private init() {}
 
@@ -72,18 +71,8 @@ final class QRResultController {
     }
 
     func close() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
-        if let localMonitor {
-            NSEvent.removeMonitor(localMonitor)
-            self.localMonitor = nil
-        }
-        if let globalMonitor {
-            NSEvent.removeMonitor(globalMonitor)
-            self.globalMonitor = nil
-        }
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        monitors.removeAll()
         panel?.orderOut(nil)
         panel = nil
     }
@@ -99,26 +88,20 @@ final class QRResultController {
     }
 
     private func installMonitors(for panel: NSPanel) {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.window === panel else { return event }
-            if Int(event.keyCode) == kVK_Escape {
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+        let local = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown)) { [weak self] event in
+            if event.type == .keyDown {
+                guard event.window === panel, Int(event.keyCode) == kVK_Escape else { return event }
                 self?.close()
                 return nil
             }
+            if event.window !== panel { self?.close() }
             return event
         }
-        // A click anywhere outside the panel dismisses it. The global
-        // monitor covers other apps; clicks on our own windows (the
-        // screenshot editor under this panel) only reach the local one.
-        localMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            if event.window !== self?.panel { self?.close() }
-            return event
-        }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        let global = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
             self?.close()
         }
+        monitors = [local, global].compactMap { $0 }
     }
 }
 

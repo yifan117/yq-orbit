@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Use one set of edit defaults and one timeline for preview and export.
 
 import CoreGraphics
 import Foundation
@@ -114,40 +115,41 @@ struct RecorderEditDocument: Codable, Equatable {
     /// A document written before these fields existed still opens: every one
     /// of them falls back to the same value a new recording would get.
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        trimStart = try container.decodeIfPresent(Double.self, forKey: .trimStart) ?? 0
-        trimEnd = try container.decodeIfPresent(Double.self, forKey: .trimEnd) ?? 0
-        quality = try container.decodeIfPresent(String.self, forKey: .quality)
-            ?? RecorderSupport.Quality.balanced.rawValue
-        exportSpeed = try container.decodeIfPresent(Double.self, forKey: .exportSpeed) ?? 1
-        keepsSystemAudio = try container.decodeIfPresent(Bool.self, forKey: .keepsSystemAudio) ?? true
-        exportFormat = try container.decodeIfPresent(String.self, forKey: .exportFormat)
-            ?? RecorderSupport.ExportFormat.video.rawValue
-        gifScalePercent = try container.decodeIfPresent(Int.self, forKey: .gifScalePercent) ?? 75
-        gifSize = try container.decodeIfPresent(String.self, forKey: .gifSize)
-            ?? RecorderSupport.GIFSize.medium.rawValue
-        gifFrameRate = try container.decodeIfPresent(Int.self, forKey: .gifFrameRate) ?? 12
-        backdrop = try container.decodeIfPresent(String.self, forKey: .backdrop) ?? ""
-        aspect = try container.decodeIfPresent(String.self, forKey: .aspect)
-            ?? RecorderSupport.Aspect.original.rawValue
-        showsPointer = try container.decodeIfPresent(Bool.self, forKey: .showsPointer) ?? true
-        pointerSmoothing = try container.decodeIfPresent(String.self, forKey: .pointerSmoothing)
-            ?? RecorderMotion.Smoothing.smooth.rawValue
-        pointerSize = try container.decodeIfPresent(Double.self, forKey: .pointerSize) ?? 1
-        showsClickRing = try container.decodeIfPresent(Bool.self, forKey: .showsClickRing) ?? true
-        zoomEnabled = try container.decodeIfPresent(Bool.self, forKey: .zoomEnabled) ?? true
-        zoomAmount = try container.decodeIfPresent(Double.self, forKey: .zoomAmount) ?? 1.8
-        zoomsOnTyping = try container.decodeIfPresent(Bool.self, forKey: .zoomsOnTyping) ?? false
-        cuts = try container.decodeIfPresent([RecorderTimeline.Cut].self, forKey: .cuts) ?? []
-        zoomSegments = try container.decodeIfPresent([RecorderTimeline.ZoomSegment].self,
-                                                     forKey: .zoomSegments) ?? []
-        zoomsGenerated = try container.decodeIfPresent(Bool.self, forKey: .zoomsGenerated) ?? false
-        texts = try container.decodeIfPresent([RecorderTextOverlay].self, forKey: .texts) ?? []
-        images = try container.decodeIfPresent([RecorderImageOverlay].self, forKey: .images) ?? []
-        blurs = try container.decodeIfPresent([RecorderBlurRegion].self, forKey: .blurs) ?? []
-        keepsMicrophone = try container.decodeIfPresent(Bool.self, forKey: .keepsMicrophone) ?? true
-        systemAudioGain = try container.decodeIfPresent(Double.self, forKey: .systemAudioGain) ?? 1
-        microphoneGain = try container.decodeIfPresent(Double.self, forKey: .microphoneGain) ?? 1
+        self.init()
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        func restore<Value: Decodable>(_ key: CodingKeys, into field: inout Value) throws {
+            if let stored = try saved.decodeIfPresent(Value.self, forKey: key) {
+                field = stored
+            }
+        }
+
+        try restore(.trimStart, into: &trimStart)
+        try restore(.trimEnd, into: &trimEnd)
+        try restore(.quality, into: &quality)
+        try restore(.exportSpeed, into: &exportSpeed)
+        try restore(.keepsSystemAudio, into: &keepsSystemAudio)
+        try restore(.exportFormat, into: &exportFormat)
+        try restore(.gifScalePercent, into: &gifScalePercent)
+        try restore(.gifSize, into: &gifSize)
+        try restore(.gifFrameRate, into: &gifFrameRate)
+        try restore(.backdrop, into: &backdrop)
+        try restore(.aspect, into: &aspect)
+        try restore(.showsPointer, into: &showsPointer)
+        try restore(.pointerSmoothing, into: &pointerSmoothing)
+        try restore(.pointerSize, into: &pointerSize)
+        try restore(.showsClickRing, into: &showsClickRing)
+        try restore(.zoomEnabled, into: &zoomEnabled)
+        try restore(.zoomAmount, into: &zoomAmount)
+        try restore(.zoomsOnTyping, into: &zoomsOnTyping)
+        try restore(.cuts, into: &cuts)
+        try restore(.zoomSegments, into: &zoomSegments)
+        try restore(.zoomsGenerated, into: &zoomsGenerated)
+        try restore(.texts, into: &texts)
+        try restore(.images, into: &images)
+        try restore(.blurs, into: &blurs)
+        try restore(.keepsMicrophone, into: &keepsMicrophone)
+        try restore(.systemAudioGain, into: &systemAudioGain)
+        try restore(.microphoneGain, into: &microphoneGain)
     }
 
     // MARK: - Timeline
@@ -156,16 +158,17 @@ struct RecorderEditDocument: Codable, Equatable {
         trim(duration: duration)
     }
 
+    func timeMap(duration: Double) -> RecorderTimeline.TimeMap {
+        .init(trim: trim(duration: duration),
+              cuts: RecorderTimeline.normalized(cuts: cuts, duration: duration))
+    }
+
     func keptRanges(duration: Double) -> [ClosedRange<Double>] {
-        RecorderTimeline.keptRanges(trim: trim(duration: duration),
-                                    cuts: RecorderTimeline.normalized(cuts: cuts,
-                                                                      duration: duration))
+        timeMap(duration: duration).ranges
     }
 
     func outputDuration(duration: Double) -> Double {
-        RecorderTimeline.outputDuration(trim: trim(duration: duration),
-                                        cuts: RecorderTimeline.normalized(cuts: cuts,
-                                                                          duration: duration))
+        timeMap(duration: duration).duration
     }
 
     var exportTiming: RecorderExportTiming {
@@ -224,34 +227,20 @@ struct RecorderEditDocument: Codable, Equatable {
 
     func applying(_ look: Look) -> RecorderEditDocument {
         var next = self
-        switch look {
-        case .raw:
-            // The recording exactly as it happened. The pointer is still drawn,
-            // because the capture itself never contains one, but nothing is
-            // smoothed and nothing is added.
-            next.backdrop = ""
-            next.aspect = RecorderSupport.Aspect.original.rawValue
-            next.showsPointer = true
-            next.pointerSmoothing = RecorderMotion.Smoothing.off.rawValue
-            next.showsClickRing = false
-            next.zoomEnabled = false
-        case .clean:
-            next.backdrop = ""
-            next.aspect = RecorderSupport.Aspect.original.rawValue
-            next.showsPointer = true
-            next.pointerSmoothing = RecorderMotion.Smoothing.smooth.rawValue
-            next.showsClickRing = true
-            next.zoomEnabled = true
-        case .studio:
+        let enhanced = look != .raw
+        next.showsPointer = true
+        next.pointerSmoothing = (enhanced ? RecorderMotion.Smoothing.smooth : .off).rawValue
+        next.showsClickRing = enhanced
+        next.zoomEnabled = enhanced
+        if look == .studio {
+            // Studio frames the current aspect. The two bare looks reset it.
+            let graphite = ScreenshotSupport.BackdropID.graphite.rawValue
             next.backdrop = ScreenshotSupport.BackdropStyle(
-                kind: .preset,
-                presetID: ScreenshotSupport.BackdropID.graphite.rawValue,
-                padding: 0.45,
-                cornerRadius: 0.35).encoded()
-            next.showsPointer = true
-            next.pointerSmoothing = RecorderMotion.Smoothing.smooth.rawValue
-            next.showsClickRing = true
-            next.zoomEnabled = true
+                kind: .preset, presetID: graphite, padding: 0.45, cornerRadius: 0.35
+            ).encoded()
+        } else {
+            next.aspect = RecorderSupport.Aspect.original.rawValue
+            next.backdrop = ""
         }
         return next
     }
@@ -332,11 +321,11 @@ struct RecorderEditDocument: Codable, Equatable {
     /// True once the person has actually changed something worth warning about
     /// before the window closes.
     func isEdited(duration: Double) -> Bool {
-        let trim = trim(duration: duration)
-        return trim.start > 0.01 || trim.end < duration - 0.01 || !keepsSystemAudio
-            || !keepsMicrophone || systemAudioGain != 1 || microphoneGain != 1
-            || !cuts.isEmpty || !zoomSegments.isEmpty || !texts.isEmpty || !blurs.isEmpty
-            || !images.isEmpty || exportTiming.speed != 1
+        if affectsAudio(Self()) || exportTiming.speed != 1 { return true }
+        if !cuts.isEmpty || !zoomSegments.isEmpty { return true }
+        if !texts.isEmpty || !images.isEmpty || !blurs.isEmpty { return true }
+        let window = trim(duration: duration)
+        return window.start > 0.01 || window.end < duration - 0.01
     }
 
     /// A damaged or hand-edited document can never wedge the editor: every

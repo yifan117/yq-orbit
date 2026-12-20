@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Cache trimmed captions by layout inputs and share sRGB bitmap allocation.
 
 import AppKit
 import CoreText
@@ -11,39 +12,28 @@ import CoreText
 /// exactly once and composites a texture for the rest of it.
 enum RecorderTextRenderer {
 
-    private static var cache: [String: CGImage] = [:]
-    private static let lock = NSLock()
+    private struct Caption: Hashable {
+        let text: String
+        let points: CGFloat
+        let palette: RecorderTextOverlay.Palette
+    }
+
+    private static let cache = RecorderRasterCache<Caption>(limit: 48)
 
     static func image(for overlay: RecorderTextOverlay, canvasHeight: CGFloat) -> CGImage? {
-        let pointSize = max(8, (canvasHeight * CGFloat(overlay.size)).rounded())
-        let key = "\(overlay.text)|\(Int(pointSize))|\(overlay.palette.rawValue)"
-        lock.lock()
-        if let hit = cache[key] {
-            lock.unlock()
-            return hit
+        let caption = Caption(text: overlay.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                              points: max(8, (canvasHeight * overlay.size).rounded()), palette: overlay.palette)
+        guard !caption.text.isEmpty else { return nil }
+        return cache.image(caption) {
+            render(caption.text, pointSize: caption.points, palette: caption.palette)
         }
-        lock.unlock()
-
-        guard let image = render(overlay.text, pointSize: pointSize, palette: overlay.palette)
-        else { return nil }
-        lock.lock()
-        if cache.count > 48 { cache.removeAll() }
-        cache[key] = image
-        lock.unlock()
-        return image
     }
 
-    static func clearCache() {
-        lock.lock()
-        cache.removeAll()
-        lock.unlock()
-    }
+    static func clearCache() { cache.clear() }
 
     private static func render(_ text: String,
                                pointSize: CGFloat,
                                palette: RecorderTextOverlay.Palette) -> CGImage? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
         let components = palette.components
         let color = NSColor(srgbRed: components.red,
                             green: components.green,
@@ -61,32 +51,20 @@ enum RecorderTextRenderer {
             .foregroundColor: color,
             .shadow: shadow,
         ]
-        let attributed = NSAttributedString(string: trimmed, attributes: attributes)
+        let attributed = NSAttributedString(string: text, attributes: attributes)
         let unbounded = CGSize(width: CGFloat.greatestFiniteMagnitude,
                                height: CGFloat.greatestFiniteMagnitude)
         let bounds = attributed.boundingRect(with: unbounded,
                                              options: [.usesLineFragmentOrigin])
         let padding = pointSize * 0.5
-        let width = Int((bounds.width + padding * 2).rounded(.up))
-        let height = Int((bounds.height + padding * 2).rounded(.up))
-        guard width > 0, height > 0,
-              let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil,
-                                      width: width,
-                                      height: height,
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: space,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
-
-        let graphics = NSGraphicsContext(cgContext: context, flipped: false)
+        let size = CGSize(width: ceil(bounds.width + pointSize), height: ceil(bounds.height + pointSize))
+        guard let context = RecorderRaster.context(size) else { return nil }
         NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = graphics
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
         attributed.draw(with: CGRect(x: padding, y: padding,
                                      width: bounds.width, height: bounds.height),
                         options: [.usesLineFragmentOrigin])
-        NSGraphicsContext.restoreGraphicsState()
         return context.makeImage()
     }
 }

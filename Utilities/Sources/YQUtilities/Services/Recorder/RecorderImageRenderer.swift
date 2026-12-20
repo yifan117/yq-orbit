@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Share raster allocation and cost accounting across the recorder renderers.
 
 import CoreGraphics
 import Foundation
@@ -14,69 +15,76 @@ import Foundation
 /// of a 4K frame is worth as much memory as a hundred captions.
 enum RecorderImageRenderer {
 
-    private static let pixelBudget = 24_000_000
+    private struct Source: Hashable {
+        let path: String
+        let width: Int
+        let height: Int
+        let bytes: Int
+        let modified: Date?
+    }
 
-    private static var cache: [String: CGImage] = [:]
-    private static var cachedPixels = 0
-    private static let lock = NSLock()
+    private static let cache = RecorderRasterCache<Source>(limit: 24_000_000) { $0.width * $0.height }
 
     static func image(for overlay: RecorderImageOverlay, canvas: CGSize) -> CGImage? {
         let url = URL(fileURLWithPath: overlay.path)
-        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey,
-                                                             .fileSizeKey,
-                                                             .contentModificationDateKey]),
-              values.isRegularFile == true,
+        let fields: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        guard let file = try? url.resourceValues(forKeys: fields), file.isRegularFile == true,
               let source = MediaSupport.imageDisplaySize(at: url),
-              let drawn = RecorderImageOverlay.drawnSize(source: source,
-                                                         size: overlay.size,
-                                                         canvas: canvas),
-              MediaSupport.imageRenderSizeIsSafe(drawn)
-        else { return nil }
-
-        // The file's own size and date are part of the key: a logo replaced on
-        // disk while the editor is open is a different picture, not the same
-        // one at the same size.
-        let stamp = "\(values.fileSize ?? 0)|"
-            + "\(values.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0)"
-        let key = "\(overlay.path)|\(Int(drawn.width))x\(Int(drawn.height))|\(stamp)"
-        lock.lock()
-        if let hit = cache[key] {
-            lock.unlock()
-            return hit
+              let target = RecorderImageOverlay.drawnSize(source: source, size: overlay.size, canvas: canvas),
+              MediaSupport.imageRenderSizeIsSafe(target) else { return nil }
+        let key = Source(path: overlay.path, width: Int(target.width), height: Int(target.height),
+                         bytes: file.fileSize ?? 0, modified: file.contentModificationDate)
+        return cache.image(key) {
+            guard let thumbnail = MediaSupport.imageThumbnail(at: url, maxPixel: max(key.width, key.height)),
+                  let bitmap = RecorderRaster.context(target) else { return nil }
+            bitmap.interpolationQuality = .high
+            bitmap.draw(thumbnail, in: CGRect(origin: .zero, size: target))
+            return bitmap.makeImage()
         }
-        lock.unlock()
+    }
+}
 
-        guard let image = render(overlay.path, drawn: drawn) else { return nil }
-        lock.lock()
-        if cachedPixels > pixelBudget {
-            cache.removeAll()
-            cachedPixels = 0
-        }
-        cache[key] = image
-        cachedPixels += image.width * image.height
-        lock.unlock()
-        return image
+/// All of the recorder's overlay textures use premultiplied sRGB.
+enum RecorderRaster {
+    static func context(_ size: CGSize) -> CGContext? {
+        guard let width = Int(exactly: size.width), let height = Int(exactly: size.height),
+              width > 0, height > 0, let rgb = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        return CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                         space: rgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    }
+}
+
+/// Render outside the lock. Concurrent misses share the first published
+/// raster and charge its cost only once. The next miss after crossing the
+/// budget starts a fresh cache, keeping the previous eviction thresholds.
+final class RecorderRasterCache<Key: Hashable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private let limit: Int
+    private let cost: @Sendable (CGImage) -> Int
+    private var rasters: [Key: CGImage] = [:]
+    private var total = 0
+
+    init(limit: Int, cost: @escaping @Sendable (CGImage) -> Int = { _ in 1 }) {
+        self.limit = limit
+        self.cost = cost
     }
 
-    /// Decoded no larger than it is drawn, then drawn at exactly that size, so
-    /// a photograph never arrives at full resolution and a small logo asked to
-    /// fill half the frame is still resampled smoothly instead of blocking up.
-    private static func render(_ path: String, drawn: CGSize) -> CGImage? {
-        let width = Int(drawn.width)
-        let height = Int(drawn.height)
-        guard let picture = MediaSupport.imageThumbnail(at: URL(fileURLWithPath: path),
-                                                        maxPixel: max(width, height)),
-              let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil,
-                                      width: width,
-                                      height: height,
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: space,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
-        context.interpolationQuality = .high
-        context.draw(picture, in: CGRect(origin: .zero, size: drawn))
-        return context.makeImage()
+    func image(_ key: Key, draw: () -> CGImage?) -> CGImage? {
+        if let existing = lock.withLock({ rasters[key] }) { return existing }
+        guard let pixels = draw() else { return nil }
+        return lock.withLock {
+            if let existing = rasters[key] { return existing }
+            if total > limit { reset() }
+            total += cost(pixels)
+            rasters[key] = pixels
+            return pixels
+        }
+    }
+
+    func clear() { lock.withLock { reset() } }
+
+    private func reset() {
+        rasters.removeAll()
+        total = 0
     }
 }

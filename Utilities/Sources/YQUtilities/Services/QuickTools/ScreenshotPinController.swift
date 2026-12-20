@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Batched click-through recovery and centralised pin layout.
 
 import AppKit
 import Carbon.HIToolbox
@@ -51,19 +52,19 @@ final class ScreenshotPinController {
     /// Option-click inside it and restores interaction; without this a
     /// click-through pin could never be caught again.
     fileprivate func refreshEscapeMonitor() {
-        let needed = pins.contains { $0.ignoresMouseEvents }
-        if needed, escapeMonitor == nil {
-            escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-                guard let self, event.modifierFlags.contains(.option) else { return }
-                let location = NSEvent.mouseLocation
-                for pin in self.pins where pin.ignoresMouseEvents && pin.frame.contains(location) {
-                    pin.setClickThrough(false)
-                }
-                self.refreshEscapeMonitor()
+        guard pins.contains(where: \.ignoresMouseEvents) else {
+            if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+            escapeMonitor = nil
+            return
+        }
+        guard escapeMonitor == nil else { return }
+        escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] click in
+            guard click.modifierFlags.contains(.option), let self else { return }
+            let point = NSEvent.mouseLocation
+            for pin in self.pins where pin.ignoresMouseEvents && pin.frame.contains(point) {
+                pin.ignoresMouseEvents = false
             }
-        } else if !needed, let escapeMonitor {
-            NSEvent.removeMonitor(escapeMonitor)
-            self.escapeMonitor = nil
+            self.refreshEscapeMonitor()
         }
     }
 }
@@ -82,17 +83,7 @@ private final class ScreenshotPinWindow: OverlayPanel {
         self.scale = scale
         self.controller = controller
 
-        let screen = NSScreen.pointerVisibleFrame
-        var size = CGSize(width: CGFloat(image.width) / scale,
-                          height: CGFloat(image.height) / scale)
-        let cap = min(screen.width, screen.height) * 0.55
-        let ratio = min(1, min(cap / max(size.width, 1), cap / max(size.height, 1)))
-        size = CGSize(width: max(90, size.width * ratio), height: max(60, size.height * ratio))
-        let rect = CGRect(x: screen.midX - size.width / 2,
-                          y: screen.midY - size.height / 2,
-                          width: size.width,
-                          height: size.height)
-
+        let rect = Self.initialFrame(for: image, scale: scale, screen: NSScreen.pointerVisibleFrame)
         super.init(contentRect: rect,
                    styleMask: [.borderless, .nonactivatingPanel, .resizable],
                    backing: .buffered,
@@ -107,10 +98,21 @@ private final class ScreenshotPinWindow: OverlayPanel {
         hidesOnDeactivate = false
         contentAspectRatio = CGSize(width: CGFloat(max(1, image.width)),
                                     height: CGFloat(max(1, image.height)))
-        minSize = CGSize(width: 90, height: 60)
+        minSize = Self.minimum
+        contentView = PinContentView(image: image, window: self)
+    }
 
-        let view = PinContentView(image: image, window: self)
-        contentView = view
+    private static let minimum = CGSize(width: 90, height: 60)
+
+    private static func initialFrame(for image: CGImage, scale: CGFloat, screen: CGRect) -> CGRect {
+        let width = CGFloat(image.width) / scale
+        let height = CGFloat(image.height) / scale
+        let limit = min(screen.width, screen.height) * 0.55
+        let factor = min(1, limit / max(width, height, 1))
+        let size = CGSize(width: max(minimum.width, width * factor),
+                          height: max(minimum.height, height * factor))
+        return CGRect(origin: CGPoint(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2),
+                      size: size)
     }
 
     override var canBecomeKey: Bool { true }
@@ -224,38 +226,30 @@ private final class ScreenshotPinWindow: OverlayPanel {
         override func menu(for event: NSEvent) -> NSMenu? {
             guard let pinWindow else { return nil }
             let menu = NSMenu()
-            menu.addItem(withTitle: strings.copyButton,
-                         action: #selector(menuCopy), keyEquivalent: "").target = self
-            menu.addItem(withTitle: strings.saveAsButton,
-                         action: #selector(menuSave), keyEquivalent: "").target = self
+            func action(_ title: String, _ selector: Selector, in parent: NSMenu) -> NSMenuItem {
+                let item = parent.addItem(withTitle: title, action: selector, keyEquivalent: "")
+                item.target = self
+                return item
+            }
+            _ = action(strings.copyButton, #selector(menuCopy), in: menu)
+            _ = action(strings.saveAsButton, #selector(menuSave), in: menu)
             menu.addItem(.separator())
 
             let opacityItem = NSMenuItem(title: strings.pinOpacity, action: nil, keyEquivalent: "")
             let opacityMenu = NSMenu()
             for percent in [100, 85, 70, 50] {
-                let item = NSMenuItem(title: "\(percent)%",
-                                      action: #selector(menuOpacity(_:)),
-                                      keyEquivalent: "")
-                item.target = self
+                let item = action("\(percent)%", #selector(menuOpacity(_:)), in: opacityMenu)
                 item.representedObject = percent
                 item.state = Int(pinWindow.alphaValue * 100) == percent ? .on : .off
-                opacityMenu.addItem(item)
             }
             opacityItem.submenu = opacityMenu
             menu.addItem(opacityItem)
 
-            let clickThrough = NSMenuItem(title: strings.pinClickThrough,
-                                          action: #selector(menuClickThrough),
-                                          keyEquivalent: "")
-            clickThrough.target = self
-            clickThrough.state = pinWindow.ignoresMouseEvents ? .on : .off
-            menu.addItem(clickThrough)
+            let toggle = action(strings.pinClickThrough, #selector(menuClickThrough), in: menu)
+            toggle.state = pinWindow.ignoresMouseEvents ? .on : .off
             menu.addItem(.separator())
-
-            menu.addItem(withTitle: L10n.shared.s.menuClose,
-                         action: #selector(menuClose), keyEquivalent: "").target = self
-            menu.addItem(withTitle: strings.pinCloseAll,
-                         action: #selector(menuCloseAll), keyEquivalent: "").target = self
+            _ = action(L10n.shared.s.menuClose, #selector(menuClose), in: menu)
+            _ = action(strings.pinCloseAll, #selector(menuCloseAll), in: menu)
             return menu
         }
 

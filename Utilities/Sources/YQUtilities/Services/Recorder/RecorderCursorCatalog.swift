@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Store cursor shapes in capture order and upgrade their bitmap slots in place.
 
 import AppKit
 
@@ -30,9 +31,10 @@ final class RecorderCursorCatalog {
     }
 
     private let lock = NSLock()
-    private var shapes: [UInt64: Shape] = [:]
-    private var order: [UInt64] = []
-    private var upgraded: Set<UInt64> = []
+    // Append-only slots give each identity stable capture order. The main
+    // thread can replace a slot's pixels without changing any sample index.
+    private var slots: [(id: UInt64, shape: Shape)] = []
+    private var positions: [UInt64: Int] = [:]
 
     /// The pointer size the window server itself is applying. Read once, and
     /// used instead of the accessibility preference: whichever way the system
@@ -138,26 +140,18 @@ final class RecorderCursorCatalog {
         else { return 0 }
 
         let identity = Self.hash(buffer, rect: rect, hotSpot: hotSpot)
-        lock.lock()
-        let known = shapes[identity] != nil
-        lock.unlock()
-        if known { return identity }
-
-        guard let shape = Self.makeShape(buffer,
-                                         bytesPerRow: Int(bytesPerRow),
-                                         rect: rect,
-                                         hotSpot: hotSpot)
+        if lock.withLock({ positions[identity] != nil }) { return identity }
+        guard let shape = Self.makeShape(buffer, bytesPerRow: Int(bytesPerRow), rect: rect, hotSpot: hotSpot)
         else { return 0 }
-        lock.lock()
-        if shapes[identity] == nil {
-            shapes[identity] = shape
-            order.append(identity)
+
+        let inserted = lock.withLock { () -> Int? in
+            guard positions[identity] == nil else { return nil }
+            let index = slots.count
+            positions[identity] = index
+            slots.append((identity, shape))
+            return index
         }
-        lock.unlock()
-        // The window server always vends the base representation, so on a
-        // Retina recording this bitmap is half the pixels it will be drawn at.
-        // AppKit keeps the sharper ones, and it lives on the main thread.
-        requestSharperImage(for: identity, rect: rect)
+        if let inserted { requestSharperImage(at: inserted, rect: rect) }
         return identity
     }
 
@@ -209,38 +203,31 @@ final class RecorderCursorCatalog {
     /// Accepted only when its proportions match what the window server
     /// reported, which is what keeps a pointer that changed mid-read from
     /// replacing the one that was actually captured.
-    private func requestSharperImage(for identity: UInt64, rect: CGRect) {
-        lock.lock()
-        let alreadyTried = upgraded.contains(identity)
-        if !alreadyTried { upgraded.insert(identity) }
-        lock.unlock()
-        guard !alreadyTried, rect.width > 0, rect.height > 0 else { return }
-
+    private func requestSharperImage(at slot: Int, rect: CGRect) {
         DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  let cursor = NSCursor.currentSystem
-            else { return }
-            let wanted = Int((rect.width * 2 * RecorderSupport.zoomAmountRange.upperBound)
-                .rounded(.up))
-            let reps = cursor.image.representations.compactMap { $0 as? NSBitmapImageRep }
-            guard let rep = reps.filter({ $0.pixelsWide >= wanted })
-                    .min(by: { $0.pixelsWide < $1.pixelsWide })
-                    ?? reps.max(by: { $0.pixelsWide < $1.pixelsWide }),
-                  rep.pixelsWide > Int(rect.width),
-                  let image = rep.cgImage
-            else { return }
-            // Same shape, or the pointer moved on between the two reads.
-            let repAspect = Double(rep.pixelsWide) / Double(max(1, rep.pixelsHigh))
-            let cgsAspect = Double(rect.width) / Double(max(1, rect.height))
-            guard abs(repAspect - cgsAspect) < 0.02 else { return }
+            guard let self, let cursor = NSCursor.currentSystem else { return }
+            let target = Int(ceil(rect.width * 2 * RecorderSupport.zoomAmountRange.upperBound))
 
-            self.lock.lock()
-            if let existing = self.shapes[identity] {
-                self.shapes[identity] = Shape(image: image,
-                                              size: existing.size,
-                                              hotSpot: existing.hotSpot)
+            // Prefer the smallest bitmap meeting the zoom target, falling
+            // back to the largest below it. Preserve the first equal width.
+            var best: NSBitmapImageRep?
+            for case let candidate as NSBitmapImageRep in cursor.image.representations {
+                let width = candidate.pixelsWide
+                if let current = best?.pixelsWide {
+                    if current >= target {
+                        guard width >= target && width < current else { continue }
+                    } else if width <= current { continue }
+                }
+                best = candidate
             }
-            self.lock.unlock()
+            guard let best, best.pixelsWide > Int(rect.width), let image = best.cgImage else { return }
+            let aspect = Double(best.pixelsWide) / Double(max(1, best.pixelsHigh))
+            guard abs(aspect - rect.width / max(1, rect.height)) < 0.02 else { return }
+
+            self.lock.withLock {
+                let original = self.slots[slot].shape
+                self.slots[slot].shape = Shape(image: image, size: original.size, hotSpot: original.hotSpot)
+            }
         }
     }
 
@@ -265,11 +252,7 @@ final class RecorderCursorCatalog {
     /// Every shape the recording showed, in the order they first appeared, so
     /// the first one is whatever was on screen when recording started.
     func collected() -> [(id: UInt64, shape: Shape)] {
-        lock.lock()
-        defer { lock.unlock() }
-        return order.compactMap { identity in
-            shapes[identity].map { (id: identity, shape: $0) }
-        }
+        lock.withLock { slots }
     }
 }
 
@@ -285,25 +268,18 @@ extension RecorderPointerTrack {
                         catalog: [(id: UInt64, shape: RecorderCursorCatalog.Shape)],
                         systemScale: Double,
                         displayScale: Double) -> RecorderPointerTrack {
-        var indexByIdentity: [UInt64: Int] = [:]
-        var packed: [CursorShape] = []
-        for entry in catalog {
-            guard let png = pngData(entry.shape.image) else { continue }
-            indexByIdentity[entry.id] = packed.count
-            packed.append(CursorShape(png: png,
-                                      hotSpot: entry.shape.hotSpot,
-                                      pointSize: entry.shape.size))
+        let entries = catalog.compactMap { entry -> (UInt64, CursorShape)? in
+            guard let png = pngData(entry.shape.image) else { return nil }
+            return (entry.id, CursorShape(png: png, hotSpot: entry.shape.hotSpot, pointSize: entry.shape.size))
         }
-        let remapped = samples.enumerated().map { offset, sample -> RecorderMotion.Sample in
-            var copy = sample
-            let identity = identities.indices.contains(offset) ? identities[offset] : 0
-            copy.shapeIndex = indexByIdentity[identity] ?? 0
-            return copy
+        let positions = Dictionary(entries.enumerated().map { ($0.element.0, $0.offset) },
+                                   uniquingKeysWith: { _, latest in latest })
+        var track = Self(samples: samples, clicks: clicks, shapes: entries.map { $0.1 },
+                         systemScale: systemScale, displayScale: displayScale)
+        var keys = identities.makeIterator()
+        for index in track.samples.indices {
+            track.samples[index].shapeIndex = positions[keys.next() ?? 0] ?? 0
         }
-        return RecorderPointerTrack(samples: remapped,
-                                    clicks: clicks,
-                                    shapes: packed,
-                                    systemScale: systemScale,
-                                    displayScale: displayScale)
+        return track
     }
 }

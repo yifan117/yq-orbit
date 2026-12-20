@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Unified grid navigation and reading order.
 
 import AppKit
 import UniformTypeIdentifiers
@@ -41,36 +42,30 @@ enum QuickToolsSupport {
                           count: Int,
                           columns: Int,
                           direction: GridDirection) -> Int {
-        guard count > 0, columns > 0 else { return 0 }
-        let current = min(max(index, 0), count - 1)
-        let candidate: Int
-        switch direction {
-        case .left: candidate = current - 1
-        case .right: candidate = current + 1
-        case .up: candidate = current - columns
-        case .down: candidate = current + columns
-        }
-        guard candidate >= 0, candidate < count else { return current }
-        if direction == .left, current % columns == 0 { return current }
-        if direction == .right, current % columns == columns - 1 { return current }
-        return candidate
+        gridIndex(after: index, count: count, flow: .rows(columns: columns), direction: direction)
     }
 
-    /// A column-major rail is the row-major walk with the axes swapped.
     static func gridIndex(after index: Int, count: Int, flow: GridFlow, direction: GridDirection) -> Int {
+        guard count > 0 else { return 0 }
+        // Split motion into steps within a strip and jumps to a parallel strip.
+        let span: Int
+        let within: Bool
         switch flow {
         case .rows(let columns):
-            return gridIndex(after: index, count: count, columns: columns, direction: direction)
+            guard columns > 0 else { return 0 }
+            span = columns
+            within = direction == .left || direction == .right
         case .columns(let rows):
-            let transposed: GridDirection
-            switch direction {
-            case .up: transposed = .left
-            case .down: transposed = .right
-            case .left: transposed = .up
-            case .right: transposed = .down
-            }
-            return gridIndex(after: index, count: count, columns: max(1, rows), direction: transposed)
+            span = max(1, rows)
+            within = direction == .up || direction == .down
         }
+        let position = min(count - 1, max(0, index))
+        let forward = direction == .right || direction == .down
+        let room = forward ? count - 1 - position : position
+        let distance = within ? 1 : span
+        guard room >= distance else { return position }
+        let next = forward ? position + distance : position - distance
+        return within && next / span != position / span ? position : next
     }
 
     /// The launcher's hidden-item set travels as a comma-joined string.
@@ -94,32 +89,35 @@ enum QuickToolsSupport {
     /// to right within the same visual row. Empty lines are dropped.
     static func joinedRecognizedText(_ lines: [RecognizedLine],
                                      removingLineBreaks: Bool) -> String {
-        let texts = lines
-            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .sorted {
-                // Vision's y grows upward; bucket rows so tiny baseline
-                // wobbles don't shuffle words of the same line.
-                let rowA = (1 - $0.y) * 50
-                let rowB = (1 - $1.y) * 50
-                if abs(rowA - rowB) >= 0.5 { return rowA < rowB }
-                return $0.x < $1.x
-            }
-            .map(\.text)
-        guard removingLineBreaks else { return texts.joined(separator: "\n") }
+        let ordered = readingOrder(lines, content: \.text, x: \.x, y: \.y)
+        guard removingLineBreaks else { return ordered.joined(separator: "\n") }
 
-        let normalizedTexts = texts.map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return normalizedTexts.reduce(into: "") { joined, line in
-            guard !joined.isEmpty else {
-                joined = line
-                return
+        var result = ""
+        var previousWasTight = false
+        for raw in ordered {
+            let word = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let scalars = word.unicodeScalars
+            if !result.isEmpty && !(previousWasTight && scalars.first.map(isTightScriptScalar) == true) {
+                result.append(" ")
             }
-            let joinsTightly = joined.unicodeScalars.last.map(isTightScriptScalar) == true
-                && line.unicodeScalars.first.map(isTightScriptScalar) == true
-            joined.append(joinsTightly ? "" : " ")
-            joined.append(line)
+            result += word
+            previousWasTight = scalars.last.map(isTightScriptScalar) == true
         }
+        return result
+    }
+
+    private static func readingOrder<Item>(_ items: [Item], content: (Item) -> String,
+                                           x: (Item) -> Double, y: (Item) -> Double) -> [String] {
+        // Compute the Vision baseline once per observation. Keep sub-row
+        // comparisons pairwise so close observations still sort by X.
+        let observations = items.compactMap { item -> (row: Double, x: Double, text: String)? in
+            let value = content(item)
+            guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return ((1 - y(item)) * 50, x(item), value)
+        }
+        return observations.sorted { a, b in
+            abs(a.row - b.row) >= 0.5 ? a.row < b.row : a.x < b.x
+        }.map { $0.text }
     }
 
     // CJK punctuation, kana, Han. Hangul syllables and halfwidth Hangul jamo
@@ -150,16 +148,7 @@ enum QuickToolsSupport {
     /// Joins decoded codes in natural reading order (top to bottom, left to
     /// right), dropping empty payloads. Several codes are newline separated.
     static func joinedBarcodePayloads(_ codes: [DecodedBarcode]) -> String {
-        codes
-            .filter { !$0.payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .sorted {
-                let rowA = (1 - $0.y) * 50
-                let rowB = (1 - $1.y) * 50
-                if abs(rowA - rowB) >= 0.5 { return rowA < rowB }
-                return $0.x < $1.x
-            }
-            .map(\.payload)
-            .joined(separator: "\n")
+        readingOrder(codes, content: \.payload, x: \.x, y: \.y).joined(separator: "\n")
     }
 
     // MARK: - Paste as plain text

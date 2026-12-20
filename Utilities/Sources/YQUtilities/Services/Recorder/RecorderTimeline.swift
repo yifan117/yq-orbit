@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Share trimmed intervals and zoom editing constraints.
 
 import CoreGraphics
 import Foundation
@@ -83,24 +84,26 @@ enum RecorderTimeline {
     /// never so short that they would be invisible.
     static func normalized(cuts: [Cut], duration: Double) -> [Cut] {
         guard duration > 0 else { return [] }
-        let clamped = cuts.compactMap { cut -> Cut? in
-            guard cut.start.isFinite, cut.end.isFinite else { return nil }
-            let start = max(0, min(cut.start, duration))
-            let end = max(0, min(cut.end, duration))
-            guard end - start >= minimumCut else { return nil }
-            return Cut(start: start, end: end)
-        }.sorted { $0.start < $1.start }
-
-        var merged: [Cut] = []
-        for cut in clamped {
-            if var last = merged.last, cut.start <= last.end {
-                last.end = max(last.end, cut.end)
-                merged[merged.count - 1] = last
-            } else {
-                merged.append(cut)
+        var intervals: [Cut] = []
+        for cut in cuts where cut.start.isFinite && cut.end.isFinite {
+            let clipped = Cut(start: max(0, cut.start), end: min(duration, cut.end))
+            if clipped.duration >= minimumCut { intervals.append(clipped) }
+        }
+        intervals.sort { $0.start < $1.start }
+        // Compact the union in place. The prefix through tail is disjoint.
+        guard !intervals.isEmpty else { return [] }
+        var tail = 0
+        for i in intervals.indices.dropFirst() {
+            let next = intervals[i]
+            if next.start > intervals[tail].end {
+                tail += 1
+                intervals[tail] = next
+            } else if next.end > intervals[tail].end {
+                intervals[tail].end = next.end
             }
         }
-        return merged
+        intervals.removeSubrange((tail + 1)...)
+        return intervals
     }
 
     /// Zooms in order and never overlapping. An overlap is resolved by moving
@@ -108,83 +111,95 @@ enum RecorderTimeline {
     /// there on purpose.
     static func normalized(segments: [ZoomSegment], duration: Double) -> [ZoomSegment] {
         guard duration > 0 else { return [] }
-        let clamped = segments.compactMap { segment -> ZoomSegment? in
-            guard segment.start.isFinite, segment.end.isFinite, segment.amount.isFinite
-            else { return nil }
-            var copy = segment
-            copy.start = max(0, min(segment.start, duration))
-            copy.end = max(0, min(segment.end, duration))
-            copy.amount = RecorderSupport.sanitizedZoomAmount(segment.amount)
-            if let x = copy.focusX { copy.focusX = min(1, max(0, x)) }
-            if let y = copy.focusY { copy.focusY = min(1, max(0, y)) }
-            guard copy.duration >= minimumSegment else { return nil }
-            return copy
-        }.sorted { $0.start < $1.start }
-
-        var result: [ZoomSegment] = []
-        for var segment in clamped {
-            if let last = result.last, segment.start < last.end {
-                segment.start = last.end
-                guard segment.duration >= minimumSegment else { continue }
-            }
-            result.append(segment)
+        // Sort by the clipped start so equally early segments keep input order.
+        let ordered = segments.filter {
+            $0.start.isFinite && $0.end.isFinite && $0.amount.isFinite
+        }.sorted { max(0, $0.start) < max(0, $1.start) }
+        var accepted: [ZoomSegment] = []
+        var available = 0.0
+        for var zoom in ordered {
+            zoom.start = max(available, zoom.start)
+            zoom.end = min(duration, zoom.end)
+            guard zoom.duration >= minimumSegment else { continue }
+            zoom.amount = RecorderSupport.sanitizedZoomAmount(zoom.amount)
+            zoom.focusX = zoom.focusX.map { min(1, max(0, $0)) }
+            zoom.focusY = zoom.focusY.map { min(1, max(0, $0)) }
+            accepted.append(zoom)
+            available = zoom.end
         }
-        return result
+        return accepted
     }
 
     // MARK: - What is kept
 
-    /// The stretches of the recording that survive the trim and the cuts, in
-    /// order. This is the list the export turns into a composition, and the
-    /// list the two clocks are derived from.
-    static func keptRanges(trim: RecorderSupport.Trim, cuts: [Cut]) -> [ClosedRange<Double>] {
-        guard trim.duration > 0 else { return [] }
-        var ranges: [ClosedRange<Double>] = []
-        var cursor = trim.start
-        for cut in cuts.sorted(by: { $0.start < $1.start }) {
-            let start = max(cut.start, trim.start)
-            let end = min(cut.end, trim.end)
-            guard end > start else { continue }
-            if start > cursor { ranges.append(cursor...start) }
-            cursor = max(cursor, end)
+    /// Compile the holes once per edit. Output frames reuse the surviving spans.
+    struct TimeMap {
+        let ranges: [ClosedRange<Double>]
+        private let fallback: Double
+
+        init(trim: RecorderSupport.Trim, cuts: [Cut]) {
+            fallback = trim.start
+            guard trim.duration > 0 else { ranges = []; return }
+            var kept: [ClosedRange<Double>] = []
+            var head = trim.start
+            func emit(until end: Double) {
+                if end - head > 0.001 { kept.append(head...end) }
+            }
+            for cut in cuts.sorted(by: { $0.start < $1.start }) {
+                let stop = min(cut.end, trim.end)
+                guard stop > max(cut.start, trim.start), stop > head else { continue }
+                emit(until: cut.start)
+                head = stop
+            }
+            emit(until: trim.end)
+            ranges = kept
         }
-        if trim.end > cursor { ranges.append(cursor...trim.end) }
-        return ranges.filter { $0.upperBound - $0.lowerBound > 0.001 }
+
+        var duration: Double {
+            ranges.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
+        }
+
+        func source(at output: Double) -> Double {
+            // Subtract each span separately. Prefix sums round differently at
+            // joins, where selecting the next frame could skip a privacy mask.
+            var offset = max(0, output)
+            for span in ranges {
+                let length = span.upperBound - span.lowerBound
+                if offset <= length { return span.lowerBound + offset }
+                offset -= length
+            }
+            return ranges.last?.upperBound ?? fallback
+        }
+
+        func output(at source: Double) -> Double? {
+            var total = 0.0
+            for span in ranges {
+                if span.contains(source) { return total + (source - span.lowerBound) }
+                guard source > span.upperBound else { break }
+                total += span.upperBound - span.lowerBound
+            }
+            return nil
+        }
+    }
+
+    static func keptRanges(trim: RecorderSupport.Trim, cuts: [Cut]) -> [ClosedRange<Double>] {
+        TimeMap(trim: trim, cuts: cuts).ranges
     }
 
     static func outputDuration(trim: RecorderSupport.Trim, cuts: [Cut]) -> Double {
-        keptRanges(trim: trim, cuts: cuts).reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
+        TimeMap(trim: trim, cuts: cuts).duration
     }
 
-    /// Finished-video time to recording time. The composer draws frames the
-    /// player and the export ask for, and they ask in finished-video time.
     static func sourceTime(forOutput output: Double,
                            trim: RecorderSupport.Trim,
                            cuts: [Cut]) -> Double {
-        let ranges = keptRanges(trim: trim, cuts: cuts)
-        guard !ranges.isEmpty else { return trim.start }
-        var remaining = max(0, output)
-        for range in ranges {
-            let span = range.upperBound - range.lowerBound
-            if remaining <= span { return range.lowerBound + remaining }
-            remaining -= span
-        }
-        return ranges[ranges.count - 1].upperBound
+        TimeMap(trim: trim, cuts: cuts).source(at: output)
     }
 
-    /// Recording time to finished-video time, or nil when that moment was cut
-    /// out and does not exist in the finished video at all.
     static func outputTime(forSource source: Double,
                            trim: RecorderSupport.Trim,
                            cuts: [Cut]) -> Double? {
-        let ranges = keptRanges(trim: trim, cuts: cuts)
-        var elapsed: Double = 0
-        for range in ranges {
-            if source < range.lowerBound { return nil }
-            if source <= range.upperBound { return elapsed + (source - range.lowerBound) }
-            elapsed += range.upperBound - range.lowerBound
-        }
-        return nil
+        TimeMap(trim: trim, cuts: cuts).output(at: source)
     }
 
     // MARK: - Evaluating
@@ -203,17 +218,25 @@ enum RecorderTimeline {
     /// the earlier one's ramp-out first would zoom the picture all the way
     /// back out and then snap into the second one.
     static func zoomState(at time: Double, segments: [ZoomSegment]) -> ZoomState {
-        var fadingOut: ZoomSegment?
-        for segment in segments {
-            if time >= segment.start - 0.001, time <= segment.end {
-                return state(of: segment, at: time)
-            }
-            if time > segment.end, time <= segment.end + RecorderMotion.zoomRampOut {
-                fadingOut = segment
-            }
+        evaluate(time, candidates: segments[...])
+    }
+
+    /// For ascending source times in a plan with normalised zooms. At
+    /// most two candidates matter, the last zoom to end and the next one.
+    static func zoomState(at time: Double, normalized segments: [ZoomSegment],
+                          cursor: inout Int) -> ZoomState {
+        while cursor < segments.count, segments[cursor].end < time { cursor += 1 }
+        let window = max(0, cursor - 1)..<min(segments.count, cursor + 1)
+        return evaluate(time, candidates: segments[window])
+    }
+
+    private static func evaluate(_ time: Double, candidates: ArraySlice<ZoomSegment>) -> ZoomState {
+        let active = candidates.first { time >= $0.start - 0.001 && time <= $0.end }
+        let selected = active ?? candidates.last {
+            time > $0.end && time <= $0.end + RecorderMotion.zoomRampOut
         }
-        guard let fadingOut else { return ZoomState(progress: 0, amount: 1, focus: nil) }
-        return state(of: fadingOut, at: time)
+        guard let selected else { return ZoomState(progress: 0, amount: 1, focus: nil) }
+        return state(of: selected, at: time)
     }
 
     private static func state(of segment: ZoomSegment, at time: Double) -> ZoomState {
@@ -279,17 +302,20 @@ enum RecorderTimeline {
                       to start: Double,
                       among others: [ZoomSegment],
                       duration: Double) -> ZoomSegment {
-        var moved = segment
-        let span = segment.duration
-        var lower: Double = 0
-        var upper = duration
-        for other in others where other.id != segment.id {
-            if other.end <= segment.start { lower = max(lower, other.end) }
-            if other.start >= segment.end { upper = min(upper, other.start) }
+        let room = bounds(of: segment, among: others, duration: duration)
+        var result = segment
+        result.start = max(room.lower, min(start, room.upper - segment.duration))
+        result.end = result.start + segment.duration
+        return result
+    }
+
+    private static func bounds(of segment: ZoomSegment, among others: [ZoomSegment],
+                               duration: Double) -> (lower: Double, upper: Double) {
+        others.reduce(into: (lower: 0.0, upper: duration)) { room, peer in
+            guard peer.id != segment.id else { return }
+            if peer.end <= segment.start { room.lower = max(room.lower, peer.end) }
+            if peer.start >= segment.end { room.upper = min(room.upper, peer.start) }
         }
-        moved.start = max(lower, min(start, upper - span))
-        moved.end = moved.start + span
-        return moved
     }
 
     /// Dragging one edge. The opposite edge stays put and the segment can
@@ -300,12 +326,7 @@ enum RecorderTimeline {
                         among others: [ZoomSegment],
                         duration: Double) -> ZoomSegment {
         var resized = segment
-        var lower: Double = 0
-        var upper = duration
-        for other in others where other.id != segment.id {
-            if other.end <= segment.start { lower = max(lower, other.end) }
-            if other.start >= segment.end { upper = min(upper, other.start) }
-        }
+        let (lower, upper) = bounds(of: segment, among: others, duration: duration)
         switch edge {
         case .start:
             resized.start = max(lower, min(time, segment.end - minimumSegment))

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Indexed composite samples by image identity and geometry.
 
 import AppKit
 
@@ -47,36 +48,44 @@ extension ScreenshotRenderer {
     /// reuses it while other marks change. All of them go with the capture.
     final class ImageLayerCache {
         /// Holding the asset keeps its identity from being reused by a newer one.
-        private struct Layer: Equatable {
+        private struct Layer: Hashable {
+            func hash(into hasher: inout Hasher) {
+                hasher.combine(ObjectIdentifier(asset))
+                hasher.combine(rect.minX)
+                hasher.combine(rect.minY)
+                hasher.combine(rect.width)
+                hasher.combine(rect.height)
+            }
+
             let asset: ScreenshotSupport.ImageAsset
             let rect: CGRect
         }
 
-        private struct Key: Equatable {
+        private struct Key: Hashable {
             let style: ScreenshotSupport.BlurStyleID
             let level: Int
             let referenceSize: CGSize?
             let layers: [Layer]
             let region: CGRect?
-        }
 
-        private final class Entry {
-            let key: Key
-            let sources: BlurSources
-            /// The last redraw that used it. A new entry starts outside any,
-            /// so its first use begins its erase fills' pass too.
-            var pass = -1
-
-            init(key: Key, sources: BlurSources) {
-                self.key = key
-                self.sources = sources
+            // CGRect and CGSize gain Hashable only after the deployment target.
+            func hash(into hasher: inout Hasher) {
+                hasher.combine(style)
+                hasher.combine(level)
+                hasher.combine(referenceSize?.width)
+                hasher.combine(referenceSize?.height)
+                hasher.combine(layers)
+                hasher.combine(region?.minX)
+                hasher.combine(region?.minY)
+                hasher.combine(region?.width)
+                hasher.combine(region?.height)
             }
         }
 
         static let entryLimit = 16
         private var base: CGImage?
-        private var entries: [Entry] = []
-        private var pass = 0
+        private var samples: [Key: BlurSources] = [:]
+        private var used: Set<Key> = []
 
         /// Whether an area paints from the capture's own samples: no pasted
         /// image lies below it, and it kept no size from before an expansion.
@@ -127,12 +136,14 @@ extension ScreenshotRenderer {
         func beginPass(base: CGImage?) {
             if self.base !== base {
                 self.base = base
-                entries.removeAll()
+                samples.removeAll()
             } else {
-                let crowded = entries.count > Self.entryLimit
-                entries.removeAll { $0.pass != pass && (crowded || $0.sources.eraseCache != nil) }
+                let overLimit = samples.count > Self.entryLimit
+                samples = samples.filter { key, sample in
+                    used.contains(key) || (!overLimit && sample.eraseCache == nil)
+                }
             }
-            pass += 1
+            used.removeAll(keepingCapacity: true)
         }
 
         func sources(for annotation: ScreenshotSupport.Annotation,
@@ -157,24 +168,16 @@ extension ScreenshotRenderer {
                           level: style == .erase ? 0 : annotation.blurLevel,
                           referenceSize: style == .erase ? nil : annotation.renderReferenceSize,
                           layers: layers, region: region)
-            let entry: Entry
-            if let hit = entries.first(where: { $0.key == key }) {
-                entry = hit
-            } else {
-                guard let made = makeEntry(key, images: images) else { return nil }
-                entries.append(made)
-                entry = made
+            guard var result = samples[key] ?? makeSample(key, images: images) else { return nil }
+            if used.insert(key).inserted {
+                samples[key] = result
+                result.eraseCache?.beginPass(image: result.image, textRuns: textRuns)
             }
-            if entry.pass != pass {
-                entry.pass = pass
-                entry.sources.eraseCache?.beginPass(image: entry.sources.image, textRuns: textRuns)
-            }
-            var result = entry.sources
             result.textRuns = textRuns
             return result
         }
 
-        private func makeEntry(_ key: Key, images: [ScreenshotSupport.Annotation]) -> Entry? {
+        private func makeSample(_ key: Key, images: [ScreenshotSupport.Annotation]) -> BlurSources? {
             guard let base,
                   let composite = ScreenshotImageLayerRendering.composite(
                     base: base, images: images, region: key.region)
@@ -194,7 +197,7 @@ extension ScreenshotRenderer {
                 sources.imageOrigin = key.region?.origin ?? .zero
                 sources.eraseCache = EraseCache()
             }
-            return Entry(key: key, sources: sources)
+            return sources
         }
     }
 }
