@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 
@@ -46,13 +47,9 @@ final class SpaceHop {
                               windowOwnerPID: pid_t,
                               sourcePID: pid_t?,
                               app: NSRunningApplication) -> Bool {
-        let topology = SpaceWindowBridge.topology()
-        // The topology decides whether the window can be reached at all, so
-        // the check only runs when there is a topology to check against.
-        let parkedOnHiddenSpace = topology.map {
-            SpaceWindowBridge.isParkedOnHiddenSpace(windowID, visibleSpaces: $0.visibleSpaces)
-        } ?? false
-        guard topology != nil, parkedOnHiddenSpace else { return false }
+        guard let snapshot = SpaceWindowBridge.topology(),
+              SpaceWindowBridge.isParkedOnHiddenSpace(windowID, visibleSpaces: snapshot.visibleSpaces)
+        else { return false }
         cancelPending()
         // The app's windows before anything moves: a window it opens during the
         // hop is the user's, and the arrival pulses must leave it in front.
@@ -102,34 +99,29 @@ final class SpaceHop {
         if app.isHidden { app.unhide() }
         // Snapshot before raising: the target may already become visible while
         // Accessibility is processing the request.
-        let appIsAlreadyHere = appHasWindowOnVisibleSpace()
-        let directRaiseSucceeded = WindowActivator.raiseWindowOnHiddenSpace(windowID: windowID,
-                                                                             pid: windowOwnerPID)
-        let firstStage = SpaceHopSupport.firstStage(appHasWindowOnVisibleSpace: appIsAlreadyHere,
-                                                    directRaiseSucceeded: directRaiseSucceeded)
-        if firstStage == .moveASpace {
+        let present = appHasWindowOnVisibleSpace()
+        let raised = WindowActivator.raiseWindowOnHiddenSpace(windowID: windowID, pid: windowOwnerPID)
+        let stage = SpaceHopSupport.firstStage(appHasWindowOnVisibleSpace: present,
+                                               directRaiseSucceeded: raised)
+        let options: NSApplication.ActivationOptions
+        switch stage {
+        case .moveASpace:
             SpaceWindowBridge.frontWindow(windowID, ownerPID: windowOwnerPID)
+            options = []
+        case .waitForActivationTravel:
+            // Raising siblings here could redirect an acknowledged raise.
+            options = present || raised ? [] : [.activateAllWindows]
         }
-        // frontWindow's synthetic press or activating all windows can divert
-        // native travel to a sibling. Hand off keyboard focus cooperatively
-        // even when the app already has a visible window.
-        let options: NSApplication.ActivationOptions =
-            appIsAlreadyHere || directRaiseSucceeded ? [] : [.activateAllWindows]
+
         ActivationHandoff.yield(to: app)
         if !app.activate(from: NSRunningApplication.current, options: options) {
             app.activate(options: options)
         }
-        switch firstStage {
-        case .moveASpace:
-            stepWithSpaceShortcut()
-        case .waitForActivationTravel:
-            let visibleBefore = SpaceWindowBridge.topology()?.visibleSpaces ?? []
-            waitForTravel(from: visibleBefore) { outcome in
-                if outcome == .arrived {
-                    self.focusOnArrival()
-                } else {
-                    self.stepWithSpaceShortcut()
-                }
+        guard stage == .waitForActivationTravel else { return stepWithSpaceShortcut() }
+        waitForTravel(from: SpaceWindowBridge.topology()?.visibleSpaces ?? []) { outcome in
+            switch outcome {
+            case .arrived: self.focusOnArrival()
+            case .stalled, .landedShort: self.stepWithSpaceShortcut()
             }
         }
     }
@@ -150,23 +142,20 @@ final class SpaceHop {
     private func waitForTravel(from visibleBefore: Set<UInt64>,
                                 deadline: DispatchTime? = nil,
                                 then completion: @escaping (TravelOutcome) -> Void) {
-        let deadline = deadline ?? .now() + Self.arrivalTimeout
-        schedule(after: Self.arrivalPollInterval) {
-            guard !self.cancelled else { return }
-            guard let visibleNow = SpaceWindowBridge.topology()?.visibleSpaces else {
-                completion(.stalled)
-                return
+        let limit = deadline ?? .now() + Self.arrivalTimeout
+        func poll() {
+            guard !cancelled else { return }
+            guard let visible = SpaceWindowBridge.topology()?.visibleSpaces else {
+                return completion(.stalled)
             }
-            if !SpaceWindowBridge.isParkedOnHiddenSpace(self.windowID, visibleSpaces: visibleNow) {
-                completion(.arrived)
-            } else if visibleNow != visibleBefore {
-                completion(.landedShort)
-            } else if .now() < deadline {
-                self.waitForTravel(from: visibleBefore, deadline: deadline, then: completion)
-            } else {
-                completion(.stalled)
+            guard SpaceWindowBridge.isParkedOnHiddenSpace(windowID, visibleSpaces: visible) else {
+                return completion(.arrived)
             }
+            guard visible == visibleBefore else { return completion(.landedShort) }
+            guard DispatchTime.now() < limit else { return completion(.stalled) }
+            schedule(after: Self.arrivalPollInterval, poll)
         }
+        schedule(after: Self.arrivalPollInterval, poll)
     }
 
     /// The hop is over (arrived, gave up or was replaced); drop the keep-alive.
@@ -192,57 +181,47 @@ final class SpaceHop {
     /// row, topology changed under us).
     private func stepWithSpaceShortcut() {
         guard !cancelled else { return }
-        if windowSpaceIsVisible() {
-            focusOnArrival()
-            return
-        }
-        guard arrowPressesLeft > 0 else { finish(); return }
+        guard !windowSpaceIsVisible() else { return focusOnArrival() }
+        guard arrowPressesLeft > 0 else { return finish() }
         arrowPressesLeft -= 1
-        guard let topology = SpaceWindowBridge.topology() else {
-            // When system Spaces shortcuts are disabled, try direct Accessibility activation as fallback
-            focusOnArrival()
-            return
-        }
-        let targetSpaces = SpaceWindowBridge.spaces(of: windowID)
-        guard let targetSpace = targetSpaces.first,
-              let steps = SpaceHopSupport.arrowSteps(orderedSpacesPerDisplay: topology.orderedSpacesPerDisplay,
-                                                    visibleSpaces: topology.visibleSpaces,
-                                                    target: targetSpace),
-              let shortcut = SpaceWindowBridge.spaceShortcut(steps > 0 ? .right : .left)
+
+        guard let map = SpaceWindowBridge.topology(),
+              let target = SpaceWindowBridge.spaces(of: windowID).first,
+              let distance = SpaceHopSupport.arrowSteps(
+                orderedSpacesPerDisplay: map.orderedSpacesPerDisplay,
+                visibleSpaces: map.visibleSpaces, target: target),
+              let binding = SpaceWindowBridge.spaceShortcut(distance < 0 ? .left : .right)
         else {
-            // When system Spaces shortcuts are disabled, try direct Accessibility activation as fallback
-            focusOnArrival()
-            return
+            // Unavailable route or disabled shortcut. Try the AX pulses.
+            return focusOnArrival()
         }
-        if topology.displays.count > 1,
-           let targetDisplay = topology.displays.first(where: { $0.spaces.contains(targetSpace) }),
-           let displayID = targetDisplay.displayID {
-            let bounds = CGDisplayBounds(displayID)
-            let currentMouse = NSEvent.mouseLocation
-            let screenFrame = NSScreen.screens.first(where: {
-                (($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value) == displayID
-            })?.frame
-            if let screenFrame, !NSMouseInRect(currentMouse, screenFrame, false) {
-                if originalCursorLocation == nil {
-                    originalCursorLocation = CGEvent(source: nil)?.location
-                }
-                let targetPoint = CGPoint(x: bounds.midX, y: bounds.midY)
-                warpedCursorLocation = targetPoint
-                CGWarpMouseCursorPosition(targetPoint)
-            }
+
+        func positionPointer() {
+            guard map.displays.count > 1,
+                  let id = map.displays.first(where: { $0.spaces.contains(target) })?.displayID else { return }
+            let bounds = CGDisplayBounds(id)
+            let pointer = NSEvent.mouseLocation
+            let key = NSDeviceDescriptionKey("NSScreenNumber")
+            guard let screen = NSScreen.screens.first(where: {
+                ($0.deviceDescription[key] as? NSNumber)?.uint32Value == id
+            }), !NSMouseInRect(pointer, screen.frame, false) else { return }
+
+            // Keep the original Quartz position across intermediate hops.
+            let centre = CGPoint(x: bounds.midX, y: bounds.midY)
+            originalCursorLocation = originalCursorLocation ?? CGEvent(source: nil)?.location
+            warpedCursorLocation = centre
+            CGWarpMouseCursorPosition(centre)
         }
-        let visibleBefore = topology.visibleSpaces
-        SpaceWindowBridge.pressSpaceShortcut(shortcut)
-        waitForTravel(from: visibleBefore) { outcome in
+
+        positionPointer()
+        let previous = map.visibleSpaces
+        SpaceWindowBridge.pressSpaceShortcut(binding)
+        waitForTravel(from: previous) { outcome in
+            // Only evidence of motion warrants another shortcut.
             switch outcome {
-            case .arrived:
-                self.focusOnArrival()
-            case .landedShort:
-                self.stepWithSpaceShortcut()
-            case .stalled:
-                // A press that moved nothing means the shortcut went elsewhere
-                // or the row ended; stop instead of drumming on the keyboard.
-                self.finish()
+            case .arrived: self.focusOnArrival()
+            case .stalled: self.finish()
+            case .landedShort: self.stepWithSpaceShortcut()
             }
         }
     }

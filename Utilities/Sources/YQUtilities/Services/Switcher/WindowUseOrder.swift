@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Rebuild history placement and ranking.
 
 import CoreGraphics
 import Foundation
@@ -50,6 +51,18 @@ struct WindowFocusHistory {
     private enum Use: Equatable {
         case app(Request)
         case window(CGWindowID, Request? = nil)
+
+        var anchor: Request? {
+            switch self {
+            case .app(let request): return request
+            case .window(_, let request): return request
+            }
+        }
+
+        var windowID: CGWindowID? {
+            if case .window(let id, _) = self { return id }
+            return nil
+        }
     }
 
     private var recent: [Use] = []
@@ -61,26 +74,20 @@ struct WindowFocusHistory {
 
     func frontAppFocus(for pid: pid_t, appPID: pid_t? = nil,
                        now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> FrontAppFocus {
-        let observed = recent.compactMap { use -> CGWindowID? in
-            if case .window(let id, _) = use { return id }
-            return nil
-        }
-        guard let current, current.focusPID == pid || current.pid == (appPID ?? pid), let lastFocus else {
+        let observed = recent.compactMap(\.windowID)
+        guard let current, current.focusPID == pid || current.pid == (appPID ?? pid),
+              let evidence = lastFocus else {
             return FrontAppFocus(windowID: nil, observedWindows: observed, latest: nil, recentSwitch: nil)
         }
-        // Reconciliation can omit a newly focused window. Keep its observation for
-        // invalidating older reads, but only offer a focus hint that is still present.
-        let present = recent.first == .window(lastFocus.windowID, current)
-        let recentSwitch: (CGWindowID, CGWindowID)?
-        if present, let switchedAt = lastFocus.switchedAt,
-           now >= switchedAt, now < switchedAt + Self.switchConfirmationInterval,
-           let previous = lastFocus.previousWindowID {
-            recentSwitch = (lastFocus.windowID, previous)
-        } else {
-            recentSwitch = nil
+        // A scan can omit a focused window without invalidating its observation.
+        let visible = recent.first == .window(evidence.windowID, current)
+        let pair = evidence.switchedAt.flatMap { start -> (CGWindowID, CGWindowID)? in
+            guard visible, start <= now, now < start + Self.switchConfirmationInterval,
+                  let prior = evidence.previousWindowID else { return nil }
+            return (evidence.windowID, prior)
         }
-        return FrontAppFocus(windowID: present ? lastFocus.windowID : nil, observedWindows: observed,
-                             latest: lastFocus, recentSwitch: recentSwitch)
+        return FrontAppFocus(windowID: visible ? evidence.windowID : nil,
+                             observedWindows: observed, latest: evidence, recentSwitch: pair)
     }
 
     mutating func activate(_ pid: pid_t, recording: Bool = true) -> Request? {
@@ -109,40 +116,29 @@ struct WindowFocusHistory {
 
     @discardableResult
     mutating func focus(_ window: CGWindowID, for request: Request, observedByAccessibility: Bool = true) -> Bool {
-        if current == request {
-            recent.removeAll { use in
-                if case .app(let pending) = use { return pending.pid == request.pid }
-                return false
-            }
-            promote(.window(window, request))
-            let sameWindow = lastFocus?.windowID == window
-            let previous = sameWindow ? lastFocus?.previousWindowID : lastFocus?.windowID
-            lastFocus = Observation(windowID: window, previousWindowID: previous,
-                                    confirmation: revision, wasObserved: true,
-                                    observedByAccessibility: observedByAccessibility,
-                                    switchedAt: sameWindow ? lastFocus?.switchedAt : nil)
-            return true
+        guard request == current else { return resolveLate(window, for: request) }
+        recent.removeAll { $0.windowID == nil && $0.anchor?.pid == request.pid }
+        promote(.window(window, request))
+        let prior = lastFocus
+        let repeated = prior?.windowID == window
+        lastFocus = Observation(windowID: window,
+                                previousWindowID: repeated ? prior?.previousWindowID : prior?.windowID,
+                                confirmation: revision, wasObserved: true,
+                                observedByAccessibility: observedByAccessibility,
+                                switchedAt: repeated ? prior?.switchedAt : nil)
+        return true
+    }
+
+    // Keep the first use of this activation as the insertion point. A newer
+    // occurrence wins even when the late answer retires a pending app entry.
+    private mutating func resolveLate(_ id: CGWindowID, for request: Request) -> Bool {
+        guard let slot = recent.firstIndex(where: { $0.anchor == request }) else { return false }
+        let alreadyNewer = recent[..<slot].contains { $0.windowID == id }
+        recent.removeAll { $0 == .app(request) || (!alreadyNewer && $0.windowID == id) }
+        if !alreadyNewer {
+            recent.insert(.window(id, request), at: slot)
+            trimHistory()
         }
-        // Keep the activation identity after its first answer, so an in-flight
-        // focus change can still land at that activation's latest window.
-        guard let anchor = recent.firstIndex(where: { use in
-            switch use {
-            case .app(let pending): return pending == request
-            case .window(_, let pending): return pending == request
-            }
-        }) else { return false }
-        // Never move a window behind a newer confirmed use. Otherwise insert
-        // it at the anchor and discard its older occurrence, retaining the
-        // previous window's place when this is an intra-app focus change.
-        recent.insert(.window(window, request), at: anchor)
-        var seen = Set<CGWindowID>()
-        recent = recent.filter { use in
-            switch use {
-            case .app(let pending): return pending != request
-            case .window(let id, _): return seen.insert(id).inserted
-            }
-        }
-        if recent.count > WindowUseOrder.limit { recent.removeLast() }
         revision = UUID()
         return true
     }
@@ -150,45 +146,45 @@ struct WindowFocusHistory {
     mutating func switched(to window: CGWindowID?, pid: pid_t, previous: CGWindowID?, focusPID: pid_t? = nil,
                            sourceRequest: Request? = nil,
                            now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        // Cross-app source windows belong in global history, outside the target app's focus pair.
-        let sameApp = focusPID != nil || current?.involves(pid) == true
-        // Invalidate an AX read already in flight before the explicit switch.
-        if let current { invalidate(current.pid, keepingActivation: previous == nil) }
+        let withinApp = focusPID != nil || current?.involves(pid) == true
+        if let old = current { invalidate(old.pid, keepingActivation: previous == nil) }
         invalidate(pid)
-        if let focusPID, focusPID != pid { invalidate(focusPID) }
-        let request = Request(pid: pid, focusPID: focusPID)
-        current = request
-        if let previous { promote(.window(previous, sourceRequest)) }
-        if let window {
-            promote(.window(window, request))
-            lastFocus = Observation(windowID: window, previousWindowID: sameApp && previous != window ? previous : nil,
-                                    confirmation: revision, wasObserved: false, observedByAccessibility: false,
-                                    switchedAt: now)
-        } else {
-            promote(.app(request))
-            lastFocus = nil
+        if let helper = focusPID, helper != pid { invalidate(helper) }
+
+        // Commit the handoff as one history edit. The source belongs in
+        // global recency even when it cannot form an in-app toggle pair.
+        let target = Request(pid: pid, focusPID: focusPID)
+        current = target
+        var handoff = [window.map { Use.window($0, target) } ?? .app(target)]
+        if let previous, previous != window { handoff.append(.window(previous, sourceRequest)) }
+        recent.removeAll { use in
+            guard let id = use.windowID else { return false }
+            return id == window || id == previous
+        }
+        recent.insert(contentsOf: handoff, at: 0)
+        trimHistory()
+        revision = UUID()
+        lastFocus = window.map { id in
+            let origin = withinApp && previous != id ? previous : nil
+            return Observation(windowID: id, previousWindowID: origin, confirmation: revision,
+                               wasObserved: false, observedByAccessibility: false, switchedAt: now)
         }
     }
 
     mutating func reconcile(windows: Set<CGWindowID>, revision capturedRevision: UUID) {
-        // A WindowServer query must not erase focus recorded while it ran.
-        guard revision == capturedRevision else { return }
-        recent.removeAll {
-            switch $0 {
-            case .window(let id, _): return !windows.contains(id)
-            // The running-app snapshot can predate a launch notification.
-            // Only an actual termination removes activation evidence.
-            case .app: return false
-            }
+        guard capturedRevision == revision else { return }
+        recent.removeAll { use in
+            guard let id = use.windowID else { return false }
+            return !windows.contains(id)
         }
     }
 
     /// Unlike omission from a scan, destruction also retires the last observation of this ID.
     mutating func destroyed(_ windowID: CGWindowID, wasRanked: Bool = false) {
         destroyedDuringFocusRead?.insert(windowID)
-        let position = index(of: windowID)
-        guard wasRanked || position != nil || lastFocus?.includes(windowID) == true else { return }
-        if let position { recent.remove(at: position) }
+        let oldCount = recent.count
+        recent.removeAll { $0.windowID == windowID }
+        guard wasRanked || oldCount != recent.count || lastFocus?.includes(windowID) == true else { return }
         revision = UUID()
         if lastFocus?.windowID == windowID {
             lastFocus = nil
@@ -196,13 +192,6 @@ struct WindowFocusHistory {
             lastFocus = Observation(windowID: focus.windowID, previousWindowID: nil,
                                     confirmation: revision, wasObserved: focus.wasObserved,
                                     observedByAccessibility: focus.observedByAccessibility, switchedAt: nil)
-        }
-    }
-
-    private func index(of windowID: CGWindowID) -> Int? {
-        recent.firstIndex { use in
-            if case .window(let id, _) = use { return id == windowID }
-            return false
         }
     }
 
@@ -215,43 +204,58 @@ struct WindowFocusHistory {
     /// Resolve an unresolved activation to that app's best available entry.
     /// This does not promote its other windows or replace confirmed focus.
     func order(_ entries: [WindowUseOrder.Entry], baseline: [Int]) -> [Int] {
-        var result: [Int] = []
-        var seen = Set<Int>()
-        for use in recent {
-            let index = baseline.first { index in
-                switch use {
-                case .window(let id, _): return entries[index].windowID == id
-                case .app(let request): return entries[index].pid == request.pid
-                }
-            }
-            if let index, seen.insert(index).inserted { result.append(index) }
+        // Resolve each activation against the original baseline, even when
+        // another use has already claimed its best entry.
+        var byApp: [pid_t: Int] = [:]
+        var byWindow: [CGWindowID: Int] = [:]
+        for index in baseline.reversed() {
+            let entry = entries[index]
+            byApp[entry.pid] = index
+            if let id = entry.windowID { byWindow[id] = index }
         }
-        result += baseline.filter { seen.insert($0).inserted }
-        return result
+        var available = Set(baseline)
+        var ordered: [Int] = []
+        for use in recent {
+            let match: Int?
+            switch use {
+            case .app(let request): match = byApp[request.pid]
+            case .window(let id, _): match = byWindow[id]
+            }
+            if let match, available.remove(match) != nil { ordered.append(match) }
+        }
+        for index in baseline where available.remove(index) != nil { ordered.append(index) }
+        return ordered
     }
 
     /// Superseded requests lose their anchors, but confirmed history remains.
     private mutating func invalidate(_ pid: pid_t, keepingActivation: Bool = false) {
-        recent = recent.compactMap { use in
-            switch use {
-            case .app(let request):
-                guard request.involves(pid) else { return use }
-                return keepingActivation ? .app(Request(pid: request.pid, focusPID: request.focusPID)) : nil
-            case .window(let id, let request):
-                return request?.involves(pid) == true ? .window(id) : use
+        for index in recent.indices {
+            guard let request = recent[index].anchor, request.involves(pid) else { continue }
+            if let id = recent[index].windowID {
+                recent[index] = .window(id)
+            } else if keepingActivation {
+                recent[index] = .app(Request(pid: request.pid, focusPID: request.focusPID))
             }
+        }
+        if !keepingActivation {
+            recent.removeAll { $0.windowID == nil && $0.anchor?.involves(pid) == true }
         }
     }
 
     private mutating func promote(_ use: Use) {
-        revision = UUID()
-        recent.removeAll { existing in
-            if case .window(let id, _) = use,
-               case .window(let existingID, _) = existing { return id == existingID }
-            return existing == use
+        if let id = use.windowID {
+            recent.removeAll { $0.windowID == id }
+        } else {
+            recent.removeAll { $0 == use }
         }
         recent.insert(use, at: 0)
-        if recent.count > WindowUseOrder.limit { recent.removeLast() }
+        trimHistory()
+        revision = UUID()
+    }
+
+    private mutating func trimHistory() {
+        let excess = recent.count - WindowUseOrder.limit
+        if excess > 0 { recent.removeLast(excess) }
     }
 }
 
@@ -287,14 +291,40 @@ enum WindowUseOrder {
                       windowHistory: [CGWindowID],
                       appHistory: [pid_t],
                       frontToBack: [CGWindowID]) -> [Int] {
-        let windowRank = rankMap(windowHistory)
-        let appRank = rankMap(appHistory)
-        let depthRank = rankMap(frontToBack)
-
-        return entries.indices.sorted { lhs, rhs in
-            key(entries[lhs], at: lhs, windowRank, appRank, depthRank)
-                < key(entries[rhs], at: rhs, windowRank, appRank, depthRank)
+        // Consume confirmed windows first. Only the remaining entries take
+        // part in depth and app ordering. All unknown apps share a depth list.
+        var positions: [CGWindowID: [Int]] = [:]
+        for (index, entry) in entries.enumerated() {
+            if let id = entry.windowID { positions[id, default: []].append(index) }
         }
+        var result: [Int] = []
+        result.reserveCapacity(entries.count)
+        for id in windowHistory {
+            if let matches = positions.removeValue(forKey: id) { result += matches }
+        }
+        var byApp: [pid_t: [Int]] = [:]
+        let ranked = Set(appHistory)
+        var other: [Int] = []
+        func enqueue(_ index: Int) {
+            let pid = entries[index].pid
+            if ranked.contains(pid) {
+                byApp[pid, default: []].append(index)
+            } else {
+                other.append(index)
+            }
+        }
+        for id in frontToBack {
+            if let matches = positions.removeValue(forKey: id) { matches.forEach(enqueue) }
+        }
+        for (index, entry) in entries.enumerated() {
+            if let id = entry.windowID, positions[id] == nil { continue }
+            enqueue(index)
+        }
+        for pid in appHistory {
+            if let matches = byApp.removeValue(forKey: pid) { result += matches }
+        }
+        result += other
+        return result
     }
 
     /// `entries` rearranged by `order`, for callers that just want the list.
@@ -306,42 +336,13 @@ enum WindowUseOrder {
             .map { entries[$0] }
     }
 
-    private static func key(_ entry: Entry,
-                            at index: Int,
-                            _ windowRank: [CGWindowID: Int],
-                            _ appRank: [pid_t: Int],
-                            _ depthRank: [CGWindowID: Int]) -> SortKey {
-        if let windowID = entry.windowID, let rank = windowRank[windowID] {
-            return SortKey(tier: 0, primary: rank, secondary: 0, original: index)
+    private static func prepend<ID: Equatable>(_ priority: [ID], to history: [ID], limit: Int) -> [ID] {
+        var ordered = Array(priority.prefix(limit))
+        for id in history {
+            if ordered.count == limit { break }
+            if !priority.contains(id) { ordered.append(id) }
         }
-        let depth = entry.windowID.flatMap { depthRank[$0] } ?? Int.max
-        return SortKey(tier: 1,
-                       primary: appRank[entry.pid] ?? Int.max,
-                       secondary: depth,
-                       original: index)
-    }
-
-    private struct SortKey: Comparable {
-        let tier: Int
-        let primary: Int
-        let secondary: Int
-        let original: Int
-
-        static func < (lhs: SortKey, rhs: SortKey) -> Bool {
-            if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
-            if lhs.primary != rhs.primary { return lhs.primary < rhs.primary }
-            if lhs.secondary != rhs.secondary { return lhs.secondary < rhs.secondary }
-            return lhs.original < rhs.original
-        }
-    }
-
-    private static func rankMap<T: Hashable>(_ list: [T]) -> [T: Int] {
-        var map: [T: Int] = [:]
-        map.reserveCapacity(list.count)
-        for (index, value) in list.enumerated() where map[value] == nil {
-            map[value] = index
-        }
-        return map
+        return ordered
     }
 
     /// Moves a window to the front of the history. `previous` becomes second,
@@ -351,14 +352,9 @@ enum WindowUseOrder {
                           previous: CGWindowID? = nil,
                           in history: [CGWindowID],
                           limit: Int = limit) -> [CGWindowID] {
-        var result = history
-        result.removeAll { $0 == windowID }
-        result.insert(windowID, at: 0)
-        if let previous, previous != windowID {
-            result.removeAll { $0 == previous }
-            result.insert(previous, at: 1)
-        }
-        return capped(result, limit: limit)
+        var priority = [windowID]
+        if let previous, previous != windowID { priority.append(previous) }
+        return prepend(priority, to: history, limit: limit)
     }
 
     /// The history after the switcher committed to `target`.
@@ -380,10 +376,7 @@ enum WindowUseOrder {
 
     /// Same move-to-front, for the list of applications.
     static func promoting(_ pid: pid_t, in history: [pid_t], limit: Int = limit) -> [pid_t] {
-        var result = history
-        result.removeAll { $0 == pid }
-        result.insert(pid, at: 0)
-        return capped(result, limit: limit)
+        prepend([pid], to: history, limit: limit)
     }
 
     /// Drops windows that no longer exist and files any window that was never
@@ -398,13 +391,7 @@ enum WindowUseOrder {
                            existing: Set<CGWindowID>,
                            frontToBack: [CGWindowID],
                            limit: Int = limit) -> [CGWindowID] {
-        var result = history.filter { existing.contains($0) }
-        var known = Set(result)
-        for windowID in frontToBack where existing.contains(windowID) && !known.contains(windowID) {
-            result.append(windowID)
-            known.insert(windowID)
-        }
-        return capped(result, limit: limit)
+        merge(history, with: frontToBack, live: existing, limit: limit)
     }
 
     /// Drops applications that are no longer running, and files the ones never
@@ -415,17 +402,18 @@ enum WindowUseOrder {
                            running: Set<pid_t>,
                            frontToBack: [pid_t] = [],
                            limit: Int = limit) -> [pid_t] {
-        var result = history.filter { running.contains($0) }
-        var known = Set(result)
-        for pid in frontToBack where running.contains(pid) && !known.contains(pid) {
-            result.append(pid)
-            known.insert(pid)
-        }
-        return capped(result, limit: limit)
+        merge(history, with: frontToBack, live: running, limit: limit)
     }
 
-    private static func capped<T>(_ list: [T], limit: Int) -> [T] {
-        guard list.count > limit else { return list }
-        return Array(list.prefix(limit))
+    private static func merge<ID: Hashable>(_ history: [ID], with discovered: [ID],
+                                            live: Set<ID>, limit: Int) -> [ID] {
+        var ordered = Array(history.lazy.filter(live.contains).prefix(limit))
+        guard ordered.count < limit else { return ordered }
+        var unseen = live.subtracting(ordered)
+        for id in discovered where unseen.remove(id) != nil {
+            ordered.append(id)
+            if ordered.count == limit { break }
+        }
+        return ordered
     }
 }

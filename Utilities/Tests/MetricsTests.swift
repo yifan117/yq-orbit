@@ -78,6 +78,7 @@ struct MetricsTests {
             ("window-layout", {
                 WindowLayoutFeatureTests.run(suite)
                 OrbitWindowsRefactorTests.run(suite)
+                OrbitLayoutRegressionTests.run(suite)
             }),
             ("media", { MediaFeatureTests.run(suite) }),
             ("media-layout", { MediaWorkspaceLayoutTests.run(suite) }),
@@ -283,6 +284,7 @@ struct MetricsTests {
                 DockPreviewScrollTests.run(suite)
                 DockAutohideHoldTests.run(suite)
                 DockPreviewFrameRestorationTests.run(suite)
+                OrbitDockRegressionTests.run(suite)
             }),
             ("spaces-order", { SpacesOrderTests.run(suite) }),
             ("switcher", {
@@ -295,6 +297,7 @@ struct MetricsTests {
                 AXHiddenSpaceLookupTests.run(suite)
                 SwitcherWindowCloseTests.run(suite)
                 WindowServerCaptureContract.run(suite)
+                OrbitSwitcherRegressionTests.run(suite)
             }),
             ("keep-awake", {
                 KeepAwakeCatalogContract.run(suite)

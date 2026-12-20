@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import ApplicationServices
 import Foundation
@@ -38,9 +39,16 @@ final class WindowEnumeratorAccessibilityPrefetch<Element> {
     let pid: pid_t
 
     private let lock = NSCondition()
-    private var storedAnswer: Query?
-    private var started = false
-    private var abandoned = false
+    private enum State {
+        case available
+        case reading
+        case completed(Query)
+        case relinquished
+    }
+
+    // A queued operation and a synchronous consumer compete for the same
+    // available read. The winner alone may initiate an AX request.
+    private var state = State.available
     private var readOperation: BlockOperation?
     private let read: () -> Query
 
@@ -51,78 +59,64 @@ final class WindowEnumeratorAccessibilityPrefetch<Element> {
 
     /// Asks the app on `queue`. The read runs at most once.
     func start(on queue: OperationQueue, beforeRead: @escaping () -> Bool = { true }) {
-        lock.lock()
-        guard !abandoned, readOperation == nil else {
-            lock.unlock()
-            return
-        }
-        let operation = BlockOperation()
-        operation.addExecutionBlock { [weak self, weak operation] in
-            guard let self, let operation, !operation.isCancelled else { return }
+        let task = BlockOperation()
+        task.addExecutionBlock { [weak self, weak task] in
+            guard let self, task?.isCancelled == false, self.claim() else { return }
+            let result = beforeRead() ? self.read() : Query(windows: nil, error: .cannotComplete)
             self.lock.lock()
-            // A read that was given up before it started never asks the app.
-            guard !self.abandoned else {
-                self.lock.unlock()
-                return
-            }
-            self.started = true
-            self.lock.unlock()
-            let answer = beforeRead() ? self.read() : Query(
-                windows: nil, error: .cannotComplete)
-            self.lock.lock()
-            self.storedAnswer = answer
+            self.state = .completed(result)
             self.lock.broadcast()
             self.lock.unlock()
         }
-        self.readOperation = operation
+        lock.lock()
+        guard case .available = state, readOperation == nil else {
+            lock.unlock()
+            return
+        }
+        readOperation = task
         lock.unlock()
-        queue.addOperation(operation)
+        queue.addOperation(task)
     }
 
-    /// The answer, waiting for the read when it is in flight.
-    ///
-    /// A read that has not started is given up: it never got a worker, and
-    /// the caller asks the app itself, exactly as it would have without the
-    /// early read. The read is cancelled with it, so the app is never asked
-    /// twice. A read that is in flight is waited for, because an
-    /// Accessibility call cannot be taken back.
+    private func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .available = state else { return false }
+        state = .reading
+        return true
+    }
+
     func answer() -> Query? {
-        lock.lock()
-        while true {
-            if let storedAnswer {
-                lock.unlock()
-                return storedAnswer
-            }
-            if abandoned {
-                lock.unlock()
-                return nil
-            }
-            guard started else {
-                // The read never got a worker. Give it up so the caller asks
-                // the app itself instead of waiting behind a full queue.
-                abandoned = true
-                readOperation?.cancel()
-                lock.unlock()
-                return nil
-            }
-            // The read is in flight: its answer is waited for.
-            lock.wait()
-        }
+        consume(waitForReader: true)
     }
 
-    /// Gives up a read that has not started yet.
-    ///
-    /// The walk that owns this read calls this when it gives the read up, so
-    /// a read that is still queued is taken out of the shared queue instead
-    /// of asking the app for an answer nobody waits for.
     func abandon() {
+        _ = consume(waitForReader: false)
+    }
+
+    private func consume(waitForReader: Bool) -> Query? {
         lock.lock()
-        if !started, storedAnswer == nil {
-            abandoned = true
-            readOperation?.cancel()
+        var cancelled: BlockOperation?
+        defer {
+            lock.unlock()
+            // Operation observers may re-enter the prefetch.
+            cancelled?.cancel()
         }
-        lock.broadcast()
-        lock.unlock()
+        while true {
+            switch state {
+            case .available:
+                state = .relinquished
+                cancelled = readOperation
+                return nil
+            case .reading:
+                guard waitForReader else { return nil }
+                lock.wait()
+            case .completed(let result):
+                return result
+            case .relinquished:
+                return nil
+            }
+        }
     }
 
     /// The read's handle, so the walk that owns this read can cancel it with

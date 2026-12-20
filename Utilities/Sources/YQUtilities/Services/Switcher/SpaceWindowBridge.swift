@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import ApplicationServices
@@ -137,10 +138,32 @@ enum SpaceWindowBridge {
         /// With separate Spaces, only the island's display controls visibility.
         /// A shared Space applies to every display even if its UUID is absent.
         func isFullscreen(on displayID: CGDirectDisplayID, separateSpaces: Bool) -> Bool {
-            let candidates = separateSpaces ? displays.filter { $0.displayID == displayID } : displays
-            return candidates.contains { display in
-                display.currentSpace.map { display.fullscreenSpaces.contains($0) } == true
+            displays.contains { entry in
+                guard !separateSpaces || entry.displayID == displayID,
+                      let current = entry.currentSpace else { return false }
+                return entry.fullscreenSpaces.contains(current)
             }
+        }
+
+        static func decode(_ rows: [[String: Any]], identifiers: [String: CGDirectDisplayID]) -> Topology? {
+            func spaceID(_ record: [String: Any]?) -> UInt64? {
+                (record?["id64"] as? NSNumber)?.uint64Value
+            }
+            let entries = rows.compactMap { row -> DisplayInfo? in
+                guard let records = row["Spaces"] as? [[String: Any]] else { return nil }
+                var order: [UInt64] = []
+                var full = Set<UInt64>()
+                for record in records {
+                    guard let id = spaceID(record) else { continue }
+                    order.append(id)
+                    if (record["type"] as? NSNumber)?.intValue == 4 { full.insert(id) }
+                }
+                guard !order.isEmpty else { return nil }
+                let uuid = row["Display Identifier"] as? String
+                return DisplayInfo(displayID: uuid.flatMap { identifiers[$0] }, spaces: order,
+                                   fullscreenSpaces: full, currentSpace: spaceID(row["Current Space"] as? [String: Any]))
+            }
+            return entries.isEmpty ? nil : Topology(displays: entries)
         }
 
         /// Displays in order.
@@ -184,26 +207,7 @@ enum SpaceWindowBridge {
               !displayDicts.isEmpty
         else { return nil }
 
-        var displays: [Topology.DisplayInfo] = []
-        for display in displayDicts {
-            let spaceDictionaries = display["Spaces"] as? [[String: Any]] ?? []
-            let row = spaceDictionaries
-                .compactMap { ($0["id64"] as? NSNumber)?.uint64Value }
-            guard !row.isEmpty else { continue }
-            let fullscreenSpaces = Set(spaceDictionaries.compactMap { space -> UInt64? in
-                guard (space["type"] as? NSNumber)?.intValue == 4 else { return nil }
-                return (space["id64"] as? NSNumber)?.uint64Value
-            })
-            let current = (display["Current Space"] as? [String: Any])?["id64"] as? NSNumber
-            let uuidStr = display["Display Identifier"] as? String
-            let displayID = uuidStr.flatMap { displayIDsByUUID[$0] }
-            displays.append(Topology.DisplayInfo(displayID: displayID,
-                                                 spaces: row,
-                                                 fullscreenSpaces: fullscreenSpaces,
-                                                 currentSpace: current?.uint64Value))
-        }
-        guard !displays.isEmpty else { return nil }
-        return Topology(displays: displays)
+        return Topology.decode(displayDicts, identifiers: displayIDsByUUID)
     }
 
     private typealias MoveWindowsToSpaceFunction =
@@ -485,92 +489,66 @@ enum SpaceWindowBridge {
                                   while isCurrent: @escaping () -> Bool,
                                   canFocus: @escaping (CGWindowID) -> Bool = { _ in true },
                                   completion: @escaping (Bool) -> Void) {
-        // The no-raise activation is optional. The focus-record handoff still
-        // needs the process and the event transport.
         guard isCurrent(), processForPID != nil, postEventRecord != nil,
-              !needsFocusPress || canFocus(windowID) else {
-            completion(false)
-            return
+              !needsFocusPress || canFocus(windowID) else { return completion(false) }
+
+        func inFront() -> Bool {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == ownerPID
         }
-        if let readDesktopFocus {
-            // Finder does not list the desktop in AXWindows. Only its original
-            // focus and the on-screen desktop can justify this handoff.
-            func inFront() -> Bool {
-                NSWorkspace.shared.frontmostApplication?.processIdentifier == ownerPID
-            }
-            guard let desktopID = focusedWindowID, desktopID != windowID,
-                  inFront(), canFocus(desktopID), canFocus(windowID),
-                  postFocusRecord(desktopID, ownerPID: ownerPID, gained: false) else {
-                completion(false)
-                return
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                guard inFront(), canFocus(desktopID) else {
-                    completion(false)
-                    return
-                }
-                readDesktopFocus { stillFocused, targetListed in
-                    guard stillFocused, inFront(), canFocus(desktopID) else {
-                        completion(false)
-                        return
-                    }
-                    let deliver = isCurrent() && targetListed && canFocus(windowID)
-                    let destination = deliver ? windowID : desktopID
-                    let sent = needsFocusPress
-                        ? makeKeyWithPress(destination, ownerPID: ownerPID, handoff: true) == .delivered
-                        : makeKeyWithoutRaise(destination, ownerPID: ownerPID)
-                    guard deliver, !sent, inFront(), canFocus(desktopID) else {
-                        completion(deliver && sent)
-                        return
-                    }
-                    // The attempt itself may have moved focus. Read it again.
-                    // A failed press or release must never trigger another down.
-                    readDesktopFocus { stillFocused, _ in
-                        if stillFocused, inFront(), canFocus(desktopID) {
-                            postFocusRecord(desktopID, ownerPID: ownerPID, gained: true)
-                        }
-                        completion(false)
-                    }
-                }
-            }
-            return
-        }
-        guard let focusedWindowID else {
+        func deliver(_ id: CGWindowID, handoff: Bool) -> Bool {
             if needsFocusPress {
-                completion(makeKeyWithPress(windowID, ownerPID: ownerPID, handoff: false) == .delivered)
-            } else {
-                completion(makeKeyWithoutRaise(windowID, ownerPID: ownerPID))
+                return makeKeyWithPress(id, ownerPID: ownerPID, handoff: handoff) == .delivered
             }
-            return
+            return makeKeyWithoutRaise(id, ownerPID: ownerPID)
         }
-        guard postFocusRecord(focusedWindowID, ownerPID: ownerPID, gained: false) else {
-            completion(false)
-            return
+        guard let previous = focusedWindowID else {
+            guard readDesktopFocus == nil else { return completion(false) }
+            return completion(deliver(windowID, handoff: false))
         }
-        if needsFocusPress {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                finishFocusHandoff(windowID, ownerPID: ownerPID, replacing: focusedWindowID,
-                                   while: isCurrent, canFocus: canFocus, completion: completion)
+
+        // Finder omits the desktop from AXWindows. Its own read must confirm
+        // focus before each delivery or recovery, including after a failed press.
+        func finishDesktop(_ read: @escaping (@escaping (Bool, Bool) -> Void) -> Void) {
+            guard inFront(), canFocus(previous) else { return completion(false) }
+            read { focused, listed in
+                guard focused, inFront(), canFocus(previous) else { return completion(false) }
+                guard isCurrent(), listed, canFocus(windowID) else {
+                    _ = deliver(previous, handoff: true)
+                    return completion(false)
+                }
+                if deliver(windowID, handoff: true) { return completion(true) }
+                guard inFront(), canFocus(previous) else { return completion(false) }
+                read { retained, _ in
+                    if retained, inFront(), canFocus(previous) {
+                        postFocusRecord(previous, ownerPID: ownerPID, gained: true)
+                    }
+                    completion(false)
+                }
             }
-            return
         }
-        let restoreFocus = {
-            if FocusFollowsMouseSupport.shouldRestoreFocus(
-                to: focusedWindowID,
-                reportedFocusedWindowID: WindowActivator.focusedWindowID(for: ownerPID),
-                appIsFrontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier == ownerPID) {
-                postFocusRecord(focusedWindowID, ownerPID: ownerPID, gained: true)
-            }
+
+        if readDesktopFocus != nil {
+            guard previous != windowID, inFront(), canFocus(previous), canFocus(windowID)
+            else { return completion(false) }
         }
+        guard postFocusRecord(previous, ownerPID: ownerPID, gained: false) else { return completion(false) }
+
+        // All handoffs have one loss record followed by the same settling delay.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-            guard isCurrent() else {
-                restoreFocus()
-                completion(false)
-                return
+            if let readDesktopFocus {
+                finishDesktop(readDesktopFocus)
+            } else if needsFocusPress {
+                finishFocusHandoff(windowID, ownerPID: ownerPID, replacing: previous,
+                                   while: isCurrent, canFocus: canFocus, completion: completion)
+            } else {
+                let sent = isCurrent() && makeKeyWithoutRaise(windowID, ownerPID: ownerPID)
+                if !sent, FocusFollowsMouseSupport.shouldRestoreFocus(
+                    to: previous, reportedFocusedWindowID: WindowActivator.focusedWindowID(for: ownerPID),
+                    appIsFrontmost: inFront()) {
+                    postFocusRecord(previous, ownerPID: ownerPID, gained: true)
+                }
+                completion(sent)
             }
-            let succeeded = makeKeyWithoutRaise(windowID, ownerPID: ownerPID)
-            if !succeeded { restoreFocus() }
-            completion(succeeded)
         }
     }
 

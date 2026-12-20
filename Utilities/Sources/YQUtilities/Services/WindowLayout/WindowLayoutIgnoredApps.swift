@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Combine
 import Foundation
@@ -15,27 +16,30 @@ final class WindowLayoutIgnoredApps: ObservableObject {
     }
 
     func reload() {
-        let defaults = UserDefaults.standard
-        let raw = defaults.stringArray(forKey: DefaultsKey.windowLayoutIgnoredApps) ?? []
-        let sanitized = Defaults.sanitizedBundleIdentifierList(raw)
-        if raw != sanitized {
-            defaults.set(sanitized, forKey: DefaultsKey.windowLayoutIgnoredApps)
-        }
-        apps = sanitized
+        let raw = UserDefaults.standard.stringArray(forKey: DefaultsKey.windowLayoutIgnoredApps) ?? []
+        let canonical = Defaults.sanitizedBundleIdentifierList(raw)
+        if canonical != raw { store(canonical) }
+        apps = canonical
     }
 
     func add(_ bundleID: String) {
-        let updated = Defaults.sanitizedBundleIdentifierList(apps + [bundleID])
-        guard updated != apps else { return }
-        UserDefaults.standard.set(updated, forKey: DefaultsKey.windowLayoutIgnoredApps)
-        apps = updated
+        let candidate = Defaults.sanitizedBundleIdentifierList([bundleID])
+        guard let id = candidate.first, !apps.contains(id) else { return }
+        let next = apps + [id]
+        store(next)
+        apps = next
     }
 
     func remove(_ bundleID: String) {
-        guard apps.contains(bundleID) else { return }
-        UserDefaults.standard.set(apps.filter { $0 != bundleID },
-                                  forKey: DefaultsKey.windowLayoutIgnoredApps)
+        guard let index = apps.firstIndex(of: bundleID) else { return }
+        var next = apps
+        next.remove(at: index)
+        store(next)
         reload()
+    }
+
+    private func store(_ identifiers: [String]) {
+        UserDefaults.standard.set(identifiers, forKey: DefaultsKey.windowLayoutIgnoredApps)
     }
 
     func contains(bundleID: String?, executablePath: @autoclosure () -> String?) -> Bool {

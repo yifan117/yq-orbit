@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Separate payload decoding and subscription state.
 
 import AppKit
 
@@ -16,13 +17,10 @@ struct SwitcherWindowWatch {
     private var accepted: Set<CGWindowID>?
 
     mutating func update(to ids: Set<CGWindowID>, request: (Set<CGWindowID>) -> Bool) -> Bool {
-        if accepted == ids { return true }
-        guard request(ids) else {
-            accepted = nil
-            return false
-        }
-        accepted = ids
-        return true
+        if ids == accepted { return true }
+        let success = request(ids)
+        accepted = success ? ids : nil
+        return success
     }
 }
 
@@ -59,7 +57,7 @@ final class SwitcherWindowEvents {
         case activeSpaceChanged = 1401
     }
     private var handler: ((Event) -> Void)?
-    private var registered = Set<Notification>()
+    private var unregistered = Notification.allCases
     private let lifetime = SwitcherNotificationLifetime()
     private var watchState = SwitcherWindowWatch()
 
@@ -83,26 +81,30 @@ final class SwitcherWindowEvents {
         return unsafeBitCast(address, to: RequestWindowNotifications.self)
     }()
 
-    // WindowServer calls off-main; copy the window ID before its payload expires.
-    private static let notificationCallback: NotificationCallback = { event, data, length, _, _ in
-        let owner = SwitcherWindowEvents.shared
-        guard let generation = owner.lifetime.current, let notification = Notification(rawValue: event) else { return }
-        var windowID: CGWindowID = 0
-        if let data, length >= MemoryLayout<CGWindowID>.size {
-            memcpy(&windowID, data, MemoryLayout<CGWindowID>.size)
+    // Read only the scalar we need while WindowServer owns the buffer.
+    static func decode(_ code: UInt32, data: UnsafeRawPointer?, length: Int) -> Event? {
+        guard let kind = Notification(rawValue: code) else { return nil }
+        func number() -> CGWindowID {
+            guard let data, length >= MemoryLayout<CGWindowID>.size else { return 0 }
+            return data.loadUnaligned(as: CGWindowID.self)
         }
-        let decoded: Event
-        switch notification {
-        case .windowDestroyed: decoded = .destroyed(windowID)
-        case .windowFocused: decoded = .focused(windowID)
-        case .windowAddedToSpace, .windowRemovedFromSpace: decoded = .membershipChanged
-        case .spaceCurrentChanged, .activeSpaceChanged: decoded = .spacesChanged
+        switch kind {
+        case .windowAddedToSpace, .windowRemovedFromSpace: return .membershipChanged
+        case .spaceCurrentChanged, .activeSpaceChanged: return .spacesChanged
+        case .windowFocused: return .focused(number())
+        case .windowDestroyed: return .destroyed(number())
         case .windowCreated, .windowMoved, .windowResized, .windowOrderedIn, .windowOrderedOut:
-            decoded = .changed(windowID)
+            return .changed(number())
         }
+    }
+
+    private static let notificationCallback: NotificationCallback = { code, data, length, _, _ in
+        let owner = SwitcherWindowEvents.shared
+        guard let generation = owner.lifetime.current,
+              let event = SwitcherWindowEvents.decode(code, data: data, length: length) else { return }
         DispatchQueue.main.async {
             guard owner.lifetime.current == generation else { return }
-            owner.handler?(decoded)
+            owner.handler?(event)
         }
     }
 
@@ -114,12 +116,12 @@ final class SwitcherWindowEvents {
         self.handler = handler
         lifetime.start()
         guard connection != 0, let registerNotification, requestWindowNotifications != nil else { return false }
-        for notification in Notification.allCases where !registered.contains(notification) {
-            if registerNotification(connection, Self.notificationCallback, notification.rawValue, nil) == .success {
-                registered.insert(notification)
-            }
+        // Successful registrations survive stop/start. Retry failures in
+        // declaration order without installing a callback twice.
+        unregistered = unregistered.filter { kind in
+            registerNotification(connection, Self.notificationCallback, kind.rawValue, nil) != .success
         }
-        return registered.count == Notification.allCases.count
+        return unregistered.isEmpty
     }
 
     @discardableResult

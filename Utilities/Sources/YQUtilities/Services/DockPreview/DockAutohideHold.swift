@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Separate persistent Dock recovery from live hold ownership.
 
 import Darwin
 import Foundation
@@ -25,29 +26,38 @@ final class DockAutohideHold {
         end()
     }
 
+    /// Keep the crash marker independent of in-process ownership. A failed
+    /// release leaves work for the next end() or application launch.
+    private var needsRestore: Bool {
+        get { defaults.bool(forKey: DefaultsKey.dockPreviewRestoreAutohide) }
+        set {
+            let key = DefaultsKey.dockPreviewRestoreAutohide
+            if newValue {
+                defaults.set(true, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+            defaults.synchronize()
+        }
+    }
+
     @discardableResult
     func begin() -> Bool {
-        if isHolding { return true }
-        guard !defaults.bool(forKey: DefaultsKey.dockPreviewRestoreAutohide),
-              readAutohide() == true else { return false }
-        // Persist the restoration before touching the system preference.
-        defaults.set(true, forKey: DefaultsKey.dockPreviewRestoreAutohide)
-        defaults.synchronize()
-        guard writeAutohide(false) else {
-            end()
-            return false
-        }
-        isHolding = true
-        return true
+        guard !isHolding else { return true }
+        guard !needsRestore, readAutohide() == true else { return false }
+        needsRestore = true
+        // A rejected write may still have changed the Dock. Roll it back
+        // using the same recovery path as an interrupted session.
+        isHolding = writeAutohide(false)
+        if !isHolding { end() }
+        return isHolding
     }
 
     func end() {
         isHolding = false
-        guard defaults.bool(forKey: DefaultsKey.dockPreviewRestoreAutohide) else { return }
-        // Keep the recovery marker if the API disappears or restoration fails.
-        guard writeAutohide(true) else { return }
-        defaults.removeObject(forKey: DefaultsKey.dockPreviewRestoreAutohide)
-        defaults.synchronize()
+        if needsRestore && writeAutohide(true) {
+            needsRestore = false
+        }
     }
 }
 
