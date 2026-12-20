@@ -2181,30 +2181,30 @@ final class ShelfService: ObservableObject {
     }
 
     private func canMergeInternalDrag(into targetID: UUID) -> Bool {
-        guard !activeInternalDragIDs.isEmpty,
-              !activeInternalDragIDs.contains(targetID),
-              let target = item(withID: targetID)
-        else { return false }
-        let active = Set(activeInternalDragIDs)
-        guard allIDs(in: target.batchItems).isDisjoint(with: active) else { return false }
-        return !items(withIDs: active, in: items).isEmpty
+        internalDragSources(for: targetID) != nil
+    }
+
+    /// Resolve again at drop time. Items may have disappeared since the hover.
+    private func internalDragSources(for targetID: UUID) -> (ids: Set<UUID>, rows: [Item])? {
+        let ids = Set(activeInternalDragIDs)
+        guard !ids.isEmpty, !ids.contains(targetID), let target = item(withID: targetID),
+              !Item.Walk(target.batchItems).contains(where: { ids.contains($0.id) }) else { return nil }
+        let sources = items(withIDs: ids, in: items)
+        return sources.isEmpty ? nil : (ids, sources)
     }
 
     private func mergeInternalDrag(into targetID: UUID) -> Bool {
-        guard canMergeInternalDrag(into: targetID) else { return false }
-        let sourceIDs = Set(activeInternalDragIDs)
-        let additions = dragItems(for: items(withIDs: sourceIDs, in: items))
-        guard !additions.isEmpty else { return false }
+        guard let sources = internalDragSources(for: targetID) else { return false }
+        let leaves = dragItems(for: sources.rows)
+        guard !leaves.isEmpty else { return false }
 
-        var moved: [Item] = []
-        removeItems(sourceIDs, from: &items, removed: &moved)
-        guard merge(additions, into: targetID) else { return false }
+        // Detach before checking capacity so a full shelf can still regroup.
+        var detached: [Item] = []
+        removeItems(sources.ids, from: &items, removed: &detached)
+        guard merge(leaves, into: targetID) else { return false }
+
         internalDragWasMerged = true
-        // Bypasses the public removeItem/removeItems wrappers (it's
-        // reparenting, not a user-facing removal), so it doesn't get the
-        // tooltip-hide those centralize. A drag always starts with
-        // mouseDown on the source tile, which already hides any showing
-        // tooltip, so this is defense in depth rather than a live gap.
+        // Reparenting bypasses the public removal path that dismisses the tooltip.
         ShelfTooltipPopover.shared.hide()
         return true
     }
@@ -2772,35 +2772,38 @@ final class ShelfService: ObservableObject {
                 timer.invalidate()
                 return
             }
-            self.updatePointerInsidePanel()
-            guard !self.shouldHoldOpen else {
-                timer.invalidate()
-                self.autoHideFadeTimer = nil
-                self.autoHideFadeStart = nil
-                panel.alphaValue = 1
-                self.scheduleAutoHideIfIdle()
-                return
-            }
-            let elapsed = Date().timeIntervalSince(self.autoHideFadeStart ?? Date())
-            let progress = min(1, elapsed / self.autoHideFadeDuration)
-            panel.alphaValue = 1 - CGFloat(progress)
-            guard progress >= 1 else { return }
-            timer.invalidate()
-            self.autoHideFadeTimer = nil
-            self.autoHideFadeStart = nil
-            panel.orderOut(nil)
-            ShelfTooltipPopover.shared.hide()
-            panel.alphaValue = 1
-            self.pointerInsidePanel = false
-            self.dropTargeted = false
-            self.interactionDepth = 0
-            self.edgePeekEndWork?.cancel()
-            self.edgePeekEndWork = nil
-            self.edgePeekMatch = nil
-            // The classic panel leaving is the docked shelf's cue to return.
-            self.scheduleDockedSync()
+            self.advanceAutoHideFade(on: panel, timer: timer)
         }
         autoHideFadeTimer?.tolerance = 0.02
+    }
+
+    private func advanceAutoHideFade(on panel: NSPanel, timer: Timer) {
+        updatePointerInsidePanel()
+        if shouldHoldOpen {
+            cancelAutoHideFade()
+            scheduleAutoHideIfIdle()
+            return
+        }
+
+        let elapsed = Date().timeIntervalSince(autoHideFadeStart ?? Date())
+        let progress = min(1, elapsed / autoHideFadeDuration)
+        panel.alphaValue = 1 - CGFloat(progress)
+        guard progress >= 1 else { return }
+
+        // Order out at zero opacity before resetting the panel for its next appearance.
+        timer.invalidate()
+        autoHideFadeTimer = nil
+        autoHideFadeStart = nil
+        panel.orderOut(nil)
+        ShelfTooltipPopover.shared.hide()
+        panel.alphaValue = 1
+        pointerInsidePanel = false
+        dropTargeted = false
+        interactionDepth = 0
+        edgePeekEndWork?.cancel()
+        edgePeekEndWork = nil
+        edgePeekMatch = nil
+        scheduleDockedSync()
     }
 
     /// Re-fits the panel to its content (anchored at the top-left) after items

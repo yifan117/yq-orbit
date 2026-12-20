@@ -580,22 +580,20 @@ final class FinderCutPaste: ObservableObject {
 
     private func finishPaste(generation: Int, moved: Int, failed: Int, stillCut: [URL]) {
         guard generation == operationGeneration else { return }
-        // Invalidate the generation so a progress publish still in flight from
-        // a just-cancelled poller can't revive the moving state after this.
+        // Retire progress callbacks before publishing any completed state.
         operationGeneration += 1
         moveInProgress = false
         moveProgress = nil
-        marked = stillCut.isEmpty ? [] : marked.filter { stillCut.contains($0.url) }
-        if marked.isEmpty {
-            markedChangeCount = 0
-        }
-        guard moved > 0 || failed > 0 else {
-            refreshPanel()
-            return
-        }
-        lastResult = MoveResult(moved: moved, failed: failed)
+
+        // Keep original order, identities and icons even if retries arrived out of order.
+        let retryURLs = Set(stillCut)
+        marked = retryURLs.isEmpty ? [] : marked.filter { retryURLs.contains($0.url) }
+        if marked.isEmpty { markedChangeCount = 0 }
+
+        let hasResult = moved > 0 || failed > 0
+        if hasResult { lastResult = MoveResult(moved: moved, failed: failed) }
         refreshPanel()
-        scheduleResultDismiss()
+        if hasResult { scheduleResultDismiss() }
     }
 
     private enum MoveOutcome {

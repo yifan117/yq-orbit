@@ -1706,48 +1706,51 @@ final class ClipboardHistoryService: ObservableObject {
     /// on, over the Dock. The list keeps its chosen location when that
     /// display is still usable.
     private func position(_ panel: NSPanel) {
+        func savedListFrame() -> NSRect? {
+            let defaults = UserDefaults.standard
+            let x = DefaultsKey.clipboardHistoryWindowX
+            let y = DefaultsKey.clipboardHistoryWindowY
+            guard defaults.object(forKey: x) != nil, defaults.object(forKey: y) != nil else { return nil }
+            let origin = NSPoint(x: defaults.double(forKey: x), y: defaults.double(forKey: y))
+            return ClipboardHistoryWindowPlacement.restoredFrame(
+                origin: origin, visibleFrames: NSScreen.screens.map(\.visibleFrame),
+                size: preferredPanelSize(visibleFrame:))
+        }
+
+        func initialListFrame(on screen: NSRect) -> NSRect {
+            let size = preferredPanelSize(visibleFrame: screen)
+            let centerX = screen.midX - size.width / 2
+            let centerY = screen.midY - size.height / 2
+            let rightLimit = screen.maxX - size.width - 16
+            let topLimit = screen.maxY - size.height - 54
+            let origin = NSPoint(x: max(screen.minX + 16, min(centerX, rightLimit)),
+                                 y: max(screen.minY + 16, min(topLimit, centerY)))
+            return NSRect(origin: origin, size: size)
+        }
+
         adjustingPanelFrame = true
         defer { adjustingPanelFrame = false }
         panel.level = ClipboardShelfPanel.historyLevel
-        let screen = NSScreen.pointerVisibleFrame
+        let visible = NSScreen.pointerVisibleFrame
+        let frame: NSRect
         switch quickLayout {
         case .cards:
             panel.styleMask.remove(.resizable)
-            // The shelf draws its own rounded glass or material; the window
-            // behind it stays clear so the desktop shows through the glass.
             panel.isOpaque = false
             panel.backgroundColor = .clear
-            let full = NSScreen.pointerFrame
-            panel.setFrame(NSRect(x: full.minX + 8, y: full.minY + 8,
-                                  width: full.width - 16,
-                                  height: min(ClipboardHistoryWindowSizing.shelfHeight, screen.height - 16)),
-                           display: true,
-                           animate: false)
+            // Span the full display over the Dock, but cap height by usable space.
+            let display = NSScreen.pointerFrame
+            let inset: CGFloat = 8
+            frame = NSRect(x: display.minX + inset, y: display.minY + inset,
+                           width: display.width - 2 * inset,
+                           height: min(ClipboardHistoryWindowSizing.shelfHeight, visible.height - 2 * inset))
         case .list:
             panel.isOpaque = true
             panel.backgroundColor = .windowBackgroundColor
             panel.styleMask.insert(.resizable)
-            let defaults = UserDefaults.standard
-            if defaults.object(forKey: DefaultsKey.clipboardHistoryWindowX) != nil,
-               defaults.object(forKey: DefaultsKey.clipboardHistoryWindowY) != nil,
-               let restored = ClipboardHistoryWindowPlacement.restoredFrame(
-                   origin: NSPoint(x: defaults.double(forKey: DefaultsKey.clipboardHistoryWindowX),
-                                   y: defaults.double(forKey: DefaultsKey.clipboardHistoryWindowY)),
-                   visibleFrames: NSScreen.screens.map(\.visibleFrame),
-                   size: preferredPanelSize(visibleFrame:)) {
-                panel.setFrame(restored, display: true, animate: false)
-                return
-            }
-            let size = preferredPanelSize(visibleFrame: screen)
-            let x = screen.midX - size.width / 2
-            let y = min(screen.maxY - size.height - 54, screen.midY - size.height / 2)
-            panel.setFrame(NSRect(x: max(screen.minX + 16, min(x, screen.maxX - size.width - 16)),
-                                  y: max(screen.minY + 16, y),
-                                  width: size.width,
-                                  height: size.height),
-                           display: true,
-                           animate: false)
+            frame = savedListFrame() ?? initialListFrame(on: visible)
         }
+        panel.setFrame(frame, display: true, animate: false)
     }
 
     private func resize(_ panel: NSPanel, to contentSize: NSSize,
