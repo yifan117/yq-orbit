@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import Carbon.HIToolbox
@@ -50,13 +51,18 @@ extension CommandBarExtras {
     /// one the Apple menu uses, and it asks the person to confirm on its own
     /// screen as well.
     static func run(_ action: PowerAction) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            guard let script = action.appleScript else {
-                _ = Shell.run("/usr/bin/pmset", ["sleepnow"])
-                return
+        perform {
+            if let command = action.appleScript {
+                return AppleScriptRunner.runDetailed(command).ok
             }
-            let result = AppleScriptRunner.runDetailed(script)
-            if !result.ok {
+            _ = Shell.run("/usr/bin/pmset", ["sleepnow"])
+            return true
+        }
+    }
+
+    private static func perform(_ action: @escaping () throws -> Bool) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            if (try? action()) != true {
                 DispatchQueue.main.async { NSSound.beep() }
             }
         }
@@ -80,16 +86,10 @@ extension CommandBarExtras {
     /// above pays for and the heavier half of it, so it never runs on the
     /// keystroke that ran the row; a failure reports itself with a beep.
     static func setWiFiPower(_ on: Bool) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            guard let interface = CWWiFiClient.shared().interface() else {
-                DispatchQueue.main.async { NSSound.beep() }
-                return
-            }
-            do {
-                try interface.setPower(on)
-            } catch {
-                DispatchQueue.main.async { NSSound.beep() }
-            }
+        perform {
+            guard let radio = CWWiFiClient.shared().interface() else { return false }
+            try radio.setPower(on)
+            return true
         }
     }
 

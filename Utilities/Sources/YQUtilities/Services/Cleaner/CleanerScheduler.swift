@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Separate timer planning from unattended review.
 
 import AppKit
 import Combine
@@ -17,15 +18,14 @@ final class CleanerScheduler: ObservableObject {
     @Published private(set) var nextFire: Date?
 
     private var timer: Timer?
-    private var wakeObserver: NSObjectProtocol?
-    private var clockObservers: [NSObjectProtocol] = []
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var runObserver: (token: UUID, subscription: AnyCancellable)?
     var isRunning: Bool { runObserver != nil }
 
     private init() {}
 
     private var isEnabled: Bool {
-        AppFeature.cleaner.isAvailable && settings.frequency != .off
+        AppFeature.cleaner.isAvailable && settings != nil
     }
 
     func syncWithPreferences() {
@@ -33,19 +33,15 @@ final class CleanerScheduler: ObservableObject {
             stop()
             return
         }
-        installWakeObserver()
+        observeClockChanges()
         scheduleNext()
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-        }
-        wakeObserver = nil
-        for observer in clockObservers { NotificationCenter.default.removeObserver(observer) }
-        clockObservers = []
+        for (center, observer) in observers { center.removeObserver(observer) }
+        observers.removeAll()
         if let token = runObserver?.token {
             runObserver = nil
             // A stop can arrive inside a @Published change, before its new
@@ -57,61 +53,41 @@ final class CleanerScheduler: ObservableObject {
         if nextFire != nil { nextFire = nil }
     }
 
-    private func installWakeObserver() {
-        guard wakeObserver == nil else { return }
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil, queue: .main) { [weak self] _ in
-            // A fire date that passed during sleep never triggers its timer;
-            // recomputing catches the miss within a couple of minutes.
-            self?.scheduleNext()
-        }
-        // The chosen time means the user's wall clock: when the time zone
-        // or the system clock changes, the armed fire date is stale and the
-        // schedule recomputes against the new local time.
-        clockObservers = [NSNotification.Name.NSSystemTimeZoneDidChange,
-                          NSNotification.Name.NSSystemClockDidChange].map { name in
-            NotificationCenter.default.addObserver(forName: name, object: nil,
-                                                   queue: .main) { [weak self] _ in
+    private func observeClockChanges() {
+        guard observers.isEmpty else { return }
+        let changes: [(NotificationCenter, Notification.Name)] = [
+            (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification),
+            (.default, .NSSystemTimeZoneDidChange),
+            (.default, .NSSystemClockDidChange)
+        ]
+        observers = changes.map { center, name in
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 self?.scheduleNext()
             }
+            return (center, token)
         }
     }
 
-    private var settings: (frequency: CleanerSchedule.Frequency, hour: Int, minute: Int, weekday: Int) {
+    private var settings: CleanerSchedule.Rule? {
         let defaults = UserDefaults.standard
-        return (CleanerSchedule.Frequency.sanitized(
-                    defaults.string(forKey: DefaultsKey.cleanerScheduleFrequency) ?? "off"),
-                defaults.integer(forKey: DefaultsKey.cleanerScheduleHour),
-                defaults.integer(forKey: DefaultsKey.cleanerScheduleMinute),
-                defaults.integer(forKey: DefaultsKey.cleanerScheduleWeekday))
+        let frequency = defaults.string(forKey: DefaultsKey.cleanerScheduleFrequency) ?? "off"
+        return CleanerSchedule.Rule(.sanitized(frequency),
+                                    hour: defaults.integer(forKey: DefaultsKey.cleanerScheduleHour),
+                                    minute: defaults.integer(forKey: DefaultsKey.cleanerScheduleMinute),
+                                    weekday: defaults.integer(forKey: DefaultsKey.cleanerScheduleWeekday))
     }
 
     private func scheduleNext() {
-        let current = settings
-        guard current.frequency != .off else { return }
-
-        let defaults = UserDefaults.standard
-        let lastRunStamp = defaults.double(forKey: DefaultsKey.cleanerLastAutoRun)
-        let lastRun = lastRunStamp > 0 ? Date(timeIntervalSince1970: lastRunStamp) : nil
-
-        let fireDate: Date
-        if CleanerSchedule.missedRun(now: Date(), lastRun: lastRun,
-                                     frequency: current.frequency,
-                                     hour: current.hour, minute: current.minute,
-                                     weekday: current.weekday) {
-            // Missed while the Mac was off: run soon, not the instant the
-            // app comes up, so launch stays snappy.
-            fireDate = Date().addingTimeInterval(120)
-        } else if let next = CleanerSchedule.nextFireDate(after: Date(),
-                                                          frequency: current.frequency,
-                                                          hour: current.hour, minute: current.minute,
-                                                          weekday: current.weekday) {
-            fireDate = next
-        } else {
-            return
+        guard let rule = settings else { return }
+        let stamp = UserDefaults.standard.double(forKey: DefaultsKey.cleanerLastAutoRun)
+        let last = stamp > 0 ? Date(timeIntervalSince1970: stamp) : nil
+        let now = Date()
+        let calendar = Calendar.current
+        if rule.overdue(since: last, at: now, in: calendar) {
+            schedule(at: now.addingTimeInterval(120))
+        } else if let date = rule.next(after: now, in: calendar) {
+            schedule(at: date)
         }
-        schedule(at: fireDate)
     }
 
     private func schedule(at fireDate: Date) {
@@ -140,46 +116,41 @@ final class CleanerScheduler: ObservableObject {
             return
         }
 
-        // dropFirst: a published property replays its CURRENT value (.idle)
-        // to every new subscriber, and that echo must not be read as "the
-        // user interrupted the pass" before the pass even started.
         let token = UUID()
-        let subscription = cleaner.$phase
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] phase in
-                guard let self, self.runObserver?.token == token else { return }
-                switch phase {
-                case .results:
-                    // A viewer may have taken over while these results waited
-                    // on the main queue. Leave their review and choices intact.
-                    guard self.isEnabled else { self.stop(); return }
-                    guard cleaner.scanToken == token, cleaner.phase == .results,
-                          !cleaner.presentations.hasViewers,
-                          cleaner.items.allSatisfy({ $0.include == $0.recommended }) else {
-                        self.runObserver = nil
-                        self.schedule(at: Date().addingTimeInterval(600))
-                        return
-                    }
-                    // The scan pre checks exactly the safe groups; an
-                    // automatic run takes that selection as is.
-                    if cleaner.selectedCount > 0 {
-                        cleaner.cleanSelected(escalate: false)
-                    } else {
-                        self.finishRun(freed: 0, failed: 0)
-                    }
-                case let .done(freed, failed) where cleaner.scanToken == token:
-                    self.finishRun(freed: freed, failed: failed)
-                case .idle, .done:
-                    // The user (or a reset) interrupted the automatic pass.
-                    self.runObserver = nil
-                    self.scheduleNext()
-                default:
-                    break
-                }
-            }
+        // Ignore the initial idle value. Install ownership before starting the scan.
+        let subscription = cleaner.$phase.dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] phase in self?.receive(phase, token: token) }
         runObserver = (token, subscription)
         cleaner.scan(attended: false, token: token)
+    }
+
+    private func receive(_ phase: JunkCleaner.Phase, token: UUID) {
+        guard runObserver?.token == token else { return }
+        let cleaner = JunkCleaner.shared
+        switch phase {
+        case .results:
+            guard isEnabled else { stop(); return }
+            // Main queue delivery can lag a manual edit or a replacement scan.
+            let ownsResults = cleaner.scanToken == token && cleaner.phase == .results
+            guard ownsResults, !cleaner.presentations.hasViewers,
+                  cleaner.items.allSatisfy({ $0.recommended == $0.include }) else {
+                runObserver = nil
+                schedule(at: Date().addingTimeInterval(600))
+                return
+            }
+            if cleaner.selectedCount == 0 {
+                finishRun(freed: 0, failed: 0)
+            } else {
+                cleaner.cleanSelected(escalate: false)
+            }
+        case let .done(freed, failed) where token == cleaner.scanToken:
+            finishRun(freed: freed, failed: failed)
+        case .idle, .done:
+            runObserver = nil
+            scheduleNext()
+        case .scanning, .cleaning:
+            break
+        }
     }
 
     private func finishRun(freed: Int64, failed: Int) {

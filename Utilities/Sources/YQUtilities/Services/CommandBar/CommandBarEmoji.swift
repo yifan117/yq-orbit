@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 import SwiftUI
@@ -112,42 +113,32 @@ enum CommandBarEmoji {
     /// sorted by name. Resolved once, so searching the larger set does not
     /// repeat Unicode-name work on each keystroke.
     static let emoji: [Emoji] = {
-        var seen: Set<String> = []
-        func makeEmoji(_ character: String, aliasCharacter: String? = nil) -> Emoji? {
-            let canonical = canonicalCharacter(character)
-            guard seen.insert(canonical).inserted else { return nil }
-            guard let name = unicodeName(of: character) else { return nil }
-            return Emoji(character: character,
-                         identity: aliasCharacter ?? character,
-                         name: name,
-                         keywords: aliases[aliasCharacter ?? character] ?? "")
+        var identities = Set<String>()
+        var catalogue: [Emoji] = []
+        func include(_ source: String, curated: Bool) {
+            let glyph = emojiPresentation(of: source)
+            let base = canonicalCharacter(glyph)
+            guard identities.insert(base).inserted, let name = unicodeName(of: base) else { return }
+            let id = curated ? source : glyph
+            catalogue.append(Emoji(character: glyph, identity: id, name: name, keywords: aliases[id] ?? ""))
         }
-
-        let popular = popularEmojiCharacters.compactMap { character in
-            makeEmoji(emojiPresentation(of: character), aliasCharacter: character)
-        }
-        let longTail = (0...0x1FAFF).compactMap(Unicode.Scalar.init)
-            .compactMap { scalar -> String? in
-                let isKeycapBase = scalar.value == 0x23
-                    || scalar.value == 0x2A
-                    || (0x30...0x39).contains(scalar.value)
-                guard scalar.properties.isEmoji,
-                      !scalar.properties.isEmojiModifier,
-                      !(0x1F1E6...0x1F1FF).contains(scalar.value),
-                      !(0x1F9B0...0x1F9B3).contains(scalar.value),
-                      !isKeycapBase else { return nil }
-                // Text-default emoji need the selector to display as emoji,
-                // while native emoji-presentation scalars stand on their own.
-                return String(scalar)
-                    + (scalar.properties.isEmojiPresentation ? "" : "\u{FE0F}")
+        for source in popularEmojiCharacters { include(source, curated: true) }
+        let boundary = catalogue.endIndex
+        // Stream the scalar range so only actual catalogue entries survive the scan.
+        for code in UInt32(0)...0x1FAFF {
+            switch code {
+            case 0x23, 0x2A, 0x30...0x39, 0x1F1E6...0x1F1FF, 0x1F9B0...0x1F9B3:
+                continue // Keycap bases, flag letters and hair components
+            default: break
             }
-            .compactMap { makeEmoji($0) }
-            .sorted { $0.name < $1.name }
-        return popular + longTail
+            guard let scalar = Unicode.Scalar(code), scalar.properties.isEmoji,
+                  !scalar.properties.isEmojiModifier else { continue }
+            include(String(scalar), curated: false)
+        }
+        catalogue[boundary...].sort { $0.name < $1.name }
+        return catalogue
     }()
 
-    /// Single text-default scalars need the selector to render as emoji. Keep
-    /// existing sequences intact because their presentation is intentional.
     private static func emojiPresentation(of character: String) -> String {
         let scalars = character.unicodeScalars
         guard scalars.count == 1,
@@ -186,9 +177,7 @@ enum CommandBarEmoji {
     private static func unicodeName(of character: String) -> String? {
         // Skin tone and variation selectors carry names of their own that
         // would only add noise.
-        let stripped = String(character.unicodeScalars.filter {
-            $0.value != 0xFE0F && $0.value != 0xFE0E
-        })
+        let stripped = canonicalCharacter(character)
         guard let raw = stripped.applyingTransform(StringTransform("Any-Name"), reverse: false)
         else { return nil }
         // The transform yields "\N{HEAVY BLACK HEART}" per scalar.
@@ -268,28 +257,20 @@ enum CommandBarEmojiTileSize: String, CaseIterable, Identifiable {
     /// that ends early holds the column instead of sliding to its end.
     static func gridTarget(from at: Int, dx: Int, dy: Int, columns: Int, count: Int) -> Int {
         guard columns > 0, count > 0 else { return at }
-        let row = at / columns
-        let column = at % columns
-        if dx == 0, dy != 0 {
-            let targetRow = row + dy
-            guard targetRow >= 0 else { return 0 }
-            let targetLength = min(columns, count - targetRow * columns)
-            guard targetLength > 0 else { return count - 1 }
-            guard column < targetLength else { return at }
-            return targetRow * columns + column
+        let (row, column) = at.quotientAndRemainder(dividingBy: columns)
+        let target = at + dx + dy * columns
+        switch (dx, dy) {
+        case (0, let step) where step != 0:
+            let destination = row + step
+            if destination < 0 { return 0 }
+            if destination > (count - 1) / columns { return count - 1 }
+            // A short final row has no cell below some columns.
+            return target < count ? target : at
+        case (let step, 0) where step != 0:
+            return (0..<columns).contains(column + step) && target < count ? target : at
+        default:
+            return min(count - 1, max(0, target))
         }
-        if dy == 0, dx != 0 {
-            let nextColumn = column + dx
-            // A row that ends early reports its own extent, not the column
-            // count: a step past its end holds where it is instead of naming
-            // a tile the grid never laid out.
-            guard nextColumn >= 0,
-                  nextColumn < min(columns, count - row * columns) else { return at }
-            return row * columns + nextColumn
-        }
-        // Both axes at once never happens from a keyboard: one press, one
-        // axis. The clamped arithmetic keeps even that honest.
-        return max(0, min(count - 1, at + dx + dy * columns))
     }
 }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Evaluate window evidence with a per-scan snapshot.
 
 import ApplicationServices
 import Foundation
@@ -32,21 +33,7 @@ enum AutoQuitSupport {
 
     static func shouldScheduleWindowCheck(for event: AutoQuitWindowEvent,
                                           hasRecentCloseRequest: Bool) -> Bool {
-        switch event {
-        case .windowDestroyed:
-            return true
-        case .appHidden:
-            return hasRecentCloseRequest
-        case .appDeactivated,
-             .appActivated,
-             .mainWindowChanged,
-             .focusedWindowChanged,
-             .windowCreated,
-             .windowDeminiaturized,
-             .appShown,
-             .other:
-            return false
-        }
+        event == .windowDestroyed || (event == .appHidden && hasRecentCloseRequest)
     }
 
     /// Every found user window requires a registered destroy notification.
@@ -156,24 +143,27 @@ enum AutoQuitSupport {
                                  subrole: @autoclosure () -> String?,
                                  ownerPID: @autoclosure () -> pid_t?, appPID: pid_t,
                                  bundleIdentifier: @autoclosure () -> String?) -> Bool? {
+        // Never request the owner or bundle until a minimized layout area needs it.
         if minimized == true {
-            guard let role = role() else { return nil }
-            if role == "AXWindow" { return true }
-            if role == "AXLayoutArea" {
+            switch role() {
+            case nil: return nil
+            case "AXWindow": return true
+            case "AXLayoutArea":
                 guard let owner = ownerPID() else { return nil }
                 if owner == appPID {
                     guard let bundle = bundleIdentifier() else { return nil }
-                    if SwitcherSupport.describesWindow(role: role, bundleIdentifier: bundle) { return true }
+                    if SwitcherSupport.describesWindow(role: "AXLayoutArea", bundleIdentifier: bundle) {
+                        return true
+                    }
                 }
+            default: break
             }
         }
-        guard let subrole = subrole() else {
-            return role() == "AXWindow" ? true : nil
+        switch subrole() {
+        case "AXStandardWindow", "AXFullScreenWindow": return true
+        case nil: return role() == "AXWindow" ? true : nil
+        default: return minimized.map { _ in false }
         }
-        if subrole == "AXStandardWindow" || subrole == "AXFullScreenWindow" { return true }
-        // A minimized window can report a dialog subrole. A missing
-        // minimized attribute cannot rule one out.
-        return minimized == nil ? nil : false
     }
 
     static func shouldQuitAfterWindowCheck(hadWindows: Bool,
@@ -195,25 +185,23 @@ enum AutoQuitSupport {
     static func isExcepted(bundleIdentifier: String?,
                            bundleURL: URL?,
                            exceptions: [String]) -> Bool {
-        if let bundleIdentifier, exceptions.contains(bundleIdentifier) { return true }
-        if let bundleIdentifier,
-           bundleIdentifier.hasPrefix(guestWindowBundleIdentifierPrefix),
-           exceptions.contains(guestWindowHostBundleIdentifier) {
-            return true
+        let excluded = Set(exceptions)
+        if let id = bundleIdentifier {
+            if excluded.contains(id) { return true }
+            if id.hasPrefix(guestWindowBundleIdentifierPrefix),
+               excluded.contains(guestWindowHostBundleIdentifier) { return true }
         }
-        guard var url = bundleURL?.standardizedFileURL.deletingLastPathComponent() else { return false }
-
-        while url.path != "/" {
-            if url.pathExtension.caseInsensitiveCompare("app") == .orderedSame,
-               let containingIdentifier = Bundle(url: url)?.bundleIdentifier,
-               exceptions.contains(containingIdentifier) {
-                return true
-            }
-            let parent = url.deletingLastPathComponent()
-            guard parent != url else { break }
-            url = parent
+        guard let bundleURL, !excluded.isEmpty else { return false }
+        let parent = bundleURL.standardizedFileURL.deletingLastPathComponent()
+        let ancestors = sequence(first: parent) { url -> URL? in
+            let next = url.deletingLastPathComponent()
+            return next == url || url.path == "/" ? nil : next
         }
-        return false
+        return ancestors.contains { url in
+            guard url.pathExtension.caseInsensitiveCompare("app") == .orderedSame,
+                  let id = Bundle(url: url)?.bundleIdentifier else { return false }
+            return excluded.contains(id)
+        }
     }
 
     /// Some standalone apps depend on a separate host process and declare that
@@ -352,6 +340,31 @@ enum AutoQuitSupport {
                                                      visibleSpaces: visibleSpaces)
     }
 
+    /// Decode one row without querying helpers, Spaces or minimized state.
+    private struct Surface {
+        let owner: pid_t
+        let role: WindowServerWindowRole
+        let id: CGWindowID?
+
+        init?(_ row: [String: Any], app: pid_t, includeHelpers: Bool) {
+            func number(_ key: CFString) -> NSNumber? { row[key as String] as? NSNumber }
+            guard let process = number(kCGWindowOwnerPID)?.int32Value,
+                  process == app || includeHelpers,
+                  let layer = number(kCGWindowLayer)?.intValue,
+                  let bounds = row[kCGWindowBounds as String] as? [String: Any],
+                  let width = bounds["Width"] as? NSNumber,
+                  let height = bounds["Height"] as? NSNumber else { return nil }
+            owner = process
+            id = number(kCGWindowNumber)?.uint32Value
+            role = windowServerWindowRole(
+                layer: layer, alpha: number(kCGWindowAlpha)?.doubleValue ?? 1,
+                width: width.doubleValue, height: height.doubleValue,
+                isOnScreen: number(kCGWindowIsOnscreen)?.boolValue
+                    ?? (row[kCGWindowIsOnscreen as String] as? Bool) ?? false,
+                isAppsOwnWindow: process == app, countsEverythingShown: includeHelpers)
+        }
+    }
+
     /// Whether the window server's list (`CGWindowListCopyWindowInfo`) still
     /// holds a window of the app at `pid` that the user has. The system
     /// lookups come in as closures so any list can be judged:
@@ -373,55 +386,32 @@ enum AutoQuitSupport {
                                         windowIsMinimized: (CGWindowID) -> Bool?,
                                         visibleSpaces: () -> Set<UInt64>?,
                                         windowSpaces: (CGWindowID) -> [UInt64]?) -> Bool {
-        var shownSpaces: Set<UInt64>?
-        var askedForVisibleSpaces = false
-        // One answer per process: every window of a process shares it.
-        var drawsForApp: [pid_t: Bool] = [:]
-
-        for window in windows {
-            guard let ownerPID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  ownerPID == pid || countsEverythingShown,
-                  let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
-                  let width = (bounds["Width"] as? NSNumber)?.doubleValue,
-                  let height = (bounds["Height"] as? NSNumber)?.doubleValue else { continue }
-            let isOnScreen = (window[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue
-                ?? (window[kCGWindowIsOnscreen as String] as? Bool)
-                ?? false
-            let role = windowServerWindowRole(
-                layer: layer,
-                alpha: (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1,
-                width: width,
-                height: height,
-                isOnScreen: isOnScreen,
-                isAppsOwnWindow: ownerPID == pid,
-                countsEverythingShown: countsEverythingShown)
-            if role == .shownOnScreen {
-                if ownerPID == pid { return true }
-                if drawsForApp[ownerPID] == nil {
-                    drawsForApp[ownerPID] = processDrawsForApp(ownerPID)
-                }
-                if drawsForApp[ownerPID] == true { return true }
+        // A nil answer is itself a snapshot. A helper that failed its first
+        // ownership check cannot qualify a subsequent row in this pass.
+        lazy var snapshot = visibleSpaces()
+        var rejectedHelpers = Set<pid_t>()
+        for row in windows {
+            guard let surface = Surface(row, app: pid, includeHelpers: countsEverythingShown) else { continue }
+            switch surface.role {
+            case .unrelated:
                 continue
+            case .shownOnScreen:
+                if surface.owner == pid { return true }
+                if rejectedHelpers.insert(surface.owner).inserted && processDrawsForApp(surface.owner) {
+                    return true
+                }
+                continue
+            case .normalWindowOffScreen:
+                break
             }
-            guard role == .normalWindowOffScreen else { continue }
-            guard let windowID = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  windowID != kCGNullWindowID else {
-                // An unidentifiable surface can veto a quit, but cannot
-                // establish that a previously windowless app is eligible.
+            guard let windowID = surface.id, windowID != kCGNullWindowID else {
+                // Unknown identity can veto a quit but cannot establish eligibility.
                 if countsEverythingShown { return true }
                 continue
             }
             if windowIsMinimized(CGWindowID(windowID)) != false { return true }
-            // Asked once per check, and only when there is an off-screen window
-            // to judge: the common case never pays for it.
-            if !askedForVisibleSpaces {
-                shownSpaces = visibleSpaces()
-                askedForVisibleSpaces = true
-            }
-            if offscreenWindowKeepsAppAlive(
-                windowSpaces: windowSpaces(CGWindowID(windowID)),
-                visibleSpaces: shownSpaces) {
+            let visible = snapshot
+            if offscreenWindowKeepsAppAlive(windowSpaces: windowSpaces(windowID), visibleSpaces: visible) {
                 return true
             }
         }

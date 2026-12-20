@@ -75,6 +75,7 @@ struct MetricsTests {
                 AppManagementFeatureTests.run(suite)
                 DiskImageHomebrewTests.run(suite)
                 AppUsageMeasurementTests.run(suite)
+                OrbitMaintenanceRegressionTests.run(suite)
             }),
             ("window-layout", {
                 WindowLayoutFeatureTests.run(suite)
@@ -168,6 +169,8 @@ struct MetricsTests {
             ("command-bar", {
                 CommandBarFeatureTests.run(suite)
                 CommandBarSelectionTests.run(suite)
+                OrbitCommandsRegressionTests.run(suite)
+                OrbitCalculatorRegressionTests.run(suite)
             }),
             ("transient-paste", { TransientPasteTests.run(suite) }),
             ("notch-music", { NotchMusicExtrasTests.run(suite) }),
@@ -263,6 +266,7 @@ struct MetricsTests {
                 AppUpdateHandoffTests.run(suite)
                 AppUpdatesContract.run(suite)
                 AppUpdateRulesContract.run(suite)
+                OrbitUpdatesRegressionTests.run(suite)
             }),
             ("localization", {
                 LocalizationTests.run(suite)

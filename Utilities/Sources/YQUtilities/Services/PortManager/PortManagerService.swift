@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Darwin
 import Foundation
@@ -46,40 +47,32 @@ final class PortManagerService: ObservableObject {
     }
 
     private static func startTimes() -> [pid_t: UInt64] {
-        let estimatedCount = max(1, Int(proc_listallpids(nil, 0)))
-        var pids = [pid_t](repeating: 0, count: estimatedCount + 32)
-        let count = pids.withUnsafeMutableBytes { buffer in
-            proc_listallpids(buffer.baseAddress, Int32(buffer.count))
+        let capacity = max(Int(proc_listallpids(nil, 0)), 1) + 32
+        var storage = Array(repeating: pid_t(0), count: capacity)
+        let reported = storage.withUnsafeMutableBytes {
+            Int(proc_listallpids($0.baseAddress, Int32($0.count)))
         }
-        guard count > 0 else { return [:] }
-        var identities: [pid_t: UInt64] = [:]
-        for pid in pids.prefix(min(Int(count), pids.count)) where pid > 0 {
-            identities[pid] = KillProcessService.startTime(for: pid)
+        guard reported > 0 else { return [:] }
+        return storage.prefix(reported).reduce(into: [:]) { table, pid in
+            if pid > 0 { table[pid] = KillProcessService.startTime(for: pid) }
         }
-        return identities
     }
 
     private static func snapshot() -> [PortManagerEntry]? {
-        let identities = startTimes()
-        let result = Shell.run("/usr/sbin/lsof", PortManagerSupport.lsofArguments)
-        // Negative status means Shell.run hit its own timeout — always bail.
-        guard result.status >= 0 else { return nil }
-        let parsed = PortManagerSupport.parseLsof(result.output).map { entry in
-            // Only the same process observed across the entire listing may
-            // be terminated. New or reused PIDs remain visible without actions
-            // until a subsequent refresh can establish their identity.
-            let startedAt = identities[entry.pid]
-            let stable = startedAt != nil && startedAt == KillProcessService.startTime(for: entry.pid)
-            return PortManagerEntry(port: entry.port,
-                             protocolName: entry.protocolName,
-                             address: entry.address,
-                             pid: entry.pid,
-                             processName: entry.processName,
-                             startedAt: stable ? startedAt : nil)
+        let before = startTimes()
+        let listing = Shell.run("/usr/sbin/lsof", PortManagerSupport.lsofArguments)
+        // Warnings and an empty listing can both return a positive status.
+        guard listing.status >= 0 else { return nil }
+        var rows = PortManagerSupport.parseLsof(listing.output)
+        for i in rows.indices {
+            let row = rows[i]
+            // Leave new, reused or unreadable PIDs visible but read-only.
+            guard let identity = before[row.pid],
+                  KillProcessService.startTime(for: row.pid) == identity else { continue }
+            rows[i] = PortManagerEntry(port: row.port, protocolName: row.protocolName,
+                                       address: row.address, pid: row.pid,
+                                       processName: row.processName, startedAt: identity)
         }
-        // lsof exits 1 when no listening sockets are found or when it prints a
-        // warning. Both cases yield a clean result: an empty list or the parsed rows.
-        // A negative status code above (timeout) is the only infrastructure failure.
-        return parsed
+        return rows
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Rebuilt dimension arithmetic, unit indexing and inverse power lookup.
 
 import Foundation
 
@@ -10,7 +11,7 @@ import Foundation
 /// names people actually type (symbols, spelled-out words, and the Portuguese
 /// spellings the app already answered before the calculator grew an engine).
 ///
-/// Dimensions are vectors of six base exponents, so derived quantities like
+/// Dimensions are vectors of seven base exponents, so derived quantities like
 /// km/h (L·T⁻¹), kg/m³ (M·L⁻³) or kWh (M·L²·T⁻²) fall out of arithmetic
 /// instead of being listed. Two quantities convert when their dimensions are
 /// equal, or when one is the exact reciprocal of the other: pace (min/km) is
@@ -37,60 +38,35 @@ enum CommandBarUnitCatalog {
 
         static let none = Dimensions()
 
-        var isNone: Bool {
-            length == 0 && mass == 0 && time == 0 && temperature == 0 && data == 0
-                && angle == 0 && current == 0
+        var isNone: Bool { self == .none }
+
+        private var exponents: [Int] { [length, mass, time, temperature, data, angle, current] }
+
+        var isNegated: Bool { exponents.allSatisfy { $0 < 0 } }
+
+        // Pair the coordinates in one place so products and ratios always
+        // operate on the same axes, including electric current.
+        private func combining(_ b: Self, using op: (Int, Int) -> Int) -> Self {
+            Self(length: op(length, b.length), mass: op(mass, b.mass),
+                 time: op(time, b.time), temperature: op(temperature, b.temperature),
+                 data: op(data, b.data), angle: op(angle, b.angle), current: op(current, b.current))
         }
 
-        var isNegated: Bool {
-            length < 0 && mass < 0 && time < 0 && temperature < 0 && data < 0
-                && angle < 0 && current < 0
+        static func * (left: Self, right: Self) -> Self { left.combining(right, using: +) }
+        static func / (left: Self, right: Self) -> Self { left.combining(right, using: -) }
+
+        func negated() -> Self { .none / self }
+
+        func scaled(by factor: Int) -> Self {
+            combining(.none) { exponent, _ in exponent * factor }
         }
 
-        static func * (left: Dimensions, right: Dimensions) -> Dimensions {
-            Dimensions(length: left.length + right.length,
-                       mass: left.mass + right.mass,
-                       time: left.time + right.time,
-                       temperature: left.temperature + right.temperature,
-                       data: left.data + right.data,
-                       angle: left.angle + right.angle,
-                       current: left.current + right.current)
-        }
-
-        static func / (left: Dimensions, right: Dimensions) -> Dimensions {
-            Dimensions(length: left.length - right.length,
-                       mass: left.mass - right.mass,
-                       time: left.time - right.time,
-                       temperature: left.temperature - right.temperature,
-                       data: left.data - right.data,
-                       angle: left.angle - right.angle,
-                       current: left.current - right.current)
-        }
-
-        func negated() -> Dimensions {
-            Dimensions(length: -length, mass: -mass, time: -time,
-                       temperature: -temperature, data: -data, angle: -angle,
-                       current: -current)
-        }
-
-        func scaled(by factor: Int) -> Dimensions {
-            Dimensions(length: length * factor, mass: mass * factor, time: time * factor,
-                       temperature: temperature * factor, data: data * factor, angle: angle * factor,
-                       current: current * factor)
-        }
-
-        /// True when every exponent is divisible by `n`, so an n-th root stays
-        /// a whole-number exponent: sqrt(25m2) halves area to length.
         func allDivisible(by n: Int) -> Bool {
-            length % n == 0 && mass % n == 0 && time % n == 0
-                && temperature % n == 0 && data % n == 0 && angle % n == 0
-                && current % n == 0
+            n != 0 && exponents.allSatisfy { $0.isMultiple(of: n) }
         }
 
-        func dividedExponents(by n: Int) -> Dimensions {
-            Dimensions(length: length / n, mass: mass / n, time: time / n,
-                       temperature: temperature / n, data: data / n, angle: angle / n,
-                       current: current / n)
+        func dividedExponents(by n: Int) -> Self {
+            combining(.none) { exponent, _ in exponent / n }
         }
     }
 
@@ -187,15 +163,14 @@ enum CommandBarUnitCatalog {
         "in": unit(byID: "in3")!, "ft": unit(byID: "ft3")!, "yd": unit(byID: "yd3")!,
     ]
 
-    /// The inverse of the square/cube maps above, so roots shrink back to the
-    /// base unit: sqrt(25m2) is 5 m.
-    static let rootedPartners: [String: Unit] = [
-        "mm2": unit(byID: "mm")!, "cm2": unit(byID: "cm")!, "m2": unit(byID: "m")!,
-        "km2": unit(byID: "km")!, "sqin": unit(byID: "in")!, "sqft": unit(byID: "ft")!,
-        "sqyd": unit(byID: "yd")!, "sqmi": unit(byID: "mi")!,
-        "mm3": unit(byID: "mm")!, "cm3": unit(byID: "cm")!, "m3": unit(byID: "m")!,
-        "in3": unit(byID: "in")!, "ft3": unit(byID: "ft")!, "yd3": unit(byID: "yd")!,
-    ]
+    // Keep the inverse relationships in sync with both power tables.
+    static let rootedPartners: [String: Unit] = {
+        var roots = [String: Unit]()
+        for table in [squaredPartners, cubedPartners] {
+            for (base, power) in table { roots[power.id] = unit(byID: base) }
+        }
+        return roots
+    }()
 
     /// Ways a derived unit is written that plain symbol composition would
     /// not produce: "l/100km" carries its 100, "w|h" reads as Wh.
@@ -206,40 +181,49 @@ enum CommandBarUnitCatalog {
 
     // MARK: - Lookup
 
-    private static let byID: [String: Unit] = {
-        var map: [String: Unit] = [:]
-        for unit in all { map[unit.id] = unit }
-        return map
-    }()
+    /// Preserve declaration order for dimensional matches and last-wins
+    /// precedence for alias collisions. Build both views in one traversal.
+    private struct Index {
+        var ids = [String: Unit]()
+        var folded = [String: Unit]()
+        var exact = [String: Unit]()
+        var reserved = Set<String>()
+        var linear = [Dimensions: [Unit]]()
 
-    private static let byName: [String: Unit] = {
-        var map: [String: Unit] = [:]
-        for unit in all {
-            for name in unit.names { map[name] = unit }
+        init(_ units: [Unit]) {
+            for unit in units {
+                ids[unit.id] = unit
+                if unit.offset == 0 { linear[unit.dimensions, default: []].append(unit) }
+                for alias in unit.names { folded[alias] = unit }
+                for spelling in unit.exactNames {
+                    exact[spelling] = unit
+                    // A missing milli/mega counterpart must not silently
+                    // resolve to the opposite prefix through case folding.
+                    guard spelling.count > 1 else { continue }
+                    switch spelling.first {
+                    case "m": reserved.insert("M" + spelling.dropFirst())
+                    case "M": reserved.insert("m" + spelling.dropFirst())
+                    default: break
+                    }
+                }
+            }
         }
-        return map
-    }()
+    }
 
-    private static let byExactName: [String: Unit] = {
-        var map: [String: Unit] = [:]
-        for unit in all {
-            for name in unit.exactNames { map[name] = unit }
-        }
-        return map
-    }()
+    private static let index = Index(all)
 
-    static func unit(byID id: String) -> Unit? { byID[id] }
+    static func unit(byID id: String) -> Unit? { index.ids[id] }
 
-    /// A unit by a word as typed: exact case first (MW vs mW), then folded.
-    /// Multi-word names arrive space-joined, already folded.
     static func unit(named folded: String, exact: String? = nil) -> Unit? {
-        if let exact, let unit = byExactName[exact] { return unit }
-        if let exact, exact != folded, let prefix = exact.first, exact.count > 1,
-           prefix == "m" || prefix == "M" {
-            let otherPrefix = prefix == "m" ? "M" : "m"
-            if byExactName[otherPrefix + exact.dropFirst()] != nil { return nil }
+        if let spelling = exact {
+            if let literal = index.exact[spelling] { return literal }
+            if spelling != folded && index.reserved.contains(spelling) { return nil }
         }
-        return byName[folded]
+        return index.folded[folded]
+    }
+
+    static func linearUnits(for dimensions: Dimensions) -> [Unit] {
+        index.linear[dimensions] ?? []
     }
 
     // MARK: - The lexicon

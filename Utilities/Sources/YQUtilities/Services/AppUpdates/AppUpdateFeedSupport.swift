@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Separate feed discovery, parsing and compatible release selection.
 
 import Foundation
 
@@ -46,36 +47,43 @@ enum AppUpdateFeedSupport {
               url.user == nil, url.password == nil, url.fragment == nil,
               let host = url.host?.lowercased(), host.contains("."),
               !host.hasSuffix(".local"), !host.hasSuffix(".localhost"),
-              !host.contains(":"), host.contains(where: \.isLetter),
-              host.split(separator: ".").allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") } })
-        else { return nil }
+              host.contains(where: \.isLetter) else { return nil }
+        for label in host.split(separator: ".") where !validComponent(label, punctuation: "-") {
+            return nil
+        }
         return url
     }
 
+    private static func validComponent(_ value: Substring, punctuation: String) -> Bool {
+        !value.isEmpty && value.allSatisfy {
+            $0.isASCII && ($0.isLetter || $0.isNumber || punctuation.contains($0))
+        }
+    }
+
     static func feed(info: [String: Any], configuration: String?) -> Feed? {
-        if let value = info["SUFeedURL"] as? String, let url = publicURL(value) {
+        if let url = (info["SUFeedURL"] as? String).flatMap(publicURL) {
             return Feed(url: url, format: .appcast)
         }
-        guard let configuration, configuration.utf8.count <= 64 * 1_024,
-              let fields = scalars(configuration),
-              fields["channel"] == nil || fields["channel"] == "latest",
-              fields["private"] != "true", fields["token"] == nil,
-              fields["requestHeaders"] == nil else { return nil }
+        guard let configuration, configuration.utf8.count <= 65_536,
+              let fields = scalars(configuration), fields["channel", default: "latest"] == "latest",
+              fields["private"] != "true", fields["token"] == nil, fields["requestHeaders"] == nil,
+              let url = manifestURL(fields) else { return nil }
+        return Feed(url: url, format: .manifest)
+    }
+
+    private static func manifestURL(_ fields: [String: String]) -> URL? {
+        let file = "latest-mac.yml"
         switch fields["provider"] {
-        case "generic":
-            guard let value = fields["url"], let base = publicURL(value),
-                  base.query == nil else { return nil }
-            return Feed(url: base.appendingPathComponent("latest-mac.yml"), format: .manifest)
         case "github":
-            guard fields["host"] == nil || fields["host"] == "github.com",
-                  let owner = fields["owner"], let repo = fields["repo"],
-                  [owner, repo].allSatisfy({ value in
-                      !value.isEmpty && value != "." && value != ".."
-                          && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }
-                  }),
-                  let url = publicURL("https://github.com/\(owner)/\(repo)/releases/latest/download/latest-mac.yml")
-            else { return nil }
-            return Feed(url: url, format: .manifest)
+            guard fields["host", default: "github.com"] == "github.com",
+                  let owner = fields["owner"], let repo = fields["repo"] else { return nil }
+            for part in [owner, repo] {
+                guard part != ".", part != "..", validComponent(part[...], punctuation: "-_.") else { return nil }
+            }
+            return publicURL("https://github.com/\(owner)/\(repo)/releases/latest/download/\(file)")
+        case "generic":
+            guard let base = fields["url"].flatMap(publicURL), base.query == nil else { return nil }
+            return base.appendingPathComponent(file)
         default: return nil
         }
     }
@@ -83,26 +91,29 @@ enum AppUpdateFeedSupport {
     /// Only the flat scalar fields this metadata format defines are read.
     /// Nested configuration, tags and aliases never become request options.
     static func scalars(_ text: String) -> [String: String]? {
-        var fields: [String: String] = [:]
+        var result = [String: String]()
         for line in text.split(whereSeparator: \.isNewline) {
-            guard let first = line.first, !first.isWhitespace, first != "#",
-                  let colon = line.firstIndex(of: ":") else { continue }
-            let key = String(line[..<colon])
-            guard fields[key] == nil else { return nil }
-            var value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            if value.hasPrefix("\"") {
-                guard let decoded = try? JSONDecoder().decode(String.self, from: Data(value.utf8)) else { return nil }
-                value = decoded
-            } else if value.hasPrefix("'") {
-                guard value.count >= 2, value.hasSuffix("'") else { return nil }
-                value = String(value.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
-            } else {
-                if let comment = value.range(of: " #") { value = String(value[..<comment.lowerBound]) }
-                if let first = value.first, "&*!{|>[".contains(first) { continue }
+            guard let first = line.first, first != "#", !first.isWhitespace else { continue }
+            let pair = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard pair.count == 2 else { continue }
+            let key = String(pair[0])
+            guard result[key] == nil else { return nil }
+            let raw = pair[1].trimmingCharacters(in: .whitespaces)
+            switch raw.first {
+            case "\"":
+                guard let string = try? JSONDecoder().decode(String.self, from: Data(raw.utf8)) else { return nil }
+                result[key] = string
+            case "'":
+                guard raw.count > 1, raw.last == "'" else { return nil }
+                result[key] = raw.dropFirst().dropLast().replacingOccurrences(of: "''", with: "'")
+            case let marker? where "&*!{|>[".contains(marker):
+                continue
+            default:
+                let end = raw.range(of: " #")?.lowerBound ?? raw.endIndex
+                result[key] = String(raw[..<end])
             }
-            fields[key] = value
         }
-        return fields
+        return result
     }
 
     static func releases(data: Data, format: Format) -> [Release]? {
@@ -129,23 +140,21 @@ enum AppUpdateFeedSupport {
                        format: Format, operatingSystemVersion: String,
                        kernelVersion: String, architecture: String) -> AppUpdatesSupport.Item? {
         guard let installed = comparableInstalledVersion(app, format: format) else { return nil }
-        let systemVersion = format == .manifest ? kernelVersion : operatingSystemVersion
-        let eligible = releases.filter { release in
-            let display = release.displayVersion.isEmpty ? release.version : release.displayVersion
-            let comparedInstalled = format == .manifest
-                ? AppUpdatesSupport.installedNumber(app, against: release.version, allowCatalogHeuristics: false)
-                : installed
-            return release.hasDownload && release.channel.isEmpty
-                && stableVersion(display) && stableVersion(release.version)
-                && (release.platform.isEmpty || release.platform == "macos")
-                && (release.hardware.isEmpty || release.hardware == architecture)
-                && (release.minimumOS.isEmpty || AppUpdatesSupport.compare(systemVersion, release.minimumOS) != .orderedAscending)
-                && (release.maximumOS.isEmpty || AppUpdatesSupport.compare(systemVersion, release.maximumOS) != .orderedDescending)
-                && (release.minimumInstalledVersion.isEmpty || AppUpdatesSupport.compare(installed, release.minimumInstalledVersion) != .orderedAscending)
-                && AppUpdatesSupport.isNewer(release.version, than: comparedInstalled)
+        let system = format == .manifest ? kernelVersion : operatingSystemVersion
+        var choice: Release?
+        for candidate in releases {
+            guard candidate.supports(system: system, installed: installed, architecture: architecture),
+                  stableVersion(candidate.version), stableVersion(candidate.label) else { continue }
+            let local = format == .appcast ? installed : AppUpdatesSupport.installedNumber(
+                app, against: candidate.version, allowCatalogHeuristics: false)
+            guard AppUpdatesSupport.isNewer(candidate.version, than: local) else { continue }
+            if let choice, AppUpdatesSupport.compare(choice.version, candidate.version) != .orderedAscending {
+                continue
+            }
+            choice = candidate
         }
-        guard let latest = eligible.max(by: { AppUpdatesSupport.compare($0.version, $1.version) == .orderedAscending }) else { return nil }
-        let display = latest.displayVersion.isEmpty ? latest.version : latest.displayVersion
+        guard let latest = choice else { return nil }
+        let display = latest.label
         let sameDisplay = AppUpdatesSupport.compare(display, app.version) == .orderedSame
         return AppUpdatesSupport.Item(
             id: "\(AppUpdatesSupport.Source.onlineCatalog.rawValue):\(app.path)",
@@ -159,31 +168,27 @@ enum AppUpdateFeedSupport {
                          apps: [AppUpdatesSupport.InstalledApp],
                          operatingSystemVersion: String, kernelVersion: String,
                          architecture: String) -> Findings {
-        switch loadResult {
-        case .absent:
+        if case .absent = loadResult {
             return Findings(catalogFallbackPaths: Set(apps.map(\.path)))
-        case .failed:
-            return Findings(uncheckedPaths: Set(apps.map(\.path)), complete: false)
-        case let .data(data):
-            guard let releases = releases(data: data, format: format) else {
-                return Findings(uncheckedPaths: Set(apps.map(\.path)), complete: false)
-            }
-            var findings = Findings()
-            for app in apps {
-                guard comparableInstalledVersion(app, format: format) != nil else {
-                    findings.complete = false
-                    findings.uncheckedPaths.insert(app.path)
-                    continue
-                }
-                findings.checkedPaths.insert(app.path)
-                if let item = update(app: app, releases: releases, format: format,
-                                     operatingSystemVersion: operatingSystemVersion,
-                                     kernelVersion: kernelVersion, architecture: architecture) {
-                    findings.items.append(item)
-                }
-            }
-            return findings
         }
+        guard case let .data(data) = loadResult, let parsed = releases(data: data, format: format) else {
+            return Findings(uncheckedPaths: Set(apps.map(\.path)), complete: false)
+        }
+        var report = Findings()
+        for app in apps {
+            if comparableInstalledVersion(app, format: format) == nil {
+                report.uncheckedPaths.insert(app.path)
+            } else {
+                report.checkedPaths.insert(app.path)
+                if let row = update(app: app, releases: parsed, format: format,
+                                    operatingSystemVersion: operatingSystemVersion,
+                                    kernelVersion: kernelVersion, architecture: architecture) {
+                    report.items.append(row)
+                }
+            }
+        }
+        report.complete = report.uncheckedPaths.isEmpty
+        return report
     }
 
     static func comparableInstalledVersion(_ app: AppUpdatesSupport.InstalledApp, format: Format) -> String? {
@@ -197,40 +202,65 @@ enum AppUpdateFeedSupport {
     }
 }
 
+private extension AppUpdateFeedSupport.Release {
+    var label: String { displayVersion.isEmpty ? version : displayVersion }
+
+    func supports(system: String, installed: String, architecture: String) -> Bool {
+        guard hasDownload, channel.isEmpty, platform.isEmpty || platform == "macos",
+              hardware.isEmpty || hardware == architecture else { return false }
+        if !minimumOS.isEmpty && AppUpdatesSupport.compare(system, minimumOS) == .orderedAscending { return false }
+        if !maximumOS.isEmpty && AppUpdatesSupport.compare(system, maximumOS) == .orderedDescending { return false }
+        return minimumInstalledVersion.isEmpty ||
+            AppUpdatesSupport.compare(installed, minimumInstalledVersion) != .orderedAscending
+    }
+
+    mutating func readEnclosure(_ attributes: [String: String]) {
+        func metadata(_ field: String) -> String? {
+            if let exact = attributes["sparkle:\(field)"] { return exact }
+            return attributes.first { $0.key.hasSuffix(":\(field)") }?.value
+        }
+        let os = metadata("os")
+        platform = os ?? ""
+        guard metadata("deltaFrom") == nil, os == nil || os == "macos",
+              attributes["url"].flatMap(AppUpdateFeedSupport.publicURL) != nil else { return }
+        hasDownload = true
+        if version.isEmpty { version = metadata("version") ?? "" }
+        if displayVersion.isEmpty { displayVersion = metadata("shortVersionString") ?? "" }
+    }
+}
+
 private final class AppcastReader: NSObject, XMLParserDelegate {
-    var releases: [AppUpdateFeedSupport.Release] = []
-    var isFeed = false
-    private var path: [String] = []
-    private var item: AppUpdateFeedSupport.Release?
+    private typealias Release = AppUpdateFeedSupport.Release
+    private static let fields: [String: WritableKeyPath<Release, String>] = [
+        "version": \.version, "shortVersionString": \.displayVersion,
+        "minimumSystemVersion": \.minimumOS, "maximumSystemVersion": \.maximumOS,
+        "minimumUpdateVersion": \.minimumInstalledVersion, "channel": \.channel,
+        "hardwareRequirements": \.hardware
+    ]
+    private static let sparkle = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+    private(set) var releases: [AppUpdateFeedSupport.Release] = []
+    private(set) var isFeed = false
+    private var item: Release?
+    private var path = [String]()
     private var text = ""
-    private let metadataNamespace = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 
     func parser(_ parser: XMLParser, didStartElement element: String, namespaceURI: String?,
                 qualifiedName: String?, attributes: [String: String]) {
+        guard path.count < 32, releases.count < 4_096 else { return parser.abortParsing() }
         path.append(element)
-        guard path.count <= 32, releases.count < 4_096 else { parser.abortParsing(); return }
-        if path == ["rss", "channel"] { isFeed = true }
-        if path == ["rss", "channel", "item"] { item = AppUpdateFeedSupport.Release() }
         text = ""
-        guard path == ["rss", "channel", "item", "enclosure"] else { return }
-        func attribute(_ key: String) -> String? {
-            attributes["sparkle:\(key)"] ?? attributes.first { $0.key.hasSuffix(":\(key)") }?.value
+        switch path {
+        case ["rss", "channel"]: isFeed = true
+        case ["rss", "channel", "item"]: item = Release()
+        case ["rss", "channel", "item", "enclosure"]: item?.readEnclosure(attributes)
+        default: break
         }
-        item?.platform = attribute("os") ?? ""
-        guard attribute("deltaFrom") == nil,
-              attribute("os") == nil || attribute("os") == "macos",
-              let url = attributes["url"], AppUpdateFeedSupport.publicURL(url) != nil else { return }
-        item?.hasDownload = true
-        if item?.version.isEmpty == true, let version = attribute("version") { item?.version = version }
-        if item?.displayVersion.isEmpty == true, let display = attribute("shortVersionString") { item?.displayVersion = display }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        guard path.count == 4, let field = path.last,
-              ["version", "shortVersionString", "minimumSystemVersion", "maximumSystemVersion",
-               "minimumUpdateVersion", "channel", "hardwareRequirements", "link"].contains(field) else { return }
-        guard text.utf8.count + string.utf8.count <= 64 * 1_024 else { parser.abortParsing(); return }
-        text += string
+        guard path.count == 4, let key = path.last, key == "link" || Self.fields[key] != nil else { return }
+        guard string.utf8.count <= 65_536 - text.utf8.count else { return parser.abortParsing() }
+        text.append(string)
     }
 
     func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
@@ -238,29 +268,23 @@ private final class AppcastReader: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, didEndElement element: String, namespaceURI: String?, qualifiedName: String?) {
+        defer {
+            path.removeLast()
+            text = ""
+        }
+        guard item != nil else { return }
+        if path.count == 3, let finished = item {
+            item = nil
+            if !finished.version.isEmpty { releases.append(finished) }
+            return
+        }
+        guard path.count == 4 else { return }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if path.count == 4, item != nil {
-            if namespaceURI == metadataNamespace {
-                switch element {
-                case "version": item?.version = value
-                case "shortVersionString": item?.displayVersion = value
-                case "minimumSystemVersion": item?.minimumOS = value
-                case "maximumSystemVersion": item?.maximumOS = value
-                case "minimumUpdateVersion": item?.minimumInstalledVersion = value
-                case "channel": item?.channel = value
-                case "hardwareRequirements": item?.hardware = value
-                default: break
-                }
-            } else if element == "link", AppUpdateFeedSupport.publicURL(value) != nil {
-                item?.hasDownload = true
-            }
+        if namespaceURI == Self.sparkle {
+            if let field = Self.fields[element] { item?[keyPath: field] = value }
+        } else if element == "link", AppUpdateFeedSupport.publicURL(value) != nil {
+            item?.hasDownload = true
         }
-        if path == ["rss", "channel", "item"], let item {
-            if !item.version.isEmpty { releases.append(item) }
-            self.item = nil
-        }
-        path.removeLast()
-        text = ""
     }
 
     func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {

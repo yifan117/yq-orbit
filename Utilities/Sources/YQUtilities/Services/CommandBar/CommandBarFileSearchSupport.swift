@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 
@@ -80,22 +81,23 @@ enum CommandBarFileSearchSupport {
                                isSearchableDirectory: (String) -> Bool) -> [String] {
         let home = standardized(homeDirectory)
         var seen = Set<String>()
-        var scopes: [String] = []
-        for raw in saved {
-            let path = standardized(expandingTilde(raw, home: home))
-            guard !path.isEmpty else { continue }
-            if path == home {
-                for child in homeChildren where child != "Library" && !child.hasPrefix(".") {
-                    let expanded = home + "/" + child
-                    if isSearchableDirectory(expanded), seen.insert(expanded).inserted {
-                        scopes.append(expanded)
-                    }
-                }
-                continue
+        var result: [String] = []
+        func consider(_ directory: String) {
+            if isSearchableDirectory(directory), seen.insert(directory).inserted {
+                result.append(directory)
             }
-            if isSearchableDirectory(path), seen.insert(path).inserted { scopes.append(path) }
         }
-        return scopes
+        let visible = homeChildren.lazy.filter { $0 != "Library" && !$0.hasPrefix(".") }
+        for item in saved {
+            let scope = standardized(expandingTilde(item, home: home))
+            if scope.isEmpty { continue }
+            if scope != home {
+                consider(scope)
+            } else {
+                for child in visible { consider(home + "/" + child) }
+            }
+        }
+        return result
     }
 
     /// A tilde stands for the home folder handed in, never for whoever the
@@ -135,24 +137,36 @@ enum CommandBarFileSearchSupport {
     /// path. A pattern matches a whole folder or file name, never half of one:
     /// "build" must not take out "rebuild-notes.md".
     static func isIgnored(path: String, patterns: [String]) -> Bool {
-        guard !patterns.isEmpty else { return false }
-        let components = path.split(separator: "/").map { $0.lowercased() }
-        for pattern in patterns {
-            let wanted = pattern.trimmingCharacters(in: .whitespaces).lowercased()
-            guard !wanted.isEmpty else { continue }
-            if components.contains(wanted) { return true }
-            // A pattern written as an extension takes out the kind of file
-            // rather than a folder: "*.log", or just ".log".
-            if wanted.hasPrefix("*."), let name = components.last,
-               name.hasSuffix(String(wanted.dropFirst())) {
-                return true
-            }
-            if wanted.hasPrefix("."), !wanted.contains("/"), let name = components.last,
-               name != wanted, name.hasSuffix(wanted) {
-                return true
+        IgnoreRules(patterns).matches(path)
+    }
+
+    // Compile once per result batch. A dotted pattern still counts as an
+    // exact component, even when it also supplies a filename suffix.
+    private struct IgnoreRules {
+        var names = Set<String>()
+        var suffixes = Set<String>()
+
+        init(_ patterns: [String]) {
+            for pattern in patterns {
+                let name = pattern.trimmingCharacters(in: .whitespaces).lowercased()
+                guard !name.isEmpty, names.insert(name).inserted else { continue }
+                if name.hasPrefix("*.") {
+                    suffixes.insert(String(name.dropFirst()))
+                } else if name.hasPrefix("."), !name.contains("/") {
+                    suffixes.insert(name)
+                }
             }
         }
-        return false
+
+        func matches(_ path: String) -> Bool {
+            guard !names.isEmpty else { return false }
+            var leaf = ""
+            for component in path.split(separator: "/") {
+                leaf = component.lowercased()
+                if names.contains(leaf) { return true }
+            }
+            return suffixes.contains { leaf.hasSuffix($0) }
+        }
     }
 
     /// The paths worth showing, in the order they should be ranked in: the
@@ -161,6 +175,7 @@ enum CommandBarFileSearchSupport {
     static func offerable(paths: [String],
                           patterns: [String],
                           isPackage: (String) -> Bool) -> [String] {
+        let rules = IgnoreRules(patterns)
         var packageCache: [String: Bool] = [:]
         func cachedIsPackage(_ path: String) -> Bool {
             if let cached = packageCache[path] { return cached }
@@ -173,7 +188,7 @@ enum CommandBarFileSearchSupport {
         var result: [String] = []
         for path in paths {
             guard isOfferable(path: path, isPackage: cachedIsPackage),
-                  !isIgnored(path: path, patterns: patterns) else { continue }
+                  !rules.matches(path) else { continue }
             guard seen.insert(path).inserted else { continue }
             result.append(path)
             if result.count >= resultLimit { break }

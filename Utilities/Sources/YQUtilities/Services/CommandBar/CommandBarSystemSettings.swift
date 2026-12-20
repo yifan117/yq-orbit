@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 
@@ -60,52 +61,43 @@ enum CommandBarSystemSettings {
 
     private static func scan(language: AppLanguage) -> [Pane] {
         let root = URL(fileURLWithPath: extensionsPath, isDirectory: true)
-        guard let contents = try? FileManager.default.contentsOfDirectory(
-            at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-        else { return [] }
-
-        let folder = CommandBarSystemSettingsSupport.resourceFolder(for: language)
-        var panes: [Pane] = []
-        var seen = Set<String>()
-        for url in contents where url.pathExtension == "appex" {
-            // The bundle, not the raw plist: macOS resolves display names that
-            // the file itself does not carry, and those are the names System
-            // Settings shows.
-            guard let bundle = Bundle(url: url),
-                  let info = bundle.infoDictionary,
-                  CommandBarSystemSettingsSupport.isOpenablePane(info: info),
-                  let bundleID = bundle.bundleIdentifier,
-                  seen.insert(bundleID).inserted
-            else { continue }
-            let name = CommandBarSystemSettingsSupport.paneName(
+        let locale = CommandBarSystemSettingsSupport.resourceFolder(for: language)
+        var included = Set<String>()
+        let rows = children(of: root, extension: "appex").compactMap { url -> Pane? in
+            guard let bundle = Bundle(url: url), let metadata = bundle.infoDictionary,
+                  CommandBarSystemSettingsSupport.isOpenablePane(info: metadata),
+                  let identifier = bundle.bundleIdentifier, included.insert(identifier).inserted else { return nil }
+            let title = CommandBarSystemSettingsSupport.paneName(
                 localizedDisplayName: bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String,
-                displayName: info["CFBundleDisplayName"] as? String,
-                bundleName: info["CFBundleName"] as? String,
+                displayName: metadata["CFBundleDisplayName"] as? String,
+                bundleName: metadata["CFBundleName"] as? String,
                 fileName: url.lastPathComponent)
-            var keywords = searchTerms(in: url, folder: folder)
-            if keywords.isEmpty,
-               let legacy = CommandBarSystemSettingsSupport.legacyPaneName(info: info) {
-                keywords = searchTerms(in: legacyPanesRoot.appendingPathComponent(legacy),
-                                       folder: folder)
+            var sources = [url]
+            if let file = CommandBarSystemSettingsSupport.legacyPaneName(info: metadata) {
+                sources.append(legacyPanesRoot.appendingPathComponent(file))
             }
-            panes.append(Pane(bundleID: bundleID, name: name, keywords: keywords))
+            return Pane(bundleID: identifier, name: title, keywords: terms(sources, locale: locale))
         }
-        return panes.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return rows.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    /// The translated index Apple ships beside a pane, in the app's language,
-    /// falling back to English. A pane without one simply answers to its name.
-    private static func searchTerms(in bundle: URL, folder: String) -> String {
-        let resources = bundle.appendingPathComponent("Contents/Resources", isDirectory: true)
-        for candidate in [folder, "en"] {
-            let directory = resources.appendingPathComponent("\(candidate).lproj", isDirectory: true)
-            guard let files = try? FileManager.default.contentsOfDirectory(
-                at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-            else { continue }
-            for file in files where file.pathExtension == "searchTerms" {
-                guard let terms = NSDictionary(contentsOf: file) as? [String: Any] else { continue }
-                let words = CommandBarSystemSettingsSupport.keywords(fromSearchTerms: terms)
-                if !words.isEmpty { return words }
+    private static func children(of directory: URL, extension suffix: String) -> [URL] {
+        let items = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+        return items?.filter { $0.pathExtension == suffix } ?? []
+    }
+
+    // Exhaust the extension's own translations before trying a legacy pane.
+    private static func terms(_ sources: [URL], locale: String) -> String {
+        let languages = locale == "en" ? ["en"] : [locale, "en"]
+        for bundle in sources {
+            for language in languages {
+                let folder = bundle.appendingPathComponent("Contents/Resources/\(language).lproj", isDirectory: true)
+                for file in children(of: folder, extension: "searchTerms") {
+                    guard let data = NSDictionary(contentsOf: file) as? [String: Any] else { continue }
+                    let index = CommandBarSystemSettingsSupport.keywords(fromSearchTerms: data)
+                    if !index.isEmpty { return index }
+                }
             }
         }
         return ""

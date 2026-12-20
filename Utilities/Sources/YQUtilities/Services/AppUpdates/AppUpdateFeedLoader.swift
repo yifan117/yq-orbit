@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Model request outcomes and enforce a bounded response buffer.
 
 import Foundation
 
 /// A short-lived metadata request. The session retains its delegate until
 /// completion, then invalidates; no session or observer survives the check.
 final class AppUpdateFeedLoader: NSObject, URLSessionDataDelegate {
-    private var data = Data()
-    private var accepted = false
-    private var redirects = 0
-    private var result: AppUpdateFeedSupport.LoadResult = .failed
+    // Delegate callbacks run on the session's serial queue. Cancellation
+    // after a missing feed still needs to report the original HTTP outcome.
+    private enum ResponseState {
+        case rejected, missing, receiving
+    }
+    private var state = ResponseState.rejected
+    private var body = Data()
+    private var remainingRedirects = 5
     private let completion: (AppUpdateFeedSupport.LoadResult) -> Void
 
     private init(completion: @escaping (AppUpdateFeedSupport.LoadResult) -> Void) { self.completion = completion }
@@ -35,41 +40,45 @@ final class AppUpdateFeedLoader: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        let statusCode = (response as? HTTPURLResponse)?.statusCode
-        if AppUpdateFeedSupport.feedIsAbsent(statusCode: statusCode) {
-            accepted = false
-            result = .absent
-            completionHandler(.cancel)
-            return
+        let status = (response as? HTTPURLResponse)?.statusCode
+        switch status {
+        case let code? where AppUpdateFeedSupport.feedIsAbsent(statusCode: code):
+            state = .missing
+        case let code? where (200..<300).contains(code):
+            state = response.expectedContentLength <= Int64(AppUpdateFeedSupport.byteLimit) ? .receiving : .rejected
+        default:
+            state = .rejected
         }
-        accepted = statusCode.map { (200..<300).contains($0) } == true
-            && response.expectedContentLength <= Int64(AppUpdateFeedSupport.byteLimit)
-        completionHandler(accepted ? .allow : .cancel)
+        completionHandler(state == .receiving ? .allow : .cancel)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-        guard accepted, chunk.count <= AppUpdateFeedSupport.byteLimit - data.count else {
-            accepted = false
-            dataTask.cancel()
+        if state == .receiving && chunk.count <= AppUpdateFeedSupport.byteLimit - body.count {
+            body.append(chunk)
             return
         }
-        data.append(chunk)
+        if state == .receiving { state = .rejected }
+        dataTask.cancel()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        redirects += 1
-        guard redirects <= 5, let url = request.url,
-              AppUpdateFeedSupport.publicURL(url.absoluteString) != nil else {
-            completionHandler(nil)
-            return
+        guard remainingRedirects > 0 else { return completionHandler(nil) }
+        remainingRedirects -= 1
+        // Recreate the request so no header follows a cross-host redirect.
+        let target = request.url.flatMap { url in
+            AppUpdateFeedSupport.publicURL(url.absoluteString) == nil ? nil : url
         }
-        completionHandler(URLRequest(url: url))
+        completionHandler(target.map { URLRequest(url: $0) })
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        completion(error == nil && accepted ? .data(data) : result)
+        switch state {
+        case .missing: completion(.absent)
+        case .receiving where error == nil: completion(.data(body))
+        default: completion(.failed)
+        }
     }
 }

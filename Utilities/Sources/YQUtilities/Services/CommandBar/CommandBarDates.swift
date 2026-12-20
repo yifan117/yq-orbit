@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Rebuilt date query detection and calendar rendering.
 
 import Foundation
 
@@ -81,195 +82,142 @@ enum CommandBarDates {
         "colonia": "Cologne", "estocolmo": "Stockholm", "hamburgo": "Hamburg",
     ]
 
-    /// Every time zone by the folded name of the city in its identifier, built
-    /// once. "America/Sao_Paulo" answers to "sao paulo".
+    private static func city(_ identifier: String) -> String {
+        let name = identifier.split(separator: "/").last.map(String.init) ?? identifier
+        return name.replacingOccurrences(of: "_", with: " ")
+    }
+
     private static let zonesByCity: [String: TimeZone] = {
-        var map: [String: TimeZone] = [:]
-        for identifier in TimeZone.knownTimeZoneIdentifiers {
-            guard let zone = TimeZone(identifier: identifier) else { continue }
-            guard let city = identifier.split(separator: "/").last else { continue }
-            let name = CommandBarSearch.normalized(
-                city.replacingOccurrences(of: "_", with: " "))
-            // The first identifier wins: the list is sorted, and the plain
-            // "Europe/London" comes before any legacy link to it.
-            if map[name] == nil { map[name] = zone }
+        let entries = TimeZone.knownTimeZoneIdentifiers.compactMap { id -> (String, TimeZone)? in
+            guard let zone = TimeZone(identifier: id) else { return nil }
+            return (CommandBarSearch.normalized(city(id)), zone)
         }
-        for (alias, city) in placeAliases {
-            let name = CommandBarSearch.normalized(city.replacingOccurrences(of: "_", with: " "))
-            if let zone = map[name] { map[alias] = zone }
+        var zones = Dictionary(entries, uniquingKeysWith: { first, _ in first })
+        for (alias, target) in placeAliases {
+            if let match = zones[CommandBarSearch.normalized(city(target))] { zones[alias] = match }
         }
-        return map
+        return zones
     }()
 
-    // MARK: - Answering
+    // Gather evidence for all three kinds of question in a single scan.
+    // A failed calendar operation can still fall through to another reading.
+    private struct Question {
+        var shift: (Int, Calendar.Component)?
+        var directed = false
+        var reverse = false
+        var writtenDate: String?
+        var clock = false
+        var place: [String] = []
+
+        init?(_ input: String) {
+            let text = input.trimmingCharacters(in: .whitespaces)
+            guard text.count <= 80 else { return nil }
+            let words = CommandBarSearch.normalized(text).split(separator: " ").map(String.init)
+            guard words.count > 1 else { return nil }
+            var previous: String?
+            for (i, word) in words.enumerated() {
+                if shift == nil, let unit = units[word], let previous,
+                   let n = Int(previous), (-10_000...10_000).contains(n) {
+                    shift = (n, unit)
+                }
+                previous = word
+                let future = futureWords.contains(word)
+                let past = pastWords.contains(word)
+                if future || past || todayWords.contains(word) { directed = true }
+                if past || word == "-" { reverse = true }
+                if writtenDate == nil, untilWords.contains(word), i + 1 < words.count {
+                    writtenDate = words[(i + 1)...].joined(separator: " ")
+                }
+                if timeWords.contains(word) {
+                    clock = true
+                } else if !future && word != "a" && word != "at" && word != "de" {
+                    place.append(word)
+                }
+            }
+        }
+
+        var zone: TimeZone? {
+            guard clock, let last = place.last else { return nil }
+            return zonesByCity[place.joined(separator: " ")] ?? zonesByCity[last]
+        }
+    }
 
     static func evaluate(_ input: String,
                          now: Date = Date(),
                          calendar: Calendar = .current,
                          locale: Locale = .current) -> Result? {
-        let trimmed = input.trimmingCharacters(in: .whitespaces)
-        guard trimmed.count <= 80 else { return nil }
-        let tokens = CommandBarSearch.normalized(trimmed).split(separator: " ").map(String.init)
-        guard tokens.count >= 2 else { return nil }
-
-        if let result = relativeDate(tokens, now: now, calendar: calendar, locale: locale) {
-            return result
+        guard let query = Question(input) else { return nil }
+        let context = Context(now: now, calendar: calendar, locale: locale)
+        if query.directed, let (count, component) = query.shift,
+           let date = calendar.date(byAdding: component, value: query.reverse ? -count : count, to: now) {
+            let weekday = DateFormatter()
+            weekday.locale = locale
+            weekday.setLocalizedDateFormatFromTemplate("EEEE")
+            return Result(formatted: context.render(date), detail: weekday.string(from: date))
         }
-        if let result = daysUntil(tokens, now: now, calendar: calendar, locale: locale) {
-            return result
+        if let text = query.writtenDate, let answer = context.countdown(text) { return answer }
+        guard let zone = query.zone else { return nil }
+        let time = context.render(now, dateStyle: .none, timeStyle: .short, zone: zone)
+        let day = context.render(now, dateStyle: .full, zone: zone)
+        return Result(formatted: time, detail: "\(city(zone.identifier)) · \(day)")
+    }
+
+    private struct Context {
+        let now: Date
+        let calendar: Calendar
+        let locale: Locale
+
+        func render(_ date: Date, dateStyle: DateFormatter.Style = .long,
+                    timeStyle: DateFormatter.Style = .none, zone: TimeZone? = nil) -> String {
+            let writer = DateFormatter()
+            writer.locale = locale
+            if let zone { writer.timeZone = zone }
+            writer.dateStyle = dateStyle
+            writer.timeStyle = timeStyle
+            return writer.string(from: date)
         }
-        return timeSomewhereElse(tokens, now: now, locale: locale)
-    }
 
-    /// "in 3 weeks", "daqui 3 semanas", "3 days ago", "hoje + 10 dias".
-    private static func relativeDate(_ tokens: [String],
-                                     now: Date,
-                                     calendar: Calendar,
-                                     locale: Locale) -> Result? {
-        // The number and its unit have to sit together; everything else in the
-        // phrase only decides which way to count.
-        var amount: Int?
-        var component: Calendar.Component?
-        for index in tokens.indices.dropLast() {
-            guard let value = Int(tokens[index]), value.magnitude <= 10_000,
-                  let unit = units[tokens[index + 1]] else { continue }
-            amount = value
-            component = unit
-            break
+        func countdown(_ text: String) -> Result? {
+            let today = calendar.startOfDay(for: now)
+            guard let target = read(text, starting: today),
+                  let distance = calendar.dateComponents([.day], from: today,
+                                                         to: calendar.startOfDay(for: target)).day else { return nil }
+            var local = calendar
+            local.locale = locale
+            let duration = DateComponentsFormatter()
+            duration.allowedUnits = .day
+            duration.unitsStyle = .full
+            duration.calendar = local
+            guard let label = duration.string(from: DateComponents(day: abs(distance))) else { return nil }
+            return Result(formatted: label, detail: render(target))
         }
-        guard let amount, let component else { return nil }
 
-        let hasToday = tokens.contains(where: todayWords.contains)
-        let hasPast = tokens.contains(where: pastWords.contains)
-        let hasFuture = tokens.contains(where: futureWords.contains)
-        let hasMinus = tokens.contains("-")
-        // Without a direction "3 days" is not a question, and answering it
-        // would push aside whatever the person was really looking for.
-        guard hasToday || hasPast || hasFuture else { return nil }
+        private func read(_ text: String, starting today: Date) -> Date? {
+            let reader = DateFormatter()
+            reader.locale = locale
+            reader.calendar = calendar
+            reader.dateStyle = .short
+            if let explicit = reader.date(from: text) { return explicit }
 
-        let backwards = hasPast || hasMinus
-        guard let date = calendar.date(byAdding: component,
-                                       value: backwards ? -amount : amount,
-                                       to: now) else { return nil }
-        return Result(formatted: longDate(date, locale: locale),
-                      detail: weekday(date, locale: locale))
-    }
+            // For dates without a year use the locale's month/day ordering.
+            // Round-trip both fields so invalid days cannot roll into March.
+            let fields = text.split { !$0.isNumber }.compactMap { Int($0) }
+            guard fields.count == 2 else { return nil }
+            let pattern = DateFormatter.dateFormat(fromTemplate: "yMd", options: 0, locale: locale) ?? ""
+            let dayFirst = pattern.contains("M") && pattern.first(where: { $0 == "M" || $0 == "d" }) == "d"
+            let day = fields[dayFirst ? 0 : 1]
+            let month = fields[dayFirst ? 1 : 0]
+            guard (1...12).contains(month), (1...31).contains(day) else { return nil }
 
-    /// "days until 25/12", "dias ate 25/12": how far away a written date is.
-    private static func daysUntil(_ tokens: [String],
-                                  now: Date,
-                                  calendar: Calendar,
-                                  locale: Locale) -> Result? {
-        guard let untilIndex = tokens.firstIndex(where: untilWords.contains),
-              untilIndex + 1 < tokens.count else { return nil }
-        let written = tokens[(untilIndex + 1)...].joined(separator: " ")
-        guard let target = parseDate(written, now: now, calendar: calendar, locale: locale)
-        else { return nil }
-        let startOfToday = calendar.startOfDay(for: now)
-        let startOfTarget = calendar.startOfDay(for: target)
-        guard let days = calendar.dateComponents([.day], from: startOfToday, to: startOfTarget).day
-        else { return nil }
-        let formatter = DateComponentsFormatter()
-        formatter.calendar = {
-            var calendar = calendar
-            calendar.locale = locale
-            return calendar
-        }()
-        formatter.allowedUnits = [.day]
-        formatter.unitsStyle = .full
-        guard let counted = formatter.string(from: DateComponents(day: abs(days)))
-        else { return nil }
-        return Result(formatted: counted, detail: longDate(target, locale: locale))
-    }
-
-    /// "time in tokyo", "hora em londres", "tokyo time".
-    private static func timeSomewhereElse(_ tokens: [String],
-                                          now: Date,
-                                          locale: Locale) -> Result? {
-        guard tokens.contains(where: timeWords.contains) else { return nil }
-        // Whatever is left after the time word and the little joining words is
-        // the name of the place, which may well be two words long.
-        let rest = tokens.filter { !timeWords.contains($0) && !futureWords.contains($0)
-            && $0 != "a" && $0 != "at" && $0 != "de" }
-        guard !rest.isEmpty else { return nil }
-        let name = rest.joined(separator: " ")
-        guard let zone = zonesByCity[name] ?? zonesByCity[rest[rest.count - 1]] else { return nil }
-
-        let time = DateFormatter()
-        time.locale = locale
-        time.timeZone = zone
-        time.dateStyle = .none
-        time.timeStyle = .short
-        let day = DateFormatter()
-        day.locale = locale
-        day.timeZone = zone
-        day.dateStyle = .full
-        day.timeStyle = .none
-        let place = zone.identifier.split(separator: "/").last
-            .map { $0.replacingOccurrences(of: "_", with: " ") } ?? zone.identifier
-        return Result(formatted: time.string(from: now),
-                      detail: place + " · " + day.string(from: now))
-    }
-
-    // MARK: - Writing and reading dates
-
-    private static func longDate(_ date: Date, locale: Locale) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.dateStyle = .long
-        formatter.timeStyle = .none
-        return formatter.string(from: date)
-    }
-
-    private static func weekday(_ date: Date, locale: Locale) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.setLocalizedDateFormatFromTemplate("EEEE")
-        return formatter.string(from: date)
-    }
-
-    /// A date the person wrote, read the way their Mac writes dates. A year
-    /// left out means the next time that day comes around, which is what
-    /// someone counting the days to a birthday means.
-    private static func parseDate(_ written: String,
-                                  now: Date,
-                                  calendar: Calendar,
-                                  locale: Locale) -> Date? {
-        let short = DateFormatter()
-        short.locale = locale
-        short.calendar = calendar
-        short.dateStyle = .short
-        short.timeStyle = .none
-        if let date = short.date(from: written) { return date }
-
-        // Without a year the formatter refuses, so the missing year is filled
-        // in: the first year, from this one, where that day exists and has not
-        // gone by. A 29 February waits for the next leap year instead of
-        // sliding into a neighbouring day.
-        let parts = written.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-        guard parts.count == 2 else { return nil }
-        let order = dayComesFirst(locale: locale)
-        let day = order ? parts[0] : parts[1]
-        let month = order ? parts[1] : parts[0]
-        guard (1...31).contains(day), (1...12).contains(month) else { return nil }
-        let year = calendar.component(.year, from: now)
-        let startOfToday = calendar.startOfDay(for: now)
-        for candidateYear in year...(year + 8) {
-            let components = DateComponents(year: candidateYear, month: month, day: day)
-            guard let candidate = calendar.date(from: components),
-                  calendar.component(.month, from: candidate) == month,
-                  calendar.component(.day, from: candidate) == day,
-                  candidate >= startOfToday else { continue }
-            return candidate
+            let year = calendar.component(.year, from: now)
+            var request = DateComponents(month: month, day: day)
+            for delta in 0...8 {
+                request.year = year + delta
+                guard let occurrence = calendar.date(from: request), occurrence >= today else { continue }
+                let actual = calendar.dateComponents([.month, .day], from: occurrence)
+                if actual.month == month && actual.day == day { return occurrence }
+            }
+            return nil
         }
-        return nil
-    }
-
-    /// Whether this Mac writes the day before the month.
-    private static func dayComesFirst(locale: Locale) -> Bool {
-        let format = DateFormatter.dateFormat(fromTemplate: "yMd", options: 0, locale: locale) ?? "M/d/y"
-        guard let day = format.firstIndex(of: "d"), let month = format.firstIndex(of: "M")
-        else { return false }
-        return day < month
     }
 }

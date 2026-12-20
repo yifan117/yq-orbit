@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Rebuild media sizing, rename expansion, profile transfers and file collision handling.
 
 import CoreGraphics
 import Darwin
@@ -180,26 +181,48 @@ struct MediaImageResizeMode: Codable, Equatable {
     }
 
     func targetSize(for source: CGSize) -> CGSize {
-        let sourceWidth = max(1, abs(source.width))
-        let sourceHeight = max(1, abs(source.height))
+        let image = MediaDimensions(source)
+        let requested = CGSize(width: max(1, width), height: max(1, height))
+        let output: CGSize
         switch kind {
         case .none:
-            return CGSize(width: Int(sourceWidth.rounded()), height: Int(sourceHeight.rounded()))
+            output = image.size
         case .maxDimension:
-            let maxSide = CGFloat(max(1, maxDimension))
-            let scale = min(1, maxSide / max(sourceWidth, sourceHeight))
-            return MediaSupport.integralImageSize(width: sourceWidth * scale, height: sourceHeight * scale)
+            output = image.fitting(limit: maxDimension)
         case .width:
-            let outWidth = CGFloat(max(1, width))
-            let outHeight = outWidth * sourceHeight / sourceWidth
-            return MediaSupport.integralImageSize(width: outWidth, height: outHeight)
+            output = CGSize(width: requested.width, height: requested.width * image.size.height / image.size.width)
         case .height:
-            let outHeight = CGFloat(max(1, height))
-            let outWidth = outHeight * sourceWidth / sourceHeight
-            return MediaSupport.integralImageSize(width: outWidth, height: outHeight)
+            output = CGSize(width: requested.height * image.size.width / image.size.height, height: requested.height)
         case .exact:
-            return CGSize(width: max(1, width), height: max(1, height))
+            return requested
         }
+        return MediaSupport.integralImageSize(width: output.width, height: output.height)
+    }
+}
+
+/// Keep fractional pixel extents until the specific renderer chooses rounding.
+private struct MediaDimensions {
+    let size: CGSize
+    var longest: CGFloat { max(size.width, size.height) }
+
+    init(_ size: CGSize) {
+        self.size = CGSize(width: max(1, abs(size.width)), height: max(1, abs(size.height)))
+    }
+
+    func fitting(limit: Int) -> CGSize {
+        scaled(by: CGFloat(max(1, limit)) / longest)
+    }
+
+    func decoded(for target: MediaDimensions, mode: MediaImageExactResizeMode) -> CGSize {
+        let x = target.size.width / size.width
+        let y = target.size.height / size.height
+        // Stretch also needs enough pixels to sample the more demanding axis.
+        return scaled(by: mode == .fit ? min(x, y) : max(x, y))
+    }
+
+    private func scaled(by ratio: CGFloat) -> CGSize {
+        let factor = min(1, max(0, ratio))
+        return CGSize(width: size.width * factor, height: size.height * factor)
     }
 }
 
@@ -293,48 +316,33 @@ struct MediaImageRenamePattern: Codable, Equatable {
                         date: Date = Date(),
                         size: CGSize,
                         format: MediaImageFormat) -> String {
-        let pattern = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{name}" : rawValue
-        let baseName = MediaSupport.visibleOutputBaseName(for: inputURL)
-        var output = pattern
-            .replacingOccurrences(of: "{name}", with: baseName)
-            .replacingOccurrences(of: "{date}", with: Self.dateFormatter.string(from: date))
-            .replacingOccurrences(of: "{time}", with: Self.timeFormatter.string(from: date))
-            .replacingOccurrences(of: "{datetime}", with: Self.dateTimeFormatter.string(from: date))
-            .replacingOccurrences(of: "{width}", with: "\(max(1, Int(size.width.rounded())))")
-            .replacingOccurrences(of: "{height}", with: "\(max(1, Int(size.height.rounded())))")
-            .replacingOccurrences(of: "{format}", with: format.fileExtension)
-            .replacingOccurrences(of: "{ext}", with: format.fileExtension)
-            .replacingOccurrences(of: "{index}", with: "\(max(1, index))")
-            .replacingOccurrences(of: "{counter}", with: "\(max(1, index))")
-        for digits in 2...6 {
-            output = output.replacingOccurrences(of: "{index:0\(digits)}",
-                                                 with: String(format: "%0\(digits)d", max(1, index)))
-            output = output.replacingOccurrences(of: "{counter:0\(digits)}",
-                                                 with: String(format: "%0\(digits)d", max(1, index)))
+        let number = max(1, index)
+        let stamp = Self.timestamp.string(from: date)
+        let fields: [(String, String)] = [
+            ("name", MediaSupport.visibleOutputBaseName(for: inputURL)),
+            ("date", String(stamp.dropLast(7))),
+            ("time", String(stamp.suffix(6))),
+            ("datetime", stamp),
+            ("width", String(max(1, Int(size.width.rounded())))),
+            ("height", String(max(1, Int(size.height.rounded())))),
+            ("format", format.fileExtension), ("ext", format.fileExtension)
+        ]
+        // Expand the name first since a source filename may itself contain tokens.
+        var result = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{name}" : rawValue
+        for (key, value) in fields {
+            result = result.replacingOccurrences(of: "{\(key)}", with: value)
         }
-        let clean = MediaSupport.sanitizedFileBaseName(output)
-        return clean.isEmpty ? baseName : clean
+        for digits in 1...6 {
+            let specifier = digits == 1 ? "" : ":0\(digits)"
+            let value = digits == 1 ? String(number) : String(format: "%0\(digits)d", number)
+            for key in ["index", "counter"] {
+                result = result.replacingOccurrences(of: "{\(key)\(specifier)}", with: value)
+            }
+        }
+        return MediaSupport.sanitizedFileBaseName(result)
     }
 
-    private static let dateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMdd"
-        return formatter
-    }()
-
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "HHmmss"
-        return formatter
-    }()
-
-    private static let dateTimeFormatter: DateFormatter = {
+    private static let timestamp: DateFormatter = {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -535,30 +543,31 @@ enum MediaSupport {
                               frameRate: Double,
                               hasAudio: Bool,
                               scale: Double = 1) -> MediaVideoSizePlan? {
-        guard targetBytes > 0,
-              duration.isFinite, duration > 0,
-              sourceSize.width.isFinite, sourceSize.height.isFinite,
-              sourceSize.width > 0, sourceSize.height > 0,
-              scale.isFinite, scale > 0
-        else { return nil }
+        guard duration > 0, duration.isFinite, targetBytes > 0,
+              scale > 0, scale.isFinite, sourceSize.width > 0, sourceSize.width.isFinite,
+              sourceSize.height > 0, sourceSize.height.isFinite else { return nil }
+
+        // Allocate audio once. Only the remaining video budget changes on retry.
+        let total = (Double(targetBytes) * 8 * targetSizeHeadroom / duration).rounded(.down)
+        let audio = hasAudio ? targetAudioBitRate(targetBytes: targetBytes, duration: duration) : 0
+        guard let available = Int(exactly: total),
+              let rate = Int(exactly: (Double(available - audio) * min(scale, 1)).rounded(.towardZero)),
+              rate >= minimumTargetVideoBitRate else { return nil }
 
         let fps = sanitizedFPS(frameRate, fallback: 30, maxFPS: 60)
-        let audio = hasAudio ? targetAudioBitRate(targetBytes: targetBytes, duration: duration) : 0
-        let budget = Int((Double(targetBytes) * 8 * targetSizeHeadroom / duration).rounded(.down)) - audio
-        let video = Int(Double(budget) * Swift.min(1, scale))
-        guard video >= minimumTargetVideoBitRate else { return nil }
+        let area = Double(rate) / (fps * targetBitsPerPixel)
+        guard let size = videoFrame(source: sourceSize, pixelBudget: area) else { return nil }
+        return MediaVideoSizePlan(size: size, videoBitRate: rate, audioBitRate: audio)
+    }
 
-        let affordablePixels = Double(video) / (fps * targetBitsPerPixel)
-        let sourcePixels = Double(sourceSize.width) * Double(sourceSize.height)
-        let longestEdge = Double(Swift.max(sourceSize.width, sourceSize.height))
-        let ratio = Swift.min(1, (affordablePixels / sourcePixels).squareRoot())
-        // A tiny frame is worse than a soft one, so scaling stops at 480 on the
-        // long edge even when the budget would buy less.
-        let floorRatio = Swift.min(1, 480 / longestEdge)
-        let maxDimension = Int((longestEdge * Swift.max(ratio, floorRatio)).rounded())
-        return MediaVideoSizePlan(size: scaledEvenSize(source: sourceSize, maxDimension: maxDimension),
-                                  videoBitRate: video,
-                                  audioBitRate: audio)
+    private static func videoFrame(source: CGSize, pixelBudget: Double) -> CGSize? {
+        let edge = max(source.width, source.height)
+        let area = source.width * source.height
+        let reduction = (pixelBudget / area).squareRoot()
+        // Never enlarge the source or ask for less than 480 on its long side.
+        let ratio = min(1, max(480 / edge, reduction))
+        guard let limit = Int(exactly: (edge * ratio).rounded()) else { return nil }
+        return scaledEvenSize(source: source, maxDimension: limit)
     }
 
     static func targetAudioBitRate(targetBytes: Int64, duration: Double) -> Int {
@@ -598,52 +607,35 @@ enum MediaSupport {
     /// survives a lower rate better than detail survives a smaller frame.
     static func gifSizePlan(width: Int, fps: Double,
                             actualBytes: Int64, targetBytes: Int64) -> MediaGIFSizePlan? {
-        guard actualBytes > 0, targetBytes > 0, actualBytes > targetBytes else { return nil }
-        let currentWidth = Swift.max(1, width)
-        let currentFPS = sanitizedFPS(fps, fallback: 12, maxFPS: 30)
-        let ratio = Swift.min(0.9, Double(targetBytes) * targetSizeHeadroom / Double(actualBytes))
-        let nextFPS = Swift.max(minimumTargetGIFFPS, (currentFPS * ratio).rounded())
-        let remaining = Swift.min(1, ratio / (nextFPS / currentFPS))
-        let nextWidth = Swift.max(minimumTargetGIFWidth,
-                                  Int((Double(currentWidth) * remaining.squareRoot()).rounded()))
-        guard nextWidth < currentWidth || nextFPS < currentFPS else { return nil }
-        return MediaGIFSizePlan(width: nextWidth, fps: nextFPS)
+        guard targetBytes > 0, actualBytes > targetBytes else { return nil }
+        let start = MediaGIFSizePlan(width: max(1, width), fps: sanitizedFPS(fps, fallback: 12, maxFPS: 30))
+        let keep = min(0.9, Double(targetBytes) * targetSizeHeadroom / Double(actualBytes))
+        let rate = max(minimumTargetGIFFPS, (start.fps * keep).rounded())
+        // Spend the reduction on frame count first. Each linear dimension
+        // then absorbs the square root of the remaining area reduction.
+        let retainedFrames = rate / start.fps
+        let factor = min(1, keep / retainedFrames).squareRoot()
+        guard let adjusted = Int(exactly: (Double(start.width) * factor).rounded()) else { return nil }
+        let result = MediaGIFSizePlan(width: max(minimumTargetGIFWidth, adjusted), fps: rate)
+        return result.width < start.width || result.fps < start.fps ? result : nil
     }
 
     static func imageDecodeMaxPixel(sourceSize: CGSize,
                                     targetSize: CGSize,
                                     resizeMode: MediaImageResizeMode) -> Int? {
-        let sourceWidth = max(1, abs(sourceSize.width))
-        let sourceHeight = max(1, abs(sourceSize.height))
-        let targetWidth = max(1, abs(targetSize.width))
-        let targetHeight = max(1, abs(targetSize.height))
-        guard resizeMode.kind == .exact else {
-            let maxPixel = max(1, Int(max(targetWidth, targetHeight).rounded(.up)))
-            return imageRenderSizeIsSafe(targetSize) ? maxPixel : nil
+        let decoded: CGSize
+        if resizeMode.kind == .exact {
+            decoded = MediaDimensions(sourceSize).decoded(for: MediaDimensions(targetSize), mode: resizeMode.exactMode)
+        } else {
+            decoded = targetSize
         }
-        let horizontalScale = targetWidth / sourceWidth
-        let verticalScale = targetHeight / sourceHeight
-        let requiredScale: CGFloat
-        switch resizeMode.exactMode {
-        case .fit:
-            requiredScale = min(horizontalScale, verticalScale)
-        case .fill, .stretch:
-            requiredScale = max(horizontalScale, verticalScale)
-        }
-        let decodeScale = min(1, max(0, requiredScale))
-        let decodedSize = CGSize(width: sourceWidth * decodeScale,
-                                 height: sourceHeight * decodeScale)
-        guard imageRenderSizeIsSafe(decodedSize) else { return nil }
-        return max(1, Int((max(sourceWidth, sourceHeight) * decodeScale).rounded(.up)))
+        guard imageRenderSizeIsSafe(decoded) else { return nil }
+        return Int(max(abs(decoded.width), abs(decoded.height)).rounded(.up))
     }
 
     static func scaledEvenSize(source: CGSize, maxDimension: Int) -> CGSize {
-        let width = max(1, abs(source.width))
-        let height = max(1, abs(source.height))
-        let maxSide = CGFloat(max(2, maxDimension))
-        let scale = min(1, maxSide / max(width, height))
-        return CGSize(width: CGFloat(even(max(2, Int((width * scale).rounded())))),
-                      height: CGFloat(even(max(2, Int((height * scale).rounded())))))
+        let size = MediaDimensions(source).fitting(limit: max(2, maxDimension))
+        return CGSize(width: even(Int(size.width.rounded())), height: even(Int(size.height.rounded())))
     }
 
     static func scaledVideoSize(source: CGSize, maxDimension: Int) -> CGSize {
@@ -796,43 +788,52 @@ enum MediaSupport {
     }
 
     static func portableImageProfiles(_ rawValue: String) -> String? {
-        guard let data = rawValue.data(using: .utf8),
-              var profiles = try? JSONDecoder().decode([MediaImageProfile].self, from: data) else {
+        guard let profiles = try? JSONDecoder().decode([MediaImageProfile].self, from: Data(rawValue.utf8)) else {
             return nil
         }
-        for index in profiles.indices {
-            var watermark = profiles[index].options.watermark
-            watermark.kind = watermark.kind.withoutLogo(text: watermark.text)
-            watermark.logoPath = ""
-            profiles[index].options.watermark = watermark
+        let portable = profiles.map { profile in
+            var copy = profile
+            let mark = profile.options.watermark
+            copy.options.watermark.kind = mark.kind.withoutLogo(text: mark.text)
+            copy.options.watermark.logoPath = ""
+            return copy
         }
-        guard let portableData = try? JSONEncoder().encode(profiles) else { return nil }
-        return String(data: portableData, encoding: .utf8)
+        return encodeProfiles(portable)
     }
 
-    /// Only the matching profile on this Mac can supply a logo. A rename,
-    /// reorder or new profile in the portable file does not change its identity.
+    private static func encodeProfiles(_ profiles: [MediaImageProfile]) -> String? {
+        guard let bytes = try? JSONEncoder().encode(profiles) else { return nil }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    // Once an ID occurs twice it stays disqualified, even on a third occurrence.
+    private static func uniqueProfileIndices(_ profiles: [MediaImageProfile]) -> [String: Int] {
+        var seen = Set<String>()
+        var indices = [String: Int]()
+        for (offset, profile) in profiles.enumerated() where !profile.id.isEmpty {
+            indices[profile.id] = seen.insert(profile.id).inserted ? offset : nil
+        }
+        return indices
+    }
+
+    /// Local logos can only follow a unique identity on both sides of the transfer.
     static func restoringProfileLogos(_ portable: String, local: String) -> String {
         let decoder = JSONDecoder()
-        guard var profiles = try? decoder.decode([MediaImageProfile].self, from: Data(portable.utf8)),
-              let saved = try? decoder.decode([MediaImageProfile].self, from: Data(local.utf8)) else {
-            return portable
+        guard var incoming = try? decoder.decode([MediaImageProfile].self, from: Data(portable.utf8)),
+              let saved = try? decoder.decode([MediaImageProfile].self, from: Data(local.utf8)) else { return portable }
+        let localIndex = uniqueProfileIndices(saved)
+        var changed = false
+        for (id, position) in uniqueProfileIndices(incoming) {
+            guard let source = localIndex[id] else { continue }
+            let mark = saved[source].options.watermark
+            var replacement = incoming[position].options.watermark
+            guard mark.usesLogo, replacement.kind == mark.kind.withoutLogo(text: mark.text) else { continue }
+            replacement.kind = mark.kind
+            replacement.logoPath = mark.logoPath
+            incoming[position].options.watermark = replacement
+            changed = true
         }
-        let byID = Dictionary(grouping: saved, by: \.id)
-        let incomingIDs = Dictionary(grouping: profiles, by: \.id)
-        var restored = false
-        for index in profiles.indices {
-            let id = profiles[index].id
-            guard !id.isEmpty, incomingIDs[id]?.count == 1, let matches = byID[id], matches.count == 1,
-                  let original = matches.first?.options.watermark, original.usesLogo,
-                  profiles[index].options.watermark.kind == original.kind.withoutLogo(text: original.text)
-            else { continue }
-            profiles[index].options.watermark.kind = original.kind
-            profiles[index].options.watermark.logoPath = original.logoPath
-            restored = true
-        }
-        guard restored, let data = try? JSONEncoder().encode(profiles) else { return portable }
-        return String(decoding: data, as: UTF8.self)
+        return changed ? (encodeProfiles(incoming) ?? portable) : portable
     }
 
     static func integralImageSize(width: CGFloat, height: CGFloat) -> CGSize {
@@ -843,41 +844,36 @@ enum MediaSupport {
     private static func uniqueOutputURL(candidate: URL,
                                         reservedPaths: Set<String> = [],
                                         fileManager: FileManager = .default) -> URL {
-        guard !reservedPaths.contains(candidate.standardizedFileURL.path),
-              !fileManager.fileExists(atPath: candidate.path) else {
-            let directory = candidate.deletingLastPathComponent()
-            let base = candidate.deletingPathExtension().lastPathComponent
-            let ext = candidate.pathExtension
-            var index = 2
-            while true {
-                let suffix = " \(index)"
-                let uniqueBase = sanitizedFileBaseName(base,
-                                                       fileExtension: ext,
-                                                       uniquenessSuffixByteReservation: suffix.utf8.count)
-                let url = directory.appendingPathComponent("\(uniqueBase)\(suffix)").appendingPathExtension(ext)
-                if !reservedPaths.contains(url.standardizedFileURL.path),
-                   !fileManager.fileExists(atPath: url.path) { return url }
-                index += 1
-            }
+        func occupied(_ url: URL) -> Bool {
+            reservedPaths.contains(url.standardizedFileURL.path) || fileManager.fileExists(atPath: url.path)
         }
-        return candidate
+        guard occupied(candidate) else { return candidate }
+        let parent = candidate.deletingLastPathComponent()
+        let original = candidate.deletingPathExtension().lastPathComponent
+        let ext = candidate.pathExtension
+        var counter = 1
+        var next: URL
+        repeat {
+            counter += 1
+            let suffix = " \(counter)"
+            let stem = sanitizedFileBaseName(original, fileExtension: ext,
+                                             uniquenessSuffixByteReservation: suffix.utf8.count)
+            next = parent.appendingPathComponent(stem + suffix).appendingPathExtension(ext)
+        } while occupied(next)
+        return next
     }
 
     static func fileURLsReferToSameItem(_ lhs: URL, _ rhs: URL) -> Bool {
-        var left = stat()
-        var right = stat()
-        let leftExists = lhs.withUnsafeFileSystemRepresentation { path in
-            path.map { stat($0, &left) == 0 } ?? false
+        func identity(_ url: URL) -> (dev_t, ino_t)? {
+            url.withUnsafeFileSystemRepresentation { path in
+                var info = stat()
+                guard let path, stat(path, &info) == 0 else { return nil }
+                return (info.st_dev, info.st_ino)
+            }
         }
-        let rightExists = rhs.withUnsafeFileSystemRepresentation { path in
-            path.map { stat($0, &right) == 0 } ?? false
-        }
-        if leftExists, rightExists {
-            return left.st_dev == right.st_dev && left.st_ino == right.st_ino
-        }
-        let leftPath = lhs.resolvingSymlinksInPath().standardizedFileURL.path
-        let rightPath = rhs.resolvingSymlinksInPath().standardizedFileURL.path
-        return leftPath == rightPath
+        if let a = identity(lhs), let b = identity(rhs) { return a == b }
+        return lhs.resolvingSymlinksInPath().standardizedFileURL.path ==
+            rhs.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     static func temporaryOutputURL(for outputURL: URL,
@@ -979,14 +975,13 @@ enum MediaSupport {
     }
 
     private static func prefix(_ value: String, maxUTF8Bytes: Int) -> String {
-        var result = ""
-        var usedBytes = 0
-        for character in value {
-            let count = String(character).utf8.count
-            guard usedBytes + count <= maxUTF8Bytes else { break }
-            result.append(character)
-            usedBytes += count
+        var end = value.startIndex
+        let bytes = value.utf8
+        while end < value.endIndex {
+            let next = value.index(after: end)
+            if bytes.distance(from: value.startIndex, to: next) > maxUTF8Bytes { break }
+            end = next
         }
-        return result
+        return String(value[..<end])
     }
 }

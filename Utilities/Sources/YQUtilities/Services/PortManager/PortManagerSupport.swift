@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 
@@ -50,38 +51,45 @@ enum PortManagerSupport {
     }
 
     static func parseLsof(_ text: String) -> [PortManagerEntry] {
-        var name = "", pid: Int32 = 0, address = "", port = 0, proto = "TCP"
-        var rows: [PortManagerEntry] = []
-        var seen = Set<String>()
-        for line in text.split(separator: "\n").map(String.init) {
-            guard let type = line.first else { continue }
-            let value = String(line.dropFirst())
-            switch type {
-            case "p":
-                pid = Int32(value) ?? 0; port = 0; address = ""
-            case "c": name = value
-            case "P": proto = value
-            case "n":
-                address = value
-                // A connected socket names its peer after "->"; its last port is
-                // the remote one, and the socket is not waiting for anyone.
-                // UDP has no LISTEN state to filter these out, so skip them here.
-                guard !value.contains("->"), let last = value.split(separator: ":").last, let parsed = Int(last) else {
-                    port = 0
-                    continue
-                }
-                port = parsed
-                if pid > 0 && port > 0 {
-                    let key = "\(proto)|\(port)|\(address)|\(pid)"
-                    if seen.insert(key).inserted {
-                        rows.append(.init(port: port, protocolName: proto, address: address,
-                                          pid: pid, processName: name, startedAt: nil))
-                    }
-                }
-            case "T": continue
-            default: continue
+        var process: Int32 = 0
+        var command = ""
+        var transport = "TCP"
+        var seen = Set<Binding>()
+        var entries: [PortManagerEntry] = []
+
+        for field in text.split(separator: "\n") {
+            let value = field.dropFirst()
+            switch field.first {
+            case "p": process = Int32(value) ?? 0
+            case "c": command = String(value)
+            case "P": transport = String(value)
+            case "n" where process > 0:
+                guard let socket = Binding(value, pid: process, transport: transport),
+                      seen.insert(socket).inserted else { continue }
+                entries.append(PortManagerEntry(port: socket.port, protocolName: transport,
+                                                address: socket.endpoint, pid: process,
+                                                processName: command, startedAt: nil))
+            default: break
             }
         }
-        return rows.sorted { $0.port == $1.port ? $0.processName < $1.processName : $0.port < $1.port }
+        return entries.sorted { ($0.port, $0.processName) < ($1.port, $1.processName) }
+    }
+
+    private struct Binding: Hashable {
+        let pid: Int32
+        let transport: String
+        let endpoint: String
+        let port: Int
+
+        init?(_ address: Substring, pid: Int32, transport: String) {
+            // Connected sockets end with their peer's port.
+            guard !address.contains("->"),
+                  let suffix = address.split(separator: ":").last,
+                  let number = Int(suffix), number > 0 else { return nil }
+            self.pid = pid
+            self.transport = transport
+            endpoint = String(address)
+            port = number
+        }
     }
 }

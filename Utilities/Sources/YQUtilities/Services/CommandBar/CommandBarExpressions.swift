@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Rebuilt tokenisation, expression parsing, evaluation and dimensional conversions.
 
 import Foundation
 
@@ -69,47 +70,14 @@ enum CommandBarExpressions {
     static func parse(_ input: String,
                       decimalSeparator: String,
                       groupingSeparator: String) -> Parsed? {
-        // Preserve valid cubic-foot expressions. Try explicit inch marks before
-        // assuming an omitted mark or reading a division as fractional inches.
-        for reading in CompactFeetReading.allCases {
-            var hasAlternative = false
-            var fractions: [MeasuredFraction] = []
-            if let tokens = tokenize(input, decimalSeparator: decimalSeparator,
-                                     groupingSeparator: groupingSeparator, fractions: &fractions,
-                                     compactFeet: reading, hasAlternative: &hasAlternative),
-               let parsed = parse(tokens, fractions: fractions) { return parsed }
-            if !hasAlternative { break }
+        let characters = Array(input)
+        let separators = Separators(decimalSeparator: decimalSeparator, groupingSeparator: groupingSeparator)
+        for mode in CompactFeetReading.allCases {
+            var scan = Scanner(chars: characters, separators: separators, mode: mode)
+            if scan.scan(), let answer = scan.evaluate() { return answer }
+            if !scan.retry { break }
         }
         return nil
-    }
-
-    private static func parse(_ tokens: [Token], fractions: [MeasuredFraction]) -> Parsed? {
-        guard let closings = virtualClosings(for: tokens) else { return nil }
-        func evaluate(_ tokens: [Token]) -> Parsed? {
-            var parser = Parser(tokens: tokens + closings.map(Token.right))
-            guard let parsed = parser.parseWhole() else { return nil }
-            return Parsed(outcome: parsed.outcome, closingBrackets: closings,
-                          isCalculation: parsed.isCalculation)
-        }
-
-        // Both "2/20 ms to s" and "2/20 ms to Hz" are meaningful. For a
-        // frequency target let the ordinary division parser try 2 / (20 ms).
-        if !fractions.isEmpty, let connector = tokens.firstIndex(where: { $0 == .to || $0 == .inKeyword }),
-           case .unit(let target)? = tokens.dropFirst(connector + 1).first,
-           target.dimensions == CommandBarUnitCatalog.Dimensions(time: -1),
-           connector + 2 == tokens.count || [.to, .inKeyword].contains(tokens[connector + 2]) {
-            var division = tokens
-            for fraction in fractions.reversed() where fraction.index < connector {
-                guard case .unit(let unit) = tokens[fraction.index + 1],
-                      unit.dimensions.negated() == target.dimensions else { continue }
-                division.replaceSubrange(fraction.index...fraction.index, with: [
-                    .number(fraction.numerator, interesting: false), .divide,
-                    .number(fraction.denominator, interesting: false),
-                ])
-            }
-            if division.count != tokens.count, let answer = evaluate(division) { return answer }
-        }
-        return evaluate(tokens)
     }
 
     // MARK: - Tokens
@@ -166,445 +134,442 @@ enum CommandBarExpressions {
         case cubicFeet, markedInches, impliedInches, fractionalInches
     }
 
-    private static func tokenize(_ input: String,
-                                 decimalSeparator: String,
-                                 groupingSeparator: String,
-                                 fractions: inout [MeasuredFraction],
-                                 compactFeet: CompactFeetReading,
-                                 hasAlternative: inout Bool) -> [Token]? {
+    private struct Scanner {
+        let chars: [Character]
+        let separators: Separators
+        let mode: CompactFeetReading
+        var position = 0
         var tokens: [Token] = []
-        let characters = Array(input)
-        var index = 0
-        var argumentLists: [Function?] = []
-        let separators = Separators(decimalSeparator: decimalSeparator,
-                                    groupingSeparator: groupingSeparator)
+        var frames: [(close: Character, name: Function?)] = []
+        var fractions: [MeasuredFraction] = []
+        var retry = false
+        var sawUnit = false
 
-        /// Reads one "word" of a unit: a run of letters, or a lone unit symbol
-        /// such as the inch double-prime or the degree sign.
-        func readUnitWord(at p: inout Int) -> (raw: String, folded: String)? {
-            let start = p
-            if p < characters.count, characters[p].isLetter {
-                while p < characters.count, characters[p].isLetter { p += 1 }
-                // "m2", "cm3" and "ft3" are the names of the squared and cubed
-                // units; the digits are taken only when they complete a unit,
-                // so "5m" stays meters and "25m2" is an area.
-                var withDigits = p
-                while withDigits < characters.count, characters[withDigits].isNumber { withDigits += 1 }
-                if withDigits > p,
-                   CommandBarUnitCatalog.unit(named: fold(String(characters[start..<withDigits]))) != nil {
-                    p = withDigits
-                }
-            } else if p < characters.count, isUnitSymbol(characters[p]) {
-                p += 1
-                if characters[start] == "°", p < characters.count,
-                   ["c", "f"].contains(characters[p].lowercased()) { p += 1 }
-            } else {
-                return nil
-            }
-            let raw = String(characters[start..<p])
-            return (raw, fold(raw))
-        }
-
-        /// Matches the longest unit name starting here, so "fl oz", "square
-        /// feet" and "miles per hour" read as one unit and not as words.
-        func readUnit(at start: Int) -> (unit: CommandBarUnitCatalog.Unit, end: Int, raw: String)? {
-            var best: (unit: CommandBarUnitCatalog.Unit, end: Int, raw: String)?
-            var p = start
-            var words: [(raw: String, folded: String)] = []
-            while let word = readUnitWord(at: &p) {
-                words.append(word)
-                let joined = words.map(\.folded).joined(separator: " ")
-                let exact = words.count == 1 ? words[0].raw : nil
-                if let unit = CommandBarUnitCatalog.unit(named: joined, exact: exact) {
-                    best = (unit, p, words[0].raw)
-                }
-                // The scale in a catalog symbol such as L/100km is part of
-                // the unit. Keep that identity when Tab puts the symbol back.
-                if words.count == 1, p + 1 < characters.count, characters[p] == "/",
-                   characters[p + 1].isNumber {
-                    var end = p + 1
-                    while end < characters.count, characters[end].isNumber || characters[end].isLetter { end += 1 }
-                    let raw = String(characters[start..<end])
-                    if let unit = CommandBarUnitCatalog.unit(named: fold(raw), exact: raw) {
-                        return (unit, end, raw)
-                    }
-                }
-                // Extend only across spaces into another word; "5 feet 3
-                // inches" stops because 3 is a digit.
-                var probe = p
-                let beforeSpace = probe
-                while probe < characters.count, characters[probe].isWhitespace { probe += 1 }
-                guard probe > beforeSpace, probe < characters.count,
-                      characters[probe].isLetter || isUnitSymbol(characters[probe]) else { break }
-                p = probe
-            }
-            return best
-        }
-
-        /// The article "a"/"an" standing for one, read without consuming more
-        /// than the article itself.
-        func articleAhead() -> Double? {
-            guard index < characters.count, characters[index].isLetter else { return nil }
-            var p = index
-            while p < characters.count, characters[p].isLetter { p += 1 }
-            let raw = String(characters[index..<p])
-            let word = fold(raw)
-            guard word == "a" || word == "an" else { return nil }
-            guard raw != "A", tokens.isEmpty || tokens.last == .inKeyword,
-                  unitAhead(at: p) else { return nil }
-            index = p
-            return 1
-        }
-
-        func unitAhead(at start: Int, asConversionTarget: Bool = false) -> Bool {
-            var p = start
-            while p < characters.count, characters[p].isWhitespace { p += 1 }
-            guard let next = readUnit(at: p) else { return false }
-            // In "5 ft 11 in in cm" the second "in" introduces a target.
-            // In "5 ft 11 in in" that same word is the target (inches).
-            if asConversionTarget, conversionWords.contains(fold(next.raw)) {
-                return !unitAhead(at: next.end, asConversionTarget: true)
-            }
-            return true
-        }
-
-        func couldStartInches(at digit: Int) -> Bool {
-            var next = digit
-            var consumedDivision = false
-            guard readNumber(characters, &next, separators: separators,
-                             unitAhead: { unitAhead(at: $0) }, argumentComma: commaSeparatesArguments,
-                             measuredFraction: { _, _ in consumedDivision = true }) != nil else { return false }
-            while next < characters.count, characters[next].isWhitespace { next += 1 }
-            var required: CompactFeetReading
-            if let inch = readUnit(at: next), inch.unit.id == "in",
-               fold(inch.raw) != "in" || !unitAhead(at: inch.end, asConversionTarget: true) {
-                required = .markedInches
-            } else {
-                let tail = characters[next...]
-                let connector = tail.first?.isLetter == true
-                    ? tail.prefix(while: \.isLetter) : tail.prefix { "->→".contains($0) }
-                guard conversionWords.contains(fold(String(connector))) else { return false }
-                required = .impliedInches
-            }
-            if consumedDivision { required = .fractionalInches }
-            if compactFeet.rawValue >= required.rawValue { return true }
-            hasAlternative = true
-            return false
-        }
-
-        func followsUnitOrMixedRemainder(at start: Int) -> Bool {
-            if case .unit? = tokens.last { return true }
-            // "5 ft 11 A cm" omits inches. In "11A", the A belongs to the number.
-            guard start > 0, characters[start - 1].isWhitespace,
-                  case .number? = tokens.last, case .unit(let larger)? = tokens.dropLast().last
-            else { return false }
-            return CommandBarUnitCatalog.mixedPairs[larger.id] != nil
-        }
-
-        // A detached negative inch remainder is invalid (5ft -1in). A binary
-        // minus with whitespace on both sides is ordinary subtraction.
-        func isNegativeRemainder(at sign: Int) -> Bool {
-            guard sign > 0, characters[sign - 1].isWhitespace,
-                  case .unit(let larger)? = tokens.last,
-                  let pair = CommandBarUnitCatalog.mixedPairs[larger.id] else { return false }
-            var p = sign + 1
-            guard p < characters.count, characters[p].isNumber else { return false }
-            while p < characters.count,
-                  characters[p].isNumber || characters[p] == separators.decimal || characters[p] == separators.alternate {
-                p += 1
-            }
-            while p < characters.count, characters[p].isWhitespace { p += 1 }
-            guard let word = readUnitWord(at: &p) else { return false }
-            return CommandBarUnitCatalog.unit(named: word.folded, exact: word.raw)?.id == pair.remainder.id
-        }
-
-        func commaSeparatesArguments(at p: Int) -> Bool {
-            guard characters[p] == ",", let function = argumentLists.last ?? nil,
-                  function == .min || function == .max || function == .log else { return false }
-            if p + 1 < characters.count, characters[p + 1].isWhitespace { return true }
-            if p > 0, characters[p - 1].isWhitespace { return true }
-            // Keep log(1,000) and localized decimal commas as one argument.
-            return function != .log && separators.decimal != ","
-        }
-
-        /// A run of two or more signs glued to a number that carries a unit
-        /// ("--1 m") is a malformed number, not arithmetic.
-        func isMalformedSignedQuantity(at start: Int) -> Bool {
-            var p = start
-            var signs = 0
-            while p < characters.count, characters[p] == "-" || characters[p] == "+" {
-                signs += 1
-                p += 1
-            }
-            guard signs >= 2 else { return false }
-            let digits = p
-            while p < characters.count, characters[p].isNumber { p += 1 }
-            guard p > digits else { return false }
-            while p < characters.count, characters[p].isWhitespace { p += 1 }
-            guard let word = readUnitWord(at: &p) else { return false }
-            return CommandBarUnitCatalog.unit(named: word.folded, exact: word.raw) != nil
-        }
-
-        /// The marks people put between a number and its unit: ' ′ ’ " ″ ”.
-        func isMark(_ raw: String) -> Bool {
-            raw == "'" || raw == "′" || raw == "’" || raw == "\"" || raw == "″" || raw == "”"
-        }
-
-        /// Reads a run of letters and returns the raw text.
-        func readLetterRun() -> String {
-            let start = index
-            while index < characters.count, characters[index].isLetter { index += 1 }
-            return String(characters[start..<index])
-        }
-
-        while index < characters.count {
-            let character = characters[index]
-            if character.isWhitespace {
-                index += 1
-                continue
-            }
-            if commaSeparatesArguments(at: index) {
-                tokens.append(.comma)
-                index += 1
-                continue
-            }
-            if separators.isPart(ofNumber: character), !isUnitSymbol(character) {
-                guard let number = readNumber(characters, &index, separators: separators,
-                                              unitAhead: { unitAhead(at: $0) }, argumentComma: commaSeparatesArguments,
-                                              measuredFraction: { numerator, denominator in
-                    fractions.append(MeasuredFraction(index: tokens.count, numerator: numerator,
-                                                      denominator: denominator))
-                })
-                else { return nil }
-                tokens.append(.number(number.value, interesting: number.interesting))
-                // "1-5 m": a hyphen glued between digits and followed by a unit
-                // is a malformed number or a date, never a subtraction.
-                if index + 1 < characters.count, characters[index] == "-", characters[index + 1].isNumber {
-                    var probe = index + 1
-                    while probe < characters.count, characters[probe].isNumber { probe += 1 }
-                    while probe < characters.count, characters[probe].isWhitespace { probe += 1 }
-                    if let word = readUnitWord(at: &probe),
-                       CommandBarUnitCatalog.unit(named: word.folded, exact: word.raw) != nil {
-                        return nil
-                    }
-                }
-                continue
-            }
-            // π is a symbol even when the next character is a letter (2πx2).
-            if character == "π" {
-                tokens.append(.constant(Double.pi))
-                index += 1
-                continue
-            }
-            // A letter or a unit symbol: a unit name, an operator word or a
-            // filler word.
-            if character.isLetter || isUnitSymbol(character) {
-                // "a mile" is one mile, not the ampere the catalog knows: an
-                // article right after "in" is a quantity.
-                if let article = articleAhead() {
-                    tokens.append(.number(article, interesting: false))
-                    continue
-                }
-                let tokenStart = index
-                if let matched = readUnit(at: index) {
-                    index = matched.end
-                    if case .number? = tokens.last, matched.unit.id == "ft3", matched.raw.last == "3",
-                       couldStartInches(at: index - 1), let feet = CommandBarUnitCatalog.unit(byID: "ft") {
-                        tokens.append(.unit(feet))
-                        index -= 1
-                        continue
-                    }
-                    if matched.unit.id == "min" {
-                        var p = index
-                        while p < characters.count, characters[p].isWhitespace { p += 1 }
-                        if fold(matched.raw) == "min", p < characters.count,
-                           characters[p] == "(" || characters[p] == "[" {
-                            tokens.append(.function(.min))
-                            continue
-                        }
-                    }
-                    if matched.unit.id == "a", fold(matched.raw) == "a",
-                       followsUnitOrMixedRemainder(at: tokenStart), unitAhead(at: index) {
-                        tokens.append(.to)
-                        continue
-                    }
-                    // The word "in" is inches right after a number or after a
-                    // conversion word ("5 in to cm", "5.5ft to in"). Spaced,
-                    // with a unit after it and a unit already given, it is the
-                    // connector: "5ft 11 in cm".
-                    var inchesHere: Bool
-                    switch tokens.last {
-                    case .some(.number(_, _)), .some(.to), .some(.inKeyword): inchesHere = true
-                    default: inchesHere = false
-                    }
-                    if matched.unit.id == "in", fold(matched.raw) == "in", case .number? = tokens.last,
-                       tokens.contains(where: { if case .unit = $0 { return true } else { return false } }),
-                       tokenStart > 0, characters[tokenStart - 1].isWhitespace,
-                       unitAhead(at: index, asConversionTarget: true) {
-                        inchesHere = false
-                    }
-                    if matched.unit.id == "in", fold(matched.raw) == "in", !inchesHere {
-                        tokens.append(.inKeyword)
-                    } else {
-                        // An apostrophe between digits with three digits after it
-                        // is grouping, not a foot mark: "1'003" is a number.
-                        if isMark(matched.raw), tokenStart > 0, characters[tokenStart - 1].isNumber {
-                            var digits = index
-                            while digits < characters.count, characters[digits].isNumber { digits += 1 }
-                            if digits - index >= 3 { return nil }
-                        }
-                        tokens.append(.unit(matched.unit))
-                    }
-                    continue
-                }
-            }
-            if character.isLetter {
-                let raw = readLetterRun()
-                let lower = fold(raw)
-                // A lone x between numbers is the written multiplication sign.
-                if raw.count == 1, lower == "x" {
-                    tokens.append(.times)
-                    continue
-                }
-                if let token = wordToken(for: lower, characters: characters, index: &index) {
-                    if case .function = token, index < characters.count, characters[index].isNumber {
-                        return nil
-                    }
+        // A bracket frame determines both the comma rules during scanning
+        // and which virtual closers to supply at the end of an incomplete query.
+        mutating func scan() -> Bool {
+            while position < chars.count {
+                let start = position
+                let c = chars[start]
+                position += 1
+                if c.isWhitespace { continue }
+                if argumentComma(start) {
+                    tokens.append(.comma)
+                } else if separators.isPart(ofNumber: c), !isUnitSymbol(c) {
+                    guard let number = number(at: start) else { return false }
+                    position = number.end
+                    if at(position) == "-", integerUnit(position + 1) != nil { return false }
+                    if let fraction = number.fraction { fractions.append(fraction) }
+                    tokens.append(.number(number.value, interesting: number.marked))
+                } else if c == "π" {
+                    tokens.append(.constant(.pi))
+                } else if c.isLetter || isUnitSymbol(c) {
+                    guard word(start) else { return false }
+                } else {
+                    guard let token = punctuation(c, start) else { return false }
                     tokens.append(token)
-                    continue
                 }
-                if wordIsFiller(lower) {
-                    continue
-                }
-                return nil
             }
-            index += 1
-            switch character {
-            case "+": tokens.append(.plus)
-            case "-", "\u{2212}":
-                if character == "-", index < characters.count, characters[index] == ">" {
-                    index += 1
-                    tokens.append(.to)
-                    continue
+            return !tokens.isEmpty
+        }
+
+        func evaluate() -> Parsed? {
+            let missing = frames.reversed().map(\.close)
+            func finish(_ stream: [Token]) -> Parsed? {
+                var parser = Parser(tokens: stream + missing.map(Token.right))
+                guard let answer = parser.parseWhole() else { return nil }
+                return Parsed(outcome: answer.outcome, closingBrackets: String(missing),
+                              isCalculation: answer.isCalculation)
+            }
+            // A measured fraction before a frequency target can also mean
+            // division by a duration. Expand those fractions in input order.
+            if !fractions.isEmpty, let boundary = tokens.firstIndex(where: { $0 == .to || $0 == .inKeyword }),
+               case .unit(let destination)? = tokens.dropFirst(boundary + 1).first,
+               destination.dimensions == Dimensions(time: -1),
+               boundary + 2 == tokens.count || [.to, .inKeyword].contains(tokens[boundary + 2]) {
+                var expanded = [Token]()
+                var cursor = 0
+                for fraction in fractions where fraction.index < boundary {
+                    guard case .unit(let unit) = tokens[fraction.index + 1],
+                          unit.dimensions == Dimensions(time: 1) else { continue }
+                    expanded += tokens[cursor..<fraction.index]
+                    expanded.append(.number(fraction.numerator, interesting: false))
+                    expanded.append(.divide)
+                    expanded.append(.number(fraction.denominator, interesting: false))
+                    cursor = fraction.index + 1
                 }
-                if isMalformedSignedQuantity(at: index - 1) || isNegativeRemainder(at: index - 1) { return nil }
-                tokens.append(.minus)
-            case "*", "\u{00D7}", "x", "X", "\u{00B7}": tokens.append(.times)
-            case "/", "\u{00F7}": tokens.append(.divide)
-            case "^": tokens.append(.power)
-            case "%": tokens.append(.percent)
+                if cursor > 0, let answer = finish(expanded + tokens[cursor...]) { return answer }
+            }
+            return finish(tokens)
+        }
+
+        private func at(_ index: Int) -> Character? {
+            chars.indices.contains(index) ? chars[index] : nil
+        }
+
+        private func end(_ start: Int, while matches: (Character) -> Bool) -> Int {
+            var next = start
+            while next < chars.count && matches(chars[next]) { next += 1 }
+            return next
+        }
+
+        private func skip(_ start: Int) -> Int { end(start, while: \.isWhitespace) }
+
+        private func argumentComma(_ index: Int) -> Bool {
+            guard at(index) == ",", let name = frames.last?.name,
+                  [.log, .min, .max].contains(name) else { return false }
+            return (name != .log && separators.decimal != ",")
+                || at(index - 1)?.isWhitespace == true || at(index + 1)?.isWhitespace == true
+        }
+
+        private mutating func punctuation(_ c: Character, _ start: Int) -> Token? {
+            switch c {
             case "(", "[":
-                if case .function(let function)? = tokens.last { argumentLists.append(function) }
-                else { argumentLists.append(nil) }
-                tokens.append(.left(character == "(" ? ")" : "]"))
-            case ")", "]":
-                _ = argumentLists.popLast()
-                tokens.append(.right(character))
-            case ",", ";": tokens.append(.comma)
-            case ">": tokens.append(.to)
-            case "\u{2192}": tokens.append(.to)   // →
+                let close: Character = c == "(" ? ")" : "]"
+                var name: Function?
+                if case .function(let f)? = tokens.last { name = f }
+                frames.append((close, name))
+                return .left(close)
+            case ")", "]": return frames.popLast()?.close == c ? .right(c) : nil
+            case ",", ";": return .comma
+            case ">", "→": return .to
+            case "+": return .plus
+            case "-", "−":
+                if c == "-", at(position) == ">" {
+                    position += 1
+                    return .to
+                }
+                let digits = end(start) { $0 == "-" || $0 == "+" }
+                if digits - start >= 2, integerUnit(digits) != nil { return nil }
+                return negativeRemainder(start) ? nil : .minus
+            case "*", "×", "·": return .times
+            case "/", "÷": return .divide
+            case "%": return .percent
+            case "^": return .power
             default: return nil
             }
         }
-        return tokens.isEmpty ? nil : tokens
-    }
 
-    /// Words that carry no meaning for a calculation and are skipped, except
-    /// "a"/"an" which stand for one of the unit that follows.
-    private static func wordIsFiller(_ lower: String) -> Bool {
-        ["what", "is", "are", "how", "many", "much", "the", "calculate", "compute", "convert"]
-            .contains(lower)
-    }
+        private func integerUnit(_ start: Int) -> Unit? {
+            let stop = end(start, while: \.isNumber)
+            return stop == start ? nil : singleUnit(skip(stop))
+        }
 
-    /// Maps a single word or a short multi-word phrase to a token.
-    private static func wordToken(for lower: String,
-                                  characters: [Character],
-                                  index: inout Int) -> Token? {
-        /// True when the next `count` space-separated words match `words`.
-        func matchAhead(_ words: [String]) -> Bool {
-            var i = index
-            for expected in words {
-                while i < characters.count, characters[i].isWhitespace { i += 1 }
-                let start = i
-                while i < characters.count, characters[i].isLetter { i += 1 }
-                guard fold(String(characters[start..<i])) == expected else { return false }
+        private func negativeRemainder(_ start: Int) -> Bool {
+            guard at(start - 1)?.isWhitespace == true, at(position)?.isNumber == true,
+                  case .unit(let major)? = tokens.last,
+                  let pair = CommandBarUnitCatalog.mixedPairs[major.id] else { return false }
+            let stop = end(position) { $0.isNumber || $0 == separators.decimal || $0 == separators.alternate }
+            return singleUnit(skip(stop)) == pair.remainder
+        }
+
+        // MARK: Unit words
+
+        private func unitWordEnd(_ start: Int) -> Int? {
+            guard let first = at(start) else { return nil }
+            if first.isLetter {
+                let stop = end(start, while: \.isLetter)
+                let suffix = end(stop, while: \.isNumber)
+                if suffix > stop, CommandBarUnitCatalog.unit(named: fold(String(chars[start..<suffix]))) != nil {
+                    return suffix
+                }
+                return stop
             }
+            guard isUnitSymbol(first) else { return nil }
+            if first == "°", let next = at(start + 1), ["c", "f"].contains(next.lowercased()) { return start + 2 }
+            return start + 1
+        }
+
+        private func singleUnit(_ start: Int) -> Unit? {
+            guard let stop = unitWordEnd(start) else { return nil }
+            let spelling = String(chars[start..<stop])
+            return CommandBarUnitCatalog.unit(named: fold(spelling), exact: spelling)
+        }
+
+        private struct Match {
+            let unit: Unit
+            let raw: String
+            let end: Int
+        }
+
+        private func match(_ start: Int) -> Match? {
+            guard let first = unitWordEnd(start) else { return nil }
+            // Scaled ratios such as L/100km have their own catalogue entry.
+            if at(first) == "/", at(first + 1)?.isNumber == true {
+                let stop = end(first + 1) { $0.isNumber || $0.isLetter }
+                let whole = String(chars[start..<stop])
+                if let ratio = CommandBarUnitCatalog.unit(named: fold(whole), exact: whole) {
+                    return Match(unit: ratio, raw: whole, end: stop)
+                }
+            }
+            let raw = String(chars[start..<first])
+            var phrase = fold(raw)
+            var result: Match?
+            var stop = first
+            repeat {
+                if let unit = CommandBarUnitCatalog.unit(named: phrase, exact: stop == first ? raw : nil) {
+                    result = Match(unit: unit, raw: raw, end: stop)
+                }
+                let next = skip(stop)
+                guard next != stop, let after = unitWordEnd(next) else { break }
+                phrase += " " + fold(String(chars[next..<after]))
+                stop = after
+            } while true
+            return result
+        }
+
+        // Adjacent ambiguous connectors alternate between unit and keyword
+        // when read from the right. Keep the lookahead iterative.
+        private func unitAhead(_ start: Int, target: Bool = false) -> Bool {
+            var cursor = start
+            var inverted = false
+            while let item = match(skip(cursor)) {
+                if !target || !conversionWords.contains(fold(item.raw)) { return !inverted }
+                inverted.toggle()
+                cursor = item.end
+            }
+            return inverted
+        }
+
+        private mutating func word(_ start: Int) -> Bool {
+            let stop = end(start, while: \.isLetter)
+            let raw = String(chars[start..<stop])
+            let key = fold(raw)
+            if (key == "a" || key == "an"), raw != "A", tokens.isEmpty || tokens.last == .inKeyword,
+               unitAhead(stop) {
+                position = stop
+                tokens.append(.number(1, interesting: false))
+                return true
+            }
+            if let hit = match(start) {
+                position = hit.end
+                guard let token = classify(hit, start) else { return false }
+                if case .unit = token { sawUnit = true }
+                tokens.append(token)
+                return true
+            }
+            guard stop > start else { return false }
+            position = stop
+            if Self.filler.contains(key) { return true }
+            guard let token = keyword(key) else { return false }
+            if case .function = token, at(position)?.isNumber == true { return false }
+            tokens.append(token)
             return true
         }
-        func consume(_ count: Int) {
-            for _ in 0..<count {
-                while index < characters.count, characters[index].isWhitespace { index += 1 }
-                while index < characters.count, characters[index].isLetter { index += 1 }
+
+        private mutating func classify(_ hit: Match, _ start: Int) -> Token? {
+            let word = fold(hit.raw)
+            let spaced = at(start - 1)?.isWhitespace == true
+            let numbered: Bool
+            if case .number? = tokens.last { numbered = true } else { numbered = false }
+            switch hit.unit.id {
+            case "ft3" where numbered && hit.raw.last == "3":
+                if let needed = inchesMode(position - 1) {
+                    if mode.rawValue >= needed.rawValue, let feet = CommandBarUnitCatalog.unit(byID: "ft") {
+                        position -= 1
+                        return .unit(feet)
+                    }
+                    retry = true
+                }
+            case "min" where word == "min":
+                if let next = at(skip(position)), next == "(" || next == "[" { return .function(.min) }
+            case "a" where word == "a":
+                if case .unit? = tokens.last, unitAhead(position) { return .to }
+                if spaced, numbered, case .unit(let previous)? = tokens.dropLast().last,
+                   CommandBarUnitCatalog.mixedPairs[previous.id] != nil, unitAhead(position) { return .to }
+            case "in" where word == "in":
+                if numbered {
+                    if spaced && sawUnit && unitAhead(position, target: true) { return .inKeyword }
+                } else if tokens.last != .to && tokens.last != .inKeyword { return .inKeyword }
+            default: break
+            }
+            if hit.raw.count == 1, let mark = hit.raw.first, "'′’\"″”".contains(mark),
+               at(start - 1)?.isNumber == true, end(position, while: \.isNumber) - position >= 3 {
+                return nil
+            }
+            return .unit(hit.unit)
+        }
+
+        // Only revisit a compact "ft3" if an inch reading could follow.
+        private func inchesMode(_ start: Int) -> CompactFeetReading? {
+            guard let reading = number(at: start) else { return nil }
+            let next = skip(reading.end)
+            let marked: Bool
+            if let hit = match(next), hit.unit.id == "in",
+               fold(hit.raw) != "in" || !unitAhead(hit.end, target: true) {
+                marked = true
+            } else {
+                let stop = at(next)?.isLetter == true ? end(next, while: \.isLetter) : end(next) { "->→".contains($0) }
+                guard conversionWords.contains(fold(String(chars[next..<stop]))) else { return nil }
+                marked = false
+            }
+            if reading.fraction != nil { return .fractionalInches }
+            return marked ? .markedInches : .impliedInches
+        }
+
+        private static let filler: Set<String> = [
+            "what", "is", "are", "how", "many", "much", "the", "calculate", "compute", "convert"
+        ]
+
+        private static let words: [String: Token] = [
+            "x": .times, "plus": .plus, "minus": .minus, "times": .times, "mod": .mod, "per": .divide,
+            "percent": .percent, "percentage": .percent, "squared": .squared, "cubed": .cubed,
+            "and": .andWord, "off": .offWord, "base": .baseWord, "root": .rootWord, "exponent": .powerWord,
+            "thousand": .scaleWord(1e3), "million": .scaleWord(1e6), "billion": .scaleWord(1e9),
+            "trillion": .scaleWord(1e12), "quadrillion": .scaleWord(1e15),
+            "duration": .timespan, "timespan": .timespan, "logarithm": .function(.log),
+            "pi": .constant(.pi), "π": .constant(.pi), "e": .constant(Foundation.exp(1))
+        ]
+
+        private mutating func consume(_ expected: String) -> Bool {
+            let start = skip(position)
+            let stop = end(start, while: \.isLetter)
+            guard fold(String(chars[start..<stop])) == expected else { return false }
+            position = stop
+            return true
+        }
+
+        private mutating func keyword(_ key: String) -> Token? {
+            if let token = Self.words[key] { return token }
+            switch key {
+            case "of", "de", "da", "do", "von", "di", "del", "dal": return .ofWord
+            case "in": return .inKeyword
+            case "to":
+                guard consume("the") else { return .to }
+                if consume("power") { _ = consume("of") }
+                return .powerWord
+            case "raised": return consume("to") ? .powerWord : nil
+            case "divided": return consume("by") ? .divide : nil
+            case "multiplied": return consume("by") ? .times : nil
+            case "square": return consume("root") ? .rootWord : nil
+            case "log":
+                let stop = end(position, while: \.isNumber)
+                if stop == position { return .function(.log) }
+                guard String(chars[position..<stop]) == "10" else { return nil }
+                position = stop
+                return .function(.log10)
+            default:
+                if conversionWords.contains(key) { return .to }
+                return Function(rawValue: key).map(Token.function)
             }
         }
-        switch lower {
-        case "plus": return .plus
-        case "minus": return .minus
-        case "times": return .times
-        case "mod": return .mod
-        case "per": return .divide
-        case "percent", "percentage": return .percent
-        case "squared": return .squared
-        case "cubed": return .cubed
-        case "and": return .andWord
-        case "of", "de", "da", "do", "von", "di", "del", "dal": return .ofWord
-        case "off": return .offWord
-        case "base": return .baseWord
-        case "thousand": return .scaleWord(1e3)
-        case "million": return .scaleWord(1e6)
-        case "billion": return .scaleWord(1e9)
-        case "trillion": return .scaleWord(1e12)
-        case "quadrillion": return .scaleWord(1e15)
-        case "timespan", "duration": return .timespan
-        case "into", "as", "em", "para", "pra", "en", "a", "nach", "zu", "à", "su":
-            return .to
-        case "in": return .inKeyword
-        case "log":
-            // "log10(100)" is the base-ten logarithm; any other glued base
-            // ("log100(2)") is a typo, not a calculation.
-            var p = index
-            while p < characters.count, characters[p].isNumber { p += 1 }
-            guard p > index else { return .function(.log) }
-            let digits = String(characters[index..<p])
-            index = p
-            return digits == "10" ? .function(.log10) : nil
-        case "raised":
-            if matchAhead(["to"]) { consume(1); return .powerWord }
-            return nil
-        case "divided":
-            if matchAhead(["by"]) { consume(1); return .divide }
-            return nil
-        case "multiplied":
-            if matchAhead(["by"]) { consume(1); return .times }
-            return nil
-        case "exponent":
-            return .powerWord
-        case "to":
-            if matchAhead(["the"]) {
-                consume(1)
-                if matchAhead(["power"]) {
-                    consume(1)
-                    if matchAhead(["of"]) { consume(1) }
+
+        // MARK: Numeric literals
+
+        private struct NumberMatch {
+            var value: Double
+            var end: Int
+            var marked: Bool
+            var fraction: MeasuredFraction?
+        }
+
+        private func number(at start: Int) -> NumberMatch? {
+            var stop = start
+            while let c = at(stop), !argumentComma(stop) {
+                let group = separators.groupingOnly
+                var triplet = false
+                if (c == "'" || (c == "’" && group == c)), stop > start, chars[stop - 1].isNumber {
+                    triplet = end(stop + 1, while: \.isNumber) == stop + 4
+                    if c == group && !triplet { break }
                 }
-                return .powerWord
+                guard triplet || separators.isPart(ofNumber: c) else { break }
+                if c == group && at(stop + 1)?.isNumber != true { break }
+                stop += 1
             }
-            return .to
-        case "square":
-            if matchAhead(["root"]) { consume(1); return .rootWord }
-            return nil
-        case "root":
-            return .rootWord
-        case "logarithm":
-            return .function(.log)
-        case "pi", "π": return .constant(Double.pi)
-        case "e": return .constant(Foundation.exp(1))
-        default:
-            if let function = Function(rawValue: lower) { return .function(function) }
-            return nil
+            guard stop > start, let mantissa = normalize(chars[start..<stop]) else { return nil }
+            var suffix = ""
+            if at(stop) == "E" || at(stop) == "e" {
+                let sign = at(stop + 1)
+                let digits = stop + (sign == "+" || sign == "-" ? 2 : 1)
+                let after = end(digits, while: \.isNumber)
+                if after > digits {
+                    suffix = String(chars[stop..<after])
+                    stop = after
+                }
+            }
+            guard let base = Double(mantissa + suffix), base.isFinite else { return nil }
+            var result = NumberMatch(value: base, end: stop, marked: !suffix.isEmpty)
+            if suffix.isEmpty && !mantissa.contains(".") { qualify(&result) }
+            if at(result.end) == "k", thousands(result.end + 1) {
+                result.value *= 1000
+                result.end += 1
+                result.marked = true
+            }
+            return result
+        }
+
+        // Grouping-only characters are legal exclusively in the integer
+        // part. With both punctuation marks the last one is the decimal.
+        private func normalize(_ written: ArraySlice<Character>) -> String? {
+            let decimal = separators.decimal
+            let alternate = separators.alternate
+            let split = written.firstIndex { $0 == decimal || $0 == alternate } ?? written.endIndex
+            var raw = String(written)
+            for mark in Set([separators.groupingOnly, "'"].compactMap { $0 }) where written.contains(mark) {
+                guard grouped(written[..<split], by: mark), !written[split...].contains(mark) else { return nil }
+                raw.removeAll { $0 == mark }
+            }
+            let a = raw.lastIndex(of: decimal)
+            let b = raw.lastIndex(of: alternate)
+            let point: Character
+            switch (a, b) {
+            case (nil, nil): return raw
+            case (let i?, let j?): point = i > j ? decimal : alternate
+            case (nil, _?):
+                if grouped(raw, by: alternate) { return raw.filter { $0 != alternate } }
+                point = alternate
+            case (_?, nil): point = decimal
+            }
+            let grouping = point == decimal ? alternate : decimal
+            let digits = raw.filter { $0 != grouping }
+            return digits.replacingOccurrences(of: String(point), with: ".")
+        }
+
+        private func grouped<C: Collection>(_ input: C, by separator: Character) -> Bool where C.Element == Character {
+            let groups = input.split(separator: separator, omittingEmptySubsequences: false)
+            guard groups.count > 1, let prefix = groups.first,
+                  (1...3).contains(prefix.count), prefix.first != "0" else { return false }
+            return groups.dropFirst().allSatisfy { $0.count == 3 }
+        }
+
+        // A spaced denominator followed by a unit qualifies the numerator.
+        // A second integer immediately before the slash makes a mixed number.
+        private func qualify(_ number: inout NumberMatch) {
+            let next = skip(number.end)
+            let mixed = at(next) != "/"
+            let numerator: Double
+            let start: Int
+            if mixed {
+                let slash = end(next, while: \.isNumber)
+                guard next > number.end, at(slash) == "/",
+                      let n = Double(String(chars[next..<slash])) else { return }
+                numerator = n
+                start = slash + 1
+            } else {
+                numerator = number.value
+                start = skip(next + 1)
+            }
+            let stop = end(start, while: \.isNumber)
+            guard stop > start, let divisor = Double(String(chars[start..<stop])), divisor != 0 else { return }
+            if mixed {
+                number.value += numerator / divisor
+            } else {
+                guard let c = at(stop), c.isWhitespace || isUnitSymbol(c), unitAhead(stop) else { return }
+                number.fraction = MeasuredFraction(index: tokens.count, numerator: numerator, denominator: divisor)
+                number.value /= divisor
+            }
+            number.end = stop
+            number.marked = true
+        }
+
+        private func thousands(_ after: Int) -> Bool {
+            if at(after)?.isLetter == true { return false }
+            let next = skip(after)
+            if at(next) == ">" || at(next) == "→" || (at(next) == "-" && at(next + 1) == ">") { return false }
+            let word = String(chars[next...].prefix(while: \.isLetter)).lowercased()
+            return !conversionWords.contains(word)
         }
     }
-
-    // MARK: - Number reading
 
     /// How this Mac writes numbers, plus the one other separator people type.
     private struct Separators {
@@ -632,779 +597,364 @@ enum CommandBarExpressions {
         }
     }
 
-    private static func readNumber(_ characters: [Character],
-                                   _ index: inout Int,
-                                   separators: Separators,
-                                   unitAhead: (Int) -> Bool,
-                                   argumentComma: (Int) -> Bool,
-                                   measuredFraction: (Double, Double) -> Void) -> (value: Double, interesting: Bool)? {
-        let start = index
-        var written = ""
-        var interesting = false
-        while index < characters.count {
-            let character = characters[index]
-            if argumentComma(index) { break }
-            var apostropheGroup = false
-            if (character == "'" || (character == "’" && character == separators.groupingOnly)),
-               index > start, characters[index - 1].isNumber {
-                var groupEnd = index + 1
-                while groupEnd < characters.count, characters[groupEnd].isNumber { groupEnd += 1 }
-                apostropheGroup = groupEnd - index == 4
-                // A one- or two-digit inch remainder is still a height on a
-                // Mac whose thousands separator is also a foot mark.
-                if character == separators.groupingOnly, !apostropheGroup { break }
-            }
-            guard separators.isPart(ofNumber: character) || apostropheGroup else { break }
-            if character == separators.groupingOnly,
-               !(index + 1 < characters.count && characters[index + 1].isNumber) { break }
-            written.append(character)
-            index += 1
-        }
-        guard !written.isEmpty else { return nil }
-
-        var raw = written
-        if let groupingOnly = separators.groupingOnly, written.contains(groupingOnly) {
-            let integerPart = written.prefix { $0 != separators.decimal && $0 != separators.alternate }
-            guard looksLikeGrouping(String(integerPart), separator: groupingOnly),
-                  !written.dropFirst(integerPart.count).contains(groupingOnly) else { return nil }
-            raw = written.filter { $0 != groupingOnly }
-        }
-        if separators.groupingOnly != "'", written.contains("'") {
-            let integerPart = written.prefix { $0 != separators.decimal && $0 != separators.alternate }
-            guard looksLikeGrouping(String(integerPart), separator: "'"),
-                  !written.dropFirst(integerPart.count).contains("'") else { return nil }
-            raw = raw.replacingOccurrences(of: "'", with: "")
-        }
-
-        var exponent = ""
-        if index < characters.count, characters[index] == "e" || characters[index] == "E" {
-            var exponentIndex = index + 1
-            if exponentIndex < characters.count,
-               characters[exponentIndex] == "+" || characters[exponentIndex] == "-" {
-                exponentIndex += 1
-            }
-            let digitsStart = exponentIndex
-            while exponentIndex < characters.count, characters[exponentIndex].isNumber {
-                exponentIndex += 1
-            }
-            if exponentIndex > digitsStart {
-                exponent = String(characters[index..<exponentIndex])
-                index = exponentIndex
-                interesting = true
-            }
-        }
-
-        let decimalSeparator = separators.decimal
-        let alternateSeparator = separators.alternate
-        let hasDecimal = raw.contains(decimalSeparator)
-        let hasAlternate = decimalSeparator != alternateSeparator && raw.contains(alternateSeparator)
-        var normalized = raw
-        if hasDecimal, hasAlternate {
-            let lastDecimal = raw.lastIndex(of: decimalSeparator)
-            let lastAlternate = raw.lastIndex(of: alternateSeparator)
-            if let lastDecimal, let lastAlternate, lastAlternate > lastDecimal {
-                normalized = raw.replacingOccurrences(of: String(decimalSeparator), with: "")
-                    .replacingOccurrences(of: String(alternateSeparator), with: ".")
-            } else {
-                normalized = raw.replacingOccurrences(of: String(alternateSeparator), with: "")
-                    .replacingOccurrences(of: String(decimalSeparator), with: ".")
-            }
-        } else if hasAlternate {
-            normalized = looksLikeGrouping(raw, separator: alternateSeparator)
-                ? raw.replacingOccurrences(of: String(alternateSeparator), with: "")
-                : raw.replacingOccurrences(of: String(alternateSeparator), with: ".")
-        } else if hasDecimal {
-            normalized = raw.replacingOccurrences(of: String(decimalSeparator), with: ".")
-        }
-        guard normalized.filter({ $0 == "." }).count <= 1,
-              let base = Double(normalized + exponent), base.isFinite else { return nil }
-
-        var value = base
-        var isWhole = !normalized.contains(".") && exponent.isEmpty
-
-        // A fraction may qualify a measurement. Plain division stays an
-        // operator so its denominator can contain a power or decimal.
-        var slash = index
-        while slash < characters.count, characters[slash].isWhitespace { slash += 1 }
-        if isWhole, slash < characters.count, characters[slash] == "/" {
-            var fractionIndex = slash + 1
-            while fractionIndex < characters.count, characters[fractionIndex].isWhitespace { fractionIndex += 1 }
-            let denominatorStart = fractionIndex
-            while fractionIndex < characters.count, characters[fractionIndex].isNumber {
-                fractionIndex += 1
-            }
-            // A separate unit or a foot/inch mark qualifies the fraction.
-            // An attached word belongs to the divisor in both 1/20ms and 1 / 20ms.
-            if fractionIndex > denominatorStart, fractionIndex < characters.count,
-               (characters[fractionIndex].isWhitespace || isUnitSymbol(characters[fractionIndex])),
-               unitAhead(fractionIndex),
-               let denominator = Double(String(characters[denominatorStart..<fractionIndex])),
-               denominator != 0 {
-                measuredFraction(value, denominator)
-                value = value / denominator
-                index = fractionIndex
-                interesting = true
-                isWhole = false
-            }
-        }
-        // A mixed number is a whole number followed by a fraction: "1 1/2".
-        if isWhole, index < characters.count, characters[index].isWhitespace {
-            var probe = index
-            while probe < characters.count, characters[probe].isWhitespace { probe += 1 }
-            let numeratorStart = probe
-            while probe < characters.count, characters[probe].isNumber { probe += 1 }
-            if probe > numeratorStart, probe < characters.count, characters[probe] == "/" {
-                var denominatorIndex = probe + 1
-                let denominatorStart = denominatorIndex
-                while denominatorIndex < characters.count, characters[denominatorIndex].isNumber {
-                    denominatorIndex += 1
-                }
-                if denominatorIndex > denominatorStart,
-                   let numerator = Double(String(characters[numeratorStart..<probe])),
-                   let denominator = Double(String(characters[probe + 1..<denominatorIndex])),
-                   denominator != 0 {
-                    value = value + numerator / denominator
-                    index = denominatorIndex
-                    interesting = true
-                }
-            }
-        }
-        // "10k" reads as ten thousand when the k is alone; kg, km and kB are
-        // units the parser reads next.
-        if index < characters.count, characters[index] == "k" {
-            let after = index + 1
-            var next = after
-            while next < characters.count, characters[next].isWhitespace { next += 1 }
-            let word = String(characters[next...].prefix(while: \.isLetter)).lowercased()
-            let arrow = next < characters.count && ([">", "→"].contains(characters[next])
-                || (characters[next] == "-" && next + 1 < characters.count && characters[next + 1] == ">"))
-            if (after >= characters.count || !characters[after].isLetter),
-               !conversionWords.contains(word), !arrow {
-                value *= 1000
-                index = after
-                interesting = true
-            }
-        }
-        return (value, interesting)
-    }
-
-    private static func looksLikeGrouping(_ raw: String, separator: Character) -> Bool {
-        let parts = raw.split(separator: separator, omittingEmptySubsequences: false)
-        guard parts.count >= 2, let first = parts.first, !first.isEmpty, first.count <= 3,
-              first.first != "0" else { return false }
-        return parts.dropFirst().allSatisfy { $0.count == 3 }
-    }
-
-    // MARK: - Bracket handling
-
-    private static func virtualClosings(for tokens: [Token]) -> String? {
-        var stack: [Character] = []
-        for token in tokens {
-            switch token {
-            case .left(let closer): stack.append(closer)
-            case .right(let kind):
-                guard stack.popLast() == kind else { return nil }
-            default: break
-            }
-        }
-        return String(stack.reversed())
-    }
-
     // MARK: - Parser
 
+    private typealias Unit = CommandBarUnitCatalog.Unit
+    private typealias Dimensions = CommandBarUnitCatalog.Dimensions
+
+    private static func scalar(_ x: Double) -> Value {
+        Value(si: x, dims: .none, unit: nil, percentRaw: nil, hasNumber: true)
+    }
+
+    private static func quantity(_ si: Double, _ unit: Unit?, numbered: Bool = true) -> Value {
+        Value(si: si, dims: unit?.dimensions ?? .none, unit: unit, percentRaw: nil, hasNumber: numbered)
+    }
+
+    // The input has already been balanced. Consume a slice, keeping a single
+    // cursor for nested calls, grouping and the outer conversion chain.
     private struct Parser {
-        let tokens: [Token]
-        var index = 0
+        var rest: ArraySlice<Token>
         var depth = 0
         var isCalculation = false
 
-        func peekIsRight() -> Bool {
-            if case .some(.right) = peek() { return true }
-            return false
-        }
+        init(tokens: [Token]) { rest = tokens[...] }
 
-        func peekIsLeft() -> Bool {
-            if case .some(.left) = peek() { return true }
-            return false
+        @discardableResult
+        private mutating func take(_ token: Token) -> Bool {
+            guard rest.first == token else { return false }
+            rest.removeFirst()
+            return true
         }
-
-        func peek(_ offset: Int = 0) -> Token? {
-            let i = index + offset
-            return i < tokens.count ? tokens[i] : nil
-        }
-
-        mutating func advance() { index += 1 }
 
         mutating func parseWhole() -> (outcome: Outcome, isCalculation: Bool)? {
-            guard let outcome = parseConversion() else { return nil }
-            guard index >= tokens.count else { return nil }
-            return (outcome, isCalculation)
-        }
-
-        // MARK: Conversion
-
-        /// Parses an expression and any trailing conversion: "to cm", "in feet
-        /// and inches", "to timespan", or a bare unit that sets the answer.
-        mutating func parseConversion() -> Outcome? {
-            guard var left = parseExpression() else { return nil }
-            while let connector = peek(), connector == .to || connector == .inKeyword {
-                advance()
-                let outcome: Outcome?
-                if left.hasNumber {
-                    guard let target = parseConversionTarget() else { return nil }
-                    outcome = convert(left, target: target)
-                } else {
-                    // In "feet in a mile" the bare unit on the left is the target.
-                    guard connector == .inKeyword, let target = left.unit,
-                          let source = parseExpression(), source.hasNumber else { return nil }
-                    outcome = convert(source, target: .unit(target))
-                }
-                guard let outcome else { return nil }
-                guard case .value(let converted) = outcome else { return outcome }
-                left = converted
-            }
-            return .value(left)
-        }
-
-        /// A conversion target: a unit, a compound unit ("km/h"), a split pair
-        /// ("feet and inches") or a timespan.
-        private mutating func parseConversionTarget() -> Target? {
-            if peek() == .timespan {
-                advance()
-                return .timespan
-            }
-            guard let first = parseUnitExpression() else { return nil }
-            // A second unit (joined by "and" or just a space) splits the answer.
-            let hasAnd = peek() == .andWord
-            if hasAnd { advance() }
-            if case .unit(let second)? = peek() {
-                let key = "\(first.id)|\(second.id)"
-                if CommandBarUnitCatalog.splitPairs.contains(key) {
-                    advance()
-                    return .split(larger: first, smaller: second)
-                }
-            }
-            return hasAnd ? nil : .unit(first)
-        }
-
-        /// A unit, possibly a compound like "km/h", "kg/m3" or "l/100km".
-        mutating func parseUnitExpression() -> CommandBarUnitCatalog.Unit? {
-            guard case .unit(let first)? = peek() else { return nil }
-            advance()
-            guard peek() == .divide else { return first }
-            guard first.dimensions.temperature == 0 else { return nil }
-            advance()
-            // "l/100km": a number follows the slash.
-            if case .number(let scale, _)? = peek(), scale > 0 {
-                advance()
-                guard case .unit(let denom)? = peek(), denom.dimensions.temperature == 0 else { return nil }
-                advance()
-                var scaleText = String(scale)
-                if scaleText.hasSuffix(".0") { scaleText.removeLast(2) }
-                let combinedScale = first.scale / denom.scale / scale
-                guard combinedScale.isFinite, combinedScale > 0 else { return nil }
-                return CommandBarExpressions.resolve(dims: first.dimensions / denom.dimensions,
-                    scale: combinedScale, symbol: "\(first.symbol)/(\(scaleText) \(denom.symbol))")
-            }
-            guard case .unit(let denom)? = peek(), denom.dimensions.temperature == 0 else { return nil }
-            advance()
-            return CommandBarExpressions.compound(numerator: first, denominator: denom)
-        }
-
-        private enum Target {
-            case unit(CommandBarUnitCatalog.Unit)
-            case split(larger: CommandBarUnitCatalog.Unit, smaller: CommandBarUnitCatalog.Unit)
-            case timespan
-        }
-
-        // MARK: Expressions
-
-        mutating func parseExpression() -> Value? {
-            guard depth < 32, var left = parseTerm() else { return nil }
-            while let token = peek(), token == .plus || token == .minus {
-                advance()
+            guard var source = expression() else { return nil }
+            while let connector = rest.popFirst() {
+                guard connector == .to || connector == .inKeyword else { return nil }
                 isCalculation = true
-                guard let right = parseTerm() else { return nil }
-                guard let combined = add(left, right, subtract: token == .minus)?.finiteValue else { return nil }
-                left = combined
-            }
-            return left
-        }
-
-        mutating func parseTerm() -> Value? {
-            guard var left = parseFactor() else { return nil }
-            while let token = peek() {
-                switch token {
-                case .times, .divide, .mod:
-                    advance()
-                    isCalculation = true
-                    guard let right = parseFactor() else { return nil }
-                    let result: Value?
-                    if token == .times { result = multiply(left, right) }
-                    else if token == .divide { result = divide(left, right) }
-                    else { result = modulo(left, right) }
-                    guard let result = result?.finiteValue else { return nil }
-                    left = result
-                case .ofWord:
-                    advance()
-                    isCalculation = true
-                    guard left.percentRaw != nil else { return nil }
-                    guard let right = parseFactor() else { return nil }
-                    guard let result = multiply(left, right)?.finiteValue else { return nil }
-                    left = result
-                case .offWord:
-                    advance()
-                    isCalculation = true
-                    guard let right = parseFactor() else { return nil }
-                    guard let result = off(left, of: right)?.finiteValue else { return nil }
-                    left = result
-                default:
-                    // Implicit product: 2pi, 2(3+4), (2+3)(2+3).
-                    guard token.startsImplicitProduct else { return left }
-                    guard let right = parseFactor() else { return nil }
-                    isCalculation = true
-                    guard let result = multiply(left, right)?.finiteValue else { return nil }
-                    left = result
-                }
-            }
-            return left
-        }
-
-        mutating func parseFactor() -> Value? {
-            if let token = peek(), token == .minus || token == .plus {
-                advance()
-                guard let operand = parseFactor() else { return nil }
-                if operand.unit == nil { isCalculation = true }
-                if token == .plus { return operand }
-                return negate(operand)
-            }
-            return parsePower()
-        }
-
-        mutating func parsePower() -> Value? {
-            guard let base = parsePrimary()?.finiteValue else { return nil }
-            switch peek() {
-            case .power:
-                advance()
-                isCalculation = true
-                guard let exponent = parseFactor() else { return nil }
-                return power(base, exponent)
-            case .squared:
-                advance()
-                isCalculation = true
-                return power(base, Value(si: 2, dims: .none, unit: nil, percentRaw: nil, hasNumber: true))
-            case .cubed:
-                advance()
-                isCalculation = true
-                return power(base, Value(si: 3, dims: .none, unit: nil, percentRaw: nil, hasNumber: true))
-            case .powerWord:
-                advance()
-                isCalculation = true
-                guard let exponent = parseFactor() else { return nil }
-                return power(base, exponent)
-            default:
-                return base
-            }
-        }
-
-        mutating func parsePrimary() -> Value? {
-            guard let token = peek() else { return nil }
-            var base: Value
-            switch token {
-            case .number(let value, let interesting):
-                advance()
-                if interesting { isCalculation = true }
-                base = Value(si: value, dims: .none, unit: nil, percentRaw: nil, hasNumber: true)
-            case .constant(let value):
-                advance()
-                base = Value(si: value, dims: .none, unit: nil, percentRaw: nil, hasNumber: true)
-            case .left:
-                guard let value = parseBracketed() else { return nil }
-                base = value
-            case .function(let function):
-                advance()
-                isCalculation = true
-                if function == .log, !peekIsLeft() {
-                    // "log 81 base 3": no parentheses, optional base.
-                    guard let argument = parseFactor() else { return nil }
-                    var arguments = [argument]
-                    if peek() == .baseWord {
-                        advance()
-                        guard let base = parseFactor() else { return nil }
-                        arguments.append(base)
-                    }
-                    guard let value = apply(.log, to: arguments) else { return nil }
-                    base = value
-                } else {
-                    guard let value = parseFunction(function) else { return nil }
-                    base = value
-                }
-            case .rootWord:
-                advance()
-                isCalculation = true
-                guard let value = parseRoot() else { return nil }
-                base = value
-            case .unit(let unit):
-                advance()
-                base = Value(si: unit.scale + unit.offset, dims: unit.dimensions,
-                             unit: unit, percentRaw: nil, hasNumber: false)
-            default:
-                return nil
-            }
-
-            // A number followed by "root of" is a root: "5 root of 32".
-            if base.hasNumber, base.unit == nil, peek() == .rootWord {
-                advance()
-                guard peek() == .ofWord else { return nil }
-                advance()
-                guard let operand = parseFactor() else { return nil }
-                guard let result = CommandBarExpressions.root(operand, degree: base.si) else { return nil }
-                base = result
-                isCalculation = true
-            }
-
-            // Attach a unit suffix to a number, constant or bracket.
-            if base.unit == nil, let unit = peekUnit() {
-                advance()
-                let shownValue = base.si
-                let si = unit.siValue(displayValue: shownValue)
-                base = Value(si: si, dims: unit.dimensions, unit: unit,
-                             percentRaw: nil, hasNumber: base.hasNumber)
-                // Mixed pairs: "5 ft 3 in", "1 hr 30 min".
-                if let pair = CommandBarUnitCatalog.mixedPairs[unit.id],
-                   shownValue >= 0, shownValue == shownValue.rounded(.down) {
-                    // "5ft 11in" and "1hr 30min", and the height shorthand that
-                    // leaves the smaller unit out before a connector: "5ft 11 in cm".
-                    if case .number(let remainder, _)? = peek(),
-                       remainder >= 0, remainder < pair.ratio {
-                        if case .unit(let next)? = peek(1), next.id == pair.remainder.id {
-                            base.si += remainder * pair.remainder.scale
-                            advance()
-                            advance()
-                        } else if peek(1) == .to || peek(1) == .inKeyword {
-                            base.si += remainder * pair.remainder.scale
-                            advance()
-                        }
-                    }
-                }
-            }
-
-            if peek() == .percent {
-                advance()
-                guard base.unit == nil else { return nil }
-                let raw = base.si
-                return Value(si: raw / 100, dims: base.dims, unit: base.unit,
-                             percentRaw: raw, hasNumber: base.hasNumber)
-            }
-            if case .scaleWord(let factor)? = peek() {
-                advance()
-                guard !base.isTemperature else { return nil }
-                isCalculation = true
-                return Value(si: base.si * factor, dims: base.dims, unit: base.unit,
-                             percentRaw: base.percentRaw, hasNumber: base.hasNumber)
-            }
-            return base
-        }
-
-        private func peekUnit() -> CommandBarUnitCatalog.Unit? {
-            if case .unit(let unit)? = peek() { return unit }
-            return nil
-        }
-
-        mutating func parseBracketed() -> Value? {
-            guard case .left(let closer)? = peek() else { return nil }
-            advance()
-            depth += 1
-            defer { depth -= 1 }
-            guard depth < 32, let inner = parseExpression(),
-                  case .right(let kind)? = peek(), kind == closer
-            else { return nil }
-            advance()
-            // A bracketed percentage is the evaluated fraction, as in 100 + (10%).
-            var grouped = inner
-            grouped.percentRaw = nil
-            return grouped
-        }
-
-        /// "root N of X" and "square root of X".
-        mutating func parseRoot() -> Value? {
-            // "root 4 of 81".
-            if case .number(let degree, _)? = peek() {
-                advance()
-                guard peek() == .ofWord else { return nil }
-                advance()
-                guard let operand = parseFactor() else { return nil }
-                return CommandBarExpressions.root(operand, degree: degree)
-            }
-            // "root of 81" = square root.
-            guard peek() == .ofWord else { return nil }
-            advance()
-            guard let operand = parseFactor() else { return nil }
-            return CommandBarExpressions.root(operand, degree: 2)
-        }
-
-        mutating func parseFunction(_ function: Function) -> Value? {
-            guard case .left(let closer)? = peek() else { return nil }
-            advance()
-            depth += 1
-            defer { depth -= 1 }
-            var arguments: [Value] = []
-            while true {
-                if peekIsRight() { break }
-                guard let argument = parseExpression() else { return nil }
-                arguments.append(argument)
-                if peek() == .comma {
-                    advance()
-                    if peekIsRight() { return nil }
+                if !source.hasNumber {
+                    // The numbered side of "feet in a mile" is on the right.
+                    guard connector == .inKeyword, let destination = source.unit,
+                          let amount = expression(), amount.hasNumber,
+                          let result = convert(amount, into: destination) else { return nil }
+                    source = result
                     continue
                 }
-                break
+                if take(.timespan) {
+                    guard rest.isEmpty, let parts = duration(source) else { return nil }
+                    return (.split(parts), true)
+                }
+                guard let destination = target() else { return nil }
+                let joined = take(.andWord)
+                if case .unit(let minor)? = rest.first {
+                    let key = destination.id + "|" + minor.id
+                    guard rest.count == 1, CommandBarUnitCatalog.splitPairs.contains(key),
+                          let parts = split(source, destination, minor) else { return nil }
+                    return (.split(parts), true)
+                }
+                guard !joined, let result = convert(source, into: destination) else { return nil }
+                source = result
             }
-            guard case .right(let kind)? = peek(), kind == closer else { return nil }
-            advance()
+            return (.value(source), isCalculation)
+        }
+
+        private mutating func target() -> Unit? {
+            guard case .unit(let top)? = rest.popFirst() else { return nil }
+            if !take(.divide) { return top }
+            var multiplier: Double?
+            if case .number(let n, _)? = rest.first {
+                guard n > 0 else { return nil }
+                multiplier = n
+                rest.removeFirst()
+            }
+            guard case .unit(let bottom)? = rest.popFirst(),
+                  top.dimensions.temperature == 0, bottom.dimensions.temperature == 0 else { return nil }
+            guard let factor = multiplier else { return compound(numerator: top, denominator: bottom) }
+            let ratio = top.scale / bottom.scale / factor
+            guard ratio > 0, ratio.isFinite else { return nil }
+            let number = String(factor)
+            let digits = number.hasSuffix(".0") ? String(number.dropLast(2)) : number
+            return resolve(dims: top.dimensions / bottom.dimensions, scale: ratio,
+                           symbol: "\(top.symbol)/(\(digits) \(bottom.symbol))")
+        }
+
+        // Precedence climbing. Juxtaposition binds like multiplication, and
+        // only powers take a right operand at their own precedence.
+        private mutating func expression(_ minimum: Int = 1) -> Value? {
+            guard depth < 32 else { return nil }
+            var signs = 0
+            var negatives = 0
+            while rest.first == .plus || rest.first == .minus {
+                if rest.removeFirst() == .minus { negatives += 1 }
+                signs += 1
+            }
+            guard var left = primary()?.finiteValue else { return nil }
+            if let op = rest.first, [.power, .powerWord, .squared, .cubed].contains(op) {
+                rest.removeFirst()
+                let exponent: Value
+                switch op {
+                case .squared: exponent = scalar(2)
+                case .cubed: exponent = scalar(3)
+                default:
+                    guard let rhs = expression(3) else { return nil }
+                    exponent = rhs
+                }
+                guard let raised = power(left, exponent) else { return nil }
+                left = raised
+                isCalculation = true
+            }
+            if signs > 0 && left.unit == nil { isCalculation = true }
+            for _ in 0..<negatives {
+                // A leading minus reflects the reading about its scale's zero.
+                left.si = -left.si
+                if let offset = left.unit?.offset, offset != 0 { left.si += 2 * offset }
+                left.percentRaw = left.percentRaw.map { -$0 }
+            }
+            while let token = rest.first {
+                let rank: Int
+                switch token {
+                case .plus, .minus: rank = 1
+                case .times, .divide, .mod, .offWord, .ofWord, .constant, .function, .left: rank = 2
+                default: return left
+                }
+                guard rank >= minimum else { return left }
+                let implied = token.startsImplicitProduct
+                if !implied { rest.removeFirst() }
+                guard let rhs = expression(rank + 1),
+                      let result = combine(left, implied ? .times : token, rhs)?.finiteValue else { return nil }
+                left = result
+                isCalculation = true
+            }
+            return left
+        }
+
+        private mutating func primary() -> Value? {
+            guard let token = rest.popFirst() else { return nil }
+            var value: Value
+            switch token {
+            case .constant(let x): value = scalar(x)
+            case .number(let x, let marked):
+                if marked { isCalculation = true }
+                value = scalar(x)
+            case .unit(let unit):
+                value = quantity(unit.siValue(displayValue: 1), unit, numbered: false)
+            case .left(let close):
+                guard var grouped = arguments(close, single: true)?.first else { return nil }
+                grouped.percentRaw = nil
+                value = grouped
+            case .function(let name):
+                guard let result = call(name) else { return nil }
+                value = result
+                isCalculation = true
+            case .rootWord:
+                var degree = 2.0
+                if case .number(let n, _)? = rest.first {
+                    rest.removeFirst()
+                    degree = n
+                }
+                guard let answer = radical(degree) else { return nil }
+                value = answer
+            default: return nil
+            }
+
+            if value.hasNumber, value.unit == nil, take(.rootWord) {
+                guard let answer = radical(value.si) else { return nil }
+                value = answer
+            }
+            if value.unit == nil, case .unit(let unit)? = rest.first {
+                rest.removeFirst()
+                let reading = value.si
+                let extra = remainder(after: reading, in: unit)
+                value = quantity(unit.siValue(displayValue: reading), unit, numbered: value.hasNumber)
+                if let extra { value.si += extra }
+            }
+            if take(.percent) {
+                guard value.unit == nil else { return nil }
+                value.percentRaw = value.si
+                value.si /= 100
+            } else if case .scaleWord(let scale)? = rest.first {
+                guard !value.isTemperature else { return nil }
+                rest.removeFirst()
+                value.si *= scale
+                isCalculation = true
+            }
+            return value
+        }
+
+        private mutating func remainder(after whole: Double, in large: Unit) -> Double? {
+            guard case .number(let small, _)? = rest.first,
+                  let pair = CommandBarUnitCatalog.mixedPairs[large.id],
+                  whole >= 0, whole.rounded() == whole, (0..<pair.ratio).contains(small) else { return nil }
+            switch rest.dropFirst().first {
+            case .unit(let unit)? where unit == pair.remainder: rest.removeFirst(2)
+            case .to?, .inKeyword?: rest.removeFirst()
+            default: return nil
+            }
+            return small * pair.remainder.scale
+        }
+
+        private mutating func radical(_ degree: Double) -> Value? {
+            guard take(.ofWord), let radicand = expression(3) else { return nil }
             isCalculation = true
-            // "log 81 base 3" has no parentheses; the tokenizer hands the
-            // argument list through the infix "base".
-            return apply(function, to: arguments)
+            return root(radicand, degree: degree)
         }
 
-        // MARK: Arithmetic
+        private mutating func arguments(_ closer: Character, single: Bool) -> [Value]? {
+            depth += 1
+            defer { depth -= 1 }
+            var values: [Value] = []
+            repeat {
+                guard let argument = expression() else { return nil }
+                values.append(argument)
+            } while !single && take(.comma)
+            return take(.right(closer)) ? values : nil
+        }
 
-        private func add(_ left: Value, _ right: Value, subtract: Bool) -> Value? {
-            guard !left.isTemperature && !right.isTemperature else { return nil }
-            let si: Double
-            if let percent = right.percentRaw {
-                let delta = left.si * (percent / 100)
-                si = subtract ? left.si - delta : left.si + delta
-            } else {
-                guard left.dims == right.dims else { return nil }
-                si = subtract ? left.si - right.si : left.si + right.si
+        private mutating func call(_ name: Function) -> Value? {
+            if case .left(let close)? = rest.first {
+                rest.removeFirst()
+                guard let args = arguments(close, single: false) else { return nil }
+                return apply(name, args)
             }
-            let unit = right.unit ?? left.unit
-            let dims = unit?.dimensions ?? left.dims
-            return Value(si: si, dims: dims, unit: unit, percentRaw: nil,
-                         hasNumber: left.hasNumber || right.hasNumber)
+            guard name == .log, let x = expression(3) else { return nil }
+            if !take(.baseWord) { return apply(.log, [x]) }
+            guard let base = expression(3) else { return nil }
+            return apply(.log, [x, base])
         }
 
-        private func multiply(_ left: Value, _ right: Value) -> Value? {
-            guard !left.isTemperature && !right.isTemperature else { return nil }
-            let dims = left.dims * right.dims
-            let unit: CommandBarUnitCatalog.Unit?
-            if dims.isNone { unit = nil }
-            else if left.unit == nil { unit = right.unit }
-            else if right.unit == nil { unit = left.unit }
-            else { unit = CommandBarExpressions.productUnit(left.unit!, right.unit!) }
-            return Value(si: left.si * right.si, dims: dims, unit: unit,
-                         percentRaw: nil, hasNumber: left.hasNumber || right.hasNumber)
-        }
-
-        private func divide(_ left: Value, _ right: Value) -> Value? {
-            guard !left.isTemperature && !right.isTemperature else { return nil }
-            guard right.si != 0 else { return nil }
-            let dims = left.dims / right.dims
-            let unit: CommandBarUnitCatalog.Unit?
-            if dims.isNone {
-                unit = nil
-            } else if right.unit == nil {
-                unit = left.unit
-            } else if left.unit == nil {
-                unit = CommandBarExpressions.reciprocal(right.unit!)
-            } else {
-                unit = CommandBarExpressions.compound(numerator: left.unit!, denominator: right.unit!)
+        private func combine(_ a: Value, _ op: Token, _ b: Value) -> Value? {
+            guard !a.isTemperature, !b.isTemperature else { return nil }
+            let numbered = a.hasNumber || b.hasNumber
+            switch op {
+            case .plus, .minus:
+                guard b.percentRaw != nil || a.dims == b.dims else { return nil }
+                let delta = b.percentRaw.map { a.si * ($0 / 100) } ?? b.si
+                return quantity(op == .plus ? a.si + delta : a.si - delta, b.unit ?? a.unit, numbered: numbered)
+            case .offWord:
+                guard a.unit == nil, let percent = a.percentRaw else { return nil }
+                return quantity(b.si * (1 - percent / 100), b.unit)
+            case .mod:
+                guard a.unit == nil, b.unit == nil, b.si != 0 else { return nil }
+                return scalar(a.si.truncatingRemainder(dividingBy: b.si))
+            case .times, .divide, .ofWord:
+                let dividing = op == .divide
+                guard !dividing || b.si != 0, op != .ofWord || a.percentRaw != nil else { return nil }
+                let si = dividing ? a.si / b.si : a.si * b.si
+                let dims = dividing ? a.dims / b.dims : a.dims * b.dims
+                var unit: Unit?
+                if !dims.isNone {
+                    switch (a.unit, b.unit) {
+                    case (let x, nil): unit = x
+                    case (nil, let y?): unit = dividing ? reciprocal(y) : y
+                    case (let x?, let y?):
+                        unit = dividing ? compound(numerator: x, denominator: y) : productUnit(x, y)
+                    }
+                }
+                return Value(si: si, dims: dims, unit: unit, percentRaw: nil, hasNumber: numbered)
+            default: return nil
             }
-            return Value(si: left.si / right.si, dims: dims, unit: unit,
-                         percentRaw: nil, hasNumber: left.hasNumber || right.hasNumber)
-        }
-
-        private func modulo(_ left: Value, _ right: Value) -> Value? {
-            guard !left.isTemperature && !right.isTemperature else { return nil }
-            guard left.unit == nil, right.unit == nil, right.si != 0 else { return nil }
-            let result = left.si.truncatingRemainder(dividingBy: right.si)
-            return Value(si: result, dims: .none, unit: nil, percentRaw: nil, hasNumber: true)
-        }
-
-        private func off(_ percent: Value, of amount: Value) -> Value? {
-            guard !amount.isTemperature, percent.unit == nil, let raw = percent.percentRaw else { return nil }
-            let fraction = raw / 100
-            return Value(si: amount.si * (1 - fraction), dims: amount.dims,
-                         unit: amount.unit, percentRaw: nil, hasNumber: true)
         }
 
         private func power(_ base: Value, _ exponent: Value) -> Value? {
-            guard !base.isTemperature, exponent.unit == nil, exponent.dims.isNone else { return nil }
-            let value = pow(base.si, exponent.si)
-            guard value.isFinite else { return nil }
-            if base.unit == nil {
-                return Value(si: value, dims: .none, unit: nil, percentRaw: nil, hasNumber: true)
+            guard !base.isTemperature, exponent.dims.isNone, exponent.unit == nil else { return nil }
+            let x = pow(base.si, exponent.si)
+            guard x.isFinite else { return nil }
+            guard let name = base.unit?.id else { return scalar(x) }
+            let partner: Unit?
+            switch exponent.si {
+            case 2: partner = CommandBarUnitCatalog.squaredPartners[name]
+            case 3: partner = CommandBarUnitCatalog.cubedPartners[name]
+            default: return nil
             }
-            if exponent.si == 2, let square = CommandBarUnitCatalog.squaredPartners[base.unit!.id] {
-                return Value(si: value, dims: square.dimensions, unit: square,
-                             percentRaw: nil, hasNumber: true)
+            guard let partner else { return nil }
+            return quantity(x, partner)
+        }
+
+        // Snap only when the integral reading maps back to exactly the
+        // same stored amount. This protects floor/ceil and split boundaries.
+        private func reading(_ si: Double, _ unit: Unit?) -> Double {
+            guard let unit else { return si }
+            let x = unit.displayValue(siValue: si)
+            let candidate = x.rounded()
+            return unit.siValue(displayValue: candidate) == si ? candidate : x
+        }
+
+        private func convert(_ amount: Value, into target: Unit) -> Value? {
+            let from = amount.dims
+            let to = target.dimensions
+            var si = amount.si
+            if from != to {
+                let reciprocalKinds = [Dimensions(length: 1, time: -1), Dimensions(length: -2)]
+                guard from == to.negated(), si != 0,
+                      reciprocalKinds.contains(from) || reciprocalKinds.contains(to) else { return nil }
+                si = 1 / si
             }
-            if exponent.si == 3, let cube = CommandBarUnitCatalog.cubedPartners[base.unit!.id] {
-                return Value(si: value, dims: cube.dimensions, unit: cube,
-                             percentRaw: nil, hasNumber: true)
+            return quantity(si, target, numbered: amount.hasNumber).finiteValue
+        }
+
+        private func split(_ amount: Value, _ major: Unit, _ minor: Unit) -> Split? {
+            guard amount.dims == major.dimensions, amount.dims == minor.dimensions else { return nil }
+            let total = reading(amount.si, major)
+            let count = total.rounded(.towardZero)
+            let tail = (total - count) * major.scale / minor.scale
+            guard count.isFinite && tail.isFinite else { return nil }
+            return Split(larger: (count, major), smaller: (tail, minor), dims: amount.dims)
+        }
+
+        private func duration(_ amount: Value) -> Split? {
+            guard amount.dims == Dimensions(time: 1) else { return nil }
+            let units = ["wk", "d", "h", "min", "s"].compactMap { CommandBarUnitCatalog.unit(byID: $0) }
+            for (major, minor) in zip(units, units.dropFirst()) {
+                if major.id == "min" || abs(major.displayValue(siValue: amount.si)) >= 1 {
+                    return split(amount, major, minor)
+                }
             }
             return nil
         }
 
-        private func negate(_ value: Value) -> Value {
-            // A temperature is a reading, not a scale: -459.67 °F is zero
-            // kelvin, so the sign belongs to the number, not to its kelvin.
-            let si = value.unit.map { $0.offset != 0 ? -value.si + 2 * $0.offset : -value.si }
-                ?? -value.si
-            return Value(si: si, dims: value.dims, unit: value.unit,
-                         percentRaw: value.percentRaw.map { -$0 }, hasNumber: value.hasNumber)
-        }
-
-        private func displayValue(_ value: Value, in target: CommandBarUnitCatalog.Unit? = nil) -> Double {
-            guard let unit = target ?? value.unit else { return value.si }
-            let displayed = unit.displayValue(siValue: value.si)
-            // An integral reading can gain a fractional bit on its return trip
-            // from SI. Keep floor(29 cm) at 29 when that integer maps to the same SI value.
-            let nearest = displayed.rounded()
-            return unit.siValue(displayValue: nearest) == value.si ? nearest : displayed
-        }
-
-        // MARK: Conversion
-
-        private mutating func convert(_ value: Value, target: Target) -> Outcome? {
-            isCalculation = true
-            switch target {
-            case .unit(let unit):
-                return convert(value, to: unit).map { .value($0) }
-            case .split(let larger, let smaller):
-                return split(value, larger: larger, smaller: smaller)
-            case .timespan:
-                return timespan(value)
-            }
-        }
-
-        private func convert(_ value: Value, to target: CommandBarUnitCatalog.Unit) -> Value? {
-            let si: Double
-            if value.dims == target.dimensions {
-                si = value.si
-            } else {
-                let speed = CommandBarUnitCatalog.Dimensions(length: 1, time: -1)
-                let fuelEconomy = CommandBarUnitCatalog.Dimensions(length: -2)
-                guard value.dims == target.dimensions.negated(), value.si != 0,
-                      value.dims == speed || target.dimensions == speed
-                      || value.dims == fuelEconomy || target.dimensions == fuelEconomy
-                else { return nil }
-                si = 1 / value.si
-            }
-            return Value(si: si, dims: target.dimensions, unit: target,
-                         percentRaw: nil, hasNumber: value.hasNumber).finiteValue
-        }
-
-        private func split(_ value: Value,
-                           larger: CommandBarUnitCatalog.Unit,
-                           smaller: CommandBarUnitCatalog.Unit) -> Outcome? {
-            guard value.dims == larger.dimensions, larger.dimensions == smaller.dimensions else { return nil }
-            let largerTotal = displayValue(value, in: larger)
-            let whole = largerTotal >= 0 ? largerTotal.rounded(.down) : largerTotal.rounded(.up)
-            let remainderLarger = largerTotal - whole
-            let smallerValue = remainderLarger * larger.scale / smaller.scale
-            guard whole.isFinite, smallerValue.isFinite else { return nil }
-            return .split(Split(larger: (whole, larger),
-                                smaller: (smallerValue, smaller),
-                                dims: value.dims))
-        }
-
-        private func timespan(_ value: Value) -> Outcome? {
-            guard value.dims == CommandBarUnitCatalog.Dimensions(time: 1) else { return nil }
-            let pairs: [(CommandBarUnitCatalog.Unit, CommandBarUnitCatalog.Unit)] = [
-                (CommandBarUnitCatalog.unit(byID: "wk")!, CommandBarUnitCatalog.unit(byID: "d")!),
-                (CommandBarUnitCatalog.unit(byID: "d")!, CommandBarUnitCatalog.unit(byID: "h")!),
-                (CommandBarUnitCatalog.unit(byID: "h")!, CommandBarUnitCatalog.unit(byID: "min")!),
-                (CommandBarUnitCatalog.unit(byID: "min")!, CommandBarUnitCatalog.unit(byID: "s")!),
-            ]
-            for (larger, smaller) in pairs {
-                let total = (value.si - larger.offset) / larger.scale
-                if abs(total) >= 1 {
-                    return split(value, larger: larger, smaller: smaller)
-                }
-            }
-            // Below a minute, seconds alone.
-            return split(value, larger: CommandBarUnitCatalog.unit(byID: "min")!,
-                         smaller: CommandBarUnitCatalog.unit(byID: "s")!)
-        }
-
-        // MARK: Functions
-
-        private func apply(_ function: Function, to arguments: [Value]) -> Value? {
-            switch function {
-            case .sqrt, .cbrt:
-                guard arguments.count == 1, let argument = arguments.first else { return nil }
-                return CommandBarExpressions.root(argument, degree: function == .sqrt ? 2 : 3)
-            case .abs, .round, .floor, .ceil:
-                guard arguments.count == 1, let argument = arguments.first else { return nil }
-                let displayed = displayValue(argument)
-                let result: Double
-                switch function {
-                case .abs: result = Swift.abs(displayed)
-                case .round: result = displayed.rounded()
-                case .floor: result = Foundation.floor(displayed)
-                default: result = Foundation.ceil(displayed)
-                }
-                let si = argument.unit?.siValue(displayValue: result) ?? result
-                return Value(si: si, dims: argument.dims, unit: argument.unit,
-                             percentRaw: nil, hasNumber: true)
+        private func apply(_ name: Function, _ args: [Value]) -> Value? {
+            guard let first = args.first else { return nil }
+            let x = first.si
+            switch name {
             case .min, .max:
-                guard let first = arguments.first, arguments.allSatisfy({ $0.dims == first.dims })
-                else { return nil }
-                let result = arguments.dropFirst().reduce(first.si) { current, value in
-                    function == .min ? Swift.min(current, value.si) : Swift.max(current, value.si)
+                var choice = x
+                for candidate in args.dropFirst() {
+                    guard candidate.dims == first.dims else { return nil }
+                    choice = name == .min ? min(choice, candidate.si) : max(choice, candidate.si)
                 }
-                return Value(si: result, dims: first.dims, unit: first.unit, percentRaw: nil, hasNumber: true)
+                return quantity(choice, first.unit)
             case .log:
-                guard arguments.count == 1 || arguments.count == 2 else { return nil }
-                guard arguments.allSatisfy({ $0.unit == nil }) else { return nil }
-                let value = arguments[0].si
-                guard value > 0 else { return nil }
-                let base = arguments.count == 2 ? arguments[1].si : 10
+                guard args.count <= 2, args.allSatisfy({ $0.unit == nil }), x > 0 else { return nil }
+                let base = args.dropFirst().first?.si ?? 10
                 guard base > 0, base != 1 else { return nil }
-                let result = base == 10 ? Foundation.log10(value) : Foundation.log(value) / Foundation.log(base)
-                return Value(si: result,
-                             dims: .none, unit: nil, percentRaw: nil, hasNumber: true)
-            case .log10:
-                guard arguments.count == 1, let argument = arguments.first,
-                      argument.unit == nil, argument.si > 0 else { return nil }
-                return Value(si: Foundation.log10(argument.si), dims: .none,
-                             unit: nil, percentRaw: nil, hasNumber: true)
-            case .ln:
-                guard arguments.count == 1, let argument = arguments.first,
-                      argument.unit == nil, argument.si > 0 else { return nil }
-                return Value(si: Foundation.log(argument.si), dims: .none,
-                             unit: nil, percentRaw: nil, hasNumber: true)
-            case .exp:
-                guard arguments.count == 1, let argument = arguments.first,
-                      argument.unit == nil else { return nil }
-                return Value(si: Foundation.exp(argument.si), dims: .none,
-                             unit: nil, percentRaw: nil, hasNumber: true)
-            case .sin, .cos, .tan, .asin, .acos, .atan:
-                guard arguments.count == 1, let argument = arguments.first else { return nil }
-                let radians: Double
-                if argument.unit == nil {
-                    radians = argument.si
-                } else if (function == .sin || function == .cos || function == .tan),
-                          argument.dims == CommandBarUnitCatalog.Dimensions(angle: 1) {
-                    radians = argument.si
-                } else {
-                    return nil
+                return scalar(base == 10 ? log10(x) : log(x) / log(base))
+            default: guard args.count == 1 else { return nil }
+            }
+
+            switch name {
+            case .sqrt, .cbrt: return root(first, degree: name == .sqrt ? 2 : 3)
+            case .abs, .round, .floor, .ceil:
+                var shown = reading(x, first.unit)
+                switch name {
+                case .abs: shown = abs(shown)
+                case .floor: shown.round(.down)
+                case .ceil: shown.round(.up)
+                default: shown.round()
                 }
-                let result: Double?
-                switch function {
-                case .sin: result = Foundation.sin(radians)
-                case .cos: result = Foundation.cos(radians)
-                case .tan: result = Foundation.tan(radians)
-                case .asin: result = (-1...1).contains(radians) ? Foundation.asin(radians) : nil
-                case .acos: result = (-1...1).contains(radians) ? Foundation.acos(radians) : nil
-                case .atan: result = Foundation.atan(radians)
-                default: result = nil
+                return quantity(first.unit?.siValue(displayValue: shown) ?? shown, first.unit)
+            case .sin, .cos, .tan:
+                guard first.unit == nil || first.dims == Dimensions(angle: 1) else { return nil }
+                return scalar(name == .sin ? sin(x) : name == .cos ? cos(x) : tan(x)).finiteValue
+            default:
+                guard first.unit == nil else { return nil }
+                switch name {
+                case .asin: return scalar(asin(x)).finiteValue
+                case .acos: return scalar(acos(x)).finiteValue
+                case .atan: return scalar(atan(x)).finiteValue
+                case .exp: return scalar(exp(x))
+                case .log10: return x > 0 ? scalar(log10(x)) : nil
+                case .ln: return x > 0 ? scalar(log(x)) : nil
+                default: return nil
                 }
-                guard let result, result.isFinite else { return nil }
-                return Value(si: result, dims: .none, unit: nil, percentRaw: nil, hasNumber: true)
             }
         }
     }
@@ -1428,22 +978,18 @@ extension CommandBarExpressions.Value {
 
 extension CommandBarExpressions {
     static func root(_ operand: Value, degree: Double) -> Value? {
-        guard !operand.isTemperature, degree.isFinite, degree != 0 else { return nil }
-        let wholeDegree = Int(exactly: degree)
-        let value: Double
-        if operand.si < 0 {
-            guard let n = wholeDegree, !n.isMultiple(of: 2) else { return nil }
-            value = -pow(-operand.si, 1 / degree)
-        } else {
-            value = pow(operand.si, 1 / degree)
+        guard degree.isFinite, degree != 0, !operand.isTemperature else { return nil }
+        let integer = Int(exactly: degree)
+        let negative = operand.si < 0
+        if negative && integer?.isMultiple(of: 2) != false { return nil }
+        let magnitude = pow(negative ? -operand.si : operand.si, 1 / degree)
+        guard magnitude.isFinite else { return nil }
+        let answer = negative ? -magnitude : magnitude
+        if let unit = operand.unit {
+            guard let n = integer, n > 1, operand.dims.allDivisible(by: n) else { return nil }
+            return quantity(answer, rootUnit(unit, degree: n))
         }
-        guard value.isFinite else { return nil }
-        guard let unit = operand.unit else {
-            return Value(si: value, dims: .none, unit: nil, percentRaw: nil, hasNumber: true)
-        }
-        guard let n = wholeDegree, n >= 2, operand.dims.allDivisible(by: n) else { return nil }
-        let resultUnit = rootUnit(unit, degree: n)
-        return Value(si: value, dims: resultUnit.dimensions, unit: resultUnit, percentRaw: nil, hasNumber: true)
+        return scalar(answer)
     }
 
     /// Builds a compound unit from a numerator and denominator, preferring an
@@ -1483,7 +1029,7 @@ extension CommandBarExpressions {
         }
         // A hectare, for example, has no named square-root unit. Report the
         // resulting length in meters instead of labeling it as an area.
-        if let base = CommandBarUnitCatalog.all.first(where: { $0.dimensions == dims && $0.scale == 1 && $0.offset == 0 }) {
+        if let base = CommandBarUnitCatalog.linearUnits(for: dims).first(where: { $0.scale == 1 }) {
             return base
         }
         let radical = degree == 2 ? "√" : degree == 3 ? "∛" : "root \(degree) of "
@@ -1496,12 +1042,9 @@ extension CommandBarExpressions {
     static func resolve(dims: CommandBarUnitCatalog.Dimensions,
                         scale: Double,
                         symbol: String) -> CommandBarUnitCatalog.Unit {
-        for unit in CommandBarUnitCatalog.all
-        where unit.offset == 0 && unit.dimensions == dims && scalesMatch(unit.scale, scale) {
-            return unit
-        }
-        return CommandBarUnitCatalog.Unit("composite", dims, scale: scale,
-                                          foundation: nil, symbol: symbol, names: [])
+        let options = CommandBarUnitCatalog.linearUnits(for: dims)
+        return options.first { scalesMatch($0.scale, scale) }
+            ?? Unit("composite", dims, scale: scale, symbol: symbol, names: [])
     }
 
     static func scalesMatch(_ a: Double, _ b: Double) -> Bool {

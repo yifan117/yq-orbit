@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import ApplicationServices
@@ -24,14 +25,20 @@ enum CommandBarSelectionReader {
     /// web page read through a text marker range: typed letters reach the
     /// page, not the selection.
     static func readSelection() -> (text: String, exact: String, typesOver: Bool) {
-        guard AXIsProcessTrusted() else { return ("", "", false) }
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.bundleIdentifier != Bundle.main.bundleIdentifier,
-              let selection = SelectedTextReader.read(processID: front.processIdentifier)
+        guard AXIsProcessTrusted(),
+              let application = NSWorkspace.shared.frontmostApplication,
+              application.bundleIdentifier != Bundle.main.bundleIdentifier,
+              let value = SelectedTextReader.read(processID: application.processIdentifier)
         else { return ("", "", false) }
-        let trimmed = selection.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.count <= maximumLength
-            ? (trimmed, selection.text, !selection.fromTextMarkers)
-            : ("", "", false)
+        return selection(value.text, fromMarkers: value.fromTextMarkers)
+    }
+
+    private static func selection(_ exact: String, fromMarkers: Bool) -> (String, String, Bool) {
+        let text = exact.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Only walk enough graphemes to decide if the selection fits.
+        if text.index(text.startIndex, offsetBy: maximumLength + 1, limitedBy: text.endIndex) != nil {
+            return ("", "", false)
+        }
+        return (text, exact, !fromMarkers)
     }
 }

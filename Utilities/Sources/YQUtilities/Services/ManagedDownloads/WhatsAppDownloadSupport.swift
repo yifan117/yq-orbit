@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 import UniformTypeIdentifiers
@@ -149,20 +150,24 @@ enum WhatsAppDownloadSupport {
 
     static func category(contentTypeIdentifier: String?,
                          extension rawExtension: String) -> WhatsAppDownloadCategory {
-        let ext = rawExtension.lowercased()
-        if archiveExtensions.contains(ext) { return .archive }
-        if documentExtensions.contains(ext) { return .document }
-
-        if let identifier = contentTypeIdentifier,
-           let type = UTType(identifier) {
-            if type.conforms(to: .image) { return .image }
-            if type.conforms(to: .movie) || type.conforms(to: .video) { return .video }
-            if type.conforms(to: .audio) { return .audio }
-            if type.conforms(to: .archive) { return .archive }
-            if type.conforms(to: .pdf) || type.conforms(to: .text) { return .document }
-        }
-        return .other
+        let suffix = rawExtension.lowercased()
+        if let known = suffixes[suffix] { return known }
+        guard let identifier = contentTypeIdentifier, let type = UTType(identifier) else { return .other }
+        return typeRules.first { type.conforms(to: $0.parent) }?.category ?? .other
     }
+
+    private static let suffixes: [String: WhatsAppDownloadCategory] = {
+        var lookup = Dictionary(uniqueKeysWithValues: documentExtensions.map {
+            ($0, WhatsAppDownloadCategory.document)
+        })
+        for suffix in archiveExtensions { lookup[suffix] = .archive }
+        return lookup
+    }()
+
+    private static let typeRules: [(parent: UTType, category: WhatsAppDownloadCategory)] = [
+        (.image, .image), (.movie, .video), (.video, .video), (.audio, .audio),
+        (.archive, .archive), (.pdf, .document), (.text, .document),
+    ]
 
     /// A file is old enough only when both its download/addition date and its
     /// latest edit are beyond the retention window. Editing a document in
@@ -183,8 +188,8 @@ enum WhatsAppDownloadSupport {
                                    now: Date,
                                    retentionDays: Int,
                                    enabledCategories: Set<WhatsAppDownloadCategory>) -> Bool {
-        enabledCategories.contains(category)
-            && isOldEnough(downloadedAt: downloadedAt, modifiedAt: modifiedAt,
+        guard enabledCategories.contains(category) else { return false }
+        return isOldEnough(downloadedAt: downloadedAt, modifiedAt: modifiedAt,
                            now: now, retentionDays: retentionDays)
     }
 
@@ -196,15 +201,14 @@ enum WhatsAppDownloadSupport {
                                               enabledCategories: Set<WhatsAppDownloadCategory>,
                                               includeExisting: Bool,
                                               automaticStartDate: Date?) -> Bool {
-        guard isEligibleForRules(category: category,
-                                 downloadedAt: downloadedAt,
-                                 modifiedAt: modifiedAt,
-                                 now: now,
-                                 retentionDays: retentionDays,
-                                 enabledCategories: enabledCategories) else { return false }
-        if includeExisting { return true }
-        guard let automaticStartDate else { return false }
-        return downloadedAt >= automaticStartDate
+        // Check the opt-in boundary against arrival, even when a later edit
+        // pushed the retention deadline past the start of automation.
+        if !includeExisting {
+            guard let start = automaticStartDate, downloadedAt >= start else { return false }
+        }
+        return isEligibleForRules(category: category, downloadedAt: downloadedAt,
+                                  modifiedAt: modifiedAt, now: now, retentionDays: retentionDays,
+                                  enabledCategories: enabledCategories)
     }
 
     static func nextAutomaticCheck(after date: Date,
