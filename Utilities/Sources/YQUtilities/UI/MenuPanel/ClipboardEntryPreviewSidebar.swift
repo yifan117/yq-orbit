@@ -361,13 +361,16 @@ struct ClipboardEntryPreviewSidebar: View {
 
     private func finishCopyText(_ outcome: ScreenTextService.Outcome, entryID: UUID,
                                 pasteboardChangeCount: Int) {
+        // Retire only our own progress indicator, even when delivery is stale.
         guard recognizingEntryID == entryID else { return }
         recognizingEntryID = nil
-        guard pasteboardChangeCount == NSPasteboard.general.changeCount,
+        guard NSPasteboard.general.changeCount == pasteboardChangeCount,
               AppFeature.screenOCR.isAvailable else { return }
-        if case .text(let recognized) = outcome {
-            ScreenTextService.copyRecognizedText(recognized)
-        } else {
+
+        switch outcome {
+        case .text(let text):
+            ScreenTextService.copyRecognizedText(text)
+        case .empty, .qr:
             QuickToolHUD.show(icon: "text.viewfinder", message: l10n.s.ocrNoText)
         }
     }

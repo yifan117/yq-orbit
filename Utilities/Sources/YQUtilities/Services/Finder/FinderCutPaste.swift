@@ -414,21 +414,10 @@ final class FinderCutPaste: ObservableObject {
     /// True when the keyboard focus is in an editable text control, so cut/copy/
     /// paste shortcuts must be left to the system (e.g. renaming a file).
     private func isEditingText() -> Bool {
-        let system = AXUIElementCreateSystemWide()
-        // No cap here: on the system-wide element a timeout is the default for
-        // every question this process asks, whoever asks it (#938).
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, "AXFocusedUIElement" as CFString, &focused) == .success,
-              let focused,
-              // Type-check before casting: this runs inside the event tap, so
-              // an unexpected CF type must degrade gracefully, never crash.
-              CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
-        let element = focused as! AXUIElement
-        var roleRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, "AXRole" as CFString, &roleRef) == .success,
-              let role = roleRef as? String else { return false }
-        // Stable public AX role strings; literals dodge CFString/String import quirks.
-        return ["AXTextField", "AXTextArea", "AXComboBox", "AXSecureTextField"].contains(role)
+        // Unknown focus leaves normal Finder shortcuts enabled. Rename instead
+        // requires a known, non-editable role before it can take over a key.
+        guard let role = FinderFocus.role(in: AXUIElementCreateSystemWide()) else { return false }
+        return !FinderRenameSupport.acceptsFocusedRole(role)
     }
 
     // MARK: - Cut

@@ -350,13 +350,20 @@ struct PlainTextEditor: NSViewRepresentable {
                       replacementString: String?) -> Bool {
             guard completesTaskBoxes, replacementString == "]", range.length == 0,
                   !textView.hasMarkedText() else { return true }
-            let full = textView.string as NSString
-            guard range.location <= full.length else { return true }
-            let line = full.lineRange(for: NSRange(location: range.location, length: 0))
-            let before = full.substring(with: NSRange(location: line.location, length: range.location - line.location))
-            guard ScratchpadSupport.completesEmptyTaskBox(before: before) else { return true }
-            textView.insertText(" ]", replacementRange: range)
-            return false
+
+            // AppKit reports UTF-16 offsets. Ask only for the line start so
+            // a long suffix after the caret need not be traversed.
+            let buffer = textView.string as NSString
+            let caret = range.location
+            guard (0...buffer.length).contains(caret) else { return true }
+            var start = 0
+            buffer.getLineStart(&start, end: nil, contentsEnd: nil, for: range)
+            let prefix = buffer.substring(with: NSRange(location: start, length: caret - start))
+            if ScratchpadSupport.completesEmptyTaskBox(before: prefix) {
+                textView.insertText(" ]", replacementRange: range)
+                return false
+            }
+            return true
         }
 
         func textDidChange(_ notification: Notification) {

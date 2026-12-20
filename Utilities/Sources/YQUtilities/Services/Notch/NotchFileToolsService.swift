@@ -45,13 +45,12 @@ final class NotchFileToolsService: ObservableObject {
     }
 
     func mediaDropContent(for pasteboard: NSPasteboard) -> (tool: MediaTool, inputs: [URL])? {
-        guard offersMediaDrop,
-              !pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self], options: nil) else { return nil }
-        let inputs = ShelfService.shared.fileURLs(from: pasteboard)
-        // Mixed payloads stay in the shelf, where every companion is preserved.
-        guard inputs.count >= (pasteboard.pasteboardItems?.count ?? 0) else { return nil }
-        guard let tool = NotchFileToolsSupport.optimizationTool(for: inputs) else { return nil }
-        return (tool, inputs)
+        guard offersMediaDrop else { return nil }
+        // Promises and any companions missing from the URL list belong on the Shelf.
+        if pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self], options: nil) { return nil }
+        let files = ShelfService.shared.fileURLs(from: pasteboard)
+        if let items = pasteboard.pasteboardItems, items.count > files.count { return nil }
+        return NotchFileToolsSupport.optimizationTool(for: files).map { (tool: $0, inputs: files) }
     }
 
     func openMediaDrop(_ pasteboard: NSPasteboard) -> Bool {

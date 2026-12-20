@@ -43,46 +43,31 @@ enum ImageThumbnailer {
     }
 
     static func thumbnail(for image: NSImage, pointSize: CGFloat = defaultPointSize) -> NSImage? {
-        let pixels = pixelSize(for: pointSize, scale: backingScale)
-        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
-                                         pixelsWide: pixels,
-                                         pixelsHigh: pixels,
-                                         bitsPerSample: 8,
-                                         samplesPerPixel: 4,
-                                         hasAlpha: true,
-                                         isPlanar: false,
-                                         colorSpaceName: .deviceRGB,
-                                         bytesPerRow: 0,
-                                         bitsPerPixel: 0) else {
-            return nil
-        }
+        let bounds = NSRect(x: 0, y: 0, width: pointSize, height: pointSize)
+        let side = pixelSize(for: pointSize, scale: backingScale)
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                            isPlanar: false, colorSpaceName: .deviceRGB,
+                                            bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
 
-        // The rep's point size MUST be set before the context is created: the
-        // context takes its user-space scale from the rep at creation time.
-        // Created first, it maps one point to one pixel, and drawing into the
-        // pointSize rect fills only a quarter of a retina bitmap, which is why
-        // icons used to render at half their intended size.
-        let logicalSize = NSSize(width: pointSize, height: pointSize)
-        rep.size = logicalSize
-        guard let context = NSGraphicsContext(bitmapImageRep: rep) else {
-            return nil
-        }
+        // The context takes its point-to-pixel scale from the bitmap at creation.
+        bitmap.size = bounds.size
+        guard let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+        draw(image, in: bounds, using: context)
 
+        let thumbnail = NSImage(size: bounds.size)
+        thumbnail.addRepresentation(bitmap)
+        return thumbnail
+    }
+
+    private static func draw(_ image: NSImage, in bounds: NSRect, using context: NSGraphicsContext) {
         NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
         NSGraphicsContext.current = context
         NSColor.clear.setFill()
-        NSRect(origin: .zero, size: logicalSize).fill()
-        image.draw(in: NSRect(origin: .zero, size: logicalSize),
-                   from: .zero,
-                   operation: .sourceOver,
-                   fraction: 1,
-                   respectFlipped: false,
-                   hints: nil)
-        NSGraphicsContext.restoreGraphicsState()
-
-        let result = NSImage(size: logicalSize)
-        result.addRepresentation(rep)
-        return result
+        bounds.fill()
+        image.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1,
+                   respectFlipped: false, hints: nil)
     }
 
     static func estimatedBitmapCost(pointSize: CGFloat = defaultPointSize) -> Int {

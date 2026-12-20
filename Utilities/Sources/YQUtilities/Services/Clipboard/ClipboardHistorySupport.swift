@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Preserve original indices during token highlighting.
 // YQ modification 2026-12-20: Stream JSON previews and share text rendering and paste classification.
 // YQ modification 2026-12-20: Rework clipboard matching, cache reuse and edit storage limits.
 
@@ -961,23 +962,21 @@ enum ClipboardHistorySearch {
     /// Finds all matching character ranges in `text` for the given tokens,
     /// matching case-insensitively, diacritic-insensitively, and width-insensitively.
     static func highlightRanges(in text: String, tokens: [String]) -> [Range<String.Index>] {
-        guard !text.isEmpty, !tokens.isEmpty else { return [] }
-        var ranges: [Range<String.Index>] = []
-        for token in tokens {
-            guard !token.isEmpty else { continue }
-            var search = text.startIndex..<text.endIndex
-            while search.lowerBound < text.endIndex,
-                  let r = text.range(of: token,
-                                     options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
-                                     range: search) {
-                ranges.append(r)
-                if r.upperBound == search.lowerBound {
-                    break
-                }
-                search = r.upperBound..<text.endIndex
+        guard !text.isEmpty else { return [] }
+        let folding: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
+        // Each token gets its own cursor in the original string. Different
+        // tokens may overlap and repeated tokens keep their original order.
+        return tokens.reduce(into: []) { matches, token in
+            guard !token.isEmpty else { return }
+            var cursor = text.startIndex
+            while cursor < text.endIndex {
+                let remainder = cursor..<text.endIndex
+                guard let hit = text.range(of: token, options: folding, range: remainder) else { return }
+                matches.append(hit)
+                guard hit.upperBound > cursor else { return }
+                cursor = hit.upperBound
             }
         }
-        return ranges
     }
 
     static func words(in normalizedText: String) -> Set<String> {

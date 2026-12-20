@@ -195,20 +195,11 @@ final class NotchDownloadService: ObservableObject {
     func stop() {
         cancelFolderChoice()
         generation = UUID()
-        scanWork?.cancel(); scanWork = nil
-        expiry?.cancel(); expiry = nil
-        inactivityExpiry?.cancel(); inactivityExpiry = nil
-        directorySource?.cancel(); directorySource = nil
-        fileSources.values.forEach { $0.cancel() }
-        fileSources.removeAll()
-        progressObserver?.stop(); progressObserver = nil
-        progressItems = []
-        if let subscriber { Progress.removeSubscriber(subscriber) }
-        subscriber = nil
-        if let announcements { DistributedNotificationCenter.default().removeObserver(announcements) }
-        announcements = nil
-        if let folder, securityScope {
-            // Let an already-running file read finish before releasing its scope.
+        cancelFolderWork()
+        unsubscribeFromProgress()
+
+        // Release the old grant behind any file reads already on this queue.
+        if securityScope, let folder {
             queue.async { folder.stopAccessingSecurityScopedResource() }
         }
         folder = nil
@@ -219,6 +210,30 @@ final class NotchDownloadService: ObservableObject {
         items = []
         scanning = false
         rescan = false
+    }
+
+    private func cancelFolderWork() {
+        func cancel(_ work: inout DispatchWorkItem?) {
+            work?.cancel()
+            work = nil
+        }
+        cancel(&scanWork)
+        cancel(&expiry)
+        cancel(&inactivityExpiry)
+        directorySource?.cancel()
+        directorySource = nil
+        for source in fileSources.values { source.cancel() }
+        fileSources.removeAll()
+    }
+
+    private func unsubscribeFromProgress() {
+        progressObserver?.stop()
+        progressObserver = nil
+        progressItems.removeAll()
+        if let subscriber { Progress.removeSubscriber(subscriber) }
+        subscriber = nil
+        if let announcements { DistributedNotificationCenter.default().removeObserver(announcements) }
+        announcements = nil
     }
 
     private func start(_ url: URL) {

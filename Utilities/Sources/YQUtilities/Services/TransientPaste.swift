@@ -280,19 +280,21 @@ final class TransientPaste {
     }
 
     private func scheduleRestore(snapshot: [NSPasteboardItem], changeCount: Int) {
+        func restoreIfOwned() -> Int? {
+            let board = NSPasteboard.general
+            guard board.changeCount == changeCount else { return nil }
+            board.clearContents()
+            if !snapshot.isEmpty { board.writeObjects(snapshot) }
+            // Even a rejected write leaves a clear that history must ignore.
+            return board.changeCount
+        }
+
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.restoreWork = nil
             self.pendingRestore = nil
-            GeneralPasteboardAccess.shared.async {
-                let pasteboard = NSPasteboard.general
-                guard pasteboard.changeCount == changeCount else { return }
-                pasteboard.clearContents()
-                if !snapshot.isEmpty { pasteboard.writeObjects(snapshot) }
-                let restoredCount = pasteboard.changeCount
-                DispatchQueue.main.async {
-                    ClipboardHistoryService.shared.ignoreNextChange(upTo: restoredCount)
-                }
+            GeneralPasteboardAccess.shared.async(restoreIfOwned) { count in
+                if let count { ClipboardHistoryService.shared.ignoreNextChange(upTo: count) }
             }
         }
         restoreWork = work

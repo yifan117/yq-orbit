@@ -23,26 +23,23 @@ enum SelectedTextReader {
     /// Blocking, so callers run it off the main thread.
     static func read(processID: pid_t) -> Selection? {
         guard AXIsProcessTrusted() else { return nil }
-        // Asked of the app, not of the system-wide element: a timeout set on
-        // the system-wide element is the DEFAULT FOR THE WHOLE PROCESS, and
-        // every other Accessibility call in the app would inherit this short
-        // leash for the rest of the session. The app in front is the one
-        // holding the selection anyway.
+        // Bound each target separately. A system-wide timeout would also
+        // change the default for unrelated Accessibility requests.
+        let timeout: Float = 0.35
         let app = AXUIElementCreateApplication(processID)
-        // A hung app must not hold the caller.
-        AXUIElementSetMessagingTimeout(app, 0.35)
-        guard let focused = copyElement(app, kAXFocusedUIElementAttribute) else { return nil }
-        // The timeout applies only to the element that gets it. Give it to
-        // the focused element too, which gets all the calls below.
-        AXUIElementSetMessagingTimeout(focused, 0.35)
-        // Some browsers give the selection on a page only as a text marker
-        // range, not as selected text.
-        if let text = copyString(focused, kAXSelectedTextAttribute) {
-            return Selection(text: text)
+        AXUIElementSetMessagingTimeout(app, timeout)
+        guard let target = copyElement(app, kAXFocusedUIElementAttribute) else { return nil }
+        AXUIElementSetMessagingTimeout(target, timeout)
+
+        // Even an empty direct answer takes precedence over browser markers.
+        func browserSelection() -> Selection? {
+            guard let markers = copyValue(target, "AXSelectedTextMarkerRange") else { return nil }
+            return copyString(target, "AXStringForTextMarkerRange", markers).map {
+                Selection(text: $0, fromTextMarkers: true)
+            }
         }
-        guard let range = copyValue(focused, "AXSelectedTextMarkerRange"),
-              let text = copyString(focused, "AXStringForTextMarkerRange", range) else { return nil }
-        return Selection(text: text, fromTextMarkers: true)
+        return copyString(target, kAXSelectedTextAttribute).map { Selection(text: $0) }
+            ?? browserSelection()
     }
 
     /// Where a focused text is selected, with that text's length, both in the

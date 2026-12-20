@@ -412,15 +412,18 @@ final class ClipboardHistoryService: ObservableObject {
 
     /// Asks for the entry's note above whatever is showing it; beeps when the note can't be kept.
     func promptNote(for entry: ClipboardHistoryEntry, in window: @escaping () -> NSWindow?) {
-        let text = FeatureStrings.clipboard(L10n.shared.language)
-        // Let the context menu close before the dialog opens.
+        let labels = FeatureStrings.clipboard(L10n.shared.language)
+        func askForNote() -> String? {
+            NSAlert.textAboveIsland(labels.noteTitle, initial: entry.note ?? "",
+                                    placeholder: labels.noteTitle, action: labels.save,
+                                    cancel: labels.cancel, over: window())
+        }
+
+        // Resolve the presenter after menu tracking ends. Don't hold the
+        // service alive while the alert runs its modal loop.
         DispatchQueue.main.async { [weak self] in
-            guard let value = NSAlert.textAboveIsland(text.noteTitle, initial: entry.note ?? "",
-                                                      placeholder: text.noteTitle,
-                                                      action: text.save, cancel: text.cancel,
-                                                      over: window())
-            else { return }
-            if self?.setNote(entry, to: value) == false { NSSound.beep() }
+            guard let draft = askForNote(), let self else { return }
+            if !self.setNote(entry, to: draft) { NSSound.beep() }
         }
     }
 
@@ -556,38 +559,34 @@ final class ClipboardHistoryService: ObservableObject {
 
     func filteredEntries(matching query: String, surface: ClipboardHistorySearchSurface = .quick,
                          onDeferredResults: (() -> Void)? = nil) -> [ClipboardHistoryEntry] {
-        // One ranking pass over a large history of long texts costs real
-        // time, and SwiftUI asks for the filtered list many times per
-        // render. The last result is reused until the query, the language
-        // or the history itself changes.
-        let imageLabel = FeatureStrings.clipboard(L10n.shared.language).imageEntryLabel
-        if let cache = filterCache[surface], cache.query == query,
-           cache.stamp == entriesStamp, cache.imageLabel == imageLabel {
-            return cache.result
+        let label = FeatureStrings.clipboard(L10n.shared.language).imageEntryLabel
+        let stamp = entriesStamp
+        if let hit = filterCache[surface], hit.stamp == stamp,
+           hit.imageLabel == label, hit.query == query {
+            return hit.result
         }
-        deferredSearchWork.removeValue(forKey: surface)?.cancel()
-        guard !entries.isEmpty else {
+
+        cancelSearch(on: surface)
+        let snapshot = entries
+        func publish(_ rows: [ClipboardHistoryEntry]) -> [ClipboardHistoryEntry] {
+            filterCache[surface] = (query, stamp, label, rows)
+            return rows
+        }
+
+        if snapshot.isEmpty {
             searchCache.clear()
-            filterCache[surface] = (query, entriesStamp, imageLabel, [])
-            return []
+            return publish([])
         }
-        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedQuery.isEmpty {
-            filterCache[surface] = (query, entriesStamp, imageLabel, entries)
-            return entries
-        }
-        let candidates = searchCache.candidates(for: entries,
-                                                stamp: entriesStamp,
-                                                imageLabel: imageLabel)
-        let ranked = ClipboardHistorySearch.rankedIndexes(candidates: candidates, matching: query)
-        let result = ranked.compactMap { entries.indices.contains($0) ? entries[$0] : nil }
-        filterCache[surface] = (query, entriesStamp, imageLabel, result)
-        scheduleDeferredSearch(candidates: candidates,
-                               indexedRanking: ranked,
-                               query: query,
-                               imageLabel: imageLabel,
-                               stamp: entriesStamp, surface: surface, onDeferredResults: onDeferredResults)
-        return result
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return publish(snapshot) }
+
+        let candidates = searchCache.candidates(for: snapshot, stamp: stamp, imageLabel: label)
+        let order = ClipboardHistorySearch.rankedIndexes(candidates: candidates, matching: query)
+        // Install the indexed result before the full-text pass can replace it.
+        let visible = publish(order.compactMap { snapshot.indices.contains($0) ? snapshot[$0] : nil })
+        scheduleDeferredSearch(candidates: candidates, indexedRanking: order, query: query,
+                               imageLabel: label, stamp: stamp, surface: surface,
+                               onDeferredResults: onDeferredResults)
+        return visible
     }
 
     /// Scores complete documents off-main so suffix-only and already visible
@@ -903,16 +902,21 @@ final class ClipboardHistoryService: ObservableObject {
     /// off the pasteboard — the same field comparisons promote/promoteImage/
     /// promoteFiles use to recognize a re-copy of something already saved.
     private func matchingEntry(for content: CapturedContent) -> ClipboardHistoryEntry? {
+        // Prepare the comparison once. In particular, never rehash an image
+        // per row or count the characters of a long text to build a probe entry.
+        let matches: (ClipboardHistoryEntry) -> Bool
         switch content {
-        case .transient: return nil
-        case .text(let text, _):
-            return entries.first(where: { $0.kind == .text && $0.text == text })
-        case .image(let image, _):
-            let hash = Self.sha256Hex(image.data)
-            return entries.first(where: { $0.kind == .image && $0.imageHash == hash })
+        case .transient:
+            return nil
         case .files(let paths):
-            return entries.first(where: { $0.kind == .files && $0.filePaths == paths })
+            matches = { $0.kind == .files && $0.filePaths == paths }
+        case .text(let value, _):
+            matches = { $0.kind == .text && $0.text == value }
+        case .image(let payload, _):
+            let digest = Self.sha256Hex(payload.data)
+            matches = { $0.kind == .image && $0.imageHash == digest }
         }
+        return entries.first(where: matches)
     }
 
     /// Runs on the shared pasteboard lane: everything in here may block behind
@@ -1312,20 +1316,25 @@ final class ClipboardHistoryService: ObservableObject {
     }
 
     func showHistoryWindow(preferNotch: Bool = true) {
-        if preferNotch, NotchSupport.routesClipboardWindow(), NotchService.shared.showClipboard() { return }
+        if preferNotch && NotchSupport.routesClipboardWindow() && NotchService.shared.showClipboard() {
+            return
+        }
+
         let panel = ensurePanel()
-        // Invalidate the old completion before replacing its frame animation.
-        // A plain setFrame would let the slide move the reopened window again.
-        shelfSlideGeneration += 1
-        shelfIsSlidingOut = false
-        shelfDepartureWork = []
-        if let shelf = panel as? ClipboardShelfPanel, shelf.allowsFrameBelowScreen {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0
+        func interruptDeparture() {
+            // Invalidate completions before replacing the animator's target.
+            shelfSlideGeneration += 1
+            shelfIsSlidingOut = false
+            shelfDepartureWork.removeAll()
+            guard let shelf = panel as? ClipboardShelfPanel, shelf.allowsFrameBelowScreen else { return }
+            NSAnimationContext.runAnimationGroup { animation in
+                animation.duration = 0
                 shelf.animator().setFrame(shelf.frame, display: false)
             }
             shelf.allowsFrameBelowScreen = false
         }
+
+        interruptDeparture()
         rememberPasteTarget()
         refreshQuickLayout()
         quickQuery = ""
@@ -1334,16 +1343,17 @@ final class ClipboardHistoryService: ObservableObject {
         position(panel)
         installKeyMonitor(for: panel)
         installDismissMonitors(for: panel)
-        // A copy made just before opening is read while the panel does not
-        // hold the keys yet, so it keeps the app it came from.
+
+        // Attribute any last copy before either presentation path takes focus.
         captureIfChanged()
         panel.alphaValue = 1
-        if quickLayout == .cards, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        let animate = quickLayout == .cards && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if animate {
             slideShelf(panel, in: true)
-            return
+        } else {
+            panel.orderFrontRegardless()
+            panel.makeKey()
         }
-        panel.orderFrontRegardless()
-        panel.makeKey()
     }
 
     /// Bumped by every opening and closing, so a slide that finishes after a
@@ -2113,11 +2123,11 @@ enum ClipboardImageStore {
     /// A cache hit returns the retained image; a miss decodes once on the
     /// caller's thread and stores it with the bitmap cost it really occupies.
     private static func thumbnail(for source: ThumbnailSource) -> NSImage? {
-        let key = key(for: source)
-        if let cached = thumbnails.value(for: key) { return cached }
-        guard let decoded = decodeThumbnail(source) else { return nil }
-        thumbnails.insert(decoded.image, cost: decoded.cost, for: key)
-        return decoded.image
+        let cacheKey = key(for: source)
+        return thumbnails.value(for: cacheKey) ?? decodeThumbnail(source).map { bitmap in
+            thumbnails.insert(bitmap.image, cost: bitmap.cost, for: cacheKey)
+            return bitmap.image
+        }
     }
 
     static func imageDimensions(atPath path: String) -> (width: Int, height: Int)? {

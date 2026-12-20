@@ -8,6 +8,23 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
+/// Shared by both Finder taps. Leave timeouts to the caller. Setting one
+/// on the system-wide root would change the default for the entire process.
+enum FinderFocus {
+    static func role(in root: AXUIElement) -> String? {
+        func attribute(_ name: String, of element: AXUIElement, type: CFTypeID) -> CFTypeRef? {
+            var raw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, name as CFString, &raw) == .success,
+                  let raw, CFGetTypeID(raw) == type else { return nil }
+            return raw
+        }
+
+        guard let focus = attribute(kAXFocusedUIElementAttribute, of: root, type: AXUIElementGetTypeID())
+        else { return nil }
+        return attribute(kAXRoleAttribute, of: focus as! AXUIElement, type: CFStringGetTypeID()) as? String
+    }
+}
+
 /// Turns one chosen key combination into Finder's native Rename command.
 /// Unrelated keys stay on the tap thread's fast path, and the tap only lives
 /// while the feature is on and Accessibility is available.
@@ -146,19 +163,8 @@ final class FinderRenameService {
     }
 
     private func focusedRole(for pid: pid_t) -> String? {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.15)
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString,
-                                            &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID()
-        else { return nil }
-        let element = focused as! AXUIElement
-        var role: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString,
-                                            &role) == .success,
-              let role, CFGetTypeID(role) == CFStringGetTypeID()
-        else { return nil }
-        return role as? String
+        let finder = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(finder, 0.15)
+        return FinderFocus.role(in: finder)
     }
 }

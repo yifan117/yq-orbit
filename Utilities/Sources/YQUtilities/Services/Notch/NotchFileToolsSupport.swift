@@ -22,21 +22,25 @@ enum NotchFileToolsSupport {
     }
 
     static func destinationIsOutsideInputs(_ destination: URL, inputs: [URL]) -> Bool {
-        guard destination.isFileURL, !inputs.isEmpty, inputs.allSatisfy(\.isFileURL) else { return false }
-        let destination = destination.resolvingSymlinksInPath().standardizedFileURL
+        guard !inputs.isEmpty, destination.isFileURL, inputs.allSatisfy(\.isFileURL) else { return false }
         let manager = FileManager.default
-        let existingDestination = (manager.fileExists(atPath: destination.path)
-            ? destination : destination.deletingLastPathComponent()).resolvingSymlinksInPath()
-        return inputs.allSatisfy { input in
-            let source = input.resolvingSymlinksInPath().standardizedFileURL
-            guard source.path != "/" else { return false }
-            // Native file identity handles aliases and case-insensitive volumes;
-            // comparing path spelling can put an archive inside its own input.
-            var relationship = FileManager.URLRelationship.other
-            do {
-                try manager.getRelationship(&relationship, ofDirectoryAt: source, toItemAt: existingDestination)
-                return relationship == .other
-            } catch { return false }
+        // A new archive has no file identity yet. Check its containing directory instead.
+        var target = destination.resolvingSymlinksInPath().standardizedFileURL
+        if !manager.fileExists(atPath: target.path) { target.deleteLastPathComponent() }
+        target = target.resolvingSymlinksInPath()
+
+        do {
+            for input in inputs {
+                let source = input.resolvingSymlinksInPath().standardizedFileURL
+                guard source.path != "/" else { return false }
+                // Use volume-aware identity for aliases and case-insensitive names.
+                var relation = FileManager.URLRelationship.other
+                try manager.getRelationship(&relation, ofDirectoryAt: source, toItemAt: target)
+                guard relation == .other else { return false }
+            }
+            return true
+        } catch {
+            return false
         }
     }
 }

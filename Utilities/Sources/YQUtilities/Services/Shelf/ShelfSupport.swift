@@ -1393,15 +1393,14 @@ enum ShelfDockDragSupport {
                                 panelFrame: CGRect?,
                                 anchorFrame: CGRect?,
                                 screenFrame: CGRect?) -> Bool {
-        if isProximate, let panelFrame, panelFrame.width > 0, panelFrame.height > 0 {
-            return panelFrame.insetBy(dx: -retreatMargin, dy: -retreatMargin).contains(point)
+        let target: CGRect?
+        switch panelFrame {
+        case let frame? where isProximate && frame.width > 0 && frame.height > 0:
+            target = frame.insetBy(dx: -retreatMargin, dy: -retreatMargin)
+        default:
+            target = triggerFrame(pillFrame: panelFrame, anchorFrame: anchorFrame, screenFrame: screenFrame)
         }
-        guard let target = triggerFrame(pillFrame: panelFrame,
-                                       anchorFrame: anchorFrame,
-                                       screenFrame: screenFrame) else {
-            return false
-        }
-        return target.contains(point)
+        return target?.contains(point) == true
     }
 
     /// Whether a dwell that began at `since` has lasted long enough to count

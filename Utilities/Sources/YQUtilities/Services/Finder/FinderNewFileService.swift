@@ -78,23 +78,25 @@ enum FinderNewFileService {
 
     static func importTemplate(_ source: URL,
                                completion: @escaping (Result<FinderNewFileItem.Template, Error>) -> Void) {
-        guard acceptsNewWork, let ticket = io.ticket else {
-            completion(.failure(CocoaError(.userCancelled)))
-            return
+        typealias Import = Result<FinderNewFileItem.Template, Error>
+        let cancelled = Import.failure(CocoaError(.userCancelled))
+        guard acceptsNewWork, let ticket = io.ticket else { return completion(cancelled) }
+
+        func readTemplate() -> Import {
+            guard io.isCurrent(ticket) else { return cancelled }
+            return Result { try FinderNewFileTemplateStore.importFile(source) }
         }
-        io.enqueue({
-            Result { () throws -> FinderNewFileItem.Template in
-                guard io.isCurrent(ticket) else { throw CocoaError(.userCancelled) }
-                return try FinderNewFileTemplateStore.importFile(source)
+
+        // Revocation can race the file operation. Queue cleanup before
+        // notifying the caller so the IO group also tracks that cleanup.
+        io.enqueue(readTemplate) { result in
+            if io.isCurrent(ticket) {
+                completion(result)
+            } else {
+                if case let .success(orphan) = result { removeTemplate(orphan) }
+                completion(cancelled)
             }
-        }, completion: { result in
-            guard io.isCurrent(ticket) else {
-                if case .success(let template) = result { removeTemplate(template) }
-                completion(.failure(CocoaError(.userCancelled)))
-                return
-            }
-            completion(result)
-        })
+        }
     }
 
     /// Finder Sync enablement is a PlugInKit user election, not a TCC grant.

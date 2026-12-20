@@ -714,16 +714,16 @@ final class ShelfService: ObservableObject {
     private func handleDragForDock(_ event: NSEvent) {
         guard dockedFeatureOn, automaticOpenAllowed, !isVisible,
               !isInternalDragActive, isContentDragActive() else { return }
-        // Drag events still flowing means the drag is alive: a pending end
-        // (queued by a mouse-up that turned out to start a new drag) is stale.
+
+        // A new event supersedes a pending mouse-up even during the grace period.
         dockedEndWork?.cancel()
         dockedEndWork = nil
-        var changed = false
-        if !dockedDragActive { dockedDragActive = true; changed = true }
-        if updateDockedProximity(at: event.timestamp) { changed = true }
-
+        let began = !dockedDragActive
+        if began { dockedDragActive = true }
+        // Sample the first event too, so a stationary pointer can finish dwelling.
+        let proximityChanged = updateDockedProximity(at: event.timestamp)
         startDockedWatchdog()
-        if changed { scheduleDockedSync() }
+        if began || proximityChanged { scheduleDockedSync() }
     }
 
     /// Advances the hover dwell from both drag events and the drag watchdog.
@@ -789,27 +789,24 @@ final class ShelfService: ObservableObject {
     /// a dock or edge dwell after the pointer comes to rest.
     private func startDockedWatchdog() {
         guard dockedWatchdog == nil else { return }
-        dockedWatchdog = Timer.scheduledTimer(
-            withTimeInterval: min(ShelfDockDragSupport.dwell, ShelfEdgeDragSupport.dwell),
-            repeats: true
-        ) { [weak self] _ in
+        let interval = min(ShelfDockDragSupport.dwell, ShelfEdgeDragSupport.dwell)
+        dockedWatchdog = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             guard let self else { return }
-            guard self.dockedDragActive || self.dragGesture != .idle else {
+            if !self.dockedDragActive && self.dragGesture == .idle {
                 self.dockedWatchdog?.invalidate()
                 self.dockedWatchdog = nil
-                return
-            }
-            guard CGEventSource.buttonState(.combinedSessionState, button: .left) else {
+            } else if CGEventSource.buttonState(.combinedSessionState, button: .left) {
+                // One clock reading keeps both dwell calculations on the same tick.
+                let now = ProcessInfo.processInfo.systemUptime
+                if self.dockedDragActive && self.updateDockedProximity(at: now) {
+                    self.scheduleDockedSync()
+                }
+                self.handleDragForEdge(at: now)
+            } else {
                 self.closeDragGesture()
                 self.endDockedDrag()
                 self.endEdgePeekDrag()
-                return
             }
-            let now = ProcessInfo.processInfo.systemUptime
-            if self.dockedDragActive, self.updateDockedProximity(at: now) {
-                self.scheduleDockedSync()
-            }
-            self.handleDragForEdge(at: now)
         }
         dockedWatchdog?.tolerance = 0.05
     }
@@ -1861,19 +1858,20 @@ final class ShelfService: ObservableObject {
     /// decoded off the main thread. Answers the item's id, so the feature
     /// can take it back, as a discarded capture does.
     func shelveGeneratedFile(_ data: Data, named name: String) -> UUID? {
-        guard AppFeature.shelf.isAvailable,
-              UserDefaults.standard.bool(forKey: DefaultsKey.shelfEnabled),
+        guard AppFeature.shelf.isAvailable, UserDefaults.standard.bool(forKey: DefaultsKey.shelfEnabled),
               ShelfPersistenceSupport.canAdd(existingLeaves: itemCount, newLeaves: 1) else { return nil }
+
         let store = Self.storeDirectory ?? tempDir
-        guard let url = ShelfPersistenceSupport.writeGeneratedFile(data, named: name, in: store) else {
-            return nil
-        }
-        let item = fileItem(for: .init(shelving: url), deferImageThumbnail: true)
-        guard append(item) else {
-            ShelfFilePromiseTransfer.discard([url], in: store)
-            return nil
-        }
-        return item.id
+        guard let url = ShelfPersistenceSupport.writeGeneratedFile(data, named: name, in: store) else { return nil }
+        return adoptGeneratedFile(url, in: store)
+    }
+
+    // The Shelf owns the generated directory only once append accepts its tile.
+    private func adoptGeneratedFile(_ url: URL, in store: URL) -> UUID? {
+        let tile = fileItem(for: .init(shelving: url), deferImageThumbnail: true)
+        if append(tile) { return tile.id }
+        ShelfFilePromiseTransfer.discard([url], in: store)
+        return nil
     }
 
     /// The pasteboard representation used when dragging an item out of the shelf.
@@ -1967,17 +1965,22 @@ final class ShelfService: ObservableObject {
     private func patchContentThumbnail(for url: URL, id: UUID, kind: ContentThumbnailKind) {
         Task { @MainActor [weak self] in
             let size = Self.contentThumbnailPointSize
-            let decoded: NSImage?
+            let frame: NSImage?
             switch kind {
-            case .image: decoded = await ImageThumbnailer.thumbnail(for: url, pointSize: size)
-            case .video: decoded = await VideoThumbnailer.thumbnail(for: url, pointSize: size)
+            case .image: frame = await ImageThumbnailer.thumbnail(for: url, pointSize: size)
+            case .video: frame = await VideoThumbnailer.thumbnail(for: url, pointSize: size)
             }
-            guard let decoded, let self, let current = self.item(withID: id) else { return }
-            self.replaceItem(Item(id: current.id, payload: current.payload,
-                                  title: current.title, icon: decoded,
-                                  isImage: current.isImage, hasContentThumbnail: true,
-                                  bookmark: current.bookmark))
+            if let frame { self?.installThumbnail(frame, for: id) }
         }
+    }
+
+    // A moved file may have acquired a new URL and bookmark while decoding.
+    private func installThumbnail(_ frame: NSImage, for id: UUID) {
+        guard let tile = item(withID: id) else { return }
+        let updated = Item(id: tile.id, payload: tile.payload, title: tile.title,
+                           icon: frame, isImage: tile.isImage, hasContentThumbnail: true,
+                           bookmark: tile.bookmark)
+        replaceItem(updated)
     }
 
     private func imageItem(for image: NSImage) -> Item? {
@@ -2333,14 +2336,20 @@ final class ShelfService: ObservableObject {
     }
 
     private func cleanTemporaryFiles(keeping keptPaths: Set<String>, writtenBefore cutoff: Date) {
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(at: tempDir,
-                                                        includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
-        for url in entries where isShelfOwnedFile(url)
-            && !ShelfPersistenceSupport.containsKeptFile(under: url.path, keptPaths: keptPaths) {
-            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
-                .contentModificationDate ?? .distantPast
-            if modified < cutoff { try? fm.removeItem(at: url) }
+        let manager = FileManager.default
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+        func expired(_ url: URL) -> Bool {
+            let values = try? url.resourceValues(forKeys: keys)
+            return (values?.contentModificationDate ?? .distantPast) < cutoff
+        }
+
+        guard let entries = try? manager.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: Array(keys))
+        else { return }
+        for entry in entries {
+            guard isShelfOwnedFile(entry),
+                  !ShelfPersistenceSupport.containsKeptFile(under: entry.path, keptPaths: keptPaths),
+                  expired(entry) else { continue }
+            try? manager.removeItem(at: entry)
         }
     }
 

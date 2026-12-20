@@ -136,14 +136,20 @@ final class RecordingShareService: ObservableObject {
         if record.expiresAt > Date() {
             try await deleteRemote(record)
         }
-        removedRecordIDs.insert(record.id)
+        removeLocalLink(id: record.id)
+    }
+
+    private func removeLocalLink(id: String) {
+        removedRecordIDs.insert(id)
         let stored = try? loadRecords()
         let remaining = normalizedRecords((stored ?? []) + records)
         records = remaining
         scheduleExpiryRefresh()
-        if stored != nil, (try? saveRecords(remaining)) != nil {
-            removedRecordIDs.remove(record.id)
-        }
+
+        // Never overwrite an unreadable index. Keep suppressing the deleted
+        // link until a successful write or a subsequent refresh reconciles it.
+        guard stored != nil, (try? saveRecords(remaining)) != nil else { return }
+        removedRecordIDs.remove(id)
     }
 
     @discardableResult
@@ -200,13 +206,18 @@ final class RecordingShareService: ObservableObject {
     }
 
     private func saveRecords(_ records: [RecordingShareRecord]) throws {
-        guard let directory = storageDirectory else {
+        let index = try prepareRecordIndex()
+        guard let contents = try? encoder.encode(records),
+              PrivateFileStore.write(contents, to: index) else {
             throw RecordingShareError.localStorage
         }
-        guard PrivateFileStore.createDirectory(at: directory),
-              let data = try? encoder.encode(records),
-              PrivateFileStore.write(data, to: directory.appendingPathComponent("records.json"))
-        else { throw RecordingShareError.localStorage }
+    }
+
+    private func prepareRecordIndex() throws -> URL {
+        guard let directory = storageDirectory, PrivateFileStore.createDirectory(at: directory) else {
+            throw RecordingShareError.localStorage
+        }
+        return directory.appendingPathComponent("records.json")
     }
 
     private func normalizedRecords(_ candidates: [RecordingShareRecord],
