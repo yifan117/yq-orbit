@@ -1901,23 +1901,24 @@ final class NotchService: ObservableObject {
     /// the emphasis shows or hover waits for an opening or reentry after an
     /// explicit close, moves are followed. A pointer at rest costs nothing.
     private func syncHoverExitMonitoring(entered: Bool, point: CGPoint) {
-        // A timed capture stays attached to the closed island until its timer
-        // ends, and each followed move would tell it the pointer left, which
-        // restarts its dismissal under a pointer that came back to reopen it.
-        let followsClosedHover = inside && !expanded && !peeking && notice == nil
-            && (hoverWork?.isCancelled == false
-                || hoverState.suppressed && hoverOpeningEnabled)
-        // The music strip's name, or a song paused from its button, lasts
-        // until the pointer leaves, with or without an emphasis to follow.
-        let keepsMusicStrip = musicStripNamed || musicStripHeldSong != nil
-        let watching = ((hoverEmphasized || followsClosedHover || keepsMusicStrip) && captureHover == nil
-                || !entered && NotchSupport.closesOnPointerExit(expanded: expanded, peeking: peeking, openedByHover: openedByHover,
-                    closeAfterClick: closesAfterClick))
-            && captureControls == nil && !pinned && !heldDrag && !hiddenUntilHover && !keepsWorkingSurface
-            // Once watching, a pointer that leaves and slips back unreported is still seen.
-            && (!hoverExitMonitors.isEmpty || windowHost?.containsHover(point) == true)
-        guard watching else { removeHoverExitMonitors(); return }
-        guard hoverExitMonitors.isEmpty else { return }
+        var tracksHoverFeedback: Bool {
+            // Synthetic exits would keep restarting a timed capture's dismissal.
+            guard captureHover == nil else { return false }
+            if hoverEmphasized || musicStripNamed || musicStripHeldSong != nil { return true }
+            guard inside, !expanded, !peeking, notice == nil else { return false }
+            return hoverWork?.isCancelled == false || (hoverState.suppressed && hoverOpeningEnabled)
+        }
+        var tracksOpenSurface: Bool {
+            !entered && NotchSupport.closesOnPointerExit(
+                expanded: expanded, peeking: peeking, openedByHover: openedByHover, closeAfterClick: closesAfterClick)
+        }
+        guard tracksHoverFeedback || tracksOpenSurface, captureControls == nil,
+              !pinned, !heldDrag, !hiddenUntilHover, !keepsWorkingSurface else {
+            removeHoverExitMonitors()
+            return
+        }
+        // Only the first observation needs a hit. Keep watching an unreported return.
+        guard hoverExitMonitors.isEmpty, windowHost?.containsHover(point) == true else { return }
         let moves: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
         if let token = NSEvent.addGlobalMonitorForEvents(matching: moves, handler: { [weak self] _ in
             self?.hover(false)
@@ -3532,9 +3533,13 @@ final class NotchService: ObservableObject {
     /// back as a new one, which keeps the hold.
     private func endMusicStripSong(_ playback: NotchPlayback?) {
         endMusicStripRequest()
-        guard let held = musicStripHeldSong, playback?.commandContext != held else { return }
-        if let playback, playback.track.appPID == held.pid {
-            guard let context = playback.commandContext else { return }
+        guard let held = musicStripHeldSong else { return }
+        // Use the same identity rule as the strip while a player drops its metadata.
+        if musicStripHolds(context: playback?.commandContext, player: playback?.track.appPID) { return }
+
+        // A returning track may have a fresh revision. Transfer the hold only
+        // when the player and both displayed fields still match.
+        if let playback, playback.track.appPID == held.pid, let context = playback.commandContext {
             let shown = musicStripHeldMusic?.playback.track
             if playback.track.title == shown?.title, playback.track.artist == shown?.artist {
                 musicStripHeldSong = context
@@ -5606,24 +5611,25 @@ extension NotchService {
     /// its reaction is over instead of going behind the camera.
     fileprivate func mascotReturnedToRest() {
         guard let visit = mascotVisit, let reaction = visit.kind.reaction else { return }
-        let landed = visit.start + (visit.kind == .linger(reaction) ? 0 : NotchMascotMotion.cameoArrival)
+        let arrival = visit.kind == .linger(reaction) ? 0 : NotchMascotMotion.cameoArrival
+        let landing = visit.start + arrival
         let now = CACurrentMediaTime()
-        // Already on its way behind the camera, it comes back out once gone.
-        guard now < landed + NotchMascotMotion.cameoHold(reaction) - 0.05 else { return }
-        // It ends where it landed, its reaction playing on there.
-        let wait = max(0, landed + 0.05 - now)
+        // Once departure has begun, let the ordinary follow-up visit bring it back.
+        guard now < landing + NotchMascotMotion.cameoHold(reaction) - 0.05 else { return }
+
         mascotVisitWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
+        let settle = DispatchWorkItem { [weak self] in
             guard let self, self.mascotVisit?.id == visit.id else { return }
-            if self.mascotRestsInView { self.endMascotVisit(); return }
-            // Something took its place again: it leaves as it came for.
-            let leave = DispatchWorkItem { [weak self] in self?.endMascotVisit() }
-            self.mascotVisitWork = leave
-            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, visit.start + visit.duration - CACurrentMediaTime()),
-                                          execute: leave)
+            if self.mascotRestsInView {
+                self.endMascotVisit()
+            } else {
+                // Restore the original finish, including time already spent arriving.
+                let finish = visit.start + visit.duration
+                self.scheduleVisitEnd(at: .now() + max(0, finish - CACurrentMediaTime()))
+            }
         }
-        mascotVisitWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+        mascotVisitWork = settle
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, landing + 0.05 - now), execute: settle)
     }
 
     /// Turned on while the closed island rests with nothing else to show, it

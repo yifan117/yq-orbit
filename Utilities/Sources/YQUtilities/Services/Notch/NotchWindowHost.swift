@@ -1046,25 +1046,34 @@ private final class NotchFrameProbe {
     /// frame (5 ms median, 15 ms at the 90th percentile in the presentation
     /// checks); a direct window-server query waits just the same.
     func serverAnimatesFrames(level: NSWindow.Level, screen: CGRect) -> Bool {
-        if !window.isVisible {
-            // A panel created directly in hidden-until-hover mode has not
-            // primed this probe. Give the server a settled initial frame.
+        func commitFrame() {
             attach(level: level, screen: screen)
             window.contentView?.layoutSubtreeIfNeeded()
             CATransaction.flush()
         }
+
+        // A hidden probe needs a settled frame before the first size change.
+        if !window.isVisible { commitFrame() }
         grown.toggle()
-        attach(level: level, screen: screen)
-        window.contentView?.layoutSubtreeIfNeeded()
-        CATransaction.flush()
+        commitFrame()
+
+        let tolerance: CGFloat = 0.5
         guard let layer = window.contentView?.layer, let committed = layer.presentation()?.bounds.size,
-              abs(committed.width - layer.bounds.width) <= 0.5, abs(committed.height - layer.bounds.height) <= 0.5,
-              window.windowNumber > 0,
-              let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(window.windowNumber))
-                            as? [[String: Any]])?.first,
+              abs(committed.width - layer.bounds.width) <= tolerance,
+              abs(committed.height - layer.bounds.height) <= tolerance,
+              let reported = serverSize() else { return false }
+        return abs(reported.width - window.frame.width) > tolerance
+            || abs(reported.height - window.frame.height) > tolerance
+    }
+
+    private func serverSize() -> CGSize? {
+        let number = window.windowNumber
+        guard number > 0 else { return nil }
+        let snapshot = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(number))
+        guard let info = (snapshot as? [[String: Any]])?.first,
               let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
-              let width = bounds["Width"], let height = bounds["Height"] else { return false }
-        return abs(width - window.frame.width) > 0.5 || abs(height - window.frame.height) > 0.5
+              let width = bounds["Width"], let height = bounds["Height"] else { return nil }
+        return CGSize(width: width, height: height)
     }
 
     func close() { window.orderOut(nil) }

@@ -341,15 +341,19 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
     private func show(_ window: Access.Element) -> Bool {
         guard let index = hiddenWindows.firstIndex(where: { access.same($0.window, window) }) else { return true }
         hiddenWindows[index].restoring = true
-        switch placement(of: window) {
-        case .unknown: return false
-        case .offScreen:
-            guard access.move(window, to: hiddenWindows[index].origin),
-                  [.onScreen, .gone].contains(placement(of: window)) else { return false }
-        case .onScreen, .gone: break
+
+        var location = placement(of: window)
+        if location == .offScreen {
+            guard access.move(window, to: hiddenWindows[index].origin) else { return false }
+            location = placement(of: window)
         }
-        hiddenWindows.remove(at: index)
-        return true
+        // A successful move request alone cannot retire the saved origin.
+        switch location {
+        case .offScreen, .unknown: return false
+        case .gone, .onScreen:
+            hiddenWindows.remove(at: index)
+            return true
+        }
     }
 
     private enum Placement { case onScreen, offScreen, gone, unknown }

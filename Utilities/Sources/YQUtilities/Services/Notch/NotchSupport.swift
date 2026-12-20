@@ -574,14 +574,23 @@ enum NotchLayout {
         switch module {
         case .music: return musicContentWidth
         case .timer: return timerContentWidth
-        case .controls:
-            let shortcuts = controls.filter { !$0.isLevel && $0 != .music }.count
-            guard shortcuts <= railCapacity(width: width, itemWidth: shortcutWidth, spacing: shortcutSpacing) else { return nil }
-            let rail = CGFloat(shortcuts) * (shortcutWidth + shortcutSpacing) - (shortcuts > 0 ? shortcutSpacing : 0)
-            let cards = controls.contains(.music) ? musicCardMinimumWidth(height: cardHeight) : 0
-            return max(rail, cards, musicContentWidth)
+        case .controls: break
         default: return nil
         }
+
+        let capacity = railCapacity(width: width, itemWidth: shortcutWidth, spacing: shortcutSpacing)
+        var minimum = musicContentWidth
+        var tiles = 0
+        for control in controls where !control.isLevel {
+            if control == .music {
+                minimum = max(minimum, musicCardMinimumWidth(height: cardHeight))
+                continue
+            }
+            tiles += 1
+            if tiles > capacity { return nil }
+        }
+        let gaps = max(0, tiles - 1)
+        return max(minimum, CGFloat(tiles) * shortcutWidth + CGFloat(gaps) * shortcutSpacing)
     }
 
     /// How many of the home page's levels the island's top row holds, each
@@ -3296,18 +3305,21 @@ struct NotchGlassFade: Equatable {
     /// `current` is the openness on screen at `start`: zero while black.
     static func plan(from start: CGFloat, to end: CGFloat, endsInGlass: Bool, current: CGFloat) -> NotchGlassFade {
         guard start.isFinite, end.isFinite else { return .open }
-        let current = min(1, max(0, current.isFinite ? current : 1))
-        let travel = abs(end - start)
-        if endsInGlass {
-            guard end > start, current < 1 else { return .open }
-            if current == 0 {
-                let range = min(stretch, travel)
-                return NotchGlassFade(solidHeight: end - range, range: max(1, range))
-            }
-            let range = travel / (1 - current)
-            return NotchGlassFade(solidHeight: start - current * range, range: max(1, range))
+        guard endsInGlass else { return NotchGlassFade(solidHeight: max(start, end), range: 1) }
+        guard end > start, current.isFinite, current < 1 else { return .open }
+
+        // Anchor a fresh fade at the destination. For a reversal, extrapolate
+        // from the visible fraction so the first new frame has no jump.
+        let span: CGFloat
+        let solid: CGFloat
+        if current > 0 {
+            span = (end - start) / (1 - current)
+            solid = start - current * span
+        } else {
+            span = min(stretch, end - start)
+            solid = end - span
         }
-        return NotchGlassFade(solidHeight: max(start, end), range: 1)
+        return NotchGlassFade(solidHeight: solid, range: max(1, span))
     }
 }
 
