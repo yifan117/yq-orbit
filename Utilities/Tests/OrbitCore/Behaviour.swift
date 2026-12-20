@@ -12,6 +12,7 @@ struct OrbitCoreChecks {
         try selections()
         links()
         expiry()
+        cleanup()
         print("Orbit core checks passed")
     }
 
@@ -79,6 +80,48 @@ struct OrbitCoreChecks {
         for t in ["public.image", "public.file-url", "com.adobe.pdf", "org.nspasteboard.ConcealedType"] {
             precondition(!URLCleaning.canRewritePasteboard(types: ["public.url", t]))
         }
+    }
+
+    static func cleanup() {
+        let start = Date(timeIntervalSince1970: 100)
+        var revision = 12
+        var cleared = [Int]()
+        let cleaner = ClipboardCleanup()
+        func apply(_ seconds: Double, trigger: ClipboardCleanup.Event = .poll(10),
+                   allowed: () -> Bool = { true }) -> Int? {
+            cleaner.process(trigger, now: start.addingTimeInterval(seconds), read: { revision },
+                            erase: { cleared.append(revision); revision += 1; return revision },
+                            authorized: allowed)
+        }
+        precondition(apply(0) == nil && apply(9) == nil)
+        revision += 1
+        precondition(apply(10) == nil && apply(19) == nil)
+        precondition(apply(20) == 14 && cleared == [13])
+        precondition(apply(21, trigger: .system) == nil && apply(30) == nil)
+        revision = 15
+        precondition(apply(31, trigger: .system) == 16)
+        precondition(apply(31, trigger: .system) == nil && cleared == [13, 15])
+
+        // A revision change during the final check invalidates this clear.
+        revision = 17
+        precondition(apply(32) == nil)
+        var reads = [17, 18].makeIterator()
+        let stale = cleaner.process(.poll(10), now: start.addingTimeInterval(42),
+                                    read: { reads.next()! }, erase: { fatalError("stale clear") },
+                                    authorized: { true })
+        precondition(stale == nil)
+        revision = 18
+        precondition(apply(43) == nil && apply(52) == nil)
+        for revokeAt in 1...3 {
+            var checks = 0
+            let blocked = apply(53, allowed: { checks += 1; return checks < revokeAt })
+            precondition(blocked == nil && checks == revokeAt && revision == 18)
+        }
+        precondition(apply(54) == 19 && cleared == [13, 15, 18])
+        let reset = ClipboardCleanup()
+        precondition(reset.process(.poll(10), now: start.addingTimeInterval(600),
+                                   read: { 20 }, erase: { fatalError("missing baseline") },
+                                   authorized: { true }) == nil)
     }
 
     static func expiry() {

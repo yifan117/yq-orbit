@@ -36,12 +36,14 @@ struct MetricsTests {
             }),
             ("clipboard", {
                 ClipboardFeatureTests.run(suite)
+                OrbitTransferTests.clipboard(suite)
                 PastePlainTests.run(suite)
                 ThumbnailCacheTests.run(suite)
             }),
             ("pointer-input", {
                 PointerOnDisplayContract.run(suite)
                 PointerInputFeatureTests.run(suite)
+                OrbitTransferTests.finder(suite)
                 EventTapLifetimeTests.run(suite)
                 EventTapInstallationTests.run(suite)
                 MainThreadGateTests.run(suite)

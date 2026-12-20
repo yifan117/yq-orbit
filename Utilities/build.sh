@@ -469,6 +469,7 @@ if (( TEST )); then
         Sources/YQUtilities/Services/URLCleanerLinkMetadata.swift
         Sources/YQUtilities/Services/GeneralPasteboardAccess.swift
         Sources/YQUtilities/Services/Clipboard/ClipboardHistoryWrite.swift
+        Sources/YQUtilities/Services/Clipboard/HistoryDestination.swift
         Sources/YQUtilities/Services/Audio/AirPlayRouteManager.swift
         Sources/YQUtilities/Services/Audio/MixerRoutingSupport.swift
         Sources/YQUtilities/Services/Audio/SoundSourceHandoff.swift
@@ -502,7 +503,6 @@ if (( TEST )); then
         Sources/YQUtilities/Services/Shelf/ShelfSupport.swift
         Sources/YQUtilities/Services/Shelf/ShelfFilePromiseTransfer.swift
         Sources/YQUtilities/Core/ShelfPromiseDeliveryStrings.swift
-        Sources/YQUtilities/Services/Finder/FinderRenameSupport.swift
         Sources/YQUtilities/Services/Update/UpdateInstallerSupport.swift
         Sources/YQUtilities/Services/Update/UpdateServiceSupport.swift
         Sources/YQUtilities/Services/InstalledApps.swift
@@ -518,10 +518,9 @@ if (( TEST )); then
         Sources/YQUtilities/App/ReopenRequestSupport.swift
         Sources/YQUtilities/App/StatusItemAnchorSupport.swift
         Sources/YQUtilities/Services/DockClick/DockClickSupport.swift
-        Sources/YQUtilities/Services/Finder/CutPasteProgressSupport.swift
-        Sources/YQUtilities/Services/Finder/CutPastePrivilegeSupport.swift
-        Sources/YQUtilities/Services/Finder/FinderCutPasteKeySupport.swift
-        Sources/YQUtilities/Services/Finder/FinderPasteImageSupport.swift
+        Sources/YQUtilities/Services/Finder/FinderTransfer.swift
+        Sources/YQUtilities/Services/Finder/FinderCommands.swift
+        Sources/YQUtilities/Services/Finder/FinderImagePaste.swift
         Sources/YQUtilities/Services/MiddleClick/MiddleClickSupport.swift
         Sources/YQUtilities/Services/MouseNavigation/MouseNavigationSupport.swift
         Sources/YQUtilities/Services/MouseNavigation/MouseNavigationKeys.swift
