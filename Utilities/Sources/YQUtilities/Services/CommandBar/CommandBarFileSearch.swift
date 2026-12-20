@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 
 import CoreServices
 import Foundation
@@ -65,52 +66,55 @@ final class CommandBarFileSearch {
     /// answered, or already being answered, is left alone.
     func schedule(query: String, scopes: [String], patterns: [String]) {
         currentQuery = query
-        guard !scopes.isEmpty,
-              CommandBarFileSearchSupport.expression(for: query) != nil,
-              cache[query] == nil, !inFlight.contains(query)
-        else { return }
-        // The newest query is the only one worth waiting for: a search whose
-        // text the person has already typed past must never land.
+        guard !scopes.isEmpty, cache[query] == nil, !inFlight.contains(query),
+              let expression = CommandBarFileSearchSupport.expression(for: query) else { return }
+
         pendingWorkItem?.cancel()
         stopActiveQuery()
-        let runCancellationGeneration = activeQueryLock.withLock { cancellationGeneration }
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.execute(query: query, scopes: scopes, patterns: patterns,
-                          cancellationGeneration: runCancellationGeneration)
-        }
-        pendingWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.debounce, execute: workItem)
+        let token = activeQueryLock.withLock { cancellationGeneration }
+        let request = Request(text: query, expression: expression, scopes: scopes,
+                              ignored: patterns, cancellation: token)
+        let timer = DispatchWorkItem { [weak self] in self?.execute(request) }
+        pendingWorkItem = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.debounce, execute: timer)
     }
 
     /// A search waits out its debounce or is going.
     var isAwaiting: Bool { pendingWorkItem != nil || !inFlight.isEmpty }
 
-    private func execute(query: String, scopes: [String], patterns: [String],
-                         cancellationGeneration runCancellationGeneration: Int) {
-        guard let expression = CommandBarFileSearchSupport.expression(for: query) else { return }
+    private struct Request {
+        let text: String
+        let expression: String
+        let scopes: [String]
+        let ignored: [String]
+        let cancellation: Int
+    }
+
+    private func execute(_ request: Request) {
         pendingWorkItem = nil
-        let runGeneration = generation
-        inFlight.insert(query)
+        let session = generation
+        inFlight.insert(request.text)
         searchQueue.async { [weak self] in
             guard let self else { return }
-            let found = self.search(expression: expression,
-                                    scopes: scopes,
-                                    cancellationGeneration: runCancellationGeneration)
-            let paths = CommandBarFileSearchSupport.offerable(
-                paths: found,
-                patterns: patterns,
-                isPackage: { Self.isPackage(atPath: $0) })
+            let candidates = self.search(expression: request.expression, scopes: request.scopes,
+                                         cancellationGeneration: request.cancellation)
+            let rows = CommandBarFileSearchSupport.offerable(paths: candidates, patterns: request.ignored,
+                                                             isPackage: Self.isPackage(atPath:))
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.generation == runGeneration else { return }
-                self.inFlight.remove(query)
-                guard self.activeQueryLock.withLock({
-                    self.cancellationGeneration == runCancellationGeneration
-                }) else { return }
-                self.cache[query] = paths
-                guard CommandBarFileSearchSupport.shouldPublishResult(
-                    for: query, currentQuery: self.currentQuery) else { return }
-                self.onResult?()
+                self?.complete(request, session: session, paths: rows)
             }
+        }
+    }
+
+    private func complete(_ request: Request, session: Int, paths: [String]) {
+        // A closed session cannot clear a newer request for the same text.
+        guard session == generation else { return }
+        inFlight.remove(request.text)
+        let token = activeQueryLock.withLock { cancellationGeneration }
+        guard token == request.cancellation else { return }
+        cache[request.text] = paths
+        if CommandBarFileSearchSupport.shouldPublishResult(for: request.text, currentQuery: currentQuery) {
+            onResult?()
         }
     }
 
@@ -137,23 +141,20 @@ final class CommandBarFileSearch {
         MDQuerySetMaxCount(query, CFIndex(CommandBarFileSearchSupport.candidateLimit))
         MDQuerySetSearchScope(query, liveScopes as CFArray, 0)
         guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else { return [] }
-        let count = MDQueryGetResultCount(query)
-        var paths: [String] = []
-        paths.reserveCapacity(min(count, CommandBarFileSearchSupport.candidateLimit))
-        for index in 0..<count {
-            guard let raw = MDQueryGetResultAtIndex(query, index) else { continue }
-            let item = unsafeBitCast(raw, to: MDItem.self)
-            guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String else { continue }
-            paths.append(path)
+        // Compute the name once per result, before comparing it with its peers.
+        let hits = (0..<MDQueryGetResultCount(query)).compactMap { index -> (name: String, path: String)? in
+            guard let pointer = MDQueryGetResultAtIndex(query, index) else { return nil }
+            let item = unsafeBitCast(pointer, to: MDItem.self)
+            guard let value = MDItemCopyAttribute(item, kMDItemPath) as? String else { return nil }
+            return ((value as NSString).lastPathComponent, value)
         }
-        // A name a person recognizes first, then the path, so two Macs with
-        // the same files answer in the same order.
-        return paths.sorted {
-            let left = ($0 as NSString).lastPathComponent
-            let right = ($1 as NSString).lastPathComponent
-            let byName = left.localizedCaseInsensitiveCompare(right)
-            return byName == .orderedSame ? $0 < $1 : byName == .orderedAscending
-        }
+        return hits.sorted { lhs, rhs in
+            switch lhs.name.localizedCaseInsensitiveCompare(rhs.name) {
+            case .orderedAscending: return true
+            case .orderedDescending: return false
+            case .orderedSame: return lhs.path < rhs.path
+            }
+        }.map(\.path)
     }
 
     /// Stops the synchronous Spotlight query itself, not merely its callback.

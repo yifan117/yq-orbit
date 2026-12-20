@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+
+import Foundation
+
+enum PlaybackChecks {
+    enum ProcessInfo { static let processInfo = Self.self; static var systemUptime = 30.0 }
+    enum DefaultsKey { static let musicBlockReplacementPath = "app", musicBlockPlayReplacement = "play" }
+    enum UserDefaults { static let standard = MixerInputVolumeContract.UserDefaults.Store() }
+    struct Bundle {
+        static var id: String? = "com.apple.Music"
+        init?(url: URL) {}
+        var bundleIdentifier: String? { Self.id }
+    }
+    enum FileManager {
+        static let `default` = Self.self
+        static var exists = true
+        static func fileExists(atPath path: String) -> Bool { exists }
+    }
+    final class NSRunningApplication {
+        var isTerminated = false
+        let processIdentifier = 42
+    }
+    enum NSWorkspace {
+        static let shared = Self.self
+        struct OpenConfiguration {}
+        static var opens = 0
+        static var complete: ((NSRunningApplication?, Error?) -> Void)?
+        static func openApplication(at url: URL, configuration: OpenConfiguration,
+                                    completionHandler: @escaping (NSRunningApplication?, Error?) -> Void) {
+            opens += 1
+            complete = completionHandler
+        }
+    }
+    final class Blocker {
+        static let blockedBundleIDs = ["com.apple.Music", "com.apple.iTunes"]
+        var lastReplacementLaunch = 0.0
+        var isEnabled = true
+        // OPEN
+    }
+
+    enum NotchMusicAutomationCapabilities {
+        struct Event { let eventClass = 12, eventID = 34 }
+    }
+    static let noErr = 0, typeWildCard = 0, kAutoGenerateReturnID = -1, kAnyTransactionID = 0
+    typealias AEReturnID = Int
+    typealias AETransactionID = Int
+    static var permission = 0, requests = 0, sends = 0, failure = 0
+    static func AEDeterminePermissionToAutomateTarget(_ pid: Int, _: Int, _: Int, _ ask: Bool) -> Int {
+        precondition(pid == 42 && ask)
+        requests += 1
+        return permission
+    }
+    struct NSAppleEventDescriptor {
+        enum Option { case waitForReply, neverInteract, dontRecord }
+        let aeDesc: Int
+        init(processIdentifier: Int) { aeDesc = processIdentifier }
+        init(eventClass: Int, eventID: Int, targetDescriptor: Self, returnID: Int, transactionID: Int) {
+            precondition(eventClass == 12 && eventID == 34)
+            aeDesc = targetDescriptor.aeDesc
+        }
+        func sendEvent(options: Set<Option>, timeout: Int) throws -> Int {
+            precondition(options == [.waitForReply, .neverInteract, .dontRecord] && timeout == 2)
+            sends += 1
+            if failure != 0 { throw NSError(domain: "fake", code: failure) }
+            return 0
+        }
+    }
+    enum MusicReplacementPlayback {
+        static let queue = TestQueue()
+        static func start(_ app: NSRunningApplication) { send(.init(), to: app, attemptsLeft: 3) }
+        // SEND
+    }
+    static func run(_ suite: TestSuite) {
+        let app = NSRunningApplication(), blocker = Blocker()
+        let queue = MusicReplacementPlayback.queue
+        let prefs = UserDefaults.standard
+        prefs.values = ["app": "/Fixture.app", "play": true]
+        blocker.openReplacementIfConfigured(startingPlayback: true)
+        Bundle.id = "test.player"
+        ProcessInfo.systemUptime += 1
+        blocker.openReplacementIfConfigured(startingPlayback: true)
+        suite.expect(NSWorkspace.opens == 0, "blocked player consumes the inclusive launch cooldown")
+        ProcessInfo.systemUptime += 0.01
+        blocker.openReplacementIfConfigured(startingPlayback: true)
+        prefs.values["play"] = false
+        NSWorkspace.complete?(app, nil)
+        suite.expect(NSWorkspace.opens == 1 && requests == 0, "preference revoked during launch prevents playback")
+        prefs.values["play"] = true
+        ProcessInfo.systemUptime += 2
+        blocker.openReplacementIfConfigured(startingPlayback: false)
+        NSWorkspace.complete?(app, nil)
+        suite.expect(NSWorkspace.opens == 2 && requests == 0, "open-only launch never automates")
+        ProcessInfo.systemUptime += 2
+        blocker.openReplacementIfConfigured(startingPlayback: true)
+        permission = -600
+        NSWorkspace.complete?(app, nil)
+        suite.expect(requests == 1 && sends == 0 && queue.delays == [0.5], "unreachable permission target retries")
+        permission = 0
+        failure = -609
+        queue.drain()
+        suite.expect(sends == 1 && queue.delays == [0.5], "lost connection shares the permission retry budget")
+        queue.drain()
+        suite.expect(sends == 2 && queue.jobs.isEmpty, "third attempt is final")
+        permission = -1743
+        MusicReplacementPlayback.start(app)
+        suite.expect(sends == 2 && queue.jobs.isEmpty, "denied automation does not retry")
+        permission = 0
+        failure = -1712
+        MusicReplacementPlayback.start(app)
+        suite.expect(sends == 3 && queue.jobs.isEmpty, "ambiguous timeout never repeats playback")
+        failure = 0
+        MusicReplacementPlayback.start(app)
+        suite.expect(sends == 4 && queue.jobs.isEmpty, "successful playback ends immediately")
+        failure = -609
+        MusicReplacementPlayback.start(app)
+        app.isTerminated = true
+        queue.drain()
+        suite.expect(sends == 5 && requests == 7 && queue.jobs.isEmpty, "terminated player cancels a pending retry")
+    }
+}

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Route chooser results by outcome and selected tool together.
 
 import AppKit
 import Combine
@@ -134,13 +135,18 @@ final class ScreenCaptureService: ObservableObject {
         guard selection == nil, !ScreenshotSelectionController.isSessionOnScreen else { return }
 
         let available = ScreenCaptureTool.available()
-        guard !available.isEmpty else { return }
-        let selected = preferred.flatMap { available.contains($0) ? $0 : nil }
-            ?? (available.contains(.screenshot) ? .screenshot : available[0])
-        if duringRecording, selected != preferred { return }
-        // The digit keys switch tools even with the menu hidden, so a
-        // selection that runs over a recording offers only its own tool.
-        let tools = duringRecording ? [selected] : available
+        guard let first = available.first else { return }
+        let tools: [ScreenCaptureTool]
+        let selected: ScreenCaptureTool
+        if duringRecording {
+            // Do not let a digit switch an overlay to another tool mid-recording.
+            guard let preferred, available.contains(preferred) else { return }
+            selected = preferred
+            tools = [preferred]
+        } else {
+            selected = [preferred, .screenshot].compactMap { $0 }.first(where: available.contains) ?? first
+            tools = available
+        }
 
         guard Permissions.shared.screenRecording else {
             // Color sampling itself needs no capture permission, so its
@@ -187,25 +193,31 @@ final class ScreenCaptureService: ObservableObject {
     }
 
     private func tickCountdown(action: @escaping () -> Void) {
-        guard countdownRemaining > 0 else {
+        let remaining = countdownRemaining
+        if remaining <= 0 {
+            // Release the slot first so the action can start a fresh countdown.
             countdown = nil
             countdownTools = nil
             QuickToolHUD.endCountdown(for: .screenshot)
             action()
             return
         }
-        let generation = countdownGeneration
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.countdownGeneration == generation, self.countdown != nil else { return }
-            self.countdownRemaining -= 1
-            self.tickCountdown(action: action)
+
+        // Both the HUD and the clock can outlive the request that created them.
+        let current = { [weak self, generation = countdownGeneration] () -> ScreenCaptureService? in
+            guard let self, self.countdownGeneration == generation else { return nil }
+            return self
         }
-        countdown = work
-        QuickToolHUD.showCountdown(countdownRemaining, for: .screenshot) { [weak self] in
-            guard let self, self.countdownGeneration == generation else { return }
-            _ = self.cancelCountdownIfActive()
+        let tick = DispatchWorkItem {
+            guard let service = current(), service.countdown != nil else { return }
+            service.countdownRemaining -= 1
+            service.tickCountdown(action: action)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+        countdown = tick
+        QuickToolHUD.showCountdown(remaining, for: .screenshot) {
+            _ = current()?.cancelCountdownIfActive()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: tick)
     }
 
     private func beginSelection(tools: [ScreenCaptureTool], selected: ScreenCaptureTool,
@@ -293,44 +305,26 @@ final class ScreenCaptureService: ObservableObject {
                        dedicatedTextCapture: Bool,
                        recorderAudio: RecorderSelectionAudioOptions) {
         guard ScreenshotSupport.captureRouteIsAuthorized(selected: selected) else { return }
-        switch outcome {
-        case .captured(let capture):
-            switch selected {
-            case .screenshot:
-                ScreenshotService.shared.receiveUnifiedCapture(capture)
-            case .qr:
-                ScreenTextService.shared.receiveQRCapture(capture)
-            case .text:
-                if selected.textCaptureRead(dedicatedTextShortcut: dedicatedTextCapture) == .text {
-                    ScreenTextService.shared.receiveDedicatedTextCapture(capture)
-                } else {
-                    ScreenTextService.shared.receiveUnifiedCapture(capture)
-                }
-            case .recording, .color, .scrolling:
-                showFailure(for: selected)
+        switch (outcome, selected) {
+        case (.cancelled, _):
+            return
+        case (.captured(let image), .screenshot):
+            ScreenshotService.shared.receiveUnifiedCapture(image)
+        case (.captured(let image), .qr):
+            ScreenTextService.shared.receiveQRCapture(image)
+        case (.captured(let image), .text):
+            if selected.textCaptureRead(dedicatedTextShortcut: dedicatedTextCapture) == .text {
+                ScreenTextService.shared.receiveDedicatedTextCapture(image)
+            } else {
+                ScreenTextService.shared.receiveUnifiedCapture(image)
             }
-        case .region(let region):
-            guard selected == .recording else {
-                showFailure(for: selected)
-                return
-            }
-            ScreenRecorderService.shared.record(region,
-                                                audioOptions: recorderAudio)
-        case .scrollingRegion(let region):
-            guard selected == .screenshot || selected == .scrolling else {
-                showFailure(for: selected)
-                return
-            }
-            ScreenshotService.shared.receiveUnifiedScrollingRegion(region)
-        case .color(let color):
-            guard selected == .color else {
-                showFailure(for: selected)
-                return
-            }
+        case (.region(let region), .recording):
+            ScreenRecorderService.shared.record(region, audioOptions: recorderAudio)
+        case (.scrollingRegion(let area), .scrolling), (.scrollingRegion(let area), .screenshot):
+            ScreenshotService.shared.receiveUnifiedScrollingRegion(area)
+        case (.color(let color), .color):
             ColorSamplerService.shared.receiveUnifiedColor(color)
-        case .cancelled:
-            break
-        case .failed:
+        default:
             showFailure(for: selected)
         }
     }

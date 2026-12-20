@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Share CLI conversation lifetime and preserve the post-redemption summary on errors.
+// YQ Software Solutions modification 2026-12-20 — Distinguish unsupported resets from empty balances and order usable credits.
 
 import Darwin
 import Foundation
@@ -100,16 +102,22 @@ enum AgentCodexServer {
     /// The account's resets and limits. An account without a plan has no
     /// resets, so its limits are not asked for either.
     static func check(_ executable: URL, environment: [String: String]) -> Result<AgentCodexResetSummary, Failure> {
-        guard let conversation = AgentCodexConversation(executable, environment: environment,
-                                                        timeout: checkTimeout) else { return .failure(.unreachable) }
-        defer { conversation.end() }
-        return conversation.start()
-            .flatMap { _ in conversation.ask("account/read") }
-            .flatMap { account -> Result<Void, Failure> in
-                if let failure = signInFailure(account) { return .failure(failure) }
-                return .success(())
+        withConversation(executable, environment: environment, timeout: checkTimeout, unavailable: .failure(.unreachable)) { server in
+            let login = server.start().flatMap { server.ask("account/read") }
+            switch login {
+            case .failure(let failure): return .failure(failure)
+            case .success(let account):
+                if let reason = signInFailure(account) { return .failure(reason) }
+                return server.summary()
             }
-            .flatMap { _ in conversation.summary() }
+        }
+    }
+
+    private static func withConversation<T>(_ tool: URL, environment: [String: String], timeout: TimeInterval,
+                                            unavailable: T, perform: (AgentCodexConversation) -> T) -> T {
+        guard let server = AgentCodexConversation(tool, environment: environment, timeout: timeout) else { return unavailable }
+        defer { server.end() }
+        return perform(server)
     }
 
     /// Uses one reset, the one `credit` names or else the account's next,
@@ -117,18 +125,19 @@ enum AgentCodexServer {
     /// The same `key` for a second try of one use never spends two.
     static func redeem(_ executable: URL, environment: [String: String], credit: String?,
                        key: String) -> (outcome: Result<Outcome, Failure>, summary: AgentCodexResetSummary?) {
-        guard let conversation = AgentCodexConversation(executable, environment: environment,
-                                                        timeout: redeemTimeout) else { return (.failure(.unreachable), nil) }
-        defer { conversation.end() }
-        var params: [String: Any] = ["idempotencyKey": key]
-        if let credit { params["creditId"] = credit }
-        let outcome = conversation.start()
-            .flatMap { _ in conversation.ask("account/rateLimitResetCredit/consume", params) }
-            .flatMap { result -> Result<Outcome, Failure> in
-                guard let outcome = Self.outcome(result) else { return .failure(.unreachable) }
-                return .success(outcome)
+        withConversation(executable, environment: environment, timeout: redeemTimeout, unavailable: (.failure(.unreachable), nil)) { server in
+            var parameters: [String: Any] = ["idempotencyKey": key]
+            if let credit { parameters["creditId"] = credit }
+            let reply = server.start().flatMap { server.ask("account/rateLimitResetCredit/consume", parameters) }
+            let status: Result<Outcome, Failure>
+            switch reply {
+            case .failure(let reason): status = .failure(reason)
+            case .success(let payload):
+                status = outcome(payload).map { .success($0) } ?? .failure(.unreachable)
             }
-        return (outcome, try? conversation.summary().get())
+            // A failed reply does not establish whether the server consumed the credit.
+            return (status, try? server.summary().get())
+        }
     }
 
     // MARK: Answers
@@ -141,19 +150,22 @@ enum AgentCodexServer {
     /// Nil for a Codex that does not report resets at all; one that reports
     /// none leaves the count at zero.
     static func summary(_ result: [String: Any], now: Date) -> AgentCodexResetSummary? {
-        guard result.keys.contains("rateLimitResetCredits") else { return nil }
-        let credits = result["rateLimitResetCredits"] as? [String: Any]
-        let listed = (credits?["credits"] as? [[String: Any]] ?? []).compactMap { credit -> AgentCodexReset? in
-            guard let id = credit["id"] as? String, !id.isEmpty,
-                  (credit["status"] as? String ?? "available") == "available" else { return nil }
-            let expires = AgentLogParser.seconds(credit["expiresAt"])
-            if let expires, expires <= now { return nil }
-            return AgentCodexReset(id: id, expiresAt: expires)
+        guard let payload = result["rateLimitResetCredits"] else { return nil }
+        let balance = payload as? [String: Any] ?? [:]
+        var resets = [AgentCodexReset]()
+        for credit in balance["credits"] as? [[String: Any]] ?? [] {
+            if let status = credit["status"] as? String, status != "available" { continue }
+            guard let id = credit["id"] as? String, !id.isEmpty else { continue }
+            let expiry = AgentLogParser.seconds(credit["expiresAt"])
+            if let expiry, expiry <= now { continue }
+            resets.append(AgentCodexReset(id: id, expiresAt: expiry))
         }
-        let resets = listed.sorted { ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture) }
-        let count = max(resets.count, AgentLogParser.int(credits?["availableCount"]))
-        return AgentCodexResetSummary(available: count, resets: resets, limits: limits(result, observed: now),
-                                      checkedAt: now)
+        resets.sort { ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture) }
+
+        // A count can include additional credits that the server did not enumerate.
+        let reported = AgentLogParser.int(balance["availableCount"])
+        return AgentCodexResetSummary(available: max(reported, resets.count), resets: resets,
+                                      limits: limits(result, observed: now), checkedAt: now)
     }
 
     /// The main allowance's windows, as a log names them.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Shared image encoding and made alpha checks row-aware.
 
 import CoreGraphics
 import Foundation
@@ -12,50 +13,43 @@ struct ScreenshotImageFile {
 
     static func encode(_ export: ScreenshotRenderer.Export,
                        preferredFormat: MediaImageFormat) -> ScreenshotImageFile? {
-        let supported = CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []
-        if [.jpeg, .heic].contains(preferredFormat),
-           supported.contains(preferredFormat.contentType.identifier),
-           !hasTransparency(export.image) {
-            let data = NSMutableData()
-            if let destination = CGImageDestinationCreateWithData(
-                data, preferredFormat.contentType.identifier as CFString, 1, nil) {
-                let properties = [
-                    kCGImageDestinationLossyCompressionQuality: 1.0,
-                    kCGImagePropertyDPIWidth: Double(export.scale) * 72,
-                    kCGImagePropertyDPIHeight: Double(export.scale) * 72
-                ] as CFDictionary
-                CGImageDestinationAddImage(destination, export.image, properties)
-                if CGImageDestinationFinalize(destination) {
-                    return ScreenshotImageFile(data: data as Data, format: preferredFormat)
-                }
-            }
+        let format = preferredFormat.contentType
+        if preferredFormat == .jpeg || preferredFormat == .heic,
+           let types = CGImageDestinationCopyTypeIdentifiers() as? [String],
+           types.contains(format.identifier), isOpaque(export.image),
+           let bytes = ScreenshotRenderer.encodedImage(export.image, scale: export.scale,
+                                                       type: format.identifier, quality: 1) {
+            return Self(data: bytes, format: preferredFormat)
         }
-        guard let data = ScreenshotRenderer.pngData(from: export.image, scale: export.scale) else { return nil }
-        return ScreenshotImageFile(data: data, format: .png)
+        return ScreenshotRenderer.pngData(from: export.image, scale: export.scale).map {
+            Self(data: $0, format: .png)
+        }
     }
 
-    private static func hasTransparency(_ image: CGImage) -> Bool {
+    // A lossy format requires positive evidence of opacity. Ignore row
+    // padding and account for the byte order before walking the alpha lane.
+    private static func isOpaque(_ image: CGImage) -> Bool {
+        let leading: Bool
         switch image.alphaInfo {
-        case .none, .noneSkipFirst, .noneSkipLast: return false
-        default: break
+        case .none, .noneSkipFirst, .noneSkipLast: return true
+        case .first, .premultipliedFirst: leading = true
+        case .last, .premultipliedLast: leading = false
+        default: return false
         }
         guard image.bitsPerComponent == 8, image.bitsPerPixel == 32,
-              let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data),
-              image.bytesPerRow <= CFDataGetLength(data) / image.height else { return true }
-        var offset: Int
-        switch image.alphaInfo {
-        case .first, .premultipliedFirst: offset = 0
-        case .last, .premultipliedLast: offset = 3
-        default: return true
-        }
+              let storage = image.dataProvider?.data, let start = CFDataGetBytePtr(storage),
+              image.bytesPerRow <= CFDataGetLength(storage) / image.height else { return false }
+        defer { withExtendedLifetime(storage) {} }
         let order = image.bitmapInfo.intersection(.byteOrderMask)
-        if order == .byteOrder32Little { offset = 3 - offset }
-        else if order != .byteOrderDefault && order != .byteOrder32Big { return true }
+        guard order == .byteOrderDefault || order == .byteOrder32Big || order == .byteOrder32Little
+        else { return false }
+        let lane = leading == (order == .byteOrder32Little) ? 3 : 0
         for row in 0..<image.height {
-            for column in 0..<image.width {
-                if bytes[row * image.bytesPerRow + column * 4 + offset] != 255 { return true }
+            let alpha = start.advanced(by: row * image.bytesPerRow + lane)
+            for byte in stride(from: 0, to: image.width * 4, by: 4) where alpha[byte] != .max {
+                return false
             }
         }
-        return false
+        return true
     }
 }

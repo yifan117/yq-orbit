@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Centralised panel monitor ownership and outside-click handling.
+// Modified by YQ Software Solutions on 2026-12-20. Separated result hosting from pointer-relative presentation.
 
 import AppKit
 import Carbon.HIToolbox
@@ -13,9 +15,7 @@ final class QRResultController {
     static let shared = QRResultController()
 
     private var panel: QRResultPanel?
-    private var keyMonitor: Any?
-    private var localMonitor: Any?
-    private var globalMonitor: Any?
+    private var monitors: [Any] = []
 
     private init() {}
 
@@ -26,17 +26,32 @@ final class QRResultController {
         }
         close()
 
-        let strings = L10n.shared.s
-        let content = QRResultView(
-            payload: reading.payload,
-            url: reading.url,
-            strings: strings,
-            copy: { [weak self] in self?.copy(reading) },
-            open: { [weak self] in reading.url.map { self?.open($0) } })
+        let (panel, size) = makePanel(for: reading)
+        let pointer = NSEvent.mouseLocation
+        let origin = CGPoint(x: pointer.x - size.width / 2, y: pointer.y - size.height - 18)
+        let frame = QuickToolsSupport.panelFrame(origin: origin, size: size,
+                                                 screen: NSScreen.pointerVisibleFrame, margin: 12)
+        panel.setFrame(frame, display: false)
+        self.panel = panel
+        installMonitors(for: panel)
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.12
+            panel.animator().alphaValue = 1
+        }
+    }
+
+    private func makePanel(for reading: BarcodeDetector.Reading) -> (QRResultPanel, CGSize) {
+        let content = QRResultView(payload: reading.payload, url: reading.url, strings: L10n.shared.s,
+                                   copy: { [weak self] in self?.copy(reading) },
+                                   open: { [weak self] in
+                                       if let url = reading.url { self?.open(url) }
+                                   })
         let host = NSHostingController(rootView: content)
         host.view.layoutSubtreeIfNeeded()
         let size = host.view.fittingSize
-
         let panel = QRResultPanel(
             contentRect: CGRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -52,38 +67,12 @@ final class QRResultController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary,
                                     .transient, .ignoresCycle]
 
-        let visible = NSScreen.pointerVisibleFrame
-        let pointer = NSEvent.mouseLocation
-        // Sit just below the pointer, clamped fully on screen.
-        var origin = CGPoint(x: pointer.x - size.width / 2, y: pointer.y - size.height - 18)
-        origin.x = min(max(origin.x, visible.minX + 12), visible.maxX - size.width - 12)
-        origin.y = min(max(origin.y, visible.minY + 12), visible.maxY - size.height - 12)
-        panel.setFrame(CGRect(origin: origin, size: size), display: false)
-        self.panel = panel
-
-        installMonitors(for: panel)
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        panel.makeKey()
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.12
-            panel.animator().alphaValue = 1
-        }
+        return (panel, size)
     }
 
     func close() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
-        if let localMonitor {
-            NSEvent.removeMonitor(localMonitor)
-            self.localMonitor = nil
-        }
-        if let globalMonitor {
-            NSEvent.removeMonitor(globalMonitor)
-            self.globalMonitor = nil
-        }
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        monitors.removeAll()
         panel?.orderOut(nil)
         panel = nil
     }
@@ -99,26 +88,20 @@ final class QRResultController {
     }
 
     private func installMonitors(for panel: NSPanel) {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.window === panel else { return event }
-            if Int(event.keyCode) == kVK_Escape {
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+        let local = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown)) { [weak self] event in
+            if event.type == .keyDown {
+                guard event.window === panel, Int(event.keyCode) == kVK_Escape else { return event }
                 self?.close()
                 return nil
             }
+            if event.window !== panel { self?.close() }
             return event
         }
-        // A click anywhere outside the panel dismisses it. The global
-        // monitor covers other apps; clicks on our own windows (the
-        // screenshot editor under this panel) only reach the local one.
-        localMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            if event.window !== self?.panel { self?.close() }
-            return event
-        }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        let global = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
             self?.close()
         }
+        monitors = [local, global].compactMap { $0 }
     }
 }
 

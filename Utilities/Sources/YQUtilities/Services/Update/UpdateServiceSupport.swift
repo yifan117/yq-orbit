@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Parse release tags once and select eligible downloads in feed order.
 
 import CryptoKit
 import Foundation
@@ -69,30 +70,16 @@ enum UpdateServiceSupport {
         }
 
         init?(raw: String) {
-            let cleaned = raw.trimmingCharacters(in: CharacterSet(charactersIn: "vV \t\r\n"))
-            guard !cleaned.isEmpty else { return nil }
-
-            // Separate build metadata if present (+build123)
-            let withoutBuild = cleaned.components(separatedBy: "+").first ?? cleaned
-
-            let parts = withoutBuild.components(separatedBy: "-")
-            let corePart = parts[0]
-            let coreNumbers = corePart.components(separatedBy: ".").compactMap { Int($0) }
-            guard !coreNumbers.isEmpty else { return nil }
-
-            self.major = coreNumbers.indices.contains(0) ? coreNumbers[0] : 0
-            self.minor = coreNumbers.indices.contains(1) ? coreNumbers[1] : 0
-            self.patch = coreNumbers.indices.contains(2) ? coreNumbers[2] : 0
-
-            if parts.count > 1 {
-                let prereleasePart = parts.dropFirst().joined(separator: "-")
-                self.prerelease = prereleasePart
-                    .components(separatedBy: ".")
-                    .filter { !$0.isEmpty }
-                    .map { PrereleaseIdentifier($0) }
-            } else {
-                self.prerelease = []
-            }
+            // Older tags can omit fields or mix words into the numeric core.
+            // Keep the first three integers and ignore everything after "+".
+            let tag = raw.trimmingCharacters(in: CharacterSet(charactersIn: "vV \t\r\n"))
+                .prefix { $0 != "+" }
+            let core = tag.prefix { $0 != "-" }
+            var numbers = core.split(separator: ".").lazy.compactMap { Int($0) }.makeIterator()
+            guard let major = numbers.next() else { return nil }
+            let suffix = tag[core.endIndex...].dropFirst()
+            self.init(major: major, minor: numbers.next() ?? 0, patch: numbers.next() ?? 0,
+                      prerelease: suffix.split(separator: ".").map { PrereleaseIdentifier(String($0)) })
         }
 
         init(major: Int, minor: Int, patch: Int, prerelease: [PrereleaseIdentifier] = []) {
@@ -103,22 +90,17 @@ enum UpdateServiceSupport {
         }
 
         static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
-            if lhs.major != rhs.major { return lhs.major < rhs.major }
-            if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
-            if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
+            let left = (lhs.major, lhs.minor, lhs.patch)
+            let right = (rhs.major, rhs.minor, rhs.patch)
+            guard left == right else { return left < right }
+            if lhs.isPrerelease != rhs.isPrerelease { return lhs.isPrerelease }
 
-            // When major, minor, and patch are equal, a pre-release version has lower
-            // precedence than a normal (release) version.
-            // Example: 1.0.0-beta < 1.0.0
-            if lhs.isPrerelease && !rhs.isPrerelease { return true }
-            if !lhs.isPrerelease && rhs.isPrerelease { return false }
-            if !lhs.isPrerelease && !rhs.isPrerelease { return false }
-
-            // Both have pre-release identifiers: compare each identifier step-by-step
-            for (l, r) in zip(lhs.prerelease, rhs.prerelease) {
-                if l != r { return l < r }
+            // Equality is exact even where locale-aware ordering ties.
+            let common = zip(lhs.prerelease, rhs.prerelease).prefix { $0 == $1 }.count
+            if common == min(lhs.prerelease.count, rhs.prerelease.count) {
+                return lhs.prerelease.count < rhs.prerelease.count
             }
-            return lhs.prerelease.count < rhs.prerelease.count
+            return lhs.prerelease[common] < rhs.prerelease[common]
         }
     }
 
@@ -149,24 +131,15 @@ enum UpdateServiceSupport {
     static func selectUpdate(from candidates: [ReleaseCandidate],
                              currentVersion: String,
                              includeBetas: Bool) -> ReleaseCandidate? {
-        let eligible = candidates.filter { candidate in
-            guard !candidate.isDraft else { return false }
-            guard candidate.dmgURL != nil else { return false }
-
-            let parsed = SemanticVersion(raw: candidate.tagName)
-            let isBeta = candidate.isPrerelease || (parsed?.isPrerelease ?? false)
-
-            if !includeBetas && isBeta {
-                return false
-            }
-            return isNewer(candidate.tagName, than: currentVersion)
+        let installed = SemanticVersion(raw: currentVersion)
+        var winner: (version: SemanticVersion, release: ReleaseCandidate)?
+        for release in candidates where !release.isDraft && release.dmgURL != nil {
+            guard let version = SemanticVersion(raw: release.tagName) else { continue }
+            if !includeBetas && (release.isPrerelease || version.isPrerelease) { continue }
+            if let installed, !(installed < version) { continue }
+            if let winner, !(winner.version < version) { continue }
+            winner = (version, release)
         }
-
-        // Sort candidate versions in descending order (highest version first)
-        return eligible.sorted { (lhs, rhs) -> Bool in
-            guard let vL = SemanticVersion(raw: lhs.tagName),
-                  let vR = SemanticVersion(raw: rhs.tagName) else { return false }
-            return vL > vR
-        }.first
+        return winner?.release
     }
 }

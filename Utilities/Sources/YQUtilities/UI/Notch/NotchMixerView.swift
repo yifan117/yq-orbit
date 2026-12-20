@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: centralise input routing decisions and compute output picker options from one device list.
 
 import AppKit
 import SwiftUI
@@ -420,23 +421,31 @@ private struct NotchMixerOptions: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private func chooseInput(_ uid: String?) {
+        if !audioPriority.inputPriorityEnabled {
+            input.setPreferredInputDeviceUID(uid)
+        } else if let uid {
+            input.setCurrentInputDeviceUID(uid)
+        }
+    }
+
+    private var microphoneOptions: [NotchMenuItem] {
+        let selected = selectedMicrophoneUID
+        var choices = [NotchMenuItem(title: l10n.s.mixerOutputDefault, checked: selected == nil) { chooseInput(nil) }]
+        for device in input.inputDevices {
+            let uid = device.uid
+            choices.append(NotchMenuItem(title: device.name, checked: uid == selected) { chooseInput(uid) })
+        }
+        if !audioPriority.inputPriorityEnabled && input.preferredUnavailable && input.preferredInputDeviceUID != nil {
+            choices.append(NotchMenuItem(title: l10n.s.mixerInputUnavailable, checked: true))
+        }
+        return choices
+    }
+
     @ViewBuilder private var microphone: some View {
         row(l10n.s.mixerInputTitle, symbol: micMute.controlSymbol) {
-            NotchDeviceMenu(title: l10n.s.mixerInputTooltip, current: microphoneName, width: 200, lines: 1, alignment: .trailing,
-                            items: [NotchMenuItem(title: l10n.s.mixerOutputDefault, checked: selectedMicrophoneUID == nil) {
-                                guard !audioPriority.inputPriorityEnabled else { return }
-                                input.setPreferredInputDeviceUID(nil)
-                            }] + input.inputDevices.map { device in
-                                NotchMenuItem(title: device.name, checked: device.uid == selectedMicrophoneUID) {
-                                    if audioPriority.inputPriorityEnabled {
-                                        input.setCurrentInputDeviceUID(device.uid)
-                                    } else {
-                                        input.setPreferredInputDeviceUID(device.uid)
-                                    }
-                                }
-                            } + (!audioPriority.inputPriorityEnabled
-                                 && input.preferredUnavailable && input.preferredInputDeviceUID != nil
-                                 ? [NotchMenuItem(title: l10n.s.mixerInputUnavailable, checked: true)] : []))
+            NotchDeviceMenu(title: l10n.s.mixerInputTooltip, current: microphoneName, width: 200, lines: 1,
+                            alignment: .trailing, items: microphoneOptions)
         }
         if let volume = input.inputVolume {
             let valueLabel = MixerRoutingSupport.inputPercentText(forVolume: volume)
@@ -665,18 +674,20 @@ private struct NotchAppFader: View {
         }
         if !app.isBypassed {
             if app.persistenceID != nil { Divider() }
+            let outputs = mixer.outputDevices
+            let identifiers = outputs.map(\.uid)
             Picker(l10n.s.mixerOutputTooltip, selection: outputSelection) {
                 Text(l10n.s.mixerOutputDefault).tag(MixerRoutingSupport.systemDefaultSelectionID)
-                ForEach(mixer.outputDevices) { device in
+                ForEach(outputs) { device in
                     Text(device.isDefault ? "\(device.name) (\(l10n.s.mixerOutputCurrent))" : device.name).tag(device.uid)
                 }
                 if let selected = app.selectedOutputDeviceUID,
                    MixerRoutingSupport.needsUnavailableOutputRow(selectedUID: selected,
                                                                  isUnavailable: app.outputDeviceUnavailable,
-                                                                 listedUIDs: mixer.outputDevices.map(\.uid)) {
+                                                                 listedUIDs: identifiers) {
                     Text(l10n.s.mixerOutputUnavailable).tag(selected)
                 }
-                if mixer.outputDevices.contains(where: { MixerRoutingSupport.isAirPlaySentinel($0.uid) }) {
+                if identifiers.contains(where: { MixerRoutingSupport.isAirPlaySentinel($0) }) {
                     Divider()
                     Text(l10n.s.mixerAirPlayChooseSpeaker).tag(MixerRoutingSupport.airPlaySpeakerChoiceID)
                 }

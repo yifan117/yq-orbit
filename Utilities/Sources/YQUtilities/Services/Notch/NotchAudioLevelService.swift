@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Share reader checks and process audio in contiguous spans.
 
 import Accelerate
 import AppKit
@@ -33,17 +34,15 @@ final class NotchAudioLevelService: ObservableObject {
         enabled = AppFeature.notchLiveEqualizer.isAvailable && NotchSupport.isEnabled()
             && NotchAudioLevelSupport.isSupported && NotchAudioLevelSupport.isEnabled()
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if enabled {
-            if subscription == nil {
-                silence.rearm()
-                subscription = NotchMusicService.shared.$playback
-                    .receive(on: DispatchQueue.main)
-                    .sink { [weak self] playback in self?.playbackChanged(playback) }
-            }
-        } else {
+        guard enabled else {
             subscription = nil
-            stop()
+            return stop()
         }
+        guard subscription == nil else { return }
+        silence.rearm()
+        subscription = NotchMusicService.shared.$playback
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] playback in self?.playbackChanged(playback) }
     }
 
     func stop() {
@@ -83,27 +82,18 @@ final class NotchAudioLevelService: ObservableObject {
         // has started for the same player. Only this reading may publish.
         let id = UUID()
         readerID = id
-        let created = NotchAudioLevelReader(pid: pid, onLevels: { [weak self] next in
-            DispatchQueue.main.async {
-                guard let self, self.readerID == id else { return }
-                self.receive(next, from: pid)
+        let enqueue = { [weak self] (handle: @escaping (NotchAudioLevelService) -> Void) in
+            DispatchQueue.main.async { [weak self] in
+                if let self, self.readerID == id { handle(self) }
             }
-        }, onSilence: { [weak self] in
-            DispatchQueue.main.async {
-                guard let self, self.readerID == id else { return }
-                self.giveUp(pid, on: identity)
-            }
-        }, onUnavailable: { [weak self] in
-            DispatchQueue.main.async {
-                guard let self, self.readerID == id else { return }
-                self.release(pid)
-            }
-        }, onProcessesLeft: { [weak self] in
-            DispatchQueue.main.async {
-                guard let self, self.readerID == id else { return }
-                self.restart(pid, on: identity)
-            }
-        })
+        }
+        let created = NotchAudioLevelReader(
+            pid: pid,
+            onLevels: { values in enqueue { $0.receive(values, from: pid) } },
+            onSilence: { enqueue { $0.giveUp(pid, on: identity) } },
+            onUnavailable: { enqueue { $0.release(pid) } },
+            onProcessesLeft: { enqueue { $0.restart(pid, on: identity) } }
+        )
         reader = created
         created.start()
     }
@@ -177,31 +167,23 @@ private enum NotchAudioLevelListeners {
 
     /// A client pointer no other reader holds. Never dereferenced.
     static func reserve() -> UnsafeMutableRawPointer {
-        lock.lock()
-        defer { lock.unlock() }
-        counter &+= 1
-        if counter == 0 { counter = 1 }
-        // A counter that never reaches zero always makes a usable value.
-        return UnsafeMutableRawPointer(bitPattern: counter).unsafelyUnwrapped
+        lock.withLock {
+            repeat { counter &+= 1 } while counter == 0 || readers[counter] != nil
+            return UnsafeMutableRawPointer(bitPattern: counter)!
+        }
     }
 
     static func attach(_ reader: NotchAudioLevelReader, to client: UnsafeMutableRawPointer) {
-        lock.lock()
-        defer { lock.unlock() }
-        readers[UInt(bitPattern: client)] = reader
+        lock.withLock { readers[UInt(bitPattern: client)] = reader }
     }
 
     static func forget(_ client: UnsafeMutableRawPointer) {
-        lock.lock()
-        defer { lock.unlock() }
-        readers[UInt(bitPattern: client)] = nil
+        lock.withLock { readers[UInt(bitPattern: client)] = nil }
     }
 
     static func reader(for client: UnsafeMutableRawPointer?) -> NotchAudioLevelReader? {
         guard let client else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        return readers[UInt(bitPattern: client)]
+        return lock.withLock { readers[UInt(bitPattern: client)] }
     }
 }
 
@@ -344,16 +326,20 @@ private final class NotchAudioLevelReader {
         var aggregateID = AudioObjectID(0)
         guard AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID) == noErr,
               aggregateID != 0 else { return false }
-        let sampleRate = Self.nominalSampleRate(of: aggregateID)
-        guard let analyzer = NotchAudioAnalyzer(sampleRate: sampleRate) else {
-            Self.destroy(aggregateID: aggregateID, ioProc: nil, tapID: 0)
-            return false
+        var ioProc: AudioDeviceIOProcID?
+        // The reader takes ownership only once the device starts. Any
+        // intermediate failure releases exactly the resources created so far.
+        defer {
+            if self.aggregateID == 0 {
+                Self.destroy(aggregateID: aggregateID, ioProc: ioProc, tapID: 0)
+            }
         }
+        let sampleRate = Self.nominalSampleRate(of: aggregateID)
+        guard let analyzer = NotchAudioAnalyzer(sampleRate: sampleRate) else { return false }
         // The audio thread touches only these captured values, never this
         // object, matching the mixer's realtime discipline.
         let ring = self.ring
         let channels = tapChannels
-        var ioProc: AudioDeviceIOProcID?
         let created = AudioDeviceCreateIOProcIDWithBlock(&ioProc, aggregateID, nil) { _, input, _, output, _ in
             // The device beneath the aggregate would otherwise play whatever
             // this memory last held.
@@ -362,10 +348,7 @@ private final class NotchAudioLevelReader {
             guard let index = MixerRender.tapBufferIndex(in: inputBuffers, tapChannels: channels) else { return }
             ring.write(inputBuffers[index])
         }
-        guard created == noErr, let ioProc, AudioDeviceStart(aggregateID, ioProc) == noErr else {
-            Self.destroy(aggregateID: aggregateID, ioProc: ioProc, tapID: 0)
-            return false
-        }
+        guard created == noErr, let ioProc, AudioDeviceStart(aggregateID, ioProc) == noErr else { return false }
         self.aggregateID = aggregateID
         self.ioProc = ioProc
         self.analyzer = analyzer
@@ -543,25 +526,30 @@ private final class NotchAudioLevelReader {
 
     private func analyse() {
         guard !stopped, let analyzer else { return }
-        // Levels are reported only once sound has arrived, so the bars keep
-        // their usual motion while the tap warms up, and give this play up
-        // when the tap only ever delivers silence.
-        guard ring.hasHeard(gain: levelCompensation) else {
-            if NotchAudioLevelSupport.fallsBack(heard: false, elapsed: ProcessInfo.processInfo.systemUptime - startedAt) {
-                release(reporting: onSilence)
-            }
-            return
+        let gain = levelCompensation
+        guard ring.hasHeard(gain: gain) else {
+            let age = ProcessInfo.processInfo.systemUptime - startedAt
+            guard NotchAudioLevelSupport.fallsBack(heard: false, elapsed: age) else { return }
+            return release(reporting: onSilence)
         }
-        guard ring.latest(into: &samples) else { return }
-        if levelCompensation > 1 {
-            var gain = levelCompensation
-            samples.withUnsafeMutableBufferPointer { buffer in
-                vDSP_vsmul(buffer.baseAddress!, 1, &gain, buffer.baseAddress!, 1, vDSP_Length(buffer.count))
-            }
+
+        guard prepareAnalysisWindow(gain: gain) else { return }
+        let levels = NotchAudioLevelSupport.bandLevels(magnitudes: analyzer.magnitudes(of: samples),
+                                                        bands: analyzer.bands)
+        onLevels(smoother.next(levels))
+    }
+
+    // The first audible sample may precede the first complete FFT window.
+    // Always start with a fresh window so compensation cannot accumulate.
+    private func prepareAnalysisWindow(gain: Float) -> Bool {
+        guard ring.latest(into: &samples) else { return false }
+        guard gain > 1 else { return true }
+        return samples.withUnsafeMutableBufferPointer { window in
+            guard let start = window.baseAddress else { return false }
+            var scale = gain
+            vDSP_vsmul(start, 1, &scale, start, 1, vDSP_Length(window.count))
+            return true
         }
-        let magnitudes = analyzer.magnitudes(of: samples)
-        let raw = NotchAudioLevelSupport.bandLevels(magnitudes: magnitudes, bands: analyzer.bands)
-        onLevels(smoother.next(raw))
     }
 
     // MARK: - Core Audio
@@ -569,13 +557,16 @@ private final class NotchAudioLevelReader {
     private static func destroy(aggregateID: AudioObjectID, ioProc: AudioDeviceIOProcID?, tapID: AudioObjectID) {
         guard aggregateID != 0 || tapID != 0 else { return }
         teardownQueue.async {
-            if aggregateID != 0 {
-                if let ioProc { AudioDeviceDestroyIOProcID(aggregateID, ioProc) }
-                AudioHardwareDestroyAggregateDevice(aggregateID)
+            // A partially built pipeline may own only the tap. In a complete
+            // pipeline it must outlive both the callback and the aggregate.
+            defer {
+                if tapID != 0, #available(macOS 14.4, *) {
+                    AudioHardwareDestroyProcessTap(tapID)
+                }
             }
-            if tapID != 0, #available(macOS 14.4, *) {
-                AudioHardwareDestroyProcessTap(tapID)
-            }
+            guard aggregateID != 0 else { return }
+            if let ioProc { AudioDeviceDestroyIOProcID(aggregateID, ioProc) }
+            AudioHardwareDestroyAggregateDevice(aggregateID)
         }
     }
 
@@ -597,18 +588,13 @@ private final class NotchAudioLevelReader {
     /// would never hear them; the mixer gathers its rows the same way.
     @available(macOS 14.4, *)
     private static func processObjects(for pid: pid_t) -> [AudioObjectID] {
-        var objects: [AudioObjectID] = []
-        for object in AppVolumeMixer.audioProcessObjects() {
+        let matches = AppVolumeMixer.audioProcessObjects().filter { object in
             var owner: pid_t = -1
-            guard read(object, kAudioProcessPropertyPID, &owner), owner > 0,
-                  owner == pid || ResponsibleProcess.regularAppOwnerPid(of: owner) == pid
-            else { continue }
-            objects.append(object)
+            guard read(object, kAudioProcessPropertyPID, &owner), owner > 0 else { return false }
+            return owner == pid || ResponsibleProcess.regularAppOwnerPid(of: owner) == pid
         }
-        // A player that holds no audio connection yet still has a process
-        // object of its own, which starts sounding when it does.
-        if objects.isEmpty, let direct = processObject(for: pid) { objects.append(direct) }
-        return objects
+        if !matches.isEmpty { return matches }
+        return processObject(for: pid).map { [$0] } ?? []
     }
 
     private static func processObject(for pid: pid_t) -> AudioObjectID? {
@@ -673,18 +659,29 @@ private final class NotchAudioRing {
         let channels = Int(buffer.mNumberChannels)
         guard channels > 0, let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
         let frames = MixerRender.frames(bytes: buffer.mDataByteSize, channels: buffer.mNumberChannels)
-        let scale = 1 / Float(channels)
-        var loudest: Float = 0
-        for frame in 0..<frames {
-            var sum: Float = 0
-            for channel in 0..<channels { sum += data[frame * channels + channel] }
-            let mono = sum * scale
-            samples[head] = mono
-            head = (head + 1) % capacity
-            loudest = max(loudest, abs(mono))
+        guard capacity > 0 else { return }
+        let weight = 1 / Float(channels)
+        var input = data
+        var remaining = frames
+        // Process consecutive spans up to each wrap. Keep the peak even
+        // for frames overwritten in this callback.
+        while remaining > 0 {
+            let count = min(capacity - head, remaining)
+            for slot in head..<(head + count) {
+                var sample: Float = 0
+                for _ in 0..<channels {
+                    sample += input.pointee
+                    input += 1
+                }
+                sample *= weight
+                samples[slot] = sample
+                peak = max(peak, abs(sample))
+            }
+            remaining -= count
+            head += count
+            if head == capacity { head = 0 }
         }
         filled = min(capacity, filled + frames)
-        peak = max(peak, loudest)
     }
 
     /// The most recent `output.count` samples, oldest first. False until
@@ -692,13 +689,11 @@ private final class NotchAudioRing {
     func latest(into output: inout [Float]) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        let count = output.count
-        guard count > 0, count <= capacity, filled >= count else { return false }
-        var index = (head - count + capacity) % capacity
-        for position in 0..<count {
-            output[position] = samples[index]
-            index = (index + 1) % capacity
-        }
+        guard !output.isEmpty, output.count <= filled else { return false }
+        let recent = min(output.count, head)
+        let wrapped = output.count - recent
+        for i in 0..<wrapped { output[i] = samples[capacity - wrapped + i] }
+        for i in 0..<recent { output[wrapped + i] = samples[head - recent + i] }
         return true
     }
 }
@@ -735,34 +730,18 @@ private final class NotchAudioAnalyzer {
     /// conversions read fine on the newest compiler and not on Swift 6.0.
     func magnitudes(of samples: [Float]) -> [Float] {
         guard samples.count == size else { return magnitudes }
-        let length = vDSP_Length(size)
-        let half = vDSP_Length(size / 2)
-        samples.withUnsafeBufferPointer { input in
-            window.withUnsafeBufferPointer { taper in
-                windowed.withUnsafeMutableBufferPointer { output in
-                    vDSP_vmul(input.baseAddress!, 1, taper.baseAddress!, 1, output.baseAddress!, 1, length)
-                }
-            }
-        }
-        windowed.withUnsafeBufferPointer { real in
-            imaginary.withUnsafeBufferPointer { imaginaryInput in
-                outReal.withUnsafeMutableBufferPointer { realOutput in
-                    outImaginary.withUnsafeMutableBufferPointer { imaginaryOutput in
-                        vDSP_DFT_Execute(setup, real.baseAddress!, imaginaryInput.baseAddress!,
-                                         realOutput.baseAddress!, imaginaryOutput.baseAddress!)
-                    }
-                }
+        vDSP_vmul(samples, 1, window, 1, &windowed, 1, vDSP_Length(size))
+        vDSP_DFT_Execute(setup, windowed, imaginary, &outReal, &outImaginary)
+        let bins = vDSP_Length(magnitudes.count)
+        outReal.withUnsafeMutableBufferPointer { real in
+            outImaginary.withUnsafeMutableBufferPointer { imaginary in
+                var spectrum = DSPSplitComplex(realp: real.baseAddress!, imagp: imaginary.baseAddress!)
+                vDSP_zvabs(&spectrum, 1, &magnitudes, 1, bins)
             }
         }
         var scale = 1 / Float(size)
-        outReal.withUnsafeMutableBufferPointer { real in
-            outImaginary.withUnsafeMutableBufferPointer { imaginaryOutput in
-                magnitudes.withUnsafeMutableBufferPointer { output in
-                    var split = DSPSplitComplex(realp: real.baseAddress!, imagp: imaginaryOutput.baseAddress!)
-                    vDSP_zvabs(&split, 1, output.baseAddress!, 1, half)
-                    vDSP_vsmul(output.baseAddress!, 1, &scale, output.baseAddress!, 1, half)
-                }
-            }
+        magnitudes.withUnsafeMutableBufferPointer { values in
+            vDSP_vsmul(values.baseAddress!, 1, &scale, values.baseAddress!, 1, bins)
         }
         return magnitudes
     }

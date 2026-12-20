@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+
+import CoreMedia
+import Foundation
+
+final class TestQueue {
+    static let main = TestQueue()
+    var jobs: [(Double, () -> Void)] = []
+    var delays: [Double] { jobs.map { $0.0 } }
+    func async(_ work: @escaping () -> Void) { jobs.append((0, work)) }
+    func asyncAfter(deadline: DeadlineTime, execute: @escaping () -> Void) { jobs.append((deadline.delay, execute)) }
+    struct DeadlineTime {
+        let delay: Double
+        static func now() -> Self { Self(delay: 0) }
+        static func + (time: Self, delay: Double) -> Self { Self(delay: time.delay + delay) }
+    }
+    func drain() {
+        let due = jobs.sorted { $0.0 < $1.0 }
+        jobs = []
+        for job in due { job.1() }
+    }
+}
+
+enum AirPlayChecks {
+    typealias DispatchQueue = TestQueue
+    enum ProcessInfo { static let processInfo = Self.self; static let systemUptime = 100.0 }
+    final class Feed {
+        enum Status { case failed, playing }
+        var status = Status.playing
+        var isReadyForMoreMediaData = true
+        var renderer: Feed { self }
+        var synchronizer: Feed { self }
+        var watch = AirPlayRendererWatch()
+        var onFailure: (() -> Void)?
+        let sampleRate = 44_100.0
+        let targetLookahead = 0.75
+        var nextPTS = CMTime.zero
+        var clock = CMTime.zero
+        var chunks: [Double] = []
+        var blocked = false
+        func currentTime() -> CMTime { clock }
+        func makeSampleBuffer() -> Double? {
+            guard !blocked, chunks.count < 8 else { return nil }
+            defer { nextPTS = CMTimeAdd(nextPTS, CMTime(value: 1, timescale: 4)) }
+            return nextPTS.seconds
+        }
+        func enqueue(_ chunk: Double) { chunks.append(chunk) }
+        // FEED
+    }
+    final class AVRoutePickerView {}
+    final class Window {
+        var hidden = false
+        func orderOut(_ sender: Any?) { hidden = true }
+    }
+    final class Picker {
+        static var isPresentingPicker = true
+        var fallbackPicker: AVRoutePickerView?
+        var fallbackWindow: Window?
+        var pickerGeneration = 0
+        var refreshes = 0
+        func refreshActiveDevice() { refreshes += 1 }
+        // PICKER
+    }
+    static func run(_ suite: TestSuite) {
+        let queue = TestQueue.main
+        let feed = Feed()
+        feed.provide()
+        suite.expect(feed.chunks == [0, 0.25, 0.5, 0.75], "exact lookahead allows one more chunk")
+        feed.clock = CMTime(value: 2, timescale: 1)
+        feed.status = .failed
+        feed.isReadyForMoreMediaData = false
+        var reports = 0
+        feed.onFailure = { reports += 1 }
+        feed.provide()
+        feed.onFailure = nil
+        feed.provide()
+        suite.expect(reports == 0 && queue.delays == [0] && feed.chunks.count == 4,
+                     "failure callback is posted once with no late enqueues")
+        queue.drain()
+        suite.expect(reports == 1, "failure callback survives replacement")
+        feed.isReadyForMoreMediaData = true
+        feed.blocked = true
+        feed.provide()
+        suite.expect(feed.nextPTS.seconds == 2.05 && feed.chunks.count == 4,
+                     "a failed buffer preserves the new 50ms lead")
+        feed.blocked = false
+        feed.provide()
+        suite.expect(feed.chunks.suffix(3) == [2.05, 2.30, 2.55], "a recovered feed resumes ahead of the clock")
+
+        let owner = Picker()
+        let first = AVRoutePickerView(), second = AVRoutePickerView(), window = Window()
+        owner.fallbackPicker = first
+        owner.fallbackWindow = window
+        owner.routePickerViewDidEndPresentingRoutes(first)
+        suite.expect(owner.refreshes == 1 && queue.delays == [0, 1, 2.5, 5, 0.35] && !window.hidden,
+                     "picker queues teardown ahead of bounded connection checks")
+        owner.pickerGeneration += 1
+        owner.fallbackPicker = second
+        queue.drain()
+        suite.expect(owner.refreshes == 4 && !window.hidden && Picker.isPresentingPicker,
+                     "replacement survives stale teardown and flag expiry")
+        owner.routePickerViewDidEndPresentingRoutes(first)
+        suite.expect(queue.delays == [1, 2.5, 5], "stale dismissal only polls for a connection")
+        queue.drain()
+        owner.routePickerViewDidEndPresentingRoutes(second)
+        queue.drain()
+        suite.expect(owner.refreshes == 12 && window.hidden && owner.fallbackPicker == nil
+                     && owner.fallbackWindow == nil && !Picker.isPresentingPicker,
+                     "current dismissal retires both window and presentation state")
+    }
+}

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import Foundation
 
@@ -221,179 +222,157 @@ enum ReleaseChangeAliases {
     /// Features the bullet is about, in AppFeature declaration order.
     /// Empty means an app-wide change.
     static func features(inBullet text: String, section: String) -> [AppFeature] {
-        let sectionMatch = match(section, islandContext: nil)
-        let textMatch = match(text, islandContext: sectionMatch.islandContext ? true : nil)
-        let specific = sectionMatch.features.union(textMatch.features)
-        var found = specific
-        for index in sectionMatch.families.union(textMatch.families).sorted() {
-            let family = families[index]
-            if specific.isDisjoint(with: family.suppressedBy) {
-                found.formUnion(family.members)
-            }
+        let heading = scan(section)
+        let body = scan(text, island: heading.island)
+        let explicit = heading.features.union(body.features)
+        var selected = explicit
+        for id in heading.pages.union(body.pages) {
+            let page = families[id]
+            if page.suppressedBy.isDisjoint(with: explicit) { selected.formUnion(page.members) }
         }
-        // Under a Dynamic Island section, other tools are named as a place
-        // or a part of the island ("can carry the Command Bar out of the
-        // island"), not as what changed.
-        if sectionMatch.features.contains(.notch) {
-            found = found.filter { $0.group == .dynamicIsland }
+        let islandOnly = heading.features.contains(.notch)
+        return AppFeature.allCases.filter {
+            selected.contains($0) && (!islandOnly || $0.group == .dynamicIsland)
         }
-        return AppFeature.allCases.filter { found.contains($0) }
     }
 
-    /// Whether the bullet also changes something every person has.
     static func mentionsAppWide(_ text: String) -> Bool {
-        let folded = Scalars(text).folded
-        return appWidePatterns.contains { !ranges(of: $0.scalars, in: folded).isEmpty }
-    }
-
-    private struct Entry {
-        let alias: Alias
-        let pattern: Pattern
-        var features: [AppFeature]
-        let family: Int?
-    }
-
-    /// An alias as scalars, plus its first word: an alias can only match
-    /// where that word stands on its own, so most aliases are ruled out by
-    /// one set lookup instead of a scan.
-    private struct Pattern {
-        let scalars: [Unicode.Scalar]
-        let firstWord: String
-
-        init(_ alias: Alias) {
-            let all = Array(alias.text.unicodeScalars)
-            scalars = alias.matchesCase ? all : all.map(ReleaseChangeAliases.fold)
-            var view = String.UnicodeScalarView()
-            view.append(contentsOf: scalars.prefix { ReleaseChangeAliases.isWordCharacter($0) })
-            firstWord = String(view)
+        index.hits(text).contains { hit in
+            index.terminals[hit.id].rules.contains { rule in
+                if case .appWide = rule { return true }
+                return false
+            }
         }
     }
 
-    /// Every alias once, longest first; ties keep declaration order.
-    private static let entries: [Entry] = {
-        var result: [Entry] = []
-        var positions: [Alias: Int] = [:]
-        func add(_ alias: Alias, _ features: [AppFeature], family: Int?) {
-            if let position = positions[alias] {
-                for feature in features where !result[position].features.contains(feature) {
-                    result[position].features.append(feature)
+    private enum Rule {
+        case ignore, context, appWide
+        case feature(AppFeature), page(Int)
+    }
+
+    // Match all phrases together. Each terminal keeps its insertion order for
+    // equal-length ties, and can name more than one feature.
+    private struct Index {
+        struct Node {
+            var children: [Unicode.Scalar: Int] = [:]
+            var terminals: [Int] = []
+        }
+        struct Terminal {
+            let alias: Alias
+            var rules: [Rule]
+        }
+        var nodes = [Node()]
+        var terminals: [Terminal] = []
+
+        static func key(_ scalar: Unicode.Scalar) -> Unicode.Scalar {
+            // ASCII folding keeps Unicode scalar offsets stable.
+            (65...90).contains(scalar.value) ? Unicode.Scalar(scalar.value + 32)! : scalar
+        }
+
+        mutating func add(_ alias: Alias, _ rule: Rule) {
+            var node = 0
+            for scalar in alias.text.unicodeScalars {
+                let letter = Self.key(scalar)
+                if let child = nodes[node].children[letter] {
+                    node = child
+                } else {
+                    let next = nodes.count
+                    nodes[node].children[letter] = next
+                    nodes.append(Node())
+                    node = next
                 }
+            }
+            if let existing = nodes[node].terminals.first(where: { terminals[$0].alias == alias }) {
+                terminals[existing].rules.append(rule)
             } else {
-                positions[alias] = result.count
-                result.append(Entry(alias: alias, pattern: Pattern(alias), features: features, family: family))
+                nodes[node].terminals.append(terminals.count)
+                terminals.append(Terminal(alias: alias, rules: [rule]))
             }
         }
-        for feature in AppFeature.allCases {
-            for alias in aliases(for: feature) { add(alias, [feature], family: nil) }
-        }
-        for (index, family) in families.enumerated() {
-            for alias in family.aliases { add(alias, family.members, family: index) }
-        }
-        return result.enumerated().sorted { lhs, rhs in
-            let left = lhs.element.pattern.scalars.count
-            let right = rhs.element.pattern.scalars.count
-            return left != right ? left > right : lhs.offset < rhs.offset
-        }.map(\.element)
-    }()
 
-    private static let ignoredPatterns = ignoredPhrases.map { Pattern(Alias($0)) }
-    private static let islandPatterns = islandWords.map { Pattern(Alias($0)) }
-    private static let appWidePatterns = appWidePhrases.map { Pattern(Alias($0)) }
-
-    /// The text as Unicode scalars, plus a copy with ASCII letters lowercased.
-    /// Folding only ASCII keeps both copies the same length, and every alias
-    /// is ASCII, so ranges from either copy line up.
-    private struct Scalars {
-        let original: [Unicode.Scalar]
-        let folded: [Unicode.Scalar]
-        let words: Set<String>
-        let foldedWords: Set<String>
-
-        init(_ text: String) {
-            original = Array(text.unicodeScalars)
-            folded = original.map(ReleaseChangeAliases.fold)
-            words = Scalars.words(in: original)
-            foldedWords = Scalars.words(in: folded)
+        struct Hit {
+            let id: Int
+            let span: Range<Int>
         }
 
-        func haystack(for alias: Alias) -> [Unicode.Scalar] { alias.matchesCase ? original : folded }
-
-        func mayContain(_ pattern: Pattern, matchingCase: Bool) -> Bool {
-            pattern.firstWord.isEmpty || (matchingCase ? words : foldedWords).contains(pattern.firstWord)
-        }
-
-        private static func words(in scalars: [Unicode.Scalar]) -> Set<String> {
-            var result = Set<String>()
-            var word = String.UnicodeScalarView()
-            for scalar in scalars {
-                if ReleaseChangeAliases.isWordCharacter(scalar) {
-                    word.append(scalar)
-                } else if !word.isEmpty {
-                    result.insert(String(word))
-                    word = String.UnicodeScalarView()
+        func hits(_ text: String) -> [Hit] {
+            let input = Array(text.unicodeScalars)
+            var result: [Hit] = []
+            for start in input.indices where start == 0 || !isWordCharacter(input[start - 1]) {
+                var node = 0
+                var end = start
+                while end < input.count, let child = nodes[node].children[Self.key(input[end])] {
+                    node = child
+                    end += 1
+                    guard end == input.count || !isWordCharacter(input[end]) else { continue }
+                    for id in nodes[node].terminals {
+                        let alias = terminals[id].alias
+                        if alias.matchesCase && !input[start..<end].elementsEqual(alias.text.unicodeScalars) {
+                            continue
+                        }
+                        result.append(Hit(id: id, span: start..<end))
+                    }
                 }
             }
-            if !word.isEmpty { result.insert(String(word)) }
             return result
         }
     }
 
-    private static func fold(_ scalar: Unicode.Scalar) -> Unicode.Scalar {
-        guard scalar.value >= 65, scalar.value <= 90, let lower = Unicode.Scalar(scalar.value + 32) else {
-            return scalar
+    private static let index: Index = {
+        var result = Index()
+        for feature in AppFeature.allCases {
+            for alias in aliases(for: feature) { result.add(alias, .feature(feature)) }
         }
-        return lower
+        for id in families.indices {
+            for alias in families[id].aliases { result.add(alias, .page(id)) }
+        }
+        for phrase in ignoredPhrases { result.add(Alias(phrase), .ignore) }
+        for phrase in islandWords { result.add(Alias(phrase), .context) }
+        for phrase in appWidePhrases { result.add(Alias(phrase), .appWide) }
+        return result
+    }()
+
+    private struct Selection {
+        var island: Bool
+        var features = Set<AppFeature>()
+        var pages = Set<Int>()
     }
 
-    private static func match(_ string: String, islandContext forced: Bool?)
-        -> (features: Set<AppFeature>, families: Set<Int>, islandContext: Bool) {
-        let text = Scalars(string)
-        var claimed = ignoredPatterns
-            .filter { text.mayContain($0, matchingCase: false) }
-            .flatMap { ranges(of: $0.scalars, in: text.folded) }
-        let islandContext = forced ?? islandPatterns.contains { word in
-            text.mayContain(word, matchingCase: false)
-                && ranges(of: word.scalars, in: text.folded).contains { range in
-                    !claimed.contains { $0.overlaps(range) }
-                }
-        }
-        var features: Set<AppFeature> = []
-        var familyHits: Set<Int> = []
-        for entry in entries where (islandContext || !entry.alias.needsIsland)
-            && text.mayContain(entry.pattern, matchingCase: entry.alias.matchesCase) {
-            for range in ranges(of: entry.pattern.scalars, in: text.haystack(for: entry.alias))
-            where !claimed.contains(where: { $0.overlaps(range) }) {
-                claimed.append(range)
-                if let family = entry.family {
-                    familyHits.insert(family)
-                } else {
-                    features.formUnion(entry.features)
+    private static func scan(_ text: String, island: Bool = false) -> Selection {
+        var result = Selection(island: island)
+        var occupied = IndexSet()
+        var contexts: [Range<Int>] = []
+        var candidates: [Index.Hit] = []
+        for hit in index.hits(text) {
+            let terminal = index.terminals[hit.id]
+            var selectable = false
+            for rule in terminal.rules {
+                switch rule {
+                case .ignore: occupied.insert(integersIn: hit.span)
+                case .context: contexts.append(hit.span)
+                case .feature, .page: selectable = true
+                case .appWide: break
                 }
             }
+            if selectable { candidates.append(hit) }
         }
-        return (features, familyHits, islandContext)
-    }
+        if contexts.contains(where: { !occupied.intersects(integersIn: $0) }) { result.island = true }
 
-    /// Whole-word occurrences, scanning left to right without overlaps.
-    private static func ranges(of pattern: [Unicode.Scalar], in text: [Unicode.Scalar]) -> [Range<Int>] {
-        guard !pattern.isEmpty, pattern.count <= text.count else { return [] }
-        var result: [Range<Int>] = []
-        var start = 0
-        let last = text.count - pattern.count
-        while start <= last {
-            var matches = true
-            for offset in 0..<pattern.count where text[start + offset] != pattern[offset] {
-                matches = false
-                break
-            }
-            let end = start + pattern.count
-            if matches,
-               start == 0 || !isWordCharacter(text[start - 1]),
-               end == text.count || !isWordCharacter(text[end]) {
-                result.append(start..<end)
-                start = end
-            } else {
-                start += 1
+        candidates.sort {
+            if $0.span.count == $1.span.count { return $0.id < $1.id }
+            return $0.span.count > $1.span.count
+        }
+        for hit in candidates {
+            let terminal = index.terminals[hit.id]
+            guard result.island || !terminal.alias.needsIsland,
+                  !occupied.intersects(integersIn: hit.span) else { continue }
+            occupied.insert(integersIn: hit.span)
+            for rule in terminal.rules {
+                switch rule {
+                case .feature(let feature): result.features.insert(feature)
+                case .page(let id): result.pages.insert(id)
+                default: break
+                }
             }
         }
         return result

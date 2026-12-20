@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Stage private copies with scoped rollback and apply destination timing in one pass.
 
 import Foundation
 
@@ -22,14 +23,8 @@ struct RecorderPresetImageStore {
     func restore(_ images: [RecorderImageOverlay], into take: RecorderTakeStore.Take,
                  duration: Double) -> [RecorderImageOverlay]? {
         guard duration.isFinite, duration > 0,
-              images.allSatisfy({ owns(URL(fileURLWithPath: $0.path)) }),
-              let restored = copy(images, into: take.folder) else { return nil }
-        return restored.map { image in
-            var image = image
-            image.start = 0
-            image.end = duration
-            return image
-        }
+              images.allSatisfy({ owns(URL(fileURLWithPath: $0.path)) }) else { return nil }
+        return copy(images, into: take.folder, span: duration)
     }
 
     /// Only retired preset files are passed here. Active edits have their own
@@ -50,24 +45,31 @@ struct RecorderPresetImageStore {
             && folder.resolvingSymlinksInPath() == folder
     }
 
-    private func copy(_ images: [RecorderImageOverlay], into directory: URL)
-        -> [RecorderImageOverlay]? {
-        var copied: [RecorderImageOverlay] = []
-        for image in images {
-            guard let url = RecorderTakeStore.shared.copyImage(
-                at: URL(fileURLWithPath: image.path), into: directory) else {
-                // Roll back only the fresh copies from this attempt.
-                for copy in copied {
-                    try? FileManager.default.removeItem(
-                        at: URL(fileURLWithPath: copy.path).deletingLastPathComponent())
-                }
+    private func copy(_ images: [RecorderImageOverlay], into directory: URL,
+                      span: Double? = nil) -> [RecorderImageOverlay]? {
+        // Record only directories created by this transaction. A failed
+        // import must leave both existing presets and undo snapshots intact.
+        var created: [URL] = []
+        defer {
+            if created.count != images.count {
+                for folder in created { try? FileManager.default.removeItem(at: folder) }
+            }
+        }
+
+        var result = images
+        for index in result.indices {
+            let source = URL(fileURLWithPath: images[index].path)
+            guard let file = RecorderTakeStore.shared.copyImage(at: source, into: directory) else {
                 return nil
             }
-            var copy = image
-            copy.id = UUID()
-            copy.path = url.path
-            copied.append(copy)
+            created.append(file.deletingLastPathComponent())
+            result[index].id = UUID()
+            result[index].path = file.path
+            if let span {
+                result[index].start = 0
+                result[index].end = span
+            }
         }
-        return copied
+        return result
     }
 }

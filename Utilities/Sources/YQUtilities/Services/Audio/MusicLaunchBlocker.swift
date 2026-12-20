@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Consume each media trigger once and handle tap recovery separately from key events.
 
 import AppKit
 import CoreServices
@@ -81,32 +82,32 @@ final class MusicLaunchBlocker: ObservableObject {
     }
 
     private func handleLaunch(_ note: Notification) {
-        guard isEnabled, AXIsProcessTrusted(), !observers.isEmpty else {
+        if !isEnabled || !AXIsProcessTrusted() || observers.isEmpty {
             stop()
             return
         }
-        guard let mediaKeyTap, CGEvent.tapIsEnabled(tap: mediaKeyTap) else {
+        guard let tap = mediaKeyTap, CGEvent.tapIsEnabled(tap: tap) else {
             lastMediaKeyAt = nil
             isMonitoring = false
             return
         }
-        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              let bundleID = app.bundleIdentifier,
-              Self.blockedBundleIDs.contains(bundleID),
-              app.processIdentifier != judgedLaunchPID else { return }
+        let entry = note.userInfo?[NSWorkspace.applicationUserInfoKey]
+        guard let app = entry as? NSRunningApplication,
+              let bundle = app.bundleIdentifier, Self.blockedBundleIDs.contains(bundle),
+              judgedLaunchPID != app.processIdentifier else { return }
+
+        // Claim the PID and consume its evidence before any termination
+        // request, even for a deliberate launch or a failed termination.
         judgedLaunchPID = app.processIdentifier
-        // One observed key may explain one launch, never a second app process
-        // or a relaunch requested while that key is still recent.
-        let trigger = lastMediaKeyAt
+        let observed = lastMediaKeyAt
         lastMediaKeyAt = nil
-        guard MusicLaunchSupport.shouldBlockLaunch(
-            now: ProcessInfo.processInfo.systemUptime,
-            lastTriggerAt: trigger,
-            secondsSinceUserGesture: Self.secondsSinceUserGesture
-        ) else { return }
-        guard app.forceTerminate() || app.terminate() else { return }
-        openReplacementIfConfigured(startingPlayback: lastMediaKeyCode == MusicLaunchSupport.playPauseKeyCode
-            && UserDefaults.standard.bool(forKey: DefaultsKey.musicBlockPlayReplacement))
+        let automatic = MusicLaunchSupport.shouldBlockLaunch(
+            now: ProcessInfo.processInfo.systemUptime, lastTriggerAt: observed,
+            secondsSinceUserGesture: Self.secondsSinceUserGesture)
+        guard automatic, app.forceTerminate() || app.terminate() else { return }
+        let play = lastMediaKeyCode == MusicLaunchSupport.playPauseKeyCode
+            && UserDefaults.standard.bool(forKey: DefaultsKey.musicBlockPlayReplacement)
+        openReplacementIfConfigured(startingPlayback: play)
     }
 
     /// Pointer buttons and ordinary keys can ask to open an app. Modifier
@@ -126,50 +127,53 @@ final class MusicLaunchBlocker: ObservableObject {
 
     private func openReplacementIfConfigured(startingPlayback: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastReplacementLaunch > 1.0 else { return }
+        guard now - lastReplacementLaunch > 1 else { return }
+        // Consume the launch window even when the configured app is unavailable.
         lastReplacementLaunch = now
+        guard let destination = Self.replacementApplicationURL() else { return }
 
-        let path = UserDefaults.standard.string(forKey: DefaultsKey.musicBlockReplacementPath) ?? ""
-        guard !path.isEmpty else { return }
-        let url = URL(fileURLWithPath: path)
-        // The replacement must never be the app being blocked, or the two
-        // settings would chase each other in a launch-and-kill loop.
-        guard let replacementID = Bundle(url: url)?.bundleIdentifier,
-              !Self.blockedBundleIDs.contains(replacementID),
-              FileManager.default.fileExists(atPath: url.path) else { return }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { app, _ in
-            // Play/Pause asked for music, not just a window.
-            guard startingPlayback, self.isEnabled,
-                  UserDefaults.standard.bool(forKey: DefaultsKey.musicBlockPlayReplacement),
-                  let app else { return }
-            MusicReplacementPlayback.start(app)
+        let options = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.openApplication(at: destination, configuration: options) { app, _ in
+            // Preferences can change while Launch Services starts the player.
+            guard startingPlayback && self.isEnabled else { return }
+            let play = UserDefaults.standard.bool(forKey: DefaultsKey.musicBlockPlayReplacement)
+            if play, let app { MusicReplacementPlayback.start(app) }
         }
     }
 
+    private static func replacementApplicationURL() -> URL? {
+        guard let path = UserDefaults.standard.string(forKey: DefaultsKey.musicBlockReplacementPath),
+              !path.isEmpty else { return nil }
+        let candidate = URL(fileURLWithPath: path)
+        // Opening another blocked player would start a launch-and-kill loop.
+        guard let id = Bundle(url: candidate)?.bundleIdentifier, !blockedBundleIDs.contains(id) else { return nil }
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+    }
+
     private func installMediaKeyTap() {
-        guard mediaKeyTap == nil else { return }
-        let systemDefined = CGEventType(rawValue: MusicLaunchSupport.systemDefinedEventTypeRawValue)!
-        let callback: CGEventTapCallBack = { _, type, event, userInfo in
-            guard let userInfo else { return Unmanaged.passUnretained(event) }
-            let blocker = Unmanaged<MusicLaunchBlocker>.fromOpaque(userInfo).takeUnretainedValue()
-            return blocker.handleMediaKeyEvent(type: type, event: event)
+        guard mediaKeyTap == nil, let observation = makeMediaKeyObservation() else { return }
+        mediaKeyTap = observation.tap
+        mediaKeyTapSource = observation.source
+        CFRunLoopAddSource(CFRunLoopGetMain(), observation.source, .commonModes)
+        CGEvent.tapEnable(tap: observation.tap, enable: true)
+    }
+
+    private func makeMediaKeyObservation() -> (tap: CFMachPort, source: CFRunLoopSource)? {
+        let mask = CGEventMask(1) << MusicLaunchSupport.systemDefinedEventTypeRawValue
+        let forward: CGEventTapCallBack = { _, type, event, context in
+            guard let context else { return .passUnretained(event) }
+            let owner = Unmanaged<MusicLaunchBlocker>.fromOpaque(context).takeUnretainedValue()
+            return owner.handleMediaKeyEvent(type: type, event: event)
         }
         guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .listenOnly,
-            eventsOfInterest: CGEventMask(1 << systemDefined.rawValue),
-            callback: callback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else { return }
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+            eventsOfInterest: mask, callback: forward, userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else { return nil }
         guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
             CFMachPortInvalidate(tap)
-            return
+            return nil
         }
-        mediaKeyTap = tap
-        mediaKeyTapSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+        return (tap, source)
     }
 
     private func removeMediaKeyTap() {
@@ -184,40 +188,36 @@ final class MusicLaunchBlocker: ObservableObject {
     }
 
     private func handleMediaKeyEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        guard isEnabled, AXIsProcessTrusted(), let mediaKeyTap else {
+        let forwarded = Unmanaged.passUnretained(event)
+        guard isEnabled, AXIsProcessTrusted(), let tap = mediaKeyTap else {
             stop()
-            return Unmanaged.passUnretained(event)
+            return forwarded
         }
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            // A gap in observation invalidates the pending launch decision.
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
             lastMediaKeyAt = nil
-            CGEvent.tapEnable(tap: mediaKeyTap, enable: true)
-            isMonitoring = CGEvent.tapIsEnabled(tap: mediaKeyTap)
-            return Unmanaged.passUnretained(event)
-        }
-        guard CGEvent.tapIsEnabled(tap: mediaKeyTap) else {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            isMonitoring = CGEvent.tapIsEnabled(tap: tap)
+        default:
+            guard CGEvent.tapIsEnabled(tap: tap) else {
+                lastMediaKeyAt = nil
+                isMonitoring = false
+                return forwarded
+            }
+            guard type.rawValue == MusicLaunchSupport.systemDefinedEventTypeRawValue,
+                  let key = NSEvent(cgEvent: event),
+                  MusicLaunchSupport.isMusicLaunchTrigger(
+                    subtype: Int(key.subtype.rawValue), data1: key.data1) else { return forwarded }
             lastMediaKeyAt = nil
-            isMonitoring = false
-            return Unmanaged.passUnretained(event)
+            for bundle in Self.blockedBundleIDs {
+                if !NSRunningApplication.runningApplications(withBundleIdentifier: bundle).isEmpty {
+                    return forwarded
+                }
+            }
+            lastMediaKeyAt = key.timestamp
+            lastMediaKeyCode = MusicLaunchSupport.keyCode(data1: key.data1)
         }
-        guard type.rawValue == MusicLaunchSupport.systemDefinedEventTypeRawValue,
-              let nsEvent = NSEvent(cgEvent: event),
-              MusicLaunchSupport.isMusicLaunchTrigger(subtype: Int(nsEvent.subtype.rawValue),
-                                                      data1: nsEvent.data1)
-        else { return Unmanaged.passUnretained(event) }
-        // A key sent to an existing player cannot explain a later new launch.
-        // A race with startup errs on the side of leaving the app alone.
-        guard !Self.blockedBundleIDs.contains(where: {
-            !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
-        }) else {
-            lastMediaKeyAt = nil
-            return Unmanaged.passUnretained(event)
-        }
-        // Use the event's time, not delivery time: a delayed callback must
-        // not turn an old key press into fresh launch evidence.
-        lastMediaKeyAt = nsEvent.timestamp
-        lastMediaKeyCode = MusicLaunchSupport.keyCode(data1: nsEvent.data1)
-        return Unmanaged.passUnretained(event)
+        return forwarded
     }
 }
 
@@ -257,24 +257,28 @@ private enum MusicReplacementPlayback {
                              to app: NSRunningApplication, attemptsLeft: Int) {
         guard !app.isTerminated else { return }
         let target = NSAppleEventDescriptor(processIdentifier: app.processIdentifier)
-        // Consent is asked once per app, right after the key that needs it;
-        // a refusal leaves the app opened, as before.
-        var status = Int(AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, true))
-        if status == Int(noErr) {
-            let event = NSAppleEventDescriptor(eventClass: command.eventClass, eventID: command.eventID,
-                                               targetDescriptor: target,
-                                               returnID: AEReturnID(kAutoGenerateReturnID),
-                                               transactionID: AETransactionID(kAnyTransactionID))
-            do {
-                _ = try event.sendEvent(options: [.waitForReply, .neverInteract, .dontRecord], timeout: 2)
-                return
-            } catch {
-                status = (error as NSError).code
-            }
-        }
-        guard attemptsLeft > 1, MusicLaunchSupport.playbackNeverArrived(status) else { return }
+        guard let error = playbackFailure(command, target: target),
+              attemptsLeft > 1, MusicLaunchSupport.playbackNeverArrived(error) else { return }
         queue.asyncAfter(deadline: .now() + 0.5) {
             send(command, to: app, attemptsLeft: attemptsLeft - 1)
+        }
+    }
+
+    /// A refused permission leaves the player open. Only a definite delivery
+    /// failure may be retried, since replaying a received command can pause it.
+    private static func playbackFailure(_ command: NotchMusicAutomationCapabilities.Event,
+                                        target: NSAppleEventDescriptor) -> Int? {
+        let permission = AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, true)
+        guard permission == noErr else { return Int(permission) }
+        let event = NSAppleEventDescriptor(eventClass: command.eventClass, eventID: command.eventID,
+                                           targetDescriptor: target,
+                                           returnID: AEReturnID(kAutoGenerateReturnID),
+                                           transactionID: AETransactionID(kAnyTransactionID))
+        do {
+            _ = try event.sendEvent(options: [.waitForReply, .neverInteract, .dontRecord], timeout: 2)
+            return nil
+        } catch {
+            return (error as NSError).code
         }
     }
 }

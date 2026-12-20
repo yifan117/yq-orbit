@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import SwiftUI
 
@@ -184,10 +185,10 @@ struct UninstallerView: View {
         VStack(spacing: 0) {
             targetHeader
             Divider()
+            let groups = Dictionary(grouping: uninstaller.items, by: \.category)
             List {
                 ForEach(AppUninstaller.Category.allCases, id: \.self) { category in
-                    let group = uninstaller.items.filter { $0.category == category }
-                    if !group.isEmpty {
+                    if let group = groups[category] {
                         Section(label(for: category)) {
                             ForEach(group) { item in row(item) }
                         }
@@ -304,37 +305,55 @@ struct UninstallerView: View {
 
     @ViewBuilder
     private var homebrewStatus: some View {
-        if uninstaller.homebrewCheckFailed {
+        switch HomebrewStatus(uninstaller: uninstaller, homebrew: homebrew) {
+        case .hidden:
+            EmptyView()
+        case .failed:
             UninstallerHomebrewFailureNote(onRetry: uninstaller.retryHomebrewCheck)
                 .padding(12)
             Divider()
-        } else if let package = uninstaller.selectedHomebrewPackage {
-            if let status = homebrew.operationStatus,
-               status.action == .uninstall,
-               status.package?.id == package.id {
-                HomebrewOperationOutputView(homebrew: homebrew, output: .status(status), compact: false)
-                    .padding(12)
-                if let tap = homebrew.untrustedTap {
-                    HomebrewTrustCard(tap: tap)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 12)
-                }
-                if let error = homebrew.errorMessage, !error.isEmpty {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 12)
-                }
-            } else {
-                Label(String(format: l10n.s.uninstallerHomebrewPackageFormat, package.displayName),
-                      systemImage: "shippingbox")
+        case .package(let name):
+            Label(String(format: l10n.s.uninstallerHomebrewPackageFormat, name), systemImage: "shippingbox")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            Divider()
+        case .operation(let status):
+            HomebrewOperationOutputView(homebrew: homebrew, output: .status(status), compact: false)
+                .padding(12)
+            if let tap = homebrew.untrustedTap {
+                HomebrewTrustCard(tap: tap)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
+            }
+            if let error = homebrew.errorMessage, !error.isEmpty {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
             }
             Divider()
+        }
+    }
+
+    // The panel and Settings have different layouts but must attribute logs,
+    // errors and tap prompts to exactly the same selected package.
+    enum HomebrewStatus {
+        case hidden, failed
+        case package(String)
+        case operation(HomebrewOperationStatus)
+
+        init(uninstaller: AppUninstaller, homebrew: HomebrewManager) {
+            guard !uninstaller.homebrewCheckFailed else { self = .failed; return }
+            guard let package = uninstaller.selectedHomebrewPackage else { self = .hidden; return }
+            if let status = homebrew.operationStatus, status.action == .uninstall,
+               status.package?.id == package.id {
+                self = .operation(status)
+            } else {
+                self = .package(package.displayName)
+            }
         }
     }
 

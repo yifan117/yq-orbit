@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Derive preview geometry from renderer dimensions and separate gauge states.
 
 import SwiftUI
 
@@ -265,50 +266,51 @@ struct MenuBarMetricsPreview: View {
                                style: MenuBarBlockStyle,
                                pressure: MemoryPressure?) -> some View {
         let size = MenuBarRenderer.usageBarSize(style: style, showsPressure: pressure != nil)
-        let barWidth: CGFloat = style == .readable ? 10 : 9
-        let barHeight: CGFloat = style == .readable ? 20 : 18
-        let innerHeight = barHeight - 4.2
-        let clamped = fraction.map(MenuBarUsageBarSupport.clampedFraction)
-
+        let readable = style == .readable
+        let height = size.height - 2
+        let diameter: CGFloat = readable ? 4.8 : 4.4
         return HStack(spacing: 2) {
             VStack(spacing: -1.8) {
-                ForEach(Array(label.prefix(3).enumerated()), id: \.offset) { _, character in
-                    Text(String(character))
-                        .font(.system(size: style == .readable ? 6.5 : 6.1,
-                                      weight: .semibold))
-                        .frame(height: (size.height - 2) / 3)
+                ForEach(Array(label.prefix(3).enumerated()), id: \.offset) { _, letter in
+                    Text(String(letter))
+                        .font(.system(size: readable ? 6.5 : 6.1, weight: .semibold))
+                        .frame(height: height / 3)
                 }
             }
-            .frame(width: style == .readable ? 6.5 : 6)
+            .frame(width: readable ? 6.5 : 6)
 
             if let pressure {
-                Circle()
-                    .fill(dotColor(pressure))
-                    .frame(width: style == .readable ? 4.8 : 4.4,
-                           height: style == .readable ? 4.8 : 4.4)
+                Circle().fill(dotColor(pressure))
+                    .frame(width: diameter, height: diameter)
                     .padding(.trailing, 0.2)
             }
-
-            ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 2.2, style: .continuous)
-                    .stroke(Color.white, lineWidth: 1.15)
-                if let clamped, clamped > 0 {
-                    RoundedRectangle(cornerRadius: 1.2, style: .continuous)
-                        .fill(usageBarColor(for: clamped))
-                        .frame(width: barWidth - 4.2,
-                               height: max(1, innerHeight * clamped))
-                        .padding(.bottom, 2.1)
-                } else if clamped == nil {
-                    Rectangle()
-                        .fill(Color.white.opacity(0.55))
-                        .frame(width: barWidth - 4.8, height: 1)
-                }
-            }
-            .frame(width: barWidth, height: barHeight)
+            usageGauge(fraction, width: readable ? 10 : 9, height: height)
         }
         .foregroundStyle(.white)
         .frame(width: size.width, height: size.height)
         .fixedSize(horizontal: true, vertical: true)
+    }
+
+    private func usageGauge(_ fraction: Double?, width: CGFloat, height: CGFloat) -> some View {
+        let inset: CGFloat = 2.1
+        return ZStack(alignment: .bottom) {
+            RoundedRectangle(cornerRadius: 2.2, style: .continuous)
+                .stroke(Color.white, lineWidth: 1.15)
+            // Missing readings have a dash. A measured zero leaves the gauge empty.
+            if let fraction {
+                let level = MenuBarUsageBarSupport.clampedFraction(fraction)
+                if level > 0 {
+                    RoundedRectangle(cornerRadius: 1.2, style: .continuous)
+                        .fill(usageBarColor(for: level))
+                        .frame(width: width - 2 * inset, height: max(1, (height - 2 * inset) * level))
+                        .padding(.bottom, inset)
+                }
+            } else {
+                Rectangle().fill(Color.white.opacity(0.55))
+                    .frame(width: width - 4.8, height: 1)
+            }
+        }
+        .frame(width: width, height: height)
     }
 
     private func usageBarColor(for fraction: Double) -> Color {

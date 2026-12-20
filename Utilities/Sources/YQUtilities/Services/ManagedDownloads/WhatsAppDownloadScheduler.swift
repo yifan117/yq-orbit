@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import Combine
@@ -14,21 +15,24 @@ final class WhatsAppDownloadScheduler: ObservableObject {
     @Published private(set) var nextFire: Date?
 
     private var timer: Timer?
-    private var wakeObserver: NSObjectProtocol?
-    private var clockObservers: [NSObjectProtocol] = []
+    private var subscriptions = Set<AnyCancellable>()
     private var runObserver: AnyCancellable?
 
     private init() {}
 
-    func syncWithPreferences() {
+    private var enabled: Bool {
         let defaults = UserDefaults.standard
-        guard AppFeature.cleaner.isAvailable,
-              WhatsAppDownloadSupport.isEnabled,
-              defaults.bool(forKey: DefaultsKey.whatsAppDownloadsAutomaticEnabled),
-              defaults.bool(forKey: DefaultsKey.whatsAppDownloadsAccessConfirmed) else {
+        return AppFeature.cleaner.isAvailable && WhatsAppDownloadSupport.isEnabled
+            && defaults.bool(forKey: DefaultsKey.whatsAppDownloadsAutomaticEnabled)
+            && defaults.bool(forKey: DefaultsKey.whatsAppDownloadsAccessConfirmed)
+    }
+
+    func syncWithPreferences() {
+        guard enabled else {
             stop()
             return
         }
+        let defaults = UserDefaults.standard
         if defaults.double(forKey: DefaultsKey.whatsAppDownloadsAutomaticStartDate) <= 0,
            !defaults.bool(forKey: DefaultsKey.whatsAppDownloadsIncludeExisting) {
             defaults.set(Date().timeIntervalSince1970,
@@ -41,49 +45,39 @@ final class WhatsAppDownloadScheduler: ObservableObject {
     func stop() {
         timer?.invalidate()
         timer = nil
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-        }
-        wakeObserver = nil
-        for observer in clockObservers { NotificationCenter.default.removeObserver(observer) }
-        clockObservers = []
+        subscriptions.removeAll()
         runObserver = nil
         nextFire = nil
     }
 
     private func installObservers() {
-        guard wakeObserver == nil else { return }
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.scheduleNext() }
-        clockObservers = [NSNotification.Name.NSSystemTimeZoneDidChange,
-                          NSNotification.Name.NSSystemClockDidChange].map { name in
-            NotificationCenter.default.addObserver(forName: name, object: nil,
-                                                   queue: .main) { [weak self] _ in
+        guard subscriptions.isEmpty else { return }
+        func watch(_ center: NotificationCenter, _ event: Notification.Name) {
+            let token = center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
                 self?.scheduleNext()
             }
+            AnyCancellable { center.removeObserver(token) }.store(in: &subscriptions)
         }
+        watch(NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification)
+        watch(.default, .NSSystemTimeZoneDidChange)
+        watch(.default, .NSSystemClockDidChange)
     }
 
     private func scheduleNext() {
-        guard AppFeature.cleaner.isAvailable,
-              WhatsAppDownloadSupport.isEnabled,
-              UserDefaults.standard.bool(
-                forKey: DefaultsKey.whatsAppDownloadsAutomaticEnabled),
-              UserDefaults.standard.bool(
-                forKey: DefaultsKey.whatsAppDownloadsAccessConfirmed) else { return }
+        guard enabled else { return }
         let now = Date()
-        let lastStamp = UserDefaults.standard.double(
-            forKey: DefaultsKey.whatsAppDownloadsLastAutoRun)
-        let lastRun = lastStamp > 0 ? Date(timeIntervalSince1970: lastStamp) : nil
-        let fireDate: Date
-        if WhatsAppDownloadSupport.missedAutomaticCheck(now: now, lastRun: lastRun) {
-            fireDate = now.addingTimeInterval(120)
-        } else {
-            guard let next = WhatsAppDownloadSupport.nextAutomaticCheck(after: now) else { return }
-            fireDate = next
+        let timestamp = UserDefaults.standard.double(forKey: DefaultsKey.whatsAppDownloadsLastAutoRun)
+        if timestamp > 0, WhatsAppDownloadSupport.missedAutomaticCheck(
+            now: now, lastRun: Date(timeIntervalSince1970: timestamp)
+        ) {
+            schedule(at: now.addingTimeInterval(120))
+        } else if let upcoming = WhatsAppDownloadSupport.nextAutomaticCheck(after: now) {
+            schedule(at: upcoming)
         }
-        schedule(at: fireDate)
+    }
+
+    private func retryLater() {
+        schedule(at: Date().addingTimeInterval(600))
     }
 
     private func schedule(at date: Date) {
@@ -99,48 +93,42 @@ final class WhatsAppDownloadScheduler: ObservableObject {
 
     private func runAutomaticCleanup() {
         let manager = WhatsAppDownloadManager.shared
-        let organizer = WhatsAppDownloadOrganizer.shared
-        let userIsReviewing = manager.phase == .results && manager.reviewVisible
-        guard runObserver == nil,
-              !organizer.isBusy,
-              manager.phase != .scanning,
-              manager.phase != .cleaning,
-              !userIsReviewing else {
-            schedule(at: Date().addingTimeInterval(600))
+        guard runObserver == nil, !WhatsAppDownloadOrganizer.shared.isBusy else {
+            retryLater()
             return
         }
+        switch manager.phase {
+        case .cleaning, .scanning:
+            retryLater()
+        case .results where manager.reviewVisible:
+            retryLater()
+        default:
+            runObserver = manager.$phase.dropFirst().receive(on: DispatchQueue.main)
+                .sink { [weak self] phase in self?.advance(phase, manager: manager) }
+            manager.scan()
+        }
+    }
 
-        runObserver = manager.$phase
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] phase in
-                guard let self else { return }
-                switch phase {
-                case .results:
-                    // The person may have opened the review while the pass's
-                    // scan was in flight; automation must never rewrite their
-                    // checkboxes or clean under their eyes. Step aside and
-                    // try again later.
-                    guard !manager.reviewVisible else {
-                        self.runObserver = nil
-                        self.schedule(at: Date().addingTimeInterval(600))
-                        return
-                    }
-                    manager.selectAutomaticRules()
-                    if manager.selectedCount > 0 {
-                        manager.cleanSelected(automatic: true)
-                    } else {
-                        manager.completeAutomaticWithoutCleaning()
-                    }
-                case let .done(moved, bytes, failed):
-                    self.finishRun(moved: moved, bytes: bytes, failed: failed)
-                case .failed:
-                    self.finishRun(moved: 0, bytes: 0, failed: 1, notify: false)
-                default:
-                    break
-                }
+    private func advance(_ phase: WhatsAppDownloadManager.Phase, manager: WhatsAppDownloadManager) {
+        switch phase {
+        case .results where manager.reviewVisible:
+            // Review took ownership during the scan. Leave the selection intact.
+            runObserver = nil
+            retryLater()
+        case .results:
+            manager.selectAutomaticRules()
+            if manager.selectedCount > 0 {
+                manager.cleanSelected(automatic: true)
+            } else {
+                manager.completeAutomaticWithoutCleaning()
             }
-        manager.scan()
+        case .done(let moved, let bytes, let failed):
+            finishRun(moved: moved, bytes: bytes, failed: failed)
+        case .failed:
+            finishRun(moved: 0, bytes: 0, failed: 1, notify: false)
+        case .scanning, .cleaning, .idle:
+            break
+        }
     }
 
     private func finishRun(moved: Int, bytes: Int64, failed: Int, notify: Bool = true) {

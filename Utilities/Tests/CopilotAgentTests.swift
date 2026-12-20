@@ -42,6 +42,7 @@ enum CopilotAgentTests {
     }
 
     static func run(_ suite: TestSuite) {
+        projectSelection(suite)
         turns(suite)
         envelopes(suite)
         accounting(suite)
@@ -132,6 +133,20 @@ enum CopilotAgentTests {
                        agent: "helper")
         ambiguous.feed("session.shutdown", ["modelMetrics": totals])
         suite.expect(ambiguous.requests == 4, "resolving one ambiguous request cannot cause another shutdown top-up")
+    }
+
+    private static func projectSelection(_ suite: TestSuite) {
+        let log = Log()
+        log.feed("session.start", ["context": ["gitRoot": "/src/top/", "cwd": "/src/sub", "repository": "org/repo"]])
+        suite.expect(log.state.project == "top", "Copilot uses the Git root before the working directory")
+        log.feed("session.context_changed", ["gitRoot": "", "cwd": "/src/日本語", "repository": "org/repo"])
+        suite.expect(log.state.project == "日本語", "An empty Git root falls through to the working directory")
+        log.feed("session.context_changed", ["cwd": "", "repository": "org/repo"])
+        suite.expect(log.state.project == "repo", "Copilot accepts a repository when both paths are missing")
+        log.feed("session.context_changed", ["gitRoot": "", "cwd": "", "repository": ""])
+        suite.expect(log.state.project == "repo", "Blank context keeps the last project")
+        log.feed("session.context_changed", ["gitRoot": "/tmp/child"], agent: "child")
+        suite.expect(log.state.project == "repo", "A child cannot replace the parent project")
     }
 
     private static func turns(_ suite: TestSuite) {

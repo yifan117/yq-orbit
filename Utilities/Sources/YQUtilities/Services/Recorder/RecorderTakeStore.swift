@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Share metadata checks and classify private takes before recovery.
+// Modified by YQ Software Solutions on 2026-12-20: Limit rollback to copied files and validate leased masters before removal.
 
 import AVFoundation
 import Darwin
@@ -67,16 +69,20 @@ final class RecorderTakeStore: @unchecked Sendable {
         let probe = manager.fileExists(atPath: root.path)
             ? root
             : manager.homeDirectoryForCurrentUser
-        let values = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return values?.volumeAvailableCapacityForImportantUsage ?? 0
+        return freeBytes(at: probe)
+    }
+
+    private var recordingRoot: URL? {
+        guard let root, !isSymbolicLink(root), !isSymbolicLink(root.deletingLastPathComponent())
+        else { return nil }
+        return root
     }
 
     // MARK: - Lifecycle
 
     func makeTake(audioContainer: AudioContainer? = nil) -> Take? {
         lock.withLock {
-            guard let root, !isSymbolicLink(root), !isSymbolicLink(root.deletingLastPathComponent())
-            else { return nil }
+            guard let root = recordingRoot else { return nil }
             let id = UUID()
             let folder = root.appendingPathComponent(RecorderSupport.takeFolderName(id: id),
                                                      isDirectory: true)
@@ -139,15 +145,7 @@ final class RecorderTakeStore: @unchecked Sendable {
     /// The file operation is separate from choosing the private folder so the
     /// transactional contract can be exercised without touching app storage.
     func importVideo(at sourceURL: URL, into take: Take) -> Bool {
-        guard let values = try? sourceURL.resourceValues(
-            forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-              values.isRegularFile == true,
-              values.isSymbolicLink != true,
-              let fileSize = values.fileSize,
-              fileSize > 0,
-              Self.canImport(fileSize: Int64(fileSize), availableBytes: freeBytes(at: take.folder))
-        else { return false }
-
+        guard fits(sourceURL, in: take.folder) else { return false }
         do {
             try manager.copyItem(at: sourceURL, to: take.videoURL)
             return true
@@ -171,13 +169,7 @@ final class RecorderTakeStore: @unchecked Sendable {
     /// The same private image copy is used by recordings and saved presets.
     /// The destination must already exist, so a closed recording stays closed.
     func copyImage(at sourceURL: URL, into directory: URL) -> URL? {
-        guard let values = try? sourceURL.resourceValues(
-            forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-              values.isRegularFile == true, values.isSymbolicLink != true,
-              let fileSize = values.fileSize,
-              Self.canImport(fileSize: Int64(fileSize), availableBytes: freeBytes(at: directory))
-        else { return nil }
-
+        guard fits(sourceURL, in: directory) else { return nil }
         let folder = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let destination = folder.appendingPathComponent(sourceURL.lastPathComponent)
         do {
@@ -187,14 +179,46 @@ final class RecorderTakeStore: @unchecked Sendable {
             try manager.copyItem(at: sourceURL, to: destination)
             try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
             guard MediaSupport.imageThumbnail(at: destination, maxPixel: 1) != nil else {
-                try? manager.removeItem(at: folder)
-                return nil
+                throw CocoaError(.fileReadCorruptFile)
             }
             return destination
         } catch {
             try? manager.removeItem(at: folder)
             return nil
         }
+    }
+
+    /// Recovery must distinguish a missing or unsuitable master from one
+    /// whose metadata is temporarily unavailable. Only the former can expire.
+    private enum FileState {
+        case regular(Int64)
+        case unavailable
+        case other
+    }
+
+    private func inspect(_ url: URL) -> FileState {
+        do {
+            let keys: Set<URLResourceKey> = [.fileSizeKey, .isSymbolicLinkKey, .isRegularFileKey]
+            let info = try url.resourceValues(forKeys: keys)
+            guard info.isRegularFile == true && info.isSymbolicLink != true else { return .other }
+            guard let bytes = info.fileSize else { return .unavailable }
+            return .regular(Int64(bytes))
+        } catch {
+            let failure = error as NSError
+            switch (failure.domain, failure.code) {
+            case (NSCocoaErrorDomain, CocoaError.fileNoSuchFile.rawValue),
+                 (NSCocoaErrorDomain, CocoaError.fileReadNoSuchFile.rawValue),
+                 (NSPOSIXErrorDomain, Int(ENOENT)):
+                return .other
+            default:
+                return .unavailable
+            }
+        }
+    }
+
+    private func fits(_ source: URL, in directory: URL) -> Bool {
+        guard case let .regular(bytes) = inspect(source), bytes > 0 else { return false }
+        return Self.canImport(fileSize: bytes, availableBytes: freeBytes(at: directory))
     }
 
     private func freeBytes(at url: URL) -> Int64 {
@@ -206,18 +230,12 @@ final class RecorderTakeStore: @unchecked Sendable {
     /// still be the regular file inside the exact private recording folder
     /// this store assigned to its id, with no symbolic-link escape.
     func owns(_ take: Take) -> Bool {
-        guard ownsFolder(take), let videoValues = try? take.videoURL.resourceValues(
-                forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-              videoValues.isRegularFile == true,
-              videoValues.isSymbolicLink != true,
-              (videoValues.fileSize ?? 0) > 0
-        else { return false }
-        return true
+        guard ownsFolder(take), case let .regular(bytes) = inspect(take.videoURL) else { return false }
+        return bytes > 0
     }
 
     private func ownsFolder(_ take: Take) -> Bool {
-        guard let root, !isSymbolicLink(root), !isSymbolicLink(root.deletingLastPathComponent())
-        else { return false }
+        guard let root = recordingRoot else { return false }
         let expected = root.appendingPathComponent(RecorderSupport.takeFolderName(id: take.id),
                                                     isDirectory: true)
         guard take.folder.standardizedFileURL == expected.standardizedFileURL,
@@ -236,85 +254,104 @@ final class RecorderTakeStore: @unchecked Sendable {
     /// Turns a finished take into the file the person keeps. The take stays
     /// intact if either step fails, so the editor can still recover it.
     func saveDirectly(_ take: Take, to destination: URL) throws {
+        // Only a successful copy gives us a destination we may roll back.
         try manager.copyItem(at: take.videoURL, to: destination)
-        do {
-            try manager.removeItem(at: take.folder)
-        } catch {
-            try? manager.removeItem(at: destination)
-            throw error
+        var committed = false
+        defer {
+            if !committed { try? manager.removeItem(at: destination) }
         }
+        try manager.removeItem(at: take.folder)
+        committed = true
     }
 
     /// A completed audio file is its own recovery record. This also finds
     /// legacy audio-only takes named take.mov and fragments readable after
     /// interruption, with no registration gap after AVAssetWriter finishes.
     func recoverableAudioTakes() async -> [Take] {
-        var result: [Take] = []
-        for take in takes() {
-            guard await audioStatus(take) == .audio,
-                  let descriptor = try? lease(take) else { continue }
-            if owns(take) { result.append(take) }
-            close(descriptor)
+        var dated: [(take: Take, finished: Date)] = []
+        for candidate in takes() {
+            guard await audioStatus(candidate) == .audio,
+                  let token = try? lease(candidate) else { continue }
+            defer { close(token) }
+            guard owns(candidate) else { continue }
+            // Snapshot once while leased so sorting performs no file I/O.
+            dated.append((candidate, finishedAt(candidate) ?? .distantPast))
         }
-        return result.sorted { (finishedAt($0) ?? .distantPast) > (finishedAt($1) ?? .distantPast) }
+        return dated.sorted { $0.finished > $1.finished }.map { $0.take }
     }
 
     func saveAudio(_ take: Take, to destination: URL) async throws {
+        func outsideRecordings(_ directory: URL) -> Bool {
+            guard let root else { return false }
+            let base = root.resolvingSymlinksInPath().path
+            let path = directory.resolvingSymlinksInPath().path
+            if path.caseInsensitiveCompare(base) == .orderedSame { return false }
+            return !path.lowercased().hasPrefix(base.lowercased() + "/")
+        }
+
         let descriptor = try lease(take)
         defer { close(descriptor) }
         guard await audioStatus(take) == .audio else { throw CocoaError(.fileReadCorruptFile) }
-        let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath().path
-        guard let recordings = root?.resolvingSymlinksInPath().path,
-              owns(take), destination.isFileURL,
-              destination.pathExtension.lowercased() == take.videoURL.pathExtension,
-              parent.caseInsensitiveCompare(recordings) != .orderedSame,
-              !parent.lowercased().hasPrefix(recordings.lowercased() + "/")
-        else { throw CocoaError(.fileWriteInvalidFileName) }
+        let master = take.videoURL
+        guard owns(take), destination.isFileURL,
+              destination.pathExtension.lowercased() == master.pathExtension,
+              outsideRecordings(destination.deletingLastPathComponent()) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
 
-        let stagingFolder = RecorderSupport.stagingURL(for: destination)
-        try manager.createDirectory(at: stagingFolder, withIntermediateDirectories: false,
+        // Stage beside the destination so exclusive publication is a single
+        // rename even when the private recording lives on another volume.
+        let folder = RecorderSupport.stagingURL(for: destination)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false,
                                     attributes: [.posixPermissions: 0o700])
-        defer { try? manager.removeItem(at: stagingFolder) }
-        let staged = stagingFolder.appendingPathComponent(destination.lastPathComponent)
-        try manager.copyItem(at: take.videoURL, to: staged)
-        // Same-volume publication never clobbers an item that appeared after
-        // the caller picked its destination.
-        guard renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+        defer { try? manager.removeItem(at: folder) }
+        let copy = folder.appendingPathComponent(destination.lastPathComponent)
+        try manager.copyItem(at: master, to: copy)
+        if renamex_np(copy.path, destination.path, UInt32(RENAME_EXCL)) != 0 {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        // The published copy belongs to the user. If the original could not
-        // be removed, report failure and retain both copies.
-        try manager.removeItem(at: take.videoURL)
+
+        // Report a failed master removal without rolling back the saved copy.
+        try manager.removeItem(at: master)
         try? manager.removeItem(at: take.folder)
     }
 
     func discardAudio(_ take: Take) async throws {
         let descriptor = try lease(take)
         defer { close(descriptor) }
-        guard await audioStatus(take) == .audio, owns(take) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
+        let status = await audioStatus(take)
+        try removeAudioMaster(take, status: status)
+    }
+
+    private func removeAudioMaster(_ take: Take, status: AudioStatus) throws {
+        // Status can suspend. Check ownership immediately before removal while still leased.
+        guard status == .audio, owns(take) else { throw CocoaError(.fileReadCorruptFile) }
         try manager.removeItem(at: take.videoURL)
+        // Once the master is gone, an empty folder must not make discard fail.
         try? manager.removeItem(at: take.folder)
     }
 
     func takes() -> [Take] {
-        guard let root, !isSymbolicLink(root), !isSymbolicLink(root.deletingLastPathComponent()),
-              let names = try? manager.contentsOfDirectory(atPath: root.path)
-        else { return [] }
-        return names.compactMap { name in
+        guard let root = recordingRoot,
+              let entries = try? manager.contentsOfDirectory(atPath: root.path) else { return [] }
+        return entries.compactMap { name in
             guard let id = RecorderSupport.takeID(fromFolderName: name) else { return nil }
-            let folder = root.appendingPathComponent(name, isDirectory: true)
-            let ordinary = Take(id: id, folder: folder)
-            guard ownsFolder(ordinary) else { return nil }
-            for container in [AudioContainer.m4a, .mov] {
-                let audio = Take(id: id, folder: folder, audioContainer: container)
-                if manager.fileExists(atPath: audio.videoURL.path) || isSymbolicLink(audio.videoURL) {
-                    return audio
-                }
-            }
-            return ordinary
+            return identify(id: id, folder: root.appendingPathComponent(name, isDirectory: true))
         }
+    }
+
+    private func identify(id: UUID, folder: URL) -> Take? {
+        let video = Take(id: id, folder: folder)
+        guard ownsFolder(video) else { return nil }
+        // Preserve audio priority even when a symbolic link is dangling.
+        // The ownership check separately rejects links as usable masters.
+        let audio = [AudioContainer.m4a, .mov].lazy.map {
+            Take(id: id, folder: folder, audioContainer: $0)
+        }
+        return audio.first { candidate in
+            let url = candidate.videoURL
+            return manager.fileExists(atPath: url.path) || isSymbolicLink(url)
+        } ?? video
     }
 
     /// When a take stopped being written, read from the master itself so no
@@ -330,27 +367,17 @@ final class RecorderTakeStore: @unchecked Sendable {
 
     private func audioStatus(_ take: Take) async -> AudioStatus {
         guard ownsFolder(take) else { return .uncertain }
-        do {
-            let values = try take.videoURL.resourceValues(
-                forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            guard values.isRegularFile == true, values.isSymbolicLink != true else { return .other }
-            guard let size = values.fileSize else { return .uncertain }
-            guard size > 0 else { return .other }
-        } catch {
-            let error = error as NSError
-            if error.domain == NSCocoaErrorDomain,
-               [CocoaError.fileNoSuchFile.rawValue, CocoaError.fileReadNoSuchFile.rawValue].contains(error.code) {
-                return .other
-            }
-            if error.domain == NSPOSIXErrorDomain, error.code == Int(ENOENT) { return .other }
-            return .uncertain
+        switch inspect(take.videoURL) {
+        case .unavailable: return .uncertain
+        case .other: return .other
+        case .regular(let bytes) where bytes <= 0: return .other
+        case .regular: break
         }
-        let marker = take.folder.appendingPathComponent("audio-ready")
-        if take.audioContainer != nil,
-           let values = try? marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-           values.isRegularFile == true, values.isSymbolicLink != true, values.fileSize == 1,
-           (try? Data(contentsOf: marker)) == Data([1]) {
-            return .audio
+        if take.audioContainer != nil {
+            let marker = take.folder.appendingPathComponent("audio-ready")
+            if case .regular(1) = inspect(marker), (try? Data(contentsOf: marker)) == Data([1]) {
+                return .audio
+            }
         }
         guard manager.isReadableFile(atPath: take.videoURL.path) else { return .uncertain }
         let asset = AVURLAsset(url: take.videoURL)
@@ -381,14 +408,23 @@ final class RecorderTakeStore: @unchecked Sendable {
     /// Eligible abandoned and incomplete takes expire. Recoverable audio runs
     /// through the same filesystem discovery the settings view uses.
     func sweep(keeping owned: Set<UUID> = [], now: Date = Date()) async {
-        for take in takes() where !owned.contains(take.id) {
+        // Apply the age policy once to a snapshot. Only unfinished takes
+        // need a second metadata read to date the folder itself.
+        let candidates = takes().filter { !owned.contains($0.id) }
+        let dates = candidates.map { take in
             let finished = finishedAt(take)
-            let created = try? take.folder.resourceValues(forKeys: [.creationDateKey]).creationDate
-            guard !RecorderSupport.orphanTakeIDs([(take.id, finished, created)], now: now).isEmpty,
-                  let descriptor = try? lease(take) else { continue }
+            let created = finished == nil
+                ? try? take.folder.resourceValues(forKeys: [.creationDateKey]).creationDate
+                : nil
+            return (id: take.id, finishedAt: finished, createdAt: created)
+        }
+        let expired = Set(RecorderSupport.orphanTakeIDs(dates, now: now))
+        for (take, snapshot) in zip(candidates, dates) where expired.contains(take.id) {
+            guard let descriptor = try? lease(take) else { continue }
             defer { close(descriptor) }
-            guard finishedAt(take) == finished, await audioStatus(take) == .other,
-                  ownsFolder(take), finishedAt(take) == finished else { continue }
+            // A writer may have finished either before the lease or during inspection.
+            guard finishedAt(take) == snapshot.finishedAt, await audioStatus(take) == .other,
+                  ownsFolder(take), finishedAt(take) == snapshot.finishedAt else { continue }
             try? manager.removeItem(at: take.folder)
         }
     }

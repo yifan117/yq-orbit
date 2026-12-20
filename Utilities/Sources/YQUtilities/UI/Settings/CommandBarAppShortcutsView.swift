@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -158,18 +159,23 @@ struct CommandBarAppShortcutsView: View {
 
     private func visibleApps(shortcuts: [String: GlobalShortcut], aliases: [String: String],
                              pins: Set<String>) -> [CommandBarEntry] {
-        let query = CommandBarSearch.normalized(query)
-        // Several installed copies share one durable binding. Show that
-        // binding once, using the same last entry the service launches.
-        let entries = service.appEntries.reversed()
-        let unique = CommandBarSearch.firstOccurrences(of: entries.map(\.stableKey))
-        let candidates = Array(entries)
-        let visible = unique.map { candidates[$0] }.filter { entry in
-            let included = filter == .all
-                || (filter == .pinned && pins.contains(entry.stableKey))
-                || (filter == .shortcuts && shortcuts[entry.stableKey] != nil)
-            return included && (query.isEmpty || CommandBarSearch.normalized(
-                "\(entry.title) \(entry.keywords) \(aliases[entry.stableKey] ?? "")").contains(query))
+        let needle = CommandBarSearch.normalized(query)
+        // The last installed copy wins even when only an older copy matches.
+        var handled = Set<String>()
+        var visible: [CommandBarEntry] = []
+        for entry in service.appEntries.reversed() {
+            let key = entry.stableKey
+            guard handled.insert(key).inserted else { continue }
+            switch filter {
+            case .pinned where !pins.contains(key): continue
+            case .shortcuts where shortcuts[key] == nil: continue
+            default: break
+            }
+            if !needle.isEmpty {
+                let label = [entry.title, entry.keywords, aliases[key] ?? ""].joined(separator: " ")
+                guard CommandBarSearch.normalized(label).contains(needle) else { continue }
+            }
+            visible.append(entry)
         }
         let order = sortOrder.first ?? AppColumnOrder(column: .name)
         return CommandBarAppSort.sorted(visible, by: order.column, ascending: order.order == .forward,
@@ -178,32 +184,43 @@ struct CommandBarAppShortcutsView: View {
     }
 
     private func shortcutField(for entry: CommandBarEntry, shortcut: GlobalShortcut?) -> some View {
-        HStack(spacing: 4) {
-            ShortcutRecorderButton(
-                shortcut: shortcut ?? .commandBarDefault,
-                isEnabled: AppFeature.commandBar.isAvailable,
-                waitingTitle: l10n.s.shortcutPressKeys,
-                emptyTitle: shortcut == nil ? text.appShortcutRecord : nil,
-                clearAction: { report(service.setRowShortcut(nil, for: entry), for: entry) },
-                notCapturedAction: { report(l10n.s.shortcutNotCaptured, for: entry) },
-                recordingChanged: { if $0 { message = nil; pendingTakeOver = nil } },
-                invalidAction: { report(l10n.s.shortcutInvalid, for: entry) },
-                captureAction: { record($0, for: entry) })
-                .frame(width: 140)
+        func clear() {
+            let error = service.setRowShortcut(nil, for: entry)
+            report(error, for: entry)
+        }
+
+        func recordingChanged(_ listening: Bool) {
+            guard listening else { return }
+            message = nil
+            pendingTakeOver = nil
+        }
+
+        let recorder = ShortcutRecorderButton(
+            shortcut: shortcut ?? .commandBarDefault,
+            isEnabled: AppFeature.commandBar.isAvailable,
+            waitingTitle: l10n.s.shortcutPressKeys,
+            emptyTitle: shortcut == nil ? text.appShortcutRecord : nil,
+            clearAction: clear,
+            notCapturedAction: { report(l10n.s.shortcutNotCaptured, for: entry) },
+            recordingChanged: recordingChanged,
+            invalidAction: { report(l10n.s.shortcutInvalid, for: entry) },
+            captureAction: { record($0, for: entry) }
+        )
+        return HStack(spacing: 4) {
+            recorder.frame(width: 140)
                 .accessibilityLabel("\(entry.title): \(text.appShortcutLabel)")
             if service.refusedRowShortcutKeys.contains(entry.stableKey) {
+                let warning = l10n.s.shortcutUnavailable
                 Image(systemName: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
-                    .help(l10n.s.shortcutUnavailable)
-                    .accessibilityLabel(l10n.s.shortcutUnavailable)
+                    .help(warning)
+                    .accessibilityLabel(warning)
             }
             if shortcut != nil {
-                Button { report(service.setRowShortcut(nil, for: entry), for: entry) } label: {
-                    Image(systemName: "xmark.circle")
-                }
-                .buttonStyle(.borderless)
-                .help(text.actionShortcutRemove)
-                .accessibilityLabel("\(entry.title): \(text.actionShortcutRemove)")
+                Button(action: clear) { Image(systemName: "xmark.circle") }
+                    .buttonStyle(.borderless)
+                    .help(text.actionShortcutRemove)
+                    .accessibilityLabel("\(entry.title): \(text.actionShortcutRemove)")
             }
         }
     }

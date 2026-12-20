@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Isolate expiry, removal and duplicate handling for temporary links.
 
 import Foundation
 
@@ -62,6 +63,17 @@ struct ScreenshotShareResponse: Decodable {
 }
 
 enum ScreenshotSharingSupport {
+    /// The first record wins an expiry tie, including the locally stored
+    /// deletion token. Removed entries stay hidden across failed disk writes.
+    static func activeRecords(_ records: [ScreenshotShareRecord], removed: Set<String>,
+                              now: Date) -> [ScreenshotShareRecord] {
+        let live = records.lazy.filter { $0.expiresAt > now && !removed.contains($0.id) }
+        let unique = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { current, next in
+            current.expiresAt < next.expiresAt ? next : current
+        })
+        return unique.values.sorted { $0.expiresAt < $1.expiresAt }
+    }
+
     static func uploadShortcutEnabled(in defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: DefaultsKey.screenshotUploadShortcutEnabled)
             && defaults.bool(forKey: DefaultsKey.screenshotSharingEnabled)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: dispatch passive activities through the shared island surface.
 
 import SwiftUI
 
@@ -31,7 +32,8 @@ struct NotchMirrorView: View {
         let geometry = mirror.geometry
         let size = mirror.size
         if let activity = mirror.activity {
-            activityStrip(activity, geometry: geometry, size: size)
+            NotchActivitySurface(service: service, activity: activity, size: size, floating: geometry.floats,
+                                 geometry: geometry.floats ? geometry : mirror.strip, interactive: false)
                 .modifier(NotchMascotActivityVisit(
                     service: service,
                     track: service.mascotOn
@@ -42,31 +44,6 @@ struct NotchMirrorView: View {
             NotchCapsuleRestingView(service: service, size: size, displayGeometry: geometry)
         } else {
             NotchRestingStrip(service: service, displayGeometry: geometry)
-        }
-    }
-
-    @ViewBuilder private func activityStrip(_ activity: NotchCompactActivity, geometry: NotchGeometry,
-                                            size: CGSize) -> some View {
-        if geometry.floats {
-            switch activity {
-            case .timer: NotchCapsuleTimerStrip(service: service, size: size, displayGeometry: geometry)
-            case .watch: NotchCapsuleWatchStrip(service: service, size: size, displayGeometry: geometry)
-            case .downloads: NotchCapsuleDownloadStrip(service: service, size: size, displayGeometry: geometry)
-            case .agents: NotchCapsuleAgentStrip(service: service, size: size, displayGeometry: geometry)
-            case .calendar: NotchCapsuleCalendarStrip(service: service, size: size, displayGeometry: geometry)
-            case .music: NotchCapsuleMusicStrip(service: service, size: size, displayGeometry: geometry)
-            case .keepAwake: NotchCapsuleKeepAwakeStrip(service: service, size: size, displayGeometry: geometry)
-            }
-        } else {
-            switch activity {
-            case .timer: NotchTimerStrip(service: service, displayGeometry: mirror.strip)
-            case .watch: NotchWatchStrip(service: service, displayGeometry: mirror.strip)
-            case .downloads: NotchDownloadStrip(service: service, displayGeometry: mirror.strip)
-            case .agents: NotchAgentStrip(service: service, displayGeometry: mirror.strip)
-            case .calendar: NotchCalendarStrip(service: service, displayGeometry: mirror.strip)
-            case .music: NotchMusicStrip(service: service, displayGeometry: mirror.strip)
-            case .keepAwake: NotchKeepAwakeStrip(service: service, displayGeometry: mirror.strip)
-            }
         }
     }
 }

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Consolidated feature language selection.
 
 import Foundation
 
 /// Localized strings for the screenshot tool.
-struct ScreenshotFeatureStrings {
+struct ScreenshotFeatureStrings: OrbitLanguageCatalog {
     let pageTitle: String
     let hubDescription: String
     let captureButton: String
@@ -254,63 +255,45 @@ extension FeatureStrings {
     /// Measuring a break after "de" or "com" would underestimate the second line.
     static func captureTitleLines(_ title: String, tool: ScreenCaptureTool,
                                   language: AppLanguage) -> (Substring, Substring)? {
-        switch (tool, language) {
-        case (.screenshot, .es), (.screenshot, .ca), (.scrolling, .ptBR), (.color, .fr):
-            guard let space = title.firstIndex(of: " ") else { return nil }
-            return (title[..<space], title[title.index(after: space)...])
-        default: return nil
-        }
+        guard titleBreaks[language]?.contains(tool) == true else { return nil }
+        let lines = title.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+        guard lines.count == 2 else { return nil }
+        return (lines[0], lines[1])
     }
 
-    /// Short alternatives for the island's capture tools, where the header
-    /// already identifies the screen as the source.
+    private static let titleBreaks: [AppLanguage: Set<ScreenCaptureTool>] = [
+        .es: [.screenshot], .ca: [.screenshot], .ptBR: [.scrolling], .fr: [.color]
+    ]
+
+    private static let shortLabels: [AppLanguage: [ScreenCaptureTool: String]] = [
+        .nl: [.screenshot: "Scherm-\nafbeelding", .recording: "Scherm-\nopname"],
+        .de: [.screenshot: "Bildschirm-\nfoto", .recording: "Bildschirm-\naufnahme"],
+        .ja: [.screenshot: "画面撮影", .qr: "QRスキャン"],
+        .ptBR: [.color: "Conta-gotas", .scrolling: "Com rolagem"],
+        .es: [.color: "Elegir color", .scrolling: "Captura larga"],
+        .fr: [.color: "Pipette", .scrolling: "Défilement"],
+        .ca: [.scrolling: "Captura llarga"],
+        .it: [.scrolling: "Scorri"],
+        .ru: [.scrolling: "Прокрутка", .qr: "Сканер QR"],
+        .uk: [.scrolling: "Прокрутка"]
+    ]
+
     static func compactCaptureTitle(_ tool: ScreenCaptureTool, _ language: AppLanguage) -> String? {
-        switch (tool, language) {
-        case (.screenshot, .nl): return "Scherm-\nafbeelding"
-        case (.recording, .nl): return "Scherm-\nopname"
-        case (.screenshot, .de): return "Bildschirm-\nfoto"
-        case (.recording, .de): return "Bildschirm-\naufnahme"
-        case (.screenshot, .ja): return "画面撮影"
-        case (.recording, .fr), (.recording, .it):
+        if let label = shortLabels[language]?[tool] { return label }
+        switch tool {
+        case .recording where language == .fr || language == .it:
             return recorderExportFormat(language).video
-        case (.text, _): return screenshot(language).copyTextButton
-        case (.color, .ptBR): return "Conta-gotas"
-        case (.color, .es): return "Elegir color"
-        case (.color, .fr): return "Pipette"
-        case (.scrolling, .ptBR): return "Com rolagem"
-        case (.scrolling, .es): return "Captura larga"
-        case (.scrolling, .ca): return "Captura llarga"
-        case (.scrolling, .fr): return "Défilement"
-        case (.scrolling, .it): return "Scorri"
-        case (.scrolling, .ru), (.scrolling, .uk): return "Прокрутка"
-        case (.scrolling, _): return screenshot(language).scrollingCaptureButton
-        case (.qr, .ru): return "Сканер QR"
-        case (.qr, .ja): return "QRスキャン"
-        default: return nil
+        case .text:
+            return screenshot(language).copyTextButton
+        case .scrolling:
+            return screenshot(language).scrollingCaptureButton
+        default:
+            return nil
         }
     }
 
     static func screenshot(_ language: AppLanguage) -> ScreenshotFeatureStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        ScreenshotFeatureStrings.translation(for: language)
     }
 }
 

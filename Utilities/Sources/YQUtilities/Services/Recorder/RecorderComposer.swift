@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Separate source and canvas layers, share cursor placement and frame timing.
+// Modified by YQ Software Solutions on 2026-12-20: Finish requests after rendering a complete frame.
 
 import AVFoundation
 import AppKit
@@ -92,102 +94,85 @@ final class RecorderComposer {
     // MARK: - Rendering
 
     func render(_ source: CIImage, at seconds: Double) -> CIImage {
-        let index = frameIndex(for: seconds)
-        var content = source.cropped(to: CGRect(origin: .zero, size: plan.sourceSize))
-        content = blurred(content, at: seconds)
-
-        let pointerWasOnScreen = plan.pointerVisible.indices.contains(index)
-            ? plan.pointerVisible[index] : true
-        let opacity = plan.pointerOpacity.indices.contains(index) ? plan.pointerOpacity[index] : 1
-        if plan.showsPointer, pointerWasOnScreen, opacity > 0.01, index < plan.positions.count {
-            content = drawPointer(on: content, index: index)
-        }
-        content = zoomed(content, index: index)
-        content = fitted(content)
-
-        if let mask = plan.mask {
-            let background = plan.plate ?? CIImage(color: .black)
-                .cropped(to: CGRect(origin: .zero, size: plan.canvasSize))
-            content = content.applyingFilter("CIBlendWithMask", parameters: [
-                kCIInputBackgroundImageKey: background,
-                kCIInputMaskImageKey: mask,
-            ])
-        } else if let plate = plan.plate {
-            content = content.composited(over: plate)
-        }
-        content = drawImages(on: content, index: index)
-        content = drawTexts(on: content, index: index)
-        return content.cropped(to: CGRect(origin: .zero, size: plan.canvasSize))
+        let frame = Frame(seconds: seconds, plan: plan)
+        let extent = CGRect(origin: .zero, size: canvasSize)
+        let picture = source.cropped(to: CGRect(origin: .zero, size: plan.sourceSize))
+        let protected = blurred(picture, frame: frame)
+        let marked = drawPointer(on: protected, index: frame.index)
+        let card = fitted(zoomed(marked, index: frame.index))
+        let base = backdrop(behind: card, extent: extent)
+        return overlays(on: base, index: frame.index).cropped(to: extent)
     }
 
-    /// Pictures share the captions' place above the zoom, and go under them:
-    /// a mark of your own belongs behind what the recording is saying.
-    private func drawImages(on content: CIImage, index: Int) -> CIImage {
-        guard !plan.images.isEmpty else { return content }
-        var result = content
-        for (order, overlay) in plan.images.enumerated() {
-            guard plan.imageOpacity.indices.contains(order),
-                  plan.imageOpacity[order].indices.contains(index),
-                  plan.imageSprites.indices.contains(order),
-                  let sprite = plan.imageSprites[order] else { continue }
-            let opacity = plan.imageOpacity[order][index]
-            guard opacity > 0.01 else { continue }
-            let size = CGSize(width: sprite.width, height: sprite.height)
-            let origin = overlay.anchor.origin(of: size, in: plan.canvasSize)
-            result = faded(CIImage(cgImage: sprite), opacity: opacity)
-                .transformed(by: CGAffineTransform(translationX: origin.x, y: origin.y))
-                .composited(over: result)
+    /// Most layers sample the nearest frame. Privacy covers both adjacent
+    /// samples when a retimed frame lands between them, including across cuts.
+    private struct Frame {
+        let index: Int
+        let lower: Int
+        let upper: Int
+
+        init(seconds: Double, plan: Plan) {
+            let position = max(0, seconds) * Double(plan.frameRate)
+            let last = max(0, plan.positions.count - 1)
+            index = min(last, max(0, Int(position.rounded())))
+            lower = min(last, Int(position.rounded(.down)))
+            upper = min(last, Int(position.rounded(.up)))
         }
-        return result
+
+        func covered(by flags: [Bool]) -> Bool {
+            (flags.indices.contains(lower) && flags[lower])
+                || (flags.indices.contains(upper) && flags[upper])
+        }
     }
 
-    /// Text sits on top of everything, including the background and the zoom:
-    /// a caption that got magnified along with the picture would leave the
-    /// frame the moment the zoom moved.
-    private func drawTexts(on content: CIImage, index: Int) -> CIImage {
-        guard !plan.texts.isEmpty else { return content }
-        let scale = CGAffineTransform(scaleX: plan.canvasSize.width / plan.textCanvasSize.width,
-                                      y: plan.canvasSize.height / plan.textCanvasSize.height)
-        var result = content
-        for (order, overlay) in plan.texts.enumerated() {
-            guard plan.textOpacity.indices.contains(order),
-                  plan.textOpacity[order].indices.contains(index) else { continue }
-            let opacity = plan.textOpacity[order][index]
-            guard opacity > 0.01,
-                  let image = RecorderTextRenderer.image(for: overlay,
-                                                         canvasHeight: plan.textCanvasSize.height)
-            else { continue }
+    private func backdrop(behind card: CIImage, extent: CGRect) -> CIImage {
+        guard let mask = plan.mask else {
+            return plan.plate.map { card.composited(over: $0) } ?? card
+        }
+        let fill = plan.plate ?? CIImage(color: .black).cropped(to: extent)
+        return card.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputMaskImageKey: mask, kCIInputBackgroundImageKey: fill,
+        ])
+    }
+
+    /// Pictures and captions use the same placement rule but different
+    /// layout canvases for GIF. Keep captions above every picture.
+    private func overlays(on content: CIImage, index: Int) -> CIImage {
+        var stack = content
+        func place(_ sprite: @autoclosure () -> CGImage?, anchor: RecorderTextOverlay.Anchor,
+                   opacity: [Double], layout: CGSize, scale: CGAffineTransform? = nil) {
+            guard opacity.indices.contains(index), opacity[index] > 0.01,
+                  let image = sprite() else { return }
             let size = CGSize(width: image.width, height: image.height)
-            let origin = overlay.anchor.origin(of: size, in: plan.textCanvasSize)
-            result = faded(CIImage(cgImage: image), opacity: opacity)
+            let origin = anchor.origin(of: size, in: layout)
+            var layer = faded(CIImage(cgImage: image), opacity: opacity[index])
                 .transformed(by: CGAffineTransform(translationX: origin.x, y: origin.y))
-                .transformed(by: scale)
-                .composited(over: result)
+            if let scale { layer = layer.transformed(by: scale) }
+            stack = layer.composited(over: stack)
         }
-        return result
+        for (i, channel) in plan.imageOpacity.enumerated()
+        where plan.images.indices.contains(i) && plan.imageSprites.indices.contains(i) {
+            place(plan.imageSprites[i], anchor: plan.images[i].anchor, opacity: channel,
+                  layout: canvasSize)
+        }
+        guard !plan.texts.isEmpty else { return stack }
+        let layout = plan.textCanvasSize
+        let scale = CGAffineTransform(scaleX: canvasSize.width / layout.width,
+                                      y: canvasSize.height / layout.height)
+        for (caption, channel) in zip(plan.texts, plan.textOpacity) {
+            place(RecorderTextRenderer.image(for: caption, canvasHeight: layout.height),
+                  anchor: caption.anchor, opacity: channel, layout: layout, scale: scale)
+        }
+        return stack
     }
 
     /// Blurs go into the picture before anything else is drawn on it, so the
     /// zoom magnifies the blur along with what it hides and the pointer still
     /// travels over it. A mosaic under a blur, rather than either alone: blocks
     /// destroy the letters and the blur destroys the blocks.
-    private func blurred(_ content: CIImage, at seconds: Double) -> CIImage {
-        guard !plan.blurs.isEmpty else { return content }
-        // Retiming can hold a source frame between two plan samples. Rounding
-        // forward must not uncover that frame before its protected interval
-        // ends. Cover both neighboring samples, including either side of cuts.
-        // Exact plan times still use just their own sample.
-        let position = max(0, seconds) * Double(plan.frameRate)
-        let last = max(0, plan.positions.count - 1)
-        let lower = min(last, Int(position.rounded(.down)))
-        let upper = min(last, Int(position.rounded(.up)))
+    private func blurred(_ content: CIImage, frame: Frame) -> CIImage {
         var result = content
-        for (order, region) in plan.blurs.enumerated() {
-            guard plan.blurCovers.indices.contains(order),
-                  (lower...upper).contains(where: {
-                      plan.blurCovers[order].indices.contains($0)
-                          && plan.blurCovers[order][$0]
-                  }) else { continue }
+        for (region, channel) in zip(plan.blurs, plan.blurCovers) where frame.covered(by: channel) {
             let rect = region.pixelRect(in: plan.sourceSize)
             guard rect.width >= 1, rect.height >= 1 else { continue }
             let block = RecorderSupport.blurBlockSize(for: rect.size, strength: region.strength)
@@ -207,14 +192,6 @@ final class RecorderComposer {
         return result
     }
 
-    private func frameIndex(for seconds: Double) -> Int {
-        let raw = Int((max(0, seconds) * Double(plan.frameRate)).rounded())
-        return min(max(0, raw), max(0, plan.positions.count - 1))
-    }
-
-    /// The pointer is drawn into the content, not over the finished frame, so
-    /// the zoom carries it along with everything else it magnifies. The click
-    /// ring lives in the same space for the same reason.
     private func faded(_ image: CIImage, opacity: Double) -> CIImage {
         guard opacity < 0.999 else { return image }
         return image.applyingFilter("CIColorMatrix", parameters: [
@@ -223,59 +200,51 @@ final class RecorderComposer {
     }
 
     private func drawPointer(on content: CIImage, index: Int) -> CIImage {
+        guard plan.showsPointer, plan.positions.indices.contains(index) else { return content }
+        if plan.pointerVisible.indices.contains(index), !plan.pointerVisible[index] { return content }
+        let opacity = plan.pointerOpacity.indices.contains(index) ? plan.pointerOpacity[index] : 1
         let uv = plan.positions[index]
-        guard uv.x > -0.2, uv.x < 1.2, uv.y > -0.2, uv.y < 1.2 else { return content }
-        let press = plan.pressScale.indices.contains(index) ? plan.pressScale[index] : 1
-        // Core Image counts up from the bottom; the track counts down from the
-        // top, the way the screen does.
-        let x = uv.x * plan.sourceSize.width
-        let y = (1 - uv.y) * plan.sourceSize.height
-
-        var result = content
+        guard opacity > 0.01, uv.x > -0.2, uv.x < 1.2, uv.y > -0.2, uv.y < 1.2 else { return content }
+        let point = CGPoint(x: uv.x * plan.sourceSize.width, y: (1 - uv.y) * plan.sourceSize.height)
+        var base = content
         if plan.showsClickRing, plan.ring.indices.contains(index), plan.ring[index] >= 0 {
-            result = drawRing(progress: plan.ring[index],
-                              at: CGPoint(x: x, y: y),
-                              on: result)
+            base = drawRing(progress: plan.ring[index], at: point, on: content)
         }
 
-        let shapeIndex = plan.pointerShapeIndex.indices.contains(index)
-            ? plan.pointerShapeIndex[index] : 0
-        if let sprite = decodedShapes.indices.contains(shapeIndex)
-            ? decodedShapes[shapeIndex] : decodedShapes.first ?? nil,
-           let shape = plan.pointerShapes.indices.contains(shapeIndex)
-            ? plan.pointerShapes[shapeIndex] : plan.pointerShapes.first {
-            // The image carries its own point size and its own hot spot, so a
-            // text beam or a resize arrow lands exactly where the real one did.
-            // One bitmap pixel is one point on screen, so the whole
-            // conversion is the scale the plan already resolved.
-            let drawnWidth = shape.pointSize.width * plan.pointerScale * CGFloat(press)
-            let drawnHeight = shape.pointSize.height * plan.pointerScale * CGFloat(press)
-            guard drawnWidth > 0, drawnHeight > 0, sprite.width > 0 else { return result }
-            let factor = drawnWidth / CGFloat(sprite.width)
-            let hotX = shape.hotSpot.x * plan.pointerScale * CGFloat(press)
-            let hotY = shape.hotSpot.y * plan.pointerScale * CGFloat(press)
-            let opacity = plan.pointerOpacity.indices.contains(index)
-                ? plan.pointerOpacity[index] : 1
-            return faded(CIImage(cgImage: sprite)
-                .transformed(by: CGAffineTransform(scaleX: factor, y: factor)),
-                         opacity: opacity)
-                .transformed(by: CGAffineTransform(translationX: x - hotX,
-                                                   y: y - drawnHeight + hotY))
-                .composited(over: result)
-        }
+        let requested = plan.pointerShapeIndex.indices.contains(index) ? plan.pointerShapeIndex[index] : 0
+        let slot = decodedShapes.indices.contains(requested) ? requested : 0
+        let press = CGFloat(plan.pressScale.indices.contains(index) ? plan.pressScale[index] : 1)
+        func pixels(_ value: CGFloat) -> CGFloat { value * plan.pointerScale * press }
 
-        guard let sprite = fallbackArrow, sprite.width > 0 else { return result }
-        let drawn = RecorderCursorSprite.fallbackSize.width * plan.pointerScale * CGFloat(press)
-        let factor = drawn / CGFloat(sprite.width)
-        let height = CGFloat(sprite.height) * factor
-        let hot = CGPoint(x: RecorderCursorSprite.fallbackHotSpot.x * plan.pointerScale
-                            * CGFloat(press),
-                          y: RecorderCursorSprite.fallbackHotSpot.y * plan.pointerScale
-                            * CGFloat(press))
-        return CIImage(cgImage: sprite)
-            .transformed(by: CGAffineTransform(scaleX: factor, y: factor))
-            .transformed(by: CGAffineTransform(translationX: x - hot.x, y: y - height + hot.y))
-            .composited(over: result)
+        // A captured cursor supplies its own height. For the generated arrow
+        // use the actual raster aspect ratio and preserve its solid alpha.
+        let bitmap: CGImage
+        let hot: CGPoint
+        let factor: CGFloat
+        let height: CGFloat
+        let alpha: Double
+        if let arrow = fallbackArrow, arrow.width > 0 {
+            bitmap = arrow
+            hot = RecorderCursorSprite.fallbackHotSpot
+            factor = pixels(RecorderCursorSprite.fallbackSize.width) / CGFloat(arrow.width)
+            height = CGFloat(arrow.height) * factor
+            alpha = 1
+        } else {
+            guard decodedShapes.indices.contains(slot), let image = decodedShapes[slot],
+                  image.width > 0 else { return base }
+            let shape = plan.pointerShapes[slot]
+            bitmap = image
+            hot = shape.hotSpot
+            let width = pixels(shape.pointSize.width)
+            height = pixels(shape.pointSize.height)
+            guard width > 0, height > 0 else { return base }
+            factor = width / CGFloat(image.width)
+            alpha = opacity
+        }
+        let raster = CIImage(cgImage: bitmap).transformed(by: CGAffineTransform(scaleX: factor, y: factor))
+        let placement = CGAffineTransform(translationX: point.x - pixels(hot.x),
+                                          y: point.y - height + pixels(hot.y))
+        return faded(raster, opacity: alpha).transformed(by: placement).composited(over: base)
     }
 
     private func drawRing(progress: Double, at point: CGPoint, on content: CIImage) -> CIImage {
@@ -345,46 +314,44 @@ final class RecorderComposer {
                                  sourceSize: CGSize,
                                  outputSize: CGSize,
                                  playbackSpeed: Double = 1) async -> AVMutableVideoComposition? {
-        if let composer {
-            // Not AVFoundation's Core Image handler: with a moving pointer it
-            // compiled new GPU programs frame after frame and kept them for as
-            // long as the composition lived, which took a long export on an M1
-            // to gigabytes (#3578). The same frames drawn by a compositor of
-            // our own, through one context, reuse a handful.
-            let timeline = (try? await asset.load(.duration)) ?? duration
+        let timeline: CMTime
+        if composer == nil {
+            timeline = duration
+        } else {
+            timeline = (try? await asset.load(.duration)) ?? duration
             guard timeline.isValid, timeline > .zero else { return nil }
-            let naturalSize = (try? await track.load(.naturalSize)) ?? sourceSize
-            let preferredTransform = (try? await track.load(.preferredTransform)) ?? .identity
-            // Track transforms count down from the top; Core Image counts up
-            // from the bottom. Normalize the oriented pixels before the plan
-            // crops them or places privacy blurs in the displayed picture.
-            let flip = CGAffineTransform(scaleX: 1, y: -1)
-            var sourceTransform = flip.concatenating(preferredTransform).concatenating(flip)
-            let sourceBounds = CGRect(origin: .zero, size: naturalSize).applying(sourceTransform)
-            sourceTransform.tx -= sourceBounds.minX
-            sourceTransform.ty -= sourceBounds.minY
-            let composition = AVMutableVideoComposition()
-            composition.customVideoCompositorClass = RecorderVideoCompositor.self
-            composition.instructions = [RecorderCompositionInstruction(
-                timeRange: CMTimeRange(start: .zero, duration: timeline),
-                trackID: track.trackID,
-                sourceTransform: sourceTransform,
-                composer: composer,
-                timing: RecorderExportTiming(speed: playbackSpeed))]
-            composition.frameDuration = CMTime(value: 1,
-                                               timescale: CMTimeScale(max(1, frameRate)))
-            composition.renderSize = composer.canvasSize
-            composition.sourceTrackIDForFrameTiming = kCMPersistentTrackID_Invalid
-            return composition
         }
-        let naturalSize = (try? await track.load(.naturalSize)) ?? sourceSize
-        let preferredTransform = (try? await track.load(.preferredTransform)) ?? .identity
-        return plainComposition(track: track,
-                                naturalSize: naturalSize,
-                                preferredTransform: preferredTransform,
-                                outputSize: outputSize,
-                                frameRate: frameRate,
-                                duration: duration)
+        let size = (try? await track.load(.naturalSize)) ?? sourceSize
+        let orientation = (try? await track.load(.preferredTransform)) ?? .identity
+        guard let composer else {
+            return plainComposition(track: track, naturalSize: size, preferredTransform: orientation,
+                                    outputSize: outputSize, frameRate: frameRate, duration: timeline)
+        }
+
+        // Convert the track's top-left coordinates to Core Image coordinates
+        // and align the oriented image to the same origin as the privacy masks.
+        let flip = CGAffineTransform(scaleX: 1, y: -1)
+        var transform = flip.concatenating(orientation).concatenating(flip)
+        let bounds = CGRect(origin: .zero, size: size).applying(transform)
+        transform.tx -= bounds.minX
+        transform.ty -= bounds.minY
+
+        // Reuse the custom compositor context to bound GPU program growth (#3578).
+        let composition = fixedRateComposition(frameRate, size: composer.canvasSize)
+        composition.customVideoCompositorClass = RecorderVideoCompositor.self
+        composition.instructions = [RecorderCompositionInstruction(
+            timeRange: CMTimeRange(start: .zero, duration: timeline),
+            trackID: track.trackID, sourceTransform: transform, composer: composer,
+            timing: RecorderExportTiming(speed: playbackSpeed))]
+        return composition
+    }
+
+    private static func fixedRateComposition(_ rate: Int, size: CGSize) -> AVMutableVideoComposition {
+        let result = AVMutableVideoComposition()
+        result.frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(rate, 1)))
+        result.renderSize = size
+        result.sourceTrackIDForFrameTiming = kCMPersistentTrackID_Invalid
+        return result
     }
 
     static func plainComposition(track: AVAssetTrack,
@@ -393,11 +360,7 @@ final class RecorderComposer {
                                  outputSize: CGSize,
                                  frameRate: Int,
                                  duration: CMTime) -> AVMutableVideoComposition {
-        let composition = AVMutableVideoComposition()
-        composition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, frameRate)))
-        composition.renderSize = outputSize
-        composition.sourceTrackIDForFrameTiming = kCMPersistentTrackID_Invalid
-
+        let composition = fixedRateComposition(frameRate, size: outputSize)
         let instruction = AVMutableVideoCompositionInstruction()
         instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
         let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
@@ -461,36 +424,37 @@ private final class RecorderVideoCompositor: NSObject, AVVideoCompositing, @unch
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
 
     func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
-        guard let instruction = request.videoCompositionInstruction as? RecorderCompositionInstruction,
-              let output = request.renderContext.newPixelBuffer() else {
-            request.finish(with: NSError(domain: AVFoundationErrorDomain,
-                                         code: AVError.Code.unknown.rawValue))
-            return
-        }
-        // Audio can run a little past the last video frame. There the frame
-        // is drawn on nothing, as the Core Image handler drew it, rather than
-        // failing the whole export.
-        let source = request.sourceFrame(byTrackID: instruction.trackID)
-            .map { CIImage(cvPixelBuffer: $0).transformed(by: instruction.sourceTransform) }
-            ?? CIImage.empty()
-        // Plans are built on the edited, unscaled clock. Map back before
-        // looking up zooms, cursor shapes, captions and privacy blurs,
-        // including frames on either side of a cut.
-        let seconds = instruction.timing.sourceTime(
-            forOutputTime: CMTimeGetSeconds(request.compositionTime))
-        // Over black, as the Core Image handler drew it: a buffer from the
-        // pool still holds an earlier frame wherever this one draws nothing.
-        let frame = instruction.composer.render(source, at: seconds)
-            .composited(over: CIImage(color: .black)
-                .cropped(to: CGRect(origin: .zero, size: instruction.composer.canvasSize)))
-        // Handed on only once the GPU has drawn it.
         do {
-            try Self.context.startTask(toRender: frame, to: CIRenderDestination(pixelBuffer: output))
-                .waitUntilCompleted()
+            let output = try renderFrame(for: request)
+            request.finish(withComposedVideoFrame: output)
         } catch {
             request.finish(with: error)
-            return
         }
-        request.finish(withComposedVideoFrame: output)
+    }
+
+    private func renderFrame(for request: AVAsynchronousVideoCompositionRequest) throws -> CVPixelBuffer {
+        guard let plan = request.videoCompositionInstruction as? RecorderCompositionInstruction,
+              let buffer = request.renderContext.newPixelBuffer() else {
+            throw NSError(domain: AVFoundationErrorDomain, code: AVError.Code.unknown.rawValue)
+        }
+
+        // Audio may extend beyond the last video sample. Still render overlays.
+        let input: CIImage
+        if let sample = request.sourceFrame(byTrackID: plan.trackID) {
+            input = CIImage(cvPixelBuffer: sample).transformed(by: plan.sourceTransform)
+        } else {
+            input = .empty()
+        }
+        let outputTime = CMTimeGetSeconds(request.compositionTime)
+        let editTime = plan.timing.sourceTime(forOutputTime: outputTime)
+        let picture = plan.composer.render(input, at: editTime)
+
+        // Cover stale pixels in the pooled buffer and complete GPU work before delivery.
+        let bounds = CGRect(origin: .zero, size: plan.composer.canvasSize)
+        let frame = picture.composited(over: CIImage(color: .black).cropped(to: bounds))
+        let destination = CIRenderDestination(pixelBuffer: buffer)
+        let task = try Self.context.startTask(toRender: frame, to: destination)
+        try task.waitUntilCompleted()
+        return buffer
     }
 }

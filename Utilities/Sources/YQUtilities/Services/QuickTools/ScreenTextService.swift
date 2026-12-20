@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Unified generation-checked completion and ordered Vision attempts.
 
 import AppKit
 import Vision
@@ -75,26 +76,39 @@ final class ScreenTextService: ObservableObject {
         case qr(BarcodeDetector.Reading)
         case text(String)
         case empty
+
+        /// Both kinds of recognition must still own the request and the
+        /// clipboard when the main queue delivers their result.
+        func deliver(to service: ScreenTextService?, generation: Int, changeCount: Int, qrOnly: Bool) {
+            guard service?.recognitionGeneration == generation, AppFeature.screenOCR.isAvailable,
+                  NSPasteboard.general.changeCount == changeCount else { return }
+            switch self {
+            case .qr(let code) where qrOnly:
+                ScreenTextService.copyAndConfirm(code.payload, openURL: code.url)
+            case .qr(let code):
+                QRResultController.shared.show(reading: code)
+            case .text(let value):
+                ScreenTextService.copyRecognizedText(value)
+            case .empty:
+                let strings = L10n.shared.s
+                QuickToolHUD.show(icon: qrOnly ? "qrcode" : "text.viewfinder",
+                                  message: qrOnly ? strings.qrScanNone : strings.ocrNoText)
+            }
+        }
     }
 
     /// A QR-only pass. A code is copied and shown at the top of the screen.
     /// A single web address can also be opened from that card.
     private func recognizeQR(_ image: CGImage) {
         guard AppFeature.screenOCR.isAvailable else { return }
-        recognitionGeneration += 1
+        cancelSession()
         let generation = recognitionGeneration
-        let pasteboardChangeCount = NSPasteboard.general.changeCount
+        let count = NSPasteboard.general.changeCount
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let reading = BarcodeDetector.read(Self.recognitionImage(image))
+            let bounded = Self.recognitionImage(image)
+            let result = BarcodeDetector.read(bounded).map(Outcome.qr) ?? .empty
             DispatchQueue.main.async { [weak self] in
-                guard self?.recognitionGeneration == generation,
-                      AppFeature.screenOCR.isAvailable,
-                      NSPasteboard.general.changeCount == pasteboardChangeCount else { return }
-                if let reading {
-                    Self.copyAndConfirm(reading.payload, openURL: reading.url)
-                } else {
-                    QuickToolHUD.show(icon: "qrcode", message: L10n.shared.s.qrScanNone)
-                }
+                result.deliver(to: self, generation: generation, changeCount: count, qrOnly: true)
             }
         }
     }
@@ -112,21 +126,7 @@ final class ScreenTextService: ObservableObject {
                                                     removeLineBreaks: removeLineBreaks,
                                                     fallbackLanguages: fallbackLanguages)
             DispatchQueue.main.async { [weak self] in
-                // A later copy belongs to the user, even if this recognition
-                // is still the latest OCR request. Never replace it with a
-                // result from an earlier capture.
-                guard self?.recognitionGeneration == generation,
-                      AppFeature.screenOCR.isAvailable,
-                      NSPasteboard.general.changeCount == pasteboardChangeCount else { return }
-                let strings = L10n.shared.s
-                switch outcome {
-                case .qr(let reading):
-                    QRResultController.shared.show(reading: reading)
-                case .text(let text):
-                    Self.copyRecognizedText(text)
-                case .empty:
-                    QuickToolHUD.show(icon: "text.viewfinder", message: strings.ocrNoText)
-                }
+                outcome.deliver(to: self, generation: generation, changeCount: pasteboardChangeCount, qrOnly: false)
             }
         }
     }
@@ -136,19 +136,10 @@ final class ScreenTextService: ObservableObject {
     /// Past the bound the clipboard history's Copy text uses, either is
     /// scaled down here, off the main thread, before Vision reads it.
     private static func recognitionImage(_ image: CGImage) -> CGImage {
-        guard let size = ClipboardImageRecognition.scaledSize(width: image.width, height: image.height),
-              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil,
-                                      width: size.width,
-                                      height: size.height,
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: colorSpace,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return image }
-        context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
-        return context.makeImage() ?? image
+        guard let size = ClipboardImageRecognition.scaledSize(width: image.width, height: image.height) else {
+            return image
+        }
+        return QuickToolsSupport.scaledSRGB(image, width: size.width, height: size.height) ?? image
     }
 
     /// Decides what a captured region holds. A QR code wins over the text:
@@ -163,21 +154,18 @@ final class ScreenTextService: ObservableObject {
             return .qr(reading)
         }
 
-        var lines = recognizedLines(in: image,
-                                    level: .accurate,
-                                    automaticallyDetectLanguage: true,
-                                    preferredLanguages: fallbackLanguages)
-        if lines.isEmpty {
-            // The fast path uses a different recognition model. It is a
-            // separate second chance when the accurate model returns no text.
-            lines = recognizedLines(in: image,
-                                    level: .fast,
-                                    automaticallyDetectLanguage: false,
-                                    preferredLanguages: fallbackLanguages)
+        // Even a whitespace-only candidate ends the search. Try the fast
+        // model only if the accurate pass produced zero candidates.
+        let attempts: [(level: VNRequestTextRecognitionLevel, automatic: Bool)] = [(.accurate, true), (.fast, false)]
+        for attempt in attempts {
+            let lines = recognizedLines(in: image, level: attempt.level,
+                                        automaticallyDetectLanguage: attempt.automatic,
+                                        preferredLanguages: fallbackLanguages)
+            guard !lines.isEmpty else { continue }
+            let result = QuickToolsSupport.joinedRecognizedText(lines, removingLineBreaks: removeLineBreaks)
+            return result.isEmpty ? .empty : .text(result)
         }
-        let text = QuickToolsSupport.joinedRecognizedText(lines,
-                                                         removingLineBreaks: removeLineBreaks)
-        return text.isEmpty ? .empty : .text(text)
+        return .empty
     }
 
     private static func recognizedLines(
@@ -190,21 +178,21 @@ final class ScreenTextService: ObservableObject {
         request.recognitionLevel = level
         request.usesLanguageCorrection = true
         request.automaticallyDetectsLanguage = automaticallyDetectLanguage
-        if !preferredLanguages.isEmpty,
-           let supported = try? request.supportedRecognitionLanguages() {
-            let available = preferredLanguages.filter { supported.contains($0) }
-            if !available.isEmpty { request.recognitionLanguages = available }
+        if !preferredLanguages.isEmpty {
+            let supported = Set((try? request.supportedRecognitionLanguages()) ?? [])
+            let languages = preferredLanguages.filter(supported.contains)
+            if !languages.isEmpty { request.recognitionLanguages = languages }
         }
-
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        guard (try? handler.perform([request])) != nil else { return [] }
-
-        return (request.results ?? []).compactMap { observation -> QuickToolsSupport.RecognizedLine? in
-            guard let candidate = observation.topCandidates(1).first else { return nil }
-            return QuickToolsSupport.RecognizedLine(text: candidate.string,
-                                                    x: observation.boundingBox.minX,
-                                                    y: observation.boundingBox.midY)
+        do {
+            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        } catch { return [] }
+        var lines = [QuickToolsSupport.RecognizedLine]()
+        for match in request.results ?? [] {
+            guard let best = match.topCandidates(1).first else { continue }
+            let box = match.boundingBox
+            lines.append(.init(text: best.string, x: box.minX, y: box.midY))
         }
+        return lines
     }
 
     /// Only OCR text follows this preference. A QR code can have no URL

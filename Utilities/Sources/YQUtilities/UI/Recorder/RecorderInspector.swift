@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Unified inspector document bindings and backdrop slider reset handling.
 
 import SwiftUI
 
@@ -219,7 +220,7 @@ struct RecorderInspector: View {
                 ScreenshotBackdropPopover(model: model, showsAdjustments: false)
             }
 
-            Picker(strings.shapeLabel, selection: aspectBinding) {
+            Picker(strings.shapeLabel, selection: documentBinding(\.aspect)) {
                 Text(strings.shapeOriginal).tag(RecorderSupport.Aspect.original.rawValue)
                 Text(strings.shapeWide).tag(RecorderSupport.Aspect.wide.rawValue)
                 Text(strings.shapeSquare).tag(RecorderSupport.Aspect.square.rawValue)
@@ -229,18 +230,9 @@ struct RecorderInspector: View {
 
             if model.showsBackdrop {
                 VStack(spacing: 7) {
-                    backgroundSlider(title: screenshotStrings.backdropPaddingLabel,
-                                     value: model.backdropStyle.padding,
-                                     onChange: { updateBackdrop(\.padding, to: $0) },
-                                     onReset: { updateBackdrop(\.padding, to: 0.5) })
-                    backgroundSlider(title: screenshotStrings.backdropCornersLabel,
-                                     value: model.backdropStyle.cornerRadius,
-                                     onChange: { updateBackdrop(\.cornerRadius, to: $0) },
-                                     onReset: { updateBackdrop(\.cornerRadius, to: 0) })
-                    backgroundSlider(title: screenshotStrings.backdropBlurLabel,
-                                     value: model.backdropStyle.blur,
-                                     onChange: { updateBackdrop(\.blur, to: $0) },
-                                     onReset: { updateBackdrop(\.blur, to: 0) })
+                    backgroundSlider(screenshotStrings.backdropPaddingLabel, field: \.padding, reset: 0.5)
+                    backgroundSlider(screenshotStrings.backdropCornersLabel, field: \.cornerRadius, reset: 0)
+                    backgroundSlider(screenshotStrings.backdropBlurLabel, field: \.blur, reset: 0)
                 }
                 .padding(9)
                 .background(Color.white.opacity(0.04),
@@ -249,35 +241,43 @@ struct RecorderInspector: View {
         }
     }
 
-    private func updateBackdrop(
-        _ keyPath: WritableKeyPath<ScreenshotSupport.BackdropStyle, Double>,
-        to value: Double
-    ) {
-        var style = model.backdropStyle
-        style[keyPath: keyPath] = value
-        model.backdropStyle = style
-    }
-
-    private func backgroundSlider(title: String,
-                                  value: Double,
-                                  onChange: @escaping (Double) -> Void,
-                                  onReset: @escaping () -> Void) -> some View {
-        HStack(spacing: 8) {
+    private func backgroundSlider(_ title: String,
+                                  field: WritableKeyPath<ScreenshotSupport.BackdropStyle, Double>,
+                                  reset: Double) -> some View {
+        let value = model.backdropStyle[keyPath: field]
+        let binding = Binding(get: { value }, set: { model.backdropStyle[keyPath: field] = $0 })
+        return HStack(spacing: 8) {
             Text(title)
                 .font(.system(size: 10.5))
                 .foregroundStyle(Color(white: 0.72))
                 .lineLimit(1)
                 .minimumScaleFactor(0.82)
                 .frame(width: 50, alignment: .leading)
-            Slider(value: Binding(get: { value }, set: onChange), in: 0...1)
+            Slider(value: binding, in: 0...1)
                 .controlSize(.mini)
-                .onTapGesture(count: 2) { onReset() }
+                .onTapGesture(count: 2) { binding.wrappedValue = reset }
             Text(String(format: "%.0f%%", locale: MetricFormat.locale, value * 100))
                 .font(.system(size: 10.5, weight: .medium))
                 .monospacedDigit()
                 .foregroundStyle(Color(white: 0.86))
                 .frame(width: 34, alignment: .trailing)
         }
+    }
+
+    private func backToOptions(_ deselect: @escaping () -> Void) -> some View {
+        Button(action: deselect) {
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                Text(strings.backToOptions)
+                    .font(.system(size: 11, weight: .medium))
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(UtilityStyle.accent)
+        .keyboardShortcut(.escape, modifiers: [])
     }
 
     // MARK: - One zoom
@@ -288,32 +288,15 @@ struct RecorderInspector: View {
         VStack(alignment: .leading, spacing: 10) {
             // The way back has to be a labelled thing, not a bare glyph:
             // otherwise selecting a zoom feels like a door that locks.
-            Button {
-                model.selectZoom(nil)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    Text(strings.backToOptions)
-                        .font(.system(size: 11, weight: .medium))
-                    Spacer()
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(UtilityStyle.accent)
-            .keyboardShortcut(.escape, modifiers: [])
+            backToOptions { model.selectZoom(nil) }
             sectionTitle(strings.thisZoomLabel)
             valueSlider(title: strings.zoomAmountLabel,
                         value: segment.amount,
                         range: RecorderSupport.zoomAmountRange,
                         format: "%.1f×",
                         onChange: { model.setSelectedZoomAmount($0) },
-                        onCommit: { model.commitZoomEdit() },
-                        onReset: {
-                            model.setSelectedZoomAmount(1.8)
-                            model.commitZoomEdit()
-                        })
+                        reset: 1.8,
+                        onCommit: { model.commitZoomEdit() })
             VStack(alignment: .leading, spacing: 5) {
                 Text(strings.zoomWhereLabel)
                     .font(.system(size: 11))
@@ -350,21 +333,7 @@ struct RecorderInspector: View {
 
     private func selectedTextSection(_ overlay: RecorderTextOverlay) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button {
-                model.selectLaneItem(.text, id: nil)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    Text(strings.backToOptions)
-                        .font(.system(size: 11, weight: .medium))
-                    Spacer()
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(UtilityStyle.accent)
-            .keyboardShortcut(.escape, modifiers: [])
+            backToOptions { model.selectLaneItem(.text, id: nil) }
             sectionTitle(strings.thisTextLabel)
 
             TextField(strings.textPlaceholder, text: Binding(
@@ -386,11 +355,8 @@ struct RecorderInspector: View {
                         format: "%.0f%%",
                         scale: 100,
                         onChange: { value in model.updateSelectedText { $0.size = value } },
-                        onCommit: { model.commitZoomEdit() },
-                        onReset: {
-                            model.updateSelectedText { $0.size = 0.06 }
-                            model.commitZoomEdit()
-                        })
+                        reset: 0.06,
+                        onCommit: { model.commitZoomEdit() })
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(strings.textPositionLabel)
@@ -439,21 +405,7 @@ struct RecorderInspector: View {
     /// here is how big it is, how solid it is and where it sits.
     private func selectedImageSection(_ overlay: RecorderImageOverlay) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button {
-                model.selectLaneItem(.image, id: nil)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    Text(strings.backToOptions)
-                        .font(.system(size: 11, weight: .medium))
-                    Spacer()
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(UtilityStyle.accent)
-            .keyboardShortcut(.escape, modifiers: [])
+            backToOptions { model.selectLaneItem(.image, id: nil) }
             sectionTitle(strings.thisImageLabel)
 
             Text(URL(fileURLWithPath: overlay.path).lastPathComponent)
@@ -468,11 +420,8 @@ struct RecorderInspector: View {
                         format: "%.0f%%",
                         scale: 100,
                         onChange: { value in model.updateSelectedImage { $0.size = value } },
-                        onCommit: { model.commitZoomEdit() },
-                        onReset: {
-                            model.updateSelectedImage { $0.size = RecorderImageOverlay.defaultSize }
-                            model.commitZoomEdit()
-                        })
+                        reset: RecorderImageOverlay.defaultSize,
+                        onCommit: { model.commitZoomEdit() })
 
             valueSlider(title: strings.imageOpacityLabel,
                         value: overlay.opacity,
@@ -480,11 +429,8 @@ struct RecorderInspector: View {
                         format: "%.0f%%",
                         scale: 100,
                         onChange: { value in model.updateSelectedImage { $0.opacity = value } },
-                        onCommit: { model.commitZoomEdit() },
-                        onReset: {
-                            model.updateSelectedImage { $0.opacity = 1 }
-                            model.commitZoomEdit()
-                        })
+                        reset: 1,
+                        onCommit: { model.commitZoomEdit() })
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(strings.imagePositionLabel)
@@ -508,21 +454,7 @@ struct RecorderInspector: View {
     /// typed here: a blur that misses by a few pixels is not a blur.
     private var selectedBlurSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button {
-                model.selectLaneItem(.blur, id: nil)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    Text(strings.backToOptions)
-                        .font(.system(size: 11, weight: .medium))
-                    Spacer()
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(UtilityStyle.accent)
-            .keyboardShortcut(.escape, modifiers: [])
+            backToOptions { model.selectLaneItem(.blur, id: nil) }
             sectionTitle(strings.thisBlurLabel)
 
             Button {
@@ -547,11 +479,8 @@ struct RecorderInspector: View {
                             format: "%.0f",
                             step: 1,
                             onChange: { model.setSelectedBlurStrength(Int($0.rounded())) },
-                            onCommit: { model.commitZoomEdit() },
-                            onReset: {
-                                model.setSelectedBlurStrength(ScreenshotSupport.BlurStrength.defaultLevel)
-                                model.commitZoomEdit()
-                            })
+                            reset: Double(ScreenshotSupport.BlurStrength.defaultLevel),
+                            onCommit: { model.commitZoomEdit() })
             }
 
             Button(strings.removeZoom) { model.removeSelectedBlur() }
@@ -601,9 +530,13 @@ struct RecorderInspector: View {
                              scale: Double = 1,
                              step: Double? = nil,
                              onChange: @escaping (Double) -> Void,
-                             onCommit: @escaping () -> Void = {},
-                             onReset: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+                             reset: Double,
+                             onCommit: @escaping () -> Void = {}) -> some View {
+        let binding = Binding(get: { value }, set: onChange)
+        let finish: (Bool) -> Void = { editing in
+            if !editing { onCommit() }
+        }
+        return VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(title)
                     .font(.system(size: 11))
@@ -616,18 +549,16 @@ struct RecorderInspector: View {
             }
             Group {
                 if let step {
-                    Slider(value: Binding(get: { value }, set: onChange),
-                           in: range,
-                           step: step,
-                           onEditingChanged: { editing in if !editing { onCommit() } })
+                    Slider(value: binding, in: range, step: step, onEditingChanged: finish)
                 } else {
-                    Slider(value: Binding(get: { value }, set: onChange),
-                           in: range,
-                           onEditingChanged: { editing in if !editing { onCommit() } })
+                    Slider(value: binding, in: range, onEditingChanged: finish)
                 }
             }
             .controlSize(.small)
-            .onTapGesture(count: 2) { onReset() }
+            .onTapGesture(count: 2) {
+                onChange(reset)
+                onCommit()
+            }
         }
     }
 
@@ -636,11 +567,11 @@ struct RecorderInspector: View {
     private var pointerSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             sectionTitle(strings.pointerSectionLabel)
-            Toggle(strings.pointerShowToggle, isOn: boolBinding(\.showsPointer))
+            Toggle(strings.pointerShowToggle, isOn: documentBinding(\.showsPointer))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
             if model.document.showsPointer {
-                Picker(strings.pointerSmoothingLabel, selection: smoothingBinding) {
+                Picker(strings.pointerSmoothingLabel, selection: documentBinding(\.pointerSmoothing)) {
                     Text(strings.pointerSmoothingOff)
                         .tag(RecorderMotion.Smoothing.off.rawValue)
                     Text(strings.pointerSmoothingLight)
@@ -655,9 +586,9 @@ struct RecorderInspector: View {
                             value: model.document.pointerSize,
                             range: RecorderSupport.pointerSizeRange,
                             format: "%.2f×",
-                            onChange: { doubleBinding(\.pointerSize).wrappedValue = $0 },
-                            onReset: { doubleBinding(\.pointerSize).wrappedValue = 1 })
-                Toggle(strings.clickRingToggle, isOn: boolBinding(\.showsClickRing))
+                            onChange: { documentBinding(\.pointerSize).wrappedValue = $0 },
+                            reset: 1)
+                Toggle(strings.clickRingToggle, isOn: documentBinding(\.showsClickRing))
                     .toggleStyle(.switch)
                     .controlSize(.mini)
             }
@@ -696,8 +627,8 @@ struct RecorderInspector: View {
                                     value: model.document.zoomAmount,
                                     range: RecorderSupport.zoomAmountRange,
                                     format: "%.1f×",
-                                    onChange: { doubleBinding(\.zoomAmount).wrappedValue = $0 },
-                                    onReset: { doubleBinding(\.zoomAmount).wrappedValue = 1.8 })
+                                    onChange: { documentBinding(\.zoomAmount).wrappedValue = $0 },
+                                    reset: 1.8)
                         if model.hasPointerTrack {
                             Button(strings.regenerateZooms) { model.regenerateZooms() }
                                 .buttonStyle(.borderless)
@@ -764,42 +695,8 @@ struct RecorderInspector: View {
             .kerning(0.4)
     }
 
-    private func boolBinding(_ path: WritableKeyPath<RecorderEditDocument, Bool>) -> Binding<Bool> {
-        Binding(get: { model.document[keyPath: path] },
-                set: { newValue in
-                    var next = model.document
-                    next[keyPath: path] = newValue
-                    model.document = next
-                })
+    private func documentBinding<Value>(_ field: WritableKeyPath<RecorderEditDocument, Value>) -> Binding<Value> {
+        Binding(get: { model.document[keyPath: field] },
+                set: { model.document[keyPath: field] = $0 })
     }
-
-    private func doubleBinding(
-        _ path: WritableKeyPath<RecorderEditDocument, Double>
-    ) -> Binding<Double> {
-        Binding(get: { model.document[keyPath: path] },
-                set: { newValue in
-                    var next = model.document
-                    next[keyPath: path] = newValue
-                    model.document = next
-                })
-    }
-
-    private var smoothingBinding: Binding<String> {
-        Binding(get: { model.document.pointerSmoothing },
-                set: { newValue in
-                    var next = model.document
-                    next.pointerSmoothing = newValue
-                    model.document = next
-                })
-    }
-
-    private var aspectBinding: Binding<String> {
-        Binding(get: { model.document.aspect },
-                set: { newValue in
-                    var next = model.document
-                    next.aspect = newValue
-                    model.document = next
-                })
-    }
-
 }

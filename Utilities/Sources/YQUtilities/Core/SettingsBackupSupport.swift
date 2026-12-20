@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Share portable backup transformations and validate related settings together.
 
 import Foundation
 
@@ -27,17 +28,20 @@ enum SettingsBackupSupport {
     /// nil when neither flag is given. A flag followed by another option or by
     /// nothing has no file to work on.
     static func command(in arguments: [String]) -> Command? {
-        let flags = arguments.filter { $0 == exportFlag || $0 == importFlag }
-        guard !flags.isEmpty else { return nil }
-        guard flags.count == 1 else { return .conflictingFlags }
-        for (flag, command) in [(exportFlag, Command.export), (importFlag, Command.import)] {
-            guard let index = arguments.firstIndex(of: flag) else { continue }
-            guard let path = arguments.dropFirst(index + 1).first, !path.hasPrefix("-") else {
-                return .missingFile(flag: flag)
+        var request: Command?
+        for index in arguments.indices {
+            let flag = arguments[index]
+            guard flag == importFlag || flag == exportFlag else { continue }
+            guard request == nil else { return .conflictingFlags }
+            let next = index + 1
+            if next == arguments.endIndex || arguments[next].hasPrefix("-") {
+                request = .missingFile(flag: flag)
+            } else {
+                let path = arguments[next]
+                request = flag == importFlag ? .import(path: path) : .export(path: path)
             }
-            return command(path)
         }
-        return nil
+        return request
     }
 
     /// Keys the backup carries: every registered preference, the availability
@@ -58,9 +62,9 @@ enum SettingsBackupSupport {
     }
 
     static func keysToClear(whenImporting settings: [String: Any]) -> Set<String> {
-        let keys = exportKeys()
-        guard omitsDynamicIslandSettings(settings) else { return keys }
-        return keys.subtracting(dynamicIslandKeys(in: keys))
+        let all = exportKeys()
+        let island = dynamicIslandKeys(in: all)
+        return island.isDisjoint(with: settings.keys) ? all.subtracting(island) : all
     }
 
     private static func dynamicIslandKeys(in keys: Set<String>) -> Set<String> {
@@ -257,23 +261,25 @@ enum SettingsBackupSupport {
     }
 
     static func portableSettings(_ settings: [String: Any]) -> [String: Any] {
-        let media = portableMediaSettings(portableNotchDisplay(settings))
-        let exceptions = portableWindowLayoutIgnoredApps(portableMouseExceptions(media))
-        return exportedAppVolumes(portableDockPreviewRules(portableThumbnailPauseLists(exceptions)))
+        let exceptions = portablePreferences(settings)
+        return exportedAppVolumes(portableThumbnailPauseLists(exceptions))
+    }
+
+    private static func portablePreferences(_ source: [String: Any]) -> [String: Any] {
+        let media = portableMediaSettings(portableNotchDisplay(source))
+        let keys = Set(MouseExceptionScope.allCases.map(\.defaultsKey)).union([DefaultsKey.windowLayoutIgnoredApps])
+        return removingPaths(from: portableDockPreviewRules(media), keys: keys)
     }
 
     /// Validates an incoming file and returns only the keys this build knows
     /// and exports — unknown, renamed or never-exported keys are dropped, so
     /// a tampered or future file can never write outside the allowed set.
     static func sanitizedSettings(from payload: [String: Any]) -> [String: Any]? {
-        guard let version = formatVersion(from: payload),
-              version >= 1, version <= formatVersion,
-              let settings = payload[settingsKey] as? [String: Any]
-        else { return nil }
+        guard let version = formatVersion(from: payload), (1...formatVersion).contains(version),
+              let content = payload[settingsKey] as? [String: Any] else { return nil }
         let allowed = exportKeys()
-        let filtered = settings.filter { allowed.contains($0.key) && valueLooksRight($0.key, $0.value) }
-        let exceptions = portableWindowLayoutIgnoredApps(portableMouseExceptions(portableMediaSettings(filtered)))
-        return portableNotchDisplay(portableDockPreviewRules(portableThumbnailPauseLists(exceptions)))
+        let accepted = content.filter { allowed.contains($0.key) && valueLooksRight($0.key, $0.value) }
+        return portableThumbnailPauseLists(portablePreferences(accepted))
     }
 
     private static func portableDockPreviewRules(_ source: [String: Any]) -> [String: Any] {
@@ -292,23 +298,32 @@ enum SettingsBackupSupport {
     /// An explicit position in an older or hand-written file used a linear
     /// boost. Unmarked values are gains, including exports above 2x.
     static func importedAppVolumePositions(_ settings: [String: Any]) -> [String: Double]? {
-        guard let levels = settings[DefaultsKey.appVolumes] as? [String: Any],
-              settings[DefaultsKey.appVolumesArePositions].map(isBoolean) ?? true else { return nil }
-        let positions = settings[DefaultsKey.appVolumesArePositions] as? Bool == true
-        return Defaults.appVolumePositions(levels, from: positions ? .linearBoostPosition : .gain)
+        guard let format = backupVolumeFormat(settings),
+              let levels = settings[DefaultsKey.appVolumes] as? [String: Any] else { return nil }
+        return Defaults.appVolumePositions(levels, from: format)
+    }
+
+    private static func backupVolumeFormat(_ settings: [String: Any]) -> Defaults.AppVolumeFormat? {
+        guard let unit = settings[DefaultsKey.appVolumesArePositions] else { return .gain }
+        guard isBoolean(unit) else { return nil }
+        return unit as? Bool == true ? .linearBoostPosition : .gain
     }
 
     /// Official backups carry gains, without either installation marker.
     /// Also validate here so a damaged preference cannot overflow on export.
     private static func exportedAppVolumes(_ settings: [String: Any]) -> [String: Any] {
-        var result = settings
-        let positions = result.removeValue(forKey: DefaultsKey.appVolumesArePositions) as? Bool == true
-        guard let levels = result.removeValue(forKey: DefaultsKey.appVolumes) as? [String: Any] else { return result }
-        result[DefaultsKey.appVolumes] = levels.compactMapValues { value -> Double? in
-            guard let level = Defaults.validAppLevel(value, maximum: 2) else { return nil }
-            return positions ? Double(MixerRoutingSupport.gain(forVolume: level)) : level
+        let volumeKey = DefaultsKey.appVolumes
+        let marker = DefaultsKey.appVolumesArePositions
+        var portable = settings
+        portable[marker] = nil
+        let levels = settings[volumeKey] as? [String: Any]
+        let valid = levels?.compactMapValues { Defaults.validAppLevel($0, maximum: 2) }
+        if settings[marker] as? Bool == true {
+            portable[volumeKey] = valid?.mapValues { Double(MixerRoutingSupport.gain(forVolume: $0)) }
+        } else {
+            portable[volumeKey] = valid
         }
-        return result
+        return portable
     }
 
     /// A display mode this version does not offer, such as one kept by an
@@ -350,55 +365,59 @@ enum SettingsBackupSupport {
     /// Object key order can change even when the user has changed no setting.
     static func matchesPortableValue(_ value: Any, local: Any?, key: String) -> Bool {
         if value as? NSObject == local as? NSObject { return true }
-        let incoming: Data
-        let current: Data
-        switch key {
-        case DefaultsKey.screenshotWatermarkStyle, DefaultsKey.screenshotWatermarkPresets,
-             DefaultsKey.mediaImageProfiles:
-            guard let lhs = value as? String, let rhs = local as? String else { return false }
-            incoming = Data(lhs.utf8)
-            current = Data(rhs.utf8)
-        case DefaultsKey.recorderEditorPresets:
-            guard let lhs = value as? Data, let rhs = local as? Data else { return false }
-            incoming = lhs
-            current = rhs
-        default: return false
+        func object(_ raw: Any?) -> NSObject? {
+            let bytes: Data
+            switch key {
+            case DefaultsKey.screenshotWatermarkStyle, DefaultsKey.screenshotWatermarkPresets,
+                 DefaultsKey.mediaImageProfiles:
+                guard let text = raw as? String else { return nil }
+                bytes = Data(text.utf8)
+            case DefaultsKey.recorderEditorPresets:
+                guard let data = raw as? Data else { return nil }
+                bytes = data
+            default: return nil
+            }
+            return try? JSONSerialization.jsonObject(with: bytes) as? NSObject
         }
-        guard let lhs = try? JSONSerialization.jsonObject(with: incoming) as? NSObject,
-              let rhs = try? JSONSerialization.jsonObject(with: current) as? NSObject else { return false }
-        return lhs == rhs
+        guard let expected = object(value), let actual = object(local) else { return false }
+        return expected == actual
     }
 
     /// These keys have no registered type for the ordinary backup validator
     /// to inspect. A damaged declaration must leave the local choice intact.
     static func configOverrides(from settings: [String: Any]) -> [String: Any] {
-        let availability = AppFeature.availabilityDefaults
-        var values = settings.filter { key, value in
-            if availability[key] != nil { return isBoolean(value) }
-            switch key {
-            case DefaultsKey.autoQuitEnabled, DefaultsKey.shelfEnabled, DefaultsKey.finderCutPasteEnabled,
-                 DefaultsKey.hasOnboarded:
-                return isBoolean(value)
-            case DefaultsKey.onboardingStep:
-                return isInteger(value)
-            case DefaultsKey.textSnippets:
-                guard let data = value as? Data else { return false }
-                return (try? JSONDecoder().decode([TextSnippet].self, from: data)) != nil
-            case DefaultsKey.recorderEditorPresets:
-                guard let data = value as? Data else { return false }
-                return data.isEmpty || (try? JSONDecoder().decode([RecorderEditPreset].self, from: data)) != nil
-            case DefaultsKey.appVolumes:
-                guard let levels = value as? [String: Any] else { return false }
-                let validUnit = settings[DefaultsKey.appVolumesArePositions].map(isBoolean) ?? true
-                let positions = settings[DefaultsKey.appVolumesArePositions] as? Bool == true
-                let maximum = positions ? 2 : Double(MixerRoutingSupport.maximumGain)
-                return validUnit && levels.values.allSatisfy { Defaults.validAppLevel($0, maximum: maximum) != nil }
-            default: return true
+        var switches = Set(AppFeature.availabilityDefaults.keys)
+        switches.formUnion([DefaultsKey.autoQuitEnabled, DefaultsKey.shelfEnabled,
+                            DefaultsKey.finderCutPasteEnabled, DefaultsKey.hasOnboarded])
+        var values = settings
+        for (key, value) in settings where switches.contains(key) && !isBoolean(value) {
+            values[key] = nil
+        }
+        if let step = settings[DefaultsKey.onboardingStep], !isInteger(step) {
+            values[DefaultsKey.onboardingStep] = nil
+        }
+        func checkArray<T: Decodable>(_ key: String, of type: T.Type, allowingEmptyData: Bool = false) {
+            guard let raw = settings[key] else { return }
+            if let data = raw as? Data {
+                if allowingEmptyData && data.isEmpty { return }
+                if (try? JSONDecoder().decode([T].self, from: data)) != nil { return }
             }
+            values[key] = nil
         }
-        if values[DefaultsKey.appVolumes] == nil {
-            values.removeValue(forKey: DefaultsKey.appVolumesArePositions)
+        checkArray(DefaultsKey.textSnippets, of: TextSnippet.self)
+        checkArray(DefaultsKey.recorderEditorPresets, of: RecorderEditPreset.self, allowingEmptyData: true)
+
+        // Treat the levels and the unit as one override. Reject the whole group on partial conversion.
+        if let levels = settings[DefaultsKey.appVolumes] as? [String: Any],
+           let format = backupVolumeFormat(settings) {
+            let ceiling = format == .gain ? Double(MixerRoutingSupport.maximumGain) : 2
+            if levels.values.contains(where: { Defaults.validAppLevel($0, maximum: ceiling) == nil }) {
+                values[DefaultsKey.appVolumes] = nil
+            }
+        } else {
+            values[DefaultsKey.appVolumes] = nil
         }
+        if values[DefaultsKey.appVolumes] == nil { values[DefaultsKey.appVolumesArePositions] = nil }
         // These retired switches name choices in the current pickers. Resolve
         // them in the file so they cannot retrigger a Mac migration next time.
         if values.removeValue(forKey: DefaultsKey.switcherShowWindowlessFinder) as? Bool == false,
@@ -432,21 +451,16 @@ enum SettingsBackupSupport {
     }
 
     static func formatVersion(from payload: [String: Any]) -> Int? {
-        if let intValue = payload[formatVersionKey] as? Int {
-            return intValue
+        switch payload[formatVersionKey] {
+        case let version as Int: return version
+        case let number as NSNumber: return number.intValue
+        case let text as String: return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: return nil
         }
-        if let number = payload[formatVersionKey] as? NSNumber {
-            return number.intValue
-        }
-        if let string = payload[formatVersionKey] as? String,
-           let intValue = Int(string.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            return intValue
-        }
-        return nil
     }
 
     /// The half of an exception list a backup file never carries, because
-    /// `portableMouseExceptions` filters it out on the way out.
+    /// `removingPaths` filters it out on the way out.
     static func pathIdentities(in list: [String]) -> [String] {
         list.filter(MouseAppExceptionSupport.isExecutablePathIdentity)
     }
@@ -463,7 +477,8 @@ enum SettingsBackupSupport {
     /// written before these keys existed, and not only on one that carries an
     /// empty array. (Reasoning from @PathGao's review.)
     static func restoredExceptionList(restored: [String], carried: [String]) -> [String] {
-        restored + carried.filter { !restored.contains($0) }
+        let supplied = Set(restored)
+        return restored + carried.filter { !supplied.contains($0) }
     }
 
     /// A mouse exception list holds two kinds of identity at once: a bundle
@@ -483,28 +498,14 @@ enum SettingsBackupSupport {
     /// Driven from `MouseExceptionScope.allCases` rather than a list of keys
     /// spelled here, so a scope that renames its key, or two scopes that come
     /// to share one, are covered without this file being edited.
-    private static func portableMouseExceptions(_ source: [String: Any]) -> [String: Any] {
-        var settings = source
-        for key in Set(MouseExceptionScope.allCases.map(\.defaultsKey)) {
-            guard let stored = settings[key] as? [String] else { continue }
-            let portable = stored.filter { !MouseAppExceptionSupport.isExecutablePathIdentity($0) }
-            guard portable.count != stored.count else { continue }
-            // An emptied list still means "no exceptions", so the key stays
-            // rather than falling back to whatever a missing key would do.
-            settings[key] = portable
+    private static func removingPaths(from source: [String: Any], keys: Set<String>) -> [String: Any] {
+        var portable = source
+        for key in keys {
+            guard var ids = source[key] as? [String] else { continue }
+            ids.removeAll(where: MouseAppExceptionSupport.isExecutablePathIdentity)
+            portable[key] = ids // An explicit empty selection must survive.
         }
-        return settings
-    }
-
-    private static func portableWindowLayoutIgnoredApps(_ source: [String: Any]) -> [String: Any] {
-        var settings = source
-        if let apps = settings[DefaultsKey.windowLayoutIgnoredApps] as? [String] {
-            // Executable paths belong to this Mac; only bundle IDs travel in backups.
-            settings[DefaultsKey.windowLayoutIgnoredApps] = apps.filter {
-                !MouseAppExceptionSupport.isExecutablePathIdentity($0)
-            }
-        }
-        return settings
+        return portable
     }
 
     /// The lists of apps where Dock Preview and the switcher stop capturing
@@ -514,12 +515,7 @@ enum SettingsBackupSupport {
                                          DefaultsKey.switcherPreviewExcludedApps]
 
     private static func portableThumbnailPauseLists(_ source: [String: Any]) -> [String: Any] {
-        var settings = source
-        for key in thumbnailPauseListKeys {
-            guard let apps = settings[key] as? [String] else { continue }
-            settings[key] = apps.filter { !MouseAppExceptionSupport.isExecutablePathIdentity($0) }
-        }
-        return settings
+        removingPaths(from: source, keys: Set(thumbnailPauseListKeys))
     }
 
     /// The switcher's paused apps for a backup written before the switcher
@@ -533,72 +529,69 @@ enum SettingsBackupSupport {
     }
 
     private static func portableMediaSettings(_ source: [String: Any]) -> [String: Any] {
-        var settings = source
-        if let raw = settings[DefaultsKey.screenshotWatermarkStyle] as? String {
-            var style = raw.data(using: .utf8).flatMap {
-                try? JSONDecoder().decode(ScreenshotSupport.WatermarkStyle.self, from: $0)
-            } ?? ScreenshotSupport.WatermarkStyle()
-            style.imagePath = nil
-            settings[DefaultsKey.screenshotWatermarkStyle] = style.encoded()
+        var copy = source
+        let style = DefaultsKey.screenshotWatermarkStyle
+        let presets = DefaultsKey.screenshotWatermarkPresets
+        let editor = DefaultsKey.recorderEditorPresets
+        let profiles = DefaultsKey.mediaImageProfiles
+        let kind = DefaultsKey.mediaImageWatermarkKind
+        if let raw = source[style] as? String {
+            copy[style] = watermark(raw, imagePath: nil).encoded()
         }
-        if let raw = settings[DefaultsKey.screenshotWatermarkPresets] as? String {
-            let portable = ScreenshotSupport.decodedWatermarkPresets(raw)
-                .filter { $0.kind != .image }
-                .map { style in
-                    var style = style
-                    style.imagePath = nil
-                    return style
-                }
-            settings[DefaultsKey.screenshotWatermarkPresets] =
-                ScreenshotSupport.encodedWatermarkPresets(portable)
+        if let raw = source[presets] as? String {
+            let portable = portableStyles(raw) { $0.kind != .image }
+            copy[presets] = ScreenshotSupport.encodedWatermarkPresets(portable)
         }
-        // Preset pictures are private files on this Mac. A backup carries the
-        // visual settings, never authority to read a caller-supplied image path.
-        if let data = settings[DefaultsKey.recorderEditorPresets] as? Data,
-           var presets = try? JSONDecoder().decode([RecorderEditPreset].self, from: data) {
-            for index in presets.indices where presets[index].images?.isEmpty == false {
-                presets[index].images = nil
-            }
-            settings[DefaultsKey.recorderEditorPresets] = try? JSONEncoder().encode(presets)
-        }
-        if let rawProfiles = settings[DefaultsKey.mediaImageProfiles] as? String {
-            if let portableProfiles = MediaSupport.portableImageProfiles(rawProfiles) {
-                settings[DefaultsKey.mediaImageProfiles] = portableProfiles
-            } else {
-                settings.removeValue(forKey: DefaultsKey.mediaImageProfiles)
+        // Recorder images point to private files. An exported preset may carry an empty list only.
+        if let data = source[editor] as? Data {
+            copy[editor] = rewritingPresets(data) { preset in
+                if preset.images?.isEmpty == false { preset.images = nil }
             }
         }
-        guard let kind = settings[DefaultsKey.mediaImageWatermarkKind] as? String else {
-            return settings
+        if let raw = source[profiles] as? String {
+            copy[profiles] = MediaSupport.portableImageProfiles(raw)
         }
-        if let known = MediaImageWatermarkKind(rawValue: kind) {
-            let text = settings[DefaultsKey.mediaImageWatermarkText] as? String ?? ""
-            settings[DefaultsKey.mediaImageWatermarkKind] = known.withoutLogo(text: text).rawValue
+        if let raw = source[kind] as? String, let mode = MediaImageWatermarkKind(rawValue: raw) {
+            copy[kind] = mode.withoutLogo(text: source[DefaultsKey.mediaImageWatermarkText] as? String ?? "").rawValue
         }
-        return settings
+        return copy
+    }
+
+    private typealias Style = ScreenshotSupport.WatermarkStyle
+
+    private static func watermark(_ raw: String?, imagePath: String?) -> Style {
+        var value = raw.flatMap { try? JSONDecoder().decode(Style.self, from: Data($0.utf8)) } ?? Style()
+        value.imagePath = imagePath
+        return value
+    }
+
+    private static func portableStyles(_ raw: String?, including accept: (Style) -> Bool) -> [Style] {
+        ScreenshotSupport.decodedWatermarkPresets(raw).compactMap { original in
+            guard accept(original) else { return nil }
+            var copy = original
+            copy.imagePath = nil
+            return copy
+        }
+    }
+
+    private static func rewritingPresets(_ data: Data, edit: (inout RecorderEditPreset) -> Void) -> Data? {
+        guard var presets = try? JSONDecoder().decode([RecorderEditPreset].self, from: data) else { return data }
+        for index in presets.indices { edit(&presets[index]) }
+        return try? JSONEncoder().encode(presets)
     }
 
     /// Only a choice already made on this Mac can supply an image. A portable
     /// image style keeps its appearance, but cannot select a file on another Mac.
     static func restoredScreenshotWatermark(restored: String?, local: String?) -> String {
-        var style = restored?.data(using: .utf8).flatMap {
-            try? JSONDecoder().decode(ScreenshotSupport.WatermarkStyle.self, from: $0)
-        } ?? ScreenshotSupport.WatermarkStyle()
-        style.imagePath = ScreenshotSupport.WatermarkStyle.decoded(local).imagePath
-        return style.sanitized().encoded()
+        let image = Style.decoded(local).imagePath
+        return watermark(restored, imagePath: image).sanitized().encoded()
     }
 
     /// Image presets stay on their original Mac. Reserve their places before
     /// taking portable text presets, so a restore never discards a local image.
     static func restoredScreenshotWatermarkPresets(restored: String?, local: String?) -> String {
         let pictures = ScreenshotSupport.decodedWatermarkPresets(local).filter { $0.kind == .image }
-        let text = ScreenshotSupport.decodedWatermarkPresets(restored)
-            .filter { $0.kind == .text }
-            .map { style in
-                var style = style
-                style.imagePath = nil
-                return style
-            }
+        let text = portableStyles(restored) { $0.kind == .text }
         return ScreenshotSupport.encodedWatermarkPresets(
             Array(text.suffix(ScreenshotSupport.backdropPresetLimit - pictures.count)) + pictures)
     }
@@ -606,15 +599,12 @@ enum SettingsBackupSupport {
     /// Restoring settings on the same Mac keeps the pictures already owned by
     /// matching presets, just as mouse exceptions keep their local paths.
     static func preservingLocalPresetImages(restored: Data, local: Data?) -> Data {
-        guard var presets = try? JSONDecoder().decode([RecorderEditPreset].self, from: restored),
-              let local,
-              let localPresets = try? JSONDecoder().decode([RecorderEditPreset].self, from: local)
+        guard let local, let saved = try? JSONDecoder().decode([RecorderEditPreset].self, from: local)
         else { return restored }
-        for index in presets.indices where presets[index].images == nil {
-            let id = presets[index].id
-            presets[index].images = localPresets.first { $0.id == id }?.images
-        }
-        return (try? JSONEncoder().encode(presets)) ?? restored
+        let byID = Dictionary(saved.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return rewritingPresets(restored) { preset in
+            if preset.images == nil { preset.images = byID[preset.id]?.images }
+        } ?? restored
     }
 
     /// A backup is a file the user can hand around and edit, so a value has to
@@ -647,26 +637,25 @@ enum SettingsBackupSupport {
         }
     }
 
-    private static func number(_ value: Any) -> NSNumber? {
-        value as? NSNumber
-    }
+    private enum Scalar {
+        case boolean, integer, real
 
-    private static func isBoolean(_ value: Any) -> Bool {
-        guard let value = number(value) else { return false }
-        return CFGetTypeID(value) == CFBooleanGetTypeID()
-    }
-
-    private static func isInteger(_ value: Any) -> Bool {
-        guard let value = number(value), CFGetTypeID(value) != CFBooleanGetTypeID() else {
-            return false
+        init?(_ value: Any) {
+            guard let number = value as? NSNumber else { return nil }
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                self = .boolean
+            } else if CFNumberIsFloatType(number) {
+                self = .real
+            } else {
+                self = .integer
+            }
         }
-        return !CFNumberIsFloatType(unsafeBitCast(value, to: CFNumber.self))
     }
 
+    private static func isBoolean(_ value: Any) -> Bool { Scalar(value) == .boolean }
+    private static func isInteger(_ value: Any) -> Bool { Scalar(value) == .integer }
     private static func isNumber(_ value: Any) -> Bool {
-        guard let value = number(value), CFGetTypeID(value) != CFBooleanGetTypeID() else {
-            return false
-        }
-        return value.doubleValue.isFinite
+        guard let scalar = Scalar(value), scalar != .boolean else { return false }
+        return (value as? NSNumber)?.doubleValue.isFinite == true
     }
 }

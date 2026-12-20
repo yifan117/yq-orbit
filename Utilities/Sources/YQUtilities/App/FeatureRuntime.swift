@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 
@@ -21,17 +22,16 @@ final class FeatureRuntime: ObservableObject {
     /// stops working immediately, but its (inert) singleton only leaves
     /// memory on the next launch — this set is what the hub's restart banner
     /// keys off, including the install-then-uninstall-again case.
-    private var loadedThisSession = Set(AppFeature.selectable.filter(\.isAvailable))
-
-    /// What was installed when the app came up and has not been installed
-    /// again since. A feature installed later in the session, a reinstall
-    /// included, has not had its chance yet, so it is never offered for
-    /// uninstalling as unused until the next launch.
-    private var offerableThisSession = Set(AppFeature.selectable.filter(\.isAvailable))
-
+    private var loadedThisSession: Set<AppFeature>
+    // Reinstalling removes eligibility until next launch.
+    private var offerableThisSession: Set<AppFeature>
     private var relaunchRequested = false
 
-    private init() {}
+    private init() {
+        let initial = Set(AppFeature.selectable.filter(\.isAvailable))
+        loadedThisSession = initial
+        offerableThisSession = initial
+    }
 
     /// True while something that loaded this session is now uninstalled, so
     /// a restart would actually unload it. Features already uninstalled when
@@ -120,21 +120,9 @@ final class FeatureRuntime: ObservableObject {
     /// intrusive features nobody picked, such as focus follows mouse.
     func setAvailable(_ features: [AppFeature], _ available: Bool,
                       enablingFirstInstalls: Bool = true) {
-        var changed = false
-        let savedValues = savedPreferences()
-        for feature in features where mayFlip(feature, to: available) {
-            if available && enablingFirstInstalls {
-                feature.enableOnFirstInstall(in: .standard, savedValues: savedValues)
-            }
-            UserDefaults.standard.set(available, forKey: feature.availabilityKey)
-            if available {
-                loadedThisSession.insert(feature)
-                offerableThisSession.remove(feature)
-            }
-            Self.bindings[feature]?()
-            changed = true
-        }
-        if changed { finishAvailabilityChange() }
+        let changes = update(features, desired: { _ in available },
+                             enableNew: { _ in enablingFirstInstalls })
+        if changes { finishAvailabilityChange() }
     }
 
     /// Applies a hub preset: its features become the installed set, with
@@ -150,43 +138,48 @@ final class FeatureRuntime: ObservableObject {
     /// losing any of their settings.
     func replaceAvailable(with selected: Set<AppFeature>, enabling keys: [String] = [],
                           preservingEnableSettingsFor bulkAddedFeatures: Set<AppFeature> = []) {
-        for key in keys {
-            UserDefaults.standard.set(true, forKey: key)
-        }
-        let savedValues = savedPreferences()
-        for feature in AppFeature.selectable
-        where mayFlip(feature, to: selected.contains(feature)) {
-            let joins = selected.contains(feature)
-            if joins && !bulkAddedFeatures.contains(feature) {
-                feature.enableOnFirstInstall(in: .standard, savedValues: savedValues)
+        let defaults = UserDefaults.standard
+        keys.forEach { defaults.set(true, forKey: $0) }
+        _ = update(AppFeature.selectable, desired: selected.contains,
+                   enableNew: { !bulkAddedFeatures.contains($0) })
+        // Presets may change settings even for features already installed.
+        sync(Array(selected))
+        finishAvailabilityChange()
+    }
+
+    /// Take one snapshot per request, but check each transition just before
+    /// applying it. An earlier binding can change a later feature's state.
+    private func update(_ features: [AppFeature], desired: (AppFeature) -> Bool,
+                        enableNew: (AppFeature) -> Bool) -> Bool {
+        let saved = savedPreferences()
+        let defaults = UserDefaults.standard
+        var changed = false
+        for feature in features {
+            let installing = desired(feature)
+            guard mayFlip(feature, to: installing) else { continue }
+            if installing && enableNew(feature) {
+                feature.enableOnFirstInstall(in: defaults, savedValues: saved)
             }
-            UserDefaults.standard.set(joins, forKey: feature.availabilityKey)
-            if joins {
+            defaults.set(installing, forKey: feature.availabilityKey)
+            if installing {
                 loadedThisSession.insert(feature)
                 offerableThisSession.remove(feature)
             }
             Self.bindings[feature]?()
+            changed = true
         }
-        // Features that stayed installed still need a sync: their enable
-        // keys may have just flipped on. Syncs are idempotent, so a repeat
-        // for the ones handled above costs nothing. A selected feature the
-        // gate refused is not installed, so it is skipped like any other
-        // unavailable one and its service never comes to life.
-        for feature in selected where feature.isAvailable {
-            Self.bindings[feature]?()
-        }
-        finishAvailabilityChange()
+        return changed
     }
 
     /// Installed switches that were never once turned on, for the Features
     /// page to offer as one batch, minus the ones the person chose to keep.
     func neverSwitchedOnFeatures() -> [AppFeature] {
         let saved = savedPreferences()
-        let kept = Self.keptFeatures()
-        return AppFeature.neverSwitchedOn(isAvailable: \.isAvailable,
-                                          boolFor: UserDefaults.standard.bool(forKey:),
-                                          isSaved: { saved[$0] != nil })
-            .filter { offerableThisSession.contains($0) && !kept.contains($0) }
+        let eligible = offerableThisSession.subtracting(Self.keptFeatures())
+        let unused = AppFeature.neverSwitchedOn(isAvailable: \.isAvailable,
+                                                boolFor: UserDefaults.standard.bool(forKey:),
+                                                isSaved: { saved[$0] != nil })
+        return unused.filter(eligible.contains)
     }
 
     /// Stops offering these features as unused. A later one that turns out
@@ -216,9 +209,7 @@ final class FeatureRuntime: ObservableObject {
     /// Launch path: replaces the old unconditional sync block. Only available
     /// features get their binding run, so nothing else even instantiates.
     func syncAtLaunch() {
-        for feature in AppFeature.selectable where feature.isAvailable {
-            Self.bindings[feature]?()
-        }
+        sync(AppFeature.selectable)
     }
 
     /// Re-syncs a set of features (used by the permission sinks); skips

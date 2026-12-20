@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Unify sampling and click envelopes, process motion in runs.
+// Modified by YQ Software Solutions on 2026-12-20 — Resolve the latest live click before computing ring progress.
 
 import CoreGraphics
 import Foundation
@@ -52,78 +54,52 @@ enum RecorderMotion {
 
     // MARK: - Uniform grid
 
-    /// The samples arrive whenever the sampler ran; the filter needs an even
-    /// spacing. Linear interpolation in time is enough because the input is
-    /// already dense compared to the output rate.
-    static func resampled(_ samples: [Sample], frameRate: Int, duration: Double) -> [CGPoint] {
-        let count = max(1, Int((duration * Double(max(1, frameRate))).rounded()))
-        guard let first = samples.first else {
-            return Array(repeating: .zero, count: count)
-        }
-        guard samples.count > 1 else {
-            return Array(repeating: first.point, count: count)
-        }
-        var result: [CGPoint] = []
+    /// Emit each frame in the interval owned by a sample. An exact tie
+    /// passes to the last sample at that timestamp. Only position interpolates.
+    private static func grid<Value>(_ samples: [Sample], rate: Int, duration: Double,
+                                    empty: Value,
+                                    value: (Sample, Sample?, Double) -> Value) -> [Value] {
+        let fps = Double(max(rate, 1))
+        let count = max(1, Int((duration * fps).rounded()))
+        guard !samples.isEmpty else { return Array(repeating: empty, count: count) }
+        let step = 1 / fps
+        var result: [Value] = []
         result.reserveCapacity(count)
-        var cursor = 0
-        let step = 1.0 / Double(max(1, frameRate))
-        for index in 0..<count {
-            let time = Double(index) * step
-            while cursor + 1 < samples.count, samples[cursor + 1].time <= time {
-                cursor += 1
+        for i in samples.indices {
+            let next = i + 1 < samples.count ? samples[i + 1] : nil
+            while result.count < count {
+                let time = Double(result.count) * step
+                if let next, next.time <= time { break }
+                result.append(value(samples[i], next, time))
             }
-            if cursor + 1 >= samples.count {
-                result.append(samples[samples.count - 1].point)
-                continue
-            }
-            let a = samples[cursor]
-            let b = samples[cursor + 1]
-            let span = b.time - a.time
-            let t = span > 0 ? min(1, max(0, (time - a.time) / span)) : 0
-            result.append(CGPoint(x: a.point.x + (b.point.x - a.point.x) * t,
-                                  y: a.point.y + (b.point.y - a.point.y) * t))
+            if result.count == count { break }
         }
         return result
     }
 
-    /// Whether a pointer was on screen at each output frame. Nearest in time,
-    /// like the shape.
+    static func resampled(_ samples: [Sample], frameRate: Int, duration: Double) -> [CGPoint] {
+        grid(samples, rate: frameRate, duration: duration, empty: .zero) { left, right, time in
+            guard let right else { return left.point }
+            let delta = right.time - left.time
+            let fraction = delta > 0 ? min(1, max(0, (time - left.time) / delta)) : 0
+            return interpolate(left.point, right.point, fraction)
+        }
+    }
+
+    private static func interpolate(_ a: CGPoint, _ b: CGPoint, _ amount: Double) -> CGPoint {
+        CGPoint(x: a.x + (b.x - a.x) * amount, y: a.y + (b.y - a.y) * amount)
+    }
+
     static func resampledVisibility(_ samples: [Sample],
                                     frameRate: Int,
                                     duration: Double) -> [Bool] {
-        let count = max(1, Int((duration * Double(max(1, frameRate))).rounded()))
-        guard !samples.isEmpty else { return Array(repeating: true, count: count) }
-        var result: [Bool] = []
-        result.reserveCapacity(count)
-        var cursor = 0
-        let step = 1.0 / Double(max(1, frameRate))
-        for index in 0..<count {
-            let time = Double(index) * step
-            while cursor + 1 < samples.count, samples[cursor + 1].time <= time {
-                cursor += 1
-            }
-            result.append(samples[cursor].isPointerVisible)
+        grid(samples, rate: frameRate, duration: duration, empty: true) { held, _, _ in
+            held.isPointerVisible
         }
-        return result
     }
 
-    /// Which pointer image is on screen at each output frame. Nearest in time,
-    /// never interpolated: a shape either is or is not the one being shown.
     static func resampledShapes(_ samples: [Sample], frameRate: Int, duration: Double) -> [Int] {
-        let count = max(1, Int((duration * Double(max(1, frameRate))).rounded()))
-        guard !samples.isEmpty else { return Array(repeating: 0, count: count) }
-        var result: [Int] = []
-        result.reserveCapacity(count)
-        var cursor = 0
-        let step = 1.0 / Double(max(1, frameRate))
-        for index in 0..<count {
-            let time = Double(index) * step
-            while cursor + 1 < samples.count, samples[cursor + 1].time <= time {
-                cursor += 1
-            }
-            result.append(samples[cursor].shapeIndex)
-        }
-        return result
+        grid(samples, rate: frameRate, duration: duration, empty: 0) { held, _, _ in held.shapeIndex }
     }
 
     // MARK: - Zero-phase smoothing
@@ -158,27 +134,22 @@ enum RecorderMotion {
         return 1 - exp(-2 * .pi * cutoff * dt)
     }
 
-    /// Forward then backward, with the ends padded by the first and last value
-    /// so the backward pass does not drag the start of the clip toward the
-    /// middle of it.
+    /// Constant left padding starts at equilibrium. Only the right pad
+    /// needs storage, to seed the return pass after the last sample.
     static func filtfilt(_ values: [Double], alpha: Double) -> [Double] {
-        guard values.count > 1, alpha > 0, alpha < 1 else { return values }
-        let padding = min(values.count, max(1, Int((3 / alpha).rounded())))
-        var padded = Array(repeating: values[0], count: padding)
-            + values
-            + Array(repeating: values[values.count - 1], count: padding)
-
-        var carry = padded[0]
-        for index in padded.indices {
-            carry += alpha * (padded[index] - carry)
-            padded[index] = carry
+        guard values.count > 1, (0 < alpha && alpha < 1) else { return values }
+        var state = values[0]
+        func advance(_ sample: Double) -> Double {
+            state += alpha * (sample - state)
+            return state
         }
-        carry = padded[padded.count - 1]
-        for index in padded.indices.reversed() {
-            carry += alpha * (padded[index] - carry)
-            padded[index] = carry
-        }
-        return Array(padded[padding..<(padding + values.count)])
+        var filtered = values.map(advance)
+        let tail = min(values.count, max(1, Int((3 / alpha).rounded())))
+        let boundary = values[values.count - 1]
+        let padding = (0..<tail).map { _ in advance(boundary) }
+        for sample in padding.reversed() { _ = advance(sample) }
+        for i in filtered.indices.reversed() { filtered[i] = advance(filtered[i]) }
+        return filtered
     }
 
     static func smoothedPath(_ points: [CGPoint],
@@ -210,32 +181,42 @@ enum RecorderMotion {
     /// carried across calls, ascending `time` too. It steps only past a
     /// release: a press weighs on every moment until its release arrives.
     static func anchorWeight(at time: Double, clicks: [Click], cursor: inout Int) -> Double {
-        var weight: Double = 0
-        var pressedAt: Double?
-        var settled = cursor
-        var index = cursor
-        while index < clicks.count {
-            let click = clicks[index]
-            if pressedAt == nil, click.time > time + clickAnchorWindow { break }
-            index += 1
-            if click.isDown {
-                pressedAt = click.time
-            } else {
-                if let down = pressedAt {
-                    if time >= down, time <= click.time { weight = 1 }
-                    pressedAt = nil
-                }
-                if click.time + clickAnchorWindow < time { settled = index }
+        clickWeight(at: time, events: clicks, cursor: &cursor, punch: false)
+    }
+
+    /// Both effects hold through a drag. The punch winds up before a
+    /// press and recovers after a paired release. Position snaps on either
+    /// side of any event, including a release with no recorded press.
+    private static func clickWeight(at time: Double, events: [Click],
+                                    cursor: inout Int, punch: Bool) -> Double {
+        let window = punch ? pressPunchWindow : clickAnchorWindow
+        var held: Double?
+        var peak = 0.0
+        for i in cursor..<events.count {
+            let event = events[i]
+            let t = event.time
+            if held == nil && t > time + window { break }
+            if !punch && abs(t - time) <= window {
+                peak = max(peak, smoothstep(1 - abs(t - time) / window))
             }
-            let distance = abs(time - click.time)
-            guard distance <= clickAnchorWindow else { continue }
-            weight = max(weight, smoothstep(1 - distance / clickAnchorWindow))
+            if event.isDown {
+                held = t
+                if punch, time >= t - window, time <= t {
+                    peak = max(peak, smoothstep((time - (t - window)) / window))
+                }
+                continue
+            }
+            if let start = held {
+                if time >= start && time <= t { peak = 1 }
+                if punch, time > t, time <= t + window {
+                    peak = max(peak, smoothstep(1 - (time - t) / window))
+                }
+                held = nil
+            }
+            if t + window < time { cursor = i + 1 }
         }
-        cursor = settled
-        // A press with no matching release: the recording ended mid-drag.
-        // Only the last click can be one, so it is read off the list directly.
-        if let last = clicks.last, last.isDown, time >= last.time { return 1 }
-        return weight
+        if let final = events.last, final.isDown, final.time <= time { return 1 }
+        return punch ? min(1, peak) : peak
     }
 
     static func anchored(_ smoothed: [CGPoint],
@@ -248,8 +229,7 @@ enum RecorderMotion {
         return smoothed.indices.map { index in
             let weight = anchorWeight(at: Double(index) * step, clicks: clicks, cursor: &cursor)
             guard weight > 0 else { return smoothed[index] }
-            return CGPoint(x: smoothed[index].x + (raw[index].x - smoothed[index].x) * weight,
-                           y: smoothed[index].y + (raw[index].y - smoothed[index].y) * weight)
+            return interpolate(smoothed[index], raw[index], weight)
         }
     }
 
@@ -263,25 +243,27 @@ enum RecorderMotion {
     static let shakeReversals = 3
 
     static func isShaking(_ points: [CGPoint], around index: Int, frameRate: Int) -> Bool {
-        let span = max(2, Int((shakeWindow * Double(max(1, frameRate))).rounded()))
-        let lower = max(0, index - span / 2)
-        let upper = min(points.count - 1, index + span / 2)
-        guard upper - lower >= 3 else { return false }
+        let frames = Int((shakeWindow * Double(max(1, frameRate))).rounded())
+        let radius = max(1, frames / 2)
+        let first = max(0, index - radius)
+        let last = min(points.count - 1, index + radius)
+        guard last - first > shakeReversals else { return false }
 
-        var travel: Double = 0
-        var reversals = 0
-        var previousSign: Int = 0
-        for i in (lower + 1)...upper {
-            let dx = Double(points[i].x - points[i - 1].x)
-            let dy = Double(points[i].y - points[i - 1].y)
-            travel += (dx * dx + dy * dy).squareRoot()
-            let sign = dx > 0 ? 1 : (dx < 0 ? -1 : 0)
-            if sign != 0, previousSign != 0, sign != previousSign {
-                reversals += 1
+        // A vertical step contributes distance but cannot reverse the
+        // horizontal direction.
+        var distance: CGFloat = 0
+        var rightward: Bool?
+        var turns = 0
+        for i in first..<last {
+            let dx = points[i + 1].x - points[i].x
+            let dy = points[i + 1].y - points[i].y
+            distance += (dx * dx + dy * dy).squareRoot()
+            if dx > 0 || dx < 0 {
+                if let prior = rightward, prior != (dx > 0) { turns += 1 }
+                rightward = dx > 0
             }
-            if sign != 0 { previousSign = sign }
         }
-        return travel > shakeDistance * 4 && reversals >= shakeReversals
+        return turns >= shakeReversals && distance > shakeDistance * 4
     }
 
     // MARK: - Easing
@@ -341,41 +323,41 @@ enum RecorderMotion {
                              typingTimes: [Double] = [],
                              duration: Double) -> [ZoomSegment] {
         guard duration > 0 else { return [] }
-        let presses = clicks
-            .filter { $0.isDown && $0.time < duration - zoomIgnoreTail }
-            .map(\.time)
-            .sorted()
-        guard !presses.isEmpty else { return [] }
+        let times = clicks.compactMap { click -> Double? in
+            guard click.isDown, click.time < duration - zoomIgnoreTail else { return nil }
+            return click.time
+        }.sorted()
+        guard var first = times.first else { return [] }
 
-        var merged: [ZoomSegment] = []
-        for press in presses {
-            let segment = ZoomSegment(start: max(0.001, press - zoomLeadIn),
-                                      end: press + zoomHold)
-            if var last = merged.last, segment.start - last.end <= zoomHold {
-                // A burst of clicks is one zoom that holds, not a flicker.
-                last.end = max(last.end, segment.end)
-                merged[merged.count - 1] = last
-            } else {
-                merged.append(segment)
+        // Form groups on the press clock before typing extends any group.
+        func start(_ press: Double) -> Double { max(0.001, press - zoomLeadIn) }
+        var last = first
+        var groups: [ZoomSegment] = []
+        for t in times.dropFirst() {
+            if start(t) - (last + zoomHold) > zoomHold {
+                groups.append(ZoomSegment(start: start(first), end: last + zoomHold))
+                first = t
             }
+            last = t
         }
-        for time in typingTimes.filter({ $0.isFinite }).sorted() {
-            guard let index = merged.lastIndex(where: {
-                time >= $0.start && time <= $0.end + typingZoomContinuation
-            }) else { continue }
-            merged[index].end = max(merged[index].end, time + typingZoomTail)
+        groups.append(ZoomSegment(start: start(first), end: last + zoomHold))
+
+        // A keystroke belongs to the latest group already started. An older
+        // group's tail can only have been extended before that group began.
+        var current = 0
+        for t in typingTimes.filter(\.isFinite).sorted() {
+            while current + 1 < groups.count && groups[current + 1].start <= t {
+                current += 1
+            }
+            guard t >= groups[current].start,
+                  t <= groups[current].end + typingZoomContinuation else { continue }
+            groups[current].end = max(groups[current].end, t + typingZoomTail)
         }
         let limit = max(0, duration - zoomEndMargin)
-        return merged.compactMap { segment in
-            var clamped = segment
-            clamped.end = min(clamped.end, limit)
-            guard clamped.duration >= zoomMinimumDuration else { return nil }
-            return clamped
-        }
+        for i in groups.indices { groups[i].end = min(limit, groups[i].end) }
+        return groups.filter { $0.duration >= zoomMinimumDuration }
     }
 
-    /// How far into the zoom the picture is at a moment: 0 outside, 1 while it
-    /// holds, eased in and out at the edges.
     static let zoomRampIn: Double = 0.42
     static let zoomRampOut: Double = 0.65
 
@@ -441,30 +423,25 @@ enum RecorderMotion {
     static func focusClusters(_ points: [CGPoint],
                               frameRate: Int,
                               zoom: Double) -> [FocusCluster] {
-        guard !points.isEmpty else { return [] }
-        let step = 1.0 / Double(max(1, frameRate))
-        let maxWidth = clusterWidthFraction / max(1, zoom)
-        let maxHeight = clusterHeightFraction / max(1, zoom)
-
-        var clusters: [FocusCluster] = []
-        var box = CGRect(origin: points[0], size: .zero)
-        var startedAt: Double = 0
-
-        for index in points.indices {
-            let point = points[index]
-            let grown = box.union(CGRect(origin: point, size: .zero))
-            if grown.width <= maxWidth, grown.height <= maxHeight {
-                box = grown
-                continue
+        let tick = 1 / Double(max(frameRate, 1))
+        let width = clusterWidthFraction / max(1, zoom)
+        let height = clusterHeightFraction / max(1, zoom)
+        var result: [FocusCluster] = []
+        var start = 0
+        while start < points.count {
+            var box = CGRect(origin: points[start], size: .zero)
+            var next = start + 1
+            while next < points.count {
+                let candidate = box.union(CGRect(origin: points[next], size: .zero))
+                guard candidate.width <= width, candidate.height <= height else { break }
+                box = candidate
+                next += 1
             }
-            clusters.append(FocusCluster(time: startedAt,
-                                         center: CGPoint(x: box.midX, y: box.midY)))
-            box = CGRect(origin: point, size: .zero)
-            startedAt = Double(index) * step
+            let focus = CGPoint(x: box.midX, y: box.midY)
+            result.append(FocusCluster(time: Double(start) * tick, center: focus))
+            start = next
         }
-        clusters.append(FocusCluster(time: startedAt,
-                                     center: CGPoint(x: box.midX, y: box.midY)))
-        return clusters
+        return result
     }
 
     static func focus(at time: Double, clusters: [FocusCluster]) -> CGPoint {
@@ -510,20 +487,21 @@ enum RecorderMotion {
     /// the result identical no matter what frame rate the export uses.
     static func springed(_ targets: [Double], frameRate: Int) -> [Double] {
         guard targets.count > 1 else { return targets }
-        let frameStep = 1.0 / Double(max(1, frameRate))
-        let substep = 1.0 / 240.0
-        var spring = Spring(value: targets[0])
-        var result: [Double] = []
-        result.reserveCapacity(targets.count)
-        for target in targets {
-            var elapsed: Double = 0
-            while elapsed < frameStep {
-                spring.step(toward: target, dt: min(substep, frameStep - elapsed))
-                elapsed += substep
-            }
-            result.append(spring.value)
+        // Build one frame's integration schedule, including any fractional
+        // step at its end, and reuse it across the entire path.
+        let period = 1 / Double(max(1, frameRate))
+        let quantum = 1.0 / 240
+        var schedule: [Double] = []
+        var elapsed = 0.0
+        while elapsed < period {
+            schedule.append(min(period - elapsed, quantum))
+            elapsed += quantum
         }
-        return result
+        var state = Spring(value: targets[0])
+        return targets.map { target in
+            for dt in schedule { state.step(toward: target, dt: dt) }
+            return state.value
+        }
     }
 
     // MARK: - Standing still
@@ -539,36 +517,26 @@ enum RecorderMotion {
     static let idleTravel: Double = 0.0006
 
     static func pointerOpacity(_ points: [CGPoint], frameRate: Int) -> [Double] {
-        guard points.count > 1 else { return Array(repeating: 1, count: max(1, points.count)) }
-        let step = 1.0 / Double(max(1, frameRate))
-
-        // How long the pointer has been still at each frame, and how long
-        // until it moves again. Both, because the fade in has to finish
-        // BEFORE the movement starts.
-        var stillFor = [Double](repeating: 0, count: points.count)
-        for index in 1..<points.count {
-            let dx = Double(points[index].x - points[index - 1].x)
-            let dy = Double(points[index].y - points[index - 1].y)
-            let moved = (dx * dx + dy * dy).squareRoot() > idleTravel
-            stillFor[index] = moved ? 0 : stillFor[index - 1] + step
+        guard points.count > 1 else { return [1] }
+        let tick = 1 / Double(max(1, frameRate))
+        // Store only the time since movement. Consume it in reverse and
+        // replace each entry with its final opacity once the next move is known.
+        var channel = Array(repeating: 0.0, count: points.count)
+        for i in points.indices.dropFirst() {
+            let dx = points[i].x - points[i - 1].x
+            let dy = points[i].y - points[i - 1].y
+            if (dx * dx + dy * dy).squareRoot() > idleTravel { continue }
+            channel[i] = channel[i - 1] + tick
         }
-        var untilMoves = [Double](repeating: .greatestFiniteMagnitude, count: points.count)
-        for index in stride(from: points.count - 2, through: 0, by: -1) {
-            untilMoves[index] = stillFor[index + 1] == 0
-                ? 0
-                : untilMoves[index + 1] + step
+        var lead = Double.infinity
+        for i in channel.indices.reversed() {
+            let idle = channel[i]
+            let fade = min(1, max(0, (idle - idleDelay) / idleFadeOut))
+            let wake = max(0, 1 - lead / idleFadeIn)
+            channel[i] = 1 - smoothstep(fade - wake)
+            lead = idle == 0 ? 0 : lead + tick
         }
-
-        return points.indices.map { index in
-            let waking = untilMoves[index] <= idleFadeIn
-                ? 1 - untilMoves[index] / idleFadeIn
-                : 0
-            let sleeping = stillFor[index] <= idleDelay
-                ? 0
-                : min(1, (stillFor[index] - idleDelay) / idleFadeOut)
-            let hidden = max(0, sleeping - waking)
-            return 1 - smoothstep(hidden)
-        }
+        return channel
     }
 
     // MARK: - Click feedback
@@ -587,46 +555,10 @@ enum RecorderMotion {
     /// Requires `clicks` in ascending time order and, when `cursor` is
     /// carried across calls, ascending `time` too.
     static func pressScale(at time: Double, clicks: [Click], cursor: inout Int) -> Double {
-        let weight = anchorWeightForPunch(at: time, clicks: clicks, cursor: &cursor)
+        let weight = clickWeight(at: time, events: clicks, cursor: &cursor, punch: true)
         return 1 - (1 - pressPunchScale) * weight
     }
 
-    private static func anchorWeightForPunch(at time: Double,
-                                             clicks: [Click],
-                                             cursor: inout Int) -> Double {
-        var weight: Double = 0
-        var pressedAt: Double?
-        var settled = cursor
-        var index = cursor
-        while index < clicks.count {
-            let click = clicks[index]
-            if pressedAt == nil, click.time > time + pressPunchWindow { break }
-            index += 1
-            if click.isDown {
-                pressedAt = click.time
-                if time >= click.time - pressPunchWindow, time <= click.time {
-                    weight = max(weight, smoothstep((time - (click.time - pressPunchWindow))
-                                                     / pressPunchWindow))
-                }
-            } else {
-                if let down = pressedAt {
-                    if time >= down, time <= click.time { weight = 1 }
-                    if time > click.time, time <= click.time + pressPunchWindow {
-                        weight = max(weight, smoothstep(1 - (time - click.time) / pressPunchWindow))
-                    }
-                    pressedAt = nil
-                }
-                if click.time + pressPunchWindow < time { settled = index }
-            }
-        }
-        cursor = settled
-        // A press with no release can only be the last click; read it off the list.
-        if let last = clicks.last, last.isDown, time >= last.time { weight = 1 }
-        return min(1, weight)
-    }
-
-    /// One thin ring, born where the click landed, growing and fading out.
-    /// Returns how far along it is, or nil when there is nothing to draw.
     static let ringDuration: Double = 0.4
     static let ringRadius: Double = 22
 
@@ -638,19 +570,18 @@ enum RecorderMotion {
     /// Requires `clicks` in ascending time order and, when `cursor` is
     /// carried across calls, ascending `time` too.
     static func ringProgress(at time: Double, clicks: [Click], cursor: inout Int) -> Double? {
-        var best: Double?
-        var index = cursor
-        while index < clicks.count {
-            let click = clicks[index]
-            let elapsed = time - click.time
-            if elapsed < 0 { break }
-            index += 1
-            if elapsed > ringDuration { cursor = index; continue }
-            guard click.isDown else { continue }
-            let progress = elapsed / ringDuration
-            // A burst of clicks restarts the same ring instead of stacking.
-            best = min(best ?? progress, progress)
+        // Retire releases as well as presses, but keep the exact last frame.
+        // A burst restarts one ring. Resolve its start before normalising once.
+        var latestPress: Double?
+        for i in clicks.indices.dropFirst(cursor) {
+            let event = clicks[i]
+            if event.time > time { break }
+            if time - event.time > ringDuration {
+                cursor = i + 1
+            } else if event.isDown {
+                latestPress = max(latestPress ?? event.time, event.time)
+            }
         }
-        return best
+        return latestPress.map { (time - $0) / ringDuration }
     }
 }

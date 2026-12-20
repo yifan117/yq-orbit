@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Reworked annotation paths, erase interpolation, sampling and output.
+// Modified by YQ Software Solutions on 2026-12-20. Share clipped pixel replacement and separate decoration from export scale.
 
 import AppKit
 import CoreImage
@@ -58,27 +60,29 @@ enum ScreenshotRenderer {
         blurSources.imageLayerCache?.beginPass(base: blurSources.image)
         var precedingImages: [ScreenshotSupport.Annotation] = []
         let bounds = CGRect(origin: .zero, size: imageSize)
-        let topSpotlight = annotations.lastIndex { litRegion($0, within: bounds) != nil }
+        let lights = annotations.enumerated().compactMap { index, mark -> (Int, CGRect)? in
+            guard mark.tool == .spotlight else { return nil }
+            let area = mark.rect.standardized.intersection(bounds)
+            return area.isEmpty ? nil : (index, area)
+        }
         for (index, annotation) in annotations.enumerated() {
             switch annotation.tool {
             case .pixelate:
-                // Every style paints what lies below the area, pasted images
-                // included, and only images its paint reads change what that is.
-                let images = ImageLayerCache.images(below: annotation, among: precedingImages,
+                let layers = ImageLayerCache.images(below: annotation, among: precedingImages,
                                                     textRuns: blurSources.textRuns, imageSize: imageSize)
-                if ImageLayerCache.usesCapture(annotation, below: images) {
-                    drawBlurArea(annotation, in: context, sources: blurSources, imageSize: imageSize)
-                } else if let sources = blurSources.imageLayerCache?.sources(
-                    for: annotation, images: images, original: blurSources) {
-                    drawBlurArea(annotation, in: context, sources: sources, imageSize: imageSize)
-                } else {
-                    // Without a sample of what is below, the area stays covered.
+                let source = ImageLayerCache.usesCapture(annotation, below: layers)
+                    ? blurSources
+                    : blurSources.imageLayerCache?.sources(for: annotation, images: layers, original: blurSources)
+                guard let source else {
+                    // A failed composite must not expose the covered pixels.
                     context.saveGState()
                     context.setBlendMode(.copy)
                     context.setFillColor(CGColor(gray: 0, alpha: 1))
-                    context.fill(annotation.rect.intersection(CGRect(origin: .zero, size: imageSize)))
+                    context.fill(annotation.rect.intersection(bounds))
                     context.restoreGState()
+                    continue
                 }
+                drawBlurArea(annotation, in: context, sources: source, imageSize: imageSize)
             case .redact:
                 context.setFillColor(color(annotation.color))
                 context.fill(annotation.rect)
@@ -88,25 +92,8 @@ enum ScreenshotRenderer {
                 context.setFillColor(color(annotation.color, alpha: 0.42))
                 context.fill(annotation.rect)
                 context.restoreGState()
-            case .rect:
-                strokeShape(in: context, annotation: annotation, scale: scale,
-                            shadowsEnabled: annotationShadowsEnabled) {
-                    context.stroke(annotation.rect)
-                }
-            case .ellipse:
-                strokeShape(in: context, annotation: annotation, scale: scale,
-                            shadowsEnabled: annotationShadowsEnabled) {
-                    context.strokeEllipse(in: annotation.rect)
-                }
-            case .line:
-                drawLine(annotation, in: context, scale: scale,
-                         shadowsEnabled: annotationShadowsEnabled)
-            case .arrow:
-                drawArrow(annotation, in: context, scale: scale,
-                          shadowsEnabled: annotationShadowsEnabled)
-            case .freehand:
-                drawFreehand(annotation, in: context, scale: scale,
-                             shadowsEnabled: annotationShadowsEnabled)
+            case .line, .arrow, .ellipse, .rect, .freehand:
+                drawShape(annotation, in: context, scale: scale, shadows: annotationShadowsEnabled)
             case .text:
                 if annotation.id != editingID {
                     drawText(annotation, in: context, scale: scale,
@@ -122,9 +109,8 @@ enum ScreenshotRenderer {
                 ScreenshotImageLayerRendering.draw(annotation, in: context)
                 precedingImages.append(annotation)
             case .spotlight:
-                if index == topSpotlight {
-                    drawSpotlight(annotations, dimStrength: spotlightDimStrength,
-                                  imageSize: imageSize, in: context)
+                if lights.last?.0 == index {
+                    drawSpotlight(lights.map { $0.1 }, within: bounds, dim: spotlightDimStrength, in: context)
                 }
             case .select, .crop, .expandCanvas:
                 break
@@ -132,139 +118,69 @@ enum ScreenshotRenderer {
         }
     }
 
-    /// The part of a spotlight region on the image, or nil when it lights
-    /// nothing there: still a bare press, or cropped away.
-    private static func litRegion(_ annotation: ScreenshotSupport.Annotation,
-                                  within bounds: CGRect) -> CGRect? {
-        guard annotation.tool == .spotlight else { return nil }
-        let region = annotation.rect.standardized.intersection(bounds)
-        return region.isEmpty ? nil : region
-    }
-
-    /// Darkens the image outside the union of the spotlight regions. Only
-    /// the parts of regions on the image count, so one cropped away or still
-    /// a bare press dims nothing. Source atop keeps the capture's alpha:
-    /// transparent window corners stay transparent.
-    private static func drawSpotlight(_ annotations: [ScreenshotSupport.Annotation],
-                                      dimStrength: CGFloat,
-                                      imageSize: CGSize,
-                                      in context: CGContext) {
-        let strength = ScreenshotSupport.sanitizedSpotlightDim(dimStrength)
-        let bounds = CGRect(origin: .zero, size: imageSize)
-        let regions = annotations.compactMap { litRegion($0, within: bounds) }
-        guard let first = regions.first, strength > 0 else { return }
-        let lit = regions.dropFirst().reduce(CGPath(rect: first, transform: nil)) {
-            $0.union(CGPath(rect: $1, transform: nil))
+    private static func drawSpotlight(_ regions: [CGRect], within bounds: CGRect,
+                                      dim: CGFloat, in context: CGContext) {
+        let alpha = ScreenshotSupport.sanitizedSpotlightDim(dim)
+        guard alpha > 0, let first = regions.first else { return }
+        // Combine before punching holes so an overlap remains illuminated.
+        var holes = CGPath(rect: first, transform: nil)
+        for region in regions.dropFirst() {
+            holes = holes.union(CGPath(rect: region, transform: nil))
         }
-        // Even-odd over the bounds plus the lit union fills only the outside,
-        // and overlapping regions are never dimmed twice.
-        let dimmed = CGMutablePath()
-        dimmed.addRect(bounds)
-        dimmed.addPath(lit)
         context.saveGState()
+        defer { context.restoreGState() }
+        context.addRect(bounds)
+        context.addPath(holes)
         context.setBlendMode(.sourceAtop)
-        context.setFillColor(CGColor(gray: 0, alpha: strength))
-        context.addPath(dimmed)
+        context.setFillColor(CGColor(gray: 0, alpha: alpha))
         context.fillPath(using: .evenOdd)
-        context.restoreGState()
     }
 
-    private static func strokeShape(in context: CGContext,
-                                    annotation: ScreenshotSupport.Annotation,
-                                    scale: CGFloat,
-                                    shadowsEnabled: Bool,
-                                    stroke: () -> Void) {
+    private static func drawShape(_ mark: ScreenshotSupport.Annotation, in context: CGContext,
+                                  scale: CGFloat, shadows: Bool) {
+        let pen = mark.stroke.width * scale
         context.saveGState()
-        applyShadow(context, scale: scale, enabled: shadowsEnabled)
-        context.setStrokeColor(color(annotation.color))
-        context.setLineWidth(annotation.stroke.width * scale)
+        defer { context.restoreGState() }
+        applyShadow(context, scale: scale, enabled: shadows)
+        context.setLineWidth(pen)
         context.setLineJoin(.round)
         context.setLineCap(.round)
-        stroke()
-        context.restoreGState()
-    }
-
-    private static func drawLine(_ annotation: ScreenshotSupport.Annotation,
-                                 in context: CGContext,
-                                 scale: CGFloat,
-                                 shadowsEnabled: Bool) {
-        guard annotation.points.count >= 2 else { return }
-        let start = annotation.points[0]
-        let end = annotation.points[1]
-        let width = annotation.stroke.width * scale
-        context.saveGState()
-        applyShadow(context, scale: scale, enabled: shadowsEnabled)
-        context.setStrokeColor(color(annotation.color))
-        context.setLineWidth(width)
-        context.setLineCap(.round)
-        context.beginPath()
-        context.move(to: start)
-        context.addLine(to: end)
-        context.strokePath()
-        context.restoreGState()
-    }
-
-    private static func drawArrow(_ annotation: ScreenshotSupport.Annotation,
-                                  in context: CGContext,
-                                  scale: CGFloat,
-                                  shadowsEnabled: Bool) {
-        guard annotation.points.count >= 2 else { return }
-        let start = annotation.points[0]
-        let end = annotation.points[1]
-        let width = annotation.stroke.width * scale
-
-        context.saveGState()
-        applyShadow(context, scale: scale, enabled: shadowsEnabled)
-        context.setStrokeColor(color(annotation.color))
-        context.setFillColor(color(annotation.color))
-        context.setLineWidth(width)
-        context.setLineJoin(.round)
-        context.setLineCap(.round)
-
-        if let outline = ScreenshotSupport.arrowStrokePath(from: start,
-                                                           to: end,
-                                                           strokeWidth: width,
-                                                           style: annotation.arrowStyle,
-                                                           seed: annotation.scribbleSeed) {
-            // Shaft and head in one stroke: the shadow falls on the whole arrow
-            // once, instead of the head shading the shaft where they meet.
-            context.addPath(outline)
+        context.setStrokeColor(color(mark.color))
+        switch mark.tool {
+        case .rect: context.stroke(mark.rect)
+        case .ellipse: context.strokeEllipse(in: mark.rect)
+        case .line, .arrow, .freehand:
+            let points = mark.points
+            guard points.count > 1 else { return }
+            let start = points[0], end = points[1]
+            if mark.tool == .arrow {
+                if let path = ScreenshotSupport.arrowStrokePath(from: start, to: end, strokeWidth: pen,
+                                                                style: mark.arrowStyle, seed: mark.scribbleSeed) {
+                    context.addPath(path)
+                } else {
+                    context.setFillColor(color(mark.color))
+                    context.addPath(ScreenshotSupport.arrowSilhouette(from: start, to: end, strokeWidth: pen))
+                    context.fillPath()
+                    return
+                }
+            } else {
+                context.beginPath()
+                context.move(to: start)
+                if mark.tool == .line {
+                    context.addLine(to: end)
+                } else {
+                    var control = start
+                    for point in points.dropFirst() {
+                        let midpoint = CGPoint(x: (point.x + control.x) / 2, y: (point.y + control.y) / 2)
+                        context.addQuadCurve(to: midpoint, control: control)
+                        control = point
+                    }
+                    context.addLine(to: control)
+                }
+            }
             context.strokePath()
-        } else {
-            context.addPath(ScreenshotSupport.arrowSilhouette(from: start,
-                                                              to: end,
-                                                              strokeWidth: width))
-            context.fillPath()
+        default: break
         }
-        context.restoreGState()
-    }
-
-    private static func drawFreehand(_ annotation: ScreenshotSupport.Annotation,
-                                     in context: CGContext,
-                                     scale: CGFloat,
-                                     shadowsEnabled: Bool) {
-        guard annotation.points.count > 1 else { return }
-        context.saveGState()
-        applyShadow(context, scale: scale, enabled: shadowsEnabled)
-        context.setStrokeColor(color(annotation.color))
-        context.setLineWidth(annotation.stroke.width * scale)
-        context.setLineJoin(.round)
-        context.setLineCap(.round)
-        context.beginPath()
-        context.move(to: annotation.points[0])
-        // Quadratic curves through midpoints smooth hand jitter without
-        // drifting from the stroke.
-        for index in 1..<annotation.points.count {
-            let current = annotation.points[index]
-            let previous = annotation.points[index - 1]
-            let mid = CGPoint(x: (current.x + previous.x) / 2, y: (current.y + previous.y) / 2)
-            context.addQuadCurve(to: mid, control: previous)
-        }
-        if let last = annotation.points.last {
-            context.addLine(to: last)
-        }
-        context.strokePath()
-        context.restoreGState()
     }
 
     private static func drawText(_ annotation: ScreenshotSupport.Annotation,
@@ -379,71 +295,46 @@ enum ScreenshotRenderer {
                                      imageSize: CGSize) {
         let rect = annotation.rect.standardized
         guard rect.width > 0, rect.height > 0 else { return }
-        // A whole area is a single run. A text only area covers each run of
-        // recognized text inside it.
-        let runs = annotation.blurTextOnly
-            ? ScreenshotSupport.blurTextRuns(in: rect, from: sources.textRuns)
-            : [rect]
+        let runs = annotation.blurTextOnly ? ScreenshotSupport.blurTextRuns(in: rect, from: sources.textRuns) : [rect]
         guard !runs.isEmpty else { return }
-        switch annotation.blurStyle {
-        case .pixelate:
-            // Nearest-neighbor keeps the mosaic's blocks sharp.
-            guard let mosaic = sources.mosaics[annotation.blurLevel] else { return }
-            drawSample(mosaic, in: context, imageSize: imageSize,
-                       clippedTo: runs.map { $0.intersection(rect) }, interpolation: .none)
-        case .blur:
-            guard let blurred = sources.softBlurs[annotation.blurLevel] else { return }
-            drawSample(blurred, in: context, imageSize: imageSize,
-                       clippedTo: runs.map { $0.intersection(rect) }, interpolation: .high)
-        case .erase:
-            guard let image = sources.image else { return }
-            // Fills are made in the image's own pixels and drawn back on the canvas.
-            let origin = sources.imageOrigin
-            let local = { (canvas: CGRect) in canvas.offsetBy(dx: -origin.x, dy: -origin.y) }
-            // The fill is read around the whole run, so an area that cuts
-            // through a word never samples the word itself. Text runs are
-            // skipped while reading, and a run's own never lies in what is
-            // read around it, so one list serves every run.
-            let text = (annotation.blurTextOnly ? (sources.textRuns ?? []) : []).map(local)
-            let bounds = CGRect(origin: .zero, size: imageSize)
-            for run in runs {
-                guard let patch = sources.eraseCache?.patch(for: local(run), in: image, skipping: text)
-                        ?? erasePatch(for: local(run), in: image, skipping: text) else { continue }
-                let target = patch.rect.offsetBy(dx: origin.x, dy: origin.y)
-                context.saveGState()
-                context.clip(to: run.intersection(rect).intersection(bounds))
-                // Replace what is under the run. Blending would let text in a
-                // translucent capture show through a fill with alpha.
-                context.setBlendMode(.copy)
-                // CGContext.draw expects an unflipped space, so flip around the patch.
-                context.translateBy(x: 0, y: target.minY + target.maxY)
-                context.scaleBy(x: 1, y: -1)
-                context.interpolationQuality = .high
-                context.draw(patch.image, in: target)
-                context.restoreGState()
-            }
+        let canvas = CGRect(origin: .zero, size: imageSize)
+        let level = annotation.blurLevel
+        if annotation.blurStyle != .erase {
+            let sharp = annotation.blurStyle == .pixelate
+            guard let sample = sharp ? sources.mosaics[level] : sources.softBlurs[level] else { return }
+            replacePixels(sample, at: canvas, in: context, clippedTo: runs.map { $0.intersection(rect) },
+                          canvas: canvas, interpolation: sharp ? .none : .high)
+            return
+        }
+        guard let source = sources.image else { return }
+        let origin = sources.imageOrigin
+        func local(_ box: CGRect) -> CGRect { box.offsetBy(dx: -origin.x, dy: -origin.y) }
+        let skip = annotation.blurTextOnly ? (sources.textRuns ?? []).map(local) : []
+        for run in runs {
+            // Sample the complete word even when the mark cuts through it.
+            let area = local(run)
+            guard let patch = sources.eraseCache?.patch(for: area, in: source, skipping: skip)
+                    ?? erasePatch(for: area, in: source, skipping: skip) else { continue }
+            let destination = patch.rect.offsetBy(dx: origin.x, dy: origin.y)
+            replacePixels(patch.image, at: destination, in: context,
+                          clippedTo: [run.intersection(rect).intersection(canvas)], interpolation: .high)
         }
     }
 
-    /// Expands a capture-wide sample under the clip. Keeping samples small
-    /// avoids one capture-sized bitmap per blur level.
-    private static func drawSample(_ sample: CGImage,
-                                   in context: CGContext,
-                                   imageSize: CGSize,
-                                   clippedTo regions: [CGRect],
-                                   interpolation: CGInterpolationQuality) {
+    /// Both erase patches and capture-wide samples must replace translucent
+    /// pixels completely so the text underneath cannot bleed through.
+    private static func replacePixels(_ image: CGImage, at target: CGRect, in context: CGContext,
+                                      clippedTo regions: [CGRect], canvas: CGRect? = nil,
+                                      interpolation: CGInterpolationQuality) {
         context.saveGState()
-        context.clip(to: CGRect(origin: .zero, size: imageSize))
+        defer { context.restoreGState() }
+        if let canvas { context.clip(to: canvas) }
         context.clip(to: regions)
-        // Replace what is under the regions. Blending would let text in a
-        // translucent capture show through a sample with alpha.
         context.setBlendMode(.copy)
-        // Flip locally because CGContext.draw expects an unflipped space.
-        context.translateBy(x: 0, y: imageSize.height)
+        context.translateBy(x: 0, y: target.minY + target.maxY)
         context.scaleBy(x: 1, y: -1)
         context.interpolationQuality = interpolation
-        context.draw(sample, in: CGRect(origin: .zero, size: imageSize))
-        context.restoreGState()
+        context.draw(image, in: target)
     }
 
     private static func applyShadow(_ context: CGContext,
@@ -468,66 +359,55 @@ enum ScreenshotRenderer {
                               scale: CGFloat,
                               shadowsEnabled: Bool,
                               cornerRadius: CGFloat = 0) {
-        let style = style.sanitized()
-        let contentSize: CGSize
-        let draw: (CGRect) -> Void
-        switch style.kind {
+        let mark = style.sanitized()
+
+        // Both painters work around a local origin at the centre of the mark.
+        func paint(size: CGSize, content: (CGRect) -> Void) {
+            guard let placement = ScreenshotSupport.watermarkPlacement(
+                contentSize: size, rotation: mark.rotation, anchor: mark.anchor,
+                in: imageSize, cornerRadius: cornerRadius) else { return }
+
+            context.saveGState()
+            defer { context.restoreGState() }
+            applyShadow(context, scale: scale, enabled: shadowsEnabled)
+            context.setAlpha(CGFloat(mark.opacity))
+            // Composite once so overlapping glyphs share one shadow and opacity.
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            defer { context.endTransparencyLayer() }
+            context.translateBy(x: placement.center.x, y: placement.center.y)
+            context.rotate(by: -CGFloat(mark.rotation) * .pi / 180)
+            context.scaleBy(x: placement.fit, y: placement.fit)
+            let origin = CGPoint(x: -size.width / 2, y: -size.height / 2)
+            content(CGRect(origin: origin, size: size))
+        }
+
+        let factor = CGFloat(mark.size)
+        switch mark.kind {
         case .none:
             return
-        case .text:
-            let font = NSFont.systemFont(
-                ofSize: ScreenshotSupport.watermarkFontSize(for: imageSize,
-                                                            factor: CGFloat(style.size)),
-                weight: .semibold)
-            let color = ScreenshotSupport.ColorID(rawValue: style.color) ?? .white
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: nsColor(color),
-            ]
-            let measured = style.text.size(withAttributes: attributes)
-            contentSize = CGSize(width: ceil(measured.width), height: ceil(measured.height))
-            draw = { rect in
-                // NSAttributedString draws in an unflipped space; flip locally.
-                let previous = NSGraphicsContext.current
-                NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-                style.text.draw(at: rect.origin, withAttributes: attributes)
-                NSGraphicsContext.current = previous
-            }
         case .image:
             guard let image, image.width > 0, image.height > 0 else { return }
-            let width = ScreenshotSupport.watermarkImageWidth(for: imageSize,
-                                                              factor: CGFloat(style.size))
-            contentSize = CGSize(width: width,
-                                 height: width * CGFloat(image.height) / CGFloat(image.width))
-            draw = { rect in
-                // CGContext.draw expects an unflipped space; flip around the
-                // mark's center, which is the origin by now.
+            let width = ScreenshotSupport.watermarkImageWidth(for: imageSize, factor: factor)
+            let height = width * CGFloat(image.height) / CGFloat(image.width)
+            paint(size: CGSize(width: width, height: height)) { bounds in
                 context.scaleBy(x: 1, y: -1)
                 context.interpolationQuality = .high
-                context.draw(image, in: rect)
+                context.draw(image, in: bounds)
+            }
+        case .text:
+            let points = ScreenshotSupport.watermarkFontSize(for: imageSize, factor: factor)
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: points, weight: .semibold),
+                .foregroundColor: nsColor(ScreenshotSupport.ColorID(rawValue: mark.color) ?? .white)
+            ]
+            let measured = mark.text.size(withAttributes: attributes)
+            paint(size: CGSize(width: ceil(measured.width), height: ceil(measured.height))) { bounds in
+                let previous = NSGraphicsContext.current
+                defer { NSGraphicsContext.current = previous }
+                NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+                mark.text.draw(at: bounds.origin, withAttributes: attributes)
             }
         }
-        guard let placement = ScreenshotSupport.watermarkPlacement(contentSize: contentSize,
-                                                                   rotation: style.rotation,
-                                                                   anchor: style.anchor,
-                                                                   in: imageSize,
-                                                                   cornerRadius: cornerRadius)
-        else { return }
-
-        context.saveGState()
-        // One layer for the whole mark: its opacity and shadow then apply to
-        // the composite rather than to every glyph on its own.
-        applyShadow(context, scale: scale, enabled: shadowsEnabled)
-        context.setAlpha(CGFloat(style.opacity))
-        context.beginTransparencyLayer(auxiliaryInfo: nil)
-        context.translateBy(x: placement.center.x, y: placement.center.y)
-        // The context is flipped, where a positive angle turns clockwise.
-        context.rotate(by: -CGFloat(style.rotation) * .pi / 180)
-        context.scaleBy(x: placement.fit, y: placement.fit)
-        draw(CGRect(x: -contentSize.width / 2, y: -contentSize.height / 2,
-                    width: contentSize.width, height: contentSize.height))
-        context.endTransparencyLayer()
-        context.restoreGState()
     }
 
     // MARK: - Blur samples
@@ -536,75 +416,60 @@ enum ScreenshotRenderer {
     static func pixelatedImage(from image: CGImage,
                                level: Int = ScreenshotSupport.BlurStrength.defaultLevel,
                                referenceSize: CGSize? = nil) -> CGImage? {
-        let block = ScreenshotSupport.pixelBlockSize(
-            for: referenceSize ?? CGSize(width: image.width, height: image.height), level: level)
-        let smallWidth = max(1, image.width / block)
-        let smallHeight = max(1, image.height / block)
-        guard let small = CGContext(data: nil,
-                                    width: smallWidth,
-                                    height: smallHeight,
-                                    bitsPerComponent: 8,
-                                    bytesPerRow: 0,
-                                    space: CGColorSpaceCreateDeviceRGB(),
-                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
-        small.interpolationQuality = .medium
-        small.draw(image, in: CGRect(x: 0, y: 0, width: smallWidth, height: smallHeight))
-        scrambleSamples(in: small)
-        return small.makeImage()
+        sample(image, level: level, reference: referenceSize, soften: false)
     }
 
-    /// A soft blur kept small: the capture is averaged into four samples per
-    /// mosaic block, shaken by the same noise and blurred across about a
-    /// block. That wipes out everything finer than the mosaic of the same
-    /// level keeps, and neighboring samples end up close enough that the
-    /// stretch back to full size stays smooth.
     static func softBlurredImage(from image: CGImage,
                                  level: Int = ScreenshotSupport.BlurStrength.defaultLevel,
                                  referenceSize: CGSize? = nil) -> CGImage? {
-        let block = ScreenshotSupport.pixelBlockSize(
-            for: referenceSize ?? CGSize(width: image.width, height: image.height), level: level)
-        let step = max(1, block / 4)
-        let smallWidth = max(1, image.width / step)
-        let smallHeight = max(1, image.height / step)
-        guard let small = CGContext(data: nil,
-                                    width: smallWidth,
-                                    height: smallHeight,
-                                    bitsPerComponent: 8,
-                                    bytesPerRow: 0,
-                                    space: CGColorSpaceCreateDeviceRGB(),
-                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
-        small.interpolationQuality = .medium
-        small.draw(image, in: CGRect(x: 0, y: 0, width: smallWidth, height: smallHeight))
-        scrambleSamples(in: small)
-        guard let sampled = small.makeImage() else { return nil }
-        let input = CIImage(cgImage: sampled)
-        let radius = 0.8 * Double(block) / Double(step)
-        let blurred = input.clampedToExtent()
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
-            .cropped(to: input.extent)
-        return blurContext.createCGImage(blurred, from: input.extent)
+        sample(image, level: level, reference: referenceSize, soften: true)
+    }
+
+    private static func bitmap(_ width: Int, _ height: Int) -> CGContext? {
+        CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    }
+
+    // Soft blur keeps four samples per block and smooths after adding noise.
+    private static func sample(_ image: CGImage, level: Int, reference: CGSize?, soften: Bool) -> CGImage? {
+        let size = reference ?? CGSize(width: image.width, height: image.height)
+        let block = ScreenshotSupport.pixelBlockSize(for: size, level: level)
+        let step = soften ? max(1, block / 4) : block
+        guard let surface = bitmap(max(1, image.width / step), max(1, image.height / step)) else { return nil }
+        surface.interpolationQuality = .medium
+        surface.draw(image, in: CGRect(x: 0, y: 0, width: surface.width, height: surface.height))
+        scrambleSamples(in: surface)
+        guard let result = surface.makeImage() else { return nil }
+        return soften ? gaussian(result, radius: 0.8 * Double(block) / Double(step)) : result
+    }
+
+    private static func gaussian(_ image: CGImage, radius: Double) -> CGImage? {
+        let input = CIImage(cgImage: image)
+        let extended = input.clampedToExtent()
+        let filter = extended.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+        return blurContext.createCGImage(filter.cropped(to: input.extent), from: input.extent)
     }
 
     /// Shifts every sampled pixel by a small random amount, so the same text
     /// never samples to the same values twice.
     private static func scrambleSamples(in context: CGContext) {
         guard let data = context.data else { return }
-        let bytes = data.bindMemory(to: UInt8.self,
-                                    capacity: context.bytesPerRow * context.height)
-        // Random bytes come a row at a time. Asking a generator for every
-        // sample is slow in unoptimized builds, and a soft blur sample can
-        // hold over a million of them.
-        var randomRow = [UInt8](repeating: 0, count: context.width)
-        for row in 0..<context.height {
-            arc4random_buf(&randomRow, randomRow.count)
-            for column in 0..<context.width {
-                let offset = row * context.bytesPerRow + column * 4
-                let noise = Int(randomRow[column] % 19) - 9
-                for channel in 0..<3 {
-                    let value = Int(bytes[offset + channel]) + noise
-                    bytes[offset + channel] = UInt8(max(0, min(255, value)))
+        let stride = context.bytesPerRow
+        let width = context.width
+        let pixels = data.bindMemory(to: UInt8.self, capacity: stride * context.height)
+        // One random byte per pixel, shared across RGB. Advance by the
+        // bitmap stride between rows to leave alignment padding untouched.
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: width) { random in
+            guard let buffer = random.baseAddress else { return }
+            for row in 0..<context.height {
+                arc4random_buf(buffer, width)
+                var pixel = pixels.advanced(by: row * stride)
+                for byte in random {
+                    let delta = Int(byte % 19) - 9
+                    pixel[0] = UInt8(clamping: Int(pixel[0]) + delta)
+                    pixel[1] = UInt8(clamping: Int(pixel[1]) + delta)
+                    pixel[2] = UInt8(clamping: Int(pixel[2]) + delta)
+                    pixel += 4
                 }
             }
         }
@@ -713,36 +578,35 @@ enum ScreenshotRenderer {
             guard let side = sides[edge] else { return [Float](repeating: 0, count: distances.count) }
             return distances.map { 1 / max(0.5, $0 + side.offset) }
         }
-        func colors(_ edge: EraseSide.Edge, _ positions: [Float], _ length: Float) -> [Float] {
-            sides[edge]?.colors(at: positions, along: length)
-                ?? [Float](repeating: 0, count: positions.count * 4)
+        // Each node is a weighted sum of four RGBA vectors. Retain the
+        // accumulation order so rounding is independent of missing sides.
+        func colors(_ edge: EraseSide.Edge, _ positions: [Float], _ length: Float) -> [SIMD4<Float>] {
+            guard let side = sides[edge] else { return Array(repeating: .zero, count: positions.count) }
+            return positions.map { side.sample(at: $0 / length) }
         }
-        let top = colors(.top, xs, width)
-        let bottom = colors(.bottom, xs, width)
-        let left = colors(.left, ys, height)
-        let right = colors(.right, ys, height)
-        let topWeights = weights(.top, ys)
-        let bottomWeights = weights(.bottom, ys.map { height - $0 })
-        let leftWeights = weights(.left, xs)
-        let rightWeights = weights(.right, xs.map { width - $0 })
+        let north = colors(.top, xs, width)
+        let south = colors(.bottom, xs, width)
+        let west = colors(.left, ys, height)
+        let east = colors(.right, ys, height)
+        let up = weights(.top, ys)
+        let down = weights(.bottom, ys.map { height - $0 })
+        let leading = weights(.left, xs)
+        let trailing = weights(.right, xs.map { width - $0 })
 
-        var bytes = [UInt8](repeating: 0, count: columns * rows * 4)
-        for row in 0..<rows {
-            for column in 0..<columns {
-                let sum = topWeights[row] + bottomWeights[row] + leftWeights[column] + rightWeights[column]
-                var color: [Float] = [0, 0, 0, 0]
-                for channel in 0..<4 {
-                    color[channel] = (topWeights[row] * top[column * 4 + channel]
-                        + bottomWeights[row] * bottom[column * 4 + channel]
-                        + leftWeights[column] * left[row * 4 + channel]
-                        + rightWeights[column] * right[row * 4 + channel]) / sum
-                }
-                let offset = (row * columns + column) * 4
-                let alpha = min(255, max(0, color[3].rounded()))
-                bytes[offset + 3] = UInt8(alpha)
-                for channel in 0..<3 {
-                    bytes[offset + channel] = UInt8(min(alpha, max(0, color[channel].rounded())))
-                }
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(rows * columns * 4)
+        for y in ys.indices {
+            let vertical = up[y] + down[y]
+            for x in xs.indices {
+                var rgba = north[x] * up[y] + south[x] * down[y]
+                rgba += west[y] * leading[x]
+                rgba += east[y] * trailing[x]
+                rgba /= vertical + leading[x] + trailing[x]
+                let alpha = UInt8(clamping: Int(rgba.w.rounded()))
+                bytes.append(min(alpha, UInt8(clamping: Int(rgba.x.rounded()))))
+                bytes.append(min(alpha, UInt8(clamping: Int(rgba.y.rounded()))))
+                bytes.append(min(alpha, UInt8(clamping: Int(rgba.z.rounded()))))
+                bytes.append(alpha)
             }
         }
         guard let provider = CGDataProvider(data: Data(bytes) as CFData),
@@ -779,26 +643,16 @@ enum ScreenshotRenderer {
             case top, bottom, left, right
         }
 
-        let medians: [Float]
-        let count: Int
+        private let medians: [SIMD4<Float>]
         let offset: Float
 
-        /// The strip's color across from each position, between the two
-        /// nearest medians, RGBA in order.
-        func colors(at positions: [Float], along length: Float) -> [Float] {
-            var colors = [Float](repeating: 0, count: positions.count * 4)
-            for (index, position) in positions.enumerated() {
-                let place = min(max(position / length * Float(count) - 0.5, 0), Float(count - 1))
-                let lower = Int(place)
-                let fraction = place - Float(lower)
-                let first = lower * 4
-                let second = min(lower + 1, count - 1) * 4
-                for channel in 0..<4 {
-                    colors[index * 4 + channel] = medians[first + channel]
-                        + (medians[second + channel] - medians[first + channel]) * fraction
-                }
-            }
-            return colors
+        func sample(at fraction: Float) -> SIMD4<Float> {
+            let coordinate = fraction * Float(medians.count) - 0.5
+            let position = max(0, min(Float(medians.count - 1), coordinate))
+            let index = Int(position)
+            let color = medians[index]
+            guard index + 1 < medians.count else { return color }
+            return color + (medians[index + 1] - color) * (position - Float(index))
         }
 
         /// About one median per few strip widths: enough to follow a gradient,
@@ -811,92 +665,64 @@ enum ScreenshotRenderer {
               image: CGImage, space: CGColorSpace) {
             let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
             let thickness = outside ? band : min(band, area.width, area.height)
-            let strip: CGRect
-            switch (edge, outside) {
-            case (.top, true): strip = CGRect(x: area.minX, y: area.minY - thickness,
-                                              width: area.width, height: thickness)
-            case (.bottom, true): strip = CGRect(x: area.minX, y: area.maxY,
-                                                 width: area.width, height: thickness)
-            case (.left, true): strip = CGRect(x: area.minX - thickness, y: area.minY,
-                                               width: thickness, height: area.height)
-            case (.right, true): strip = CGRect(x: area.maxX, y: area.minY,
-                                                width: thickness, height: area.height)
-            case (.top, false): strip = CGRect(x: area.minX, y: area.minY,
-                                               width: area.width, height: thickness)
-            case (.bottom, false): strip = CGRect(x: area.minX, y: area.maxY - thickness,
-                                                  width: area.width, height: thickness)
-            case (.left, false): strip = CGRect(x: area.minX, y: area.minY,
-                                                width: thickness, height: area.height)
-            case (.right, false): strip = CGRect(x: area.maxX - thickness, y: area.minY,
-                                                 width: thickness, height: area.height)
-            }
-            let visible = strip.intersection(bounds)
-            guard !visible.isNull, visible.width >= 1, visible.height >= 1,
-                  let pixels = Self.pixels(of: visible, in: image, space: space)
-            else { return nil }
             let alongX = edge == .top || edge == .bottom
-            let width = Int(visible.width)
-            let length = alongX ? width : Int(visible.height)
-            let depth = alongX ? Int(visible.height) : width
+            let near = edge == .top || edge == .left
+            let boundary = alongX ? (near ? area.minY : area.maxY) : (near ? area.minX : area.maxX)
+            let origin = near == outside ? boundary - thickness : boundary
+            let strip = alongX
+                ? CGRect(x: area.minX, y: origin, width: area.width, height: thickness)
+                : CGRect(x: origin, y: area.minY, width: thickness, height: area.height)
+            let visible = strip.intersection(bounds)
+            guard !visible.isEmpty, let pixels = Self.pixels(of: visible, in: image, space: space) else { return nil }
+
+            let length = Int(alongX ? visible.width : visible.height)
+            let depth = Int(alongX ? visible.height : visible.width)
             let count = Self.segmentCount(along: CGFloat(length), band: band)
-            let skipped = text.filter { $0.intersects(visible) }
-            // Up to 32 pixels per segment, spread along it and across the
-            // strip, are plenty for a median.
-            let limit = 32
-            var medians = [Float](repeating: 0, count: count * 4)
-            var found = [Bool](repeating: false, count: count)
-            var samples = [UInt8](repeating: 0, count: 4 * limit)
-            for segment in 0..<count {
-                let start = segment * length / count
-                let span = max(1, (segment + 1) * length / count - start)
-                let attempts = min(limit, span * depth)
-                var taken = 0
-                var flat = true
-                for attempt in 0..<attempts {
-                    let along = start + attempt * span / attempts
-                    let across = attempt % depth
-                    let column = alongX ? along : across
-                    let row = alongX ? across : along
-                    if !skipped.isEmpty {
-                        let point = CGPoint(x: visible.minX + CGFloat(column) + 0.5,
-                                            y: visible.minY + CGFloat(row) + 0.5)
-                        if skipped.contains(where: { $0.contains(point) }) { continue }
+            let masks = text.filter { $0.intersects(visible) }
+            var known: [(index: Int, color: SIMD4<Float>)] = []
+            var values = [SIMD4<UInt8>]()
+            values.reserveCapacity(32)
+            for index in 0..<count {
+                let start = length * index / count
+                let span = length * (index + 1) / count - start
+                let steps = min(32, span * depth)
+                values.removeAll(keepingCapacity: true)
+                for step in 0..<steps {
+                    let distance = start + step * span / steps
+                    let across = step % depth
+                    let (x, y) = alongX ? (distance, across) : (across, distance)
+                    if !masks.isEmpty {
+                        let center = CGPoint(x: visible.minX + CGFloat(x) + 0.5,
+                                             y: visible.minY + CGFloat(y) + 0.5)
+                        if masks.contains(where: { $0.contains(center) }) { continue }
                     }
-                    let pixel = (row * width + column) * 4
-                    for channel in 0..<4 {
-                        let value = pixels[pixel + channel]
-                        samples[channel * limit + taken] = value
-                        if value != samples[channel * limit] { flat = false }
-                    }
-                    taken += 1
+                    let i = (y * Int(visible.width) + x) * 4
+                    values.append(SIMD4(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]))
                 }
-                guard taken > 0 else { continue }
-                found[segment] = true
-                for channel in 0..<4 {
-                    let first = channel * limit
-                    if flat {
-                        medians[segment * 4 + channel] = Float(samples[first])
-                    } else {
-                        let sorted = samples[first..<(first + taken)].sorted()
-                        medians[segment * 4 + channel] = Float(sorted[taken / 2])
-                    }
-                }
+                if let median = Self.median(values) { known.append((index, median)) }
             }
-            guard found.contains(true) else { return nil }
-            // A segment covered by text takes the median of the nearest one
-            // that was read.
-            for segment in 0..<count where !found[segment] {
-                let nearest = (0..<count).filter { found[$0] }
-                    .min { abs($0 - segment) < abs($1 - segment) } ?? segment
-                for channel in 0..<4 {
-                    medians[segment * 4 + channel] = medians[nearest * 4 + channel]
+            guard !known.isEmpty else { return nil }
+            // Both cursors advance monotonically. Prefer the earlier sample on ties.
+            var closest = 0
+            medians = (0..<count).map { index in
+                while closest + 1 < known.count,
+                      index - known[closest].index > known[closest + 1].index - index {
+                    closest += 1
                 }
+                return known[closest].color
             }
-            self.medians = medians
-            self.count = count
-            // Inside strips stand on the edge itself, outside ones half their
-            // thickness past it.
             offset = outside ? Float(depth) / 2 : 0
+        }
+
+        private static func median(_ samples: [SIMD4<UInt8>]) -> SIMD4<Float>? {
+            guard let first = samples.first else { return nil }
+            if samples.allSatisfy({ $0 == first }) { return SIMD4<Float>(first) }
+            var result = SIMD4<Float>.zero
+            for channel in 0..<4 {
+                let sorted = samples.map { $0[channel] }.sorted()
+                result[channel] = Float(sorted[sorted.count / 2])
+            }
+            return result
         }
 
         /// RGBA bytes of `rect`, top row first, in the capture's color space so
@@ -968,42 +794,26 @@ enum ScreenshotRenderer {
                                               spotlightDimStrength: spotlightDimStrength)
         else { return nil }
 
-        var result = flattened
-        if case .none = fill {
-            // Rounded corners without a backdrop become transparency.
-            if corner > 0, let rounded = roundedAlpha(flattened, corner: corner) {
-                result = rounded
-            }
-        } else if let composed = renderBackdrop(fill,
-                                                behind: flattened,
-                                                imageSize: imageSize,
-                                                paddingFactor: CGFloat(style.padding),
-                                                corner: corner,
-                                                outlineCorner: max(corner, ScreenshotSupport
-                                                    .transparentCornerRadius(of: baseImage)),
-                                                blurFactor: CGFloat(style.blur),
-                                                scale: scale) {
-            result = composed
+        let decorated: CGImage?
+        switch fill {
+        case .none:
+            decorated = corner > 0 ? roundedAlpha(flattened, corner: corner) : nil
+        case .image, .colors:
+            let outline = max(corner, ScreenshotSupport.transparentCornerRadius(of: baseImage))
+            decorated = renderBackdrop(fill, behind: flattened, imageSize: imageSize,
+                                       paddingFactor: CGFloat(style.padding), corner: corner,
+                                       outlineCorner: outline, blurFactor: CGFloat(style.blur), scale: scale)
         }
-        if downscaleTo1x, scale > 1 {
-            let target = ScreenshotSupport.downscaledSize(
-                pixelSize: CGSize(width: result.width, height: result.height), scale: scale)
-            if let smaller = resized(result, to: target) {
-                return Export(image: smaller, scale: 1)
-            }
-        }
-        return Export(image: result, scale: scale)
+        let source = decorated ?? flattened
+        let native = Export(image: source, scale: scale)
+        guard downscaleTo1x, scale > 1 else { return native }
+        let pixels = CGSize(width: source.width, height: source.height)
+        let size = ScreenshotSupport.downscaledSize(pixelSize: pixels, scale: scale)
+        return resized(source, to: size).map { Export(image: $0, scale: 1) } ?? native
     }
 
     private static func roundedAlpha(_ image: CGImage, corner: CGFloat) -> CGImage? {
-        guard let context = CGContext(data: nil,
-                                      width: image.width,
-                                      height: image.height,
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
+        guard let context = bitmap(image.width, image.height) else { return nil }
         let rect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         context.addPath(CGPath(roundedRect: rect,
                                cornerWidth: corner, cornerHeight: corner, transform: nil))
@@ -1023,14 +833,7 @@ enum ScreenshotRenderer {
                                         spotlightDimStrength: CGFloat) -> CGImage? {
         let width = baseImage.width
         let height = baseImage.height
-        guard let context = CGContext(data: nil,
-                                      width: width,
-                                      height: height,
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
+        guard let context = bitmap(width, height) else { return nil }
         context.draw(baseImage, in: CGRect(x: 0, y: 0, width: width, height: height))
         // Flip to the annotations' top-left space.
         context.translateBy(x: 0, y: CGFloat(height))
@@ -1063,14 +866,7 @@ enum ScreenshotRenderer {
         let padding = ScreenshotSupport.backdropPadding(for: imageSize, factor: paddingFactor)
         let width = Int(imageSize.width + padding * 2)
         let height = Int(imageSize.height + padding * 2)
-        guard let context = CGContext(data: nil,
-                                      width: width,
-                                      height: height,
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
+        guard let context = bitmap(width, height) else { return nil }
 
         drawFill(fill, in: context, size: CGSize(width: width, height: height))
         if blurFactor > 0, let background = context.makeImage() {
@@ -1116,61 +912,49 @@ enum ScreenshotRenderer {
             for: CGSize(width: image.width, height: image.height),
             factor: factor)
         guard radius > 0 else { return image }
-        let input = CIImage(cgImage: image)
-        let filtered = input.clampedToExtent()
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
-            .cropped(to: input.extent)
-        return blurContext.createCGImage(filtered, from: input.extent) ?? image
+        return gaussian(image, radius: Double(radius)) ?? image
     }
 
     private static func drawFill(_ fill: BackdropFill, in context: CGContext, size: CGSize) {
+        let bounds = CGRect(origin: .zero, size: size)
         switch fill {
         case .none:
-            break
+            return
+        case .image(let image):
+            drawCoverImage(image, in: context, bounds: bounds)
         case .colors(let components):
-            if components.count == 1, let single = components.first {
-                context.setFillColor(CGColor(srgbRed: single.red, green: single.green,
-                                             blue: single.blue, alpha: 1))
-                context.fill(CGRect(origin: .zero, size: size))
-            } else if components.count >= 2 {
-                let colors = components.map {
-                    CGColor(srgbRed: $0.red, green: $0.green, blue: $0.blue, alpha: 1)
-                } as CFArray
-                if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                             colors: colors,
-                                             locations: [0, 1]) {
-                    context.drawLinearGradient(gradient,
-                                               start: CGPoint(x: 0, y: size.height),
-                                               end: CGPoint(x: size.width, y: 0),
-                                               options: [])
-                }
+            let stops = components.map { CGColor(srgbRed: $0.red, green: $0.green, blue: $0.blue, alpha: 1) }
+            guard let first = stops.first else { return }
+            if stops.count == 1 {
+                context.setFillColor(first)
+                context.fill(bounds)
+                return
             }
-        case .image(let backdropImage):
-            // Aspect fill, centered, like a wallpaper on a desktop.
-            let imageWidth = CGFloat(backdropImage.width)
-            let imageHeight = CGFloat(backdropImage.height)
-            guard imageWidth > 0, imageHeight > 0 else { break }
-            let scale = max(size.width / imageWidth, size.height / imageHeight)
-            let drawSize = CGSize(width: imageWidth * scale, height: imageHeight * scale)
-            let origin = CGPoint(x: (size.width - drawSize.width) / 2,
-                                 y: (size.height - drawSize.height) / 2)
-            context.saveGState()
-            context.clip(to: CGRect(origin: .zero, size: size))
-            context.interpolationQuality = .high
-            context.draw(backdropImage, in: CGRect(origin: origin, size: drawSize))
-            context.restoreGState()
+            // Even spacing gives the two preset colours stops at 0 and 1.
+            guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                            colors: stops as CFArray, locations: nil) else { return }
+            context.drawLinearGradient(gradient, start: CGPoint(x: 0, y: size.height),
+                                       end: CGPoint(x: size.width, y: 0), options: [])
         }
     }
 
+    private static func drawCoverImage(_ image: CGImage, in context: CGContext, bounds: CGRect) {
+        guard image.width > 0, image.height > 0 else { return }
+        let source = CGSize(width: image.width, height: image.height)
+        let zoom = max(bounds.width / source.width, bounds.height / source.height)
+        let width = source.width * zoom
+        let height = source.height * zoom
+        let target = CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2,
+                            width: width, height: height)
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.clip(to: bounds)
+        context.interpolationQuality = .high
+        context.draw(image, in: target)
+    }
+
     private static func resized(_ image: CGImage, to size: CGSize) -> CGImage? {
-        guard let context = CGContext(data: nil,
-                                      width: Int(size.width),
-                                      height: Int(size.height),
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
+        guard let context = bitmap(Int(size.width), Int(size.height)) else { return nil }
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(origin: .zero, size: size))
         return context.makeImage()
@@ -1181,17 +965,17 @@ enum ScreenshotRenderer {
     /// PNG carrying the picture's pixels per point as standard DPI, the same
     /// convention the system screenshot tool writes and the store reads back.
     static func pngData(from image: CGImage, scale: CGFloat) -> Data? {
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            data, UTType.png.identifier as CFString, 1, nil)
-        else { return nil }
-        let properties = [
-            kCGImagePropertyDPIWidth: Double(scale) * 72,
-            kCGImagePropertyDPIHeight: Double(scale) * 72,
-        ] as CFDictionary
-        CGImageDestinationAddImage(destination, image, properties)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return data as Data
+        encodedImage(image, scale: scale, type: UTType.png.identifier, quality: nil)
+    }
+
+    static func encodedImage(_ image: CGImage, scale: CGFloat, type: String, quality: Double?) -> Data? {
+        let buffer = NSMutableData()
+        guard let writer = CGImageDestinationCreateWithData(buffer, type as CFString, 1, nil) else { return nil }
+        let dpi = Double(scale) * 72
+        var metadata: [CFString: Double] = [kCGImagePropertyDPIWidth: dpi, kCGImagePropertyDPIHeight: dpi]
+        metadata[kCGImageDestinationLossyCompressionQuality] = quality
+        CGImageDestinationAddImage(writer, image, metadata as CFDictionary)
+        return CGImageDestinationFinalize(writer) ? buffer as Data : nil
     }
 
     /// TIFF for the pasteboard with the same density as the PNG: the point

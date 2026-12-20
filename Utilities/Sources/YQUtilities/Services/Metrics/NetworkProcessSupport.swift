@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: track nettop snapshots and streaming section phases.
 
 import Darwin
 import Foundation
@@ -49,23 +50,15 @@ enum NetworkProcessSupport {
     /// Parses CSV output from nettop logging mode. The last section is returned,
     /// whether the command produced one cumulative section or multiple sections.
     static func parseNettopCSV(_ output: String) -> [NetworkProcessSample] {
-        var currentSection: [NetworkProcessSample] = []
-
-        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: true) {
-            let columns = csvColumns(in: String(rawLine))
-            guard !columns.isEmpty else { continue }
-
-            if columns[0] == "time" {
-                currentSection = []
-                continue
-            }
-
-            if let sample = sample(fromCSVColumns: columns) {
-                currentSection.append(sample)
-            }
+        // Reading backwards skips older sections without decoding their
+        // process names or retaining their counters.
+        var newest = [NetworkProcessSample]()
+        for line in output.split(separator: "\n").reversed() {
+            let fields = csvColumns(in: String(line))
+            if fields.first == "time" { break }
+            if let row = sample(fromCSVColumns: fields) { newest.append(row) }
         }
-
-        return currentSection
+        return newest.reversed()
     }
 
     static func sample(fromCSVLine line: String) -> NetworkProcessSample? {
@@ -122,92 +115,72 @@ enum NetworkProcessSamplingPolicy {
 }
 
 struct NetworkProcessDeltaTracker {
-    private var previousAt: TimeInterval?
-    private var previousByPID: [pid_t: NetworkProcessSample] = [:]
+    private struct Snapshot {
+        let time: TimeInterval
+        var byPID: [pid_t: NetworkProcessSample]
+    }
+
     private let maxGap: TimeInterval
+    private var snapshot: Snapshot?
 
     init(maxGap: TimeInterval = NetworkProcessSamplingPolicy.maxDeltaGap) {
         self.maxGap = maxGap
     }
 
-    /// Whether the next `rates(from:now:)` call can produce deltas, or will
-    /// only prime the baseline and return nothing.
     func hasBaseline(now: TimeInterval) -> Bool {
-        guard let previousAt else { return false }
-        return now > previousAt && now - previousAt <= maxGap
+        guard let snapshot else { return false }
+        return now > snapshot.time && now - snapshot.time <= maxGap
     }
 
     mutating func rates(from samples: [NetworkProcessSample],
                         now: TimeInterval) -> [NetworkProcessSample] {
-        defer {
-            previousAt = now
-            previousByPID = Dictionary(uniqueKeysWithValues: samples.map { ($0.pid, $0) })
+        let prior = hasBaseline(now: now) ? snapshot : nil
+        var next = Snapshot(time: now, byPID: [:])
+        next.byPID.reserveCapacity(samples.count)
+        var result: [NetworkProcessSample] = []
+        for current in samples {
+            next.byPID[current.pid] = current
+            guard let prior, let old = prior.byPID[current.pid] else { continue }
+            let elapsed = now - prior.time
+            func delta(_ a: Double, _ b: Double) -> Double {
+                b >= a ? (b - a) / elapsed : 0
+            }
+            let down = delta(old.bytesIn, current.bytesIn)
+            let up = delta(old.bytesOut, current.bytesOut)
+            if down > 0 || up > 0 {
+                result.append(NetworkProcessSample(pid: current.pid, name: current.name,
+                                                   bytesIn: down, bytesOut: up))
+            }
         }
-
-        guard let previousAt,
-              now > previousAt,
-              now - previousAt <= maxGap
-        else { return [] }
-
-        let elapsed = now - previousAt
-        return samples.compactMap { sample in
-            guard let previous = previousByPID[sample.pid] else { return nil }
-            let bytesIn = sample.bytesIn >= previous.bytesIn
-                ? (sample.bytesIn - previous.bytesIn) / elapsed
-                : 0
-            let bytesOut = sample.bytesOut >= previous.bytesOut
-                ? (sample.bytesOut - previous.bytesOut) / elapsed
-                : 0
-            guard bytesIn > 0 || bytesOut > 0 else { return nil }
-            return NetworkProcessSample(pid: sample.pid,
-                                        name: sample.name,
-                                        bytesIn: bytesIn,
-                                        bytesOut: bytesOut)
-        }
+        snapshot = next
+        return result
     }
 
-    mutating func reset() {
-        previousAt = nil
-        previousByPID = [:]
-    }
+    mutating func reset() { snapshot = nil }
 }
 
 struct NetworkProcessDeltaStreamParser {
-    private var hasOpenSection = false
-    private var didSkipInitialCumulativeSection = false
-    private var currentSection: [NetworkProcessSample] = []
+    private enum Phase { case awaitingHeader, cumulative, deltas }
+    private var phase = Phase.awaitingHeader
+    private var rows: [NetworkProcessSample] = []
 
     mutating func consumeCSVLine(_ line: String) -> [NetworkProcessSample]? {
-        let columns = NetworkProcessSupport.csvColumns(in: line)
-        guard !columns.isEmpty else { return nil }
-
-        if columns[0] == "time" {
-            return finishSection()
+        let fields = NetworkProcessSupport.csvColumns(in: line)
+        if fields.first != "time" {
+            if phase == .deltas, let row = NetworkProcessSupport.sample(fromCSVColumns: fields) {
+                rows.append(row)
+            }
+            return nil
         }
-
-        guard hasOpenSection else { return nil }
-        if let sample = NetworkProcessSupport.sample(fromCSVColumns: columns) {
-            currentSection.append(sample)
+        switch phase {
+        case .awaitingHeader: phase = .cumulative
+        case .cumulative: phase = .deltas
+        case .deltas:
+            defer { rows = [] }
+            return rows
         }
         return nil
     }
 
-    mutating func reset() {
-        hasOpenSection = false
-        didSkipInitialCumulativeSection = false
-        currentSection = []
-    }
-
-    private mutating func finishSection() -> [NetworkProcessSample]? {
-        defer { currentSection.removeAll() }
-        guard hasOpenSection else {
-            hasOpenSection = true
-            return nil
-        }
-        guard didSkipInitialCumulativeSection else {
-            didSkipInitialCumulativeSection = true
-            return nil
-        }
-        return currentSection
-    }
+    mutating func reset() { self = Self() }
 }

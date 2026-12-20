@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Tie exclusive scratch locks to scoped lease objects.
 
 import Darwin
 import Foundation
@@ -20,75 +21,74 @@ final class RecorderGIFWorkspace {
 
     let folder: URL
     var fileURL: URL { folder.appendingPathComponent("animation.gif") }
-    private var lease: Int32
+    private var lease: Lease?
 
     init(root: URL = RecorderGIFWorkspace.root) throws {
-        let rootLease = try Self.lockRoot(root)
-        defer { Darwin.close(rootLease) }
-        Self.sweepUnlocked(root: root)
-        folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        lease = Self.openLease(in: folder)
-        guard lease >= 0, flock(lease, LOCK_EX | LOCK_NB) == 0 else {
-            if lease >= 0 { Darwin.close(lease) }
-            lease = -1
-            try? FileManager.default.removeItem(at: folder)
+        let manager = FileManager.default
+        guard PrivateFileStore.createDirectory(at: root, container: root) else {
             throw CocoaError(.fileWriteUnknown)
         }
+
+        // Hold the root across both mkdir and locking the new folder.
+        let destination = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        lease = try Self.exclusively(in: root) {
+            try manager.createDirectory(at: destination, withIntermediateDirectories: false,
+                                        attributes: [.posixPermissions: 0o700])
+            guard let ticket = Lease(destination, wait: false) else {
+                try? manager.removeItem(at: destination)
+                throw CocoaError(.fileWriteUnknown)
+            }
+            return ticket
+        }
+        folder = destination
     }
 
     deinit { discard() }
 
     func discard() {
-        guard lease >= 0 else { return }
-        // Keep the lock until removal completes. An unsuccessful removal will
-        // be retried by a later sweep once the lease is released.
+        guard lease != nil else { return }
         try? FileManager.default.removeItem(at: folder)
-        Darwin.close(lease)
-        lease = -1
+        lease = nil
     }
 
     static func sweep(root: URL = RecorderGIFWorkspace.root) {
         guard FileManager.default.fileExists(atPath: root.path),
-              let rootLease = try? lockRoot(root) else { return }
-        defer { Darwin.close(rootLease) }
-        sweepUnlocked(root: root)
+              PrivateFileStore.createDirectory(at: root, container: root) else { return }
+        try? exclusively(in: root) {}
     }
 
-    private static func lockRoot(_ root: URL) throws -> Int32 {
-        guard PrivateFileStore.createDirectory(at: root, container: root) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        let lease = openLease(in: root)
-        // Serialize folder creation with sweeping so a new, as-yet-unlocked
-        // directory can never be mistaken for an abandoned export.
-        guard lease >= 0, flock(lease, LOCK_EX) == 0 else {
-            if lease >= 0 { Darwin.close(lease) }
-            throw CocoaError(.fileWriteUnknown)
-        }
-        return lease
-    }
-
-    private static func openLease(in folder: URL) -> Int32 {
-        Darwin.open(folder.appendingPathComponent(".lease").path,
-                    O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-    }
-
-    private static func sweepUnlocked(root: URL) {
-        let manager = FileManager.default
-        guard let folders = try? manager.contentsOfDirectory(
-            at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return }
-        for folder in folders {
-            guard UUID(uuidString: folder.lastPathComponent) != nil,
-                  let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-                  values.isDirectory == true, values.isSymbolicLink != true else { continue }
-            let lease = openLease(in: folder)
-            guard lease >= 0 else { continue }
-            if flock(lease, LOCK_EX | LOCK_NB) == 0 {
-                try? manager.removeItem(at: folder)
+    private static func exclusively<T>(in root: URL, afterSweep: () throws -> T) throws -> T {
+        guard let gate = Lease(root, wait: true) else { throw CocoaError(.fileWriteUnknown) }
+        return try withExtendedLifetime(gate) {
+            let manager = FileManager.default
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+            let entries = try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys))
+            for url in entries ?? [] where UUID(uuidString: url.lastPathComponent) != nil {
+                guard let info = try? url.resourceValues(forKeys: keys),
+                      info.isDirectory == true, info.isSymbolicLink != true,
+                      let abandoned = Lease(url, wait: false) else { continue }
+                withExtendedLifetime(abandoned) { try? manager.removeItem(at: url) }
             }
-            Darwin.close(lease)
+            return try afterSweep()
         }
+    }
+
+    /// Only the root lock blocks. Losing a folder lock means another
+    /// export still owns it, and sweeping must leave that folder alone.
+    private final class Lease {
+        private let descriptor: Int32
+
+        init?(_ directory: URL, wait: Bool) {
+            let path = directory.appendingPathComponent(".lease").path
+            let fd = Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { return nil }
+            guard flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB) == 0 else {
+                Darwin.close(fd)
+                return nil
+            }
+            descriptor = fd
+        }
+
+        deinit { Darwin.close(descriptor) }
     }
 }

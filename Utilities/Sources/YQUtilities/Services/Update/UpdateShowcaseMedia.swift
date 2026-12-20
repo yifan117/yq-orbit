@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Separate verified cache writes from showcase loading.
 
 import Combine
 import Foundation
@@ -73,21 +74,20 @@ final class UpdateShowcaseMediaLoader: ObservableObject {
     func load() {
         // The managed companion does not download another project’s release showcase.
         if AppInfo.managedByOrbit { state = .failed; return }
-        if case .ready = state { return }
-        if case .loading = state { return }
-
-        if let local = UpdateShowcaseInfo.localDeveloperMediaURL {
-            state = .ready(local)
+        switch state {
+        case .loading, .ready: return
+        case .idle, .failed: break
+        }
+        if let override = UpdateShowcaseInfo.localDeveloperMediaURL {
+            state = .ready(override)
             return
         }
-
-        let cached = UpdateShowcaseInfo.cachedMediaURL
-        if UpdateShowcaseInfo.mediaIsTrusted(at: cached) {
-            state = .ready(cached)
+        let target = UpdateShowcaseInfo.cachedMediaURL
+        guard !UpdateShowcaseInfo.mediaIsTrusted(at: target) else {
+            state = .ready(target)
             return
         }
-        try? FileManager.default.removeItem(at: cached)
-
+        try? FileManager.default.removeItem(at: target)
         state = .loading
         // The checksum is verified after the download, so it cannot stop a
         // response from filling the disk on the way there; the byte ceiling
@@ -103,24 +103,8 @@ final class UpdateShowcaseMediaLoader: ObservableObject {
                     guard let self else { return }
                     self.session?.finishTasksAndInvalidate()
                     DispatchQueue.main.async { self.session = nil }
-                    let ok = (response as? HTTPURLResponse)
-                        .map { (200..<300).contains($0.statusCode) } ?? true
-                    guard let tempURL, error == nil, ok,
-                          UpdateShowcaseInfo.mediaIsTrusted(at: tempURL) else {
-                        DispatchQueue.main.async { self.state = .failed }
-                        return
-                    }
-                    do {
-                        try FileManager.default.createDirectory(
-                            at: UpdateShowcaseInfo.cacheDirectory,
-                            withIntermediateDirectories: true)
-                        let target = UpdateShowcaseInfo.cachedMediaURL
-                        try? FileManager.default.removeItem(at: target)
-                        try FileManager.default.moveItem(at: tempURL, to: target)
-                        DispatchQueue.main.async { self.state = .ready(target) }
-                    } catch {
-                        DispatchQueue.main.async { self.state = .failed }
-                    }
+                    let result = Self.cache(tempURL, response: response, error: error)
+                    DispatchQueue.main.async { self.state = result }
                 })
         } catch {
             state = .failed
@@ -133,6 +117,19 @@ final class UpdateShowcaseMediaLoader: ObservableObject {
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         self.session = session
         session.dataTask(with: UpdateShowcaseInfo.remoteMediaURL).resume()
+    }
+
+    private static func cache(_ file: URL?, response: URLResponse?, error: Error?) -> State {
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) { return .failed }
+        guard error == nil, let file, UpdateShowcaseInfo.mediaIsTrusted(at: file) else { return .failed }
+        let storage = FileManager.default
+        let destination = UpdateShowcaseInfo.cachedMediaURL
+        do {
+            try storage.createDirectory(at: UpdateShowcaseInfo.cacheDirectory, withIntermediateDirectories: true)
+            try? storage.removeItem(at: destination)
+            try storage.moveItem(at: file, to: destination)
+            return .ready(destination)
+        } catch { return .failed }
     }
 
     func cancel() {

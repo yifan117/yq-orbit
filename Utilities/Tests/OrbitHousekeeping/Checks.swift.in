@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+
+import Foundation
+
+// Insert suite
+
+enum AutoQuitSupport {
+    // Insert support
+}
+
+// Control both uptime and timer delivery. No Accessibility or window server calls.
+final class Watch {
+    typealias AXUIElement = Int
+    typealias AXObserver = Int
+    struct DispatchTime {
+        static func now() -> Self { Self(origin: ProcessInfo.processInfo.systemUptime) }
+        let origin: Double
+        static func + (time: Self, offset: Double) -> Double { time.origin + offset }
+    }
+    final class ProcessInfo {
+        static let processInfo = ProcessInfo()
+        var systemUptime = 0.0
+    }
+    final class DispatchQueue {
+        static let main = DispatchQueue()
+        var timers: [(deadline: Double, fire: () -> Void)] = []
+        func asyncAfter(deadline: Double, execute: @escaping () -> Void) {
+            timers.append((deadline, execute))
+        }
+    }
+    private static let windowScanBudget = 1.0
+    private static let windowWatchRetryOffsets = [0.5, 1.5, 4.0]
+    private var windowWatchRetries: [pid_t: WindowWatchRetryState] = [:]
+    private var running = true
+    private var observers: [pid_t: AXObserver] = [7: 1]
+    private var hadWindows: [pid_t: Bool] = [:]
+    private var listed: [Int] = []
+    private var failed: Int?
+    private var server: Bool?
+    private var serverQueries = 0
+    private var scans = 0
+    private var expireScan = false
+
+    func AXUIElementCreateApplication(_ pid: pid_t) -> AXUIElement { Int(pid) }
+    func standardWindows(of app: AXUIElement, pid: pid_t, deadline: Double,
+                         onWindow: (AXUIElement) -> Void) -> (windows: [Int], evidence: Bool) {
+        scans += 1
+        listed.forEach(onWindow)
+        if expireScan { ProcessInfo.processInfo.systemUptime = deadline }
+        return (listed, true)
+    }
+    func watch(window: AXUIElement, observer: AXObserver, refcon: UnsafeMutableRawPointer,
+               deadline: Double) -> Bool { window != failed }
+    func hasWindowServerUserWindow(pid: pid_t) -> Bool? {
+        serverQueries += 1
+        return server
+    }
+
+    // Insert watch
+
+    func check(_ suite: TestSuite) {
+        let queue = DispatchQueue.main
+        let clock = ProcessInfo.processInfo
+        func scan() { refreshWindows(pid: 7, observer: 1) }
+        scan()
+        scan()
+        suite.expect(queue.timers.map(\.deadline) == [0.5] && hadWindows[7] == nil,
+                     "empty launch scans share a single pending retry")
+        clock.systemUptime = 1.0
+        server = true
+        queue.timers.removeFirst().fire()
+        suite.expect(hadWindows[7] == true && queue.timers.map(\.deadline) == [1.5],
+                     "server-only evidence marks the app and a late retry preserves the origin")
+
+        listed = [11, 12]
+        failed = 12
+        queue.timers.removeFirst().fire()
+        suite.expect(queue.timers.map(\.deadline) == [4] && serverQueries == 3,
+                     "one refused registration retries without a server scan")
+        queue.timers.removeFirst().fire()
+        suite.expect(queue.timers.isEmpty, "a permanent refusal exhausts the retry round")
+
+        rearmWindowWatchRetries()
+        rearmWindowWatchRetries()
+        let before = scans
+        queue.timers.removeFirst().fire()
+        suite.expect(scans == before && queue.timers.count == 1, "stale timer leaves the new Space's retry intact")
+        failed = nil
+        queue.timers.removeFirst().fire()
+        suite.expect(scans == before + 1 && windowWatchRetries.isEmpty, "complete coverage retires the round")
+
+        expireScan = true
+        scan()
+        suite.expect(queue.timers.count == 1, "coverage exactly at the deadline is provisional")
+        expireScan = false
+        listed = []
+        server = false
+        scan()
+        let afterClose = scans
+        queue.timers.removeFirst().fire()
+        suite.expect(scans == afterClose && queue.timers.isEmpty && windowWatchRetries.isEmpty,
+                     "a last-window close retires a pending timer even if its callback arrives later")
+    }
+}
+
+protocol View {}
+struct AppPickerView: View {
+    let canBrowseApplications: Bool
+    let acceptsExecutables: Bool
+    let onCancel: () -> Void
+    let onSelect: (URL) -> Void
+    let onSelectApp: (InstalledApps.App) -> Void
+    let loadApps: () -> [InstalledApps.App]
+}
+enum InstalledApps {
+    struct App { let url: URL; let explicitIdentity: String? }
+    static func installedBundleApplications(excluding: Set<String>, includeRunningApplications: Bool,
+                                             acceptsExecutables: Bool) -> [App] {
+        precondition(excluding == ["demo"] && includeRunningApplications && !acceptsExecutables)
+        return []
+    }
+}
+enum MouseAppExceptionSupport {
+    static var reads = 0
+    static func pickedIdentity(for url: URL) -> String? {
+        reads += 1
+        return url.lastPathComponent == "missing" ? nil : url.path
+    }
+    static func isExecutablePathIdentity(_ identity: String) -> Bool { identity.hasPrefix("/") }
+}
+struct Picker {
+    final class State {
+        var visible = true
+        var additions: [String] = []
+    }
+    private let state = State()
+    let bundleIDs = ["demo", "demo"]
+    let reachesEveryApp = true
+    var acceptsExecutables = false
+    var showingAppPicker: Bool {
+        get { state.visible }
+        nonmutating set { state.visible = newValue }
+    }
+    var additions: [String] { state.additions }
+    func onAdd(_ identity: String) {
+        precondition(!showingAppPicker)
+        state.additions.append(identity)
+    }
+
+    // Insert picker
+
+    mutating func check(_ suite: TestSuite) {
+        let url = URL(fileURLWithPath: "/fixture/tool", isDirectory: false)
+        let picker = appPickerSheet as! AppPickerView
+        _ = picker.loadApps()
+        picker.onSelectApp(.init(url: url, explicitIdentity: "demo.app"))
+        suite.expect(additions == ["demo.app"] && MouseAppExceptionSupport.reads == 0,
+                     "explicit identities bypass resolution")
+        showingAppPicker = true
+        picker.onSelectApp(.init(url: url, explicitIdentity: url.path))
+        suite.expect(!showingAppPicker && additions.count == 1, "app-only lists reject explicit paths")
+        showingAppPicker = true
+        picker.onSelect(url)
+        suite.expect(!showingAppPicker && additions.count == 1, "browsing cannot bypass path policy")
+        acceptsExecutables = true
+        let tools = appPickerSheet as! AppPickerView
+        showingAppPicker = true
+        tools.onSelectApp(.init(url: url, explicitIdentity: nil))
+        suite.expect(additions == ["demo.app", url.path], "a missing identity falls back to the file")
+        showingAppPicker = true
+        tools.onSelect(url.appendingPathComponent("missing", isDirectory: false))
+        suite.expect(!showingAppPicker && additions.count == 2, "an unresolved file dismisses without adding")
+    }
+}
+
+let suite = TestSuite()
+Watch().check(suite)
+var picker = Picker()
+picker.check(suite)
+OrbitHousekeepingRegressionTests.run(suite)
+suite.finish()

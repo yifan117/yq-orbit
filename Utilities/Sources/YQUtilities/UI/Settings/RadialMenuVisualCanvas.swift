@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import SwiftUI
@@ -216,33 +217,24 @@ struct RadialMenuVisualCanvas: View {
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named("RadialCanvas"))
                     .onChanged { value in
-                        let distance = hypot(value.translation.width, value.translation.height)
-                        if distance > 6 {
-                            draggingIndex = index
-                            dragPosition = value.location
-
-                            let dx = value.location.x - center.x
-                            let dyUp = center.y - value.location.y
-                            let angle = RadialMenuGeometry.angle(dx: dx, dyUp: dyUp)
-                            if let slot = RadialMenuGeometry.index(forAngle: angle, itemCount: count) {
-                                targetIndex = slot
-                            }
-                        }
+                        guard !isClick(value.translation) else { return }
+                        draggingIndex = index
+                        dragPosition = value.location
+                        let angle = RadialMenuGeometry.angle(dx: value.location.x - center.x,
+                                                             dyUp: center.y - value.location.y)
+                        targetIndex = RadialMenuGeometry.index(forAngle: angle, itemCount: count) ?? targetIndex
                     }
                     .onEnded { value in
-                        let distance = hypot(value.translation.width, value.translation.height)
-                        if distance <= 6 {
-                            onSelect(item)
-                        } else if let from = draggingIndex, let to = targetIndex, from != to,
-                                  items.indices.contains(from), items.indices.contains(to) {
-                            let source = items[from]
-                            let dest = items[to]
-                            withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.8)) {
-                                onReorder(source, dest)
-                            }
+                        defer {
+                            draggingIndex = nil
+                            targetIndex = nil
                         }
-                        draggingIndex = nil
-                        targetIndex = nil
+                        guard !isClick(value.translation) else { onSelect(item); return }
+                        guard let start = draggingIndex, let end = targetIndex, start != end,
+                              items.indices.contains(start), items.indices.contains(end) else { return }
+                        let pair = (items[start], items[end])
+                        let motion = Animation.spring(response: 0.25, dampingFraction: 0.8)
+                        withAnimation(reduceMotion ? nil : motion) { onReorder(pair.0, pair.1) }
                     }
             )
             .contextMenu {
@@ -261,6 +253,10 @@ struct RadialMenuVisualCanvas: View {
             }
             .accessibilityLabel(item.displayName(text))
         }
+    }
+
+    private func isClick(_ delta: CGSize) -> Bool {
+        hypot(delta.width, delta.height) <= 6
     }
 
     // MARK: - Center Hub
@@ -290,52 +286,58 @@ struct RadialMenuVisualCanvas: View {
 
     @ViewBuilder
     private var hubContent: some View {
-        if let target = targetIndex, items.indices.contains(target) {
+        let mode = hubMode
+        switch mode {
+        case .swap(let item):
             VStack(spacing: 2) {
-                Image(systemName: "arrow.triangle.swap")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(profileColor)
-                Text(items[target].displayName(text))
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
+                hubIcon("arrow.triangle.swap", size: 13)
+                hubTitle(item, size: 9)
             }
             .padding(.horizontal, 4)
-        } else if let index = hoveredIndex, items.indices.contains(index) {
-            let item = items[index]
+        case .preview(let item):
             VStack(spacing: 1) {
-                Text(item.displayName(text))
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
+                hubTitle(item, size: 10)
                 Text(kindLabel(for: item))
                     .font(.system(size: 8, weight: .medium))
                     .foregroundStyle(.white.opacity(0.6))
             }
             .padding(.horizontal, 6)
-        } else if openSubmenu != nil {
+        case .back, .add:
+            let back = mode == .back
             VStack(spacing: 3) {
-                Image(systemName: "chevron.backward")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(profileColor)
-                Text(text.backButton)
-                    .font(.system(size: 9, weight: .medium))
+                hubIcon(back ? "chevron.backward" : "plus", size: back ? 12 : 14)
+                Text(back ? text.backButton : text.addButton)
+                    .font(.system(size: back ? 9 : 8, weight: .medium))
                     .foregroundStyle(.white.opacity(0.7))
             }
-        } else if items.isEmpty {
-            VStack(spacing: 3) {
-                Image(systemName: "plus")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(profileColor)
-                Text(text.addButton)
-                    .font(.system(size: 8, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.7))
-            }
-        } else {
+        case .brand:
             BrandMark(width: 28, tint: Color.white.opacity(0.85))
         }
+    }
+
+    private enum HubMode: Equatable {
+        case swap(RadialMenuItem), preview(RadialMenuItem), back, add, brand
+    }
+
+    private var hubMode: HubMode {
+        if let targetIndex, items.indices.contains(targetIndex) { return .swap(items[targetIndex]) }
+        if let hoveredIndex, items.indices.contains(hoveredIndex) { return .preview(items[hoveredIndex]) }
+        if openSubmenu != nil { return .back }
+        return items.isEmpty ? .add : .brand
+    }
+
+    private func hubIcon(_ symbol: String, size: CGFloat) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: size, weight: .bold))
+            .foregroundStyle(profileColor)
+    }
+
+    private func hubTitle(_ item: RadialMenuItem, size: CGFloat) -> some View {
+        Text(item.displayName(text))
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(.white)
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
     }
 
     // MARK: - Floating Dragged Chip
@@ -404,25 +406,31 @@ private struct RadialCanvasChip: View {
 
     @ViewBuilder
     private var chipIcon: some View {
-        if item.mediaKey == .nowPlaying {
-            Image(systemName: "music.note")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(isHighlighted ? AnyShapeStyle(.white) : AnyShapeStyle(.white.opacity(0.9)))
-        } else if item.symbolName.isEmpty, let customImage = RadialMenuIconStore.customIcon(for: item) {
-            Image(nsImage: customImage)
+        switch artwork {
+        case .image(let image):
+            Image(nsImage: image)
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 26, height: 26)
-        } else if item.usesFileIcon {
-            Image(nsImage: RadialMenuIconStore.fileIcon(for: item.payload))
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 26, height: 26)
-        } else {
-            Image(systemName: item.effectiveSymbolName)
+        case .symbol(let name):
+            Image(systemName: name)
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(isHighlighted ? AnyShapeStyle(.white) : AnyShapeStyle(.white.opacity(0.9)))
         }
+    }
+
+    private enum Artwork {
+        case symbol(String)
+        case image(NSImage)
+    }
+
+    private var artwork: Artwork {
+        if item.mediaKey == .nowPlaying { return .symbol("music.note") }
+        if item.symbolName.isEmpty, let custom = RadialMenuIconStore.customIcon(for: item) {
+            return .image(custom)
+        }
+        if item.usesFileIcon { return .image(RadialMenuIconStore.fileIcon(for: item.payload)) }
+        return .symbol(item.effectiveSymbolName)
     }
 }
 

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Resolve date components independently and clamp editor offsets by bounded indexing.
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import Foundation
 
@@ -38,16 +40,18 @@ extension TextSnippet {
     /// falls back to the behavior of its day (exact matching, no folder,
     /// visible in the library).
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(UUID.self, forKey: .id)
-        name = try container.decode(String.self, forKey: .name)
-        trigger = try container.decode(String.self, forKey: .trigger)
-        replacement = try container.decode(String.self, forKey: .replacement)
-        expansion = try container.decode(Expansion.self, forKey: .expansion)
-        enabled = try container.decode(Bool.self, forKey: .enabled)
-        ignoresCase = try container.decodeIfPresent(Bool.self, forKey: .ignoresCase) ?? false
-        folder = try container.decodeIfPresent(String.self, forKey: .folder) ?? ""
-        showsInLibrary = try container.decodeIfPresent(Bool.self, forKey: .showsInLibrary) ?? true
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        // Require every field from the original format. Later additions
+        // inherit the model defaults when a legacy row omits them.
+        try self.init(id: values.decode(UUID.self, forKey: .id),
+                      name: values.decode(String.self, forKey: .name),
+                      trigger: values.decode(String.self, forKey: .trigger),
+                      replacement: values.decode(String.self, forKey: .replacement),
+                      expansion: values.decode(Expansion.self, forKey: .expansion),
+                      enabled: values.decode(Bool.self, forKey: .enabled))
+        ignoresCase = try values.decodeIfPresent(Bool.self, forKey: .ignoresCase) ?? ignoresCase
+        folder = try values.decodeIfPresent(String.self, forKey: .folder) ?? folder
+        showsInLibrary = try values.decodeIfPresent(Bool.self, forKey: .showsInLibrary) ?? showsInLibrary
     }
 }
 
@@ -121,31 +125,31 @@ enum TextSnippetSupport {
         return String(next.suffix(bufferLimit))
     }
 
-    /// The snippet whose trigger the buffer just completed for the given
-    /// expansion mode. The longest trigger wins, so ";email2" beats ";email"
-    /// the way the user expects.
+    /// Prefer the longest completed suffix, keeping the first stored snippet
+    /// on a tie. Visibility only affects the library.
     static func match(buffer: String,
                       expansion: TextSnippet.Expansion,
                       snippets: [TextSnippet]) -> TextSnippet? {
-        var best: TextSnippet?
-        for snippet in snippets where snippet.enabled
-            && snippet.expansion == expansion
-            && !snippet.trigger.isEmpty
-            && completes(buffer, trigger: snippet.trigger, ignoresCase: snippet.ignoresCase) {
-            if let current = best, current.trigger.count >= snippet.trigger.count { continue }
-            best = snippet
+        var longest = 0
+        var winner: TextSnippet?
+        for candidate in snippets where candidate.enabled && candidate.expansion == expansion {
+            let width = candidate.trigger.count
+            guard width > longest,
+                  completes(buffer, trigger: candidate.trigger, ignoresCase: candidate.ignoresCase)
+            else { continue }
+            longest = width
+            winner = candidate
         }
-        return best
+        return winner
     }
 
-    /// Whether the buffer just finished typing the trigger. The insensitive
-    /// path compares exactly `trigger.count` characters, so the deletes the
-    /// expansion posts always erase precisely what the user typed.
+    /// Take the suffix before case folding. A fold can change the number of
+    /// characters, but backspaces must never reach beyond the typed suffix.
     static func completes(_ buffer: String, trigger: String, ignoresCase: Bool) -> Bool {
-        guard ignoresCase else { return buffer.hasSuffix(trigger) }
-        guard buffer.count >= trigger.count else { return false }
-        return String(buffer.suffix(trigger.count))
-            .compare(trigger, options: .caseInsensitive) == .orderedSame
+        if !ignoresCase { return buffer.hasSuffix(trigger) }
+        guard let start = buffer.index(buffer.endIndex, offsetBy: -trigger.count,
+                                       limitedBy: buffer.startIndex) else { return false }
+        return String(buffer[start...]).caseInsensitiveCompare(trigger) == .orderedSame
     }
 
     /// The part of `trigger` the expansion's backspaces clear, as it was
@@ -167,13 +171,10 @@ enum TextSnippetSupport {
                                swallowed: String)
         -> (snippet: TextSnippet, deleteCount: Int, typedTrigger: String)? {
         guard let snippet = match(buffer: buffer, expansion: expansion, snippets: snippets) else { return nil }
-        return (snippet,
-                max(0, snippet.trigger.count - swallowed.count),
-                typedTrigger(snippet.trigger, buffer: buffer, swallowed: swallowed))
+        let typed = typedTrigger(snippet.trigger, buffer: buffer, swallowed: swallowed)
+        return (snippet, typed.count, typed)
     }
 
-    /// Replaces the dynamic variables. Unknown {{tags}} pass through
-    /// untouched, so a typo stays visible instead of vanishing silently.
     /// The one variable whose value comes from somewhere that can hang: the
     /// general pasteboard may hold content an app renders only on demand, and
     /// an app that stops answering never answers. Both expansion paths ask
@@ -213,16 +214,16 @@ enum TextSnippetSupport {
                                    typed: String,
                                    focusedSelection: (range: NSRange, textLength: Int)?,
                                    textBefore: (NSRange) -> String?) -> Int {
-        guard deleteCount > 0, !typed.isEmpty, let focusedSelection else { return deleteCount }
-        let range = focusedSelection.range
-        let typedLength = typed.utf16.count
-        guard range.length > 0,
-              range.location >= typedLength,
-              NSMaxRange(range) == focusedSelection.textLength
-        else { return deleteCount }
-        guard let before = textBefore(NSRange(location: range.location - typedLength, length: typedLength))
-        else { return deleteCount }
-        return before.compare(typed, options: .caseInsensitive) == .orderedSame ? deleteCount + 1 : deleteCount
+        guard deleteCount > 0, deleteCount < Int.max, !typed.isEmpty,
+              let (selection, length) = focusedSelection else { return deleteCount }
+        let width = typed.utf16.count
+        // Subtract only after validating the bounds. An invalid AX range
+        // (including NSNotFound) must not overflow or prompt a text read.
+        guard selection.location >= width, selection.location < length,
+              selection.length == length - selection.location else { return deleteCount }
+        let preceding = NSRange(location: selection.location - width, length: width)
+        guard textBefore(preceding)?.caseInsensitiveCompare(typed) == .orderedSame else { return deleteCount }
+        return deleteCount + 1
     }
 
     static func expand(_ replacement: String,
@@ -230,109 +231,100 @@ enum TextSnippetSupport {
                        clipboard: String?,
                        locale: Locale = .current) -> String {
         guard replacement.contains("{{") else { return replacement }
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = locale
-        dateFormatter.dateStyle = .medium
-        dateFormatter.timeStyle = .none
-        let timeFormatter = DateFormatter()
-        timeFormatter.locale = locale
-        timeFormatter.dateStyle = .none
-        timeFormatter.timeStyle = .short
-        let dateText = dateFormatter.string(from: date)
-        let timeText = timeFormatter.string(from: date)
-        let expanded = replacement
-            .replacingOccurrences(of: "{{date}}", with: dateText)
-            .replacingOccurrences(of: "{{time}}", with: timeText)
-            .replacingOccurrences(of: "{{datetime}}", with: "\(dateText) \(timeText)")
-        // The clipboard goes in last so pasted text is never re-expanded.
-        return expandingFormattedDates(expanded, date: date, locale: locale)
-            .replacingOccurrences(of: "{{clipboard}}", with: clipboard ?? "")
+        // Resolve built-ins first, including when embedded in a custom pattern.
+        func styled(_ dateStyle: DateFormatter.Style, _ timeStyle: DateFormatter.Style) -> String {
+            let formatter = DateFormatter()
+            formatter.locale = locale
+            formatter.dateStyle = dateStyle
+            formatter.timeStyle = timeStyle
+            return formatter.string(from: date)
+        }
+        lazy var day = styled(.medium, .none)
+        lazy var clock = styled(.none, .short)
+        var source = replacement
+        for kind in DateVariableKind.allCases {
+            let marker = "{{\(kind.rawValue)}}"
+            guard source.contains(marker) else { continue }
+            let value: String
+            switch kind {
+            case .date: value = day
+            case .time: value = clock
+            case .datetime: value = day + " " + clock
+            }
+            source = source.replacingOccurrences(of: marker, with: value)
+        }
+
+        var output = ""
+        var cursor = source.startIndex
+        lazy var formatter = DateFormatter()
+        while let token = DateToken.next(in: source, from: cursor) {
+            output += source[cursor..<token.range.lowerBound]
+            output += formatted(date, pattern: token.pattern, zone: token.identifier,
+                                locale: locale, using: formatter)
+            cursor = token.range.upperBound
+        }
+        output += source[cursor...]
+        // Insert the clipboard only after all parsing. Its contents are literal.
+        return output.replacingOccurrences(of: "{{clipboard}}", with: clipboard ?? "")
     }
 
-    /// The date variables also take an explicit pattern after a colon, in the
-    /// system's own date-format language: {{date:yyyy-MM-dd}}, and the same
-    /// for time and datetime so every spelling works. The pattern keeps the
-    /// user's locale, so month and weekday names come out in their language.
-    /// A variant with an explicit IANA identifier after the kind,
-    /// {{date-tz(America/New_York):yyyy-MM-dd}}, overrides the device's
-    /// current time zone for that one token.
-    private static let formattedDateKinds = ["date", "time", "datetime"]
-
-    /// Configures a DateFormatter's pattern and timezone override. Called by
-    /// both expandingFormattedDates and configuredFormatter to ensure a single
-    /// place decides how these two properties map from pattern and identifier.
-    private static func configure(_ formatter: DateFormatter,
-                                  pattern: String,
-                                  timeZoneIdentifier: String?) {
+    private static func formatted(_ date: Date, pattern: String, zone: String?,
+                                  locale: Locale, using formatter: DateFormatter) -> String {
+        formatter.locale = locale
         formatter.dateFormat = pattern
-        formatter.timeZone = timeZoneIdentifier.flatMap { TimeZone(identifier: $0) }
+        formatter.timeZone = zone.flatMap { TimeZone(identifier: $0) }
+        return formatter.string(from: date)
     }
 
-    /// A fresh formatter for one-off use (a preview), as opposed to
-    /// expandingFormattedDates's single instance reused across a whole
-    /// replacement string's tokens.
-    private static func configuredFormatter(pattern: String,
-                                            timeZoneIdentifier: String?,
-                                            locale: Locale) -> DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        configure(formatter, pattern: pattern, timeZoneIdentifier: timeZoneIdentifier)
-        return formatter
-    }
+    /// Both editor hit testing and expansion use the same source ranges.
+    private struct DateToken {
+        let range: Range<String.Index>
+        let kind: DateVariableKind
+        let pattern: String
+        let identifier: String?
 
-    private static func expandingFormattedDates(_ text: String,
-                                                date: Date,
-                                                locale: Locale) -> String {
-        guard formattedDateKinds.contains(where: { text.contains("{{\($0)") }) else { return text }
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        var result = ""
-        var rest = Substring(text)
-        while let start = rest.range(of: "{{") {
-            result += rest[..<start.lowerBound]
-            let tail = rest[start.lowerBound...]
-            guard let close = tail.range(of: "}}"),
-                  let match = formattedPattern(in: tail[..<close.lowerBound]) else {
-                result += "{{"
-                rest = rest[start.upperBound...]
-                continue
+        static func next(in text: String, from cursor: String.Index) -> DateToken? {
+            var remaining = text[cursor...]
+            while let open = remaining.range(of: "{{"),
+                  let close = remaining[open.upperBound...].range(of: "}}") {
+                // A malformed opening may precede a valid token. Reuse the
+                // same closing braces while trying later openings inside it.
+                var start = open
+                while true {
+                    let body = text[start.upperBound..<close.lowerBound]
+                    if let token = DateToken(body, range: start.lowerBound..<close.upperBound) {
+                        return token
+                    }
+                    guard let nested = body.range(of: "{{") else { break }
+                    start = nested
+                }
+                remaining = remaining[close.upperBound...]
             }
-            configure(formatter, pattern: match.pattern, timeZoneIdentifier: match.timeZoneIdentifier)
-            result += formatter.string(from: date)
-            rest = rest[close.upperBound...]
+            return nil
         }
-        return result + rest
-    }
 
-    /// The kind, pattern and optional time zone inside one "{{name:pattern"
-    /// or "{{name-tz(identifier):pattern" chunk, nil when the tag is not a
-    /// date variable, malformed, or the pattern is empty (all stay visible,
-    /// like any unknown tag).
-    private static func formattedPattern(in tag: Substring) -> (kind: String, pattern: String, timeZoneIdentifier: String?)? {
-        for kind in formattedDateKinds {
-            let tzPrefix = "{{\(kind)-tz("
-            if tag.hasPrefix(tzPrefix) {
-                let afterPrefix = tag.dropFirst(tzPrefix.count)
-                guard let closeParen = afterPrefix.firstIndex(of: ")") else { return nil }
-                let identifier = String(afterPrefix[..<closeParen])
-                let afterIdentifier = afterPrefix[afterPrefix.index(after: closeParen)...]
-                guard afterIdentifier.hasPrefix(":") else { return nil }
-                let pattern = String(afterIdentifier.dropFirst())
-                // An identifier this Mac cannot resolve leaves the tag
-                // literal rather than quietly formatting in the device's
-                // own zone: a plausible-looking wrong time is worse than a
-                // tag the user can see is wrong, and the captions now
-                // invite typing these by hand.
-                guard !pattern.isEmpty, TimeZone(identifier: identifier) != nil else { return nil }
-                return (kind, pattern, identifier)
+        private init?(_ body: Substring, range: Range<String.Index>) {
+            let name = body.prefix { $0 != ":" && $0 != "-" && $0 != "{" }
+            guard let kind = DateVariableKind(rawValue: String(name)) else { return nil }
+            var suffix = body[name.endIndex...]
+            if suffix.hasPrefix("-tz(") {
+                suffix = suffix.dropFirst(4)
+                // A new opening brace cannot be part of a zone name. Stop
+                // there so unfinished zone headers do not rescan later tags.
+                guard let end = suffix.firstIndex(where: { $0 == ")" || $0 == "{" }),
+                      suffix[end] == ")" else { return nil }
+                let zone = String(suffix[..<end])
+                guard TimeZone(identifier: zone) != nil else { return nil }
+                identifier = zone
+                suffix = suffix[suffix.index(after: end)...]
+            } else {
+                identifier = nil
             }
-            let plainPrefix = "{{\(kind):"
-            if tag.hasPrefix(plainPrefix) {
-                let pattern = String(tag.dropFirst(plainPrefix.count))
-                return pattern.isEmpty ? nil : (kind, pattern, nil)
-            }
+            guard suffix.first == ":", !suffix.dropFirst().isEmpty else { return nil }
+            self.range = range
+            self.kind = kind
+            pattern = String(suffix.dropFirst())
         }
-        return nil
     }
 
     // MARK: - Date variable builder
@@ -385,18 +377,9 @@ enum TextSnippetSupport {
         case .short, .medium, .long, .full:
             let formatter = DateFormatter()
             formatter.locale = locale
-            let dateStyle = systemStyle(style)
-            switch kind {
-            case .date:
-                formatter.dateStyle = dateStyle
-                formatter.timeStyle = .none
-            case .time:
-                formatter.dateStyle = .none
-                formatter.timeStyle = dateStyle
-            case .datetime:
-                formatter.dateStyle = dateStyle
-                formatter.timeStyle = dateStyle
-            }
+            let componentStyle = systemStyle(style)
+            formatter.dateStyle = kind == .time ? .none : componentStyle
+            formatter.timeStyle = kind == .date ? .none : componentStyle
             return formatter.dateFormat
         }
     }
@@ -414,9 +397,7 @@ enum TextSnippetSupport {
         return "{{\(kind.rawValue)\(tzPart):\(pattern)}}"
     }
 
-    /// What a builder selection would format the given date as, using the
-    /// same formatter configuration expandingFormattedDates uses, so the
-    /// preview always matches what expansion actually produces.
+    /// Preview the builder selection using the same format settings as expansion.
     static func dateVariablePreview(kind: DateVariableKind,
                                     style: DateVariableStyle,
                                     customPattern: String,
@@ -426,10 +407,8 @@ enum TextSnippetSupport {
         let pattern = resolvedDatePattern(kind: kind, style: style,
                                           customPattern: customPattern, locale: locale)
         guard !pattern.isEmpty else { return "" }
-        let formatter = configuredFormatter(pattern: pattern,
-                                            timeZoneIdentifier: timeZoneIdentifier,
-                                            locale: locale)
-        return formatter.string(from: date)
+        return formatted(date, pattern: pattern, zone: timeZoneIdentifier,
+                         locale: locale, using: DateFormatter())
     }
 
     /// Reconstructs which Style an already-built pattern came from, by
@@ -457,43 +436,29 @@ enum TextSnippetSupport {
         value.lowercased().replacingOccurrences(of: "_", with: " ")
     }
 
-    /// How well an identifier answers a query, lowest first, so that a
-    /// zone whose city the user actually typed leads the list instead of
-    /// whichever zone merely contains those letters earliest in the
-    /// alphabet.
-    private static func timeZoneMatchRank(_ identifier: String, query: String) -> Int {
-        let normalized = normalizedTimeZoneText(identifier)
-        if normalized == query { return 0 }
-        // The city is what people type; it is the part after the region.
-        let city = normalized.split(separator: "/").last.map(String.init) ?? normalized
-        if city == query { return 1 }
-        if city.hasPrefix(query) { return 2 }
-        if normalized.hasPrefix(query) { return 3 }
-        return 4
-    }
-
-    /// Every timezone identifier whose name or common abbreviation
-    /// contains the query, case- and separator-insensitive, best matches
-    /// first. Uncapped: the picker scrolls, and any cap drops the very
-    /// identifier a broad query is looking for.
+    /// Rank each matching identifier once, including cities surfaced
+    /// only through an abbreviation. Keep all results for the picker.
     static func matchingTimeZoneIdentifiers(for query: String) -> [String] {
         guard !query.isEmpty else { return [] }
-        let normalizedQuery = normalizedTimeZoneText(query)
-        var seen = Set<String>()
-        var matches: [String] = []
-        for identifier in TimeZone.knownTimeZoneIdentifiers
-        where normalizedTimeZoneText(identifier).contains(normalizedQuery) {
-            if seen.insert(identifier).inserted { matches.append(identifier) }
+        let needle = normalizedTimeZoneText(query)
+        let aliases = TimeZone.abbreviationDictionary.compactMap { abbreviation, identifier in
+            normalizedTimeZoneText(abbreviation).contains(needle) ? identifier : nil
         }
-        for (abbreviation, identifier) in TimeZone.abbreviationDictionary
-        where normalizedTimeZoneText(abbreviation).contains(normalizedQuery) {
-            if seen.insert(identifier).inserted { matches.append(identifier) }
+        var candidates = Set(aliases)
+        candidates.formUnion(TimeZone.knownTimeZoneIdentifiers.filter {
+            normalizedTimeZoneText($0).contains(needle)
+        })
+
+        func rank(_ identifier: String) -> Int {
+            let path = normalizedTimeZoneText(identifier)
+            let city = path.split(separator: "/").last ?? path[...]
+            if path == needle { return 0 }
+            if city == needle { return 1 }
+            if city.hasPrefix(needle) { return 2 }
+            if path.hasPrefix(needle) { return 3 }
+            return 4
         }
-        return matches.sorted {
-            let left = timeZoneMatchRank($0, query: normalizedQuery)
-            let right = timeZoneMatchRank($1, query: normalizedQuery)
-            return left == right ? $0 < $1 : left < right
-        }
+        return candidates.map { (rank($0), $0) }.sorted(by: <).map(\.1)
     }
 
     /// The single timezone identifier the query unambiguously names, if
@@ -510,19 +475,19 @@ enum TextSnippetSupport {
     static func resolvedTimeZoneIdentifier(for query: String,
                                            matches: [String]? = nil) -> String? {
         guard !query.isEmpty else { return nil }
-        let normalizedQuery = normalizedTimeZoneText(query)
-        if let identifier = TimeZone.knownTimeZoneIdentifiers.first(where: {
-            normalizedTimeZoneText($0) == normalizedQuery
-        }) {
-            return identifier
+        let needle = normalizedTimeZoneText(query)
+        func exact(_ spelling: String) -> Bool {
+            normalizedTimeZoneText(spelling) == needle
         }
-        if let abbreviation = TimeZone.abbreviationDictionary.first(where: {
-            normalizedTimeZoneText($0.key) == normalizedQuery
-        }) {
-            return abbreviation.value
-        }
-        let candidates = matches ?? matchingTimeZoneIdentifiers(for: query)
-        return candidates.count == 1 ? candidates.first : nil
+
+        // A supplied picker list only controls the fallback. A full name
+        // or abbreviation remains authoritative even when the list is empty.
+        let named = TimeZone.knownTimeZoneIdentifiers.first(where: exact)
+            ?? TimeZone.abbreviationDictionary.first { exact($0.key) }?.value
+        if let named { return named }
+        let results = matches ?? matchingTimeZoneIdentifiers(for: query)
+        guard results.count == 1 else { return nil }
+        return results.first
     }
 
     struct DetectedDateToken: Equatable {
@@ -542,40 +507,27 @@ enum TextSnippetSupport {
     /// the text since then leaves them pointing past the end; nil means
     /// nothing is tracked yet and the caret belongs at the end.
     static func selectionRange(in text: String, offsets: Range<Int>?) -> Range<String.Index> {
-        let count = text.count
-        let lower = min(max(offsets?.lowerBound ?? count, 0), count)
-        let upper = min(max(offsets?.upperBound ?? count, lower), count)
-        return text.index(text.startIndex, offsetBy: lower)
-            ..< text.index(text.startIndex, offsetBy: upper)
+        guard let offsets else { return text.endIndex..<text.endIndex }
+        let lower = max(0, offsets.lowerBound)
+        let upper = max(lower, offsets.upperBound)
+        let start = text.index(text.startIndex, offsetBy: lower, limitedBy: text.endIndex) ?? text.endIndex
+        let end = text.index(start, offsetBy: upper - lower, limitedBy: text.endIndex) ?? text.endIndex
+        return start..<end
     }
 
-    /// The recognized date/time tag containing `index`, if any: used by the
-    /// snippet editor to tell whether the cursor sits inside an existing
-    /// token (so the builder edits it) or not (so it inserts a new one).
-    /// Mirrors expandingFormattedDates's own traversal (skip past a bare
-    /// "{{" on any mismatch, rather than jumping to an unrelated "}}"), so
-    /// an earlier malformed or unrecognized tag never swallows a later
-    /// well-formed one.
+    /// Only a caret strictly inside a tag edits it. At either boundary
+    /// the editor inserts a new token.
     static func dateToken(in text: String, at index: String.Index) -> DetectedDateToken? {
-        var rest = Substring(text)
-        while let start = rest.range(of: "{{") {
-            let tail = rest[start.lowerBound...]
-            guard let close = tail.range(of: "}}"),
-                  let match = formattedPattern(in: tail[..<close.lowerBound]),
-                  let kind = DateVariableKind(rawValue: match.kind) else {
-                rest = rest[start.upperBound...]
-                continue
+        var cursor = text.startIndex
+        while cursor < index, let token = DateToken.next(in: text, from: cursor) {
+            guard token.range.lowerBound < index else { return nil }
+            cursor = token.range.upperBound
+            if index < cursor {
+                let lower = text.distance(from: text.startIndex, to: token.range.lowerBound)
+                let upper = text.distance(from: text.startIndex, to: cursor)
+                return DetectedDateToken(offsets: lower..<upper, kind: token.kind,
+                                         pattern: token.pattern, timeZoneIdentifier: token.identifier)
             }
-            let tagEnd = close.upperBound
-            if index > start.lowerBound, index < tagEnd {
-                return DetectedDateToken(
-                    offsets: text.distance(from: text.startIndex, to: start.lowerBound)
-                        ..< text.distance(from: text.startIndex, to: tagEnd),
-                    kind: kind,
-                    pattern: match.pattern,
-                    timeZoneIdentifier: match.timeZoneIdentifier)
-            }
-            rest = rest[tagEnd...]
         }
         return nil
     }
@@ -593,44 +545,28 @@ enum TextSnippetSupport {
     /// display, the trigger standing in for an unnamed snippet, with the stored
     /// order breaking ties. Storage keeps creation order.
     static func sortedForDisplay(_ snippets: [TextSnippet]) -> [TextSnippet] {
-        snippets.enumerated().sorted { lhs, rhs in
-            let left = lhs.element.name.isEmpty ? lhs.element.trigger : lhs.element.name
-            let right = rhs.element.name.isEmpty ? rhs.element.trigger : rhs.element.name
-            switch left.localizedStandardCompare(right) {
-            case .orderedAscending: return true
-            case .orderedDescending: return false
-            case .orderedSame: return lhs.offset < rhs.offset
-            }
-        }.map(\.element)
+        // Swift's stable sort preserves storage order for equal titles.
+        func title(_ snippet: TextSnippet) -> String {
+            snippet.name.isEmpty ? snippet.trigger : snippet.name
+        }
+        return snippets.sorted { title($0).localizedStandardCompare(title($1)) == .orderedAscending }
     }
 
-    /// The library's content for a search text: enabled snippets marked to
-    /// show, matched against name, trigger, text and folder (case and
-    /// diacritic insensitive), grouped by folder. Folders come first in
-    /// alphabetical order; snippets without one close the list, both sorted
-    /// for display inside. An empty search shows everything.
+    /// Search the visible library, keeping title order within each folder.
+    /// The unfiled section always follows the named folders.
     static func librarySections(_ snippets: [TextSnippet], query: String) -> [LibrarySection] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let visible = sortedForDisplay(snippets).filter { snippet in
-            guard snippet.enabled, snippet.showsInLibrary else { return false }
-            guard !trimmed.isEmpty else { return true }
-            return snippet.name.localizedStandardContains(trimmed)
-                || snippet.trigger.localizedStandardContains(trimmed)
-                || snippet.replacement.localizedStandardContains(trimmed)
-                || snippet.folder.localizedStandardContains(trimmed)
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = snippets.filter { row in
+            guard row.enabled && row.showsInLibrary else { return false }
+            return term.isEmpty || [row.name, row.trigger, row.replacement, row.folder].contains {
+                $0.localizedStandardContains(term)
+            }
         }
-        var byFolder: [String: [TextSnippet]] = [:]
-        for snippet in visible {
-            byFolder[snippet.folder, default: []].append(snippet)
+        let groups = Dictionary(grouping: sortedForDisplay(matches), by: \.folder)
+        return groups.map { LibrarySection(folder: $0.key, snippets: $0.value) }.sorted { left, right in
+            if left.folder.isEmpty || right.folder.isEmpty { return !left.folder.isEmpty }
+            return left.folder.localizedStandardCompare(right.folder) == .orderedAscending
         }
-        var sections = byFolder
-            .filter { !$0.key.isEmpty }
-            .sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
-            .map { LibrarySection(folder: $0.key, snippets: $0.value) }
-        if let loose = byFolder[""], !loose.isEmpty {
-            sections.append(LibrarySection(folder: "", snippets: loose))
-        }
-        return sections
     }
 
     /// The same content as one flat list, in reading order, for the keyboard

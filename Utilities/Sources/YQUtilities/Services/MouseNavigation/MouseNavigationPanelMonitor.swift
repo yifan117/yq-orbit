@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Resolve focused sheet ownership before reading panel IDs and publish only current revisions.
 
 import ApplicationServices
 import Foundation
@@ -29,6 +30,8 @@ final class MouseNavigationPanelMonitor {
             self.observer = nil
         }
         guard let pid, pid > 0 else { return }
+        // Always seed the cache, including when notification registration fails.
+        defer { update(pid) }
         var created: AXObserver?
         guard AXObserverCreate(pid, { observer, _, _, context in
             guard let context else { return }
@@ -36,12 +39,13 @@ final class MouseNavigationPanelMonitor {
             guard let current = monitor.observer, CFEqual(current, observer),
                   let pid = monitor.watchedPID else { return }
             monitor.update(pid)
-        }, &created) == .success, let created else {
-            update(pid)
-            return
-        }
+        }, &created) == .success, let created else { return }
         observer = created
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
+        subscribe(created, pid: pid)
+    }
+
+    private func subscribe(_ created: AXObserver, pid: pid_t) {
         queue.async { [weak self] in
             guard let self else { return }
             let app = AXUIElementCreateApplication(pid)
@@ -59,7 +63,6 @@ final class MouseNavigationPanelMonitor {
                 if result == .cannotComplete { break }
             }
         }
-        update(pid)
     }
 
     /// A missed dismissal can leave the old number cached. Let this click
@@ -82,22 +85,30 @@ final class MouseNavigationPanelMonitor {
 
     private func update(_ pid: pid_t) {
         invalidate()
-        let token = revision
-        let work = DispatchWorkItem { [weak self, observer] in
-            let result = Self.read(pid)
-            if let observer, let result, result.panel != nil, let self {
-                AXObserverAddNotification(observer, result.element, kAXUIElementDestroyedNotification as CFString,
-                                          Unmanaged.passUnretained(self).toOpaque())
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.revision == token else { return }
-                self.panel = result?.panel
-                self.readFailed = result == nil
-                self.refresh = nil
-            }
-        }
+        let work = readOperation(pid, watching: observer, completion: nil)
         refresh = work
         queue.async(execute: work)
+    }
+
+    // A refresh subscribes to panel destruction. A verification only reads.
+    // Both discard results delivered after a change in the watched focus.
+    private func readOperation(_ pid: pid_t, watching observer: AXObserver?,
+                               completion: ((Focus?) -> Void)?) -> DispatchWorkItem {
+        let token = revision
+        return DispatchWorkItem { [weak self] in
+            let result = Self.read(pid)
+            if let observer, let result, result.panel != nil, let self {
+                let context = Unmanaged.passUnretained(self).toOpaque()
+                AXObserverAddNotification(observer, result.element, kAXUIElementDestroyedNotification as CFString,
+                                          context)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, token == self.revision else { return }
+                self.panel = result?.panel
+                self.readFailed = result == nil
+                if let completion { completion(result) } else { self.refresh = nil }
+            }
+        }
     }
 
     /// A failed read is distinct from a normal window without an identifier.
@@ -108,16 +119,7 @@ final class MouseNavigationPanelMonitor {
     }
 
     func verify(_ pid: pid_t, then completion: @escaping (Focus?) -> Void) {
-        let token = revision
-        queue.async { [weak self] in
-            let result = Self.read(pid)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, token == self.revision else { return }
-                self.panel = result?.panel
-                self.readFailed = result == nil
-                completion(result)
-            }
-        }
+        queue.async(execute: readOperation(pid, watching: nil, completion: completion))
     }
 
     private enum ReadError: Error { case unavailable }
@@ -134,54 +136,65 @@ final class MouseNavigationPanelMonitor {
             }
         }
         func element(_ name: String, of parent: AXUIElement, hostedControl: Bool = false) throws -> AXUIElement? {
+            // Only the absence of the attribute is optional. A malformed
+            // value or an unreadable PID must invalidate the entire snapshot.
+            func identify(_ value: CFTypeRef) throws -> (AXUIElement, pid_t) {
+                guard CFGetTypeID(value) == AXUIElementGetTypeID() else { throw ReadError.unavailable }
+                let element = value as! AXUIElement
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else { throw ReadError.unavailable }
+                return (element, pid)
+            }
             guard let value = try attribute(name, of: parent) else { return nil }
-            guard CFGetTypeID(value) == AXUIElementGetTypeID() else { throw ReadError.unavailable }
-            let result = value as! AXUIElement
-            var owner: pid_t = 0
-            guard AXUIElementGetPid(result, &owner) == .success, owner > 0 else { throw ReadError.unavailable }
-            // A native panel can host a control from another process. Never
-            // query that process or use it to establish the panel's identity.
-            if owner != pid && hostedControl { return nil }
-            guard owner == pid, AXUIElementSetMessagingTimeout(result, 0.03) == .success
-            else { throw ReadError.unavailable }
-            return result
+            let (child, owner) = try identify(value)
+            guard owner == pid else {
+                // Foreign controls inside a known panel are optional. Never
+                // configure or follow them into the hosting process.
+                if hostedControl { return nil }
+                throw ReadError.unavailable
+            }
+            guard AXUIElementSetMessagingTimeout(child, 0.03) == .success else { throw ReadError.unavailable }
+            return child
         }
         func parentWindow(of sheet: AXUIElement) throws -> AXUIElement? {
             try element(kAXWindowAttribute, of: sheet) ?? element(kAXParentAttribute, of: sheet)
         }
+        typealias Candidate = (element: AXUIElement, role: String, identifier: String?)
+        func candidate(in app: AXUIElement) throws -> Candidate? {
+            guard let window = try element(kAXFocusedWindowAttribute, of: app),
+                  let role = try attribute(kAXRoleAttribute, of: window) as? String,
+                  role == kAXWindowRole || role == kAXSheetRole else { return nil }
+            let identifier = try attribute(kAXIdentifierAttribute, of: window) as? String
+            let direct = MouseNavigationSupport.isFilePanel(identifier: identifier)
+            let focused = (window, role, identifier)
+            guard let control = try element(kAXFocusedUIElementAttribute, of: app, hostedControl: direct),
+                  let top = try element(kAXTopLevelUIElementAttribute, of: control),
+                  !CFEqual(top, window) else { return focused }
+            // Resolve the two legal parent relationships. A different
+            // top-level element without that link invalidates this snapshot.
+            let topRole = try attribute(kAXRoleAttribute, of: top) as? String
+            if topRole == kAXSheetRole {
+                guard let parent = try parentWindow(of: top), CFEqual(parent, window) else { return nil }
+                return (top, kAXSheetRole, try attribute(kAXIdentifierAttribute, of: top) as? String)
+            }
+            guard direct, role == kAXSheetRole, topRole == kAXWindowRole,
+                  let parent = try parentWindow(of: window), CFEqual(parent, top) else { return nil }
+            return focused
+        }
         do {
             let app = AXUIElementCreateApplication(pid)
             guard AXUIElementSetMessagingTimeout(app, 0.03) == .success,
-                  let window = try element(kAXFocusedWindowAttribute, of: app) else { return nil }
-            guard var role = try attribute(kAXRoleAttribute, of: window) as? String,
-                  role == kAXWindowRole || role == kAXSheetRole else { return nil }
-            var target = window
-            var identifier = try attribute(kAXIdentifierAttribute, of: window) as? String
-            let direct = MouseNavigationSupport.isFilePanel(identifier: identifier)
-            if let control = try element(kAXFocusedUIElementAttribute, of: app, hostedControl: direct),
-               let top = try element(kAXTopLevelUIElementAttribute, of: control), !CFEqual(top, window) {
-                let topRole = try attribute(kAXRoleAttribute, of: top) as? String
-                if topRole == kAXSheetRole, let parent = try parentWindow(of: top),
-                   CFEqual(parent, window) {
-                    target = top
-                    role = kAXSheetRole
-                    identifier = try attribute(kAXIdentifierAttribute, of: top) as? String
-                } else {
-                    guard direct, role == kAXSheetRole, topRole == kAXWindowRole,
-                          let parent = try parentWindow(of: window), CFEqual(parent, top)
-                    else { return nil }
+                  let target = try candidate(in: app) else { return nil }
+            var id = AXWindowResolver.windowID(for: target.element)
+            var panel: Panel?
+            if MouseNavigationSupport.isFilePanel(identifier: target.identifier) {
+                if id == nil, target.role == kAXSheetRole, let parent = try parentWindow(of: target.element) {
+                    id = AXWindowResolver.windowID(for: parent)
                 }
+                panel = Panel(pid: pid, windowID: id, identifier: target.identifier, element: target.element)
+                guard panel != nil else { return nil }
             }
-            var id = AXWindowResolver.windowID(for: target)
-            guard MouseNavigationSupport.isFilePanel(identifier: identifier) else {
-                return Focus(element: target, windowID: id, panel: nil)
-            }
-            if id == nil, role == kAXSheetRole, let parent = try parentWindow(of: target) {
-                id = AXWindowResolver.windowID(for: parent)
-            }
-            guard let panel = Panel(pid: pid, windowID: id, identifier: identifier, element: target)
-            else { return nil }
-            return Focus(element: target, windowID: id, panel: panel)
+            return Focus(element: target.element, windowID: id, panel: panel)
         } catch {
             return nil
         }

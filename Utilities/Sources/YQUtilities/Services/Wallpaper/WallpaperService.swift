@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Separate gallery scanning from display and store application.
 
 import AppKit
 import Combine
@@ -60,15 +61,11 @@ final class WallpaperService: ObservableObject {
 
     // folders + unreachable + file bookmarks with no gallery cell (after catalog is ready)
     var removableChipSources: [OwnSource] {
-        // while scanning, every file bookmark would look like an orphan
-        if isLoading {
-            return ownSources.filter { $0.isFolder || !$0.isReachable }
-        }
-        let ownIDs = Set(entries.lazy.filter { $0.source == .own }.map(\.id))
-        return ownSources.filter { source in
-            if source.isFolder || !source.isReachable { return true }
-            guard let path = pathByFileBookmark[source.bookmark] else { return true }
-            return !ownIDs.contains(path)
+        let displayed: Set<String>? = isLoading ? nil : Set(entries.compactMap { $0.source == .own ? $0.id : nil })
+        return ownSources.filter { item in
+            guard item.isReachable && !item.isFolder else { return true }
+            guard let displayed else { return false }
+            return pathByFileBookmark[item.bookmark].map(displayed.contains) != true
         }
     }
 
@@ -92,9 +89,7 @@ final class WallpaperService: ObservableObject {
     func syncWithPreferences() {
         if !isAvailable {
             galleryLifecycle.endAll()
-            let cancelled = UUID()
-            applyToken = cancelled
-            setApplyGeneration(cancelled)
+            _ = beginApply()
             stopAccessing()
             cachedApple = nil
             bumpThumbGeneration()
@@ -176,33 +171,8 @@ final class WallpaperService: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let apple = appleCache ?? WallpaperSupport.enumerateAppleEntries()
-            guard self?.galleryLifecycle.accepts(token) == true else { return }
-
-            var imageURLs: [URL] = []
-            for root in roots {
-                guard self?.galleryLifecycle.accepts(token) == true else { return }
-                var isDir: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDir) else {
-                    continue
-                }
-                if isDir.boolValue {
-                    let found = WallpaperSupport.images(inFolder: root) {
-                        self?.galleryLifecycle.accepts(token) == true
-                    }
-                    guard self?.galleryLifecycle.accepts(token) == true else { return }
-                    for url in found where !excluded.contains(url.standardizedFileURL.path) {
-                        imageURLs.append(url)
-                    }
-                } else if WallpaperSupport.isStillImageURL(root) {
-                    let path = root.standardizedFileURL.path
-                    if !excluded.contains(path) {
-                        imageURLs.append(root)
-                    }
-                }
-            }
-            guard self?.galleryLifecycle.accepts(token) == true else { return }
-
-            let own = WallpaperSupport.ownEntries(from: imageURLs)
+            let current = { [weak self] in self?.galleryLifecycle.accepts(token) == true }
+            guard let own = Self.scan(roots, ignoring: excluded, current: current) else { return }
             let merged = WallpaperSupport.merge(apple: apple, own: own)
             DispatchQueue.main.async {
                 guard let self, self.galleryLifecycle.accepts(token) else { return }
@@ -216,6 +186,25 @@ final class WallpaperService: ObservableObject {
         }
     }
 
+    private static func scan(_ roots: [URL], ignoring hidden: Set<String>,
+                             current: () -> Bool) -> [WallpaperSupport.Entry]? {
+        var visible = [URL]()
+        for root in roots {
+            guard current() else { return nil }
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: root.path, isDirectory: &directory) else { continue }
+            let candidates: [URL]
+            if directory.boolValue {
+                candidates = WallpaperSupport.images(inFolder: root, shouldContinue: current)
+                guard current() else { return nil }
+            } else {
+                candidates = WallpaperSupport.isStillImageURL(root) ? [root] : []
+            }
+            visible.append(contentsOf: candidates.lazy.filter { !hidden.contains($0.standardizedFileURL.path) })
+        }
+        return current() ? WallpaperSupport.ownEntries(from: visible) : nil
+    }
+
     func apply(_ entry: WallpaperSupport.Entry) {
         guard isAvailable else { return }
         lastError = nil
@@ -226,56 +215,51 @@ final class WallpaperService: ObservableObject {
             return
         }
 
-        let token = UUID()
-        applyToken = token
-        setApplyGeneration(token)
-        let applyAll = applyAllDisplays
+        let operation = beginApply()
+        let acrossSpaces = applyAllDisplays
         isApplying = true
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                if self.applyToken == token {
-                    self.isApplying = false
-                    self.isDownloading = false
-                }
-            }
+            await self?.performApply(url, screens: chosen, acrossSpaces: acrossSpaces, token: operation)
+        }
+    }
 
-            let localOK = await self.ensureLocalFile(url, token: token)
-            guard self.isAvailable, self.applyToken == token else { return }
-            if !localOK {
-                self.lastError = FeatureStrings.wallpaper(L10n.shared.language).downloadFailed
-                return
-            }
+    private func beginApply() -> UUID {
+        let id = UUID()
+        applyToken = id
+        setApplyGeneration(id)
+        return id
+    }
 
-            let currentOK = await self.setDesktopImage(url, on: chosen, token: token)
-            guard self.isAvailable, self.applyToken == token else { return }
-
-            if applyAll {
-                // plist + killall off main; bail if a newer apply superseded us
-                let expected = token
-                let allOK = await Task.detached(priority: .userInitiated) { [weak self] in
-                    guard let self else { return false }
-                    return WallpaperStore.setImageOnAllSpaces(url) {
-                        self.currentApplyGeneration() == expected
-                    }
-                }.value
-                guard self.isAvailable, self.applyToken == token else { return }
-                if allOK || currentOK {
-                    self.appliedPath = url.path
-                }
-                // store patch miss keeps current-space apply; do not banner as failure
-                if !allOK && !currentOK {
-                    self.lastError = FeatureStrings.wallpaper(L10n.shared.language).applyFailed
-                }
-                return
-            }
-
-            if currentOK {
-                self.appliedPath = url.path
-            } else {
-                self.lastError = FeatureStrings.wallpaper(L10n.shared.language).applyFailed
+    @MainActor
+    private func performApply(_ file: URL, screens: [NSScreen], acrossSpaces: Bool, token: UUID) async {
+        defer {
+            if token == applyToken {
+                isApplying = false
+                isDownloading = false
             }
         }
+        let ready = await ensureLocalFile(file, token: token)
+        guard isAvailable && token == applyToken else { return }
+        guard ready else {
+            lastError = FeatureStrings.wallpaper(L10n.shared.language).downloadFailed
+            return
+        }
+        let desktop = await setDesktopImage(file, on: screens, token: token)
+        guard isAvailable && token == applyToken else { return }
+
+        // A successful desktop change survives an unsupported store layout.
+        var stored = false
+        if acrossSpaces {
+            stored = await Task.detached(priority: .userInitiated) { [weak self] in
+                WallpaperStore.setImageOnAllSpaces(file) { self?.currentApplyGeneration() == token }
+            }.value
+            guard isAvailable && token == applyToken else { return }
+        }
+        guard desktop || stored else {
+            lastError = FeatureStrings.wallpaper(L10n.shared.language).applyFailed
+            return
+        }
+        appliedPath = file.path
     }
 
     // iCloud Drive placeholder — pull the bytes before NSWorkspace / store write
@@ -296,20 +280,16 @@ final class WallpaperService: ObservableObject {
         isDownloading = true
         do {
             try FileManager.default.startDownloadingUbiquitousItem(at: url)
-        } catch {
-            return false
-        }
-        let deadline = ContinuousClock.now + .seconds(60)
-        while ContinuousClock.now < deadline {
-            guard isAvailable, applyToken == token else { return false }
-            if (try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingErrorKey])
-                .ubiquitousItemDownloadingError) != nil {
-                return false
+            let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+            while ContinuousClock.now < deadline {
+                guard isAvailable && token == applyToken else { return false }
+                let status = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingErrorKey])
+                if status?.ubiquitousItemDownloadingError != nil { return false }
+                guard Self.needsCloudDownload(url) else { return true }
+                try? await Task.sleep(for: .milliseconds(250))
             }
-            if !Self.needsCloudDownload(url) { return true }
-            try? await Task.sleep(for: .milliseconds(250))
-        }
-        return !Self.needsCloudDownload(url)
+            return !Self.needsCloudDownload(url)
+        } catch { return false }
     }
 
     private func setApplyGeneration(_ token: UUID) {
@@ -338,35 +318,28 @@ final class WallpaperService: ObservableObject {
     // MainActor so NSWorkspace + applyToken/isAvailable stay on one thread; sleep still yields.
     @MainActor
     private func setDesktopImage(_ url: URL, on screens: [NSScreen], token: UUID) async -> Bool {
-        let options: [NSWorkspace.DesktopImageOptionKey: Any] = [
-            .imageScaling: NSImageScaling.scaleProportionallyUpOrDown.rawValue,
-            .allowClipping: true,
-        ]
-        var needsPause = false
-        for screen in screens {
-            if NSWorkspace.shared.desktopImageURL(for: screen)?.standardizedFileURL == url {
-                do {
-                    try NSWorkspace.shared.setDesktopImageURL(
-                        URL(fileURLWithPath: ""), for: screen, options: [:])
-                    needsPause = true
-                } catch {
-                    // still try the set below
-                }
-            }
-        }
-        if needsPause {
-            try? await Task.sleep(for: .milliseconds(400))
-            guard isAvailable, applyToken == token else { return false }
-        }
-        var ok = true
-        for screen in screens {
+        let workspace = NSWorkspace.shared
+        func write(_ image: URL, to screen: NSScreen, crop: Bool) -> Bool {
+            let options: [NSWorkspace.DesktopImageOptionKey: Any] = crop ? [
+                .imageScaling: NSImageScaling.scaleProportionallyUpOrDown.rawValue,
+                .allowClipping: true
+            ] : [:]
             do {
-                try NSWorkspace.shared.setDesktopImageURL(url, for: screen, options: options)
-            } catch {
-                ok = false
-            }
+                try workspace.setDesktopImageURL(image, for: screen, options: options)
+                return true
+            } catch { return false }
         }
-        return ok
+        var cleared = false
+        for screen in screens where workspace.desktopImageURL(for: screen)?.standardizedFileURL == url {
+            if write(URL(fileURLWithPath: ""), to: screen, crop: false) { cleared = true }
+        }
+        if cleared {
+            try? await Task.sleep(for: .milliseconds(400))
+            guard isAvailable && token == applyToken else { return false }
+        }
+        // Attempt every display even if one failed.
+        let outcomes = screens.map { write(url, to: $0, crop: true) }
+        return !outcomes.contains(false)
     }
 
     func addImages(inNotch: Bool) {
@@ -438,31 +411,33 @@ final class WallpaperService: ObservableObject {
 
     private func remember(urls: [URL]) {
         for url in urls {
-            var isDir: ObjCBool = false
-            let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-            if exists && !isDir.boolValue && !WallpaperSupport.isStillImageURL(url) {
-                continue
-            }
-            guard let data = try? url.bookmarkData(options: .withSecurityScope,
-                                                   includingResourceValuesForKeys: nil,
-                                                   relativeTo: nil)
-            else { continue }
-            let path = url.standardizedFileURL.path
-            // drop older bookmarks that resolve to the same path (Data blobs differ)
-            ownBookmarks.removeAll { existing in
-                resolveBookmark(existing)?.standardizedFileURL.path == path
-            }
-            ownBookmarks.append(data)
-            // re-adding clears a prior hide of this path (and children if folder)
-            excludedOwnPaths.remove(path)
-            if exists && isDir.boolValue {
-                excludedOwnPaths = excludedOwnPaths.filter { !$0.hasPrefix(path + "/") }
-            }
+            guard let source = bookmarkSource(url) else { continue }
+            // Bookmark bytes can change even when the resolved path is identical.
+            ownBookmarks.removeAll { resolveBookmark($0)?.standardizedFileURL.path == source.path }
+            ownBookmarks.append(source.data)
+            revealSource(at: source.path, includingChildren: source.directory)
         }
         persistBookmarks()
         persistExclusions()
         rebuildOwnSources()
         refresh(forceAppleRescan: false)
+    }
+
+    private func bookmarkSource(_ url: URL) -> (data: Data, path: String, directory: Bool)? {
+        var directory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &directory)
+        if exists && !directory.boolValue && !WallpaperSupport.isStillImageURL(url) { return nil }
+        guard let data = try? url.bookmarkData(options: .withSecurityScope,
+                                               includingResourceValuesForKeys: nil, relativeTo: nil)
+        else { return nil }
+        return (data, url.standardizedFileURL.path, exists && directory.boolValue)
+    }
+
+    private func revealSource(at path: String, includingChildren: Bool) {
+        excludedOwnPaths.remove(path)
+        guard includingChildren else { return }
+        let prefix = path + "/"
+        excludedOwnPaths = excludedOwnPaths.filter { !$0.hasPrefix(prefix) }
     }
 
     func removeOwnSource(_ source: OwnSource) {
@@ -486,22 +461,33 @@ final class WallpaperService: ObservableObject {
     }
 
     private func removeOwnBookmark(_ data: Data, knownFolder: Bool?) {
-        if let url = resolveBookmark(data) {
-            let path = url.standardizedFileURL.path
-            var isDir: ObjCBool = false
-            let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-            let isFolder = knownFolder ?? (exists ? isDir.boolValue : url.hasDirectoryPath)
-            if isFolder {
-                excludedOwnPaths = excludedOwnPaths.filter { !$0.hasPrefix(path + "/") }
-            } else {
-                excludedOwnPaths.remove(path)
-            }
+        // An unresolvable bookmark is still removable, but owns no known exclusions.
+        if let source = resolveBookmark(data) {
+            clearExclusions(for: source, knownFolder: knownFolder)
             persistExclusions()
         }
         ownBookmarks.removeAll { $0 == data }
         persistBookmarks()
         rebuildOwnSources()
         refresh(forceAppleRescan: false)
+    }
+
+    private func clearExclusions(for source: URL, knownFolder: Bool?) {
+        var isFolder: Bool {
+            if let knownFolder { return knownFolder }
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: source.path, isDirectory: &directory)
+            else { return source.hasDirectoryPath }
+            return directory.boolValue
+        }
+        let path = source.standardizedFileURL.path
+        guard isFolder else {
+            excludedOwnPaths.remove(path)
+            return
+        }
+        // Keep the folder itself and similarly named siblings.
+        let descendantPrefix = path + "/"
+        excludedOwnPaths = excludedOwnPaths.filter { !$0.hasPrefix(descendantPrefix) }
     }
 
     private func loadBookmarks() {
@@ -526,41 +512,26 @@ final class WallpaperService: ObservableObject {
 
     private func rebuildOwnSources(from resolved: [ResolvedBookmark]? = nil) {
         let unavailable = FeatureStrings.wallpaper(L10n.shared.language).sourceUnavailable
-        var byData: [Data: URL] = [:]
-        if let resolved {
-            for item in resolved {
-                byData[item.data] = item.url
+        let known = Dictionary((resolved ?? []).map { ($0.data, $0.url) }, uniquingKeysWith: { _, last in last })
+        var files = [String: Data]()
+        var locations = [Data: String]()
+        var sources = [OwnSource]()
+        for (index, bookmark) in ownBookmarks.enumerated() {
+            let url = known[bookmark] ?? resolveBookmark(bookmark)
+            var directory: ObjCBool = false
+            let reachable = url.map { FileManager.default.fileExists(atPath: $0.path, isDirectory: &directory) } ?? false
+            let folder = reachable ? directory.boolValue : (url?.hasDirectoryPath ?? false)
+            if reachable, !folder, let path = url?.standardizedFileURL.path {
+                files[path] = bookmark
+                locations[bookmark] = path
             }
+            sources.append(OwnSource(id: bookmarkIdentity(bookmark, index: index),
+                                     title: url?.lastPathComponent ?? unavailable,
+                                     isFolder: folder, isReachable: reachable, bookmark: bookmark))
         }
-        var fileMap: [String: Data] = [:]
-        var pathMap: [Data: String] = [:]
-        ownSources = ownBookmarks.enumerated().map { index, data in
-            let id = bookmarkIdentity(data, index: index)
-            let url = byData[data] ?? resolveBookmark(data)
-            if let url {
-                var isDir: ObjCBool = false
-                let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-                let isFolder = exists ? isDir.boolValue : url.hasDirectoryPath
-                if exists && !isDir.boolValue {
-                    let path = url.standardizedFileURL.path
-                    fileMap[path] = data
-                    pathMap[data] = path
-                }
-                return OwnSource(id: id,
-                                 title: url.lastPathComponent,
-                                 isFolder: isFolder,
-                                 isReachable: exists,
-                                 bookmark: data)
-            }
-            // resolve failed (unmounted volume, stale bookmark) — still list so user can remove
-            return OwnSource(id: id,
-                             title: unavailable,
-                             isFolder: false,
-                             isReachable: false,
-                             bookmark: data)
-        }
-        fileBookmarkByPath = fileMap
-        pathByFileBookmark = pathMap
+        ownSources = sources
+        fileBookmarkByPath = files
+        pathByFileBookmark = locations
     }
 
     // stable ForEach id from bookmark bytes (index is fallback salt only)
@@ -599,15 +570,12 @@ final class WallpaperService: ObservableObject {
 
     // resolve once per pass; withoutMounting so a missing network volume cannot stall
     private func resolveOwnBookmarks() -> [ResolvedBookmark] {
-        var result: [ResolvedBookmark] = []
-        var seen = Set<String>()
-        for data in ownBookmarks {
-            guard let url = resolveBookmark(data) else { continue }
-            let path = url.standardizedFileURL.path
-            guard seen.insert(path).inserted else { continue }
-            result.append(ResolvedBookmark(data: data, url: url))
+        var visited = Set<String>()
+        return ownBookmarks.compactMap { bookmark in
+            guard let url = resolveBookmark(bookmark),
+                  visited.insert(url.standardizedFileURL.path).inserted else { return nil }
+            return ResolvedBookmark(data: bookmark, url: url)
         }
-        return result
     }
 
     private func resolveBookmark(_ data: Data) -> URL? {
@@ -702,14 +670,17 @@ enum WallpaperThumbnailCache {
     }
 
     static func loadSync(url: URL, maxPixel: Int = 160, generation: UUID? = nil) -> NSImage? {
-        if let hit = image(for: url, maxPixel: maxPixel) { return hit }
-        if let generation, currentGeneration != generation { return nil }
-        guard let cgImage = decodeCGThumbnail(url: url, maxPixel: maxPixel) else { return nil }
-        if let generation, currentGeneration != generation { return nil }
-        let image = NSImage(cgImage: cgImage,
-                            size: NSSize(width: cgImage.width, height: cgImage.height))
-        store(image, for: url, maxPixel: maxPixel)
-        return image
+        // Cached results outlive scans. Only new decoding work is cancellable.
+        if let cached = image(for: url, maxPixel: maxPixel) { return cached }
+        var stillNeeded: Bool { generation.map(matchesGeneration) ?? true }
+        guard stillNeeded,
+              let pixels = decodeCGThumbnail(url: url, maxPixel: maxPixel),
+              stillNeeded else { return nil }
+
+        let size = NSSize(width: pixels.width, height: pixels.height)
+        let thumbnail = NSImage(cgImage: pixels, size: size)
+        store(thumbnail, for: url, maxPixel: maxPixel)
+        return thumbnail
     }
 
     private static func decodeCGThumbnail(url: URL, maxPixel: Int) -> CGImage? {

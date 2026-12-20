@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Route draining events separately from active shortcut capture.
+// Modified by YQ Software Solutions on 2026-12-20. Handle live recording tap reuse separately from installation.
 
 import ApplicationServices
 import Carbon.HIToolbox
@@ -54,30 +56,29 @@ enum ShortcutRecordingTap {
             SessionActivity.shared.onChange { if !$0 { tearDown(); ShortcutCapture.end() } }
         }
         drainGeneration += 1  // a re-begin owns the drain's next generation
-        // A tap the system disabled behind our back reads as dead; rebuild.
-        if let tap, !CGEvent.tapIsEnabled(tap: tap) {
+        // A live tap can switch handlers immediately. A dead port must
+        // relinquish its callback before we ask the system for another.
+        if let existing = tap {
+            if CGEvent.tapIsEnabled(tap: existing) {
+                handler = newHandler
+                return true
+            }
             tearDown()
         }
-        if tap == nil {
-            guard AXIsProcessTrusted() else { return false }
-            let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
-                | (CGEventMask(1) << CGEventType.keyUp.rawValue)
-            guard let created = MainHandledTap.create(
-                tap: .cghidEventTap,
-                place: .headInsertEventTap,
-                options: .defaultTap,
-                eventsOfInterest: mask,
-                callback: { _, type, event, _ in
-                    ShortcutRecordingTap.handle(type: type, event: event)
-                },
-                userInfo: nil
-            ) else { return false }
-            tap = created
-            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0)
-            runLoopSource = source
-            MainHandledTap.serve(source)
-            CGEvent.tapEnable(tap: created, enable: true)
-        }
+        guard AXIsProcessTrusted() else { return false }
+        let events: [CGEventType] = [.keyDown, .keyUp]
+        let mask = events.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        guard let port = MainHandledTap.create(
+            tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, _ in ShortcutRecordingTap.handle(type: type, event: event) },
+            userInfo: nil
+        ) else { return false }
+        tap = port
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        runLoopSource = source
+        MainHandledTap.serve(source)
+        CGEvent.tapEnable(tap: port, enable: true)
         handler = newHandler
         return true
     }
@@ -128,14 +129,13 @@ enum ShortcutRecordingTap {
     /// asked under.
     private static func watchdogPass() {
         guard tap != nil else { return }
-        guard !drainIsSettled else { return tearDown() }
-        guard let draining = drainingKeyCode else { return tearDown() }
-        let generation = drainGeneration
-        DispatchQueue.global(qos: .userInitiated).async {
-            let keyIsDown = [draining: CGEventSource.keyState(.hidSystemState, key: CGKeyCode(draining))]
+        guard let key = drainingKeyCode else { return tearDown() }
+
+        // Capture both values before leaving main. The next drain may reuse this key.
+        DispatchQueue.global(qos: .userInitiated).async { [generation = drainGeneration] in
+            let down = CGEventSource.keyState(.hidSystemState, key: CGKeyCode(key))
             DispatchQueue.main.async {
-                ShortcutRecordingTap.applyKeyboardSnapshot(
-                    keyIsDown: keyIsDown, draining: draining, generation: generation)
+                applyKeyboardSnapshot(keyIsDown: [key: down], draining: key, generation: generation)
             }
         }
     }
@@ -154,22 +154,12 @@ enum ShortcutRecordingTap {
                                               draining: Int64,
                                               generation: Int) {
         guard tap != nil else { return }
-        guard generation == drainGeneration else {
-            // The answer names a drain that has since changed. The events
-            // that changed it re-arm the watchdog themselves, but an answer
-            // can also arrive stale across a re-begin; while anything is
-            // still owed, the re-check must keep coming.
-            if !drainIsSettled { armDrainWatchdog() }
-            return
+        // Stale answers may schedule another check but must never end a new capture.
+        if generation == drainGeneration {
+            if drainingKeyCode == draining && keyIsDown[draining] == false { drainingKeyCode = nil }
+            if drainIsSettled { return tearDown() }
         }
-        if keyIsDown[draining] == false, drainingKeyCode == draining {
-            drainingKeyCode = nil
-        }
-        if drainIsSettled {
-            tearDown()
-        } else {
-            armDrainWatchdog()
-        }
+        if !drainIsSettled { armDrainWatchdog() }
     }
 
     private static func tearDown() {
@@ -207,65 +197,48 @@ enum ShortcutRecordingTap {
             return Unmanaged.passUnretained(event)
         }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-        if let handler {
-            // Holding the super key while recording means the modifiers it
-            // stands for, and the key holding them is never the shortcut.
-            var heldModifiers: GlobalShortcutModifiers = []
-            let keyboard = SuperKeyService.shared.keyboardTapForRecording
-            if keyboard !== superKeyTap {
-                superState.reset()
-                superKeyTap = keyboard
-            }
-            let superEvent: SuperKeySupport.Event
-            if keyCode == SuperKeySupport.triggerKeyCode {
-                let timestamp = EventTimestamp.nanoseconds(of: event)
-                superEvent = type == .keyDown
-                    ? .triggerDown(
-                        isRepeat: isRepeat,
-                        hasPrimaryModifiers: !GlobalShortcutModifiers(cgFlags: event.flags).isEmpty,
-                        timestamp: timestamp
-                    )
-                    : .triggerUp(timestamp: timestamp)
-            } else {
-                superEvent = .otherKey
-            }
-            if superState.shouldCapture(superEvent, enabled: keyboard != nil) {
-                switch superState.decide(superEvent) {
-                case .swallow, .soloTap(repeated: _), .soloHold(repeated: _): return nil
-                case .addModifiers: heldModifiers = SuperKeyService.shared.modifiers
-                case .pass, .interceptAndRemap: break
-                }
-            }
-            if type == .keyDown {
-                heldKeyCode = keyCode
-                // Autorepeats of a held key are swallowed but never re-fed:
-                // the field wants the press, not a stream of it.
-                if !isRepeat {
-                    handler(keyCode, GlobalShortcutModifiers(cgFlags: event.flags).union(heldModifiers),
-                            event.flags)
-                }
-            } else if keyCode == heldKeyCode {
-                heldKeyCode = nil
-            }
+        guard let handler else {
+            guard keyCode == drainingKeyCode else { return Unmanaged.passUnretained(event) }
+            // Both repeat and release invalidate any pending physical-key read.
+            drainGeneration += 1
+            if type == .keyUp { drainingKeyCode = nil }
+            if drainIsSettled { tearDown() } else { armDrainWatchdog() }
             return nil
         }
-        if let drainingKeyCode, keyCode == drainingKeyCode {
-            if type == .keyUp {
-                // The release clears this key's drain; the tap stands down
-                // only once no other key still owes its release.
-                self.drainingKeyCode = nil
-                drainGeneration += 1
-                if drainIsSettled { tearDown() } else { armDrainWatchdog() }
-            } else {
-                // A re-press of the draining key re-earns its debt: a
-                // snapshot already reading the keyboard as "up" must not
-                // stand the drain down mid-hold.
-                drainGeneration += 1
-                armDrainWatchdog()
+
+        let keyboard = SuperKeyService.shared.keyboardTapForRecording
+        if keyboard !== superKeyTap {
+            superKeyTap = keyboard
+            superState.reset()
+        }
+
+        let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        var modifiers = GlobalShortcutModifiers(cgFlags: event.flags)
+        let input: SuperKeySupport.Event
+        switch (keyCode, type) {
+        case (SuperKeySupport.triggerKeyCode, .keyDown):
+            input = .triggerDown(isRepeat: repeating, hasPrimaryModifiers: !modifiers.isEmpty,
+                                 timestamp: EventTimestamp.nanoseconds(of: event))
+        case (SuperKeySupport.triggerKeyCode, _):
+            input = .triggerUp(timestamp: EventTimestamp.nanoseconds(of: event))
+        default:
+            input = .otherKey
+        }
+        if superState.shouldCapture(input, enabled: keyboard != nil) {
+            switch superState.decide(input) {
+            case .addModifiers: modifiers.formUnion(SuperKeyService.shared.modifiers)
+            case .soloTap, .soloHold, .swallow: return nil
+            case .interceptAndRemap, .pass: break
             }
+        }
+
+        // Store the held key before invoking a handler which may end recording.
+        guard type == .keyDown else {
+            if heldKeyCode == keyCode { heldKeyCode = nil }
             return nil
         }
-        return Unmanaged.passUnretained(event)
+        heldKeyCode = keyCode
+        if !repeating { handler(keyCode, modifiers, event.flags) }
+        return nil
     }
 }

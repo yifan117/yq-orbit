@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vorssaint
+# Modified by YQ Software Solutions on 2026-12-20. Include window snap ownership checks in gesture tests.
+# Modified by YQ Software Solutions on 2026-12-20. Compile the preview action with its dismissal helpers.
 
 """Compile selected production methods against test doubles, without an app.
 
@@ -2009,7 +2011,7 @@ def main():
               "struct MarkdownPreview:", "final class TaskBoxAttachment:", "final class TaskPreviewTextView:"])
           + "}\n"
           + declaration("Sources/YQUtilities/UI/Notch/NotchCalendarView.swift", "extension NotchCalendarColor {")
-          + declaration("Sources/YQUtilities/UI/PlainTextLineMover.swift", "enum PlainTextLineMover")
+          + declaration("Sources/YQUtilities/OrbitCore/SelectionRotation.swift", "enum PlainTextLineMover")
           + "extension NotchCompactTests.ScratchpadService {\n"
           + declaration(scratchpad_service, "    func clear(")
           + declaration(scratchpad_service, "    func toggleTask(")
@@ -2809,6 +2811,7 @@ def main():
           + "extension ScreenshotPreviewHoverTests {\nfinal class Controller: State {\n"
           + "".join(declaration(preview, prefix).replace("private func", "func", 1)
                     for prefix in ["    private func hoverChanged(", "    private func scheduleAutoDismiss(",
+                                   "    private func pauseAutoDismiss(", "    private func finishAction(",
                                    "    private func perform(", "    static func disabledActions("])
           + "}\nstruct Preview {\nlet embedded: Bool\nlet hoverChanged: (Bool) -> Void\n"
           + declaration(preview, "    private func previewHoverChanged(").replace("private func", "func", 1)
@@ -3411,7 +3414,8 @@ def main():
               "    private func handleGestureEvent(",
               "    private func gestureChord(",
               "    private func arm(",
-              "    private func promote("])
+              "    private func promote(",
+              "    private func snapWindowForMove("])
           + "}\n}\n")
     write("WindowGestureTargetRuntime.swift", "import AppKit\nimport ApplicationServices\nimport CoreGraphics\nimport Foundation\n"
           + "extension WindowGestureTargetRuntimeTests {\n"

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Consolidate process observation and route close events.
+// Modified by YQ Software Solutions on 2026-12-20: separate window inspection, restoration and close button geometry.
 
 import AppKit
 import ApplicationServices
@@ -23,38 +25,33 @@ final class AutoQuitService: ObservableObject {
     /// Menu bar apps explicitly allowed to quit while they are in the Dock.
     @Published private(set) var dockApps: [String] = []
 
-    private static let appNotifications = [
-        kAXWindowCreatedNotification,
-        kAXMainWindowChangedNotification,
-        kAXFocusedWindowChangedNotification,
-        kAXApplicationActivatedNotification,
-        kAXApplicationDeactivatedNotification,
-        kAXApplicationHiddenNotification,
-        kAXApplicationShownNotification
+    // Register and interpret notifications from the same ordered list.
+    private static let applicationEvents: [(String, AutoQuitWindowEvent)] = [
+        (kAXWindowCreatedNotification, .windowCreated),
+        (kAXMainWindowChangedNotification, .mainWindowChanged),
+        (kAXFocusedWindowChangedNotification, .focusedWindowChanged),
+        (kAXApplicationActivatedNotification, .appActivated),
+        (kAXApplicationDeactivatedNotification, .appDeactivated),
+        (kAXApplicationHiddenNotification, .appHidden),
+        (kAXApplicationShownNotification, .appShown)
     ]
     private static let windowNotifications = [
         kAXUIElementDestroyedNotification,
         kAXWindowMiniaturizedNotification,
         kAXWindowDeminiaturizedNotification
     ]
-    private static let windowRefreshNotifications = Set([
-        kAXWindowCreatedNotification as String,
-        kAXWindowDeminiaturizedNotification as String,
-        kAXApplicationShownNotification as String,
-        kAXApplicationActivatedNotification as String,
-        kAXMainWindowChangedNotification as String,
-        kAXFocusedWindowChangedNotification as String
+    private static let events = Dictionary(uniqueKeysWithValues: applicationEvents + [
+        (kAXUIElementDestroyedNotification, .windowDestroyed),
+        (kAXWindowDeminiaturizedNotification, .windowDeminiaturized)
     ])
+    private static let attachDelays: [TimeInterval] = [0.15, 0.4, 1.0, 2.5, 5.0, 10.0]
 
     private var running = false
     private var observers: [pid_t: AXObserver] = [:]
     /// Apps that have shown at least one window since we started watching them.
     /// Only these are eligible to quit, so window-less agents stay put.
     private var hadWindows: [pid_t: Bool] = [:]
-    private var launchToken: NSObjectProtocol?
-    private var terminateToken: NSObjectProtocol?
-    private var activateToken: NSObjectProtocol?
-    private var spaceChangeToken: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var closeRequestTap: CFMachPort?
     private var closeRequestRunLoopSource: CFRunLoopSource?
     private var recentCloseButtonRequests: [pid_t: Date] = [:]
@@ -98,57 +95,44 @@ final class AutoQuitService: ObservableObject {
         running = true
 
         let center = NSWorkspace.shared.notificationCenter
-        launchToken = center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification,
-                                         object: nil, queue: .main) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            self?.attach(app)
+        let notifications = [NSWorkspace.didLaunchApplicationNotification,
+                             NSWorkspace.didTerminateApplicationNotification,
+                             NSWorkspace.didActivateApplicationNotification,
+                             NSWorkspace.activeSpaceDidChangeNotification]
+        workspaceObservers = notifications.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                self?.workspaceChanged(note)
+            }
         }
-        terminateToken = center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification,
-                                            object: nil, queue: .main) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            self?.detach(pid: app.processIdentifier)
-        }
-        // Some apps start as background helpers and only take a Dock icon later,
-        // when they finally show a window. They are not "regular" at launch, so
-        // the notification above skips them for good and closing their window
-        // does nothing. Coming to the front is the moment they are certainly a
-        // normal app, and attaching again costs a dictionary lookup.
-        activateToken = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
-                                           object: nil, queue: .main) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            self?.handleAppActivated(app)
-        }
-        // AX cannot describe a window parked on another Space. Keep such apps
-        // dormant after the bounded retry round, then try them again when the
-        // visible Space changes instead of polling them for their lifetime.
-        spaceChangeToken = center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
-                                              object: nil, queue: .main) { [weak self] _ in
-            self?.rearmWindowWatchRetries()
-        }
-
         for app in NSWorkspace.shared.runningApplications {
             attach(app)
         }
         startCloseRequestMonitor()
     }
 
-    /// Force-stops all observers and the close-request tap regardless of the
-    /// preference. Used before the app resets its own permissions, so a revoked
-    /// Accessibility grant can never leave a live tap behind.
+    private func workspaceChanged(_ note: Notification) {
+        if note.name == NSWorkspace.activeSpaceDidChangeNotification {
+            rearmWindowWatchRetries()
+            return
+        }
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        switch note.name {
+        case NSWorkspace.didLaunchApplicationNotification: attach(app)
+        case NSWorkspace.didTerminateApplicationNotification: detach(pid: app.processIdentifier)
+        // A background app may become a regular app after launch.
+        case NSWorkspace.didActivateApplicationNotification: handleAppActivated(app)
+        default: break
+        }
+    }
+
     func suspend() { stop() }
 
     private func stop() {
         guard running else { return }
         running = false
         let center = NSWorkspace.shared.notificationCenter
-        if let launchToken { center.removeObserver(launchToken) }
-        if let terminateToken { center.removeObserver(terminateToken) }
-        if let activateToken { center.removeObserver(activateToken) }
-        if let spaceChangeToken { center.removeObserver(spaceChangeToken) }
-        launchToken = nil
-        terminateToken = nil
-        activateToken = nil
-        spaceChangeToken = nil
+        for token in workspaceObservers { center.removeObserver(token) }
+        workspaceObservers.removeAll()
         stopCloseRequestMonitor()
         // Snapshot the keys — detach(pid:) mutates the dictionary.
         for pid in Array(observers.keys) { detach(pid: pid) }
@@ -207,10 +191,12 @@ final class AutoQuitService: ObservableObject {
         // that mode alone; WindowEnumerator probes the same way.
         var windows: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windows) == .cannotComplete {
-            guard attempt < 6 else { retryingApps.remove(pid); return }
+            guard Self.attachDelays.indices.contains(attempt) else {
+                retryingApps.remove(pid)
+                return
+            }
             retryingApps.insert(pid)
-            let delays = [0.15, 0.4, 1.0, 2.5, 5.0, 10.0]
-            let delay = attempt < delays.count ? delays[attempt] : 5.0 * pow(2.0, Double(attempt))
+            let delay = Self.attachDelays[attempt]
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.running, !app.isTerminated else { return }
                 self.attach(app, attempt: attempt + 1)
@@ -224,7 +210,7 @@ final class AutoQuitService: ObservableObject {
               let observer = observerRef else { return }
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        for notification in Self.appNotifications {
+        for (notification, _) in Self.applicationEvents {
             AXObserverAddNotification(observer, appElement, notification as CFString, refcon)
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
@@ -257,56 +243,25 @@ final class AutoQuitService: ObservableObject {
         }
         guard pid != 0 else { return }
 
-        if notification == (kAXWindowMiniaturizedNotification as String) {
+        if notification == kAXWindowMiniaturizedNotification {
             markMinimizedWindow(pid: pid, element: element)
             return
         }
-        if notification == (kAXWindowDeminiaturizedNotification as String) {
+        let event = Self.events[notification] ?? .other
+        if event == .windowDestroyed || event == .windowDeminiaturized {
             clearMinimizedWindow(pid: pid, element: element)
         }
-        if notification == (kAXUIElementDestroyedNotification as String) {
-            clearMinimizedWindow(pid: pid, element: element)
+        switch event {
+        case .windowCreated, .windowDeminiaturized, .appShown, .appActivated,
+             .mainWindowChanged, .focusedWindowChanged:
+            if observers[pid] != nil { scheduleRefresh(pid: pid) }
+        case .other, .appHidden, .appDeactivated, .windowDestroyed:
+            break
         }
-
-        if Self.windowRefreshNotifications.contains(notification), observers[pid] != nil {
-            scheduleRefresh(pid: pid)
-        }
-        let event = Self.autoQuitEvent(for: notification)
         if AutoQuitSupport.shouldScheduleWindowCheck(for: event,
                                                      hasRecentCloseRequest: hasRecentCloseButtonRequest(pid: pid)) {
             scheduleWindowChecks(pid: pid)
         }
-    }
-
-    private static func autoQuitEvent(for notification: String) -> AutoQuitWindowEvent {
-        if notification == (kAXUIElementDestroyedNotification as String) {
-            return .windowDestroyed
-        }
-        if notification == (kAXApplicationHiddenNotification as String) {
-            return .appHidden
-        }
-        if notification == (kAXApplicationDeactivatedNotification as String) {
-            return .appDeactivated
-        }
-        if notification == (kAXApplicationActivatedNotification as String) {
-            return .appActivated
-        }
-        if notification == (kAXMainWindowChangedNotification as String) {
-            return .mainWindowChanged
-        }
-        if notification == (kAXFocusedWindowChangedNotification as String) {
-            return .focusedWindowChanged
-        }
-        if notification == (kAXWindowCreatedNotification as String) {
-            return .windowCreated
-        }
-        if notification == (kAXWindowDeminiaturizedNotification as String) {
-            return .windowDeminiaturized
-        }
-        if notification == (kAXApplicationShownNotification as String) {
-            return .appShown
-        }
-        return .other
     }
 
     /// When to look at an app after something closed. A window that just went
@@ -346,62 +301,48 @@ final class AutoQuitService: ObservableObject {
         }
     }
 
-    private func checkWindows(pid: pid_t, confirm: Bool = true) {
-        guard running, hadWindows[pid] == true,
-              let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
-        let appIsExcepted = AutoQuitSupport.isQuitExempt(bundleIdentifier: app.bundleIdentifier,
-                                                        bundleURL: app.bundleURL,
-                                                        isInDock: app.activationPolicy == .regular,
-                                                        exceptions: exceptions,
-                                                        dockApps: dockApps)
-        // Cheap early-outs before any synchronous AX IPC: excepted apps and
-        // hidden apps without close intent can never quit below.
-        guard !appIsExcepted else { return }
-        if app.isHidden && !hasRecentCloseButtonRequest(pid: pid) { return }
+    private enum CheckStage {
+        case initial, confirmation
+    }
 
+    private func checkWindows(pid: pid_t, stage: CheckStage = .initial) {
+        guard running, hadWindows[pid] == true,
+              let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+              !AutoQuitSupport.isQuitExempt(bundleIdentifier: app.bundleIdentifier, bundleURL: app.bundleURL,
+                                            isInDock: app.activationPolicy == .regular,
+                                            exceptions: exceptions, dockApps: dockApps),
+              !app.isHidden || hasRecentCloseButtonRequest(pid: pid) else { return }
+
+        // Wait out transient gaps during a fullscreen transition. Confirmation
+        // requires two independent observations under one shared time budget.
         let appElement = AXUIElementCreateApplication(pid)
         let deadline = ProcessInfo.processInfo.systemUptime + Self.windowScanBudget
-
-        func canQuit() -> Bool {
-            let evidence = standardWindows(of: appElement, pid: pid, deadline: deadline, beforeQuit: true).evidence
-            let knownMinimized = minimizedWindows[pid]?.entries.isEmpty == false
-            let hasWindow = knownMinimized || evidence.keepsAppAlive { requireMinimizedTag in
+        let passes = stage == .initial ? 1 : 2
+        for _ in 0..<passes {
+            let scan = standardWindows(of: appElement, pid: pid, deadline: deadline, beforeQuit: true)
+            let minimized = minimizedWindows[pid]?.entries.isEmpty == false
+            let visible = minimized || scan.evidence.keepsAppAlive { requireMinimizedTag in
                 hasWindowServerUserWindow(pid: pid, countsEverythingShown: true, requireMinimizedTag: requireMinimizedTag)
             }
             let hidden = app.isHidden
-            return AutoQuitSupport.shouldQuitAfterWindowCheck(
-                hadWindows: hadWindows[pid] == true,
-                appIsTerminated: app.isTerminated,
-                appIsExcepted: appIsExcepted,
-                appIsHidden: hidden,
-                hiddenByCloseRequest: hidden && hasRecentCloseButtonRequest(pid: pid),
-                hasKnownMinimizedWindow: knownMinimized,
-                hasUserFacingWindow: hasWindow)
-                && !hasRunningDependentApplication(hostBundleIdentifier: app.bundleIdentifier, excluding: pid)
-                && ProcessInfo.processInfo.systemUptime < deadline
+            guard AutoQuitSupport.shouldQuitAfterWindowCheck(
+                hadWindows: hadWindows[pid] == true, appIsTerminated: app.isTerminated, appIsExcepted: false,
+                appIsHidden: hidden, hiddenByCloseRequest: hidden && hasRecentCloseButtonRequest(pid: pid),
+                hasKnownMinimizedWindow: minimized, hasUserFacingWindow: visible),
+                !hasRunningDependentApplication(hostBundleIdentifier: app.bundleIdentifier, excluding: pid),
+                ProcessInfo.processInfo.systemUptime < deadline else { return }
         }
-        guard canQuit() else { return }
-
-        // Zero windows can be a transient state, most notably when leaving full
-        // screen with the green button: the full-screen window is destroyed a
-        // moment before the windowed one reappears. Quitting on that flicker
-        // would close the app as if the user pressed Cmd-Q. So re-check once the
-        // transition has settled, and only quit if the app is still window-less.
-        if confirm {
+        switch stage {
+        case .initial:
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                self?.checkWindows(pid: pid, confirm: false)
+                self?.checkWindows(pid: pid, stage: .confirmation)
             }
-            return
+        case .confirmation:
+            hadWindows[pid] = false
+            recentCloseButtonRequests[pid] = nil
+            minimizedWindows[pid] = nil
+            app.terminate()
         }
-
-        // Read again immediately before terminating, including after the
-        // dependency lookup. Never reuse the earlier empty snapshot.
-        guard canQuit() else { return }
-
-        hadWindows[pid] = false
-        recentCloseButtonRequests[pid] = nil
-        minimizedWindows[pid] = nil
-        app.terminate()
     }
 
     private func hasRunningDependentApplication(hostBundleIdentifier: String?,
@@ -440,23 +381,23 @@ final class AutoQuitService: ObservableObject {
         let windows = standardWindows(of: appElement, pid: pid, deadline: deadline) { window in
             if watch(window: window, observer: observer, refcon: refcon, deadline: deadline) { watchedWindows += 1 }
         }.windows
-        // The window-server scan is only needed when Accessibility handed us
-        // nothing.
+        updateWindowWatch(pid: pid, windows: windows, watchedWindows: watchedWindows, deadline: deadline)
+    }
+
+    private func updateWindowWatch(pid: pid_t, windows: [AXUIElement], watchedWindows: Int,
+                                   deadline: TimeInterval) {
+        // A server-only window establishes eligibility but still lacks a destroy notification.
         let serverWindow = windows.isEmpty ? hasWindowServerUserWindow(pid: pid) : nil
         let foundUserWindow = !windows.isEmpty || serverWindow == true
-        if foundUserWindow {
-            hadWindows[pid] = true
-        }
-        // Every user window needs a destroy notification. Accessibility can
-        // list none despite the window server seeing one, or an individual
-        // registration can fail after the list succeeds. An app that has never
-        // yet shown any window also retries during its initial watch window so
-        // apps creating windows asynchronously on launch are caught.
-        if ProcessInfo.processInfo.systemUptime >= deadline
-            || AutoQuitSupport.needsWindowWatchRetry(registeredWindows: watchedWindows,
-                                                     listedWindows: windows.count,
-                                                     foundUserWindow: foundUserWindow,
-                                                     hadPriorWindows: hadWindows[pid] == true) {
+        if foundUserWindow { hadWindows[pid] = true }
+
+        // Check the budget after the fallback lookup. A partial scan can look fully covered.
+        let expired = ProcessInfo.processInfo.systemUptime >= deadline
+        let needsRetry = expired || AutoQuitSupport.needsWindowWatchRetry(registeredWindows: watchedWindows,
+                                                                         listedWindows: windows.count,
+                                                                         foundUserWindow: foundUserWindow,
+                                                                         hadPriorWindows: hadWindows[pid] == true)
+        if needsRetry {
             scheduleWindowWatchRetry(pid: pid)
         } else {
             windowWatchRetries[pid] = nil
@@ -464,26 +405,27 @@ final class AutoQuitService: ObservableObject {
     }
 
     private func scheduleWindowWatchRetry(pid: pid_t) {
-        var retry = windowWatchRetries[pid]
+        let retry = windowWatchRetries[pid]
             ?? WindowWatchRetryState(origin: .now(), attemptsScheduled: 0, pendingTimerID: nil)
         guard retry.pendingTimerID == nil,
               retry.attemptsScheduled < Self.windowWatchRetryOffsets.count else { return }
+
+        // Reserve the attempt before enqueueing. Late callbacks never move the round's origin.
         let attempt = retry.attemptsScheduled
         let timerID = UUID()
-        retry.attemptsScheduled += 1
-        retry.pendingTimerID = timerID
-        windowWatchRetries[pid] = retry
-        DispatchQueue.main.asyncAfter(
-            deadline: retry.origin + Self.windowWatchRetryOffsets[attempt]
-        ) { [weak self] in
-            guard let self, self.running,
-                  var retry = self.windowWatchRetries[pid],
-                  retry.pendingTimerID == timerID,
-                  let observer = self.observers[pid] else { return }
-            retry.pendingTimerID = nil
-            self.windowWatchRetries[pid] = retry
-            self.refreshWindows(pid: pid, observer: observer)
+        windowWatchRetries[pid] = WindowWatchRetryState(
+            origin: retry.origin, attemptsScheduled: attempt + 1, pendingTimerID: timerID)
+        DispatchQueue.main.asyncAfter(deadline: retry.origin + Self.windowWatchRetryOffsets[attempt]) { [weak self] in
+            self?.retryWindowWatch(pid: pid, timerID: timerID)
         }
+    }
+
+    private func retryWindowWatch(pid: pid_t, timerID: UUID) {
+        // A change of Space or successful scan may already have retired this timer.
+        guard running, let retry = windowWatchRetries[pid], retry.pendingTimerID == timerID,
+              let observer = observers[pid] else { return }
+        windowWatchRetries[pid]?.pendingTimerID = nil
+        refreshWindows(pid: pid, observer: observer)
     }
 
     private func rearmWindowWatchRetries() {
@@ -525,75 +467,78 @@ final class AutoQuitService: ObservableObject {
                                  beforeQuit: Bool = false, onWindow: (AXUIElement) -> Void = { _ in })
         -> (windows: [AXUIElement], evidence: AutoQuitSupport.WindowEvidence) {
         guard AXWindowResolver.prepareForRequest(appElement, deadline: deadline) else { return ([], .uncertain) }
-        var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value)
-        let listed = status == .success ? value as? [AXUIElement] : nil
-        lazy var bundleIdentifier = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
-        lazy var onScreen = WindowServerSupport.onScreenWindowInfo()
-        var visited: [AXUIElement] = []
-        var result: [AXUIElement] = []
-        let evidence = AutoQuitSupport.WindowEvidence.scan(status: status, listed: listed, fallback: { attribute, failed in
-            guard AXWindowResolver.prepareForRequest(appElement, deadline: deadline) else {
-                failed()
-                return nil
+        var payload: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &payload)
+        let list = status == .success ? payload as? [AXUIElement] : nil
+        lazy var appID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+        lazy var visible = WindowServerSupport.onScreenWindowInfo()
+        var seen = [AXUIElement]()
+        var accepted = [AXUIElement]()
+
+        func fallback(_ key: String, _ failed: () -> Void) -> AXUIElement? {
+            if AXWindowResolver.prepareForRequest(appElement, deadline: deadline) {
+                return Self.windowAttribute(appElement, key, onFailure: failed)
             }
-            return Self.windowAttribute(appElement, attribute, onFailure: failed)
-        }) { window, evidence in
-            guard ProcessInfo.processInfo.systemUptime < deadline else {
+            failed()
+            return nil
+        }
+
+        func inspect(_ window: AXUIElement, evidence: inout AutoQuitSupport.WindowEvidence) {
+            if ProcessInfo.processInfo.systemUptime >= deadline {
                 evidence = .uncertain
                 return
             }
-            guard !visited.contains(where: { CFEqual($0, window) }) else { return }
-            visited.append(window)
-            if beforeQuit, minimizedWindows[pid]?.contains(window) == true { return }
+            if seen.contains(where: { CFEqual($0, window) }) { return }
+            seen.append(window)
+            if beforeQuit && minimizedWindows[pid]?.contains(window) == true { return }
             guard AXWindowResolver.prepareForRequest(window, deadline: deadline) else {
                 evidence = .uncertain
                 return
             }
+
             let minimized = Self.boolAttribute(window, kAXMinimizedAttribute as String)
-            // After a veto only the remaining minimized windows matter for
-            // later checks. Skip the role and fullscreen reads for the rest.
-            if beforeQuit, minimized != true {
-                if minimized == nil { evidence = .uncertain }
-                if evidence == .present || evidence == .uncertain || minimizedWindows[pid]?.entries.isEmpty == false {
-                    return
-                }
+            guard AutoQuitSupport.needsRoleCheck(beforeQuit: beforeQuit, minimized: minimized, evidence: &evidence,
+                                                 hasTrackedWindow: minimizedWindows[pid]?.entries.isEmpty == false) else { return }
+            // A restored project may already report a dialog role.
+            if !beforeQuit && minimized == false {
+                reconcileRestore(window, pid: pid, listed: list, deadline: deadline, onScreen: visible)
             }
-            // A restored media project can already have reverted to a dialog
-            // subrole. Reconcile it before filtering out nonstandard windows.
-            if !beforeQuit, minimized == false,
-               let tracked = minimizedWindows[pid]?.entries.first(where: { CFEqual($0.element, window) }),
-               listed?.contains(where: { CFEqual($0, window) }) == true,
-               Self.ownerPID(of: window) == pid, AXWindowResolver.prepareForRequest(window, deadline: deadline),
-               let id = AXWindowResolver.windowID(for: window),
-               tracked.id == nil || tracked.id == id,
-               AutoQuitSupport.confirmsRestore(windowID: id, pid: pid, windows: onScreen,
-                                               minimized: Self.minimizedTagForRestore(id)) {
-                clearMinimizedWindow(pid: pid, element: window)
-            }
-            guard let standard = Self.isStandardWindow(window, minimized: minimized, pid: pid, deadline: deadline,
-                                                       bundleIdentifier: bundleIdentifier) else {
-                evidence = .uncertain
-                return
-            }
-            guard standard else { return }
-            evidence = .present
-            result.append(window)
-            onWindow(window)
-            if minimized == true {
-                // A project may first be recognizable once minimized. If a
-                // close check discovers it, watch for the restore or close
-                // that will clear its entry just as a normal refresh would.
-                let id = AXWindowResolver.prepareForRequest(window, deadline: deadline)
-                    ? AXWindowResolver.windowID(for: window) : nil
-                let added = minimizedWindows[pid, default: .init()].record(window, id: id)
-                if beforeQuit, added, let observer = observers[pid] {
-                    _ = watch(window: window, observer: observer, refcon: Unmanaged.passUnretained(self).toOpaque(),
-                              deadline: deadline)
-                }
+            switch Self.isStandardWindow(window, minimized: minimized, pid: pid, deadline: deadline, bundleIdentifier: appID) {
+            case nil: evidence = .uncertain
+            case false: break
+            case true:
+                evidence = .present
+                accepted.append(window)
+                onWindow(window)
+                if minimized == true { trackMinimized(window, pid: pid, deadline: deadline, beforeQuit: beforeQuit) }
             }
         }
-        return (result, evidence)
+
+        let evidence = AutoQuitSupport.WindowEvidence.scan(status: status, listed: list, fallback: fallback, inspect: inspect)
+        return (accepted, evidence)
+    }
+
+    private func reconcileRestore(_ window: AXUIElement, pid: pid_t, listed: [AXUIElement]?,
+                                  deadline: TimeInterval, onScreen: @autoclosure () -> [[String: Any]]) {
+        guard let tracked = minimizedWindows[pid]?.entries.first(where: { CFEqual($0.element, window) }),
+              listed?.contains(where: { CFEqual($0, window) }) == true,
+              Self.ownerPID(of: window) == pid,
+              AXWindowResolver.prepareForRequest(window, deadline: deadline),
+              let number = AXWindowResolver.windowID(for: window),
+              tracked.id == nil || tracked.id == number else { return }
+        if AutoQuitSupport.confirmsRestore(windowID: number, pid: pid, windows: onScreen(),
+                                            minimized: Self.minimizedTagForRestore(number)) {
+            clearMinimizedWindow(pid: pid, element: window)
+        }
+    }
+
+    private func trackMinimized(_ window: AXUIElement, pid: pid_t, deadline: TimeInterval, beforeQuit: Bool) {
+        let prepared = AXWindowResolver.prepareForRequest(window, deadline: deadline)
+        let number = prepared ? AXWindowResolver.windowID(for: window) : nil
+        guard minimizedWindows[pid, default: .init()].record(window, id: number),
+              beforeQuit, let observer = observers[pid] else { return }
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        _ = watch(window: window, observer: observer, refcon: context, deadline: deadline)
     }
 
     private static func minimizedTagForRestore(_ id: CGWindowID) -> Bool? {
@@ -724,80 +669,59 @@ final class AutoQuitService: ObservableObject {
     }
 
     private func handleCloseRequestEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let closeRequestTap { CGEvent.tapEnable(tap: closeRequestTap, enable: true) }
-            return Unmanaged.passUnretained(event)
-        }
-
-        if type == .keyDown {
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            if let tap = closeRequestTap { CGEvent.tapEnable(tap: tap, enable: true) }
+        case .keyDown:
             handleCloseRequestKeyDown(event: event)
-            return Unmanaged.passUnretained(event)
+        case .leftMouseDown:
+            handleCloseClick(event)
+        default:
+            break
         }
-
-        // Accessibility gone (e.g. reset): the AX hit-test below would hang
-        // inside the tap and freeze clicks, so let the click through untouched.
-        // Cached for the every-click fast path; the live check runs right
-        // before the AX hit-test, only for clicks that landed on an eligible
-        // window's close-button area.
-        guard Permissions.shared.accessibility else { return Unmanaged.passUnretained(event) }
-
-        guard type == .leftMouseDown,
-              event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty,
-              let candidate = WindowServerTrafficLightHitTest.candidate(
-                at: event.location,
-                button: .close,
-                pidIsEligible: { [weak self] pid in
-                    guard let self else { return false }
-                    if self.observers[pid] != nil { return true }
-                    if let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular {
-                        self.retryingApps.remove(pid)
-                        self.attach(app)
-                        return self.observers[pid] != nil
-                    }
-                    return false
-                }
-              ),
-              AXIsProcessTrusted(),
-              let pid = closeButtonPID(at: event.location, candidate: candidate) else {
-            return Unmanaged.passUnretained(event)
-        }
-        if let observer = observers[pid] {
-            refreshWindows(pid: pid, observer: observer)
-        }
-        markCloseButtonRequest(pid: pid)
         return Unmanaged.passUnretained(event)
     }
 
-    private func handleCloseRequestKeyDown(event: CGEvent) {
-        let flags = event.flags
-        guard flags.contains(.maskCommand), !flags.contains(.maskControl) else { return }
-        // Match the character the key actually types under the current layout
-        // (virtual key codes are positional: 13 types "z" on AZERTY). Fall back
-        // to the QWERTY key code when no character is available.
-        let isCloseShortcut: Bool
-        if let character = Self.typedCharacter(of: event) {
-            isCloseShortcut = character == "w"
-        } else {
-            isCloseShortcut = AutoQuitSupport.isCommandW(
-                keyCode: event.getIntegerValueField(.keyboardEventKeycode),
-                command: true, control: false)
-        }
-        guard isCloseShortcut,
-              let app = NSWorkspace.shared.frontmostApplication,
-              app.activationPolicy == .regular else { return }
+    /// A user gesture can arrive while the app is waiting for a retry.
+    private func ensureObserver(for app: NSRunningApplication) -> AXObserver? {
         let pid = app.processIdentifier
-        if observers[pid] == nil {
-            retryingApps.remove(pid)
-            attach(app)
+        if let existing = observers[pid] { return existing }
+        retryingApps.remove(pid)
+        attach(app)
+        return observers[pid]
+    }
+
+    private func canHandleClick(pid: pid_t) -> Bool {
+        if observers[pid] != nil { return true }
+        guard let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular else {
+            return false
         }
-        guard let observer = observers[pid] else { return }
-        // Cmd+W may close only a tab, so it is a weak signal: re-check windows
-        // shortly (a genuinely closed last window fails the check and quits),
-        // but never unlock the hidden-app quit path — otherwise closing a tab
-        // and hiding the app would terminate an app whose window (with all its
-        // tabs) still exists.
-        refreshWindows(pid: pid, observer: observer)
-        scheduleWindowChecks(pid: pid)
+        return ensureObserver(for: app) != nil
+    }
+
+    private func handleCloseClick(_ event: CGEvent) {
+        let modifiers: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+        guard Permissions.shared.accessibility, event.flags.intersection(modifiers).isEmpty,
+              let candidate = WindowServerTrafficLightHitTest.candidate(
+                at: event.location, button: .close,
+                pidIsEligible: { [weak self] pid in self?.canHandleClick(pid: pid) == true }),
+              AXIsProcessTrusted(),
+              let pid = closeButtonPID(at: event.location, candidate: candidate) else { return }
+        if let observer = observers[pid] { refreshWindows(pid: pid, observer: observer) }
+        markCloseButtonRequest(pid: pid)
+    }
+
+    private func handleCloseRequestKeyDown(event: CGEvent) {
+        guard event.flags.contains(.maskCommand), !event.flags.contains(.maskControl) else { return }
+        let isClose = Self.typedCharacter(of: event).map { $0 == "w" }
+            ?? AutoQuitSupport.isCommandW(keyCode: event.getIntegerValueField(.keyboardEventKeycode),
+                                          command: true, control: false)
+        guard isClose, let app = NSWorkspace.shared.frontmostApplication, app.activationPolicy == .regular,
+              let observer = ensureObserver(for: app) else { return }
+        // A keyboard shortcut requests a check without granting a hidden app
+        // the same close intent as a click on its close button.
+        refreshWindows(pid: app.processIdentifier, observer: observer)
+        scheduleWindowChecks(pid: app.processIdentifier)
     }
 
     private static func typedCharacter(of event: CGEvent) -> String? {
@@ -862,15 +786,17 @@ final class AutoQuitService: ObservableObject {
         if pid == 0 { return unconfirmedClose() }
         guard pid == candidate.pid else { return nil }
 
-        guard Self.isStandardWindow(window, minimized: Self.boolAttribute(window, kAXMinimizedAttribute as String),
-                                    pid: pid,
-                                    bundleIdentifier: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) == true,
-              let closeButton = Self.windowAttribute(window, kAXCloseButtonAttribute as String),
-              Self.boolAttribute(closeButton, kAXEnabledAttribute as String) != false,
-              let buttonFrame = Self.frame(of: closeButton)
-        else { return unconfirmedClose() }
+        guard let hitArea = Self.closeButtonArea(in: window, pid: pid) else { return unconfirmedClose() }
+        return hitArea.contains(point) ? pid : nil
+    }
 
-        return buttonFrame.insetBy(dx: -4, dy: -4).contains(point) ? pid : nil
+    private static func closeButtonArea(in window: AXUIElement, pid: pid_t) -> AutoQuitAXFrame? {
+        let minimized = boolAttribute(window, kAXMinimizedAttribute as String)
+        guard isStandardWindow(window, minimized: minimized, pid: pid,
+                               bundleIdentifier: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) == true,
+              let button = windowAttribute(window, kAXCloseButtonAttribute as String),
+              boolAttribute(button, kAXEnabledAttribute as String) != false else { return nil }
+        return frame(of: button)?.insetBy(dx: -4, dy: -4)
     }
 
     private static func isOtherWindowButton(_ element: AXUIElement) -> Bool {
@@ -910,13 +836,9 @@ final class AutoQuitService: ObservableObject {
     private static func topLevelWindow(from element: AXUIElement) -> AXUIElement? {
         guard !isApplicationElement(element) else { return nil }
         if role(of: element) == (kAXWindowRole as String) { return element }
-        if let window = windowAttribute(element, kAXWindowAttribute as String),
-           role(of: window) == (kAXWindowRole as String) {
-            return window
-        }
-        if let window = windowAttribute(element, kAXTopLevelUIElementAttribute as String),
-           role(of: window) == (kAXWindowRole as String) {
-            return window
+        for key in [kAXWindowAttribute, kAXTopLevelUIElementAttribute] {
+            if let candidate = windowAttribute(element, key as String),
+               role(of: candidate) == (kAXWindowRole as String) { return candidate }
         }
 
         // The chain above a window is the application element itself, so an
@@ -943,28 +865,24 @@ final class AutoQuitService: ObservableObject {
         return AutoQuitAXFrame(origin: origin, size: size)
     }
 
+    private static func geometry(_ element: AXUIElement, key: String, type: AXValueType) -> AXValue? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, key as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        let geometry = raw as! AXValue
+        return AXValueGetType(geometry) == type ? geometry : nil
+    }
+
     private static func pointAttribute(_ element: AXUIElement, _ attribute: String) -> CGPoint? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cgPoint else { return nil }
+        guard let value = geometry(element, key: attribute, type: .cgPoint) else { return nil }
         var point = CGPoint.zero
-        guard AXValueGetValue(axValue, .cgPoint, &point) else { return nil }
-        return point
+        return AXValueGetValue(value, .cgPoint, &point) ? point : nil
     }
 
     private static func sizeAttribute(_ element: AXUIElement, _ attribute: String) -> CGSize? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cgSize else { return nil }
+        guard let value = geometry(element, key: attribute, type: .cgSize) else { return nil }
         var size = CGSize.zero
-        guard AXValueGetValue(axValue, .cgSize, &size) else { return nil }
-        return size
+        return AXValueGetValue(value, .cgSize, &size) ? size : nil
     }
 
     private static func role(of element: AXUIElement, attribute: String = kAXRoleAttribute as String) -> String? {
@@ -977,12 +895,15 @@ final class AutoQuitService: ObservableObject {
     // MARK: - Exceptions
 
     func reloadExceptions() {
-        let raw = UserDefaults.standard.stringArray(forKey: DefaultsKey.autoQuitExceptions) ?? []
-        let sanitized = Defaults.sanitizedAutoQuitExceptions(raw)
-        if raw != sanitized {
-            UserDefaults.standard.set(sanitized, forKey: DefaultsKey.autoQuitExceptions)
-        }
-        exceptions = sanitized
+        exceptions = readList(DefaultsKey.autoQuitExceptions, sanitize: Defaults.sanitizedAutoQuitExceptions)
+    }
+
+    private func readList(_ key: String, sanitize: ([String]) -> [String]) -> [String] {
+        let defaults = UserDefaults.standard
+        let stored = defaults.stringArray(forKey: key) ?? []
+        let cleaned = sanitize(stored)
+        if stored != cleaned { defaults.set(cleaned, forKey: key) }
+        return cleaned
     }
 
     func addException(_ bundleID: String) {
@@ -1008,12 +929,7 @@ final class AutoQuitService: ObservableObject {
     // MARK: - Explicit menu bar app choices
 
     private func reloadDockApps() {
-        let raw = UserDefaults.standard.stringArray(forKey: DefaultsKey.autoQuitDockApps) ?? []
-        let sanitized = Defaults.sanitizedAutoQuitDockApps(raw)
-        if raw != sanitized {
-            UserDefaults.standard.set(sanitized, forKey: DefaultsKey.autoQuitDockApps)
-        }
-        dockApps = sanitized
+        dockApps = readList(DefaultsKey.autoQuitDockApps, sanitize: Defaults.sanitizedAutoQuitDockApps)
     }
 
     func addDockApp(_ bundleID: String) {

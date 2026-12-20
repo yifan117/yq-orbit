@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Search nested profiler data with an explicit work list.
 
 import Foundation
 
@@ -81,27 +82,17 @@ final class MaxCapacityProbe {
     }
 
     private static func percent(in value: Any) -> Int? {
-        if let dict = value as? [String: Any] {
-            if let raw = dict["sppower_battery_health_maximum_capacity"],
-               let percent = percent(fromRawValue: raw) {
-                return percent
-            }
-            for (key, raw) in dict {
-                if normalizedMaximumCapacityKey(key),
-                   let percent = percent(fromRawValue: raw) {
-                    return percent
+        var pending = [value]
+        while let item = pending.popLast() {
+            if let fields = item as? [String: Any] {
+                if let raw = fields["sppower_battery_health_maximum_capacity"],
+                   let exact = percent(fromRawValue: raw) { return exact }
+                for (key, raw) in fields where normalizedMaximumCapacityKey(key) {
+                    if let reading = percent(fromRawValue: raw) { return reading }
                 }
-            }
-            for raw in dict.values {
-                if let percent = percent(in: raw) {
-                    return percent
-                }
-            }
-        } else if let array = value as? [Any] {
-            for raw in array {
-                if let percent = percent(in: raw) {
-                    return percent
-                }
+                pending.append(contentsOf: fields.values.reversed())
+            } else if let list = item as? [Any] {
+                pending.append(contentsOf: list.reversed())
             }
         }
         return nil

@@ -12,7 +12,7 @@ struct UtilityCapability: Codable, Identifiable {
 
 /// Only navigation is accepted from the companion. Orbit owns the panel and its preferences.
 enum IslandDestination: String, CaseIterable {
-  case appearance, tabs, tools
+  case appearance, tabs, tools, clipboard, tiling, capture, bar, shelf, audio
 
   init?(url: URL) {
     guard let destination = Self.allCases.first(where: {
@@ -79,6 +79,8 @@ enum UtilitiesUpdate {
     return false
   }
 
+  func dismissError() { error = "" }
+  func discover() { launch(route: "discover") }
   func open() { launch(route: "tools") }
   func openAudio() { launch(route: "audio") }
   private func confirmCurrentUtilities(in bundle: URL, revision: Int) async -> Bool {
@@ -109,7 +111,9 @@ enum UtilitiesUpdate {
   }
 
   private func launch(route: String) {
-    launchRevision += 1;let revision = launchRevision
+    error = ""
+    launchRevision += 1
+    let revision = launchRevision
     guard let bundle else {
       error = "This build does not include the optional audio and utilities workspace."
       return
@@ -124,7 +128,7 @@ enum UtilitiesUpdate {
       guard await self.confirmCurrentUtilities(in: bundle, revision: revision),
         self.launchRevision == revision else { return }
       let configuration = NSWorkspace.OpenConfiguration()
-      configuration.arguments = [route == "audio" ? "--orbit-audio" : "--orbit-tools"]
+      configuration.arguments = ["--orbit-" + route]
       NSWorkspace.shared.open([URL(string: "yqutilities://" + route)!], withApplicationAt: bundle,
         configuration: configuration) { [weak self] _, failure in
           Task { @MainActor in
@@ -149,7 +153,10 @@ struct UtilitiesView: View {
         Text(Tool.utilities.displayTitle).font(.headline)
         Text("Choose tools for a task or press ⌘K in Utilities to find one.")
           .font(.caption).foregroundStyle(secondaryInk)
-        Button("Open My tools") { utilities.open() }.buttonStyle(Chip())
+        HStack {
+          Button("Discover") { utilities.discover() }.buttonStyle(Chip(selected: true))
+          Button("Open My tools") { utilities.open() }.buttonStyle(Chip())
+        }
         if !utilities.error.isEmpty { Text(utilities.error).font(.caption).foregroundStyle(peach) }
         TextField("Search tools", text: $query).textFieldStyle(.roundedBorder)
         LazyVStack(alignment: .leading, spacing: 12) {

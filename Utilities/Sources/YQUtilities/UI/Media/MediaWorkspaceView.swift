@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Restructured media selection, drop ordering, import ownership, preview and export routing.
 
 import AppKit
 import AVFoundation
@@ -206,55 +207,58 @@ struct MediaWorkspaceView: View {
 
     var body: some View {
         layout
-        .onAppear {
-            if inNotch && acceptsDirectDrops && !notchPreview {
-                NotchService.shared.directMediaDropWorkspace = workspace
-            }
-            if !workspace.loadedInitialInputs {
-                workspace.loadedInitialInputs = true
-                // The saved preference seeds a panel only once. Its selection
-                // and tool must continue to agree when another panel switches.
-                if workspace.tool == nil { workspace.tool = selectedTool }
-                if let initialTool {
-                    if preservesServiceState { workspace.tool = initialTool }
-                    else { selectedTool = initialTool }
-                }
-                if !initialInputs.isEmpty { setInputs(initialInputs, resetsMedia: !preservesServiceState) }
-            } else {
-                applyMediaDefaults(for: inputURL, tool: selectedTool, replacingInput: false)
-            }
-        }
-        .onChange(of: currentImageOptions) { oldOptions, newOptions in
-            guard selectedTool == .imageCompressor else { return }
-            if outputWasChosenManually {
-                if inputURLs.count == 1,
-                   oldOptions.format != newOptions.format,
-                   let outputURL {
-                    self.outputURL = MediaSupport.outputURLByReplacingExtension(
-                        outputURL,
-                        fileExtension: newOptions.format.fileExtension)
-                }
-                return
-            }
-            outputURL = defaultOutputURL(for: inputURLs, tool: .imageCompressor)
-        }
+        .onAppear(perform: restoreSelection)
+        .onChange(of: currentImageOptions, refreshImageDestination)
         .onDisappear {
             workspace.pendingDrop = nil
-            if inNotch && acceptsDirectDrops && !notchPreview,
-               NotchService.shared.directMediaDropWorkspace === workspace {
+            if ownsNotchDrops, NotchService.shared.directMediaDropWorkspace === workspace {
                 NotchService.shared.directMediaDropWorkspace = nil
             }
-            mediaDefaultsTask?.cancel()
-            workspace.durationLoading.cancel()
-            cancelVideoImport()
+            cancelPendingLoads()
         }
         .onChange(of: featureRuntime.revision) {
-            if !AppFeature.mediaTools.isAvailable {
-                workspace.pendingDrop = nil
-                mediaDefaultsTask?.cancel()
-                workspace.durationLoading.cancel()
-                cancelVideoImport()
-            }
+            guard !AppFeature.mediaTools.isAvailable else { return }
+            workspace.pendingDrop = nil
+            cancelPendingLoads()
+        }
+    }
+
+    private var ownsNotchDrops: Bool { inNotch && acceptsDirectDrops && !notchPreview }
+
+    private func cancelPendingLoads() {
+        mediaDefaultsTask?.cancel()
+        workspace.durationLoading.cancel()
+        cancelVideoImport()
+    }
+
+    private func restoreSelection() {
+        if ownsNotchDrops { NotchService.shared.directMediaDropWorkspace = workspace }
+        guard !workspace.loadedInitialInputs else {
+            applyMediaDefaults(for: inputURL, tool: selectedTool, replacingInput: false)
+            return
+        }
+
+        // A resumed workspace owns its tool independently of other panels.
+        workspace.loadedInitialInputs = true
+        if workspace.tool == nil { workspace.tool = selectedTool }
+        switch (initialTool, preservesServiceState) {
+        case (.some(let tool), true): workspace.tool = tool
+        case (.some(let tool), false): selectedTool = tool
+        case (.none, _): break
+        }
+        guard !initialInputs.isEmpty else { return }
+        setInputs(initialInputs, resetsMedia: !preservesServiceState)
+    }
+
+    private func refreshImageDestination(_ old: MediaImageOptions, _ new: MediaImageOptions) {
+        guard selectedTool == .imageCompressor else { return }
+        switch (outputWasChosenManually, inputURLs.count, outputURL) {
+        case (false, _, _):
+            outputURL = defaultOutputURL(for: inputURLs, tool: .imageCompressor)
+        case (true, 1, .some(let file)) where old.format != new.format:
+            outputURL = MediaSupport.outputURLByReplacingExtension(file, fileExtension: new.format.fileExtension)
+        default:
+            break // A chosen directory or a custom name survives unrelated option edits.
         }
     }
 
@@ -434,82 +438,87 @@ struct MediaWorkspaceView: View {
 
     @ViewBuilder
     private var optionsCard: some View {
-        switch selectedTool {
-        case .videoCompressor:
-            VStack(alignment: .leading, spacing: 10) {
-                timeRangeRow(start: $workspace.trimStart, end: $workspace.trimEnd)
-                sizingPicker(selection: $videoSizingRaw)
-                if videoSizing == .resolution {
+        VStack(alignment: .leading, spacing: 10) {
+            switch selectedTool {
+            case .videoCompressor:
+                movieSizing(selection: $videoSizingRaw, target: $videoTargetMegabytes) {
                     compressionRow(value: $videoQuality)
-                    stepperInt(l10n.s.mediaMaxSize, value: $videoMaxDimension, range: 640...3840, step: 320, suffix: "px")
-                } else {
-                    targetSizeRow(value: $videoTargetMegabytes)
+                    stepperInt(l10n.s.mediaMaxSize, value: $videoMaxDimension,
+                               range: 640...3840, step: 320, suffix: "px")
                 }
-            }
-            .panelCard()
-        case .gifMaker:
-            VStack(alignment: .leading, spacing: 10) {
-                timeRangeRow(start: $workspace.trimStart, end: $workspace.trimEnd)
-                sizingPicker(selection: $gifSizingRaw)
-                if gifSizing == .resolution {
+            case .gifMaker:
+                movieSizing(selection: $gifSizingRaw, target: $gifTargetMegabytes) {
                     fpsSliderRow(value: $gifFPS, range: 1...30)
                     HStack(spacing: 10) {
-                        stepperInt(l10n.s.mediaWidth, value: $gifWidth, range: 160...1600, step: 80, suffix: "px")
+                        stepperInt(l10n.s.mediaWidth, value: $gifWidth,
+                                   range: 160...1600, step: 80, suffix: "px")
                     }
-                } else {
-                    targetSizeRow(value: $gifTargetMegabytes)
                 }
                 Toggle(l10n.s.mediaLoopGIF, isOn: $gifLoops)
                     .toggleStyle(.checkbox)
-            }
-            .panelCard()
-        case .imageCompressor:
-            VStack(alignment: .leading, spacing: 10) {
-                imageQuickPresetsRow
-                imagePreviewSection
-                Picker(l10n.s.mediaFormat, selection: $imageFormatRaw) {
-                    Text("JPEG").tag(MediaImageFormat.jpeg.rawValue)
-                    Text("PNG").tag(MediaImageFormat.png.rawValue)
-                    Text("HEIC").tag(MediaImageFormat.heic.rawValue)
-                    Text("PDF").tag(MediaImageFormat.pdf.rawValue)
-                }
-                .pickerStyle(.segmented)
-                compressionRow(value: $imageQuality)
-                imageResizeSection
-                DisclosureHeaderRow(isExpanded: $imageMoreOptionsExpanded) {
-                    Text(imageText.moreOptions)
-                    Spacer()
-                }
-                if imageMoreOptionsExpanded {
-                    VStack(alignment: .leading, spacing: 10) {
-                        imageProfileRow
-                        // PDF output never carries EXIF (the image is re-encoded
-                        // into the document), so the toggle would be a dead control.
-                        if MediaImageFormat.sanitized(imageFormatRaw) != .pdf {
-                            Toggle(l10n.s.mediaStripMetadata, isOn: $imageStripMetadata)
-                                .toggleStyle(.checkbox)
-                        }
-                        imageBackgroundSection
-                        imageWatermarkSection
-                        imageRenameSection
-                        Toggle(imageText.preserveDate, isOn: $imagePreserveModificationDate)
-                            .toggleStyle(.checkbox)
-                    }
-                    .padding(.top, 6)
-                    .disclosureIndent()
-                }
-            }
-            .panelCard()
-        case .textExtractor:
-            VStack(alignment: .leading, spacing: 10) {
+            case .imageCompressor:
+                imageControls
+            case .textExtractor:
                 Picker(l10n.s.mediaOCRMode, selection: $textAccurate) {
                     Text(l10n.s.mediaOCRAccurate).tag(true)
                     Text(l10n.s.mediaOCRFast).tag(false)
                 }
                 .pickerStyle(.segmented)
             }
-            .panelCard()
         }
+        .panelCard()
+    }
+
+    @ViewBuilder private func movieSizing<Controls: View>(
+        selection: Binding<String>, target: Binding<Int>, @ViewBuilder resolution: () -> Controls
+    ) -> some View {
+        timeRangeRow(start: $workspace.trimStart, end: $workspace.trimEnd)
+        sizingPicker(selection: selection)
+        if MediaSizingMode.sanitized(selection.wrappedValue) == .resolution {
+            resolution()
+        } else {
+            targetSizeRow(value: target)
+        }
+    }
+
+    @ViewBuilder
+    private var imageControls: some View {
+        imageQuickPresetsRow
+        imagePreviewSection
+        Picker(l10n.s.mediaFormat, selection: $imageFormatRaw) {
+            Text("JPEG").tag(MediaImageFormat.jpeg.rawValue)
+            Text("PNG").tag(MediaImageFormat.png.rawValue)
+            Text("HEIC").tag(MediaImageFormat.heic.rawValue)
+            Text("PDF").tag(MediaImageFormat.pdf.rawValue)
+        }
+        .pickerStyle(.segmented)
+        compressionRow(value: $imageQuality)
+        imageResizeSection
+        DisclosureHeaderRow(isExpanded: $imageMoreOptionsExpanded) {
+            Text(imageText.moreOptions)
+            Spacer()
+        }
+        if imageMoreOptionsExpanded {
+            advancedImageControls
+        }
+    }
+
+    private var advancedImageControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            imageProfileRow
+            // The JPEG embedded in a PDF never includes source metadata.
+            if MediaImageFormat.sanitized(imageFormatRaw) != .pdf {
+                Toggle(l10n.s.mediaStripMetadata, isOn: $imageStripMetadata)
+                    .toggleStyle(.checkbox)
+            }
+            imageBackgroundSection
+            imageWatermarkSection
+            imageRenameSection
+            Toggle(imageText.preserveDate, isOn: $imagePreserveModificationDate)
+                .toggleStyle(.checkbox)
+        }
+        .padding(.top, 6)
+        .disclosureIndent()
     }
 
     private var actionRow: some View {
@@ -577,79 +586,86 @@ struct MediaWorkspaceView: View {
     }
 
     private func resultCard(_ result: MediaResult) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(l10n.s.mediaCompleted, systemImage: "checkmark.circle.fill")
-                .font(.system(size: compact ? 10.5 : 11.5, weight: .semibold))
-                .foregroundStyle(.green)
-            if let outputURL = result.outputURL {
-                Text(result.imageBatchItems.count > 1 ? batchSummary(result) : String(format: l10n.s.mediaResultSavedFormat, outputURL.lastPathComponent))
-                    .font(.system(size: compact ? 10 : 11))
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                Text(String(format: l10n.s.mediaResultSizeFormat,
+        let strings = l10n.s
+        let isBatch = result.imageBatchItems.count > 1
+        let bodySize: CGFloat = compact ? 10 : 11
+
+        func failurePreview() -> String {
+            var lines: [String] = []
+            for item in result.imageBatchItems {
+                guard let error = item.failure else { continue }
+                lines.append("\(item.inputURL.lastPathComponent): \(message(for: error))")
+                if lines.count == 3 { break }
+            }
+            return lines.joined(separator: "\n")
+        }
+
+        @ViewBuilder func savedFile(_ url: URL) -> some View {
+            let title = isBatch ? batchSummary(result)
+                : String(format: strings.mediaResultSavedFormat, url.lastPathComponent)
+            Text(title)
+                .font(.system(size: bodySize))
+                .lineLimit(2)
+                .truncationMode(.middle)
+
+            Group {
+                Text(String(format: strings.mediaResultSizeFormat,
                             ByteCountFormatter.string(fromByteCount: result.originalBytes, countStyle: .file),
                             ByteCountFormatter.string(fromByteCount: result.outputBytes, countStyle: .file)))
-                    .font(.system(size: compact ? 9.5 : 10.5))
-                    .foregroundStyle(.secondary)
-                if let delta = resultSizeDelta(result) {
-                    Text(delta)
-                        .font(.system(size: compact ? 9.5 : 10.5))
-                        .foregroundStyle(.secondary)
-                }
-                if MediaSupport.outputGrew(originalBytes: result.originalBytes,
-                                           outputBytes: result.outputBytes) {
-                    Text(l10n.s.mediaResultGrewCaption)
-                        .font(.system(size: compact ? 9.5 : 10.5))
-                        .foregroundStyle(.secondary)
-                }
-                if result.failedCount > 0 {
-                    Text(result.imageBatchItems.compactMap { item in
-                        item.failure.map { "\(item.inputURL.lastPathComponent): \(message(for: $0))" }
-                    }.prefix(3).joined(separator: "\n"))
-                        .font(.system(size: compact ? 9 : 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
+                if let delta = resultSizeDelta(result) { Text(delta) }
+                if MediaSupport.outputGrew(originalBytes: result.originalBytes, outputBytes: result.outputBytes) {
+                    Text(strings.mediaResultGrewCaption)
                 }
             }
+            .font(.system(size: bodySize - 0.5))
+            .foregroundStyle(.secondary)
+
+            let failures = failurePreview()
+            if !failures.isEmpty {
+                Text(failures)
+                    .font(.system(size: bodySize - 1))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+            }
+        }
+
+        func actions() -> some View {
+            HStack(spacing: 8) {
+                if let file = result.outputURL {
+                    Button(strings.mediaOpenInFinder, systemImage: "folder") {
+                        let files = result.outputURLs.isEmpty ? [file] : result.outputURLs
+                        NSWorkspace.shared.activateFileViewerSelecting(files)
+                    }
+                }
+                if let text = result.text {
+                    Button(strings.mediaCopyText, systemImage: "doc.on.doc") { copy(text) }
+                }
+                if isBatch {
+                    Button(imageText.copySummary, systemImage: "doc.on.doc") { copy(batchSummaryText(result)) }
+                }
+                Button(strings.mediaRunAgain, systemImage: "arrow.clockwise") {
+                    if workspace.matches(result) { run() }
+                }
+                .disabled(serviceIsRunning)
+            }
+            .controlSize(.small)
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Label(strings.mediaCompleted, systemImage: "checkmark.circle.fill")
+                .font(.system(size: bodySize + 0.5, weight: .semibold))
+                .foregroundStyle(.green)
+            if let url = result.outputURL { savedFile(url) }
             if let text = result.text {
-                Text(text.isEmpty ? l10n.s.mediaEmptyText : text)
-                    .font(.system(size: compact ? 10 : 11, design: .monospaced))
+                Text(text.isEmpty ? strings.mediaEmptyText : text)
+                    .font(.system(size: bodySize, design: .monospaced))
                     .lineLimit(compact ? 5 : 8)
                     .textSelection(.enabled)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(0.045)))
             }
-            HStack(spacing: 8) {
-                if let outputURL = result.outputURL {
-                    Button {
-                        NSWorkspace.shared.activateFileViewerSelecting(result.outputURLs.isEmpty ? [outputURL] : result.outputURLs)
-                    } label: {
-                        Label(l10n.s.mediaOpenInFinder, systemImage: "folder")
-                    }
-                }
-                if let text = result.text {
-                    Button {
-                        copy(text)
-                    } label: {
-                        Label(l10n.s.mediaCopyText, systemImage: "doc.on.doc")
-                    }
-                }
-                if result.imageBatchItems.count > 1 {
-                    Button {
-                        copy(batchSummaryText(result))
-                    } label: {
-                        Label(imageText.copySummary, systemImage: "doc.on.doc")
-                    }
-                }
-                Button {
-                    if workspace.matches(result) { run() }
-                } label: {
-                    Label(l10n.s.mediaRunAgain, systemImage: "arrow.clockwise")
-                }
-                .disabled(serviceIsRunning)
-            }
-            .controlSize(.small)
+            actions()
         }
         .panelCard()
     }
@@ -662,30 +678,27 @@ struct MediaWorkspaceView: View {
     }
 
     private func batchSummaryText(_ result: MediaResult) -> String {
-        var lines = [String(format: imageText.batchSummaryHeaderFormat, result.processedCount, result.failedCount)]
-        if let delta = resultSizeDelta(result) {
-            lines.append(delta)
-        }
-        for item in result.imageBatchItems {
-            if let outputURL = item.outputURL {
-                lines.append(String(format: imageText.batchSummaryItemFormat,
-                                    item.inputURL.lastPathComponent,
-                                    outputURL.lastPathComponent))
-            } else if let failure = item.failure {
-                lines.append("\(item.inputURL.lastPathComponent): \(message(for: failure))")
+        let header = String(format: imageText.batchSummaryHeaderFormat, result.processedCount, result.failedCount)
+        let entries = result.imageBatchItems.compactMap { item -> String? in
+            let input = item.inputURL.lastPathComponent
+            switch (item.outputURL, item.failure) {
+            case (.some(let file), _):
+                return String(format: imageText.batchSummaryItemFormat, input, file.lastPathComponent)
+            case (.none, .some(let error)):
+                return "\(input): \(message(for: error))"
+            default:
+                return nil
             }
         }
-        return lines.joined(separator: "\n")
+        return ([header, resultSizeDelta(result)].compactMap { $0 } + entries).joined(separator: "\n")
     }
 
     private func resultSizeDelta(_ result: MediaResult) -> String? {
-        let delta = result.originalBytes - result.outputBytes
-        guard delta != 0 else { return nil }
-        let formatted = ByteCountFormatter.string(fromByteCount: abs(delta), countStyle: .file)
-        if delta > 0 {
-            return String(format: imageText.savedBytesFormat, formatted)
-        }
-        return String(format: imageText.grewBytesFormat, formatted)
+        guard result.originalBytes != result.outputBytes else { return nil }
+        let saved = result.originalBytes > result.outputBytes
+        let bytes = abs(result.originalBytes - result.outputBytes)
+        return String(format: saved ? imageText.savedBytesFormat : imageText.grewBytesFormat,
+                      ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
     }
 
     private func messageCard(_ message: String, systemImage: String, color: Color) -> some View {
@@ -728,14 +741,14 @@ struct MediaWorkspaceView: View {
                 TextField(imageText.profileName, text: $profileName)
                     .textFieldStyle(.roundedBorder)
                 Button {
-                    updateSelectedProfile()
+                    saveProfile(replacingSelection: true)
                 } label: {
                     Label(imageText.updateProfile, systemImage: "checkmark")
                 }
                 .controlSize(.small)
                 .disabled(imageSelectedProfileID.isEmpty)
                 Button {
-                    saveNewProfile()
+                    saveProfile(replacingSelection: false)
                 } label: {
                     Label(imageText.saveAsNew, systemImage: "plus")
                 }
@@ -776,14 +789,17 @@ struct MediaWorkspaceView: View {
     }
 
     private var imagePreviewSection: some View {
-        HStack(spacing: 10) {
+        let mark = currentWatermark
+        let layout = PreviewLayout(output: previewOutputSize, compact: compact,
+                                   logoScale: mark.scale, marginPixels: imageWatermarkMargin)
+        return HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(previewBackgroundColor)
                 if let thumbnail = inputURL.flatMap({ ImageThumbnailer.thumbnail(for: $0, pointSize: compact ? 96 : 128) }) {
                     previewImage(thumbnail)
-                        .frame(width: previewFrameSize.width,
-                               height: previewFrameSize.height,
+                        .frame(width: layout.frame.width,
+                               height: layout.frame.height,
                                alignment: .center)
                         .clipped()
                 } else {
@@ -792,16 +808,16 @@ struct MediaWorkspaceView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .task(id: currentWatermark.usesLogo ? imageWatermarkLogoPath : "") {
+            .task(id: mark.usesLogo ? imageWatermarkLogoPath : "") {
                 watermarkLogo = currentWatermark.usesLogo
                     ? NSImage(contentsOfFile: imageWatermarkLogoPath)
                     : nil
             }
-            .frame(width: previewFrameSize.width, height: previewFrameSize.height)
+            .frame(width: layout.frame.width, height: layout.frame.height)
             .overlay(alignment: previewAlignment) {
-                previewWatermarkOverlay
-                    .padding(previewWatermarkMargin)
-                    .opacity(currentWatermark.opacity)
+                previewWatermarkOverlay(mark, side: layout.logoSide)
+                    .padding(layout.margin)
+                    .opacity(mark.opacity)
             }
             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             .overlay(
@@ -840,19 +856,19 @@ struct MediaWorkspaceView: View {
     }
 
     @ViewBuilder
-    private var previewWatermarkOverlay: some View {
-        if currentWatermark.isEnabled {
+    private func previewWatermarkOverlay(_ mark: MediaImageWatermark, side: CGFloat) -> some View {
+        if mark.isEnabled {
             HStack(spacing: 4) {
-                if currentWatermark.usesLogo {
+                if mark.usesLogo {
                     if let logo = watermarkLogo {
                         Image(nsImage: logo)
                             .resizable()
                             .scaledToFit()
-                            .frame(width: previewWatermarkLogoSide, height: previewWatermarkLogoSide)
+                            .frame(width: side, height: side)
                     }
                 }
-                if currentWatermark.usesText {
-                    Text(currentWatermark.text)
+                if mark.usesText {
+                    Text(mark.text)
                         .font(.system(size: compact ? 8 : 10, weight: .semibold))
                         .lineLimit(1)
                 }
@@ -1230,24 +1246,24 @@ struct MediaWorkspaceView: View {
         return currentResizeMode.targetSize(for: sourceSize)
     }
 
-    private var previewFrameSize: CGSize {
-        let bounds = CGSize(width: compact ? 108 : 136, height: compact ? 74 : 92)
-        let ratio = max(0.01, previewOutputSize.width / previewOutputSize.height)
-        if ratio > bounds.width / bounds.height {
-            return CGSize(width: bounds.width, height: max(1, bounds.width / ratio))
+    private struct PreviewLayout {
+        let frame: CGSize
+        let logoSide: CGFloat
+        let margin: CGFloat
+
+        init(output: CGSize, compact: Bool, logoScale: Double, marginPixels: Int) {
+            let limit = compact ? CGSize(width: 108, height: 74) : CGSize(width: 136, height: 92)
+            let aspect = max(0.01, output.width / output.height)
+            let wide = aspect > limit.width / limit.height
+            let width = wide ? limit.width : max(1, limit.height * aspect)
+            let height = wide ? max(1, limit.width / aspect) : limit.height
+            frame = CGSize(width: width, height: height)
+
+            let short = min(width, height)
+            let pixels = max(1, min(output.width, output.height))
+            margin = min(short / 2, CGFloat(marginPixels) * short / pixels)
+            logoSide = min(short, max(4, short * CGFloat(logoScale)))
         }
-        return CGSize(width: max(1, bounds.height * ratio), height: bounds.height)
-    }
-
-    private var previewWatermarkLogoSide: CGFloat {
-        let side = min(previewFrameSize.width, previewFrameSize.height)
-        return min(side, max(4, side * CGFloat(currentWatermark.scale)))
-    }
-
-    private var previewWatermarkMargin: CGFloat {
-        let outputSide = max(1, min(previewOutputSize.width, previewOutputSize.height))
-        let previewSide = min(previewFrameSize.width, previewFrameSize.height)
-        return min(previewSide / 2, CGFloat(imageWatermarkMargin) * previewSide / outputSide)
     }
 
     private var previewAlignment: Alignment {
@@ -1261,17 +1277,14 @@ struct MediaWorkspaceView: View {
     }
 
     private var previewBackgroundColor: Color {
-        if MediaImageFormat.sanitized(imageFormatRaw) == .jpeg
-            || MediaImageFormat.sanitized(imageFormatRaw) == .pdf {
-            return MediaImageBackground.sanitized(imageBackgroundRaw) == .black ? .black : .white
-        }
         switch MediaImageBackground.sanitized(imageBackgroundRaw) {
+        case .black: return .black
+        case .white: return .white
         case .transparent:
-            return Color.primary.opacity(0.045)
-        case .white:
-            return .white
-        case .black:
-            return .black
+            switch MediaImageFormat.sanitized(imageFormatRaw) {
+            case .jpeg, .pdf: return .white
+            case .heic, .png: return Color.primary.opacity(0.045)
+            }
         }
     }
 
@@ -1341,28 +1354,26 @@ struct MediaWorkspaceView: View {
 
     private func chooseOutput() {
         guard let inputURL else { return }
+        let folder = selectedTool == .imageCompressor && inputURLs.count > 1
         let type = outputType
-        if selectedTool == .imageCompressor, inputURLs.count > 1 {
-            let panel = NSOpenPanel()
-            panel.canChooseFiles = false
-            panel.canChooseDirectories = true
-            panel.allowsMultipleSelection = false
-            panel.directoryURL = outputURL ?? inputURL.deletingLastPathComponent()
-            pickFile(panel) {
-                guard let url = panel.url else { return }
-                outputURL = url
-                outputWasChosenManually = true
-            }
-            return
+        let panel: NSSavePanel
+        if folder {
+            let chooser = NSOpenPanel()
+            chooser.canChooseFiles = false
+            chooser.canChooseDirectories = true
+            chooser.allowsMultipleSelection = false
+            chooser.directoryURL = outputURL ?? inputURL.deletingLastPathComponent()
+            panel = chooser
+        } else {
+            panel = NSSavePanel()
+            panel.allowedContentTypes = [type]
+            let proposed = outputURL ?? defaultOutputURL(for: inputURLs, tool: selectedTool)
+            panel.directoryURL = proposed?.deletingLastPathComponent()
+            panel.nameFieldStringValue = proposed?.lastPathComponent ?? ""
         }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [type]
-        let fallback = defaultOutputURL(for: inputURLs, tool: selectedTool)
-        panel.directoryURL = (outputURL ?? fallback)?.deletingLastPathComponent()
-        panel.nameFieldStringValue = (outputURL ?? fallback)?.lastPathComponent ?? ""
         pickFile(panel) {
-            guard outputType == type, let url = panel.url else { return }
-            outputURL = url
+            guard folder || type == outputType, let destination = panel.url else { return }
+            outputURL = destination
             outputWasChosenManually = true
         }
     }
@@ -1382,74 +1393,86 @@ struct MediaWorkspaceView: View {
                                       completion: @escaping (NSApplication.ModalResponse) -> Void) {
         guard !panelModalActive else { return }
         panelModalActive = true
-        if let island = NotchService.shared.presentationWindow, island.isVisible,
-           NSApp.currentEvent?.window === island || NSApp.keyWindow === island {
-            // The island floats above the modal panel level, so an
-            // application-modal dialog would open behind it, and a sheet
-            // moves/reskins the borderless island. Open it on its own,
-            // just above the island.
-            panel.level = NSWindow.Level(rawValue: island.level.rawValue + 1)
-            // Like the sheet it replaces, it stays up while another app is active.
-            panel.hidesOnDeactivate = false
-            panel.begin { response in
-                panelModalActive = false
-                // Dismissal restores the previous key window after this callback.
-                DispatchQueue.main.async { if NotchService.shared.expanded { island.makeKey() } }
-                completion(response)
-            }
-            NSApp.activate(ignoringOtherApps: true)
-            // Activation alone can leave the nonactivating island holding focus.
-            panel.makeKeyAndOrderFront(nil)
-            return
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        DispatchQueue.main.async {
-            let response = panel.runModal()
+        func finish(_ response: NSApplication.ModalResponse, restoreFocus: () -> Void) {
             panelModalActive = false
-            QuickLauncherService.shared.refocusAfterModal()
+            restoreFocus()
             completion(response)
         }
+
+        guard let island = NotchService.shared.presentationWindow, island.isVisible,
+              NSApp.currentEvent?.window === island || NSApp.keyWindow === island else {
+            NSApp.activate(ignoringOtherApps: true)
+            DispatchQueue.main.async {
+                finish(panel.runModal()) { QuickLauncherService.shared.refocusAfterModal() }
+            }
+            return
+        }
+
+        // A sheet changes the island's appearance. Float independently and
+        // wait until dismissal has finished before taking focus back.
+        panel.level = NSWindow.Level(rawValue: island.level.rawValue + 1)
+        panel.hidesOnDeactivate = false
+        panel.begin { response in
+            finish(response) {
+                DispatchQueue.main.async {
+                    if NotchService.shared.expanded { island.makeKey() }
+                }
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
     }
 
     private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
+        let type = UTType.fileURL.identifier
         guard acceptsDirectDrops, !isRunning, AppFeature.mediaTools.isAvailable,
-              !providers.isEmpty,
-              providers.allSatisfy({ $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else { return false }
-        let tool = selectedTool
-        let request = UUID()
-        workspace.pendingDrop = request
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var indexedURLs: [(offset: Int, url: URL)] = []
-        for (offset, provider) in providers.enumerated() {
-            group.enter()
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                let url: URL?
-                if let itemURL = item as? URL {
-                    url = itemURL
-                } else if let data = item as? Data {
-                    url = URL(dataRepresentation: data, relativeTo: nil)
-                } else {
-                    url = nil
+              !providers.isEmpty, providers.allSatisfy({ $0.hasItemConformingToTypeIdentifier(type) })
+        else { return false }
+
+        // Callbacks may arrive on different queues. Give each one its own
+        // slot so duplicate paths survive and completion order is irrelevant.
+        final class DropFiles: @unchecked Sendable {
+            private let lock = NSLock()
+            private var slots: [URL?]
+
+            init(count: Int) { slots = Array(repeating: nil, count: count) }
+
+            func put(_ file: URL?, at index: Int) {
+                lock.withLock { slots[index] = file }
+            }
+
+            func completeBatch() -> [URL]? {
+                lock.withLock {
+                    let files = slots.compactMap { $0 }
+                    return files.count == slots.count ? files : nil
                 }
-                if let url {
-                    lock.lock()
-                    indexedURLs.append((offset, url))
-                    lock.unlock()
-                }
-                group.leave()
             }
         }
-        group.notify(queue: .main) {
+
+        let files = DropFiles(count: providers.count)
+        let request = UUID()
+        let tool = selectedTool
+        workspace.pendingDrop = request
+        let loading = DispatchGroup()
+        for index in providers.indices {
+            loading.enter()
+            providers[index].loadItem(forTypeIdentifier: type, options: nil) { item, _ in
+                defer { loading.leave() }
+                let file = (item as? URL) ?? (item as? Data).flatMap {
+                    URL(dataRepresentation: $0, relativeTo: nil)
+                }
+                files.put(file, at: index)
+            }
+        }
+        loading.notify(queue: .main) {
             guard workspace.pendingDrop == request else { return }
             workspace.pendingDrop = nil
-            guard !isRunning, AppFeature.mediaTools.isAvailable, selectedTool == tool else { return }
-            let urls = MediaSupport.urlsInProviderOrder(indexedURLs)
-            guard urls.count == providers.count else {
+            guard !isRunning, AppFeature.mediaTools.isAvailable, tool == selectedTool else { return }
+            if let batch = files.completeBatch() {
+                setInputs(batch)
+            } else {
                 workspace.rejectUnsupportedInput()
-                return
             }
-            setInputs(urls)
         }
         return true
     }
@@ -1460,13 +1483,14 @@ struct MediaWorkspaceView: View {
 
     private func setInputs(_ urls: [URL], resetsMedia: Bool = true) {
         let tool = selectedTool
-        guard tool.acceptsInputs(urls) else {
-            if !isRunning { workspace.rejectUnsupportedInput() }
-            return
+        if tool.acceptsInputs(urls) {
+            applyInputs(urls, for: tool)
+            applyMediaDefaults(for: inputURL, tool: tool)
+            if resetsMedia { media.reset(for: workspace) }
+        } else if !isRunning {
+            // A rejected drop must leave a running job’s status intact.
+            workspace.rejectUnsupportedInput()
         }
-        applyInputs(urls, for: tool)
-        applyMediaDefaults(for: inputURL, tool: tool)
-        if resetsMedia { media.reset(for: workspace) }
     }
 
     private func applyInputs(_ urls: [URL], for tool: MediaTool) {
@@ -1500,15 +1524,13 @@ struct MediaWorkspaceView: View {
         }
         guard AppFeature.mediaTools.isAvailable,
               let request = workspace.durationLoading.start(url: url, tool: tool) else { return }
-        mediaDefaultsTask = Task {
-            let duration = await Self.mediaDuration(for: request.url)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard inputURL == request.url, selectedTool == request.tool,
-                      AppFeature.mediaTools.isAvailable,
-                      let duration = workspace.durationLoading.finish(request, duration: duration) else { return }
-                if workspace.trimEnd == 0 { workspace.trimEnd = duration }
-            }
+        mediaDefaultsTask = Task { @MainActor in
+            let seconds = await Self.mediaDuration(for: request.url)
+            guard !Task.isCancelled, inputURL == request.url, selectedTool == request.tool,
+                  AppFeature.mediaTools.isAvailable else { return }
+            // Finish even if the user has already moved the trim handle.
+            let end = workspace.durationLoading.finish(request, duration: seconds)
+            if workspace.trimEnd == 0, let end { workspace.trimEnd = end }
         }
     }
 
@@ -1528,34 +1550,37 @@ struct MediaWorkspaceView: View {
         isImportingVideo = true
         localMessage = nil
         videoImportTask = Task { @MainActor in
-            let asset = AVURLAsset(url: url)
-            let hasVideo = ((try? await asset.loadTracks(withMediaType: .video)) ?? []).isEmpty == false
-            guard !Task.isCancelled, videoImportGeneration == generation,
-                  inputURL == url, selectedTool == .videoCompressor,
-                  AppFeature.mediaTools.isAvailable else { return }
-            guard hasVideo else {
+            @MainActor func stillSelected() -> Bool {
+                !Task.isCancelled && videoImportGeneration == generation && inputURL == url
+                    && selectedTool == .videoCompressor && AppFeature.mediaTools.isAvailable
+            }
+            @MainActor func finishImport() {
                 isImportingVideo = false
                 videoImportTask = nil
+            }
+
+            let tracks = try? await AVURLAsset(url: url).loadTracks(withMediaType: .video)
+            guard stillSelected() else { return }
+            guard tracks?.isEmpty == false else {
+                finishImport()
                 localMessage = l10n.s.mediaErrorNoVideo
                 return
             }
-            let take = await Task.detached(priority: .userInitiated) {
+
+            let imported = await Task.detached(priority: .userInitiated) {
                 RecorderTakeStore.shared.importVideo(at: url)
             }.value
-            guard !Task.isCancelled, videoImportGeneration == generation,
-                  inputURL == url, selectedTool == .videoCompressor,
-                  AppFeature.mediaTools.isAvailable else {
-                if let take { RecorderTakeStore.shared.delete(take) }
-                return
+            // The editor takes ownership only on a successful hand-off.
+            var accepted = false
+            defer {
+                if !accepted, let imported { RecorderTakeStore.shared.delete(imported) }
             }
-            isImportingVideo = false
-            videoImportTask = nil
-            guard let take else {
+            guard stillSelected() else { return }
+            finishImport()
+            if let imported {
+                accepted = ScreenRecorderService.shared.openEditor(with: imported, owner: .mediaTools)
+            } else {
                 localMessage = l10n.s.mediaErrorUnsupported
-                return
-            }
-            if !ScreenRecorderService.shared.openEditor(with: take, owner: .mediaTools) {
-                RecorderTakeStore.shared.delete(take)
             }
         }
     }
@@ -1570,69 +1595,62 @@ struct MediaWorkspaceView: View {
 
     private func run() {
         guard !serviceIsRunning else { return }
-        guard let inputURL, !inputURLs.isEmpty else {
+        let sources = inputURLs
+        let tool = selectedTool
+        guard let first = sources.first else {
             localMessage = l10n.s.mediaErrorNoFile
             return
         }
-        guard selectedTool.acceptsInputs(inputURLs) else {
-            applyInputs([], for: selectedTool)
+        guard tool.acceptsInputs(sources) else {
+            applyInputs([], for: tool)
             if !isRunning { workspace.rejectUnsupportedInput() }
             return
         }
-        let outputURL = outputURL ?? defaultOutputURL(for: inputURLs, tool: selectedTool)
-        guard let outputURL else {
+        guard let destination = outputURL ?? defaultOutputURL(for: sources, tool: tool) else {
             localMessage = l10n.s.mediaErrorNoFile
             return
         }
+
         workspace.pendingDrop = nil
-        self.outputURL = outputURL
+        outputURL = destination
         localMessage = nil
         host?.lastExport = workspace
-        switch selectedTool {
-        case .videoCompressor:
-            media.compressVideo(inputURL: inputURL, outputURL: outputURL,
-                                options: MediaVideoOptions(start: workspace.trimStart,
-                                                           end: workspace.trimEnd,
-                                                           quality: videoQuality,
-                                                           maxDimension: videoMaxDimension,
-                                                           fps: 30,
-                                                           keepAudio: true,
-                                                           codec: .h264,
-                                                           sizing: videoSizing,
-                                                           targetBytes: MediaSupport.targetBytes(
-                                                               megabytes: videoTargetMegabytes)), workspace: workspace)
-        case .gifMaker:
-            media.makeGIF(inputURL: inputURL, outputURL: outputURL,
-                          options: MediaGIFOptions(start: workspace.trimStart,
-                                                   end: workspace.trimEnd,
-                                                   quality: 0.74,
-                                                   width: gifWidth,
-                                                   fps: gifFPS,
-                                                   loops: gifLoops,
-                                                   sizing: gifSizing,
-                                                   targetBytes: MediaSupport.targetBytes(
-                                                       megabytes: gifTargetMegabytes)), workspace: workspace)
+
+        switch tool {
+        case .imageCompressor where sources.count > 1:
+            let directory = imageSaveInSubfolder
+                ? destination.appendingPathComponent(Self.imageOutputSubfolderName, isDirectory: true)
+                : destination
+            media.processImages(inputURLs: sources, outputDirectory: directory,
+                                options: currentImageOptions, workspace: workspace)
         case .imageCompressor:
-            if inputURLs.count > 1 {
-                let outputDirectory = imageSaveInSubfolder
-                    ? outputURL.appendingPathComponent(Self.imageOutputSubfolderName,
-                                                       isDirectory: true)
-                    : outputURL
-                media.processImages(inputURLs: inputURLs,
-                                    outputDirectory: outputDirectory,
-                                    options: currentImageOptions, workspace: workspace)
-            } else {
-                media.compressImage(inputURL: inputURL,
-                                    outputURL: outputURL,
-                                    options: currentImageOptions, workspace: workspace)
-            }
+            media.compressImage(inputURL: first, outputURL: destination,
+                                options: currentImageOptions, workspace: workspace)
         case .textExtractor:
-            media.extractText(inputURL: inputURL, outputURL: outputURL,
-                              options: MediaTextOptions(accurate: textAccurate,
-                                                        languageCorrection: true,
-                                                        recognitionLanguages: MediaSupport.recognitionLanguages(for: l10n.language.rawValue)),
-                              workspace: workspace)
+            let languages = MediaSupport.recognitionLanguages(for: l10n.language.rawValue)
+            let options = MediaTextOptions(accurate: textAccurate, languageCorrection: true,
+                                           recognitionLanguages: languages)
+            media.extractText(inputURL: first, outputURL: destination, options: options, workspace: workspace)
+        case .videoCompressor:
+            media.compressVideo(inputURL: first, outputURL: destination,
+                                options: videoOptions, workspace: workspace)
+        case .gifMaker:
+            media.makeGIF(inputURL: first, outputURL: destination,
+                          options: gifOptions, workspace: workspace)
         }
+    }
+
+    private var videoOptions: MediaVideoOptions {
+        MediaVideoOptions(start: workspace.trimStart, end: workspace.trimEnd,
+                          quality: videoQuality, maxDimension: videoMaxDimension,
+                          fps: 30, keepAudio: true, codec: .h264, sizing: videoSizing,
+                          targetBytes: MediaSupport.targetBytes(megabytes: videoTargetMegabytes))
+    }
+
+    private var gifOptions: MediaGIFOptions {
+        MediaGIFOptions(start: workspace.trimStart, end: workspace.trimEnd,
+                        quality: 0.74, width: gifWidth, fps: gifFPS, loops: gifLoops, sizing: gifSizing,
+                        targetBytes: MediaSupport.targetBytes(megabytes: gifTargetMegabytes))
     }
 
     private var outputType: UTType {
@@ -1651,25 +1669,22 @@ struct MediaWorkspaceView: View {
     }
 
     private func defaultOutputURL(for inputURLs: [URL], tool: MediaTool) -> URL? {
-        guard let inputURL = inputURLs.first else { return nil }
+        guard let first = inputURLs.first else { return nil }
+        let naming: (suffix: String, extensionName: String)
         switch tool {
-        case .videoCompressor:
-            return MediaSupport.uniqueOutputURL(for: inputURL, suffix: "-compressed", fileExtension: "mp4")
-        case .gifMaker:
-            return MediaSupport.uniqueOutputURL(for: inputURL, suffix: "", fileExtension: "gif")
+        case .videoCompressor: naming = ("-compressed", "mp4")
+        case .gifMaker: naming = ("", "gif")
+        case .textExtractor: naming = ("-text", "txt")
         case .imageCompressor:
-            if inputURLs.count > 1 {
-                return inputURL.deletingLastPathComponent()
-            }
-            let sourceSize = inputImageSize ?? CGSize(width: 1600, height: 1200)
-            return MediaSupport.imageOutputURL(for: inputURL,
-                                               outputDirectory: inputURL.deletingLastPathComponent(),
-                                               options: currentImageOptions,
-                                               index: 1,
-                                               outputSize: currentResizeMode.targetSize(for: sourceSize))
-        case .textExtractor:
-            return MediaSupport.uniqueOutputURL(for: inputURL, suffix: "-text", fileExtension: "txt")
+            let parent = first.deletingLastPathComponent()
+            guard inputURLs.count == 1 else { return parent }
+            let source = inputImageSize ?? CGSize(width: 1600, height: 1200)
+            let target = currentResizeMode.targetSize(for: source)
+            return MediaSupport.imageOutputURL(for: first, outputDirectory: parent,
+                                               options: currentImageOptions, index: 1, outputSize: target)
         }
+        return MediaSupport.uniqueOutputURL(for: first, suffix: naming.suffix,
+                                            fileExtension: naming.extensionName)
     }
 
     private func message(for failure: MediaFailure) -> String {
@@ -1701,24 +1716,20 @@ struct MediaWorkspaceView: View {
         }
     }
 
-    private func updateSelectedProfile() {
+    private func saveProfile(replacingSelection: Bool) {
         var profiles = imageProfiles
-        let trimmed = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !imageSelectedProfileID.isEmpty,
-              let index = profiles.firstIndex(where: { $0.id == imageSelectedProfileID }) else { return }
-        let name = trimmed.isEmpty ? profiles[index].name : trimmed
-        profiles[index] = MediaImageProfile(id: profiles[index].id, name: name, options: currentImageOptions)
-        profileName = ""
-        saveImageProfiles(profiles)
-    }
-
-    private func saveNewProfile() {
-        var profiles = imageProfiles
-        let trimmed = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = trimmed.isEmpty ? String(format: imageText.profileDefaultNameFormat, profiles.count + 1) : trimmed
-        let profile = MediaImageProfile(name: name, options: currentImageOptions)
-        profiles.append(profile)
-        imageSelectedProfileID = profile.id
+        let name = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if replacingSelection {
+            guard !imageSelectedProfileID.isEmpty,
+                  let index = profiles.firstIndex(where: { $0.id == imageSelectedProfileID }) else { return }
+            if !name.isEmpty { profiles[index].name = name }
+            profiles[index].options = currentImageOptions
+        } else {
+            let title = name.isEmpty ? String(format: imageText.profileDefaultNameFormat, profiles.count + 1) : name
+            let added = MediaImageProfile(name: title, options: currentImageOptions)
+            profiles.append(added)
+            imageSelectedProfileID = added.id
+        }
         profileName = ""
         saveImageProfiles(profiles)
     }

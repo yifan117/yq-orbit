@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -187,10 +188,7 @@ struct ShelfSettings: View {
     }
 
     private var sortedExclusions: [String] {
-        shelf.automaticExclusions.sorted {
-            InstalledApps.name(for: $0)
-                .localizedCaseInsensitiveCompare(InstalledApps.name(for: $1)) == .orderedAscending
-        }
+        SettingsAppOrder.byName(shelf.automaticExclusions)
     }
 
     private var appPickerSheet: some View {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -319,29 +320,35 @@ struct ScreenshotCaptureSettings: View {
     private var defaultActionRow: some View {
         VStack(alignment: .leading, spacing: 4) {
             ScreenshotDefaultActionPicker(strings: strings, selection: $defaultActionRaw)
-            if defaultActionRaw != ScreenshotDefaultAction.edit.rawValue {
+            if defaultAction != .edit {
                 Text(strings.defaultActionCaption)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             if usesAutomaticConfirmationPreview {
-                Toggle(strings.confirmationPreviewToggle, isOn: $previewEnabled)
-                if previewEnabled {
-                    Picker(strings.confirmationPreviewDurationLabel, selection: $previewDuration) {
-                        ForEach(ScreenshotSupport.confirmationPreviewDurations, id: \.self) { seconds in
-                            if seconds == 0 {
-                                Text(strings.confirmationPreviewUntilDismissed).tag(0)
-                            } else {
-                                Text(String(format: strings.delaySecondsFormat, seconds)).tag(seconds)
-                            }
-                        }
-                    }
-                }
-                Text(strings.confirmationPreviewCaption)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                confirmationPreviewControls
             }
         }
+    }
+
+    @ViewBuilder
+    private var confirmationPreviewControls: some View {
+        Toggle(strings.confirmationPreviewToggle, isOn: $previewEnabled)
+        if previewEnabled {
+            Picker(strings.confirmationPreviewDurationLabel, selection: $previewDuration) {
+                ForEach(ScreenshotSupport.confirmationPreviewDurations, id: \.self) { seconds in
+                    Text(confirmationDurationTitle(seconds)).tag(seconds)
+                }
+            }
+        }
+        Text(strings.confirmationPreviewCaption)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private func confirmationDurationTitle(_ seconds: Int) -> String {
+        seconds == 0 ? strings.confirmationPreviewUntilDismissed
+            : String(format: strings.delaySecondsFormat, seconds)
     }
 
     private var usesAutomaticConfirmationPreview: Bool {
@@ -483,28 +490,10 @@ struct ScreenshotCaptureSettings: View {
         return ScreenshotSupport.expandFileNamePattern(trimmed, date: Date(), number: nextNumber) + ".png"
     }
 
-    private var currentFolderName: String {
-        let manager = FileManager.default
-        if !saveFolder.isEmpty {
-            let expanded = (saveFolder as NSString).expandingTildeInPath
-            var isDirectory: ObjCBool = false
-            if manager.fileExists(atPath: expanded, isDirectory: &isDirectory), isDirectory.boolValue {
-                return manager.displayName(atPath: expanded)
-            }
-        }
-        let desktop = manager.urls(for: .desktopDirectory, in: .userDomainMask).first
-        return desktop.map { manager.displayName(atPath: $0.path) } ?? "Desktop"
-    }
+    private var currentFolderName: String { CaptureFolderSettings.label(for: saveFolder) }
 
     private func chooseFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            saveFolder = url.path
-        }
+        if let path = CaptureFolderSettings.choose() { saveFolder = path }
     }
 }
 

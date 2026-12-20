@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate press ownership from the selected volume action.
 
 import Foundation
 
@@ -15,17 +16,24 @@ struct NotchVolumeKeyGate {
                          enabled: Bool, acceptsNewPress: Bool, hasVolume: Bool, hasMute: Bool,
                          option: Bool, shift: Bool, commandOrControl: Bool) -> Action {
         guard let key = PreciseVolumeMediaKey(rawValue: keyCode), key != .play else { return .passThrough }
-        if state == 0x0b { return held.remove(keyCode) != nil ? .consume : .passThrough }
-        guard state == 0x0a else { return .passThrough }
-        let ownsPress = held.contains(keyCode)
-        // Visibility selects the owner only at key-down. Never take a native
-        // repeat, or send half of an intercepted press back to the system.
-        guard !isRepeat || ownsPress else { return .passThrough }
-        guard enabled, (isRepeat || acceptsNewPress), !commandOrControl, !option || shift,
-              key == .mute ? hasMute : hasVolume else { return ownsPress ? .consume : .passThrough }
+        switch state {
+        case 0x0b: return held.remove(keyCode) == nil ? .passThrough : .consume
+        case 0x0a: break
+        default: return .passThrough
+        }
+        let owned = held.contains(keyCode)
+        let fallback: Action = owned ? .consume : .passThrough
+        guard isRepeat ? owned : acceptsNewPress,
+              enabled, !commandOrControl, shift || !option else { return fallback }
+        let action: Action
+        switch key {
+        case .mute where hasMute: action = isRepeat ? .consume : .toggleMute
+        case .volumeUp where hasVolume: action = .step(1)
+        case .volumeDown where hasVolume: action = .step(-1)
+        default: return fallback
+        }
         held.insert(keyCode)
-        if key == .mute { return isRepeat ? .consume : .toggleMute }
-        return .step(key == .volumeUp ? 1 : -1)
+        return action
     }
 
     /// Matches macOS: Shift inverts "Play feedback when volume is changed",

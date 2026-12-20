@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p .build/cache/modules build
+work=$(mktemp -d "$PWD/build/tests.XXXXXX")
+export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
+mkdir -p "$HOME/Library/Preferences" "$TMPDIR"
+swiftc -j 2 -target arm64-apple-macosx14.0 -module-cache-path "$PWD/.build/cache/modules" \
+    Sources/OrbitMarkup/{ImageFile,Document,Editor,Board,Workspace}.swift Tests/OrbitMarkupTests/*.swift -o "$work/tests"
+"$work/tests"

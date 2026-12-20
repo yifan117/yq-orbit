@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share modal level observation and key restoration for island dialogs.
 
 import AppKit
 
@@ -7,23 +8,31 @@ import AppKit
 /// reskins its borderless surface. The island gets the keyboard back afterwards.
 enum NotchIslandAlert {
     static func run(_ alert: NSAlert, above island: NSWindow?) -> NSApplication.ModalResponse {
-        var observers: [NSObjectProtocol] = []
-        if let island, island.isVisible {
-            // AppKit resets the modal level when it activates the app or makes
-            // the alert key. Raise it once running and after each reset.
-            let level = NSWindow.Level(rawValue: island.level.rawValue + 1)
-            let raise: (Notification) -> Void = { _ in alert.window.level = level }
-            observers = [NSWindow.didBecomeKeyNotification, NSApplication.didBecomeActiveNotification].map {
-                NotificationCenter.default.addObserver(forName: $0, object: nil, queue: .main, using: raise)
-            }
-            DispatchQueue.main.async { alert.window.level = level }
+        let level = island.flatMap { $0.isVisible ? NSWindow.Level(rawValue: $0.level.rawValue + 1) : nil }
+        return present(above: island, level: level, raise: { alert.window.level = $0 }) {
+            alert.window.titlebarAppearsTransparent = true
+            NSApp.activate(ignoringOtherApps: true)
+            return alert.runModal()
         }
-        alert.window.titlebarAppearsTransparent = true
-        NSApp.activate(ignoringOtherApps: true)
-        let response = alert.runModal()
-        observers.forEach(NotificationCenter.default.removeObserver)
-        // A collapsed island declines key status, so only an open one takes it.
-        if let island, island.isVisible { island.makeKey() }
-        return response
+    }
+
+    // Activation and key changes can each undo the initial window level.
+    // Every observer belongs to a single modal session.
+    static func present(above presenter: NSWindow?, level: NSWindow.Level?,
+                        raise: @escaping (NSWindow.Level) -> Void,
+                        run: () -> NSApplication.ModalResponse) -> NSApplication.ModalResponse {
+        let center = NotificationCenter.default
+        var tokens: [NSObjectProtocol] = []
+        defer {
+            for token in tokens { center.removeObserver(token) }
+            if let presenter, presenter.isVisible { presenter.makeKey() }
+        }
+        if let level {
+            for name in [NSWindow.didBecomeKeyNotification, NSApplication.didBecomeActiveNotification] {
+                tokens.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in raise(level) })
+            }
+            DispatchQueue.main.async { raise(level) }
+        }
+        return run()
     }
 }

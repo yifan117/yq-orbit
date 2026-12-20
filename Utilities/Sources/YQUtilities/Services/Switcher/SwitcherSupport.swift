@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Rebuild selection, layout, preview and activation logic.
+// Modified by YQ Software Solutions, 20 December 2026. Separate shortcut, session, cache and search decisions.
 
 import AppKit
 import ApplicationServices
@@ -50,6 +52,17 @@ struct SwitcherPendingSessionStart {
     var awaitsWindowSelection = false
     var activatingWindow: SwitcherItem?
 
+    /// A held chord extends its own session. A released chord already has a
+    /// destination and the following press starts a separate gesture.
+    mutating func absorbNavigation(scope requested: SwitcherSessionScope, reversed: Bool) -> Bool {
+        guard !commitWhenReady else { return false }
+        if scope == requested {
+            let movement = additionalNavigation + (reversed ? -1 : 1)
+            additionalNavigation = min(64, max(-64, movement))
+        }
+        return true
+    }
+
     var cancelsReleasedReplay: Bool {
         isSecureInputReplay && (scope == .frontmostApp || awaitsWindowSelection)
     }
@@ -68,10 +81,17 @@ struct SwitcherPendingSessionStart {
 
 struct SwitcherScrollNavigation {
     static let gestureStep: Double = 30
-    private var accumulated: Double = 0
-    private var lastTimestamp: CGEventTimestamp?
+    private enum Source {
+        case wheel
+        case gesture
+    }
+    private struct Sample {
+        let source: Source
+        let time: CGEventTimestamp
+        let remainder: Double
+    }
+    private var previous: Sample?
     private var lastGesturePhaseTimestamp: CGEventTimestamp?
-    private var wasMouseWheel: Bool?
 
     /// `direction` is Scroll Direction where it applies under the pointer.
     /// Its tap turns the wheel around only after this one has consumed it,
@@ -102,39 +122,41 @@ struct SwitcherScrollNavigation {
         if traits.scrollPhase != 0 || traits.momentumPhase != 0 {
             lastGesturePhaseTimestamp = event.timestamp
         }
-        // Wheel fractions survive pauses; only touch gestures have an idle timeout.
-        if wasMouseWheel != isMouseWheel || phase == .began
-            || (!isMouseWheel && lastTimestamp.map({ event.timestamp &- $0 > 250_000_000 }) == true) {
-            accumulated = 0
-        }
-        wasMouseWheel = isMouseWheel
-        lastTimestamp = event.timestamp
-        guard traits.momentumPhase == 0,
-              phase != .ended, phase != .cancelled else {
-            accumulated = 0
+        guard traits.momentumPhase == 0, phase != .ended, phase != .cancelled else {
+            previous = nil
             return 0
         }
-        func movement(line: CGEventField, fixed: CGEventField, point: CGEventField) -> Double {
-            guard isMouseWheel else { return event.getDoubleValueField(point) }
-            let lines = event.getDoubleValueField(line)
-            if lines != 0 { return lines }
-            let fraction = event.getDoubleValueField(fixed)
-            if fraction != 0 { return fraction }
-            return traits.isContinuous ? event.getDoubleValueField(point) / ScrollWheelSupport.pointsPerLine : 0
+
+        let source: Source = isMouseWheel ? .wheel : .gesture
+        let time = event.timestamp
+        var carry = 0.0
+        if let previous, previous.source == source, phase != .began {
+            // A wheel can accumulate slow fractional turns indefinitely.
+            if isMouseWheel || time &- previous.time <= 250_000_000 { carry = previous.remainder }
         }
-        let vertical = movement(line: .scrollWheelEventDeltaAxis1, fixed: .scrollWheelEventFixedPtDeltaAxis1,
-                                point: .scrollWheelEventPointDeltaAxis1)
-        let horizontal = movement(line: .scrollWheelEventDeltaAxis2, fixed: .scrollWheelEventFixedPtDeltaAxis2,
-                                  point: .scrollWheelEventPointDeltaAxis2)
-        let delta = abs(horizontal) > abs(vertical) ? horizontal : vertical
-        guard delta.isFinite, delta != 0 else { return 0 }
-        if accumulated * delta < 0 { accumulated = 0 }
-        accumulated += delta
-        let step = isMouseWheel ? 1 : Self.gestureStep
-        guard abs(accumulated) >= step else { return 0 }
-        // Each sample advances at most one item, without acceleration or momentum.
-        accumulated = isMouseWheel ? accumulated.truncatingRemainder(dividingBy: step) : 0
-        return delta < 0 ? 1 : -1
+
+        func movement(_ axis: ScrollWheelAxis) -> Double {
+            let vertical = axis == .vertical
+            let point: CGEventField = vertical ? .scrollWheelEventPointDeltaAxis1 : .scrollWheelEventPointDeltaAxis2
+            if !isMouseWheel { return event.getDoubleValueField(point) }
+            let line = event.getDoubleValueField(vertical ? .scrollWheelEventDeltaAxis1 : .scrollWheelEventDeltaAxis2)
+            if line != 0 { return line }
+            let fraction = event.getDoubleValueField(vertical ? .scrollWheelEventFixedPtDeltaAxis1
+                                                              : .scrollWheelEventFixedPtDeltaAxis2)
+            if fraction != 0 || !traits.isContinuous { return fraction }
+            return event.getDoubleValueField(point) / ScrollWheelSupport.pointsPerLine
+        }
+
+        let y = movement(.vertical)
+        let x = movement(.horizontal)
+        let change = abs(x) > abs(y) ? x : y
+        defer { previous = Sample(source: source, time: time, remainder: carry) }
+        guard change.isFinite && change != 0 else { return 0 }
+        carry = carry * change < 0 ? change : carry + change
+        let threshold = isMouseWheel ? 1 : Self.gestureStep
+        guard abs(carry) >= threshold else { return 0 }
+        carry = isMouseWheel ? carry.truncatingRemainder(dividingBy: threshold) : 0
+        return change < 0 ? 1 : -1
     }
 }
 
@@ -170,32 +192,31 @@ struct SwitcherWindowServerSnapshot: Sendable {
     private let hasCompleteOwnerBaseline: Bool
 
     init(windowInfo: [[String: Any]], capturesActivationBaseline: Bool) {
-        var ids: Set<CGWindowID> = []
-        var normalIDs: Set<CGWindowID> = []
-        var normalOwners: [pid_t] = []
-        var owners: [pid_t: Set<CGWindowID>] = [:]
-        var complete = true
-        for info in windowInfo {
-            let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
-            let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
-            if let id { ids.insert(id) }
-            if capturesActivationBaseline {
-                if let id, let owner {
-                    owners[owner, default: []].insert(id)
-                } else {
-                    complete = false
-                }
-            }
-            if (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 {
-                if let id { normalIDs.insert(id) }
-                if let owner { normalOwners.append(owner) }
+        // A partial row can still contribute to normal-level history. Only
+        // activation needs an unbroken chain of IDs and owners at all levels.
+        var all = Set<CGWindowID>()
+        var normal = Set<CGWindowID>()
+        var stack: [pid_t] = []
+        var owned: [pid_t: Set<CGWindowID>] = [:]
+        var pairedRows = 0
+        for row in windowInfo {
+            let id = (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+            let pid = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+            let normalLevel = (row[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
+            if normalLevel, let pid { stack.append(pid) }
+            guard let id else { continue }
+            all.insert(id)
+            if normalLevel { normal.insert(id) }
+            if capturesActivationBaseline, let pid {
+                owned[pid, default: []].insert(id)
+                pairedRows += 1
             }
         }
-        windowIDs = ids
-        normalLevelWindowIDs = normalIDs
-        normalLevelOwnerPIDs = normalOwners
-        windowIDsByOwner = owners
-        hasCompleteOwnerBaseline = capturesActivationBaseline && complete
+        windowIDs = all
+        normalLevelWindowIDs = normal
+        normalLevelOwnerPIDs = stack
+        windowIDsByOwner = owned
+        hasCompleteOwnerBaseline = capturesActivationBaseline && pairedRows == windowInfo.count
     }
 
     func activationWindowIDs(ownerPID: pid_t, targetWindowID: CGWindowID,
@@ -234,8 +255,11 @@ final class SwitcherActivationTargetWindow {
     let windowID: CGWindowID
     private let resolveElement: () -> AXUIElement?
     private let lock = NSLock()
-    private var resolved = false
-    private var cachedElement: AXUIElement?
+    private enum Resolution {
+        case pending
+        case finished(AXUIElement?)
+    }
+    private var resolution = Resolution.pending
 
     init(windowID: CGWindowID, resolveElement: @escaping () -> AXUIElement?) {
         self.windowID = windowID
@@ -247,10 +271,13 @@ final class SwitcherActivationTargetWindow {
     /// its own lookup, exactly as before.
     func element() -> AXUIElement? {
         lock.withLock {
-            if resolved { return cachedElement }
-            resolved = true
-            cachedElement = resolveElement()
-            return cachedElement
+            switch resolution {
+            case .finished(let answer): return answer
+            case .pending:
+                let answer = resolveElement()
+                resolution = .finished(answer)
+                return answer
+            }
         }
     }
 
@@ -358,37 +385,25 @@ final class SwitcherWindowFocusRetryState {
                         ignoresForeground: Bool = false,
                         ownPID: pid_t = ProcessInfo.processInfo.processIdentifier) -> Bool {
         guard isActive else { return false }
-        // The foreground is the cheaper reading, so it is asked before the
-        // focus state. One sample answers both this check and the helper's
-        // first reading, so the number of foreground readings does not grow;
-        // every later reading goes back to the caller's autoclosure, which
-        // is what makes the helper's reading after the focus query a real
-        // re-read.
-        let callerFrontmostPID = frontmostPID
-        var sampledFrontmostPID: pid_t?
-        var hasSampledFrontmostPID = false
-        func readFrontmostPID() -> pid_t? {
-            if hasSampledFrontmostPID {
-                hasSampledFrontmostPID = false
-                return sampledFrontmostPID
-            }
-            return callerFrontmostPID()
+        // Buffer exactly one sample (including nil) for the initial check.
+        // Any recheck after an AX query must go back to the caller.
+        enum Foreground {
+            case unread
+            case sampled(pid_t?)
         }
-        // A minimized target keeps its retry until this pass reads it as
-        // restored. After that it is held to the same stand-down as any other
-        // target, so a restored and focused window is not raised again.
-        let minimizedStillRestoring = targetStartedMinimized
-            && targetMinimizedState != false
-        if stopsWhenTargetFocused,
-           !ignoresForeground,
-           !minimizedStillRestoring {
-            let observedFrontmostPID = callerFrontmostPID()
-            sampledFrontmostPID = observedFrontmostPID
-            hasSampledFrontmostPID = true
-            if observedFrontmostPID == targetPID, targetWindowIsFocused() {
+        var firstRead = Foreground.unread
+        func nextForeground() -> pid_t? {
+            guard case .sampled(let saved) = firstRead else { return frontmostPID() }
+            firstRead = .unread
+            return saved
+        }
+        if stopsWhenTargetFocused && !ignoresForeground && (!targetStartedMinimized || targetMinimizedState == false) {
+            let owner = frontmostPID()
+            if owner == targetPID && targetWindowIsFocused() {
                 isActive = false
                 return false
             }
+            firstRead = .sampled(owner)
         }
         isActive = SwitcherSupport.shouldContinueFocusRetry(
             targetPID: targetPID,
@@ -396,7 +411,7 @@ final class SwitcherWindowFocusRetryState {
             // The sample answers the helper's first reading; a reading after
             // the focus query goes back to the caller's autoclosure, so a
             // slow query cannot reclaim the app after the user left it.
-            frontmostPID: readFrontmostPID(),
+            frontmostPID: nextForeground(),
             frontmostAfterFocusQueryPID: frontmostAfterFocusQueryPID,
             targetIsMinimized: targetMinimizedState == true,
             targetStartedMinimized: targetStartedMinimized,
@@ -518,26 +533,24 @@ enum SwitcherAppRule: String, CaseIterable, Equatable {
 
     static func rules(storedValue: [String: Any]?) -> [String: SwitcherAppRule] {
         guard let storedValue else { return [:] }
-        var rules: [String: SwitcherAppRule] = [:]
-        for rawBundleID in storedValue.keys.sorted() {
-            let bundleID = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !bundleID.isEmpty,
-                  let rawRule = storedValue[rawBundleID] as? String,
-                  let rule = SwitcherAppRule(rawValue: rawRule)
-            else { continue }
-            rules[bundleID] = rule
+        let pairs = storedValue.sorted { $0.key < $1.key }.compactMap { key, value -> (String, Self)? in
+            guard let text = value as? String, let rule = Self(rawValue: text) else { return nil }
+            return (key, rule)
         }
-        return rules
+        return normalized(pairs)
     }
 
     static func storedValue(_ rules: [String: SwitcherAppRule]) -> [String: String] {
-        var stored: [String: String] = [:]
-        for (rawBundleID, rule) in rules {
-            let bundleID = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !bundleID.isEmpty else { continue }
-            stored[bundleID] = rule.rawValue
+        normalized(rules.map { ($0.key, $0.value) }).mapValues(\.rawValue)
+    }
+
+    private static func normalized(_ pairs: [(String, Self)]) -> [String: Self] {
+        var result: [String: Self] = [:]
+        for (key, rule) in pairs {
+            let bundle = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !bundle.isEmpty { result[bundle] = rule }
         }
-        return stored
+        return result
     }
 }
 
@@ -744,66 +757,45 @@ struct SwitcherIconRowLayout: Equatable {
                         searchTopInset: CGFloat = 0) -> SwitcherIconRowLayout {
         let appCount = max(1, rawAppCount)
         let windowCount = max(1, rawWindowCount)
-        let usableWidth = max(320, screenVisibleFrame.width * 0.96)
-        let maxContentWidth = max(tileWidth, usableWidth - padding * 2)
-        let maxAppContentWidth = max(tileWidth, maxContentWidth - rowHorizontalPadding * 2)
-        let fitByWidth = max(1, Int((maxAppContentWidth + spacing) / (tileWidth + spacing)))
-        let cap = SwitcherSupport.cappedColumnCount(fitByWidth: fitByWidth, userMax: userMax)
-        // Only a user cap wraps: Auto keeps the single row that pages sideways.
-        let wraps = userMax != nil && appCount > cap
-        let columns = wraps ? cap : appCount
-        let rows = wraps ? (appCount + columns - 1) / columns : 1
-        let rowIcons = wraps ? columns : appCount
-        let naturalAppRowWidth = CGFloat(rowIcons) * tileWidth + CGFloat(max(0, rowIcons - 1)) * spacing
-        let naturalPreviewWidth = Self.naturalPreviewWidth(cardCount: windowCount)
-        let maxPreviewContentWidth = max(previewCardWidth, maxContentWidth - previewPanelPadding * 2)
-        let appRowWidth = min(naturalAppRowWidth, maxAppContentWidth)
-        let appRowSurfaceWidth = min(appRowWidth + rowHorizontalPadding * 2, maxContentWidth)
-        // Reserve room for a pair whenever any app has multiple windows. Use
-        // the whole list so selecting another app never moves the icon row.
-        // A focused-app session has no other apps to keep stationary; let
-        // its windows fill the available display before scrolling.
+        let panelLimit = max(tileWidth, max(320, screenVisibleFrame.width * 0.96) - padding * 2)
+        let stripLimit = max(tileWidth, panelLimit - rowHorizontalPadding * 2)
+        let capacity = max(1, Int((stripLimit + spacing) / (tileWidth + spacing)))
+
+        // Auto pages horizontally. An explicit cap instead lets the rows
+        // scroll vertically, so edge hover sees the entire app list.
+        let columns = min(appCount, SwitcherSupport.cappedColumnCount(fitByWidth: capacity, userMax: userMax))
+        let rows = userMax == nil ? 1 : 1 + (appCount - 1) / columns
+        let across = rows == 1 ? appCount : columns
+        let strip = min(stripLimit, CGFloat(across) * tileWidth + CGFloat(across - 1) * spacing)
+        let icons = min(panelLimit, strip + rowHorizontalPadding * 2)
+
+        // The panel reserves a stable width. The actual selection can use a
+        // narrower preview surface inside that reservation.
         let reservedCardCount = sessionScope == .frontmostApp
             ? max(windowCount, maximumWindowCount)
             : min(2, max(windowCount, maximumWindowCount))
-        let previewCeiling = min(maxPreviewContentWidth,
-                                 max(Self.naturalPreviewWidth(cardCount: reservedCardCount),
-                                     appRowSurfaceWidth - previewPanelPadding * 2))
-        let previewWidth = min(naturalPreviewWidth, previewCeiling)
-        let previewSurfaceWidth = min(previewWidth + previewPanelPadding * 2, maxContentWidth)
-        let naturalSimpleTitleWidth = CGFloat(windowCount) * simpleTitleChipMaxWidth
-            + CGFloat(max(0, windowCount - 1)) * simpleTitleSpacing
-            + simpleTitleScrollPadding * 2
+        let inset = previewPanelPadding * 2
+        let previewLimit = max(previewCardWidth, panelLimit - inset)
+        let reserved = min(previewLimit, max(naturalPreviewWidth(cardCount: reservedCardCount), icons - inset))
+        let preview = min(reserved, naturalPreviewWidth(cardCount: windowCount))
+        let titleWidth = CGFloat(windowCount) * simpleTitleChipMaxWidth
+            + CGFloat(windowCount - 1) * simpleTitleSpacing + simpleTitleScrollPadding * 2
             + simpleTitlePanelPadding * 2
-        let simpleTitleSurfaceWidth = min(naturalSimpleTitleWidth, maxContentWidth)
-        let hintWidth = showsShortcutHints ? min(hintBarWidth, maxContentWidth) : 0
-        let contentWidth = min(max(appRowSurfaceWidth,
-                                   previewCeiling + previewPanelPadding * 2,
-                                   hintWidth), maxContentWidth)
-        // Wrapped rows scroll down instead of paging sideways, so every icon
-        // counts as visible: that keeps the edge-hover paging switched off.
-        let visibleIconCount = wraps ? appCount : min(appCount, fitByWidth)
-        let width = contentWidth + padding * 2
-        let shortcutHintHeight = showsShortcutHints ? hintGap + hintHeight : 0
-        // Rows beyond what the screen holds scroll. Budget for the taller of
-        // the two things above the icons, so either mode fits.
-        let aboveIcons = max(previewHeight + previewGap, simpleTitleHeight + simpleTitleGap)
-        let rowBudget = screenVisibleFrame.height * 0.85 - aboveIcons - shortcutHintHeight - padding * 2
-            - searchTopInset
-        let visibleRows = max(1, min(rows, Int(rowBudget / rowHeight)))
-        let height = previewHeight + previewGap + Self.iconAreaHeight(visibleRows: visibleRows)
-            + shortcutHintHeight + padding * 2
-        return SwitcherIconRowLayout(visibleIconCount: visibleIconCount,
-                                     appRowContentWidth: appRowWidth,
-                                     appRowSurfaceWidth: appRowSurfaceWidth,
-                                     previewContentWidth: previewWidth,
-                                     previewSurfaceWidth: previewSurfaceWidth,
-                                     simpleTitleSurfaceWidth: simpleTitleSurfaceWidth,
-                                     panelSize: CGSize(width: width, height: height),
-                                     showsShortcutHints: showsShortcutHints,
-                                     columns: wraps ? columns : visibleIconCount,
-                                     rows: rows,
-                                     visibleRows: visibleRows)
+        let hints = showsShortcutHints ? hintBarWidth : 0
+        let width = min(panelLimit, max(icons, reserved + inset, hints)) + padding * 2
+
+        let previewSpace = previewHeight + previewGap
+        let header = max(previewSpace, simpleTitleHeight + simpleTitleGap)
+        let footer = showsShortcutHints ? hintGap + hintHeight : 0
+        let available = screenVisibleFrame.height * 0.85 - header - footer - padding * 2 - searchTopInset
+        let shown = max(1, min(rows, Int(available / rowHeight)))
+        let height = previewSpace + iconAreaHeight(visibleRows: shown) + footer + padding * 2
+        return Self(visibleIconCount: rows == 1 ? columns : appCount,
+                    appRowContentWidth: strip, appRowSurfaceWidth: icons,
+                    previewContentWidth: preview, previewSurfaceWidth: min(panelLimit, preview + inset),
+                    simpleTitleSurfaceWidth: min(panelLimit, titleWidth),
+                    panelSize: CGSize(width: width, height: height),
+                    showsShortcutHints: showsShortcutHints, columns: columns, rows: rows, visibleRows: shown)
     }
 
     static func compute(count rawCount: Int, screenVisibleFrame: CGRect) -> SwitcherIconRowLayout {
@@ -930,15 +922,21 @@ enum SwitcherSupport {
                                 isRegular: (App) -> Bool,
                                 isEmbeddedHelper: (App) -> Bool = { _ in false },
                                 resolve: (pid_t) -> App?) -> [App] {
-        var usable = apps.filter { pid($0) > 0 }
-        var known = Set(usable.map(pid))
-        for owner in windowOwnerPIDs where owner > 0 && !known.contains(owner) {
-            known.insert(owner)
-            if let app = resolve(owner), pid(app) == owner, isRegular(app) || isEmbeddedHelper(app) {
-                usable.append(app)
-            }
+        var seen = Set<pid_t>()
+        var result: [App] = []
+        for app in apps {
+            let owner = pid(app)
+            guard owner > 0 else { continue }
+            seen.insert(owner)
+            result.append(app)
         }
-        return usable
+        for owner in windowOwnerPIDs {
+            guard owner > 0, seen.insert(owner).inserted,
+                  let candidate = resolve(owner), pid(candidate) == owner,
+                  isRegular(candidate) || isEmbeddedHelper(candidate) else { continue }
+            result.append(candidate)
+        }
+        return result
     }
 
     static func usesIconRowLayout(iconRowMode: Bool, simpleMode: Bool) -> Bool {
@@ -981,12 +979,18 @@ enum SwitcherSupport {
     /// activation target; its remaining windows follow in MRU order.
     static func expandGroupedWindows(orderedWindows: [SwitcherItem],
                                      representatives: [SwitcherItem]) -> [SwitcherItem] {
-        let windowsByPID = Dictionary(grouping: orderedWindows, by: \.pid)
-        return representatives.flatMap { representative in
-            [representative] + (windowsByPID[representative.pid] ?? []).filter {
-                $0.id != representative.id
-            }
+        let selected = Set(representatives.map(\.pid))
+        var siblings: [pid_t: [SwitcherItem]] = [:]
+        for window in orderedWindows where selected.contains(window.pid) {
+            siblings[window.pid, default: []].append(window)
         }
+        var expanded: [SwitcherItem] = []
+        for entry in representatives {
+            expanded.append(entry)
+            guard let group = siblings[entry.pid] else { continue }
+            expanded.append(contentsOf: group.lazy.filter { $0.id != entry.id })
+        }
+        return expanded
     }
 
     /// A program that is not an app, such as the Java a game runs on, is
@@ -1023,22 +1027,26 @@ enum SwitcherSupport {
                                   focusedWindowID: CGWindowID?,
                                   items: [SwitcherItem]) -> SwitcherItem? {
         guard let frontmostPID else { return nil }
-        let appPID = appPID(forFrontmost: frontmostPID, items: items)
-        let candidates = items.filter { $0.pid == appPID }
-        if let focusedWindowID,
-           let focused = candidates.first(where: { $0.windowID == focusedWindowID }) {
-            return focused
+        let host = appPID(forFrontmost: frontmostPID, items: items)
+        var visible: SwitcherItem?
+        var placeholder: SwitcherItem?
+        for item in items where item.pid == host {
+            if let focusedWindowID, item.windowID == focusedWindowID { return item }
+            if visible == nil && item.isOnScreen && !item.isMinimized { visible = item }
+            if placeholder == nil && item.isAppEntry { placeholder = item }
         }
-        return candidates.first(where: { $0.isOnScreen && !$0.isMinimized })
-            ?? candidates.first(where: { $0.windowID == nil })
+        return visible ?? placeholder
     }
 
     /// Fresh focus can lead the independent use history. Promote only a source
     /// that survived the visibility rules; a source on another display stays out.
     static func orderedForSession(_ items: [SwitcherItem], currentID: String?) -> [SwitcherItem] {
-        guard let currentID, let index = items.firstIndex(where: { $0.id == currentID }) else { return items }
-        var ordered = items
-        ordered.insert(ordered.remove(at: index), at: 0)
+        guard let currentID, items.first?.id != currentID,
+              let index = items.firstIndex(where: { $0.id == currentID }) else { return items }
+        var ordered = [items[index]]
+        ordered.reserveCapacity(items.count)
+        ordered.append(contentsOf: items[..<index])
+        ordered.append(contentsOf: items[(index + 1)...])
         return ordered
     }
 
@@ -1047,10 +1055,13 @@ enum SwitcherSupport {
     /// windows, AX can still identify a minimized source window.
     static func needsFocusedWindowLookup(frontmostPID: pid_t,
                                          items: [SwitcherItem]) -> Bool {
-        let appPID = appPID(forFrontmost: frontmostPID, items: items)
-        return items.lazy.filter {
-            $0.pid == appPID && $0.windowID != nil && $0.isOnScreen && !$0.isMinimized
-        }.prefix(2).count != 1
+        let host = appPID(forFrontmost: frontmostPID, items: items)
+        var found = false
+        for item in items where item.pid == host && item.isOnScreen && !item.isMinimized && !item.isAppEntry {
+            if found { return true }
+            found = true
+        }
+        return !found
     }
 
     /// The regular app behind the process holding the keyboard. Multi-process
@@ -1082,23 +1093,20 @@ enum SwitcherSupport {
                                windowShortcut: GlobalShortcut,
                                allWindowsShortcut: GlobalShortcut? = nil)
         -> (shortcut: GlobalShortcut, scope: SwitcherSessionScope, reversed: Bool)? {
-        if appsShortcut.matches(event: event, allowingExtraShift: true) {
-            return (appsShortcut, .allApps,
-                    appsShortcut.shiftIsNavigationModifier && event.flags.contains(.maskShift))
+        func resolve(_ shortcut: GlobalShortcut, _ scope: SwitcherSessionScope)
+            -> (GlobalShortcut, SwitcherSessionScope, Bool)? {
+            let physical = shortcut.matches(event: event, allowingExtraShift: true)
+            guard physical || (scope == .frontmostApp && shortcut.matchesByCharacter(event: event)) else {
+                return nil
+            }
+            let step = windowNavigationDelta(positionalMatch: physical,
+                                             shiftIsNavigationModifier: shortcut.shiftIsNavigationModifier,
+                                             shiftHeld: event.flags.contains(.maskShift))
+            return (shortcut, scope, step < 0)
         }
-        let positional = windowShortcut.matches(event: event, allowingExtraShift: true)
-        if positional || windowShortcut.matchesByCharacter(event: event) {
-            return (windowShortcut, .frontmostApp,
-                    windowNavigationDelta(positionalMatch: positional,
-                                          shiftIsNavigationModifier: windowShortcut.shiftIsNavigationModifier,
-                                          shiftHeld: event.flags.contains(.maskShift)) < 0)
-        }
-        if let allWindowsShortcut,
-           allWindowsShortcut.matches(event: event, allowingExtraShift: true) {
-            return (allWindowsShortcut, .allWindows,
-                    allWindowsShortcut.shiftIsNavigationModifier && event.flags.contains(.maskShift))
-        }
-        return nil
+        return resolve(appsShortcut, .allApps)
+            ?? resolve(windowShortcut, .frontmostApp)
+            ?? allWindowsShortcut.flatMap { resolve($0, .allWindows) }
     }
 
     /// Where a window-scoped session starts. The foreground window sits first,
@@ -1131,14 +1139,15 @@ enum SwitcherSupport {
                                         executablePath: String?,
                                         localizedName: String?) -> Bool {
         guard bundleIdentifier == nil else { return false }
-        if let executablePath, !executablePath.isEmpty {
-            let components = executablePath.split(separator: "/")
-            guard let leaf = components.last else { return false }
-            return leaf.hasPrefix("wine")
-                || components.contains { $0.hasPrefix("winetemp-") }
+        guard let path = executablePath, !path.isEmpty else {
+            return localizedName?.hasPrefix("wine") == true
         }
-        guard let localizedName else { return false }
-        return localizedName.hasPrefix("wine")
+        var executable: Substring?
+        for component in path.split(separator: "/") {
+            if component.hasPrefix("winetemp-") { return true }
+            executable = component
+        }
+        return executable?.hasPrefix("wine") == true
     }
 
     /// Wine forwards a press to a game that captures the mouse even when the
@@ -1161,12 +1170,10 @@ enum SwitcherSupport {
     }
 
     static func isSupportedMediaApp(_ bundleIdentifier: String?) -> Bool {
-        guard let lower = bundleIdentifier?.lowercased() else { return false }
-        return lower.hasPrefix("com.adobe.audition")
-            || lower.hasPrefix("com.adobe.aftereffects")
-            || lower.hasPrefix("com.adobe.premiere")
-            || lower.hasPrefix("com.adobe.mediaencoder")
-            || lower.hasPrefix("com.adobe.characteranimator")
+        guard let identifier = bundleIdentifier?.lowercased() else { return false }
+        let families = ["com.adobe.audition", "com.adobe.aftereffects", "com.adobe.premiere",
+                        "com.adobe.mediaencoder", "com.adobe.characteranimator"]
+        return families.contains { identifier.hasPrefix($0) }
     }
 
     /// Whether an entry of an app's window list carries a window's role.
@@ -1257,27 +1264,29 @@ enum SwitcherSupport {
     static func visibleSelectionIndices(appPIDs: [pid_t], limit: Int) -> [Int] {
         guard limit > 0 else { return [] }
         guard appPIDs.count > limit else { return Array(appPIDs.indices) }
-        var chosen = Set<Int>()
-        var representedApps = Set<pid_t>()
-        // The window in front and the one before it lead the use order, and a
-        // quick flick of the shortcut goes straight from the first to the
-        // second. They stay whatever else a full list has to give up, as they
-        // did under the plain leading slice, even when both belong to one app
-        // and every other slot is needed for an app of its own.
-        for index in appPIDs.indices.prefix(min(2, limit)) {
-            chosen.insert(index)
-            representedApps.insert(appPIDs[index])
-        }
+        // Protect the toggle pair and reserve one slot for each new app.
+        // The earliest unreserved positions fill any remaining capacity.
+        var reserved = [Bool](repeating: false, count: appPIDs.count)
+        var represented = Set<pid_t>()
+        var free = limit
         for (index, pid) in appPIDs.enumerated() {
-            guard chosen.count < limit else { break }
-            guard representedApps.insert(pid).inserted else { continue }
-            chosen.insert(index)
+            let newApp = represented.insert(pid).inserted
+            if index < 2 || newApp {
+                reserved[index] = true
+                free -= 1
+                if free == 0 { break }
+            }
         }
+        var result: [Int] = []
         for index in appPIDs.indices {
-            guard chosen.count < limit else { break }
-            chosen.insert(index)
+            if !reserved[index] {
+                guard free > 0 else { continue }
+                free -= 1
+            }
+            result.append(index)
+            if result.count == limit { break }
         }
-        return chosen.sorted()
+        return result
     }
 
     /// The entries a session keeps once its list is capped, by index into
@@ -1288,24 +1297,31 @@ enum SwitcherSupport {
     static func visibleSelectionIndices(items: [SwitcherItem],
                                         limit: Int,
                                         frontmostPID: pid_t?) -> [Int] {
+        guard limit > 0 else { return [] }
         guard let frontmostPID else {
             return visibleSelectionIndices(appPIDs: items.map(\.pid), limit: limit)
         }
-        let appPID = appPID(forFrontmost: frontmostPID, items: items)
-        return Array(items.indices.filter { items[$0].pid == appPID }.prefix(max(0, limit)))
+        let host = appPID(forFrontmost: frontmostPID, items: items)
+        var matches: [Int] = []
+        for index in items.indices where items[index].pid == host {
+            matches.append(index)
+            if matches.count == limit { break }
+        }
+        return matches
     }
 
     /// Finds the regular app that contains an accessory helper bundle.
     static func embeddedHostPID(helperBundlePath: String,
                                 regularBundlePaths: [pid_t: String]) -> pid_t? {
-        let helperPath = URL(fileURLWithPath: helperBundlePath).standardizedFileURL.path
-        return regularBundlePaths
-            .filter { _, hostPath in
-                let normalizedHost = URL(fileURLWithPath: hostPath).standardizedFileURL.path
-                return helperPath.hasPrefix(normalizedHost + "/")
-            }
-            .max { lhs, rhs in lhs.value.count < rhs.value.count }?
-            .key
+        let helper = URL(fileURLWithPath: helperBundlePath).standardizedFileURL.path
+        var match: (pid: pid_t, length: Int)?
+        for (pid, path) in regularBundlePaths {
+            let length = path.count
+            guard length > (match?.length ?? -1) else { continue }
+            let directory = URL(fileURLWithPath: path).standardizedFileURL.path
+            if helper.hasPrefix(directory + "/") { match = (pid, length) }
+        }
+        return match?.pid
     }
 
     /// Picks Accessibility candidates before the enumerator checks activation
@@ -1315,13 +1331,15 @@ enum SwitcherSupport {
                                   embeddedHostPIDs: [pid_t: pid_t],
                                   ownPID: pid_t,
                                   filterPID: pid_t?) -> Set<pid_t> {
-        if let filterPID {
-            let embeddedPIDs = embeddedHostPIDs.compactMap { ownerPID, hostPID in
-                hostPID == filterPID ? ownerPID : nil
-            }
-            return Set([filterPID] + embeddedPIDs)
+        guard let host = filterPID else {
+            var owners = regularAppPIDs
+            owners.formUnion(embeddedHostPIDs.keys)
+            owners.remove(ownPID)
+            return owners
         }
-        return regularAppPIDs.union(embeddedHostPIDs.keys).subtracting([ownPID])
+        var family: Set<pid_t> = [host]
+        for (owner, parent) in embeddedHostPIDs where parent == host { family.insert(owner) }
+        return family
     }
 
     /// Picks the running apps that earn an entry of their own because the
@@ -1339,28 +1357,16 @@ enum SwitcherSupport {
                                   pidsWithWithheldWindows: Set<pid_t>,
                                   desktopAppBundleIdentifier: String,
                                   appRules: [String: SwitcherAppRule] = [:]) -> [pid_t] {
-        return candidates.compactMap { candidate in
-            guard !pidsWithWindows.contains(candidate.pid),
-                  !pidsWithWithheldWindows.contains(candidate.pid)
-            else { return nil }
-            if let bundleIdentifier = candidate.bundleIdentifier,
-               let rule = appRules[bundleIdentifier] {
-                switch rule {
-                case .showWithoutWindows:
-                    return candidate.pid
-                case .windowsOnly, .hidden:
-                    return nil
-                }
-            }
-            switch mode {
-            case .off:
-                return nil
-            case .finder:
-                return candidate.bundleIdentifier == desktopAppBundleIdentifier ? candidate.pid : nil
-            case .all:
-                return candidate.pid
-            }
+        func admits(_ bundle: String?) -> Bool {
+            if let rule = bundle.flatMap({ appRules[$0] }) { return rule == .showWithoutWindows }
+            return mode == .all || (mode == .finder && bundle == desktopAppBundleIdentifier)
         }
+        var result: [pid_t] = []
+        for app in candidates {
+            if pidsWithWindows.contains(app.pid) || pidsWithWithheldWindows.contains(app.pid) { continue }
+            if admits(app.bundleIdentifier) { result.append(app.pid) }
+        }
+        return result
     }
 
     /// The display showing most of a window, as an index into `displayBounds`.
@@ -1391,27 +1397,26 @@ enum SwitcherSupport {
     /// another desktop then represents its app only when no window is here.
     static func groupWindowsByApp(_ windows: [SwitcherItem],
                                   isOnHiddenSpace: (SwitcherItem) -> Bool = { _ in false }) -> [SwitcherItem] {
-        var indexByPid: [pid_t: Int] = [:]
-        var grouped: [SwitcherItem] = []
-        for window in windows {
-            if let index = indexByPid[window.pid] {
-                let keptIsElsewhere = isOnHiddenSpace(grouped[index])
-                if isOnHiddenSpace(window) != keptIsElsewhere {
-                    if keptIsElsewhere { grouped[index] = window }
-                    continue
-                }
-                // Another window of the same app: prefer an on-screen window as
-                // the representative when the one we kept is off-screen.
-                if (window.isOnScreen && !grouped[index].isOnScreen)
-                    || (window.isFullscreen && !grouped[index].isFullscreen) {
-                    grouped[index] = window
-                }
-            } else {
-                indexByPid[window.pid] = grouped.count
-                grouped.append(window)
+        var order: [pid_t] = []
+        var best: [pid_t: SwitcherItem] = [:]
+        for candidate in windows {
+            let pid = candidate.pid
+            guard let incumbent = best[pid] else {
+                order.append(pid)
+                best[pid] = candidate
+                continue
+            }
+            // Space takes priority. On the same Space either newly visible
+            // or newly fullscreen wins, so a lexicographic sort would differ.
+            let wasAway = isOnHiddenSpace(incumbent)
+            let isAway = isOnHiddenSpace(candidate)
+            let gainedVisibility = candidate.isOnScreen && !incumbent.isOnScreen
+            let gainedFullscreen = candidate.isFullscreen && !incumbent.isFullscreen
+            if wasAway != isAway ? wasAway : (gainedVisibility || gainedFullscreen) {
+                best[pid] = candidate
             }
         }
-        return grouped
+        return order.compactMap { best[$0] }
     }
 
     /// Windows belong to the display containing most of their frame.
@@ -1586,23 +1591,20 @@ enum SwitcherSupport {
     /// Downsamples a capture into a small alpha grid for classification.
     static func alphaGrid(of image: CGImage, gridSize: Int = captureAlphaGridSize) -> [Double]? {
         guard gridSize > 0 else { return nil }
-        let bytesPerPixel = 4
-        var data = [UInt8](repeating: 0, count: gridSize * gridSize * bytesPerPixel)
-        let drawn = data.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(data: buffer.baseAddress,
-                                          width: gridSize,
-                                          height: gridSize,
-                                          bitsPerComponent: 8,
-                                          bytesPerRow: gridSize * bytesPerPixel,
-                                          space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            else { return false }
-            context.interpolationQuality = .low
-            context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(gridSize), height: CGFloat(gridSize)))
-            return true
+        let rowBytes = gridSize * 4
+        guard let bitmap = CGContext(data: nil, width: gridSize, height: gridSize, bitsPerComponent: 8,
+                                     bytesPerRow: rowBytes, space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: gridSize, height: gridSize)
+        bitmap.clear(bounds)
+        bitmap.interpolationQuality = .low
+        bitmap.draw(image, in: bounds)
+        guard let pixels = bitmap.data else { return nil }
+        return withExtendedLifetime(bitmap) {
+            stride(from: 3, to: rowBytes * gridSize, by: 4).map { offset in
+                Double(pixels.load(fromByteOffset: offset, as: UInt8.self)) / 255
+            }
         }
-        guard drawn else { return nil }
-        return (0..<(gridSize * gridSize)).map { Double(data[$0 * bytesPerPixel + 3]) / 255.0 }
     }
 
     /// Whether a window capture looks like Stage Manager's strip rendering
@@ -1614,14 +1616,20 @@ enum SwitcherSupport {
     static func captureLooksTransformed(alphaGrid: [Double],
                                         gridSize: Int = captureAlphaGridSize) -> Bool {
         guard gridSize >= 4, alphaGrid.count == gridSize * gridSize else { return false }
-        let last = gridSize - 1
-        let mid = gridSize / 2
-        let probes = [
-            (0, 0), (0, last), (last, 0), (last, last),
-            (0, mid), (last, mid), (mid, 0), (mid, last),
-        ]
-        let transparent = probes.filter { alphaGrid[$0.0 * gridSize + $0.1] < 0.05 }.count
-        return transparent >= 2
+        let edge = gridSize - 1
+        let middle = gridSize / 2
+        var gaps = 0
+        // The corner and midpoint samples on the two horizontal edges,
+        // then the midpoints of the vertical edges.
+        for row in [0, edge, middle] {
+            for column in [0, edge, middle] where row != middle || column != middle {
+                if alphaGrid[row * gridSize + column] < 0.05 {
+                    gaps += 1
+                    if gaps == 2 { return true }
+                }
+            }
+        }
+        return false
     }
 
     /// How far the two axes of a capture may disagree before it counts as a
@@ -1670,31 +1678,43 @@ enum SwitcherSupport {
                                   height: Int,
                                   threshold: UInt8 = 250) -> CaptureQuadCorners? {
         guard width > 16, height > 16, alpha.count == width * height else { return nil }
-        var topLeft = (score: Int.max, x: 0, y: 0)
-        var topRight = (score: Int.min, x: 0, y: 0)
-        var bottomRight = (score: Int.min, x: 0, y: 0)
-        var bottomLeft = (score: Int.max, x: 0, y: 0)
-        var opaqueCount = 0
-        for y in 0..<height {
-            let row = y * width
-            for x in 0..<width where alpha[row + x] >= threshold {
-                opaqueCount += 1
-                let sum = x + y
-                let diff = x - y
-                if sum < topLeft.score { topLeft = (sum, x, y) }
-                if diff > topRight.score { topRight = (diff, x, y) }
-                if sum > bottomRight.score { bottomRight = (sum, x, y) }
-                if diff < bottomLeft.score { bottomLeft = (diff, x, y) }
+        // Within one scanline the left endpoint minimises both diagonals,
+        // and the right endpoint maximises them. Keep earlier rows on ties.
+        struct Extreme {
+            var score = Int.min
+            var point = CGPoint.zero
+
+            mutating func consider(_ value: Int, x: Int, y: Int) {
+                if value > score {
+                    score = value
+                    point = CGPoint(x: x, y: y)
+                }
             }
         }
-        guard opaqueCount >= (width * height) / 10 else { return nil }
-        let spanX = max(topRight.x, bottomRight.x) - min(topLeft.x, bottomLeft.x)
-        let spanY = max(bottomLeft.y, bottomRight.y) - min(topLeft.y, topRight.y)
-        guard spanX >= width / 2, spanY >= height / 2 else { return nil }
-        return CaptureQuadCorners(topLeft: CGPoint(x: topLeft.x, y: topLeft.y),
-                                  topRight: CGPoint(x: topRight.x, y: topRight.y),
-                                  bottomRight: CGPoint(x: bottomRight.x, y: bottomRight.y),
-                                  bottomLeft: CGPoint(x: bottomLeft.x, y: bottomLeft.y))
+        var nw = Extreme(), ne = Extreme(), se = Extreme(), sw = Extreme()
+        var opaqueCount = 0
+        for y in 0..<height {
+            let offset = y * width
+            var left = width
+            var right = -1
+            for x in 0..<width where alpha[offset + x] >= threshold {
+                left = min(left, x)
+                right = x
+                opaqueCount += 1
+            }
+            guard right >= 0 else { continue }
+            nw.consider(-left - y, x: left, y: y)
+            sw.consider(y - left, x: left, y: y)
+            ne.consider(right - y, x: right, y: y)
+            se.consider(right + y, x: right, y: y)
+        }
+        let leftEdge = min(nw.point.x, sw.point.x)
+        let topEdge = min(nw.point.y, ne.point.y)
+        guard opaqueCount >= alpha.count / 10,
+              max(ne.point.x, se.point.x) - leftEdge >= CGFloat(width / 2),
+              max(sw.point.y, se.point.y) - topEdge >= CGFloat(height / 2) else { return nil }
+        return CaptureQuadCorners(topLeft: nw.point, topRight: ne.point,
+                                  bottomRight: se.point, bottomLeft: sw.point)
     }
 
     /// Least-recently-used cache entries beyond `limit`, never counting ids the
@@ -1703,12 +1723,9 @@ enum SwitcherSupport {
                                   active: Set<CGWindowID>,
                                   lastTouched: [CGWindowID: TimeInterval],
                                   limit: Int) -> [CGWindowID] {
-        let overflow = ids.count - limit
-        guard overflow > 0 else { return [] }
-        return ids.filter { !active.contains($0) }
-            .sorted { (lastTouched[$0] ?? 0) < (lastTouched[$1] ?? 0) }
-            .prefix(overflow)
-            .map { $0 }
+        guard ids.count > limit else { return [] }
+        let candidates = ids.filter { !active.contains($0) }
+        return evictionOrder(candidates, lastTouched: lastTouched, total: ids.count, limit: limit) { _ in 1 }
     }
 
     /// Least-recently-used entries to evict until the cache's total bytes fit
@@ -1719,17 +1736,25 @@ enum SwitcherSupport {
                                        active: Set<CGWindowID>,
                                        lastTouched: [CGWindowID: TimeInterval],
                                        budget: Int) -> [CGWindowID] {
-        var total = sizes.values.reduce(0, +)
+        let total = sizes.values.reduce(0, +)
         guard total > budget else { return [] }
-        var victims: [CGWindowID] = []
-        let evictable = sizes.keys.filter { !active.contains($0) }
-            .sorted { (lastTouched[$0] ?? 0) < (lastTouched[$1] ?? 0) }
-        for id in evictable {
-            guard total > budget else { break }
-            total -= sizes[id] ?? 0
-            victims.append(id)
+        let candidates = sizes.keys.filter { !active.contains($0) }
+        return evictionOrder(candidates, lastTouched: lastTouched, total: total, limit: budget) { sizes[$0] ?? 0 }
+    }
+
+    private static func evictionOrder<IDs: Sequence>(_ candidates: IDs,
+                                                     lastTouched: [CGWindowID: TimeInterval],
+                                                     total: Int, limit: Int,
+                                                     cost: (CGWindowID) -> Int) -> [CGWindowID]
+        where IDs.Element == CGWindowID {
+        let oldestFirst = candidates.sorted { lastTouched[$0, default: 0] < lastTouched[$1, default: 0] }
+        var remaining = total
+        var count = 0
+        while remaining > limit && count < oldestFirst.count {
+            remaining -= cost(oldestFirst[count])
+            count += 1
         }
-        return victims
+        return Array(oldestFirst.prefix(count))
     }
 
     static func shouldNavigateBackwardOnShiftPress(shiftIsNavigationModifier: Bool,
@@ -1753,16 +1778,13 @@ enum SwitcherSupport {
                                          itemCount: Int,
                                          visibleCount: Int,
                                          currentFirstVisibleIndex: Int) -> Int {
-        let visible = max(1, visibleCount)
-        let first = clampedIconRowFirstVisibleIndex(itemCount: itemCount,
-                                                    visibleCount: visible,
-                                                    firstVisibleIndex: currentFirstVisibleIndex)
         guard itemCount > 0 else { return 0 }
-        let selected = min(max(0, selectedIndex), itemCount - 1)
-        if selected < first { return selected }
-        let lastVisible = first + min(visible, itemCount) - 1
-        if selected > lastVisible { return selected - min(visible, itemCount) + 1 }
-        return first
+        let selected = clampedSelection(selectedIndex, count: itemCount)
+        let width = min(itemCount, max(1, visibleCount))
+        // Intersect all legal viewport starts with those that show selection.
+        let earliest = max(0, selected - width + 1)
+        let latest = min(selected, itemCount - width)
+        return min(latest, max(earliest, currentFirstVisibleIndex))
     }
 
     /// Hovering a middle icon must not move the row. Only the last visible
@@ -1771,31 +1793,42 @@ enum SwitcherSupport {
                                       firstVisibleIndex: Int,
                                       visibleCount: Int,
                                       itemCount: Int) -> Int? {
-        let visible = max(1, visibleCount)
-        guard itemCount > visible else { return nil }
-        let first = clampedIconRowFirstVisibleIndex(itemCount: itemCount,
-                                                    visibleCount: visible,
-                                                    firstVisibleIndex: firstVisibleIndex)
-        let lastVisible = first + visible - 1
-        let hovered = min(max(0, hoveredIndex), itemCount - 1)
-        if hovered == lastVisible, lastVisible < itemCount - 1 { return 1 }
-        if hovered == first, first > 0 { return -1 }
-        return nil
+        guard let span = iconSpan(start: firstVisibleIndex, visible: visibleCount, count: itemCount),
+              span.count < itemCount else { return nil }
+        switch clampedSelection(hoveredIndex, count: itemCount) {
+        case span.upperBound where span.upperBound < itemCount - 1: return 1
+        case span.lowerBound where span.lowerBound > 0: return -1
+        default: return nil
+        }
     }
 
-    /// After an edge-hover step, highlight the newly revealed icon so the
-    /// pointer is still sitting on the last visible app of that side.
+    private static func iconSpan(start: Int, visible: Int, count: Int) -> ClosedRange<Int>? {
+        guard count > 0 else { return nil }
+        let width = min(count, max(1, visible))
+        let first = clampedIconRowFirstVisibleIndex(itemCount: count, visibleCount: width, firstVisibleIndex: start)
+        return first...(first + width - 1)
+    }
+
+    /// Moving the strip and moving the highlight are one operation. Both
+    /// must use the same item count, including when search narrows the list.
+    static func edgeHoverStep(hovered: Int, start: Int, visible: Int, count: Int)
+        -> (first: Int, highlighted: Int)? {
+        guard let delta = iconRowEdgeHoverDelta(hoveredIndex: hovered, firstVisibleIndex: start,
+                                                visibleCount: visible, itemCount: count) else { return nil }
+        let first = clampedIconRowFirstVisibleIndex(itemCount: count, visibleCount: visible,
+                                                    firstVisibleIndex: start + delta)
+        guard first != start else { return nil }
+        return (first, iconRowIndexAfterEdgeHoverStep(firstVisibleIndex: first, visibleCount: visible,
+                                                      itemCount: count, delta: delta))
+    }
+
+    /// Highlight the newly revealed icon under the pointer.
     static func iconRowIndexAfterEdgeHoverStep(firstVisibleIndex: Int,
                                                visibleCount: Int,
                                                itemCount: Int,
                                                delta: Int) -> Int {
-        let visible = max(1, visibleCount)
-        let first = clampedIconRowFirstVisibleIndex(itemCount: itemCount,
-                                                    visibleCount: visible,
-                                                    firstVisibleIndex: firstVisibleIndex)
-        guard itemCount > 0 else { return 0 }
-        if delta < 0 { return first }
-        return min(itemCount - 1, first + min(visible, itemCount) - 1)
+        guard let span = iconSpan(start: firstVisibleIndex, visible: visibleCount, count: itemCount) else { return 0 }
+        return delta < 0 ? span.lowerBound : span.upperBound
     }
 
     /// A Tab this close behind a Shift-press step is the same physical chord
@@ -1813,28 +1846,23 @@ enum SwitcherSupport {
                                          previewContentWidth _: CGFloat,
                                          previewSurfaceWidth: CGFloat,
                                          columns rawColumns: Int? = nil) -> SwitcherIconRowPreviewPlacement {
-        let appCount = max(1, rawAppCount)
-        let visibleIconCount = max(1, rawVisibleIconCount)
-        let selectedAppIndex = min(max(0, rawSelectedAppIndex), appCount - 1)
-        let contentWidth = max(appRowSurfaceWidth, previewSurfaceWidth)
-        guard previewSurfaceWidth < contentWidth else {
-            return SwitcherIconRowPreviewPlacement(contentWidth: contentWidth, leading: 0)
-        }
+        let width = max(appRowSurfaceWidth, previewSurfaceWidth)
+        let travel = width - previewSurfaceWidth
+        guard travel > 0 else { return .init(contentWidth: width, leading: 0) }
 
-        let rowLeading = max(0, (contentWidth - appRowSurfaceWidth) / 2) + SwitcherIconRowLayout.rowHorizontalPadding
-        let selectedCenterInRow: CGFloat
-        if appCount > visibleIconCount {
-            selectedCenterInRow = rowLeading + appRowContentWidth / 2
+        // Scrolling rows centre the preview. Wrapped rows follow the selected column.
+        let count = max(1, rawAppCount)
+        var centre = SwitcherIconRowLayout.rowHorizontalPadding
+        if count <= max(1, rawVisibleIconCount) {
+            let selected = clampedSelection(rawSelectedAppIndex, count: count)
+            let column = selected % max(1, rawColumns ?? count)
+            let tile = SwitcherIconRowLayout.appTileWidth
+            centre += tile / 2
+            centre += CGFloat(column) * (tile + SwitcherIconRowLayout.spacing)
         } else {
-            // A wrapped row puts the selection under its column, not its index.
-            let column = rawColumns.map { selectedAppIndex % max(1, $0) } ?? selectedAppIndex
-            selectedCenterInRow = rowLeading + SwitcherIconRowLayout.appTileWidth / 2
-                + CGFloat(column) * (SwitcherIconRowLayout.appTileWidth + SwitcherIconRowLayout.spacing)
+            centre += appRowContentWidth / 2
         }
-
-        let rawLeading = selectedCenterInRow - previewSurfaceWidth / 2
-        let clampedLeading = min(max(0, rawLeading), contentWidth - previewSurfaceWidth)
-        return SwitcherIconRowPreviewPlacement(contentWidth: contentWidth, leading: clampedLeading)
+        return .init(contentWidth: width, leading: min(travel, max(0, centre - previewSurfaceWidth / 2)))
     }
 
     static func shortcutHints(for switcherShortcut: GlobalShortcut,
@@ -1847,33 +1875,35 @@ enum SwitcherSupport {
     /// One of them represents its app only when the app has no window here,
     /// so picking the app never moves the user to another desktop.
     static func appGroups(items: [SwitcherItem], currentSpaceOnly: Bool = false) -> [SwitcherAppGroup] {
-        var seen: Set<pid_t> = []
-        var groups: [SwitcherAppGroup] = []
-        for (index, item) in items.enumerated() where !seen.contains(item.pid) {
-            seen.insert(item.pid)
-            var representativeIndex = index
-            if currentSpaceOnly, item.isOnHiddenSpace,
-               let here = items[index...].firstIndex(where: { $0.pid == item.pid && !$0.isOnHiddenSpace }) {
-                representativeIndex = here
+        let indices = Dictionary(grouping: items.indices, by: { items[$0].pid })
+        var result: [SwitcherAppGroup] = []
+        for (first, item) in items.enumerated() {
+            guard let members = indices[item.pid], members.first == first else { continue }
+            var representative = first
+            if currentSpaceOnly && item.isOnHiddenSpace {
+                let local: (SwitcherItem) -> Bool = { $0.pid == item.pid && !$0.isOnHiddenSpace }
+                representative = members.first { local(items[$0]) } ?? first
             }
-            groups.append(SwitcherAppGroup(pid: item.pid,
-                                           appName: item.appName,
-                                           representativeIndex: representativeIndex,
-                                           itemIDs: items.filter { $0.pid == item.pid }.map(\.id)))
+            result.append(SwitcherAppGroup(pid: item.pid, appName: item.appName,
+                                           representativeIndex: representative,
+                                           itemIDs: members.map { items[$0].id }))
         }
-        return groups
+        return result
     }
 
     static func windowlessAppDividerPIDs(items: [SwitcherItem]) -> Set<pid_t> {
-        let groups = appGroups(items: items)
-        let windowedPIDs = Set(items.filter { !$0.isAppEntry }.map(\.pid))
-        var dividers: Set<pid_t> = []
-        for (previous, current) in zip(groups, groups.dropFirst()) {
-            if windowedPIDs.contains(previous.pid) != windowedPIDs.contains(current.pid) {
-                dividers.insert(current.pid)
-            }
+        var order: [pid_t] = []
+        var hasWindow: [pid_t: Bool] = [:]
+        for item in items {
+            if hasWindow[item.pid] == nil { order.append(item.pid) }
+            hasWindow[item.pid] = !item.isAppEntry || hasWindow[item.pid] == true
         }
-        return dividers
+        var boundaries = Set<pid_t>()
+        for index in order.indices.dropFirst() {
+            let pid = order[index]
+            if hasWindow[pid] != hasWindow[order[index - 1]] { boundaries.insert(pid) }
+        }
+        return boundaries
     }
 
     /// Where a session starts. `pids` is the list in display order, one entry
@@ -1889,12 +1919,11 @@ enum SwitcherSupport {
                                          hasForegroundEntry: Bool,
                                          frontmostPID: pid_t?,
                                          reversed: Bool) -> Int {
-        guard !pids.isEmpty else { return 0 }
-        if reversed { return pids.count - 1 }
-        guard hasForegroundEntry else {
+        if !reversed && !hasForegroundEntry {
             return pids.firstIndex { $0 != frontmostPID } ?? 0
         }
-        return pids.count > 1 ? 1 : 0
+        return initialWindowScopedSelectionIndex(itemCount: pids.count, hasForegroundItem: hasForegroundEntry,
+                                                 reversed: reversed)
     }
 
     /// Column count for a wrapping card grid: keep the same number of rows
@@ -1915,17 +1944,13 @@ enum SwitcherSupport {
                                    columns: Int,
                                    movingDown: Bool) -> Int {
         guard itemCount > 0 else { return 0 }
-        let current = min(max(0, selectedIndex), itemCount - 1)
-        let safeColumns = max(1, columns)
-
-        guard movingDown else {
-            let target = current - safeColumns
-            return target >= 0 ? target : current
-        }
-
-        let nextRowStart = (current / safeColumns + 1) * safeColumns
-        guard nextRowStart < itemCount else { return current }
-        return min(current + safeColumns, itemCount - 1)
+        let current = clampedSelection(selectedIndex, count: itemCount)
+        let width = max(columns, 1)
+        let row = current / width
+        let destination = row + (movingDown ? 1 : -1)
+        guard destination >= 0, destination <= (itemCount - 1) / width else { return current }
+        let start = destination * width
+        return start + min(current % width, itemCount - 1 - start)
     }
 
     /// ↑/↓ on a wrapped icon row steps a row of icons, not of windows: an app
@@ -1938,16 +1963,17 @@ enum SwitcherSupport {
                                       movingDown: Bool,
                                       currentSpaceOnly: Bool = false) -> Int? {
         guard items.indices.contains(selectedIndex) else { return nil }
-        let groups = windowRow ? [] : appGroups(items: items, currentSpaceOnly: currentSpaceOnly)
-        let selectedPID = items[selectedIndex].pid
-        guard let iconIndex = windowRow ? selectedIndex : groups.firstIndex(where: { $0.pid == selectedPID })
-        else { return nil }
-        let target = gridSelectionIndex(after: iconIndex,
-                                        itemCount: windowRow ? items.count : groups.count,
-                                        columns: columns,
-                                        movingDown: movingDown)
-        guard target != iconIndex else { return nil }
-        return windowRow ? target : groups[target].representativeIndex
+        func move(from position: Int, count: Int) -> Int? {
+            let next = gridSelectionIndex(after: position, itemCount: count, columns: columns,
+                                          movingDown: movingDown)
+            return next == position ? nil : next
+        }
+        if windowRow { return move(from: selectedIndex, count: items.count) }
+
+        let groups = appGroups(items: items, currentSpaceOnly: currentSpaceOnly)
+        guard let position = groups.firstIndex(where: { $0.pid == items[selectedIndex].pid }),
+              let next = move(from: position, count: groups.count) else { return nil }
+        return groups[next].representativeIndex
     }
 
     /// The tile a wrapped icon row scrolls to: the selected window in a window
@@ -1969,33 +1995,36 @@ enum SwitcherSupport {
                                       wrapping: Bool = true,
                                       currentSpaceOnly: Bool = false) -> Int {
         let groups = appGroups(items: items, currentSpaceOnly: currentSpaceOnly)
-        guard !groups.isEmpty else { return 0 }
-        guard items.indices.contains(selectedIndex) else {
-            return groups[0].representativeIndex
-        }
-
-        let selectedID = items[selectedIndex].id
-        let currentGroupIndex = groups.firstIndex { $0.itemIDs.contains(selectedID) } ?? 0
-        let unwrapped = currentGroupIndex + delta
-        if !wrapping, !groups.indices.contains(unwrapped) {
-            return groups[currentGroupIndex].representativeIndex
-        }
-        let targetGroupIndex = (unwrapped + groups.count) % groups.count
-        return groups[targetGroupIndex].representativeIndex
+        guard let first = groups.first else { return 0 }
+        guard items.indices.contains(selectedIndex) else { return first.representativeIndex }
+        let id = items[selectedIndex].id
+        let start = groups.firstIndex { $0.itemIDs.contains(id) } ?? 0
+        let destination = step(from: start, by: delta, count: groups.count, wrapping: wrapping)
+        return groups[destination].representativeIndex
     }
 
     static func nextWindowSelectionIndexWithinApp(items: [SwitcherItem],
                                                   selectedIndex: Int,
                                                   delta: Int) -> Int {
         guard items.indices.contains(selectedIndex) else { return 0 }
-        let pid = items[selectedIndex].pid
-        let indices = items.indices.filter { items[$0].pid == pid }
-        guard !indices.isEmpty,
-              let current = indices.firstIndex(of: selectedIndex)
-        else { return selectedIndex }
+        let owner = items[selectedIndex].pid
+        var positions: [Int] = []
+        var start = 0
+        for index in items.indices where items[index].pid == owner {
+            if index == selectedIndex { start = positions.count }
+            positions.append(index)
+        }
+        return positions[step(from: start, by: delta, count: positions.count, wrapping: true)]
+    }
 
-        let target = (current + delta + indices.count) % indices.count
-        return indices[target]
+    private static func step(from start: Int, by delta: Int, count: Int, wrapping: Bool) -> Int {
+        if !wrapping {
+            guard delta >= -start, delta < count - start else { return start }
+            return start + delta
+        }
+        let destination = start + delta % count
+        if destination < 0 { return destination + count }
+        return destination >= count ? destination - count : destination
     }
 
     static func activationPlan(targetsSpecificWindow: Bool) -> SwitcherActivationPlan {
@@ -2025,15 +2054,10 @@ enum SwitcherSupport {
                                                        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
                                                        frontmostMatchesTargetBundle: Bool = false,
                                                        frontmostCanBeSystemPromotion: Bool = false) -> Bool {
-        guard targetIsMinimized,
-              let sourcePID,
-              let frontmostPID,
-              sourcePID != targetPID else { return false }
-        if frontmostPID == sourcePID { return false }
-        return frontmostPID == targetPID
-            || frontmostPID == ownPID
-            || frontmostMatchesTargetBundle
-            || frontmostCanBeSystemPromotion
+        guard targetIsMinimized, let frontmostPID, let sourcePID,
+              sourcePID != targetPID, sourcePID != frontmostPID else { return false }
+        return frontmostCanBeSystemPromotion || frontmostMatchesTargetBundle
+            || frontmostPID == targetPID || frontmostPID == ownPID
     }
 
     /// The three Accessibility-backed inputs are autoclosures because the
@@ -2051,19 +2075,12 @@ enum SwitcherSupport {
                                                              ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
                                                              frontmostMatchesTargetBundle: @autoclosure () -> Bool = false,
                                                              frontmostCanBeSystemPromotion: Bool = false) -> Bool {
-        guard let sourcePID,
-              sourcePID != targetPID else { return false }
-        if frontmostPID == sourcePID { return false }
-        let frontmostIsForeign = frontmostPID != nil
-            && frontmostPID != targetPID
-            && frontmostPID != ownPID
-            && !frontmostMatchesTargetBundle()
-        if frontmostIsForeign, !frontmostCanBeSystemPromotion { return false }
-        let targetIsMinimized = targetIsMinimized()
-        if frontmostIsForeign, !targetIsMinimized { return false }
-        if targetIsMinimized { return true }
-        guard let focusedWindowID = focusedWindowID() else { return false }
-        return focusedWindowID != targetWindowID
+        guard let sourcePID, sourcePID != targetPID, sourcePID != frontmostPID else { return false }
+        if let owner = frontmostPID, owner != targetPID, owner != ownPID, !frontmostMatchesTargetBundle() {
+            // A promoted third app needs positive evidence of minimisation.
+            return frontmostCanBeSystemPromotion && targetIsMinimized()
+        }
+        return targetIsMinimized() || focusedWindowID().map { $0 != targetWindowID } == true
     }
 
     static func shouldStageSourceBehindTarget(targetPID: pid_t,
@@ -2122,48 +2139,26 @@ enum SwitcherSupport {
                                          targetAppFocusedWindowID: @autoclosure () -> CGWindowID? = nil,
                                          ignoresForeground: Bool = false,
                                          ownPID: pid_t = ProcessInfo.processInfo.processIdentifier) -> Bool {
-        guard !targetIsMinimized
-                || (targetStartedMinimized && !targetWasObservedRestored)
-        else { return false }
-        let initialFrontmostPID = frontmostPID()
-        // A hop travels across desktops, and the system fronts whatever sits
-        // on top of each one it passes. Which app is in front while that runs
-        // says nothing about where the user wants to be, so hop passes opt out
-        // of this check and use the app's own focus below. Ordinary retries
-        // must never reclaim a window after an unrelated app is frontmost.
-        // The source app is allowed while the handoff is settling, because
-        // the target may still need its delayed pass.
-        let waitingForInitialMinimizedRestore = targetStartedMinimized
-            && targetIsMinimized
-            && (sourcePID == nil || initialFrontmostPID == sourcePID)
-        if !ignoresForeground,
-           let initialFrontmostPID,
-           initialFrontmostPID != targetPID,
-           initialFrontmostPID != ownPID,
-           initialFrontmostPID != sourcePID,
-           !waitingForInitialMinimizedRestore {
-            return false
+        if targetIsMinimized && (!targetStartedMinimized || targetWasObservedRestored) { return false }
+        let initial = frontmostPID()
+        if !ignoresForeground {
+            // An initial restore with no known source may still be settling.
+            if let owner = initial, owner != targetPID && owner != ownPID && owner != sourcePID {
+                guard targetIsMinimized && sourcePID == nil else { return false }
+            }
+            if let check = frontmostAfterFocusQueryPID, check() != targetPID { return false }
+            if initial != targetPID { return true }
         }
-        if !ignoresForeground,
-           let readPostQueryFrontmost = frontmostAfterFocusQueryPID,
-           readPostQueryFrontmost() != targetPID {
-            return false
+
+        // Newly created helper windows are harmless unless they take focus.
+        guard !knownWindowIDs.isEmpty else { return true }
+        let changed = targetAppWindowIDs().contains { !knownWindowIDs.contains($0) }
+        guard changed else { return true }
+        let focused = targetAppFocusedWindowID()
+        if !ignoresForeground && frontmostAfterFocusQueryPID == nil {
+            guard frontmostPID() == targetPID else { return false }
         }
-        // Z-order cannot identify keyboard focus: a new transparent helper
-        // may sit above a real window. Only query Accessibility when this app
-        // is active and the cheap window-server list contains something new.
-        // An unavailable focus reading preserves the previous retry behavior.
-        guard ignoresForeground || initialFrontmostPID == targetPID,
-              !knownWindowIDs.isEmpty,
-              !targetAppWindowIDs().isSubset(of: knownWindowIDs) else { return true }
-        let focusedWindowID = targetAppFocusedWindowID()
-        // Accessibility can wait on the other process. Validate against the
-        // separately sampled foreground after that query when one is supplied.
-        if !ignoresForeground, frontmostAfterFocusQueryPID == nil, frontmostPID() != targetPID {
-            return false
-        }
-        guard let focusedWindowID else { return true }
-        return knownWindowIDs.contains(focusedWindowID)
+        return focused.map(knownWindowIDs.contains) ?? true
     }
 
     /// Async results belong only to the still-pending shortcut press. A key
@@ -2193,10 +2188,9 @@ enum SwitcherSupport {
                                         nativeShortcuts: [SwitcherNativeSymbolicHotKey: GlobalShortcut])
         -> Set<SwitcherNativeSymbolicHotKey> {
         guard takeOverSystemShortcuts else { return [] }
-        let ownedShortcuts = [appsShortcut, windowShortcut] + [allWindowsShortcut].compactMap { $0 }
-        return Set(nativeShortcuts.compactMap { id, nativeShortcut in
-            ownedShortcuts.contains { switcherShortcut($0, owns: nativeShortcut) } ? id : nil
-        })
+        let reserved = Set(secureInputHotKeyShortcuts(appsShortcut: appsShortcut, windowShortcut: windowShortcut,
+                                                       allWindowsShortcut: allWindowsShortcut))
+        return Set(nativeShortcuts.filter { reserved.contains($0.value) }.keys)
     }
 
     /// The raw ids the switcher wants switched off, resolved against the live
@@ -2220,17 +2214,17 @@ enum SwitcherSupport {
                                 windowShortcut: GlobalShortcut,
                                 allWindowsShortcut: GlobalShortcut? = nil,
                                 liveEntries: [LiveSystemShortcut]) -> Set<Int32> {
-        guard !secureInputEnabled, !exclusiveFullscreen else { return [] }
-        let nativeShortcuts = Dictionary(
-            liveEntries.compactMap { entry -> (SwitcherNativeSymbolicHotKey, GlobalShortcut)? in
-                SwitcherNativeSymbolicHotKey(rawValue: entry.id).map { ($0, entry.shortcut) }
-            },
-            uniquingKeysWith: { first, _ in first })
-        return Set(nativeHotkeysToSuppress(takeOverSystemShortcuts: takeOverSystemShortcuts,
-                                           appsShortcut: appsShortcut,
-                                           windowShortcut: windowShortcut,
-                                           allWindowsShortcut: allWindowsShortcut,
-                                           nativeShortcuts: nativeShortcuts).map(\.rawValue))
+        guard !secureInputEnabled else { return [] }
+        guard takeOverSystemShortcuts && !exclusiveFullscreen else { return [] }
+        var assignments: [SwitcherNativeSymbolicHotKey: GlobalShortcut] = [:]
+        for entry in liveEntries {
+            guard let key = SwitcherNativeSymbolicHotKey(rawValue: entry.id), assignments[key] == nil else { continue }
+            assignments[key] = entry.shortcut
+        }
+        let suppressed = nativeHotkeysToSuppress(takeOverSystemShortcuts: takeOverSystemShortcuts,
+                                                 appsShortcut: appsShortcut, windowShortcut: windowShortcut,
+                                                 allWindowsShortcut: allWindowsShortcut, nativeShortcuts: assignments)
+        return Set(suppressed.map(\.rawValue))
     }
 
     /// A frontmost game can cover the switcher with a window at or above its
@@ -2238,18 +2232,20 @@ enum SwitcherSupport {
     static func frontmostAppRaisesFullscreen(windows: [NotchAppFullscreen.WindowInfo]?,
                                              frontmostPID: pid_t?, ownPID: pid_t,
                                              displays: [CGRect]) -> Bool? {
-        guard let windows, let frontmostPID, !displays.isEmpty,
-              displays.allSatisfy({ frame in
-                  !frame.isInfinite && frame.origin.x.isFinite && frame.origin.y.isFinite
-                      && frame.size.width.isFinite && frame.size.height.isFinite
-                      && frame.size.width > 0 && frame.size.height > 0
-              }) else { return nil }
-        guard frontmostPID != ownPID else { return false }
-        return windows.contains { window in
-            window.ownerPID == frontmostPID && window.layer >= NSWindow.Level.statusBar.rawValue
-                && window.layer != NotchAppFullscreen.draggingLayer && window.alpha > 0
-                && displays.contains { NotchAppFullscreen.covers(window.bounds, $0) }
+        guard let windows, let owner = frontmostPID, !displays.isEmpty else { return nil }
+        // Validate the whole snapshot before accepting a match on any one screen.
+        for display in displays {
+            guard !display.isInfinite, display.origin.x.isFinite, display.origin.y.isFinite,
+                  display.size.width.isFinite, display.size.width > 0,
+                  display.size.height.isFinite, display.size.height > 0 else { return nil }
         }
+        guard owner != ownPID else { return false }
+        for window in windows where window.ownerPID == owner {
+            guard window.alpha > 0, window.layer >= NSWindow.Level.statusBar.rawValue,
+                  window.layer != NotchAppFullscreen.draggingLayer else { continue }
+            if displays.contains(where: { NotchAppFullscreen.covers(window.bounds, $0) }) { return true }
+        }
+        return false
     }
 
     static func secureInputHotKeysWanted(canStartSession: Bool, capturingShortcut: Bool,
@@ -2262,18 +2258,18 @@ enum SwitcherSupport {
     static func secureInputHotKeyShortcuts(appsShortcut: GlobalShortcut,
                                            windowShortcut: GlobalShortcut,
                                            allWindowsShortcut: GlobalShortcut? = nil) -> [GlobalShortcut] {
-        var shortcuts: [GlobalShortcut] = []
+        var added = Set<GlobalShortcut>()
+        var result: [GlobalShortcut] = []
+        func include(_ key: GlobalShortcut) {
+            if added.insert(key).inserted { result.append(key) }
+        }
         for shortcut in [appsShortcut, windowShortcut] + [allWindowsShortcut].compactMap({ $0 }) {
-            var variants = [shortcut]
+            include(shortcut)
             if shortcut.shiftIsNavigationModifier {
-                variants.append(GlobalShortcut(keyCode: shortcut.keyCode,
-                                               modifiers: shortcut.modifiers.union(.shift)))
-            }
-            for variant in variants where !shortcuts.contains(variant) {
-                shortcuts.append(variant)
+                include(GlobalShortcut(keyCode: shortcut.keyCode, modifiers: shortcut.modifiers.union(.shift)))
             }
         }
-        return shortcuts
+        return result
     }
 
     /// Session-only guards. Carbon consumes these without replaying a letter
@@ -2287,27 +2283,38 @@ enum SwitcherSupport {
             GlobalShortcut.layoutKeyLabel(for: $0, usesCommand: $1, usesShift: $2)
         }
     ) -> [GlobalShortcut] {
-        var shortcuts: [GlobalShortcut] = []
-        var actionKeysByLayout: [GlobalShortcutModifiers: [Int64]] = [:]
+        // Only Command and Shift change the layout lookup. Preserve mask
+        // order for registration and scan each distinct layout once.
+        var cache: [GlobalShortcutModifiers: [Int64]] = [:]
+        func positions(for layout: GlobalShortcutModifiers) -> [Int64] {
+            if let matches = cache[layout] { return matches }
+            let command = layout.contains(.command)
+            let shift = layout.contains(.shift)
+            var matches: [Int64] = []
+            for code in Int64(0)...127 {
+                if code == USKeyPosition.q || code == USKeyPosition.w {
+                    matches.append(code)
+                    continue
+                }
+                switch keyLabel(code, command, shift)?.lowercased() {
+                case "q", "w": matches.append(code)
+                default: break
+                }
+            }
+            cache[layout] = matches
+            return matches
+        }
+
+        var result: [GlobalShortcut] = []
         for mask in 1...GlobalShortcutModifiers.validMask.rawValue {
             let modifiers = GlobalShortcutModifiers(rawValue: mask)
             guard modifiers.intersection(shortcut.modifiers) == shortcut.modifiers else { continue }
-            // Control and Option do not select a different character table.
-            // Resolve each table once before this Carbon callback returns.
-            let layout = modifiers.intersection([.command, .shift])
-            if actionKeysByLayout[layout] == nil {
-                actionKeysByLayout[layout] = (Int64(0)...127).filter { keyCode in
-                    if keyCode == USKeyPosition.q || keyCode == USKeyPosition.w { return true }
-                    let label = keyLabel(keyCode, layout.contains(.command), layout.contains(.shift))?.lowercased()
-                    return label == "q" || label == "w"
-                }
-            }
-            for keyCode in actionKeysByLayout[layout] ?? [] {
-                let action = GlobalShortcut(keyCode: keyCode, modifiers: modifiers)
-                if !registered.contains(action) { shortcuts.append(action) }
+            for position in positions(for: modifiers.intersection([.shift, .command])) {
+                let key = GlobalShortcut(keyCode: position, modifiers: modifiers)
+                if !registered.contains(key) { result.append(key) }
             }
         }
-        return shortcuts
+        return result
     }
 
     /// All-or-nothing registration is shared by the triggers and the session
@@ -2327,18 +2334,6 @@ enum SwitcherSupport {
             registrations[id] = (ref, shortcut)
         }
         return registrations
-    }
-
-    /// Mirrors the event tap's `allowingExtraShift` match: Shift reverses a
-    /// shortcut that does not already require it, and WindowServer registers
-    /// the forward and reverse directions as separate symbolic hotkeys.
-    private static func switcherShortcut(_ shortcut: GlobalShortcut,
-                                         owns nativeShortcut: GlobalShortcut) -> Bool {
-        guard shortcut.keyCode == nativeShortcut.keyCode else { return false }
-        if shortcut.modifiers.contains(.shift) {
-            return shortcut.modifiers == nativeShortcut.modifiers
-        }
-        return nativeShortcut.modifiers.subtracting(.shift) == shortcut.modifiers
     }
 
     static func isCurrentActivationGeneration(_ scheduled: UInt64,
@@ -2374,37 +2369,13 @@ enum SwitcherSupport {
     static func closeState(afterRemoving closedItemID: String,
                            itemIDs: [String],
                            selectedIndex: Int) -> SwitcherCloseState {
-        guard let removedIndex = itemIDs.firstIndex(of: closedItemID) else {
-            return SwitcherCloseState(
-                remainingItemIDs: itemIDs,
-                selectedIndex: clampedSelection(selectedIndex, count: itemIDs.count),
-                didRemove: false,
-                shouldEndSession: itemIDs.isEmpty
-            )
-        }
-
-        let currentIndex = clampedSelection(selectedIndex, count: itemIDs.count)
-        let remaining = itemIDs.filter { $0 != closedItemID }
-        guard !remaining.isEmpty else {
-            return SwitcherCloseState(remainingItemIDs: [],
-                                      selectedIndex: 0,
-                                      didRemove: true,
-                                      shouldEndSession: true)
-        }
-
-        let nextIndex: Int
-        if removedIndex < currentIndex {
-            nextIndex = currentIndex - 1
-        } else if removedIndex == currentIndex {
-            nextIndex = min(currentIndex, remaining.count - 1)
-        } else {
-            nextIndex = currentIndex
-        }
-
-        return SwitcherCloseState(remainingItemIDs: remaining,
-                                  selectedIndex: clampedSelection(nextIndex, count: remaining.count),
-                                  didRemove: true,
-                                  shouldEndSession: false)
+        let selected = clampedSelection(selectedIndex, count: itemIDs.count)
+        let first = itemIDs.firstIndex(of: closedItemID)
+        let survivors = first == nil ? itemIDs : itemIDs.filter { $0 != closedItemID }
+        let shifted = (first ?? selected) < selected ? selected - 1 : selected
+        return SwitcherCloseState(remainingItemIDs: survivors,
+                                  selectedIndex: clampedSelection(shifted, count: survivors.count),
+                                  didRemove: first != nil, shouldEndSession: survivors.isEmpty)
     }
 
     /// Which entry a release should raise while windows are already closing:
@@ -2415,12 +2386,10 @@ enum SwitcherSupport {
                                selectedIndex: Int,
                                closingItemIDs: Set<String>) -> String? {
         guard itemIDs.indices.contains(selectedIndex) else { return nil }
-        let selected = itemIDs[selectedIndex]
-        guard closingItemIDs.contains(selected) else { return selected }
-        let remaining = itemIDs.filter { !closingItemIDs.contains($0) }
-        guard !remaining.isEmpty else { return nil }
-        let position = itemIDs[..<selectedIndex].filter { !closingItemIDs.contains($0) }.count
-        return remaining[clampedSelection(position, count: remaining.count)]
+        // Removing the closing entries slides the first live successor
+        // into the selected slot. Only fall back to a predecessor at the end.
+        return itemIDs[selectedIndex...].first { !closingItemIDs.contains($0) }
+            ?? itemIDs[..<selectedIndex].last { !closingItemIDs.contains($0) }
     }
 
     /// Whether a click ends the session. The panel floats above everything and
@@ -2471,32 +2440,24 @@ enum SwitcherSupport {
     /// their command shortcuts (measured: with Command held both translate
     /// that key to "w").
     static func letterAction(typedCharacter: String?, keyCode: Int64, pinSearchEnabled: Bool) -> SwitcherLetterAction? {
-        guard let letter = latinLetter(in: typedCharacter) else {
-            switch keyCode {
-            case USKeyPosition.w: return .closeWindow
-            case USKeyPosition.q: return .quitApp
-            case USKeyPosition.s where pinSearchEnabled: return .pinSearch
-            default: return nil
-            }
-        }
-        switch letter {
-        case "w": return .closeWindow
-        case "q": return .quitApp
-        case "s" where pinSearchEnabled: return .pinSearch
+        // A recognised Latin key follows the active layout. For non-Latin
+        // input use the physical shortcut, including the secondary S fallback.
+        let position: Int64
+        switch latinLetter(in: typedCharacter) {
+        case "q": position = USKeyPosition.q
+        case "w": position = USKeyPosition.w
+        case "s": position = USKeyPosition.s
+        case nil: position = keyCode
         default:
-            // ⌥ turns S into "ß", and adding Caps Lock on top turns it into
-            // "Í" instead — a real, differently-accented letter that folds to
-            // an unrelated "i" rather than failing to fold at all, so the S
-            // case above never sees it. Fall back to the key position only when
-            // the original typed character is non-ASCII, to avoid triggering on
-            // remapped Latin layouts where the US-S key types another ASCII letter.
-            if pinSearchEnabled,
-               keyCode == USKeyPosition.s,
-               let typed = typedCharacter,
-               !typed.unicodeScalars.allSatisfy({ $0.isASCII }) {
-                return .pinSearch
-            }
-            return nil
+            guard keyCode == USKeyPosition.s,
+                  typedCharacter?.unicodeScalars.contains(where: { !$0.isASCII }) == true else { return nil }
+            position = USKeyPosition.s
+        }
+        switch position {
+        case USKeyPosition.q: return .quitApp
+        case USKeyPosition.w: return .closeWindow
+        case USKeyPosition.s where pinSearchEnabled: return .pinSearch
+        default: return nil
         }
     }
 
@@ -2525,13 +2486,32 @@ enum SwitcherSupport {
         return letter
     }
 
-    static func filteredSearchIDs(records: [SwitcherSearchRecord], query: String) -> [String] {
-        let tokens = normalizedSearchTokens(query)
-        guard !tokens.isEmpty else { return records.map(\.id) }
-        return records.compactMap { record in
-            let haystack = normalizedSearchText([record.title, record.appName])
-            return tokens.allSatisfy { haystack.contains($0) } ? record.id : nil
+    static func refreshedTitles(_ items: [SwitcherItem], from updates: [SwitcherItem]) -> [SwitcherItem]? {
+        // Only the final report for an ID is authoritative, including when a
+        // different process has taken that number since this session opened.
+        var latest: [String: SwitcherItem] = [:]
+        for update in updates { latest[update.id] = update }
+        var revised = items
+        var changed = false
+        for (offset, original) in items.enumerated() {
+            guard let report = latest[original.id],
+                  report.pid == original.pid && report.windowOwnerPID == original.windowOwnerPID,
+                  report.title != original.title else { continue }
+            revised[offset].title = report.title
+            changed = true
         }
+        return changed ? revised : nil
+    }
+
+    static func filteredSearchIDs(records: [SwitcherSearchRecord], query: String) -> [String] {
+        let terms = normalizedSearchTokens(query)
+        guard !terms.isEmpty else { return records.map(\.id) }
+        var results: [String] = []
+        for record in records {
+            let text = normalizedSearchText([record.title, record.appName])
+            if terms.allSatisfy({ text.contains($0) }) { results.append(record.id) }
+        }
+        return results
     }
 
     static func searchSelectionIndex(itemIDs: [String],

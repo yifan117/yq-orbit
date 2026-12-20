@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Separate bounded group listing from child profile checks.
+// YQ modification 2026-12-20: Separate metadata validation from descriptor checks and prioritise direct profiles.
 
 import Darwin
 import Foundation
@@ -81,19 +83,32 @@ struct ClaudeAccountProfile: Equatable, Identifiable {
 
     private func openMetadataDirectory(home: URL) -> Int32? {
         if isDefault { return Self.openDirectory(home.resolvingSymlinksInPath().path) }
-        guard directory.hasPrefix("/"), directory.utf8.count <= 4_096, !directory.utf8.contains(0) else { return nil }
-        guard !directory.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+
+        // Reject traversal before URL processing can normalise it away.
+        let bytes = directory.utf8
+        guard directory.hasPrefix("/"), bytes.count <= 4_096, !bytes.contains(0),
+              directory.split(separator: "/").allSatisfy({ $0 != "." && $0 != ".." }) else { return nil }
         let folder = configurationURL(home: home)
         let parent = folder.deletingLastPathComponent()
-        // A saved selection can outlive its group. Recheck the parent on
-        // every use, including when the picker hasn't run since launch.
-        if parent.lastPathComponent.hasPrefix(".claude-"), parent.deletingLastPathComponent().path == home.path {
-            guard let group = Self.openGroup(parent.lastPathComponent, home: home, listing: false) else { return nil }
-            defer { close(group) }
-            return Self.openDirectory(folder.lastPathComponent, in: group)
+        let groupName = parent.lastPathComponent
+        let base: Int32
+        let name: String
+        if groupName.hasPrefix(".claude-"), parent.deletingLastPathComponent().path == home.path {
+            // Reopen the group under the trusted home even without picker discovery.
+            guard let group = Self.openGroup(groupName, home: home, listing: false) else { return nil }
+            base = group
+            name = folder.lastPathComponent
+        } else {
+            guard folder.path != "/" else { return nil }
+            base = AT_FDCWD
+            name = folder.path
         }
-        guard folder.path != "/", let fd = Self.openDirectory(folder.path) else { return nil }
-        guard folder.resolvingSymlinksInPath() != home.resolvingSymlinksInPath() else { close(fd); return nil }
+        defer { if base != AT_FDCWD { close(base) } }
+        guard let fd = Self.openDirectory(name, in: base) else { return nil }
+        if base == AT_FDCWD, folder.resolvingSymlinksInPath() == home.resolvingSymlinksInPath() {
+            close(fd)
+            return nil
+        }
         return fd
     }
 
@@ -146,29 +161,27 @@ struct ClaudeAccountProfile: Equatable, Identifiable {
         if let cached, cached.version == version { return cached }
         guard let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: limit + 1),
               data.count == info.st_size, data.count <= limit else { return rejected }
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return Reading(rejected: true, version: version)
+        return Self.metadata(data, version: version)
+    }
+
+    private static func metadata(_ data: Data, version: FileVersion) -> Reading {
+        let invalid = Reading(rejected: true, version: version)
+        guard let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return invalid }
+        var reading = Reading(version: version)
+        if let usage = fields["cachedUsageUtilization"] as? [String: Any],
+           let stamp = usage["fetchedAtMs"] as? NSNumber, CFGetTypeID(stamp) != CFBooleanGetTypeID(),
+           stamp.doubleValue.isFinite, stamp.doubleValue > 0 {
+            reading.usageFetched = Date(timeIntervalSince1970: stamp.doubleValue / 1000)
         }
-        let account = json["oauthAccount"] as? [String: Any]
-        // Only an absent or null account means signed out. An unknown
-        // account format cannot authorize another organization's history.
-        if let value = json["oauthAccount"], !(value is NSNull), account == nil {
-            return Reading(rejected: true, version: version)
-        }
-        let identity = account.map {
-            Identity(account: Self.text($0["accountUuid"]), email: Self.text($0["emailAddress"]),
-                     organization: Self.text($0["organizationUuid"]))
-        }
-        let plan = account.flatMap {
-            AgentPlans.claude(organizationType: $0["organizationType"] as? String,
-                             rateLimitTier: $0["organizationRateLimitTier"] as? String ?? $0["userRateLimitTier"] as? String)
-        }
-        let fetched = (json["cachedUsageUtilization"] as? [String: Any])?["fetchedAtMs"] as? NSNumber
-        let date = fetched.flatMap { value -> Date? in
-            guard CFGetTypeID(value) != CFBooleanGetTypeID(), value.doubleValue.isFinite, value.doubleValue > 0 else { return nil }
-            return Date(timeIntervalSince1970: value.doubleValue / 1_000)
-        }
-        return Reading(identity: identity, plan: plan, usageFetched: date, version: version)
+        // Missing and null mean signed out. An unrecognised account must
+        // invalidate the entire reading, including any usage timestamp.
+        guard let value = fields["oauthAccount"], !(value is NSNull) else { return reading }
+        guard let account = value as? [String: Any] else { return invalid }
+        let tier = account["organizationRateLimitTier"] as? String ?? account["userRateLimitTier"] as? String
+        reading.plan = AgentPlans.claude(organizationType: account["organizationType"] as? String, rateLimitTier: tier)
+        reading.identity = Identity(account: text(account["accountUuid"]), email: text(account["emailAddress"]),
+                                    organization: text(account["organizationUuid"]))
+        return reading
     }
 
     func name(defaultName: String) -> String {
@@ -179,18 +192,26 @@ struct ClaudeAccountProfile: Equatable, Identifiable {
 
     /// Common profile locations only; arbitrary folders are chosen explicitly.
     static func discover(home: URL) -> [Self] {
-        let limit = 32
+        let capacity = 32
         let names = (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []
-        let direct = (names.filter { $0 == ".claude" || $0.hasPrefix(".claude-") } + [".config/claude"])
-            .sorted().prefix(limit).map { home.appending(path: $0, directoryHint: .isDirectory) }
-        // Reserve the existing choices before filling spare slots with logins
-        // from one level below a group. Only available accounts count.
-        var found = direct.map { Self(directory: $0.path) }.filter { $0.isAvailable(home: home) }
-        for group in direct where group.lastPathComponent.hasPrefix(".claude-") {
-            guard found.count < limit else { break }
-            found += grouped(in: group, home: home, limit: limit - found.count)
+        var candidates = names.filter { $0 == ".claude" || $0.hasPrefix(".claude-") }
+        candidates.append(".config/claude")
+        var groups: [URL] = []
+        var result: [Self] = []
+        for name in candidates.sorted().prefix(capacity) {
+            let url = home.appending(path: name, directoryHint: .isDirectory)
+            let profile = Self(directory: url.path)
+            if profile.isAvailable(home: home) { result.append(profile) }
+            if name.hasPrefix(".claude-") { groups.append(url) }
         }
-        return found.sorted { $0.directory < $1.directory }
+        // Direct choices reserve slots before any one group can fill the list.
+        for group in groups {
+            let available = capacity - result.count
+            guard available > 0 else { break }
+            result.append(contentsOf: grouped(in: group, home: home, limit: available))
+        }
+        result.sort { $0.directory < $1.directory }
+        return result
     }
 
     private static func grouped(in folder: URL, home: URL, limit: Int) -> [Self] {
@@ -201,34 +222,39 @@ struct ClaudeAccountProfile: Equatable, Identifiable {
         guard fstatat(fd, ".claude.json", &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT,
               let stream = fdopendir(fd) else { close(fd); return [] }
         defer { closedir(stream) }
-        // Bound enumeration and child lookups. A partial listing would make
-        // the set of accounts depend on filesystem order, so skip that group.
-        var remainingEntries = 128
-        var names: [String] = []
-        while true {
-            errno = 0
-            guard let entry = readdir(stream) else {
-                guard errno == 0 else { return [] }
-                break
-            }
-            let length = Int(entry.pointee.d_namlen)
-            let name = withUnsafeBytes(of: &entry.pointee.d_name) { String(bytes: $0.prefix(length), encoding: .utf8) }
-            if name == "." || name == ".." { continue }
-            guard remainingEntries > 0 else { return [] }
-            remainingEntries -= 1
-            let type = Int32(entry.pointee.d_type)
-            guard type == DT_DIR || type == DT_UNKNOWN else { continue }
-            if let name, !name.hasPrefix(".") { names.append(name) }
-        }
-        var found: [Self] = []
+        guard let names = groupCandidates(stream) else { return [] }
+        var profiles: [Self] = []
         for name in names.sorted() {
-            guard let child = openDirectory(name, in: dirfd(stream)) else { continue }
-            defer { close(child) }
-            guard hasProfile(in: child) else { continue }
-            found.append(Self(directory: folder.appending(path: name, directoryHint: .isDirectory).path))
-            if found.count == limit { break }
+            guard let fd = openDirectory(name, in: dirfd(stream)) else { continue }
+            defer { close(fd) }
+            if hasProfile(in: fd) {
+                let url = folder.appending(path: name, directoryHint: .isDirectory)
+                profiles.append(Self(directory: url.path))
+                if profiles.count == limit { break }
+            }
         }
-        return found
+        return profiles
+    }
+
+    // Include hidden and non-directory entries in the work limit. Never return a partial listing.
+    private static func groupCandidates(_ stream: UnsafeMutablePointer<DIR>) -> [String]? {
+        var names: [String] = []
+        var visited = 0
+        repeat {
+            errno = 0
+            guard let pointer = readdir(stream) else { return errno == 0 ? names : nil }
+            var entry = pointer.pointee
+            let size = Int(entry.d_namlen)
+            let name = withUnsafeBytes(of: &entry.d_name) { String(bytes: $0.prefix(size), encoding: .utf8) }
+            if name == "." || name == ".." { continue }
+            visited += 1
+            guard visited <= 128 else { return nil }
+            guard let name, !name.hasPrefix(".") else { continue }
+            switch Int32(entry.d_type) {
+            case DT_UNKNOWN, DT_DIR: names.append(name)
+            default: continue
+            }
+        } while true
     }
 
     private static func text(_ value: Any?) -> String? {

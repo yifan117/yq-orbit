@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import SwiftUI
@@ -36,28 +37,28 @@ struct CommandBarSettings: View {
     /// becomes the grid's key only through the offer; any other key, or one
     /// whose take-over is already agreed, arms at once.
     private var emojiShortcutBinding: Binding<Bool> {
-        Binding(get: { emojiShortcutEnabled },
-                set: { wanted in
-                    // The person moving the toggle is the answer the switched-off
-                    // reason was waiting for. The sync below can state it again
-                    // if the key still may not arm, and a sync that only observes
-                    // the written-off toggle no longer erases it.
-                    CommandBarService.shared.acknowledgeEmojiShortcutSwitchOff()
-                    guard wanted else {
-                        emojiShortcutEnabled = false
-                        return
-                    }
-                    let shortcut = GlobalShortcut.saved(for: DefaultsKey.commandBarEmojiShortcut,
-                                                        fallback: .commandBarEmojiDefault)
-                    if SystemShortcutTakeoverSupport.emojiShortcutMayArm(
-                        conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(
-                            shortcut, for: .commandBarEmoji),
-                        takenOver: SystemShortcutTakeover.isTakenOver(DefaultsKey.commandBarEmojiShortcut, for: shortcut)) {
-                        emojiShortcutEnabled = true
-                    } else {
-                        pendingEmojiTakeOver = shortcut
-                    }
-                })
+        Binding(get: { emojiShortcutEnabled }, set: setEmojiShortcutEnabled)
+    }
+
+    private func setEmojiShortcutEnabled(_ enabled: Bool) {
+        // Acknowledge the last failure before a preference change can trigger
+        // registration and report a new one.
+        CommandBarService.shared.acknowledgeEmojiShortcutSwitchOff()
+        guard enabled else {
+            emojiShortcutEnabled = false
+            return
+        }
+
+        let key = DefaultsKey.commandBarEmojiShortcut
+        let shortcut = GlobalShortcut.saved(for: key, fallback: .commandBarEmojiDefault)
+        let conflict = SystemShortcutTakeover.conflictsWithMacOS(shortcut, for: .commandBarEmoji)
+        let approved = SystemShortcutTakeover.isTakenOver(key, for: shortcut)
+        guard SystemShortcutTakeoverSupport.emojiShortcutMayArm(
+            conflictsWithMacOS: conflict, takenOver: approved) else {
+            pendingEmojiTakeOver = shortcut
+            return
+        }
+        emojiShortcutEnabled = true
     }
 
     private var text: CommandBarFeatureStrings { FeatureStrings.commandBar(l10n.language) }
@@ -484,9 +485,17 @@ struct CommandBarSettings: View {
     private var links: [CommandBarLink] { CommandBarLinks.decode(linksData) }
 
     private var boundRows: [NamedRow] {
-        CommandBarRowShortcuts.decode(rowShortcutsRaw)
-            .map { NamedRow(key: $0.key, title: title(forKey: $0.key), alias: $0.value.displayString) }
-            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        rows(CommandBarRowShortcuts.decode(rowShortcutsRaw), sortedBy: \.title) { $0.displayString }
+    }
+
+    private func rows<Value>(_ values: [String: Value], sortedBy field: KeyPath<NamedRow, String>,
+                             label: (Value) -> String) -> [NamedRow] {
+        let resolved = values.map { key, value in
+            NamedRow(key: key, title: title(forKey: key), alias: label(value))
+        }
+        return resolved.sorted {
+            $0[keyPath: field].localizedStandardCompare($1[keyPath: field]) == .orderedAscending
+        }
     }
 
     private func removeRowShortcut(_ key: String) {
@@ -527,9 +536,7 @@ struct CommandBarSettings: View {
     }
 
     private var named: [NamedRow] {
-        CommandBarPreferences.decodeAliases(aliasesRaw)
-            .map { NamedRow(key: $0.key, title: title(forKey: $0.key), alias: $0.value) }
-            .sorted { $0.alias.localizedStandardCompare($1.alias) == .orderedAscending }
+        rows(CommandBarPreferences.decodeAliases(aliasesRaw), sortedBy: \.alias) { $0 }
     }
 
     private var pinned: [NamedRow] {

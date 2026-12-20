@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Isolate Finder palette lookup, action selection and insertion confirmation.
 
 import AppKit
 import ApplicationServices
@@ -10,22 +11,21 @@ enum FinderNewFileToolbarRecovery {
     /// the steps shown in settings.
     static func restore(completion: @escaping (Bool) -> Void) {
         let workspace = NSWorkspace.shared
-        guard let url = workspace.urlForApplication(withBundleIdentifier: "com.apple.finder") else {
-            DispatchQueue.main.async { completion(false) }
-            return
-        }
-        let title = FeatureStrings.finderNewFile(L10n.shared.language).title
-        workspace.openApplication(at: url, configuration: .init()) { finder, _ in
-            guard let finder, AXIsProcessTrusted() else {
-                DispatchQueue.main.async {
-                    workspace.open(FileManager.default.homeDirectoryForCurrentUser)
-                    completion(false)
-                }
-                return
+        func finish(_ restored: Bool, showFolder: Bool = false) {
+            DispatchQueue.main.async {
+                if showFolder { workspace.open(FileManager.default.homeDirectoryForCurrentUser) }
+                completion(restored)
             }
+        }
+
+        guard let finderURL = workspace.urlForApplication(withBundleIdentifier: "com.apple.finder")
+        else { return finish(false) }
+        let title = FeatureStrings.finderNewFile(L10n.shared.language).title
+        workspace.openApplication(at: finderURL, configuration: .init()) { finder, _ in
+            guard let finder, AXIsProcessTrusted() else { return finish(false, showFolder: true) }
             DispatchQueue.global(qos: .userInitiated).async {
-                let restored = FinderNewFileService.extensionEnabled && restore(in: finder, title: title)
-                DispatchQueue.main.async { completion(restored) }
+                guard FinderNewFileService.extensionEnabled else { return finish(false) }
+                finish(restore(in: finder, title: title))
             }
         }
     }
@@ -41,48 +41,73 @@ enum FinderNewFileToolbarRecovery {
         guard let window = waitFor({ focusedWindow(of: app) }), sheet(in: window) == nil else { return false }
         let kit = Bundle(for: NSToolbar.self)
         let customize = kit.localizedString(forKey: "Customize Toolbar\\U2026", value: "Customize Toolbar…", table: "Toolbar")
-        let commands = CommandBarMenus.items(for: finder.processIdentifier).filter { $0.title == customize }
-        guard commands.count == 1, finder.isActive, CommandBarMenus.press(commands[0]) else { return false }
-        guard let palette = waitFor({ focusedWindow(of: app).flatMap { sheet(in: $0) } }), finder.isActive else { return false }
-        let contents = descendants(of: palette)
+        guard let command = uniqueMatch(in: CommandBarMenus.items(for: finder.processIdentifier),
+                                        where: { $0.title == customize }),
+              finder.isActive, CommandBarMenus.press(command) else { return false }
+        guard let sheet = waitFor({ focusedWindow(of: app).flatMap { sheet(in: $0) } }),
+              finder.isActive else { return false }
+
         let format = kit.localizedString(forKey: "%@ toolbar item", value: "%@ toolbar item", table: "Accessibility")
-        let description = String(format: format, title)
-        func paletteItem(in contents: [AXUIElement]) -> AXUIElement? {
-            let matches = contents.filter { element in
-                guard value(element, kAXRoleAttribute) as? String == kAXImageRole else { return false }
-                return value(element, kAXDescriptionAttribute) as? String == description
-                    || value(element, kAXTitleAttribute) as? String == description
-            }
-            // Two installations can contribute identically named palette items.
-            return matches.count == 1 ? matches.first : nil
-        }
-        guard let item = paletteItem(in: contents) else { return false }
-        if value(item, kAXEnabledAttribute) as? Bool != false {
+        let label = String(format: format, title)
+        let elements = descendants(of: sheet)
+        guard let item = paletteItem(label, in: elements) else { return false }
+        if !isInstalled(item) {
             let insert = kit.localizedString(forKey: "Insert at beginning of toolbar", value: nil, table: "Accessibility")
-            var actions: CFArray?
-            guard AXUIElementCopyActionNames(item, &actions) == .success,
-                  let action = (actions as? [String])?.first(where: { name in
-                      if name == insert { return true }
-                      var description: CFString?
-                      return AXUIElementCopyActionDescription(item, name as CFString, &description) == .success
-                          && description as String? == insert
-                  }), finder.isActive, AXUIElementPerformAction(item, action as CFString) == .success else { return false }
-            // AppKit disables palette items present in the toolbar and can
-            // replace the original accessibility element when inserting one.
-            guard waitFor({
-                if value(item, kAXEnabledAttribute) as? Bool == false { return item }
-                guard let current = paletteItem(in: descendants(of: palette)),
-                      value(current, kAXEnabledAttribute) as? Bool == false else { return nil }
-                return current
-            }) != nil else { return false }
+            guard let action = action(named: insert, on: item), finder.isActive,
+                  AXUIElementPerformAction(item, action as CFString) == .success else { return false }
+            // AppKit may disable the old object or replace it with a disabled copy.
+            let installed = waitFor {
+                if isInstalled(item) { return item }
+                guard let newItem = paletteItem(label, in: descendants(of: sheet)), isInstalled(newItem) else {
+                    return nil
+                }
+                return newItem
+            }
+            guard installed != nil else { return false }
         }
+
         let done = kit.localizedString(forKey: "Done", value: nil, table: "Toolbar")
-        if let button = contents.first(where: {
-            value($0, kAXRoleAttribute) as? String == kAXButtonRole && value($0, kAXTitleAttribute) as? String == done
-        }), finder.isActive {
-            AXUIElementPerformAction(button, kAXPressAction as CFString)
+        let button = elements.first { element in
+            value(element, kAXRoleAttribute) as? String == kAXButtonRole &&
+                value(element, kAXTitleAttribute) as? String == done
         }
+        if let button, finder.isActive { AXUIElementPerformAction(button, kAXPressAction as CFString) }
         return true
+    }
+
+    static func uniqueMatch<Element>(in entries: [Element], where matches: (Element) -> Bool) -> Element? {
+        var result: Element?
+        for entry in entries where matches(entry) {
+            guard result == nil else { return nil }
+            result = entry
+        }
+        return result
+    }
+
+    private static func paletteItem(_ label: String, in elements: [AXUIElement]) -> AXUIElement? {
+        uniqueMatch(in: elements) { element in
+            guard value(element, kAXRoleAttribute) as? String == kAXImageRole else { return false }
+            return [kAXDescriptionAttribute, kAXTitleAttribute].contains { key in
+                value(element, key) as? String == label
+            }
+        }
+    }
+
+    private static func isInstalled(_ item: AXUIElement) -> Bool {
+        value(item, kAXEnabledAttribute) as? Bool == false
+    }
+
+    private static func action(named label: String, on item: AXUIElement) -> String? {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(item, &names) == .success,
+              let actions = names as? [String] else { return nil }
+        for name in actions {
+            if name == label { return name }
+            var description: CFString?
+            if AXUIElementCopyActionDescription(item, name as CFString, &description) == .success,
+               description as String? == label { return name }
+        }
+        return nil
     }
 
     private static func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
@@ -107,14 +132,25 @@ enum FinderNewFileToolbarRecovery {
     }
 
     private static func descendants(of sheet: AXUIElement) -> [AXUIElement] {
-        var elements = children(of: sheet)
-        var index = 0
-        while index < elements.count {
-            guard elements.count < 256 else { return [] }
-            elements += children(of: elements[index])
-            index += 1
+        boundedDescendants(of: sheet, children: children)
+    }
+
+    // Keep Finder's order within each level. A partial traversal cannot
+    // establish uniqueness, so reject the entire palette at the limit.
+    static func boundedDescendants<Node>(of root: Node, children: (Node) -> [Node]) -> [Node] {
+        var level = [root]
+        var visited = [Node]()
+        while !level.isEmpty {
+            var next = [Node]()
+            for parent in level {
+                let batch = children(parent)
+                guard batch.count < 256 - visited.count - next.count else { return [] }
+                next.append(contentsOf: batch)
+            }
+            visited.append(contentsOf: next)
+            level = next
         }
-        return elements
+        return visited
     }
 
     /// Window activation and the customization sheet finish asynchronously in Finder.

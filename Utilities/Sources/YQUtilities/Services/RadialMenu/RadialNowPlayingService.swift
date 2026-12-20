@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 
 import AppKit
 import Foundation
@@ -24,22 +25,24 @@ final class RadialNowPlayingService {
 
     func refresh(update: @escaping (RadialNowPlayingState) -> Void) {
         generation += 1
-        let requestedGeneration = generation
+        let token = generation
         state = .loading
         update(.loading)
-        bridge.fetch { [weak self] snapshot in
+        bridge.fetch { [weak self] result in
             DispatchQueue.main.async {
-                guard let self, self.generation == requestedGeneration else { return }
-                let nextState = snapshot.map(RadialNowPlayingState.playing) ?? .nothingPlaying
-                self.state = nextState
-                update(nextState)
-                guard let anchor = self.pendingPresentationAnchor else { return }
-                self.pendingPresentationAnchor = nil
-                if case let .playing(snapshot) = nextState {
-                    self.showCard(snapshot: snapshot, at: anchor)
-                }
+                self?.complete(result, generation: token, update: update)
             }
         }
+    }
+
+    private func complete(_ result: RadialNowPlayingSnapshot?, generation token: Int,
+                          update: (RadialNowPlayingState) -> Void) {
+        guard generation == token else { return }
+        state = result.map(RadialNowPlayingState.playing) ?? .nothingPlaying
+        update(state)
+        let anchor = pendingPresentationAnchor
+        pendingPresentationAnchor = nil
+        if let anchor, let result { showCard(snapshot: result, at: anchor) }
     }
 
     func presentDetails(at anchor: CGPoint) {
@@ -112,21 +115,18 @@ final class RadialNowPlayingService {
     private func installMonitors(for panel: NSPanel) {
         removeMonitors()
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        if let monitor = NSEvent.addLocalMonitorForEvents(matching: clicks, handler: { [weak self, weak panel] event in
-            guard let self, let panel else { return event }
-            if event.window !== panel { self.dismissDetails() }
+        let dismiss: () -> Void = { [weak self] in self?.dismissDetails() }
+        let local = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak panel] event in
+            if let panel, panel !== event.window { dismiss() }
             return event
-        }) { eventMonitors.append(monitor) }
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] _ in
-            DispatchQueue.main.async { self?.dismissDetails() }
-        }) { eventMonitors.append(monitor) }
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.dismissDetails()
         }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: clicks) { _ in
+            DispatchQueue.main.async { dismiss() }
+        }
+        eventMonitors = [local, global].compactMap { $0 }
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { _ in dismiss() }
     }
 
     private func removeMonitors() {
@@ -236,8 +236,8 @@ private struct RadialNowPlayingCard: View {
 enum RadialNowPlayingApplication {
     /// Keyed by player process, so a long session meets a new key with every
     /// player relaunch. Cleared when it grows, as the music page's own list is.
-    private static var icons: [String: NSImage] = [:]
-    private static var missingIcons = Set<String>()
+    // A cached miss is distinct from a player we have never looked up.
+    private static var icons: [String: NSImage?] = [:]
     private static let cacheLimit = 16
 
     static func runningApplication(for snapshot: RadialNowPlayingSnapshot) -> NSRunningApplication? {
@@ -247,16 +247,22 @@ enum RadialNowPlayingApplication {
     /// The app a player reading belongs to, a WebKit app rather than the
     /// helper it plays through. See `RadialNowPlayingSupport.playerPID`.
     static func playerApplication(bundleIdentifier: String?, pid: Int32?) -> NSRunningApplication? {
-        let bundleMatch = bundleIdentifier.flatMap {
-            NSRunningApplication.runningApplications(withBundleIdentifier: $0).first(where: { !$0.isTerminated })
+        func liveMatch(_ identifier: String) -> NSRunningApplication? {
+            NSRunningApplication.runningApplications(withBundleIdentifier: identifier).first { !$0.isTerminated }
         }
-        let player = RadialNowPlayingSupport.playerPID(
-            bundleMatch: bundleMatch?.processIdentifier,
-            readingPID: pid.map { pid_t($0) },
+
+        let match = bundleIdentifier.flatMap(liveMatch)
+        guard let selected = RadialNowPlayingSupport.playerPID(
+            bundleMatch: match?.processIdentifier,
+            readingPID: pid,
             isRegularApp: { NSRunningApplication(processIdentifier: $0)?.activationPolicy == .regular },
-            regularOwner: { ResponsibleProcess.regularAppOwner(of: $0)?.processIdentifier })
-        if let player, player == bundleMatch?.processIdentifier { return bundleMatch }
-        return player.flatMap(NSRunningApplication.init(processIdentifier:))
+            regularOwner: { ResponsibleProcess.regularAppOwner(of: $0)?.processIdentifier }
+        ) else { return nil }
+
+        // Keep the matched instance only if the resolver selected it. A
+        // shared helper can lead to a different process via the reading.
+        if let match, match.processIdentifier == selected { return match }
+        return NSRunningApplication(processIdentifier: selected)
     }
 
     static func name(for snapshot: RadialNowPlayingSnapshot) -> String? {
@@ -269,58 +275,46 @@ enum RadialNowPlayingApplication {
         // A WebKit helper's identifier is shared by every WebKit app, so its
         // pid is part of the key.
         let key = (snapshot.appBundleIdentifier ?? "") + "|" + (snapshot.appPID.map(String.init) ?? "")
-        if let icon = icons[key] { return icon }
-        if missingIcons.contains(key) { return nil }
-        let icon: NSImage?
-        if let runningIcon = runningApplication(for: snapshot)?.icon {
-            icon = runningIcon
-        } else if let identifier = snapshot.appBundleIdentifier,
-                  let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) {
-            icon = NSWorkspace.shared.icon(forFile: url.path)
-        } else {
-            icon = nil
+        if let cached = icons[key] { return cached }
+        let workspace = NSWorkspace.shared
+        let resolved = runningApplication(for: snapshot)?.icon ?? snapshot.appBundleIdentifier.flatMap { id in
+            workspace.urlForApplication(withBundleIdentifier: id).map { workspace.icon(forFile: $0.path) }
         }
-        if icons.count + missingIcons.count >= cacheLimit {
-            icons.removeAll()
-            missingIcons.removeAll()
-        }
-        if let icon {
-            icons[key] = icon
-        } else {
-            missingIcons.insert(key)
-        }
-        return icon
+        if icons.count >= cacheLimit { icons.removeAll(keepingCapacity: true) }
+        icons.updateValue(resolved, forKey: key)
+        return resolved
     }
 
     /// The island and the radial card are non-activating panels, so YQUtilities
     /// rarely holds activation when one is clicked. Since macOS 14 a bare
     /// request from an inactive app is refused, and the player stayed behind.
     static func open(_ snapshot: RadialNowPlayingSnapshot) {
-        if let application = runningApplication(for: snapshot) {
-            // A helper takes no activation; the handoff would leave YQUtilities in front.
-            guard application.activationPolicy == .regular else { return }
-            // Read before the unhide below: a hidden player's windows come back with it.
-            let showsNoWindow = !application.isHidden && !hasWindowOnScreen(pid: application.processIdentifier)
-            if application.isHidden { application.unhide() }
-            ActivationHandoff.yield(to: application)
-            if !application.activate(from: NSRunningApplication.current, options: [.activateAllWindows]) {
-                application.activate(options: [.activateAllWindows])
-            }
-            // Like a Dock click, a player that keeps playing with its window
-            // closed shows one again, the way the App Switcher reopens a
-            // windowless app. Activation alone would leave nothing to see.
-            if showsNoWindow, let url = application.bundleURL {
-                let configuration = NSWorkspace.OpenConfiguration()
-                configuration.activates = false
-                configuration.addsToRecentItems = false
-                configuration.promptsUserIfNeeded = false
-                NSWorkspace.shared.openApplication(at: url, configuration: configuration)
-            }
+        guard let player = runningApplication(for: snapshot) else {
+            guard let bundle = snapshot.appBundleIdentifier,
+                  let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { return }
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
             return
         }
-        guard let identifier = snapshot.appBundleIdentifier,
-              let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else { return }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        // Helpers cannot accept a handoff. Do not launch their bundle as a fallback.
+        guard player.activationPolicy == .regular else { return }
+
+        // Unhiding restores the player's windows. Only a visible, windowless
+        // player needs a second, non-activating request after the handoff.
+        let needsWindow = !player.isHidden && !hasWindowOnScreen(pid: player.processIdentifier)
+        // Visibility can change while the window list is read.
+        if player.isHidden { player.unhide() }
+        ActivationHandoff.yield(to: player)
+        let options: NSApplication.ActivationOptions = [.activateAllWindows]
+        if !player.activate(from: NSRunningApplication.current, options: options) {
+            player.activate(options: options)
+        }
+
+        guard needsWindow, let url = player.bundleURL else { return }
+        let reopen = NSWorkspace.OpenConfiguration()
+        reopen.activates = false
+        reopen.addsToRecentItems = false
+        reopen.promptsUserIfNeeded = false
+        NSWorkspace.shared.openApplication(at: url, configuration: reopen)
     }
 
     /// Whether the player has a window on the current Space. One on another

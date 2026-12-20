@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -122,17 +123,15 @@ struct DiskExclusionsList: View {
             includingResourceValuesForKeys: Array(keys),
             options: [.skipHiddenVolumes]) else { return [] }
         let currentExcluded = Set(protection.excludedVolumes.map { $0.lowercased() })
-        var results: [String] = []
-        for url in urls {
-            guard let values = try? url.resourceValues(forKeys: keys) else { continue }
-            let isOfferable = QuickTogglesSupport.shouldOfferEject(
-                isInternal: values.volumeIsInternal ?? false,
-                isRemovable: values.volumeIsRemovable ?? false,
-                isEjectable: values.volumeIsEjectable ?? false,
-                isLocal: values.volumeIsLocal ?? false,
-                isRootFileSystem: values.volumeIsRootFileSystem ?? (url.path == "/")
-            )
-            guard isOfferable else { continue }
+        let names = urls.compactMap { url -> String? in
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  QuickTogglesSupport.shouldOfferEject(
+                      isInternal: values.volumeIsInternal ?? false,
+                      isRemovable: values.volumeIsRemovable ?? false,
+                      isEjectable: values.volumeIsEjectable ?? false,
+                      isLocal: values.volumeIsLocal ?? false,
+                      isRootFileSystem: values.volumeIsRootFileSystem ?? (url.path == "/")
+                  ) else { return nil }
             let name = values.volumeLocalizedName ?? values.volumeName ?? url.lastPathComponent
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             // The same exclusion test the eject paths use: an entry the user
@@ -143,11 +142,9 @@ struct DiskExclusionsList: View {
                 volumeUUID: values.volumeUUIDString,
                 mountPath: url.path,
                 excludedVolumes: currentExcluded)
-            if !trimmed.isEmpty, !alreadyExcluded, !results.contains(trimmed) {
-                results.append(trimmed)
-            }
+            return trimmed.isEmpty || alreadyExcluded ? nil : trimmed
         }
-        return results.sorted()
+        return Set(names).sorted()
     }
 
     private func addCustom() {

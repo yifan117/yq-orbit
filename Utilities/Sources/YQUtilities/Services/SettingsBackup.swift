@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate export protection checks and group local settings reconciliation.
 
 import AppKit
 import Darwin
@@ -40,21 +41,19 @@ enum SettingsBackup {
             let target = url.resolvingSymlinksInPath()
             // attributesOfItem sees a dangling link, too. Never replace the link
             // itself, a read-only Nix target, or a non-regular destination.
-            let exists: Bool
-            do {
-                _ = try manager.attributesOfItem(atPath: url.path)
-                exists = true
-            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                exists = false
+            func destination() throws -> (replace: Bool, mode: mode_t)? {
+                do {
+                    _ = try manager.attributesOfItem(atPath: url.path)
+                } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                    return (false, 0o600)
+                }
+                let fields = try manager.attributesOfItem(atPath: target.path)
+                guard fields[.type] as? FileAttributeType == .typeRegular,
+                      let mode = fields[.posixPermissions] as? NSNumber,
+                      manager.isWritableFile(atPath: target.path) else { return nil }
+                return (true, mode.uint16Value & 0o600)
             }
-            var allowedMode: mode_t = 0o600
-            if exists {
-                let attributes = try manager.attributesOfItem(atPath: target.path)
-                guard attributes[.type] as? FileAttributeType == .typeRegular,
-                      let permissions = attributes[.posixPermissions] as? NSNumber,
-                      manager.isWritableFile(atPath: target.path) else { return false }
-                allowedMode &= permissions.uint16Value
-            }
+            guard let plan = try destination() else { return false }
             let directory = target.deletingLastPathComponent()
             try manager.createDirectory(at: directory,
                                         withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -63,24 +62,28 @@ enum SettingsBackup {
                                                    appropriateFor: directory, create: true)
             defer { try? manager.removeItem(at: stagingDirectory) }
             let staged = stagingDirectory.appendingPathComponent("settings.plist")
-            let descriptor = open(staged.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, allowedMode)
+            let descriptor = open(staged.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, plan.mode)
             guard descriptor >= 0 else { return false }
             let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             // Check the effective protection before writing any preferences.
-            guard let security = filesec_init() else { return false }
-            defer { filesec_free(security) }
-            var info = stat()
-            var volume = statfs()
-            var hasACL: Int32 = 0
-            guard fstatx_np(descriptor, &info, security) == 0,
-                  info.st_uid == geteuid(), info.st_mode & 0o7777 & ~allowedMode == 0,
-                  !requiresOwnerRead || info.st_mode & 0o400 != 0,
-                  filesec_query_property(security, FILESEC_ACL, &hasACL) == 0, hasACL == 0,
-                  fstatfs(descriptor, &volume) == 0,
-                  volume.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) == 0 else { return false }
+            func isPrivate(_ fd: Int32) -> Bool {
+                guard let security = filesec_init() else { return false }
+                defer { filesec_free(security) }
+                var attributes = stat()
+                guard fstatx_np(fd, &attributes, security) == 0, attributes.st_uid == geteuid() else { return false }
+                let effective = attributes.st_mode & 0o7777
+                guard effective & plan.mode == effective,
+                      !requiresOwnerRead || effective & 0o400 != 0 else { return false }
+
+                var acl: Int32 = 0
+                var volume = statfs()
+                return filesec_query_property(security, FILESEC_ACL, &acl) == 0 && acl == 0
+                    && fstatfs(fd, &volume) == 0 && volume.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) == 0
+            }
+            guard isPrivate(descriptor) else { return false }
             try file.write(contentsOf: data)
             try file.close()
-            try MediaSupport.installStagedOutput(staged, at: target, replacingExisting: exists)
+            try MediaSupport.installStagedOutput(staged, at: target, replacingExisting: plan.replace)
             return true
         } catch {
             return false
@@ -112,17 +115,18 @@ enum SettingsBackup {
             return try? Data(contentsOf: target)
         }
         var coordinatedData: Data?
-        let coordinator = NSFileCoordinator()
         var error: NSError?
-        coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &error) { readURL in
-            coordinatedData = read(readURL)
+        NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &error) {
+            coordinatedData = read($0)
         }
-        guard let data = coordinatedData ?? read(url),
-              let payload = try? PropertyListSerialization.propertyList(from: data,
-                                                                        options: [],
-                                                                        format: nil) as? [String: Any]
-        else { return nil }
-        return SettingsBackupSupport.sanitizedSettings(from: payload)
+        guard let bytes = coordinatedData ?? read(url) else { return nil }
+        do {
+            let root = try PropertyListSerialization.propertyList(from: bytes, options: [], format: nil)
+            guard let settings = root as? [String: Any] else { return nil }
+            return SettingsBackupSupport.sanitizedSettings(from: settings)
+        } catch {
+            return nil
+        }
     }
 
     /// Applies the file's values and relaunches.
@@ -148,11 +152,12 @@ enum SettingsBackup {
         // a backup would delete those entries outright -- including on the Mac
         // the file was written on, where nothing about them was ever wrong.
         // The thumbnail pause lists take such paths too (issue #3033).
-        let carried = (MouseExceptionScope.allCases.map(\.defaultsKey)
-                       + SettingsBackupSupport.thumbnailPauseListKeys)
-            .reduce(into: [String: [String]]()) { out, key in
-                out[key] = SettingsBackupSupport.pathIdentities(in: defaults.stringArray(forKey: key) ?? [])
-            }
+        var carried = [String: [String]]()
+        let lists = MouseExceptionScope.allCases.map(\.defaultsKey) + SettingsBackupSupport.thumbnailPauseListKeys
+        for key in lists {
+            let paths = SettingsBackupSupport.pathIdentities(in: defaults.stringArray(forKey: key) ?? [])
+            if !paths.isEmpty { carried[key] = paths }
+        }
         let windowLayoutPaths = SettingsBackupSupport.pathIdentities(
             in: defaults.stringArray(forKey: DefaultsKey.windowLayoutIgnoredApps) ?? [])
         // Never split existing levels from their units while clearing a
@@ -180,17 +185,16 @@ enum SettingsBackup {
             defaults.set(SettingsBackupSupport.preservingLocalPresetImages(
                 restored: restored, local: localRecorderPresets), forKey: DefaultsKey.recorderEditorPresets)
         }
-        if replacingMissing || settings[DefaultsKey.screenshotWatermarkStyle] != nil {
-            defaults.set(SettingsBackupSupport.restoredScreenshotWatermark(
-                restored: settings[DefaultsKey.screenshotWatermarkStyle] as? String,
-                local: localWatermark), forKey: DefaultsKey.screenshotWatermarkStyle)
+        func restoreWatermark(_ key: String, local: String?,
+                              merge: (String?, String?) -> String) {
+            guard replacingMissing || settings[key] != nil else { return }
+            defaults.set(merge(settings[key] as? String, local), forKey: key)
         }
-        if replacingMissing || settings[DefaultsKey.screenshotWatermarkPresets] != nil {
-            defaults.set(SettingsBackupSupport.restoredScreenshotWatermarkPresets(
-                restored: settings[DefaultsKey.screenshotWatermarkPresets] as? String,
-                local: localWatermarkPresets), forKey: DefaultsKey.screenshotWatermarkPresets)
-        }
-        for (key, paths) in carried where !paths.isEmpty && (replacingMissing || settings[key] != nil) {
+        restoreWatermark(DefaultsKey.screenshotWatermarkStyle, local: localWatermark,
+                         merge: SettingsBackupSupport.restoredScreenshotWatermark)
+        restoreWatermark(DefaultsKey.screenshotWatermarkPresets, local: localWatermarkPresets,
+                         merge: SettingsBackupSupport.restoredScreenshotWatermarkPresets)
+        for (key, paths) in carried where replacingMissing || settings[key] != nil {
             defaults.set(SettingsBackupSupport.restoredExceptionList(
                 restored: defaults.stringArray(forKey: key) ?? [],
                 carried: paths), forKey: key)
@@ -266,29 +270,27 @@ enum SettingsBackup {
               let imported = readSettings(at: url) else { return [] }
         let settings = SettingsBackupSupport.configOverrides(from: imported)
         guard !settings.isEmpty else { return [] }
-        let availability = AppFeature.availabilityDefaults
-        let managedFeatures = Set(settings.keys.filter { availability[$0] != nil })
-        var comparisonKeys = Set(settings.keys)
-        if settings[DefaultsKey.appVolumes] != nil { comparisonKeys.insert(DefaultsKey.appVolumesArePositions) }
-        if settings[DefaultsKey.mediaImageWatermarkKind] != nil { comparisonKeys.insert(DefaultsKey.mediaImageWatermarkText) }
-        let local = comparisonKeys.reduce(into: [String: Any]()) { $0[$1] = defaults.object(forKey: $1) }
+        let managedFeatures = Set(settings.keys).intersection(AppFeature.availabilityDefaults.keys)
+        let levels = DefaultsKey.appVolumes
+        let units = DefaultsKey.appVolumesArePositions
+        var keys = Set(settings.keys)
+        if keys.contains(levels) { keys.insert(units) }
+        if keys.contains(DefaultsKey.mediaImageWatermarkKind) { keys.insert(DefaultsKey.mediaImageWatermarkText) }
+        var local: [String: Any] = [:]
+        for key in keys { local[key] = defaults.object(forKey: key) }
+
         let portable = SettingsBackupSupport.portableSettings(local)
-        var changed = settings.filter { key, value in
-            !SettingsBackupSupport.matchesPortableValue(value, local: portable[key], key: key)
-        }
-        // Compare the same units. An old position of 2 plays at 2x even
-        // when this Mac already has a new position of 2 playing at 4x.
-        if let positions = SettingsBackupSupport.importedAppVolumePositions(settings) {
-            let samePositions = positions == local[DefaultsKey.appVolumes] as? [String: Double]
-            let sameGains = settings[DefaultsKey.appVolumesArePositions] as? Bool != true
-                && changed[DefaultsKey.appVolumes] == nil
-            if samePositions || sameGains {
-                changed.removeValue(forKey: DefaultsKey.appVolumes)
-                changed.removeValue(forKey: DefaultsKey.appVolumesArePositions)
-            } else {
-                changed[DefaultsKey.appVolumes] = settings[DefaultsKey.appVolumes]
-                changed[DefaultsKey.appVolumesArePositions] = settings[DefaultsKey.appVolumesArePositions]
+        var changed: [String: Any] = [:]
+        for (key, value) in settings {
+            if !SettingsBackupSupport.matchesPortableValue(value, local: portable[key], key: key) {
+                changed[key] = value
             }
+        }
+        // Compare the mixer in a common unit, then apply both keys together.
+        if let positions = SettingsBackupSupport.importedAppVolumePositions(settings) {
+            let unchanged = positions == local[levels] as? [String: Double]
+                || (settings[units] as? Bool != true && changed[levels] == nil)
+            for key in [levels, units] { changed[key] = unchanged ? nil : settings[key] }
         }
         if !changed.isEmpty {
             let incoming = SettingsBackupSupport.keepingLocalMediaLogos(changed, local: local)

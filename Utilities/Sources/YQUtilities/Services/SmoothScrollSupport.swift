@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Track glide budgets per axis and share frame timing.
 
 import Foundation
 import CoreGraphics
@@ -53,58 +54,71 @@ enum SmoothScrollSupport {
         let finished: Bool
     }
 
-    struct Engine {
-        private(set) var remainingVertical: Double = 0
-        private(set) var remainingHorizontal: Double = 0
-        /// Each axis's budget right after its latest tick. Coast measures how
-        /// far the glide has come against it, so a fresh tick starts sharp.
-        private(set) var glideVertical: Double = 0
-        private(set) var glideHorizontal: Double = 0
+    // Each axis can reverse, coast or finish independently.
+    private struct Glide {
+        var remaining = 0.0
+        var budget = 0.0
 
-        var isActive: Bool {
-            remainingVertical != 0 || remainingHorizontal != 0
+        mutating func push(_ pixels: Double) {
+            guard pixels.isFinite, pixels != 0 else { return }
+            remaining = SmoothScrollSupport.carry(remaining, continuing: pixels) + pixels
+            budget = abs(remaining)
         }
 
-        /// Adds already-normalized pixel distances. A reversal replaces the
-        /// old tail on that axis so the first opposite tick answers at once.
+        mutating func advance(_ timing: Timing) -> Double {
+            let emitted = timing.step(remaining, budget: budget)
+            remaining -= emitted
+            return emitted
+        }
+    }
+
+    struct Engine {
+        private var y = Glide()
+        private var x = Glide()
+
+        var remainingVertical: Double { y.remaining }
+        var remainingHorizontal: Double { x.remaining }
+        var glideVertical: Double { y.budget }
+        var glideHorizontal: Double { x.budget }
+        var isActive: Bool { y.remaining != 0 || x.remaining != 0 }
+
         mutating func add(vertical: Double, horizontal: Double) {
-            Self.add(vertical, to: &remainingVertical, glide: &glideVertical)
-            Self.add(horizontal, to: &remainingHorizontal, glide: &glideHorizontal)
+            y.push(vertical)
+            x.push(horizontal)
         }
 
         mutating func advance(elapsed: TimeInterval, response: Int, coast: Int = 0) -> Frame {
-            let vertical = SmoothScrollSupport.frameDelta(
-                remaining: remainingVertical,
-                elapsed: elapsed,
-                response: response,
-                coast: coast,
-                glide: glideVertical
-            )
-            let horizontal = SmoothScrollSupport.frameDelta(
-                remaining: remainingHorizontal,
-                elapsed: elapsed,
-                response: response,
-                coast: coast,
-                glide: glideHorizontal
-            )
-            remainingVertical -= vertical
-            remainingHorizontal -= horizontal
-            return Frame(vertical: vertical, horizontal: horizontal, finished: !isActive)
+            let timing = Timing(elapsed: elapsed, response: response, coast: coast)
+            let up = y.advance(timing)
+            let across = x.advance(timing)
+            return Frame(vertical: up, horizontal: across, finished: !isActive)
         }
 
-        mutating func reset() {
-            remainingVertical = 0
-            remainingHorizontal = 0
-            glideVertical = 0
-            glideHorizontal = 0
-        }
+        mutating func reset() { self = Engine() }
+    }
 
-        private static func add(_ distance: Double, to remaining: inout Double, glide: inout Double) {
-            guard distance.isFinite, distance != 0 else { return }
-            remaining = SmoothScrollSupport.directionsOppose(distance, remaining)
-                ? distance : remaining + distance
-            glide = abs(remaining)
+    /// Continuous devices already carry pixel distances. Discrete wheels use
+    /// the user step per tick and follow the system Shift convention.
+    static func distances(for event: CGEvent, continuous: Bool, shift: Bool,
+                          lines: Int?, step: Double) -> Axes {
+        func read(_ axis: ScrollWheelAxis) -> Double {
+            let delta = ScrollWheelAxisDelta(event, axis: axis)
+            if let lines {
+                let amount = delta.cappedLines(continuous: continuous, linesPerNotch: lines)
+                return continuous
+                    ? continuousDistance(fixedPointDelta: amount, pointDelta: 0, step: step)
+                    : amount
+            }
+            if continuous {
+                return continuousDistance(fixedPointDelta: delta.fixedPoint,
+                                          pointDelta: Double(delta.point), step: step)
+            }
+            return ticks(line: Double(delta.line), fixedPoint: delta.fixedPoint)
         }
+        let input = axes(vertical: read(.vertical), horizontal: read(.horizontal),
+                         shiftPressed: shift && !continuous)
+        if continuous { return input }
+        return Axes(vertical: input.vertical * step, horizontal: input.horizontal * step)
     }
 
     /// The timer is only a wakeup cadence; elapsed time controls the motion.
@@ -237,23 +251,34 @@ enum SmoothScrollSupport {
                            response: Int,
                            coast: Int = 0,
                            glide: Double = 0) -> Double {
-        guard remaining.isFinite, remaining != 0,
-              elapsed.isFinite, elapsed > 0 else { return 0 }
-        let magnitude = abs(remaining)
-        let stretch = coastStretch(coast: coast, remaining: magnitude, glide: glide)
-        // A coasting landing flushes a smaller leftover, so its last frame
-        // does not jump ahead of the slowed pace.
-        if magnitude <= finishThreshold / stretch { return remaining }
-        let clampedElapsed = min(elapsed, maximumFrameInterval)
-        let normalizedResponse = Double(sanitizedResponse(response) - responseRange.lowerBound)
-            / Double(responseRange.upperBound - responseRange.lowerBound)
-        let responseTime = (slowResponseTime
-            - normalizedResponse * (slowResponseTime - fastResponseTime)) * stretch
-        let eased = magnitude * (1 - exp(-clampedElapsed / responseTime))
-        // The minimum speed slows by the same factor, so the landing keeps the
-        // shipped proportions instead of running flat at the old pace.
-        let emitted = min(magnitude, max(eased, minimumGlideSpeed / stretch * clampedElapsed))
-        return remaining < 0 ? -emitted : emitted
+        Timing(elapsed: elapsed, response: response, coast: coast).step(remaining, budget: glide)
+    }
+
+    // Both glides use one time sample and one response curve per frame.
+    private struct Timing {
+        let seconds: Double
+        let decayTime: Double
+        let coast: Int
+
+        init(elapsed: TimeInterval, response: Int, coast: Int) {
+            seconds = elapsed.isFinite ? min(maximumFrameInterval, elapsed) : 0
+            self.coast = coast
+            let fraction = Double(sanitizedResponse(response) - responseRange.lowerBound)
+                / Double(responseRange.upperBound - responseRange.lowerBound)
+            decayTime = slowResponseTime - fraction * (slowResponseTime - fastResponseTime)
+        }
+
+        func step(_ remaining: Double, budget: Double) -> Double {
+            guard seconds > 0, remaining.isFinite, remaining != 0 else { return 0 }
+            let distance = abs(remaining)
+            let stretch = coastStretch(coast: coast, remaining: distance, glide: budget)
+            guard distance > finishThreshold / stretch else { return remaining }
+            let floor = minimumGlideSpeed / stretch * seconds
+            let decay = 1 - exp(-seconds / (decayTime * stretch))
+            let movement = max(floor, distance * decay)
+            if movement >= distance { return remaining }
+            return remaining < 0 ? -movement : movement
+        }
     }
 
     /// Clamps the persisted step to its allowed range (0 or garbage falls

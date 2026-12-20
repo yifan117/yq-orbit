@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Reconcile watched downloads with directory snapshots.
 
 import AppKit
 import Combine
@@ -65,21 +66,31 @@ final class NotchDownloadService: ObservableObject {
     func syncWithPreferences() {
         guard NotchSupport.isEnabled(), AppFeature.notchDownloads.isAvailable,
               UserDefaults.standard.bool(forKey: DefaultsKey.notchDownloadsEnabled),
-              NotchSupport.modules().contains(.downloads) else { stop(); return }
+              NotchSupport.modules().contains(.downloads) else { return stop() }
         guard folder == nil else { return }
-        guard let bookmark = UserDefaults.standard.data(forKey: DefaultsKey.notchDownloadsFolderBookmark) else {
+        switch savedFolder() {
+        case .unconfigured:
             folderName = nil
             folderUnavailable = false
-            return
-        }
-        var stale = false
-        guard let url = try? URL(resolvingBookmarkData: bookmark,
-                                 options: [.withSecurityScope, .withoutUI, .withoutMounting],
-                                 relativeTo: nil, bookmarkDataIsStale: &stale), !stale else {
+        case .unavailable:
             folderUnavailable = true
-            return
+        case .resolved(let url):
+            start(url)
         }
-        start(url)
+    }
+
+    private enum SavedFolder {
+        case unconfigured, unavailable, resolved(URL)
+    }
+
+    private func savedFolder() -> SavedFolder {
+        let key = DefaultsKey.notchDownloadsFolderBookmark
+        guard let bookmark = UserDefaults.standard.data(forKey: key) else { return .unconfigured }
+        var stale = false
+        let options: URL.BookmarkResolutionOptions = [.withSecurityScope, .withoutUI, .withoutMounting]
+        guard let url = try? URL(resolvingBookmarkData: bookmark, options: options,
+                                 relativeTo: nil, bookmarkDataIsStale: &stale), !stale else { return .unavailable }
+        return .resolved(url)
     }
 
     func chooseFolder() {
@@ -101,15 +112,19 @@ final class NotchDownloadService: ObservableObject {
             self.chooser = nil
             self.chooserInNotch = false
             guard !beganInNotch || parent.map(self.canReturnToDownloads) == true else { return }
+            func saveSelection(_ bookmark: Data) {
+                self.stop()
+                let defaults = UserDefaults.standard
+                defaults.set(bookmark, forKey: DefaultsKey.notchDownloadsFolderBookmark)
+                defaults.set(true, forKey: DefaultsKey.notchDownloadsEnabled)
+                self.syncWithPreferences()
+                NotchService.shared.syncWithPreferences()
+            }
             if response == .OK, let url = panel.url, AppFeature.notchDownloads.isAvailable {
                 do {
-                    let data = try url.bookmarkData(options: .withSecurityScope,
-                                                    includingResourceValuesForKeys: nil, relativeTo: nil)
-                    self.stop()
-                    UserDefaults.standard.set(data, forKey: DefaultsKey.notchDownloadsFolderBookmark)
-                    UserDefaults.standard.set(true, forKey: DefaultsKey.notchDownloadsEnabled)
-                    self.syncWithPreferences()
-                    NotchService.shared.syncWithPreferences()
+                    let bookmark = try url.bookmarkData(options: .withSecurityScope,
+                                                        includingResourceValuesForKeys: nil, relativeTo: nil)
+                    saveSelection(bookmark)
                 } catch { self.folderUnavailable = true }
             }
             guard let parent else { return }
@@ -180,20 +195,11 @@ final class NotchDownloadService: ObservableObject {
     func stop() {
         cancelFolderChoice()
         generation = UUID()
-        scanWork?.cancel(); scanWork = nil
-        expiry?.cancel(); expiry = nil
-        inactivityExpiry?.cancel(); inactivityExpiry = nil
-        directorySource?.cancel(); directorySource = nil
-        fileSources.values.forEach { $0.cancel() }
-        fileSources.removeAll()
-        progressObserver?.stop(); progressObserver = nil
-        progressItems = []
-        if let subscriber { Progress.removeSubscriber(subscriber) }
-        subscriber = nil
-        if let announcements { DistributedNotificationCenter.default().removeObserver(announcements) }
-        announcements = nil
-        if let folder, securityScope {
-            // Let an already-running file read finish before releasing its scope.
+        cancelFolderWork()
+        unsubscribeFromProgress()
+
+        // Release the old grant behind any file reads already on this queue.
+        if securityScope, let folder {
             queue.async { folder.stopAccessingSecurityScopedResource() }
         }
         folder = nil
@@ -204,6 +210,30 @@ final class NotchDownloadService: ObservableObject {
         items = []
         scanning = false
         rescan = false
+    }
+
+    private func cancelFolderWork() {
+        func cancel(_ work: inout DispatchWorkItem?) {
+            work?.cancel()
+            work = nil
+        }
+        cancel(&scanWork)
+        cancel(&expiry)
+        cancel(&inactivityExpiry)
+        directorySource?.cancel()
+        directorySource = nil
+        for source in fileSources.values { source.cancel() }
+        fileSources.removeAll()
+    }
+
+    private func unsubscribeFromProgress() {
+        progressObserver?.stop()
+        progressObserver = nil
+        progressItems.removeAll()
+        if let subscriber { Progress.removeSubscriber(subscriber) }
+        subscriber = nil
+        if let announcements { DistributedNotificationCenter.default().removeObserver(announcements) }
+        announcements = nil
     }
 
     private func start(_ url: URL) {
@@ -219,7 +249,11 @@ final class NotchDownloadService: ObservableObject {
         folderName = url.lastPathComponent
         folderUnavailable = false
         directorySource = source
-        let requested = generation
+        subscribe(to: url, generation: generation)
+        scheduleScan()
+    }
+
+    private func subscribe(to url: URL, generation requested: UUID) {
         progressObserver = NotchDownloadProgressObserver(folder: url.standardizedFileURL, queue: queue) { [weak self] items, completed in
             DispatchQueue.main.async {
                 guard let self, self.generation == requested else { return }
@@ -253,7 +287,6 @@ final class NotchDownloadService: ObservableObject {
                 }
             }
         }
-        scheduleScan()
     }
 
     private func watch(_ url: URL, directory: Bool) -> DispatchSourceFileSystemObject? {
@@ -293,28 +326,26 @@ final class NotchDownloadService: ObservableObject {
         let observer = progressObserver
         queue.async { [weak self] in
             let current = NotchDownloadSupport.scanFolder(folder)
-            let completed = previous.values.compactMap { old -> NotchDownloadItem? in
-                guard current?.partials[old.url] == nil,
-                      !FileManager.default.fileExists(atPath: old.url.path),
-                      let values = try? old.expectedURL.resourceValues(forKeys: NotchDownloadSupport.keys),
-                      values.isRegularFile == true,
-                      NotchDownloadSupport.didFinish(old, at: old.expectedURL,
-                          resourceID: NotchDownloadSupport.fileIdentity(at: old.expectedURL)) else { return nil }
-                return NotchDownloadItem(id: old.expectedURL.path, url: old.expectedURL,
-                    name: old.expectedURL.lastPathComponent, receivedBytes: Int64(values.fileSize ?? 0),
-                    fraction: 1, completed: true, active: false, date: Date())
+            let missing = previous.values.filter { current?.partials[$0.url] == nil }
+            let completed = missing.compactMap { old -> NotchDownloadItem? in
+                let destination = old.expectedURL
+                guard !FileManager.default.fileExists(atPath: old.url.path),
+                      let info = try? destination.resourceValues(forKeys: NotchDownloadSupport.keys),
+                      info.isRegularFile == true else { return nil }
+                let identity = NotchDownloadSupport.fileIdentity(at: destination)
+                guard NotchDownloadSupport.didFinish(old, at: destination, resourceID: identity) else { return nil }
+                return NotchDownloadItem(id: destination.path, url: destination, name: destination.lastPathComponent,
+                                         receivedBytes: Int64(info.fileSize ?? 0), fraction: 1,
+                                         completed: true, active: false, date: Date())
             }
-            // A partial gone with no file in its place and no other partial
-            // taking it over did not finish.
-            let failed = current.map { current in
-                previous.values.filter { old in
-                    current.partials[old.url] == nil
-                        && !current.partials.values.contains { $0.expectedURL == old.expectedURL }
-                        && !FileManager.default.fileExists(atPath: old.url.path)
-                        && !FileManager.default.fileExists(atPath: old.expectedURL.path)
-                        && observer?.didFinish(old) != true
-                }
-            } ?? []
+            // A different partial may now own the same destination.
+            let destinations = Set(current?.partials.values.map { $0.expectedURL } ?? [])
+            let failed = missing.filter { old in
+                guard current != nil, !destinations.contains(old.expectedURL) else { return false }
+                let files = FileManager.default
+                return !files.fileExists(atPath: old.url.path) && !files.fileExists(atPath: old.expectedURL.path)
+                    && observer?.didFinish(old) != true
+            }
             DispatchQueue.main.async {
                 guard let self, self.generation == id else { return }
                 self.scanning = false
@@ -323,12 +354,15 @@ final class NotchDownloadService: ObservableObject {
                 }
                 self.partials = current.partials
                 self.folderItems = current.files
-                let watched = Set(current.partials.values.flatMap { [$0.url] + [$0.contentURL].compactMap { $0 } })
-                let removed = Set(self.fileSources.keys).subtracting(watched)
-                for url in removed { self.fileSources.removeValue(forKey: url)?.cancel() }
-                for url in watched where self.fileSources[url] == nil {
-                    self.fileSources[url] = self.watch(url, directory: false)
+                var needed = Set<URL>()
+                for transfer in current.partials.values {
+                    needed.insert(transfer.url)
+                    if let payload = transfer.contentURL { needed.insert(payload) }
                 }
+                for url in Array(self.fileSources.keys) where needed.remove(url) == nil {
+                    self.fileSources.removeValue(forKey: url)?.cancel()
+                }
+                for url in needed { self.fileSources[url] = self.watch(url, directory: false) }
                 completed.forEach(self.recordCompletion)
                 if !failed.isEmpty {
                     // The publisher may finish just after its partial vanishes.
@@ -364,22 +398,22 @@ final class NotchDownloadService: ObservableObject {
     private func refreshItems() {
         guard folder != nil else { return }
         inactivityExpiry?.cancel(); inactivityExpiry = nil
-        if let next = partials.values.map({ $0.modified.addingTimeInterval(120) })
-            .filter({ $0 > Date() }).min() {
+        let deadlines = partials.values.lazy.map { $0.modified.addingTimeInterval(120) }
+        if let next = deadlines.filter({ $0 > Date() }).min() {
             let work = DispatchWorkItem { [weak self] in self?.refreshItems() }
             inactivityExpiry = work
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0.1, next.timeIntervalSinceNow), execute: work)
         }
-        var active = progressItems
-        var seen = Set<String>()
-        active = active.filter { seen.insert($0.id).inserted }
-        let represented = Set(active.map { $0.url.standardizedFileURL })
-        for partial in partials.values where !represented.contains(partial.url.standardizedFileURL)
-            && !represented.contains(partial.expectedURL.standardizedFileURL) {
-            active.append(NotchDownloadItem(id: partial.url.path, url: partial.url,
-                name: partial.expectedURL.lastPathComponent, receivedBytes: partial.bytes,
-                fraction: nil, completed: false, active: Date().timeIntervalSince(partial.modified) < 120,
-                date: partial.modified))
+        var ids = Set<String>()
+        var active = progressItems.filter { ids.insert($0.id).inserted }
+        let covered = Set(active.map { $0.url.standardizedFileURL })
+        active += partials.values.compactMap { partial -> NotchDownloadItem? in
+            let destination = partial.expectedURL
+            guard !covered.contains(partial.url.standardizedFileURL),
+                  !covered.contains(destination.standardizedFileURL) else { return nil }
+            return NotchDownloadItem(id: partial.url.path, url: partial.url, name: destination.lastPathComponent,
+                                     receivedBytes: partial.bytes, fraction: nil, completed: false,
+                                     active: Date().timeIntervalSince(partial.modified) < 120, date: partial.modified)
         }
         let updated = NotchDownloadSupport.mergedItems(active: active, files: folderItems, finished: finished)
         if items != updated { items = updated }

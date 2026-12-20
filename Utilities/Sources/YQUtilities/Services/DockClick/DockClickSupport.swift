@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Reworked window ordering, Dock hit tests and process pairing.
 
 import CoreGraphics
 import Foundation
@@ -117,36 +118,23 @@ enum DockClickSupport {
     static func restoreSequence(ids: [CGWindowID?],
                                 frontToBack: [CGWindowID],
                                 preferredFront: CGWindowID? = nil) -> [Int] {
-        var seen = Set<CGWindowID>()
-        var candidates: [Int] = []
-        for (index, id) in ids.enumerated() {
-            if let id {
-                guard !seen.contains(id) else { continue }
-                seen.insert(id)
+        // Partition once in AX order. Each captured ID consumes its first
+        // candidate once, even when the server reports that ID twice.
+        let stack = frontToBack.isEmpty ? [preferredFront].compactMap { $0 } : frontToBack
+        let ranked = Set(stack)
+        var positions = [CGWindowID: Int]()
+        var result = [Int]()
+        for index in ids.indices {
+            if let id = ids[index] {
+                guard positions[id] == nil else { continue }
+                positions[id] = index
+                if ranked.contains(id) { continue }
             }
-            candidates.append(index)
+            result.append(index)
         }
-
-        guard !frontToBack.isEmpty else {
-            guard let preferredFront,
-                  let frontSlot = candidates.firstIndex(where: { ids[$0] == preferredFront })
-            else { return candidates }
-            candidates.append(candidates.remove(at: frontSlot))
-            return candidates
-        }
-
-        // Windows missing from the captured order count as rearmost, so the
-        // captured stacking always decides the top of the pile.
-        func depth(_ index: Int) -> Int {
-            guard let id = ids[index], let depth = frontToBack.firstIndex(of: id)
-            else { return frontToBack.count }
-            return depth
-        }
-        return candidates.sorted { first, second in
-            let firstDepth = depth(first), secondDepth = depth(second)
-            if firstDepth != secondDepth { return firstDepth > secondDepth }
-            return first < second
-        }
+        let foreground = stack.compactMap { positions.removeValue(forKey: $0) }
+        result.append(contentsOf: foreground.reversed())
+        return result
     }
 
     /// Whether a captured minimize still speaks for the app's current state.
@@ -218,12 +206,11 @@ enum DockClickSupport {
     /// windows forever or jump to a different desktop (issue #1204).
     static func cycleCandidateIndices(windowIDs: [CGWindowID?],
                                       onScreenFrontToBack: [CGWindowID]) -> [Int] {
-        var depths: [(index: Int, depth: Int)] = []
-        for (index, id) in windowIDs.enumerated() {
-            guard let id, let depth = onScreenFrontToBack.firstIndex(of: id) else { continue }
-            depths.append((index, depth))
+        var slots = [CGWindowID: [Int]]()
+        for index in windowIDs.indices {
+            if let id = windowIDs[index] { slots[id, default: []].append(index) }
         }
-        return depths.sorted { $0.depth < $1.depth }.map(\.index)
+        return onScreenFrontToBack.flatMap { slots.removeValue(forKey: $0) ?? [] }
     }
 
     static func action(appIsFrontmost: Bool,
@@ -236,20 +223,24 @@ enum DockClickSupport {
                        cycleWindowsEnabled: Bool = false,
                        cycleCandidateCount: Int = 0,
                        ownsMinimize: Bool = false) -> DockClickAction {
-        guard !hasModifiers else { return .passThrough }
-        // Counted on the current Space only: a click must not advertise a
-        // rotation the raise cannot perform without changing desktops.
-        if cycleWindowsEnabled, appIsFrontmost, !hasFullscreenWindows, cycleCandidateCount > 1 {
+        if hasModifiers { return .passThrough }
+        let canMinimize = minimizeEnabled && !hasFullscreenWindows
+        let canRotate = cycleWindowsEnabled && !hasFullscreenWindows && cycleCandidateCount > 1
+        switch (appIsFrontmost, hasUnminimizedWindows, hasMinimizedWindows) {
+        case (true, _, _) where canRotate:
             return .cycleWindows
+        case (_, false, false):
+            // Leave empty apps (including Finder on the desktop) to the Dock.
+            return .passThrough
+        case (true, _, _) where hideEnabled:
+            return .hide
+        case (true, true, _) where canMinimize:
+            return .minimize
+        case (_, false, true) where canMinimize && ownsMinimize:
+            return .restore
+        default:
+            return .passThrough
         }
-        // A frontmost app with no windows at all (Finder after a desktop
-        // click) has nothing to hide: the click belongs to the Dock, which
-        // opens a new window. Hiding it would make that take a second click.
-        if hideEnabled, appIsFrontmost, hasUnminimizedWindows || hasMinimizedWindows { return .hide }
-        guard !hasFullscreenWindows else { return .passThrough }
-        if minimizeEnabled, appIsFrontmost, hasUnminimizedWindows { return .minimize }
-        if minimizeEnabled, ownsMinimize, !hasUnminimizedWindows, hasMinimizedWindows { return .restore }
-        return .passThrough
     }
 
     /// Cheap geometric gate that runs before any Accessibility hit-test, in the
@@ -264,25 +255,16 @@ enum DockClickSupport {
                                   screenFrame: CGRect,
                                   visibleFrame: CGRect,
                                   fallbackMargin: CGFloat = 120) -> Bool {
-        // Small negative inset: the pointer clamps to the screen, but event
-        // coordinates on the very edge can land fractionally outside.
         guard screenFrame.insetBy(dx: -8, dy: -8).contains(point) else { return false }
-
-        let bottomGap = screenFrame.maxY - visibleFrame.maxY
-        let leftGap = visibleFrame.minX - screenFrame.minX
-        let rightGap = screenFrame.maxX - visibleFrame.maxX
-        let reserved: CGFloat = 8
-
-        if bottomGap > reserved || leftGap > reserved || rightGap > reserved {
-            if bottomGap > reserved, point.y >= visibleFrame.maxY - 2 { return true }
-            if leftGap > reserved, point.x <= visibleFrame.minX + 2 { return true }
-            if rightGap > reserved, point.x >= visibleFrame.maxX - 2 { return true }
-            return false
-        }
-
-        return point.y >= screenFrame.maxY - fallbackMargin
-            || point.x <= screenFrame.minX + fallbackMargin
-            || point.x >= screenFrame.maxX - fallbackMargin
+        let bottom = screenFrame.maxY - visibleFrame.maxY > 8
+        let left = visibleFrame.minX - screenFrame.minX > 8
+        let right = screenFrame.maxX - visibleFrame.maxX > 8
+        let reserved = bottom || left || right
+        let area = reserved ? visibleFrame : screenFrame
+        let reach = reserved ? 2 : fallbackMargin
+        return ((bottom || !reserved) && point.y >= area.maxY - reach)
+            || ((left || !reserved) && point.x <= area.minX + reach)
+            || ((right || !reserved) && point.x >= area.maxX - reach)
     }
 
     /// A visible Dock strip must contain the point. Windows above it may be
@@ -295,20 +277,15 @@ enum DockClickSupport {
                               dockLayer: Int,
                               ownProcessID: pid_t,
                               accessibilityHitProcessID: () -> pid_t?) -> Bool {
-        var isCovered = false
-        for window in windows where window.alpha > 0 {
-            let isDockStrip = window.processID == dockProcessID && window.layer == dockLayer
-            let contains = isDockStrip
-                ? window.frame.insetBy(dx: -8, dy: -8).contains(point)
-                : window.frame.contains(point)
-            guard contains else { continue }
-            if window.processID == ownProcessID { continue }
-            if isDockStrip {
-                return !isCovered || accessibilityHitProcessID() == dockProcessID
-            }
-            isCovered = true
+        func visible(_ window: MouseAppExceptionSupport.Window) -> Bool {
+            window.alpha > 0 && window.processID != ownProcessID
         }
-        return false
+        guard let strip = windows.firstIndex(where: { window in
+            visible(window) && window.processID == dockProcessID && window.layer == dockLayer
+                && window.frame.insetBy(dx: -8, dy: -8).contains(point)
+        }) else { return false }
+        let obstructed = windows[..<strip].contains { visible($0) && $0.frame.contains(point) }
+        return !obstructed || accessibilityHitProcessID() == dockProcessID
     }
 
     /// Which instance each Dock tile of a bundle stands for.
@@ -354,28 +331,29 @@ enum DockClickSupport {
                                            instances: [DockAppInstance],
                                            previous: [DockTilePairing<Tile>],
                                            complete: Bool = true) -> [DockTilePairing<Tile>] {
-        var pairings: [DockTilePairing<Tile>] = []
-        for pairing in previous
-        where instances.contains(where: { $0.pid == pairing.pid && $0.launchTime == pairing.launchTime })
-            && tiles.contains(pairing.tile)
-            && !pairings.contains(where: { $0.pid == pairing.pid || $0.tile == pairing.tile }) {
-            pairings.append(pairing)
+        let running = Dictionary(grouping: instances, by: \.pid)
+        var assigned = Set<pid_t>()
+        var retained = [DockTilePairing<Tile>]()
+        for link in previous {
+            guard running[link.pid]?.contains(where: { $0.launchTime == link.launchTime }) == true,
+                  tiles.contains(link.tile), !retained.contains(where: { $0.tile == link.tile }),
+                  assigned.insert(link.pid).inserted else { continue }
+            retained.append(link)
         }
-        guard canPairByOrder(tileCount: tiles.count, instanceCount: instances.count, complete: complete)
-        else { return pairings }
-        let freeTiles = tiles.filter { tile in !pairings.contains { $0.tile == tile } }
-        let freeInstances = instances
-            .filter { instance in !pairings.contains { $0.pid == instance.pid } }
-            .sorted { first, second in
-                let firstTime = first.launchTime ?? -.infinity
-                let secondTime = second.launchTime ?? -.infinity
-                if firstTime != secondTime { return firstTime < secondTime }
-                return first.pid < second.pid
-            }
-        for (tile, instance) in zip(freeTiles, freeInstances) {
-            pairings.append(DockTilePairing(tile: tile, pid: instance.pid, launchTime: instance.launchTime))
+        if !canPairByOrder(tileCount: tiles.count, instanceCount: instances.count, complete: complete) {
+            return retained
         }
-        return pairings
+
+        let available = instances.filter { !assigned.contains($0.pid) }.sorted {
+            ($0.launchTime ?? -.infinity, $0.pid) < ($1.launchTime ?? -.infinity, $1.pid)
+        }
+        var processes = available.makeIterator()
+        let additions: [DockTilePairing<Tile>] = tiles.compactMap { tile in
+            guard !retained.contains(where: { $0.tile == tile }),
+                  let next = processes.next() else { return nil }
+            return DockTilePairing(tile: tile, pid: next.pid, launchTime: next.launchTime)
+        }
+        return retained + additions
     }
 
     /// Whether a read of the tiles is whole and settled enough to pair new

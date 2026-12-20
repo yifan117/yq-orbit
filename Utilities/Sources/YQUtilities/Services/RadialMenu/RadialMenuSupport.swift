@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 
 import AppKit
 import CoreGraphics
@@ -106,16 +107,22 @@ extension RadialMenuProfile {
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(id: try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
-                  name: try container.decodeIfPresent(String.self, forKey: .name) ?? "",
-                  color: try container.decodeIfPresent(RadialMenuColor.self, forKey: .color) ?? .accent,
-                  shortcut: try container.decodeIfPresent(String.self, forKey: .shortcut) ?? "",
-                  mouseButton: try container.decodeIfPresent(String.self, forKey: .mouseButton) ?? RadialMenuMouseTrigger.off.rawValue,
-                  items: try container.decodeIfPresent([FailableRadialMenuItem].self, forKey: .items)?
-                      .compactMap(\.value) ?? [],
-                  preset: try container.decodeIfPresent(String.self, forKey: .preset),
-                  trackpadTap: try container.decodeIfPresent(Bool.self, forKey: .trackpadTap) ?? false)
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        // Overlay only supplied fields on a new wheel. Missing and null
+        // values keep the model defaults, but a wrong type still throws.
+        func restore<T: Decodable>(_ key: CodingKeys, into field: inout T) throws {
+            if let saved = try fields.decodeIfPresent(T.self, forKey: key) { field = saved }
+        }
+        self.init(id: try fields.decodeIfPresent(UUID.self, forKey: .id) ?? UUID())
+        try restore(.name, into: &name)
+        try restore(.color, into: &color)
+        try restore(.shortcut, into: &shortcut)
+        try restore(.mouseButton, into: &mouseButton)
+        if let slots = try fields.decodeIfPresent([FailableRadialMenuItem].self, forKey: .items) {
+            items = slots.compactMap(\.value)
+        }
+        preset = try fields.decodeIfPresent(String.self, forKey: .preset)
+        try restore(.trackpadTap, into: &trackpadTap)
     }
 }
 
@@ -324,15 +331,23 @@ extension RadialMenuItem {
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(id: try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
-                  kind: try container.decode(Kind.self, forKey: .kind),
-                  name: try container.decodeIfPresent(String.self, forKey: .name) ?? "",
-                  symbolName: try container.decodeIfPresent(String.self, forKey: .symbolName) ?? "",
-                  payload: try container.decodeIfPresent(String.self, forKey: .payload) ?? "",
-                  customIconData: try container.decodeIfPresent(Data.self, forKey: .customIconData),
-                  children: try container.decodeIfPresent([FailableRadialMenuItem].self, forKey: .children)?
-                      .compactMap(\.value) ?? [])
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(id: fields.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
+                      kind: fields.decode(Kind.self, forKey: .kind))
+        name = try fields.decodeIfPresent(String.self, forKey: .name) ?? name
+        symbolName = try fields.decodeIfPresent(String.self, forKey: .symbolName) ?? symbolName
+        payload = try fields.decodeIfPresent(String.self, forKey: .payload) ?? payload
+        customIconData = try fields.decodeIfPresent(Data.self, forKey: .customIconData)
+
+        // Consume one slot at a time so a bad descendant never discards
+        // its siblings or requires a second array of the entire submenu.
+        guard fields.contains(.children), try !fields.decodeNil(forKey: .children) else { return }
+        var submenu = try fields.nestedUnkeyedContainer(forKey: .children)
+        while !submenu.isAtEnd {
+            if let child = try submenu.decode(FailableRadialMenuItem.self).value {
+                children.append(child)
+            }
+        }
     }
 }
 
@@ -575,33 +590,39 @@ enum RadialNowPlayingSupport {
     /// `artworkBase64` and is handed on as `artworkDataKey` bytes. An `error`
     /// key, a non-object or unreadable bytes read as no reply.
     static func adapterReply(from data: Data) -> AdapterReply? {
-        let blank: Set<UInt8> = [0x20, 0x09, 0x0D]
-        guard let line = data.split(separator: 0x0A).last(where: { $0.contains { !blank.contains($0) } }),
-              let object = try? JSONSerialization.jsonObject(with: line),
-              let fields = object as? [String: Any],
-              fields["error"] == nil else { return nil }
+        // Locate only the final non-blank record, including when the bridge logs
+        // before its reply. A malformed final record invalidates the response.
+        guard let end = data.lastIndex(where: { ![9, 10, 13, 32].contains($0) }) else { return nil }
+        let record = data[...end]
+        let start = record.lastIndex(of: 10).map { record.index(after: $0) } ?? record.startIndex
+        guard let json = try? JSONSerialization.jsonObject(with: record[start...]),
+              let fields = json as? [String: Any], fields["error"] == nil else { return nil }
+
         var info: [String: Any] = [:]
-        for key in [titleKey, artistKey, albumKey] {
-            if let value = fields[key] as? String { info[key] = value }
+        for (key, field) in fields {
+            switch key {
+            case titleKey, artistKey, albumKey:
+                if let text = field as? String { info[key] = text }
+            case playbackRateKey, "kMRMediaRemoteNowPlayingInfoDuration", "kMRMediaRemoteNowPlayingInfoElapsedTime":
+                if let number = field as? NSNumber { info[key] = number }
+            case "canSeek", "canSkipNext", "canSkipPrevious":
+                if let flag = field as? Bool { info[key] = flag }
+            case "artworkUnchanged":
+                if field as? Bool == true { info[key] = true }
+            case "itemIdentifier":
+                if let id = field as? String, (1...512).contains(id.utf8.count), !id.contains("\0") {
+                    info[key] = id
+                }
+            case "artworkBase64":
+                if let encoded = field as? String, let bytes = Data(base64Encoded: encoded), !bytes.isEmpty {
+                    info[artworkDataKey] = bytes
+                }
+            default: continue
+            }
         }
-        for key in [playbackRateKey, "kMRMediaRemoteNowPlayingInfoDuration",
-                    "kMRMediaRemoteNowPlayingInfoElapsedTime"] {
-            if let value = fields[key] as? NSNumber { info[key] = value }
-        }
-        if fields["artworkUnchanged"] as? Bool == true { info["artworkUnchanged"] = true }
-        for key in ["canSeek", "canSkipNext", "canSkipPrevious"] {
-            if let value = fields[key] as? Bool { info[key] = value }
-        }
-        if let identifier = fields["itemIdentifier"] as? String, !identifier.isEmpty,
-           identifier.utf8.count <= 512, !identifier.contains("\0") { info["itemIdentifier"] = identifier }
-        if let artwork = fields["artworkBase64"] as? String,
-           let bytes = Data(base64Encoded: artwork), !bytes.isEmpty {
-            info[artworkDataKey] = bytes
-        }
-        return AdapterReply(info: info,
-                            pid: (fields["pid"] as? NSNumber)?.int32Value ?? 0,
-                            displayID: fields["displayID"] as? String,
-                            isPlaying: fields["isPlaying"] as? Bool)
+        let process = fields["pid"] as? NSNumber
+        return AdapterReply(info: info, pid: process?.int32Value ?? 0,
+                            displayID: fields["displayID"] as? String, isPlaying: fields["isPlaying"] as? Bool)
     }
 
     static func snapshot(info: [String: Any],
@@ -609,19 +630,13 @@ enum RadialNowPlayingSupport {
                          appBundleIdentifier: String?,
                          appPID: Int32) -> RadialNowPlayingSnapshot? {
         guard isPlaying else { return nil }
+        let bundle = sanitizedBundleIdentifier(appBundleIdentifier)
         let title = sanitizedText(info[titleKey])
-        let artist = sanitizedText(info[artistKey])
-        let album = sanitizedText(info[albumKey])
-        let bundleIdentifier = sanitizedBundleIdentifier(appBundleIdentifier)
-        let pid = appPID > 0 ? appPID : nil
-        let artworkData = sanitizedArtworkData(info[artworkDataKey])
-        guard title != nil || bundleIdentifier != nil || pid != nil else { return nil }
-        return RadialNowPlayingSnapshot(title: title,
-                                        artist: artist,
-                                        album: album,
-                                        artworkData: artworkData,
-                                        appBundleIdentifier: bundleIdentifier,
-                                        appPID: pid)
+        guard appPID > 0 || bundle != nil || title != nil else { return nil }
+        return RadialNowPlayingSnapshot(
+            title: title, artist: sanitizedText(info[artistKey]), album: sanitizedText(info[albumKey]),
+            artworkData: sanitizedArtworkData(info[artworkDataKey]),
+            appBundleIdentifier: bundle, appPID: appPID > 0 ? appPID : nil)
     }
 
     private static func sanitizedText(_ value: Any?) -> String? {
@@ -711,30 +726,43 @@ enum RadialMenuSupport {
     /// counts, so the wheel never renders a dead slice.
     static func sanitized(_ items: [RadialMenuItem], depth: Int = 0) -> [RadialMenuItem] {
         guard depth < maxDepth else { return [] }
-        var seen = Set<UUID>()
-        var result: [RadialMenuItem] = []
-        for var item in items {
-            guard result.count < maxItemsPerWheel, seen.insert(item.id).inserted else { continue }
-            item.name = String(item.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
-            item.payload = item.payload.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard isValidPayload(item) else { continue }
-            if item.kind == .url, let normalized = normalizedURL(item.payload) {
-                item.payload = normalized
+        // The first occurrence reserves its ID even if its payload is invalid.
+        var claimed = Set<UUID>()
+        var wheel = [RadialMenuItem]()
+        for source in items {
+            if wheel.count == maxItemsPerWheel { break }
+            if claimed.insert(source.id).inserted, let item = cleaned(source, depth: depth) {
+                wheel.append(item)
             }
-            if let customData = item.customIconData {
-                if customData.count > RadialMenuFaviconFetcher.maxStoredIconBytes || NSImage(data: customData) == nil {
-                    item.customIconData = nil
-                }
-            }
-            if item.kind == .submenu {
-                guard depth + 1 < maxDepth else { continue }
-                item.children = sanitized(item.children, depth: depth + 1)
-            } else {
-                item.children = []
-            }
-            result.append(item)
         }
-        return result
+        return wheel
+    }
+
+    private static func displayName(_ input: String) -> String {
+        String(input.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
+    }
+
+    private static func cleaned(_ source: RadialMenuItem, depth: Int) -> RadialMenuItem? {
+        var item = source
+        item.payload = source.payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        item.children = []
+        switch item.kind {
+        case .url:
+            guard let target = normalizedURL(item.payload) else { return nil }
+            item.payload = target
+        case .submenu:
+            guard depth + 1 < maxDepth else { return nil }
+            item.children = sanitized(source.children, depth: depth + 1)
+        default:
+            guard isValidPayload(item) else { return nil }
+        }
+        item.name = displayName(source.name)
+        item.customIconData = source.customIconData.flatMap { bytes in
+            guard bytes.count <= RadialMenuFaviconFetcher.maxStoredIconBytes,
+                  NSImage(data: bytes) != nil else { return nil }
+            return bytes
+        }
+        return item
     }
 
     /// A missing blob means a fresh install and yields the starter wheel; a
@@ -753,18 +781,14 @@ enum RadialMenuSupport {
     /// explicit schemes (mailto:, app links) as typed, and rejects anything
     /// that cannot become a loadable URL.
     static func normalizedURL(_ raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains(" ") else { return nil }
-        if hasExplicitScheme(trimmed) {
-            guard let url = URL(string: trimmed) else { return nil }
-            if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-                return url.host != nil ? trimmed : nil
-            }
-            return trimmed
-        }
-        let candidate = "https://" + trimmed
-        guard let url = URL(string: candidate), url.host != nil else { return nil }
-        return candidate
+        let input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty, !input.contains(" ") else { return nil }
+        let explicit = hasExplicitScheme(input)
+        let text = explicit ? input : "https://" + input
+        guard let url = URL(string: text) else { return nil }
+        let web = ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+        if (!explicit || web) && url.host == nil { return nil }
+        return text
     }
 
     /// A leading URL scheme, minding that "example.com:8080" is a host and
@@ -772,15 +796,11 @@ enum RadialMenuSupport {
     /// mean a port when the part before it looks like a host.
     private static func hasExplicitScheme(_ value: String) -> Bool {
         if value.contains("://") { return true }
-        guard value.first?.isLetter == true,
-              let colon = value.firstIndex(of: ":"),
-              value[..<colon].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == "." })
-        else { return false }
-        let after = value.index(after: colon)
-        guard after < value.endIndex else { return false }
-        guard value[after].isNumber else { return true }
-        let prefix = value[..<colon]
-        return !prefix.contains(".") && prefix.lowercased() != "localhost"
+        let parts = value.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, let start = parts[1].first, parts[0].first?.isLetter == true else { return false }
+        let prefix = parts[0]
+        if start.isNumber && (prefix.contains(".") || prefix.lowercased() == "localhost") { return false }
+        return prefix.allSatisfy { $0.isLetter || $0.isNumber || "+-.".contains($0) }
     }
 
     /// The wheel a fresh install starts with: media around the top, tools and
@@ -799,13 +819,8 @@ enum RadialMenuSupport {
     /// True when any item, at any level, controls keyboard input or windows
     /// and therefore needs the Accessibility permission.
     static func needsAccessibility(_ items: [RadialMenuItem]) -> Bool {
-        items.contains { item in
-            switch item.kind {
-            case .shortcut, .windowLayout: return true
-            case .media: return item.mediaKey?.auxKeyType != nil
-            case .submenu: return needsAccessibility(item.children)
-            default: return false
-            }
+        anyItem(in: items) { item in
+            item.kind == .shortcut || item.kind == .windowLayout || item.mediaKey?.auxKeyType != nil
         }
     }
 
@@ -856,12 +871,15 @@ enum RadialMenuSupport {
     /// the two answers cannot drift apart for a user who has not saved a
     /// profile yet.
     static func claimedMouseButtons(_ data: Data?, defaults: UserDefaults = .standard) -> [Int64] {
-        if let data, let decoded = try? JSONDecoder().decode([RadialMenuProfileTriggers].self, from: data) {
-            return decoded.compactMap { RadialMenuMouseTrigger.sanitized($0.mouseButton).buttonNumber }
+        triggers(data, defaults: defaults).compactMap { $0.button.buttonNumber }
+    }
+
+    private static func triggers(_ data: Data?, defaults: UserDefaults)
+        -> [(button: RadialMenuMouseTrigger, trackpad: Bool)] {
+        if let saved = data.flatMap({ try? JSONDecoder().decode([RadialMenuProfileTriggers].self, from: $0) }) {
+            return saved.map { (.sanitized($0.mouseButton), $0.trackpadTap) }
         }
-        let legacy = RadialMenuMouseTrigger.sanitized(
-            defaults.string(forKey: DefaultsKey.radialMenuMouseButton))
-        return legacy.buttonNumber.map { [$0] } ?? []
+        return [(.sanitized(defaults.string(forKey: DefaultsKey.radialMenuMouseButton)), false)]
     }
 
     /// Whether any wheel opens from a mouse button or the trackpad tap, the
@@ -869,13 +887,7 @@ enum RadialMenuSupport {
     /// like `claimedMouseButtons`, from the stored triggers alone and with
     /// the same legacy fallback, so the Features hub never decodes icons.
     static func opensFromMouseOrTrackpad(_ data: Data?, defaults: UserDefaults = .standard) -> Bool {
-        if let data, let decoded = try? JSONDecoder().decode([RadialMenuProfileTriggers].self, from: data) {
-            return decoded.contains {
-                RadialMenuMouseTrigger.sanitized($0.mouseButton) != .off || $0.trackpadTap
-            }
-        }
-        return RadialMenuMouseTrigger.sanitized(
-            defaults.string(forKey: DefaultsKey.radialMenuMouseButton)) != .off
+        triggers(data, defaults: defaults).contains { $0.trackpad || $0.button != .off }
     }
 
     /// Decodes profiles from JSON blob. If missing, checks for legacy
@@ -887,30 +899,19 @@ enum RadialMenuSupport {
     /// belongs to settings and session start, never to an event-tap callback.
     /// A callback that only needs the summoner wants `claimedMouseButtons`.
     static func decodeProfiles(_ data: Data?, defaults: UserDefaults = .standard) -> [RadialMenuProfile] {
-        if let data, let decoded = try? JSONDecoder().decode([FailableRadialMenuProfile].self, from: data) {
-            let sanitized = sanitizedProfiles(decoded.compactMap(\.value))
-            if !sanitized.isEmpty { return sanitized }
+        if let data, let saved = try? JSONDecoder().decode([FailableRadialMenuProfile].self, from: data) {
+            // Even an empty saved array goes through the general preset fallback.
+            return sanitizedProfiles(saved.compactMap(\.value))
         }
-        // Legacy items migration
-        let legacyItemsData = defaults.data(forKey: DefaultsKey.radialMenuItems)
-        let legacyShortcut = defaults.string(forKey: DefaultsKey.radialMenuShortcut)
-            ?? GlobalShortcut.radialMenuDefault.storageValue
-        let legacyMouseButton = defaults.string(forKey: DefaultsKey.radialMenuMouseButton)
-            ?? RadialMenuMouseTrigger.off.rawValue
 
-        let items = decode(legacyItemsData)
-        let initialProfile = RadialMenuProfile(
-            id: UUID(),
-            name: "",
-            color: .accent,
-            shortcut: legacyShortcut,
-            mouseButton: legacyMouseButton,
-            items: items,
-            // The single wheel that came before profiles started from the
-            // general starter set, whatever it was edited into since.
-            preset: RadialMenuProfilePreset.general.rawValue
-        )
-        return [initialProfile]
+        var legacy = RadialMenuProfile()
+        legacy.preset = RadialMenuProfilePreset.general.rawValue
+        legacy.items = decode(defaults.data(forKey: DefaultsKey.radialMenuItems))
+        legacy.shortcut = defaults.string(forKey: DefaultsKey.radialMenuShortcut)
+            ?? GlobalShortcut.radialMenuDefault.storageValue
+        legacy.mouseButton = defaults.string(forKey: DefaultsKey.radialMenuMouseButton)
+            ?? RadialMenuMouseTrigger.off.rawValue
+        return [legacy]
     }
 
     /// The combinations the wheels answer to, read the way `RadialMenuService`
@@ -933,45 +934,42 @@ enum RadialMenuSupport {
     }
 
     static func sanitizedProfiles(_ profiles: [RadialMenuProfile]) -> [RadialMenuProfile] {
-        var seenIDs = Set<UUID>()
-        var seenButtons = Set<Int64>()
-        var result: [RadialMenuProfile] = []
-        for var profile in profiles {
-            guard seenIDs.insert(profile.id).inserted else { continue }
-            profile.name = String(profile.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
-            profile.items = sanitized(profile.items)
-            profile.shortcut = profile.shortcut.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !profile.shortcut.isEmpty && GlobalShortcut(storageValue: profile.shortcut) == nil {
-                profile.shortcut = ""
-            }
-            profile.mouseButton = RadialMenuMouseTrigger.sanitized(profile.mouseButton).rawValue
-            // A button opens only the first wheel that has it, so a later
-            // wheel saved with the same one (Duplicate used to keep it) reads
-            // as off, which is what it always was.
-            if let button = RadialMenuMouseTrigger.sanitized(profile.mouseButton).buttonNumber,
-               !seenButtons.insert(button).inserted {
-                profile.mouseButton = RadialMenuMouseTrigger.off.rawValue
-            }
-            result.append(profile)
+        if profiles.isEmpty {
+            let shortcut = GlobalShortcut.radialMenuDefault.storageValue
+            return [RadialMenuProfilePreset.general.createProfile(shortcut: shortcut)]
         }
-        if result.isEmpty {
-            result.append(RadialMenuProfilePreset.general.createProfile(shortcut: GlobalShortcut.radialMenuDefault.storageValue))
+        var ids = Set<UUID>()
+        var buttons = Set<Int64>()
+        return profiles.compactMap { source in
+            guard ids.insert(source.id).inserted else { return nil }
+            let shortcut = source.shortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trigger = RadialMenuMouseTrigger.sanitized(source.mouseButton)
+            var profile = source
+            profile.name = displayName(source.name)
+            profile.shortcut = GlobalShortcut(storageValue: shortcut) == nil ? "" : shortcut
+            profile.mouseButton = RadialMenuMouseTrigger.off.rawValue
+            if let number = trigger.buttonNumber, buttons.insert(number).inserted {
+                profile.mouseButton = trigger.rawValue
+            }
+            profile.items = sanitized(source.items)
+            return profile
         }
-        return result
+    }
+
+    private static func anyItem(in items: [RadialMenuItem], matching predicate: (RadialMenuItem) -> Bool) -> Bool {
+        for item in items {
+            if predicate(item) { return true }
+            if item.kind == .submenu && anyItem(in: item.children, matching: predicate) { return true }
+        }
+        return false
     }
 
     static func containsNowPlaying(_ items: [RadialMenuItem]) -> Bool {
-        items.contains { item in
-            item.mediaKey == .nowPlaying
-                || (item.kind == .submenu && containsNowPlaying(item.children))
-        }
+        anyItem(in: items) { $0.mediaKey == .nowPlaying }
     }
 
     static func usesWindowLayout(_ items: [RadialMenuItem]) -> Bool {
-        items.contains { item in
-            item.kind == .windowLayout
-                || (item.kind == .submenu && usesWindowLayout(item.children))
-        }
+        anyItem(in: items) { $0.kind == .windowLayout }
     }
 }
 
@@ -1043,25 +1041,22 @@ enum RadialMenuFaviconFetcher {
     /// Runs on a background task, calls completion on main queue.
     static func fetchFavicon(for rawURL: String, completion: @escaping (Result<Data, Error>) -> Void) {
         guard let url = faviconURL(for: rawURL) else {
-            DispatchQueue.main.async {
-                completion(.failure(FaviconError.invalidURL))
-            }
+            DispatchQueue.main.async { completion(.failure(FaviconError.invalidURL)) }
             return
         }
-        FaviconDownload(url: url, byteLimit: maxDownloadBytes) { result in
-            DispatchQueue.main.async {
-                guard case let .success(data) = result,
-                      sourceDimensionsAreSafe(data),
-                      let image = NSImage(data: data),
-                      image.size.width > 0, image.size.height > 0,
-                      let pngData = scaledPNGData(from: image)
-                else {
-                    completion(.failure(FaviconError.notFound))
-                    return
-                }
-                completion(.success(pngData))
-            }
-        }.start()
+        let download = FaviconDownload(url: url, byteLimit: maxDownloadBytes) { result in
+            DispatchQueue.main.async { completion(iconResult(from: result)) }
+        }
+        download.start()
+    }
+
+    // Decode only after checking the source bounds. Hide transport and
+    // image-format errors behind the same missing-icon result in Settings.
+    private static func iconResult(from download: Result<Data, Error>) -> Result<Data, Error> {
+        guard case let .success(bytes) = download, sourceDimensionsAreSafe(bytes),
+              let image = NSImage(data: bytes), image.size.width > 0, image.size.height > 0,
+              let png = scaledPNGData(from: image) else { return .failure(FaviconError.notFound) }
+        return .success(png)
     }
 
     static func faviconURL(for rawURL: String) -> URL? {

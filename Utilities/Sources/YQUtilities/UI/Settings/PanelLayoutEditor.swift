@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -95,10 +96,11 @@ struct PanelLayoutEditor: View {
     }
 
     private func move(_ id: PanelSectionID, by offset: Int) {
-        let visible = editableOrder
-        guard let i = visible.firstIndex(of: id), visible.indices.contains(i + offset),
-              let a = order.firstIndex(of: id), let b = order.firstIndex(of: visible[i + offset]) else { return }
-        order.swapAt(a, b)
+        let editable = Set(editableOrder)
+        let slots = order.indices.filter { editable.contains(order[$0]) }
+        guard let index = slots.firstIndex(where: { order[$0] == id }),
+              slots.indices.contains(index + offset) else { return }
+        order.swapAt(slots[index], slots[index + offset])
         PanelLayout.setOrder(order)
         selected = id
     }
@@ -277,14 +279,12 @@ private struct PanelOrderDropDelegate: DropDelegate {
     @Binding var dragging: PanelSectionID?
 
     func dropEntered(info: DropInfo) {
-        guard let dragging,
-              dragging != target,
-              let from = order.firstIndex(of: dragging),
-              let to = order.firstIndex(of: target) else { return }
-
-        withAnimation(.easeInOut(duration: 0.12)) {
-            order.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
-        }
+        guard let source = dragging, source != target else { return }
+        var result = order
+        guard let start = result.firstIndex(of: source), let end = result.firstIndex(of: target) else { return }
+        result.remove(at: start)
+        result.insert(source, at: end)
+        withAnimation(.easeInOut(duration: 0.12)) { order = result }
         PanelLayout.setOrder(order)
     }
 

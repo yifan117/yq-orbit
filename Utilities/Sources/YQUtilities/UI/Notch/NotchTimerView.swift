@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate control selection from presentation.
 
 import SwiftUI
 
@@ -184,24 +185,29 @@ struct NotchTimerView: View {
     /// The primary button and the clock; the phase and the way out are in
     /// the top row.
     private var activeTimer: some View {
-        HStack(spacing: 16) {
-            if !service.session.completed {
-                roundButton(symbol: service.session.isPaused ? "play.fill" : "pause.fill",
-                            title: service.session.isPaused ? text.resume : l10n.s.actionPause,
-                            action: service.pauseOrResume)
-            } else if service.session.canStartNext {
-                roundButton(symbol: "play.fill", title: text.start + " " + text.phase(service.session.nextPhase),
-                            action: service.startNext)
-            }
+        let session = service.session
+        return HStack(spacing: 16) {
+            timerAction(for: session)
             Spacer(minLength: 0)
-            if service.session.isRunning {
-                TimelineView(.periodic(from: Date(timeIntervalSinceNow: NotchTimerSupport.tickScheduleOffset(
-                    for: service.session, at: service.now)), by: 1)) { _ in reading }
+            if session.isRunning {
+                let offset = NotchTimerSupport.tickScheduleOffset(for: session, at: service.now)
+                TimelineView(.periodic(from: Date(timeIntervalSinceNow: offset), by: 1)) { _ in reading }
             } else {
                 reading
             }
         }
-        .frame(height: NotchLayout.timer(mode: service.session.mode, hasSession: true, height: size.height))
+        .frame(height: NotchLayout.timer(mode: session.mode, hasSession: true, height: size.height))
+    }
+
+    @ViewBuilder private func timerAction(for session: NotchTimerSession) -> some View {
+        if session.canStartNext {
+            roundButton(symbol: "play.fill", title: text.start + " " + text.phase(session.nextPhase),
+                        action: service.startNext)
+        } else if !session.completed {
+            roundButton(symbol: session.isPaused ? "play.fill" : "pause.fill",
+                        title: session.isPaused ? text.resume : l10n.s.actionPause,
+                        action: service.pauseOrResume)
+        }
     }
 
     private var phaseTitle: String {

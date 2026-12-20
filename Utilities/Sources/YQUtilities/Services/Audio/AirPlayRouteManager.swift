@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Index stream leases and process stereo ring spans and resampling carry in place.
 
 import AppKit
 import AVFoundation
@@ -182,44 +183,37 @@ final class AirPlayRouteManager: NSObject, ObservableObject {
     /// asked for it was made: an app's output menu in the panel, Settings or
     /// the island. A transparent window anchors it there.
     func presentPicker() {
-        // Nothing to pick with, and no reason to create the anchor window.
         guard isAvailable else { return }
         closePickerWindow()
+        let pointer = NSEvent.mouseLocation
+        guard let picker = makeRoutePickerView() else { return }
 
-        let mouseLoc = NSEvent.mouseLocation
-        let win = NSWindow(
-            contentRect: NSRect(x: mouseLoc.x - 10, y: mouseLoc.y - 10, width: 20, height: 20),
-            styleMask: .borderless,
-            backing: .buffered,
-            defer: false
-        )
-        win.isOpaque = false
-        win.backgroundColor = .clear
-        win.alphaValue = 0.01 // Invisible so no icon shows on screen
-        win.level = .popUpMenu // Appears on top of all panels and notch, never underneath
-        win.hasShadow = false
-        win.isReleasedWhenClosed = false
-        // Over a full-screen app too, like the panel's own anchor.
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        let anchor = pickerAnchor(at: pointer)
+        picker.frame = anchor.contentView?.bounds ?? .zero
+        anchor.contentView?.addSubview(picker)
+        anchor.orderFrontRegardless()
+        fallbackWindow = anchor
+        fallbackPicker = picker
 
-        if let picker = makeRoutePickerView() {
-            picker.frame = NSRect(x: 0, y: 0, width: 20, height: 20)
-            win.contentView?.addSubview(picker)
-            win.orderFrontRegardless()
-            self.fallbackWindow = win
-            self.fallbackPicker = picker
-
-            // A list left open this long, or one whose end was never reported,
-            // still goes, and the panel stops treating clicks as the picker's.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self, weak win] in
-                guard let self, let win, self.fallbackWindow === win else { return }
-                self.closePickerWindow()
-            }
-
-            if let button = findButton(in: picker) {
-                button.performClick(nil)
-            }
+        // A late timeout must never dismiss a newer speaker list.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self, weak anchor] in
+            guard let anchor, self?.fallbackWindow === anchor else { return }
+            self?.closePickerWindow()
         }
+        findButton(in: picker)?.performClick(nil)
+    }
+
+    private func pickerAnchor(at point: NSPoint) -> NSWindow {
+        let rect = NSRect(origin: point, size: .zero).insetBy(dx: -10, dy: -10)
+        let anchor = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        anchor.isReleasedWhenClosed = false
+        anchor.isOpaque = false
+        anchor.backgroundColor = .clear
+        anchor.alphaValue = 0.01
+        anchor.hasShadow = false
+        anchor.level = .popUpMenu
+        anchor.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        return anchor
     }
 
     private func closePickerWindow() {
@@ -244,35 +238,23 @@ final class AirPlayRouteManager: NSObject, ObservableObject {
         guard let context = routingContext, let sym = msgSendSym else { return }
         let msgObjReturn = unsafeBitCast(sym, to: MsgSendObjReturn.self)
 
-        var name: String? = nil
-        let outputDevicesSel = sel_registerName("outputDevices")
-        if context.responds(to: outputDevicesSel),
-           let devices = msgObjReturn(context, outputDevicesSel) as? [NSObject] {
-            let names = devices.compactMap { dev -> String? in
-                guard let n = AirPlayPrivateAPI.string(dev, "name"), !n.isEmpty, !n.hasPrefix("APEndpoint") else {
-                    return nil
-                }
-                return n
-            }
-            if !names.isEmpty {
-                // Sorted, so a group whose members come back in another order
-                // is not reported as a new speaker.
-                name = names.sorted().joined(separator: " + ")
-            }
+        func speakerName(_ object: NSObject) -> String? {
+            guard let label = AirPlayPrivateAPI.string(object, "name"),
+                  !label.isEmpty, !label.hasPrefix("APEndpoint") else { return nil }
+            return label
         }
-
-        if name == nil {
-            let outputDevSel = sel_registerName("outputDevice")
-            if context.responds(to: outputDevSel),
-               let dev = msgObjReturn(context, outputDevSel) as? NSObject,
-               let n = AirPlayPrivateAPI.string(dev, "name"),
-               !n.isEmpty, !n.hasPrefix("APEndpoint") {
-                name = n
-            }
+        let many = sel_registerName("outputDevices")
+        let single = sel_registerName("outputDevice")
+        let members = context.responds(to: many) ? msgObjReturn(context, many) as? [NSObject] : nil
+        let labels = (members ?? []).compactMap(speakerName).sorted()
+        let name: String?
+        if labels.isEmpty {
+            let device = context.responds(to: single) ? msgObjReturn(context, single) as? NSObject : nil
+            name = device.flatMap(speakerName)
+        } else {
+            name = labels.joined(separator: " + ")
         }
-
-        let outputDevSel = sel_registerName("outputDevice")
-        let hasDevice = context.responds(to: outputDevSel) && msgObjReturn(context, outputDevSel) != nil
+        let hasDevice = context.responds(to: single) && msgObjReturn(context, single) != nil
         let connected = AirPlayAvailability.isConnected(hasDevice: hasDevice, speakerName: name,
                                                         failedSpeakerName: streamingFailedFor)
 
@@ -357,25 +339,21 @@ final class AirPlayRouteManager: NSObject, ObservableObject {
     /// routed has played for a while, and starts again with the next sound.
     func routedAudioChanged(active: Bool) {
         dispatchPrecondition(condition: .onQueue(.main))
-        streamLock.lock()
-        // The time is read under the lock, where renderers start, so it and
-        // a renderer's start time compare in the order they happened.
-        let freshRenderer = idleTimer.update(active: active, now: ProcessInfo.processInfo.systemUptime,
-                                             rendererStartedAt: airPlayRenderer?.startedAt)
-        if freshRenderer {
-            // A session the speaker or macOS paused stays silent when the
-            // renderer that fed it simply carries on.
+        streamLock.withLock {
+            // Compare times under the lock that serialises renderer creation.
+            let restart = idleTimer.update(active: active, now: ProcessInfo.processInfo.systemUptime,
+                                           rendererStartedAt: airPlayRenderer?.startedAt)
+            guard restart else { return }
             stopRenderer()
             if !streams.isEmpty { startRendererIfNeeded() }
         }
-        streamLock.unlock()
-        guard active else {
+        if active {
+            idleCheck?.cancel()
+            idleCheck = nil
+            updateStreamCheck()
+        } else {
             scheduleIdleCheck()
-            return
         }
-        idleCheck?.cancel()
-        idleCheck = nil
-        updateStreamCheck()
     }
 
     private func scheduleIdleCheck() {
@@ -395,20 +373,18 @@ final class AirPlayRouteManager: NSObject, ObservableObject {
     }
 
     private func stopIfSilent() {
-        streamLock.lock()
-        let now = ProcessInfo.processInfo.systemUptime
-        let rendererStartedAt = airPlayRenderer?.startedAt
-        let remaining = idleTimer.secondsUntilStop(now: now, rendererStartedAt: rendererStartedAt)
-        if idleTimer.stopsForSilence(now: now, rendererStartedAt: rendererStartedAt) {
-            stopRenderer()
+        let remaining = streamLock.withLock { () -> TimeInterval? in
+            let now = ProcessInfo.processInfo.systemUptime
+            let start = airPlayRenderer?.startedAt
+            if idleTimer.stopsForSilence(now: now, rendererStartedAt: start) {
+                stopRenderer()
+                return 0
+            }
+            return idleTimer.secondsUntilStop(now: now, rendererStartedAt: start)
         }
-        streamLock.unlock()
         guard let remaining else { return }
-        guard remaining <= 0 else {
-            scheduleIdleCheck()
-            return
-        }
-        updateStreamCheck()
+        if remaining <= 0 { updateStreamCheck() }
+        else { scheduleIdleCheck() }
     }
 
     /// Runs the backup check exactly while the mixer is active and a renderer
@@ -564,22 +540,24 @@ struct AirPlayIdleTimer {
     /// fresh one; repeated reports of the same state answer false.
     @discardableResult
     mutating func update(active: Bool, now: TimeInterval, rendererStartedAt: TimeInterval?) -> Bool {
-        guard active else {
-            if silentSince == nil {
-                silentSince = now
-            }
+        if !active {
+            // Only the leading edge of silence starts a countdown.
+            silentSince = silentSince ?? now
             return false
         }
-        let pauseBegan = silentSince
-        silentSince = nil
+
+        // Consume the gap even if there is no renderer to replace.
+        defer { silentSince = nil }
         if isPaused {
             isPaused = false
             return true
         }
-        // Only a renderer that played through the pause can feed a session
-        // the speaker paused. One started since, for an app routed meanwhile
-        // or a rebuild, is fresh already: replacing it would only open a
-        // second session on the speaker.
+        return Self.needsFreshStream(afterSilenceSince: silentSince, now: now, rendererStartedAt: rendererStartedAt)
+    }
+
+    // A renderer created during the gap already opened a new session.
+    private static func needsFreshStream(afterSilenceSince pauseBegan: TimeInterval?, now: TimeInterval,
+                                         rendererStartedAt: TimeInterval?) -> Bool {
         guard let pauseBegan, let rendererStartedAt, rendererStartedAt < pauseBegan else { return false }
         return now - pauseBegan >= Self.freshStreamAfter
     }
@@ -633,16 +611,12 @@ struct AirPlayIdleTimer {
 /// registration removes only that registration, and if it was the one being
 /// heard (a discarded build) the lane falls back to the previous live one.
 final class AirPlayStreamRegistry: @unchecked Sendable {
-    private struct Entry {
-        let token: Int
-        let buffer: AudioRingBuffer
-    }
-
     private let mixer: MixingAudioSource
     private let lock = NSLock()
     private var nextToken = 0
-    /// Per app, oldest first; the last entry is the audible one.
-    private var lanes: [String: [Entry]] = [:]
+    private var streams: [Int: (app: String, buffer: AudioRingBuffer)] = [:]
+    // Newest token wins for each app. Keep predecessors for failed handoffs.
+    private var order: [String: [Int]] = [:]
 
     init(mixer: MixingAudioSource) {
         self.mixer = mixer
@@ -650,50 +624,43 @@ final class AirPlayStreamRegistry: @unchecked Sendable {
 
     func register(appID: String, buffer: AudioRingBuffer,
                   onEnd: @escaping (Int) -> Void) -> AirPlayStreamRegistration {
-        lock.lock()
-        defer { lock.unlock() }
-        nextToken += 1
-        let token = nextToken
-        lanes[appID, default: []].append(Entry(token: token, buffer: buffer))
-        // The mixer is updated under the same lock, so its lanes always match
-        // this bookkeeping even when registrations race. A buffer that becomes
-        // audible starts at its newest audio, never at a backlog; the feed
-        // queue skips there on the lane's first read, since only it reads rings.
-        mixer.setBuffer(buffer, forKey: appID, startingAt: buffer.writePosition)
+        let token = lock.withLock {
+            nextToken += 1
+            streams[nextToken] = (appID, buffer)
+            order[appID, default: []].append(nextToken)
+            activate(buffer, for: appID)
+            return nextToken
+        }
         return AirPlayStreamRegistration(token: token, onEnd: onEnd)
     }
 
+    private func activate(_ buffer: AudioRingBuffer, for app: String) {
+        // Record the cutover now. Only the feed queue may advance the reader.
+        mixer.setBuffer(buffer, forKey: app, startingAt: buffer.writePosition)
+    }
+
     var isEmpty: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return lanes.isEmpty
+        lock.withLock { streams.isEmpty }
     }
 
     /// Removes one registration; true when the mix has no lanes left.
     /// Removing a registration that is already gone changes nothing and
     /// reports false.
     func remove(_ token: Int) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let appID = lanes.first(where: { $0.value.contains { $0.token == token } })?.key,
-              var entries = lanes[appID],
-              let index = entries.firstIndex(where: { $0.token == token }) else { return false }
-        let wasAudible = index == entries.count - 1
-        entries.remove(at: index)
-        if let fallback = entries.last {
-            lanes[appID] = entries
-            if wasAudible {
-                // Nobody read the fallback while it was hidden, so it is full
-                // of old audio; playing that would delay the app for good. A
-                // feed step may still be reading it right now, so the skip is
-                // left to the lane's next read on the feed queue.
-                mixer.setBuffer(fallback.buffer, forKey: appID, startingAt: fallback.buffer.writePosition)
+        lock.withLock {
+            guard let app = streams.removeValue(forKey: token)?.app else { return false }
+            let audible = order[app]?.last == token
+            order[app]?.removeAll { $0 == token }
+            if audible {
+                if let previous = order[app]?.last, let fallback = streams[previous] {
+                    activate(fallback.buffer, for: app)
+                } else {
+                    order[app] = nil
+                    mixer.removeBuffer(forKey: app)
+                }
             }
-        } else {
-            lanes.removeValue(forKey: appID)
-            mixer.removeBuffer(forKey: appID)
+            return streams.isEmpty
         }
-        return lanes.isEmpty
     }
 }
 
@@ -832,26 +799,34 @@ final class AudioRingBuffer: @unchecked Sendable {
     /// `frames` holds `channels` interleaved samples per frame: a mono source
     /// plays on both sides, and only the first two of more channels are kept.
     func write(frames: UnsafePointer<Float>, frameCount: Int, channels: Int = 2, gain: Float) {
-        guard channels > 0 else { return }
-        let t = OSAtomicAdd64Barrier(0, tail)
-        let h = OSAtomicAdd64Barrier(0, head)
-        let used = min(capacityFrames, max(0, Int(t - h)))
-        let count = min(frameCount, capacityFrames - used)
-        guard count > 0 else { return }
+        guard channels > 0, frameCount > 0 else { return }
+        let start = writePosition
+        let occupied = max(0, Int(start - OSAtomicAdd64Barrier(0, head)))
+        let accepted = min(capacityFrames - occupied, frameCount)
+        guard accepted > 0 else { return }
 
-        let mask = Int64(capacityFrames - 1)
-        let right = min(1, channels - 1)
-        let start = previousGain ?? gain
-        previousGain = gain
-        let step = (gain - start) / Float(count)
-        for i in 0..<count {
-            let level = start + Float(i) * step
-            let slot = Int((t + Int64(i)) & mask) * 2
-            let frame = i * channels
-            storage[slot] = frames[frame] * level
-            storage[slot + 1] = frames[frame + right] * level
+        let initial = previousGain ?? gain
+        let slope = (gain - initial) / Float(accepted)
+        let right = channels == 1 ? 0 : 1
+        var slot = Int(start) & (capacityFrames - 1)
+        var offset = 0
+        // At most two contiguous runs. Keep the ramp index absolute
+        // across the wrap and publish only once both runs are complete.
+        while offset < accepted {
+            let limit = offset + min(accepted - offset, capacityFrames - slot)
+            var output = storage + slot * 2
+            while offset < limit {
+                let input = frames + offset * channels
+                let scale = initial + Float(offset) * slope
+                output[0] = input[0] * scale
+                output[1] = input[right] * scale
+                output += 2
+                offset += 1
+            }
+            slot = 0
         }
-        _ = OSAtomicAdd64Barrier(Int64(count), tail)
+        previousGain = gain
+        _ = OSAtomicAdd64Barrier(Int64(accepted), tail)
     }
 
     /// How far the producer has written. Safe to read from any thread: it
@@ -876,23 +851,20 @@ final class AudioRingBuffer: @unchecked Sendable {
     /// Consumer: Called from the AirPlay streaming feed queue.
     @discardableResult
     func read(into destination: UnsafeMutablePointer<Float>, frameCount: Int) -> Int {
-        let h = OSAtomicAdd64Barrier(0, head)
-        let t = OSAtomicAdd64Barrier(0, tail)
-        let count = min(frameCount, max(0, Int(t - h)))
-
-        let mask = Int64(capacityFrames - 1)
-        for i in 0..<count {
-            let slot = Int((h + Int64(i)) & mask) * 2
-            destination[i * 2] = storage[slot]
-            destination[i * 2 + 1] = storage[slot + 1]
+        guard frameCount > 0 else { return 0 }
+        let start = OSAtomicAdd64Barrier(0, head)
+        let ready = min(frameCount, max(0, Int(writePosition - start)))
+        let slot = Int(start) & (capacityFrames - 1)
+        let contiguous = min(ready, capacityFrames - slot)
+        destination.update(from: storage + 2 * slot, count: 2 * contiguous)
+        if ready > contiguous {
+            (destination + 2 * contiguous).update(from: storage, count: 2 * (ready - contiguous))
         }
-        if count < frameCount {
-            (destination + count * 2).update(repeating: 0, count: (frameCount - count) * 2)
+        if ready < frameCount {
+            (destination + ready * 2).update(repeating: 0, count: 2 * (frameCount - ready))
         }
-        if count > 0 {
-            _ = OSAtomicAdd64Barrier(Int64(count), head)
-        }
-        return count
+        if ready > 0 { _ = OSAtomicAdd64Barrier(Int64(ready), head) }
+        return ready
     }
 }
 
@@ -900,7 +872,8 @@ final class AudioRingBuffer: @unchecked Sendable {
 final class LinearResampler: @unchecked Sendable {
     private let buffer: AudioRingBuffer
     private var phase: Double = 0
-    private var carry: [Float] = []
+    // The unconsumed suffix stays in scratch between feed calls.
+    private var retainedFrames = 0
     private var scratch = [Float](repeating: 0, count: 8192 * 2)
 
     /// Where this lane starts reading, applied by its first read on the feed
@@ -931,7 +904,7 @@ final class LinearResampler: @unchecked Sendable {
         let rate = buffer.sampleRate
         if buffer.availableFrames > Int(rate * Self.maximumBacklog) {
             buffer.skip(to: buffer.writePosition - Int64(rate * Self.keptBacklog))
-            carry.removeAll(keepingCapacity: true)
+            retainedFrames = 0
             phase = 0
         }
         guard frameCount > 0 else { return }
@@ -940,47 +913,36 @@ final class LinearResampler: @unchecked Sendable {
 
         if abs(ratio - 1.0) < 0.0001 {
             buffer.read(into: destination, frameCount: frameCount)
-            carry.removeAll(keepingCapacity: true)
+            retainedFrames = 0
             phase = 0
             return
         }
 
-        let totalNeeded = Int(phase + Double(frameCount - 1) * ratio) + 2
-        let carryFrames = carry.count / 2
-        let freshNeeded = max(0, totalNeeded - carryFrames)
-
-        if scratch.count < totalNeeded * 2 {
-            scratch = [Float](repeating: 0, count: totalNeeded * 2)
+        let required = Int(phase + Double(frameCount - 1) * ratio) + 2
+        if scratch.count < required * 2 {
+            scratch.append(contentsOf: repeatElement(0, count: required * 2 - scratch.count))
         }
-
-        scratch.withUnsafeMutableBufferPointer { sourceBuffer in
-            guard let source = sourceBuffer.baseAddress else { return }
-            for (index, sample) in carry.enumerated() { source[index] = sample }
-            if freshNeeded > 0 {
-                buffer.read(into: source + carry.count, frameCount: freshNeeded)
+        scratch.withUnsafeMutableBufferPointer { samples in
+            guard let base = samples.baseAddress else { return }
+            if retainedFrames < required {
+                buffer.read(into: base + retainedFrames * 2, frameCount: required - retainedFrames)
             }
-
             for frame in 0..<frameCount {
                 let position = phase + Double(frame) * ratio
-                let index = min(Int(position), totalNeeded - 2)
-                let fraction = Float(position - Double(index))
-
-                let left0 = source[index * 2]
-                let right0 = source[index * 2 + 1]
-                let left1 = source[(index + 1) * 2]
-                let right1 = source[(index + 1) * 2 + 1]
-
-                destination[frame * 2] = left0 + (left1 - left0) * fraction
-                destination[frame * 2 + 1] = right0 + (right1 - right0) * fraction
+                let lower = Int(position)
+                let weight = Float(position - Double(lower))
+                let pair = base + lower * 2
+                for side in 0..<2 {
+                    let a = pair[side]
+                    destination[2 * frame + side] = a + (pair[side + 2] - a) * weight
+                }
             }
-
-            let endPosition = phase + Double(frameCount) * ratio
-            let consumed = min(Int(endPosition), totalNeeded)
-            phase = endPosition - Double(consumed)
-
-            carry.removeAll(keepingCapacity: true)
-            for index in (consumed * 2)..<(totalNeeded * 2) {
-                carry.append(source[index])
+            let next = phase + Double(frameCount) * ratio
+            let drop = min(required, Int(next))
+            phase = next - Double(drop)
+            retainedFrames = required - drop
+            if drop > 0 && retainedFrames > 0 {
+                memmove(base, base + drop * 2, retainedFrames * 2 * MemoryLayout<Float>.stride)
             }
         }
     }
@@ -1020,32 +982,39 @@ final class MixingAudioSource: @unchecked Sendable {
     }
 
     func readFrames(into buffer: UnsafeMutablePointer<Int16>, frameCount: Int) {
-        lock.lock()
-        let lanes = Array(resamplers.values)
-        lock.unlock()
-
+        // Lane ownership can change while the feed queue renders this block.
+        let lanes = lock.withLock { Array(resamplers.values) }
         let samples = frameCount * 2
-        if mixBus.count < samples {
-            mixBus = [Float](repeating: 0, count: samples)
-            laneBus = [Float](repeating: 0, count: samples)
+        if samples > mixBus.count {
+            mixBus = .init(repeating: 0, count: samples)
+        }
+        if lanes.count > 1 && samples > laneBus.count {
+            laneBus = .init(repeating: 0, count: samples)
         }
 
-        mixBus.withUnsafeMutableBufferPointer { mix in
-            guard let mixBase = mix.baseAddress else { return }
-            for index in 0..<samples { mixBase[index] = 0 }
-
-            laneBus.withUnsafeMutableBufferPointer { lane in
-                guard let laneBase = lane.baseAddress else { return }
-                for resampler in lanes {
-                    resampler.read(into: laneBase, frameCount: frameCount)
-                    for index in 0..<samples { mixBase[index] += laneBase[index] }
+        mixBus.withUnsafeMutableBufferPointer { bus in
+            guard let mix = bus.baseAddress else { return }
+            // Every read fills the whole block, including silence on underrun.
+            // A single app therefore needs neither a scratch copy nor a sum.
+            if let first = lanes.first {
+                first.read(into: mix, frameCount: frameCount)
+            } else {
+                mix.update(repeating: 0, count: samples)
+            }
+            if lanes.count > 1 {
+                laneBus.withUnsafeMutableBufferPointer { scratch in
+                    guard let input = scratch.baseAddress else { return }
+                    for lane in lanes.dropFirst() {
+                        lane.read(into: input, frameCount: frameCount)
+                        for i in 0..<samples { mix[i] += input[i] }
+                    }
                 }
             }
-            limiter.process(mixBase, frames: frameCount, channels: 2, release: limiterRelease)
 
-            for index in 0..<samples {
-                let scaled = mixBase[index] * 32_767
-                buffer[index] = Int16(max(-32_768, min(32_767, scaled)))
+            // Even with no lanes the limiter may still have delayed audio.
+            limiter.process(mix, frames: frameCount, channels: 2, release: limiterRelease)
+            for i in 0..<samples {
+                buffer[i] = Int16(max(-32_768, min(32_767, mix[i] * 32_767)))
             }
         }
     }
@@ -1066,13 +1035,18 @@ struct AirPlayRendererWatch {
     mutating func shouldReport(failed: Bool, ready: Bool, playing: Bool, now: TimeInterval) -> Bool {
         guard !reported else { return false }
         if startedAt == nil { startedAt = now }
-        hasPlayed = hasPlayed || playing
-        if ready || !playing || lastReady == nil { lastReady = now }
-        let stalled = now - (lastReady ?? now) > Self.stallLimit
-        let neverStarted = !hasPlayed && now - (startedAt ?? now) > Self.startLimit
-        guard failed || stalled || neverStarted else { return false }
-        reported = true
-        return true
+
+        // A stopped clock ends a stall, but never restarts the connection timeout.
+        if playing {
+            hasPlayed = true
+            let progress = ready ? now : (lastReady ?? now)
+            lastReady = progress
+            reported = failed || now - progress > Self.stallLimit
+        } else {
+            lastReady = now
+            reported = failed || (!hasPlayed && now - (startedAt ?? now) > Self.startLimit)
+        }
+        return reported
     }
 }
 
@@ -1147,62 +1121,69 @@ final class AirPlayRenderer: @unchecked Sendable {
     private let targetLookahead = 0.75
 
     private func provide() {
-        if watch.shouldReport(failed: renderer.status == .failed, ready: renderer.isReadyForMoreMediaData,
-                              playing: CMTimeGetSeconds(synchronizer.currentTime()) > 0.1,
-                              now: ProcessInfo.processInfo.systemUptime) {
-            let failure = onFailure
-            DispatchQueue.main.async { failure?() }
+        checkRendererHealth()
+        let clock = synchronizer.currentTime()
+        if CMTimeCompare(nextPTS, clock) < 0 {
+            // Skip late chunks and leave a 50 ms cushion for the first new one.
+            let lead = CMTime(value: CMTimeValue(sampleRate * 0.05), timescale: CMTimeScale(sampleRate))
+            nextPTS = CMTimeAdd(clock, lead)
         }
-        // A feed that fell behind the playback clock would enqueue late
-        // chunks back to back; restart the timeline just ahead of it instead.
-        let now = synchronizer.currentTime()
-        if CMTimeCompare(nextPTS, now) < 0 {
-            nextPTS = CMTimeAdd(now, CMTime(value: CMTimeValue(sampleRate * 0.05), timescale: CMTimeScale(sampleRate)))
-        }
-        while renderer.isReadyForMoreMediaData {
-            let lookahead = CMTimeGetSeconds(CMTimeSubtract(nextPTS, synchronizer.currentTime()))
-            if lookahead > targetLookahead { break }
 
-            guard let buffer = makeSampleBuffer() else { break }
-            renderer.enqueue(buffer)
+        // Recheck both clocks after each enqueue. An indeterminate distance
+        // doesn't establish that we've exceeded the lookahead.
+        while renderer.isReadyForMoreMediaData {
+            let distance = CMTimeSubtract(nextPTS, synchronizer.currentTime())
+            if CMTimeGetSeconds(distance) > targetLookahead { return }
+            guard let chunk = makeSampleBuffer() else { return }
+            renderer.enqueue(chunk)
         }
     }
 
+    private func checkRendererHealth() {
+        let report = watch.shouldReport(
+            failed: renderer.status == .failed,
+            ready: renderer.isReadyForMoreMediaData,
+            playing: CMTimeGetSeconds(synchronizer.currentTime()) > 0.1,
+            now: ProcessInfo.processInfo.systemUptime)
+        guard report else { return }
+        DispatchQueue.main.async { [onFailure] in onFailure?() }
+    }
+
     private func makeSampleBuffer() -> CMSampleBuffer? {
-        let format = formatDescription
-        let frames = framesPerChunk
-        let byteCount = frames * 4 // 2ch * Int16
+        let frameDuration = CMTime(value: 1, timescale: CMTimeScale(sampleRate))
+        let bytesPerFrame = 2 * MemoryLayout<Int16>.stride
+        guard let data = renderStereoBlock(frames: framesPerChunk) else { return nil }
+        var timing = CMSampleTimingInfo(duration: frameDuration, presentationTimeStamp: nextPTS,
+                                        decodeTimeStamp: .invalid)
+        var size = bytesPerFrame
+        var sample: CMSampleBuffer?
+        let status = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault, dataBuffer: data, formatDescription: formatDescription,
+            sampleCount: framesPerChunk, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
+        guard status == noErr, let sample else { return nil }
 
-        var pcm = [Int16](repeating: 0, count: frames * 2)
-        pcm.withUnsafeMutableBufferPointer { source.readFrames(into: $0.baseAddress!, frameCount: frames) }
+        nextPTS = CMTimeAdd(nextPTS, CMTimeMultiply(frameDuration, multiplier: Int32(framesPerChunk)))
+        return sample
+    }
 
-        var blockBuffer: CMBlockBuffer?
-        guard CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
-            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
-            offsetToData: 0, dataLength: byteCount, flags: 0, blockBufferOut: &blockBuffer
-        ) == kCMBlockBufferNoErr, let block = blockBuffer else { return nil }
-
-        let copied = pcm.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block,
-                                          offsetIntoDestination: 0, dataLength: byteCount)
+    private func renderStereoBlock(frames: Int) -> CMBlockBuffer? {
+        // Consume exactly one chunk even if Core Media rejects the block.
+        // The source writes every sample, including silence on underrun.
+        withUnsafeTemporaryAllocation(of: Int16.self, capacity: frames * 2) { samples in
+            guard let start = samples.baseAddress else { return nil }
+            source.readFrames(into: start, frameCount: frames)
+            let length = UnsafeRawBufferPointer(samples).count
+            var storage: CMBlockBuffer?
+            let status = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: length,
+                blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                dataLength: length, flags: 0, blockBufferOut: &storage)
+            guard status == kCMBlockBufferNoErr, let storage else { return nil }
+            let copy = CMBlockBufferReplaceDataBytes(with: start, blockBuffer: storage,
+                                                     offsetIntoDestination: 0, dataLength: length)
+            return copy == kCMBlockBufferNoErr ? storage : nil
         }
-        guard copied == kCMBlockBufferNoErr else { return nil }
-
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: CMTimeScale(sampleRate)),
-            presentationTimeStamp: nextPTS, decodeTimeStamp: .invalid
-        )
-        var sampleSize = 4
-        var sampleBuffer: CMSampleBuffer?
-        guard CMSampleBufferCreateReady(
-            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
-            sampleCount: frames, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-            sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &sampleBuffer
-        ) == noErr, let buffer = sampleBuffer else { return nil }
-
-        nextPTS = CMTimeAdd(nextPTS, CMTime(value: CMTimeValue(frames), timescale: CMTimeScale(sampleRate)))
-        return buffer
     }
 }
 
@@ -1215,35 +1196,36 @@ extension AirPlayRouteManager: AVRoutePickerViewDelegate {
     }
 
     func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
-        let generation = pickerGeneration
-        // A picker already replaced, its window gone, leaves the flag to the
-        // one presenting now.
-        let isCurrent = routePickerView === fallbackPicker
-        if isCurrent {
-            // Asynchronously, so AppKit finishes tearing the picker down first.
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.fallbackPicker === routePickerView else { return }
-                self.fallbackWindow?.orderOut(nil)
-                self.fallbackWindow = nil
-                self.fallbackPicker = nil
-            }
+        // Even a replaced picker may have initiated a connection.
+        guard routePickerView === fallbackPicker else {
+            refreshAfterRouteSelection()
+            return
         }
+
+        let generation = pickerGeneration
+        // Let AppKit finish dismissal before retiring this particular window.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.fallbackPicker === routePickerView else { return }
+            self.fallbackWindow?.orderOut(nil)
+            self.fallbackWindow = nil
+            self.fallbackPicker = nil
+        }
+        refreshAfterRouteSelection()
+
+        // Ignore the dismissing click without clearing a newer presentation.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard self?.pickerGeneration == generation else { return }
+            Self.isPresentingPicker = false
+        }
+    }
+
+    private func refreshAfterRouteSelection() {
         refreshActiveDevice()
-        // Choosing a speaker completes about a second after the picker closes.
-        // The context's notifications normally report it; a few bounded checks
-        // cover a connection that finishes without one. Only after the picker
-        // was used, so nothing runs while AirPlay sits unused.
+        // Some connections finish after dismissal without a context notification.
         for delay in [1.0, 2.5, 5.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.refreshActiveDevice()
             }
-        }
-        // Stays set a moment, so the click that closed the list does not also
-        // close the panel. A list opened again meanwhile keeps it set.
-        guard isCurrent else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self, self.pickerGeneration == generation else { return }
-            Self.isPresentingPicker = false
         }
     }
 }

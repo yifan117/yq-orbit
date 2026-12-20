@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Validate complete event batches before pairing moves.
 
 import AppKit
 import CoreServices
@@ -23,6 +24,45 @@ final class TrashAppWatcher {
         wanted ? start() : stop()
     }
 
+    /// A dropped event anywhere invalidates the whole batch, including any
+    /// apparent move before the gap. Never advance the pairing state partway.
+    private struct Rename {
+        let path: String
+        let inode: UInt64
+        let id: FSEventStreamEventId
+
+        static func batch(_ records: [[String: Any]], flags: UnsafeBufferPointer<FSEventStreamEventFlags>,
+                          ids: UnsafeBufferPointer<FSEventStreamEventId>) -> [Rename]? {
+            let gap = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs
+                | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
+                | kFSEventStreamEventFlagEventIdsWrapped)
+            let required = FSEventStreamEventFlags(kFSEventStreamEventFlagItemRenamed
+                | kFSEventStreamEventFlagItemIsDir)
+            var result: [Rename] = []
+            for (index, bits) in flags.enumerated() {
+                guard bits & gap == 0 else { return nil }
+                guard bits & required == required,
+                      let path = records[index]["path"] as? String,
+                      let number = records[index]["fileID"] as? NSNumber else { continue }
+                result.append(Rename(path: path, inode: number.uint64Value, id: ids[index]))
+            }
+            return result
+        }
+    }
+
+    private func receive(_ events: [Rename]?) {
+        guard let events else {
+            renames = UninstallerSupport.TrashRenames()
+            return
+        }
+        for event in events {
+            let url = URL(fileURLWithPath: event.path, isDirectory: true)
+            if let move = renames.accept(url, inode: event.inode, eventID: event.id, home: home) {
+                offer(move)
+            }
+        }
+    }
+
     private func start() {
         guard stream == nil else { return }
         let roots = ["/Applications", home.appendingPathComponent("Applications").path,
@@ -34,22 +74,8 @@ final class TrashAppWatcher {
             guard stream == watcher.stream,
                   let records = unsafeBitCast(paths, to: NSArray.self) as? [[String: Any]],
                   records.count == count else { return }
-            let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs
-                | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
-                | kFSEventStreamEventFlagEventIdsWrapped)
-            guard !(0..<count).contains(where: { flags[$0] & lost != 0 }) else {
-                watcher.renames = UninstallerSupport.TrashRenames()
-                return
-            }
-            let rename = FSEventStreamEventFlags(kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemIsDir)
-            for index in 0..<count where flags[index] & rename == rename {
-                guard let path = records[index]["path"] as? String,
-                      let inode = records[index]["fileID"] as? NSNumber else { continue }
-                if let move = watcher.renames.accept(URL(fileURLWithPath: path, isDirectory: true),
-                                                     inode: inode.uint64Value, eventID: ids[index], home: watcher.home) {
-                    watcher.offer(move)
-                }
-            }
+            watcher.receive(Rename.batch(records, flags: UnsafeBufferPointer(start: flags, count: count),
+                                          ids: UnsafeBufferPointer(start: ids, count: count)))
         }
         guard let created = FSEventStreamCreate(nil, callback, nil, roots as CFArray,
                                                 FSEventStreamEventId(kFSEventStreamEventIdSinceNow),

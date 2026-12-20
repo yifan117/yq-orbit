@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share typed accessibility reads while distinguishing disappeared windows.
 
 import AppKit
 import ApplicationServices
@@ -9,20 +10,26 @@ typealias NotchNotificationReader = NotchNotificationReaderCore<NotchNativeNotif
 extension NotchNotificationReaderCore where Access == NotchNativeNotificationAccess {
     convenience init(pid: pid_t, cancellation: DispatchWorkItem) {
         let bundle = Bundle(path: "/System/Library/CoreServices/NotificationCenter.app")
-        let closeTitle = bundle?.localizedString(forKey: "Close", value: "Close", table: "Localizable") ?? "Close"
-        self.init(access: NotchNativeNotificationAccess(pid: pid),
-                  allowed: { !cancellation.isCancelled && NotchNotificationSupport.isEnabled() && AXIsProcessTrusted() },
-                  sourceApplicationName: { labels in
-                      guard !labels.isEmpty else { return nil }
-                      return NotchNotificationSources.source(for: labels)?.name
-                  }, allowsNativeClose: { NotchNotificationSupport.dismissesNative() }, nativeCloseTitle: closeTitle,
-                  displays: {
-                      var count: UInt32 = 0
-                      guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
-                      var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
-                      guard CGGetActiveDisplayList(count, &displays, &count) == .success else { return [] }
-                      return displays.prefix(Int(count)).map(CGDisplayBounds)
-                  })
+        let close = bundle?.localizedString(forKey: "Close", value: "Close", table: "Localizable")
+        self.init(
+            access: NotchNativeNotificationAccess(pid: pid),
+            allowed: { !cancellation.isCancelled && NotchNotificationSupport.isEnabled() && AXIsProcessTrusted() },
+            sourceApplicationName: { labels in
+                labels.isEmpty ? nil : NotchNotificationSources.source(for: labels)?.name
+            },
+            allowsNativeClose: { NotchNotificationSupport.dismissesNative() },
+            nativeCloseTitle: close ?? "Close",
+            displays: Self.activeDisplayFrames
+        )
+    }
+
+    private static func activeDisplayFrames() -> [CGRect] {
+        var capacity: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &capacity) == .success, capacity > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(capacity))
+        var written: UInt32 = 0
+        guard CGGetActiveDisplayList(capacity, &ids, &written) == .success else { return [] }
+        return ids.prefix(Int(written)).map(CGDisplayBounds)
     }
 }
 
@@ -47,16 +54,15 @@ enum NotchNotificationSources {
     }
 
     static func source(for labels: [String]) -> (name: String, bundleIdentifier: String)? {
-        let running = NSWorkspace.shared.runningApplications.compactMap { app -> Identity? in
-            guard let name = app.localizedName, let identifier = app.bundleIdentifier else { return nil }
-            return (name, identifier)
+        let running: [Identity] = NSWorkspace.shared.runningApplications.compactMap { app in
+            guard let name = app.localizedName, let id = app.bundleIdentifier else { return nil }
+            return (name, id)
         }
-        let installed = lock.withLock { self.installed }
-        guard let identifier = NotchNotificationSupport.sourceBundleIdentifier(
-            for: labels, running: running, installed: installed) else { return nil }
-        guard let name = (running.first { $0.bundleIdentifier == identifier }
-                          ?? installed.first { $0.bundleIdentifier == identifier })?.name else { return nil }
-        return (name, identifier)
+        let catalog = lock.withLock { installed }
+        guard let id = NotchNotificationSupport.sourceBundleIdentifier(
+            for: labels, running: running, installed: catalog) else { return nil }
+        // A running app may have a different display name from its installed alias.
+        return [running, catalog].joined().first { $0.bundleIdentifier == id }
     }
 }
 
@@ -73,9 +79,7 @@ struct NotchNativeNotificationAccess: NotchNotificationAccess {
     }
 
     func windows() throws -> [AXUIElement] {
-        guard let value = try value(application, kAXWindowsAttribute) else { return [] }
-        guard let elements = value as? [AXUIElement] else { throw Failure.unavailable }
-        return elements
+        try elements(application, kAXWindowsAttribute)
     }
 
     func hasFocusedWindow() throws -> Bool {
@@ -94,9 +98,13 @@ struct NotchNativeNotificationAccess: NotchNotificationAccess {
     }
 
     func children(_ element: AXUIElement) throws -> [AXUIElement] {
-        guard let value = try value(element, kAXChildrenAttribute) else { return [] }
-        guard let elements = value as? [AXUIElement] else { throw Failure.unavailable }
-        return elements
+        try elements(element, kAXChildrenAttribute)
+    }
+
+    private func elements(_ element: Element, _ key: String) throws -> [Element] {
+        guard let raw = try value(element, key) else { return [] }
+        guard let list = raw as? [Element] else { throw Failure.unavailable }
+        return list
     }
 
     func actions(_ element: AXUIElement) throws -> [String] {
@@ -112,21 +120,17 @@ struct NotchNativeNotificationAccess: NotchNotificationAccess {
     /// space as the display bounds the core compares against. Nil once the
     /// window is gone or when it has no position to move.
     func frame(_ element: AXUIElement) throws -> CGRect? {
-        AXUIElementSetMessagingTimeout(element, 0.1)
-        var result: CFTypeRef?
-        let error = AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &result)
-        if [.invalidUIElement, .noValue, .attributeUnsupported].contains(error) { return nil }
-        guard error == .success, let position = result, let size = try value(element, kAXSizeAttribute) else {
+        guard let position = try value(element, kAXPositionAttribute, acceptsMissingElement: true) else { return nil }
+        guard let size = try value(element, kAXSizeAttribute),
+              CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else {
             throw Failure.unavailable
         }
-        guard CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else {
+        var rect = CGRect.zero
+        guard AXValueGetValue(unsafeBitCast(position, to: AXValue.self), .cgPoint, &rect.origin),
+              AXValueGetValue(unsafeBitCast(size, to: AXValue.self), .cgSize, &rect.size) else {
             throw Failure.unavailable
         }
-        var origin = CGPoint.zero
-        var extent = CGSize.zero
-        guard AXValueGetValue(unsafeBitCast(position, to: AXValue.self), .cgPoint, &origin),
-              AXValueGetValue(unsafeBitCast(size, to: AXValue.self), .cgSize, &extent) else { throw Failure.unavailable }
-        return CGRect(origin: origin, size: extent)
+        return rect
     }
 
     func press(_ element: AXUIElement) -> Bool {
@@ -147,10 +151,12 @@ struct NotchNativeNotificationAccess: NotchNotificationAccess {
 
     func same(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool { CFEqual(lhs, rhs) }
 
-    private func value(_ element: AXUIElement, _ attribute: String, allowsUnsupported: Bool = true) throws -> CFTypeRef? {
+    private func value(_ element: AXUIElement, _ attribute: String, allowsUnsupported: Bool = true,
+                       acceptsMissingElement: Bool = false) throws -> CFTypeRef? {
         AXUIElementSetMessagingTimeout(element, 0.1)
         var result: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &result)
+        if acceptsMissingElement && error == .invalidUIElement { return nil }
         if error == .noValue || (allowsUnsupported && error == .attributeUnsupported) { return nil }
         guard error == .success else { throw Failure.unavailable }
         return result

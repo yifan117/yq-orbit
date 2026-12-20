@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Use a single menu display snapshot and share pointer frame fallbacks.
 
 import AppKit
 
@@ -33,7 +34,8 @@ extension NSScreen {
     /// wrong answer for it: `main` follows the key window, so on a second
     /// display it points at a screen with no menu bar on it.
     static var withMenuBar: NSScreen? {
-        screens.first { $0.frame.origin == .zero } ?? screens.first
+        let displays = screens
+        return displays.first { $0.frame.origin == .zero } ?? displays.first
     }
 
     /// A visible frame to lay a summoned panel out against, guaranteed non-nil.
@@ -42,12 +44,19 @@ extension NSScreen {
     /// momentarily no display. Nothing renders in the no-display case anyway,
     /// so the exact fallback rectangle is immaterial.
     static var pointerVisibleFrame: CGRect {
-        (withMouse ?? screens.first)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        pointerBounds(\.visibleFrame)
     }
 
     /// The whole screen under the pointer, menu bar and Dock included, for a
     /// surface that opens over them.
     static var pointerFrame: CGRect {
-        (withMouse ?? screens.first)?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        pointerBounds(\.frame)
+    }
+
+    private static func pointerBounds(_ bounds: KeyPath<NSScreen, CGRect>) -> CGRect {
+        guard let screen = withMouse ?? screens.first else {
+            return CGRect(x: 0, y: 0, width: 1440, height: 900)
+        }
+        return screen[keyPath: bounds]
     }
 }

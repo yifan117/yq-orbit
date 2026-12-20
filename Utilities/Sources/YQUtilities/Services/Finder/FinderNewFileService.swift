@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Recheck configuration when presenting a destination picker.
 
 import AppKit
 import FinderSync
@@ -77,23 +78,25 @@ enum FinderNewFileService {
 
     static func importTemplate(_ source: URL,
                                completion: @escaping (Result<FinderNewFileItem.Template, Error>) -> Void) {
-        guard acceptsNewWork, let ticket = io.ticket else {
-            completion(.failure(CocoaError(.userCancelled)))
-            return
+        typealias Import = Result<FinderNewFileItem.Template, Error>
+        let cancelled = Import.failure(CocoaError(.userCancelled))
+        guard acceptsNewWork, let ticket = io.ticket else { return completion(cancelled) }
+
+        func readTemplate() -> Import {
+            guard io.isCurrent(ticket) else { return cancelled }
+            return Result { try FinderNewFileTemplateStore.importFile(source) }
         }
-        io.enqueue({
-            Result { () throws -> FinderNewFileItem.Template in
-                guard io.isCurrent(ticket) else { throw CocoaError(.userCancelled) }
-                return try FinderNewFileTemplateStore.importFile(source)
+
+        // Revocation can race the file operation. Queue cleanup before
+        // notifying the caller so the IO group also tracks that cleanup.
+        io.enqueue(readTemplate) { result in
+            if io.isCurrent(ticket) {
+                completion(result)
+            } else {
+                if case let .success(orphan) = result { removeTemplate(orphan) }
+                completion(cancelled)
             }
-        }, completion: { result in
-            guard io.isCurrent(ticket) else {
-                if case .success(let template) = result { removeTemplate(template) }
-                completion(.failure(CocoaError(.userCancelled)))
-                return
-            }
-            completion(result)
-        })
+        }
     }
 
     /// Finder Sync enablement is a PlugInKit user election, not a TCC grant.
@@ -149,15 +152,19 @@ enum FinderNewFileService {
     }
 
     private static func handle(_ request: FinderNewFileRequest) {
-        guard !quitting, enabled, extensionEnabled,
-              let id = request.customID ?? request.kind?.itemID,
-              let item = items.first(where: { $0.id == id && $0.isEnabled }),
-              replayGuard.accept(request), let ticket = io.ticket else { return }
-        if let directory = request.directory {
-            enqueueCreation(of: item, in: directory, ticket: ticket)
-        } else {
-            chooseDirectory(for: item, ticket: ticket)
+        guard let item = requestedItem(for: request) else { return }
+        // Consume a validated request once, even if I/O has just suspended.
+        guard replayGuard.accept(request), let ticket = io.ticket else { return }
+        switch request.directory {
+        case let directory?: enqueueCreation(of: item, in: directory, ticket: ticket)
+        case nil: chooseDirectory(for: item, ticket: ticket)
         }
+    }
+
+    private static func requestedItem(for request: FinderNewFileRequest) -> FinderNewFileItem? {
+        guard !quitting, enabled, extensionEnabled else { return nil }
+        guard let id = request.customID ?? request.kind?.itemID else { return nil }
+        return items.first { $0.id == id && $0.isEnabled }
     }
 
     private static func cancelDestinationPanel() {
@@ -183,23 +190,32 @@ enum FinderNewFileService {
         DispatchQueue.global(qos: .userInitiated).async {
             let suggestedPath = FinderBridge.insertionLocationPath(requestPermission: false)
             FinderNewFileIO.onMain {
-                guard destinationPanel === panel else { return }
-                guard !quitting, io.isCurrent(ticket), enabled, extensionEnabled,
-                      items.contains(item) else { cancelDestinationPanel(); return }
-                if let suggestedPath {
-                    panel.directoryURL = URL(fileURLWithPath: suggestedPath, isDirectory: true)
-                }
-                NSApp.activate(ignoringOtherApps: true)
-                panel.begin { [weak panel] response in
-                    guard let panel, destinationPanel === panel else { return }
-                    destinationPanel = nil
-                    guard response == .OK, let directory = panel.url, !quitting,
-                          FinderNewFileRequest.isLocalDirectoryURL(directory) else { return }
-                    enqueueCreation(of: item, in: directory, ticket: ticket)
-                }
-                panel.makeKeyAndOrderFront(nil)
+                present(panel, for: item, ticket: ticket, suggestion: suggestedPath)
             }
         }
+    }
+
+    private static func present(_ panel: NSOpenPanel, for item: FinderNewFileItem,
+                                ticket: UUID, suggestion: String?) {
+        guard panel === destinationPanel else { return }
+        guard !quitting && io.isCurrent(ticket) && configured(item) else {
+            cancelDestinationPanel()
+            return
+        }
+        if let suggestion { panel.directoryURL = URL(fileURLWithPath: suggestion, isDirectory: true) }
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak panel] result in
+            guard let panel, panel === destinationPanel else { return }
+            destinationPanel = nil
+            guard result == .OK, let folder = panel.url, !quitting,
+                  FinderNewFileRequest.isLocalDirectoryURL(folder) else { return }
+            enqueueCreation(of: item, in: folder, ticket: ticket)
+        }
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private static func configured(_ item: FinderNewFileItem) -> Bool {
+        enabled && extensionEnabled && items.contains(item)
     }
 
     private static func enqueueCreation(of item: FinderNewFileItem, in directory: URL, ticket: UUID) {
@@ -207,7 +223,7 @@ enum FinderNewFileService {
         // I/O, recheck the main-thread configuration: a waiting request must
         // not run after disablement, editing or a permission reset.
         io.enqueueCreation(in: directory, ticket: ticket, isConfigured: {
-            enabled && extensionEnabled && items.contains(item)
+            configured(item)
         }) { directory in
             do {
                 _ = try FinderNewFileCreator.create(item, in: directory,

@@ -148,6 +148,14 @@ final class OrbitPanel: NSPanel {
     case .appearance: desktop.palette(tool: .appearance)
     case .tabs: QuickBarEditor.shared.show(state)
     case .tools: desktop.palette()
+    case .clipboard: state.openTools(.clipboard)
+    case .tiling: desktop.palette(tool: .windows)
+    case .capture: state.openTools(.capture) // Show the button. Only its click starts capture.
+    case .bar:
+      guard NSApp.modalWindow == nil, desktop.unlockTime == nil else { return }
+      editFromNotch()
+    case .shelf: desktop.palette(tab: .shelf)
+    case .audio: desktop.palette(tool: .sound)
     }
   }
 
@@ -179,7 +187,7 @@ final class OrbitPanel: NSPanel {
       caretView = target
       track(target, name: "caret")
     }
-    state.openTools = { [weak self] tool in self?.desktop.palette(tool: tool) }
+    state.openTools = { [weak self] tool in self?.desktop.palette(tool: tool, deliberate: tool == nil) }
     let islandView = NSHostingView(
       rootView: IslandView(
         state: state, toggle: { [weak self] in self?.toggleIsland() },
@@ -308,6 +316,8 @@ final class OrbitPanel: NSPanel {
       }
       desktop.install()
     }
+    state.$showingUtilitiesIntro.removeDuplicates().sink { [weak self] _ in self?.scheduleLayout() }
+      .store(in: &subscriptions)
     state.$tab.sink { [weak self] _ in self?.scheduleLayout() }.store(in: &subscriptions)
     state.$width.sink { [weak self] w in
       self?.state.preferences?.set(Int(w), forKey: "panelWidth")
@@ -337,6 +347,7 @@ final class OrbitPanel: NSPanel {
   {
     closeDrawer()
     pinnedIsland = true
+    if !state.expanded { state.prepareFirstOpen(hasCompanion: OrbitUtilities.shared.bundle != nil) }
     state.expanded = true
     notch.orderFrontRegardless()
     return true
@@ -565,6 +576,7 @@ final class OrbitPanel: NSPanel {
     rearmHoverIfOutside()
     pinnedIsland = !state.expanded
     hoverIsland = false
+    if pinnedIsland { state.prepareFirstOpen(hasCompanion: OrbitUtilities.shared.bundle != nil) }
     state.expanded = pinnedIsland
   }
 

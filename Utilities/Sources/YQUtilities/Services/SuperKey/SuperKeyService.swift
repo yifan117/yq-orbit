@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Manage paired tap lifetimes and distinguish deferred keyboard writes from rejected claims.
 
 import AppKit
 import ApplicationServices
@@ -156,11 +157,8 @@ final class SuperKeyService: ObservableObject {
             defaults.string(forKey: DefaultsKey.superKeySource)
         )
         let sourceChanged = self.source != source
-        stateLock.withLock {
-            soloAction = action
-            eventModifiers = modifiers
-            eventSource = source
-        }
+        let settings = (action, modifiers, source)
+        stateLock.withLock { (soloAction, eventModifiers, eventSource) = settings }
         self.modifiers = modifiers
         self.source = source
         let enabled = AppFeature.superKey.isAvailable
@@ -196,16 +194,17 @@ final class SuperKeyService: ObservableObject {
 
     private func syncExceptionMonitoring(enabled: Bool) {
         let exceptions = MouseAppExceptions.shared
-        if enabled {
-            if exceptionObservation == nil {
-                exceptionObservation = exceptions.$runningScopes
-                    .map { $0.contains(.superKey) }
-                    .removeDuplicates()
-                    .receive(on: DispatchQueue.main)
-                    .sink { [weak self] _ in self?.syncWithPreferences() }
-            }
-        } else {
+        switch (enabled, exceptionObservation) {
+        case (false, _):
             exceptionObservation = nil
+        case (true, nil):
+            exceptionObservation = exceptions.$runningScopes
+                .map { $0.contains(.superKey) }
+                .removeDuplicates()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.syncWithPreferences() }
+        case (true, .some):
+            break
         }
         // Tracking outlives a pause: the final app exit must restart the key.
         // An empty list leaves the shared workspace observer stopped.
@@ -253,8 +252,9 @@ final class SuperKeyService: ObservableObject {
             stateLock.withLock { capturesMappedKeys = false }
             return (tapRunLoop, tap, mouseTap, tapThread != nil)
         }
-        if let tap = snapshot.tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let mouseTap = snapshot.mouseTap { CGEvent.tapEnable(tap: mouseTap, enable: false) }
+        for case let port? in [snapshot.tap, snapshot.mouseTap] {
+            CGEvent.tapEnable(tap: port, enable: false)
+        }
         if let runLoop = snapshot.runLoop {
             CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
                 CFRunLoopStop(runLoop)
@@ -318,10 +318,25 @@ final class SuperKeyService: ObservableObject {
                 return
             }
 
-            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            // Enrol each live port once and retire in registration order before
+            // relinquishing the thread. The mouse half can fail independently.
+            var registrations: [(port: CFMachPort, source: CFRunLoopSource?)] = []
+            func install(_ port: CFMachPort) {
+                let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+                registrations.append((port, source))
+                CFRunLoopAddSource(runLoop, source, .commonModes)
+                CGEvent.tapEnable(tap: port, enable: true)
+            }
+            defer {
+                for registration in registrations {
+                    CGEvent.tapEnable(tap: registration.port, enable: false)
+                    if let source = registration.source { CFRunLoopRemoveSource(runLoop, source, .commonModes) }
+                    CFMachPortInvalidate(registration.port)
+                }
+                if clearEventTapThread() { startOnMain() }
+            }
             lifecycleLock.withLock { self.tap = tap }
-            CFRunLoopAddSource(runLoop, source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
+            install(tap)
 
             // Mouse button presses need the modifiers too — a drag chord like
             // "move and resize by dragging" reads them off the mouse-down, not
@@ -351,34 +366,19 @@ final class SuperKeyService: ObservableObject {
                 },
                 userInfo: Unmanaged.passUnretained(self).toOpaque()
             )
-            var mouseSource: CFRunLoopSource?
             lifecycleLock.withLock {
                 self.mouseTap = mouseTap
                 self.mouseTapRefusals = mouseTap == nil ? self.mouseTapRefusals + 1 : 0
             }
-            if let mouseTap {
-                mouseSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, mouseTap, 0)
-                CFRunLoopAddSource(runLoop, mouseSource, .commonModes)
-                CGEvent.tapEnable(tap: mouseTap, enable: true)
-            }
-
+            if let mouseTap { install(mouseTap) }
             DispatchQueue.main.async { [weak self] in self?.tapDidStart(tap) }
-            if lifecycleLock.withLock({ shouldStopTapThread }) {
-                CGEvent.tapEnable(tap: tap, enable: false)
-                if let mouseTap { CGEvent.tapEnable(tap: mouseTap, enable: false) }
-            } else {
-                CFRunLoopRun()
+            guard !lifecycleLock.withLock({ shouldStopTapThread }) else {
+                for registration in registrations {
+                    CGEvent.tapEnable(tap: registration.port, enable: false)
+                }
+                return
             }
-
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFRunLoopRemoveSource(runLoop, source, .commonModes)
-            CFMachPortInvalidate(tap)
-            if let mouseTap {
-                CGEvent.tapEnable(tap: mouseTap, enable: false)
-                if let mouseSource { CFRunLoopRemoveSource(runLoop, mouseSource, .commonModes) }
-                CFMachPortInvalidate(mouseTap)
-            }
-            if clearEventTapThread() { startOnMain() }
+            CFRunLoopRun()
         }
     }
 
@@ -446,12 +446,10 @@ final class SuperKeyService: ObservableObject {
         let onWakeOrUnlock: (Notification) -> Void = { [weak self] _ in
             self?.handleSystemWakeOrUnlock()
         }
-        workspaceObservers = [
-            workspace.addObserver(forName: NSWorkspace.didWakeNotification,
-                                  object: nil, queue: .main, using: onWakeOrUnlock),
-            workspace.addObserver(forName: NSWorkspace.screensDidWakeNotification,
-                                  object: nil, queue: .main, using: onWakeOrUnlock),
-        ]
+        let wakeEvents = [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification]
+        workspaceObservers = wakeEvents.map {
+            workspace.addObserver(forName: $0, object: nil, queue: .main, using: onWakeOrUnlock)
+        }
         distributedObservers = [
             DistributedNotificationCenter.default().addObserver(
                 forName: Notification.Name("com.apple.screenIsUnlocked"),
@@ -468,19 +466,17 @@ final class SuperKeyService: ObservableObject {
     /// If macOS disabled a tap while asleep or locked, bring it back before the
     /// user presses the Super key so the very first shortcut is not dropped.
     private func ensureTapsEnabledAfterIdle() {
-        let currentTaps = lifecycleLock.withLock {
-            shouldStopTapThread ? (nil, nil) : (tap, mouseTap)
+        let ports: [CFMachPort] = lifecycleLock.withLock {
+            guard !shouldStopTapThread, let tap else { return [] }
+            return [tap, mouseTap].compactMap { $0 }
         }
-        guard currentTaps.0 != nil else { return }
-        if SessionActivity.shared.isActive, AXIsProcessTrusted() {
-            if let currentTap = currentTaps.0, !CGEvent.tapIsEnabled(tap: currentTap) {
-                CGEvent.tapEnable(tap: currentTap, enable: true)
-            }
-            if let currentMouseTap = currentTaps.1, !CGEvent.tapIsEnabled(tap: currentMouseTap) {
-                CGEvent.tapEnable(tap: currentMouseTap, enable: true)
-            }
-        } else {
+        guard !ports.isEmpty else { return }
+        guard SessionActivity.shared.isActive, AXIsProcessTrusted() else {
             syncWithPreferences()
+            return
+        }
+        for port in ports where !CGEvent.tapIsEnabled(tap: port) {
+            CGEvent.tapEnable(tap: port, enable: true)
         }
     }
 
@@ -496,16 +492,10 @@ final class SuperKeyService: ObservableObject {
     private func startKeyboardObservation() {
         guard hidManager == nil else { return }
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let matches: [[String: Any]] = [
-            [
-                kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
-                kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Keyboard,
-            ],
-            [
-                kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
-                kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Keypad,
-            ],
-        ]
+        let matches: [[String: Any]] = [kHIDUsage_GD_Keyboard, kHIDUsage_GD_Keypad].map { usage in
+            [kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
+             kIOHIDDeviceUsageKey as String: usage]
+        }
         IOHIDManagerSetDeviceMatchingMultiple(manager, matches as CFArray)
         let context = Unmanaged.passUnretained(self).toOpaque()
         IOHIDManagerRegisterDeviceMatchingCallback(manager, Self.keyboardConnected, context)
@@ -534,20 +524,24 @@ final class SuperKeyService: ObservableObject {
 
     private func scheduleMappingReapplyStep(for token: UUID) {
         guard let delay = reapplySchedule.nextDelay(for: token) else { return }
-        let work = DispatchWorkItem { [weak self] in
+
+        // Only the current schedule owns the pending slot. Snapshot the
+        // generation at execution time, after the keyboard has settled.
+        let step = DispatchWorkItem { [weak self] in
             guard let self, self.reapplySchedule.isCurrent(token) else { return }
             self.reapplyWork = nil
-            guard let active = self.lifecycleLock.withLock({
-                self.shouldStopTapThread ? nil : self.tap.map { ($0, self.mappingGeneration) }
-            }) else { return }
-            self.confirmMapping(for: active.0, generation: active.1, publishingRunState: false)
+            let (port, generation, stopping) = self.lifecycleLock.withLock {
+                (self.tap, self.mappingGeneration, self.shouldStopTapThread)
+            }
+            guard !stopping, let port else { return }
+            self.confirmMapping(for: port, generation: generation, publishingRunState: false)
             self.scheduleMappingReapplyStep(for: token)
         }
-        reapplyWork = work
-        if delay == 0 {
-            DispatchQueue.main.async(execute: work)
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        reapplyWork = step
+        let queue = DispatchQueue.main
+        switch delay {
+        case 0: queue.async(execute: step)
+        default: queue.asyncAfter(deadline: .now() + delay, execute: step)
         }
     }
 
@@ -565,21 +559,21 @@ final class SuperKeyService: ObservableObject {
                               checkingKeyboardPresence: Bool = false,
                               synchronously: Bool = false,
                               completion: ((SuperKeyMappingResult) -> Void)? = nil) {
-        let source = stateLock.withLock { eventSource }
-        stateLock.withLock { lastMappingAt = ProcessInfo.processInfo.systemUptime }
+        let source = stateLock.withLock {
+            lastMappingAt = ProcessInfo.processInfo.systemUptime
+            return eventSource
+        }
         let work = { [weak self] in
             guard let self else { return }
+            // Clears run unconditionally, including during synchronous shutdown.
             if enabled {
-                guard let expectedTap, let generation,
-                      self.lifecycleLock.withLock({
-                          SuperKeySupport.mappingRequestIsAuthorized(
-                              requestGeneration: generation,
-                              currentGeneration: self.mappingGeneration,
-                              tapIsCurrent: self.tap === expectedTap,
-                              stopping: self.shouldStopTapThread
-                          )
-                      })
-                else { return }
+                guard let expectedTap, let generation else { return }
+                let authorized = self.lifecycleLock.withLock {
+                    SuperKeySupport.mappingRequestIsAuthorized(
+                        requestGeneration: generation, currentGeneration: self.mappingGeneration,
+                        tapIsCurrent: self.tap === expectedTap, stopping: self.shouldStopTapThread)
+                }
+                guard authorized else { return }
             }
             let defaults = UserDefaults.standard
             // The old global marker cannot identify a service, even if only
@@ -588,13 +582,10 @@ final class SuperKeyService: ObservableObject {
                 defaults.removeObject(forKey: DefaultsKey.superKeyMappingApplied)
                 defaults.removeObject(forKey: DefaultsKey.superKeyMappedSource)
             }
-            let result: SuperKeyMappingResult
-            if checkingKeyboardPresence, Self.hasKeyboardService() == false {
-                result = .noKeyboard
-            } else {
-                result = self.performMapping(enabled, source: source, generation: generation)
-            }
-            if enabled, result == .noKeyboard {
+            let missing = checkingKeyboardPresence && Self.hasKeyboardService() == false
+            let result: SuperKeyMappingResult = missing
+                ? .noKeyboard : self.performMapping(enabled, source: source, generation: generation)
+            if enabled && result == .noKeyboard {
                 self.stateLock.withLock { self.capturesMappedKeys = false }
             }
             if let completion {
@@ -685,55 +676,72 @@ final class SuperKeyService: ObservableObject {
                 }
             }
 
-            var failed = false
-            var awaitingConfirmation: UInt64?
-            for (entry, plan) in zip(keyboards, plans) where plan.needsWrite {
-                // A missing property on the planning client cannot override
-                // a different table just seen by the native lock client.
-                if let table = nativeTables[entry.id], !SuperKeySupport.mappingsMatch(table, plan.existing) {
-                    if !owned.contains(entry.id) || !table.contains(pair) { failed = true }
-                    continue
-                }
-                // A missing property can be transient. A valid table
-                // without the pair retires the claim even if plans changed.
-                func unchanged() -> Bool {
-                    guard let current = access.table(entry.keyboard) else { return false }
-                    if case .value(let table) = current, !table.contains(pair), !retire(entry.id) {
+            // A write can be refused, durably recorded, or accepted with its
+            // readback deferred. Only the last case adds a provisional ID.
+            enum WriteOutcome {
+                case committed
+                case refused
+                case pending(UInt64)
+            }
+            func install(_ index: Int) -> WriteOutcome {
+                let (keyboard, id) = keyboards[index]
+                let plan = plans[index]
+                func canWrite() -> Bool {
+                    guard let observed = access.table(keyboard) else { return false }
+                    if case .value(let entries) = observed, !entries.contains(pair), !retire(id) {
                         return false
                     }
-                    return current.mappings == plan.existing
+                    return observed.mappings == plan.existing
                 }
-                guard unchanged() else { failed = true; break }
-
-                // Stage the journal before touching the device. The guard
-                // reads only the committed file, never the proposed IDs.
-                let next = owned.union([entry.id])
-                var installed = false
-                let committed = save(.init(boot: boot, token: mappingGuard.token, source: source, ids: next)) {
-                    guard unchanged(), retire(entry.id), arm() else { return false }
-                    guard access.write(entry.keyboard, plan.wanted) else { return false }
-                    guard case .value(let actual) = access.confirmedTable(entry.keyboard, afterWrite: true) else {
-                        // Only an accepted write with no readable result can
-                        // still be confirmed by the final service snapshot.
-                        awaitingConfirmation = entry.id
+                guard canWrite() else { return .refused }
+                let next = owned.union([id])
+                let claim = SuperKeyMappingGuard.Ownership(boot: boot, token: mappingGuard.token,
+                                                           source: source, ids: next)
+                var verified = false
+                var outcome = WriteOutcome.refused
+                let committed = save(claim) {
+                    guard canWrite(), retire(id), arm(), access.write(keyboard, plan.wanted) else {
                         return false
                     }
-                    installed = SuperKeySupport.mappingsMatch(actual, plan.wanted)
-                    return installed
-                }
-                guard committed else {
-                    if installed, case .value(let actual) = access.table(entry.keyboard),
-                       SuperKeySupport.mappingsMatch(actual, plan.wanted) {
-                        _ = access.write(entry.keyboard, plan.existing)
+                    guard case .value(let readback) = access.confirmedTable(keyboard, afterWrite: true) else {
+                        outcome = .pending(id)
+                        return false
                     }
-                    failed = awaitingConfirmation == nil
-                    break
+                    verified = SuperKeySupport.mappingsMatch(readback, plan.wanted)
+                    return verified
                 }
-                owned = next
+                if committed {
+                    owned = next
+                    return .committed
+                }
+                // Revert only our verified write, never a subsequent edit.
+                if verified, case .value(let current) = access.table(keyboard),
+                   SuperKeySupport.mappingsMatch(current, plan.wanted) {
+                    _ = access.write(keyboard, plan.existing)
+                }
+                return outcome
             }
 
-            var expected = owned
-            if let awaitingConfirmation { expected.insert(awaitingConfirmation) }
+            var failed = false
+            var awaitingConfirmation: UInt64?
+            writes: for index in plans.indices where plans[index].needsWrite {
+                let id = keyboards[index].id
+                if let native = nativeTables[id], !SuperKeySupport.mappingsMatch(native, plans[index].existing) {
+                    // A native snapshot may still prove that a previous claim is live.
+                    if !(owned.contains(id) && native.contains(pair)) { failed = true }
+                    continue
+                }
+                switch install(index) {
+                case .committed: continue
+                case .refused: failed = true
+                case .pending(let id):
+                    awaitingConfirmation = id
+                    failed = false
+                }
+                break writes
+            }
+
+            let expected = awaitingConfirmation.map { owned.union([$0]) } ?? owned
             guard let present = access.listed(confirming: expected),
                   retireDeparted(from: present.map(\.id)) else { return .failed(.systemRefused) }
             let planned = Dictionary(uniqueKeysWithValues: zip(keyboards, plans).map { ($0.id, $1.wanted) })
@@ -741,32 +749,36 @@ final class SuperKeyService: ObservableObject {
             var confirmed = false
             var retained = false
             var conflict = false
-            for entry in present {
-                let observation = access.confirmedTable(entry.keyboard)
-                actual.updateValue(observation?.mappings, forKey: entry.id)
-                // Keep the previous claim through an inconclusive readback.
-                // Only the final client can confirm the whole plan below.
-                if case .absent = observation, owned.contains(entry.id),
-                   nativeTables[entry.id]?.contains(pair) == true { retained = true }
-                guard case .value(let table) = observation else { continue }
-                if awaitingConfirmation == entry.id, let wanted = planned[entry.id],
-                   SuperKeySupport.mappingsMatch(table, wanted) {
-                    let next = owned.union([entry.id])
-                    if save(.init(boot: boot, token: mappingGuard.token, source: source, ids: next)) {
-                        owned = next
-                        awaitingConfirmation = nil
-                    } else if case .value(let current) = access.table(entry.keyboard),
-                              SuperKeySupport.mappingsMatch(current, wanted) {
-                        _ = access.write(entry.keyboard, current.filter { $0 != pair })
+            for (keyboard, id) in present {
+                let observation = access.confirmedTable(keyboard)
+                actual.updateValue(observation?.mappings, forKey: id)
+                switch observation {
+                case nil:
+                    continue
+                case .absent:
+                    if owned.contains(id), nativeTables[id]?.contains(pair) == true { retained = true }
+                case .value(let table):
+                    if id == awaitingConfirmation, let wanted = planned[id],
+                       SuperKeySupport.mappingsMatch(table, wanted) {
+                        let ids = owned.union([id])
+                        if save(.init(boot: boot, token: mappingGuard.token, source: source, ids: ids)) {
+                            owned = ids
+                            awaitingConfirmation = nil
+                        } else if case .value(let current) = access.table(keyboard),
+                                  SuperKeySupport.mappingsMatch(current, wanted) {
+                            _ = access.write(keyboard, current.filter { $0 != pair })
+                        }
                     }
+                    if !table.contains(pair) {
+                        guard retire(id) else { return .failed(.systemRefused) }
+                    } else if owned.contains(id) {
+                        confirmed = true
+                    }
+                    conflict = conflict || table.contains { $0.source == pair.source && $0 != pair }
                 }
-                if table.contains(pair) {
-                    if owned.contains(entry.id) { confirmed = true }
-                } else if !retire(entry.id) { return .failed(.systemRefused) }
-                if table.contains(where: { $0.source == source.usage && $0 != pair }) { conflict = true }
             }
-            guard !conflict else { return .failed(.foreignMapping) }
-            hasConfirmedMapping = (confirmed || retained) && actual.values.allSatisfy { $0 != nil }
+            if conflict { return .failed(.foreignMapping) }
+            hasConfirmedMapping = (confirmed || retained) && !actual.values.contains(nil)
             guard !failed, awaitingConfirmation == nil else { return .failed(.systemRefused) }
             switch SuperKeySupport.perKeyboardReadback(planned: planned, actual: actual) {
             case .confirmed:
@@ -806,19 +818,19 @@ final class SuperKeyService: ObservableObject {
 
     private func mappingDidFinish(_ result: SuperKeyMappingResult, for expectedTap: CFMachPort,
                                   generation: UInt, publishingRunState: Bool) {
-        let active = lifecycleLock.withLock {
+        guard lifecycleLock.withLock({
             SuperKeySupport.mappingRequestIsAuthorized(
                 requestGeneration: generation, currentGeneration: mappingGeneration,
-                tapIsCurrent: tap === expectedTap, stopping: shouldStopTapThread
-            )
-        }
-        guard active else { return }
+                tapIsCurrent: tap === expectedTap, stopping: shouldStopTapThread)
+        }) else { return }
+
         switch result {
         case .applied:
             cancelKeyboardWait()
             setMappingFailure(nil)
             if publishingRunState || !isRunning { finishStart() }
         case .noKeyboard:
+            // Subsequent polls only replace the scheduled check.
             if keyboardRetry == nil {
                 forgetHeldKey()
                 ShortcutRecordingTap.resetSuperKey()
@@ -827,16 +839,16 @@ final class SuperKeyService: ObservableObject {
             }
             setMappingFailure(nil)
             waitForKeyboard(for: expectedTap, generation: generation)
+        case .failed(let failure) where publishingRunState || keyboardRetry != nil:
+            stop()
+            setMappingFailure(failure)
         case .failed(let failure):
-            if publishingRunState || keyboardRetry != nil {
-                stop()
-            } else {
-                if !stateLock.withLock({ capturesMappedKeys }) {
-                    ShortcutRecordingTap.resetSuperKey()
-                    Self.isEngaged = false
-                }
-                isRunning = false
+            // A live mapping on another keyboard can still own F18.
+            if !stateLock.withLock({ capturesMappedKeys }) {
+                ShortcutRecordingTap.resetSuperKey()
+                Self.isEngaged = false
             }
+            isRunning = false
             setMappingFailure(failure)
         }
     }
@@ -861,20 +873,23 @@ final class SuperKeyService: ObservableObject {
     /// Only a known absence can skip the full mapping check.
     private static func hasKeyboardService() -> Bool? {
         let client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
-        defer { withExtendedLifetime(client) {} }
-        guard let services = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] else { return nil }
-        for service in services where IOHIDServiceClientConformsTo(
-            service, UInt32(kHIDPage_GenericDesktop), UInt32(kHIDUsage_GD_Keyboard)
-        ) != 0 {
-            // A mouse with keyboard buttons can also conform to Keyboard.
-            // Match keyboards by primary usage.
-            guard let page = IOHIDServiceClientCopyProperty(service, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber,
-                  let usage = IOHIDServiceClientCopyProperty(service, kIOHIDPrimaryUsageKey as CFString) as? NSNumber
-            else { return nil }
-            if page.uint32Value == UInt32(kHIDPage_GenericDesktop),
-               usage.uint32Value == UInt32(kHIDUsage_GD_Keyboard) { return true }
+        return withExtendedLifetime(client) {
+            guard let services = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] else { return nil }
+            let page = UInt32(kHIDPage_GenericDesktop)
+            let keyboard = UInt32(kHIDUsage_GD_Keyboard)
+            for service in services {
+                guard IOHIDServiceClientConformsTo(service, page, keyboard) != 0 else { continue }
+                // Composite mice can conform too. An incomplete primary
+                // usage leaves presence unknown, even if more services follow.
+                func primary(_ key: CFString) -> UInt32? {
+                    (IOHIDServiceClientCopyProperty(service, key) as? NSNumber)?.uint32Value
+                }
+                guard let primaryPage = primary(kIOHIDPrimaryUsagePageKey as CFString),
+                      let usage = primary(kIOHIDPrimaryUsageKey as CFString) else { return nil }
+                if (primaryPage, usage) == (page, keyboard) { return true }
+            }
+            return false
         }
-        return false
     }
 
     private func finishStart() {
@@ -900,38 +915,38 @@ final class SuperKeyService: ObservableObject {
     /// at most once every few seconds. A keyboard that refuses the mapping
     /// cannot turn typing into a stream of commands.
     private func repairMappingIfStale(rawCapsLockOn: Bool?) {
-        guard let active = lifecycleLock.withLock({
-            shouldStopTapThread ? nil : tap.map { ($0, mappingGeneration) }
-        }) else { return }
+        let request = lifecycleLock.withLock { () -> (port: CFMachPort, generation: UInt)? in
+            guard !shouldStopTapThread, let tap else { return nil }
+            return (tap, mappingGeneration)
+        }
+        guard let request else { return }
         if let rawCapsLockOn {
-            // Inspect the devices before our queued repair installs F18. Even
-            // a throttled repair must neutralize a newly attached keyboard.
+            // Queue the native lock correction even when the full repair is throttled.
             mappingQueue.async { [weak self] in
-                guard let self, self.lifecycleLock.withLock({
-                    self.tap === active.0 && self.mappingGeneration == active.1 && !self.shouldStopTapThread
-                }) else { return }
-                let tables = self.clearUnmappedCapsLock(reportedOn: rawCapsLockOn)
+                guard let self else { return }
+                let current = self.lifecycleLock.withLock {
+                    SuperKeySupport.mappingRequestIsAuthorized(
+                        requestGeneration: request.generation, currentGeneration: self.mappingGeneration,
+                        tapIsCurrent: self.tap === request.port, stopping: self.shouldStopTapThread)
+                }
+                guard current else { return }
+                let observed = self.clearUnmappedCapsLock(reportedOn: rawCapsLockOn)
                 guard let handle = self.mappingGuard, handle.source == .capsLock else { return }
                 let pair = SuperKeyMapping(source: handle.source.usage, destination: SuperKeySupport.triggerUsage)
-                let lost = tables.compactMap { $0.value.contains(pair) ? nil : $0.key }
+                let lost = Set(observed.compactMap { id, entries in entries.contains(pair) ? nil : id })
                 guard !lost.isEmpty else { return }
-                // The next mapping check may be throttled. Retire only this
-                // activation's claims before a later rule can be mistaken for ours.
                 _ = self.mappingStore.withLock { _, previous, save in
-                    guard var saved = previous, saved.token == handle.token, saved.source == handle.source,
-                          !saved.ids.isDisjoint(with: lost) else { return }
-                    saved.ids.subtract(lost)
-                    _ = save(saved)
+                    guard var claim = previous, claim.token == handle.token,
+                          claim.source == handle.source else { return }
+                    let before = claim.ids.count
+                    claim.ids.subtract(lost)
+                    if claim.ids.count != before { _ = save(claim) }
                 }
             }
         }
         let now = ProcessInfo.processInfo.systemUptime
-        let shouldRepair = stateLock.withLock {
-            now - lastMappingAt >= mappingRepairInterval
-        }
-        if shouldRepair {
-            confirmMapping(for: active.0, generation: active.1, publishingRunState: false)
-        }
+        guard stateLock.withLock({ now - lastMappingAt >= mappingRepairInterval }) else { return }
+        confirmMapping(for: request.port, generation: request.generation, publishingRunState: false)
     }
 
     // MARK: - The tap
@@ -951,18 +966,14 @@ final class SuperKeyService: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
         let source = stateLock.withLock { eventSource }
-        let event0 = SuperKeyService.classify(type: type, source: source, event: event)
-        guard let decision = stateLock.withLock({ () -> SuperKeySupport.Decision? in
-            guard state.shouldCapture(event0, enabled: capturesMappedKeys) else { return nil }
-            return state.decide(event0)
-        }) else { return Unmanaged.passUnretained(event) }
-        // Only the key's own events say it is still down: the first press and
-        // the repeats the system sends while it is held. Keys pressed meanwhile
-        // must NOT push the deadline out. Someone whose keyboard is stuck under
-        // a press that never lifted is typing, and letting that typing hold the
-        // deadline open would keep it stuck for exactly as long as they kept
-        // trying to get out of it.
-        switch event0 {
+        let input = Self.classify(type: type, source: source, event: event)
+        let decision: SuperKeySupport.Decision = stateLock.withLock {
+            guard state.shouldCapture(input, enabled: capturesMappedKeys) else { return .pass }
+            return state.decide(input)
+        }
+        // Only a captured trigger may change the watchdog deadline.
+        if decision == .pass { return Unmanaged.passUnretained(event) }
+        switch input {
         case .triggerDown:
             DispatchQueue.main.async { [weak self] in
                 guard let self,
@@ -990,11 +1001,9 @@ final class SuperKeyService: ObservableObject {
             let modifierFlags = stateLock.withLock { eventModifiers.cgFlags }
             event.flags = event.flags.union(modifierFlags)
             return Unmanaged.passUnretained(event)
-        case .soloTap(repeated: let repeated):
-            performSoloAction(longHold: false, repeated: repeated, flags: event.flags)
-            return nil
-        case .soloHold(repeated: let repeated):
-            performSoloAction(longHold: true, repeated: repeated, flags: event.flags)
+        case .soloTap(let repeated), .soloHold(let repeated):
+            performSoloAction(longHold: decision == .soloHold(repeated: repeated),
+                              repeated: repeated, flags: event.flags)
             return nil
         case .interceptAndRemap:
             if source == .capsLock { stateLock.withLock { rawCapsLockCount &+= 1 } }
@@ -1082,26 +1091,25 @@ final class SuperKeyService: ObservableObject {
 
     private static func classify(type: CGEventType, source: SuperKeySource,
                                  event: CGEvent) -> SuperKeySupport.Event {
-        // A mouse press while the key is held behaves like any other key: the
-        // modifiers ride along and the press cancels the solo action. Answered
-        // above the keycode read on purpose: a mouse event carries no keycode
-        // and the field reads back as 0 on one, which is the keycode for A.
-        // Kept here, no caller can hand that phantom key to anything.
+        // A mouse press cancels solo mode. Reading its keycode would yield A.
         if mouseDownTypes.contains(type) { return .otherKey }
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        if type == .flagsChanged {
-            return keyCode == source.keyCode ? .sourceKey : .otherModifier
+        let code = event.getIntegerValueField(.keyboardEventKeycode)
+        switch (type, code) {
+        case (.flagsChanged, source.keyCode):
+            return .sourceKey
+        case (.flagsChanged, _):
+            return .otherModifier
+        case (.keyDown, SuperKeySupport.triggerKeyCode):
+            let timestamp = EventTimestamp.nanoseconds(of: event)
+            let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            let modifiers = GlobalShortcutModifiers(cgFlags: event.flags)
+            return .triggerDown(isRepeat: repeating, hasPrimaryModifiers: !modifiers.isEmpty,
+                                timestamp: timestamp)
+        case (_, SuperKeySupport.triggerKeyCode):
+            return .triggerUp(timestamp: EventTimestamp.nanoseconds(of: event))
+        default:
+            return .otherKey
         }
-        guard keyCode == SuperKeySupport.triggerKeyCode else { return .otherKey }
-        let timestamp = EventTimestamp.nanoseconds(of: event)
-        if type == .keyDown {
-            return .triggerDown(
-                isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
-                hasPrimaryModifiers: !GlobalShortcutModifiers(cgFlags: event.flags).isEmpty,
-                timestamp: timestamp
-            )
-        }
-        return .triggerUp(timestamp: timestamp)
     }
 
     // MARK: - Tapped on its own
@@ -1155,17 +1163,15 @@ final class SuperKeyService: ObservableObject {
     private static func selectNextInputSource() {
         let apply = {
             let sources = InputSourceSelection.selectableInputSources()
-            let ids = sources.compactMap {
-                InputSourceSelection.inputSourceString($0, property: kTISPropertyInputSourceID)
+            let identified = sources.compactMap { source in
+                InputSourceSelection.inputSourceString(source, property: kTISPropertyInputSourceID)
+                    .map { (id: $0, source: source) }
             }
             guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return }
             let currentID = InputSourceSelection.inputSourceString(current, property: kTISPropertyInputSourceID)
             guard let nextID = SuperKeySupport.nextInputSourceID(currentID: currentID,
-                                                                 enabledIDs: ids),
-                  let next = sources.first(where: {
-                      InputSourceSelection.inputSourceString($0, property: kTISPropertyInputSourceID) == nextID
-                  })
-            else { return }
+                                                                 enabledIDs: identified.map(\.id)),
+                  let next = identified.first(where: { $0.id == nextID })?.source else { return }
             _ = TISSelectInputSource(next)
         }
         // TIS talks to the text-input server from the main thread. Waiting
@@ -1190,19 +1196,18 @@ final class SuperKeyService: ObservableObject {
                 self.tap != nil && self.mappingGeneration == generation && !self.shouldStopTapThread
             }) else { return }
             let (rawCount, lastWrite) = self.stateLock.withLock { (self.rawCapsLockCount, self.soloCapsLockWrite) }
-            let wasOn: Bool
-            if let lastWrite, lastWrite.generation == generation, lastWrite.count != atRelease.write {
-                wasOn = lastWrite.on  // An earlier queued solo action just ran.
-            } else if rawCount != atRelease.raw {
-                wasOn = flags.contains(.maskAlphaShift)  // The live lock can already reflect a later raw press.
-            } else {
-                wasOn = self.capsLockIsOn() ?? flags.contains(.maskAlphaShift)
+            let releaseState = flags.contains(.maskAlphaShift)
+            let next: Bool
+            switch lastWrite {
+            case let write? where write.generation == generation && write.count != atRelease.write:
+                next = !write.on
+            default:
+                // A raw press after release makes the live lock too new for this action.
+                next = rawCount == atRelease.raw ? !(self.capsLockIsOn() ?? releaseState) : !releaseState
             }
-            if self.setCapsLock(!wasOn) {
-                self.stateLock.withLock {
-                    self.soloCapsLockWrite = (generation, (lastWrite?.count ?? 0) &+ 1, !wasOn)
-                }
-            }
+            guard self.setCapsLock(next) else { return }
+            let sequence = (lastWrite?.count ?? 0) &+ 1
+            self.stateLock.withLock { self.soloCapsLockWrite = (generation, sequence, next) }
         }
     }
 
@@ -1214,41 +1219,49 @@ final class SuperKeyService: ObservableObject {
         // The services read and write properties through their client's connection.
         defer { withExtendedLifetime(client) {} }
         let services = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] ?? []
-        var seen = Set<UInt64>()
-        var tables: [UInt64: [SuperKeyMapping]] = [:]
+        // Keep a nil entry for unknown or ambiguous tables. A third
+        // occurrence of the same registry ID must never reinstate it.
+        var observations: [UInt64: [SuperKeyMapping]?] = [:]
+        let lockKey = "HIDCapsLockState" as CFString
         for keyboard in services {
             guard IOHIDServiceClientConformsTo(keyboard, UInt32(kHIDPage_GenericDesktop),
                                                UInt32(kHIDUsage_GD_Keyboard)) != 0 else { continue }
             let mapping = IOHIDServiceClientCopyProperty(keyboard, SuperKeySupport.userMappingProperty as CFString)
-            // A native lock reset also reads the table. Only a valid table
-            // on an unambiguous service can disprove an earlier mapping.
             if let id = SuperKeyMappingGuard.validatedRegistryID(IOHIDServiceClientGetRegistryID(keyboard)) {
-                if !seen.insert(id).inserted {
-                    tables[id] = nil
-                } else if case .value(let table) = SuperKeyMappingGuard.Table.read(mapping) {
-                    tables[id] = table
+                let table: [SuperKeyMapping]?
+                if observations[id] == nil, case .value(let entries) = SuperKeyMappingGuard.Table.read(mapping) {
+                    table = entries
+                } else {
+                    table = nil
                 }
+                observations.updateValue(table, forKey: id)
             }
             guard SuperKeySupport.hasNativeCapsLock(in: mapping) else { continue }
-            let lockKey = "HIDCapsLockState" as CFString
             if reportedOn || IOHIDServiceClientCopyProperty(keyboard, lockKey) as? Bool != false {
                 _ = IOHIDServiceClientSetProperty(keyboard, lockKey, kCFBooleanFalse)
             }
         }
-        return tables
+        return observations.compactMapValues { $0 }
     }
 
     /// The lock state lives with the system's own keyboard service, which is
     /// also what lights the key.
     private func withHIDSystem<T>(_ body: (io_connect_t) -> T?) -> T? {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass))
+        let matching = IOServiceMatching(kIOHIDSystemClass)
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
-        var connection: io_connect_t = 0
-        guard IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connection) == KERN_SUCCESS
-        else { return nil }
+
+        guard let connection = openHIDParameters(for: service) else { return nil }
         defer { IOServiceClose(connection) }
         return body(connection)
+    }
+
+    private func openHIDParameters(for service: io_service_t) -> io_connect_t? {
+        var connection: io_connect_t = 0
+        let type = UInt32(kIOHIDParamConnectType)
+        let result = IOServiceOpen(service, mach_task_self_, type, &connection)
+        return result == KERN_SUCCESS ? connection : nil
     }
 
     private func capsLockIsOn() -> Bool? {

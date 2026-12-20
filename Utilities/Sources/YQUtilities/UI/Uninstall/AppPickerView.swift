@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -189,10 +190,11 @@ struct AppPickerView: View {
 
     private func loadAppsIfNeeded() {
         guard !isLoading else { return }
-        if !apps.isEmpty {
-            // Coming back to a list whose measuring was stopped: finish it.
-            let unmeasured = apps.filter { $0.usage == nil }
-            if showsUsage, !unmeasured.isEmpty { measureUsage(of: unmeasured) }
+        guard apps.isEmpty else {
+            // Resume interrupted measurements without reloading the inventory.
+            guard showsUsage else { return }
+            let pending = apps.filter { $0.usage == nil }
+            if !pending.isEmpty { measureUsage(of: pending) }
             return
         }
         isLoading = true
@@ -210,14 +212,19 @@ struct AppPickerView: View {
     /// a few apps at a time, so a big Applications folder never holds it up.
     private func measureUsage(of loaded: [InstalledApps.InstalledApp]) {
         usageCancellation.cancel()
-        usageCancellation = CleanerSupport.ScanCancellation()
-        let cancellation = usageCancellation
+        let ticket = CleanerSupport.ScanCancellation()
+        usageCancellation = ticket
+        // A batch contains at most a handful of applications. Build the
+        // reverse index once for this pass, retaining duplicate identities.
+        let identities = apps.map(\.id)
         DispatchQueue.global(qos: .utility).async {
-            InstalledApps.measureUsage(of: loaded, cancel: cancellation) { batch in
+            let rows = Dictionary(grouping: identities.indices, by: { identities[$0] })
+            InstalledApps.measureUsage(of: loaded, cancel: ticket) { batch in
+                let updates = batch.keys.flatMap { rows[$0] ?? [] }.sorted()
                 DispatchQueue.main.async {
-                    guard !cancellation.isCancelled else { return }
-                    for index in apps.indices {
-                        if let usage = batch[apps[index].id] { apps[index].usage = usage }
+                    guard !ticket.isCancelled else { return }
+                    for index in updates where apps.indices.contains(index) {
+                        if let value = batch[apps[index].id] { apps[index].usage = value }
                     }
                 }
             }

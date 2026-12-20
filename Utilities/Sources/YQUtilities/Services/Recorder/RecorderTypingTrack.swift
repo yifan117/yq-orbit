@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Collect active monitor tokens together and swap out recorded times on stop.
 
 import AppKit
 import QuartzCore
@@ -22,8 +23,7 @@ struct RecorderTypingTrack: Codable, Equatable {
 /// The monitor exists only while recording and remembers timing, never keys.
 final class RecorderTypingSampler {
     private let pauseClock: RecorderPauseClock
-    private var globalMonitor: Any?
-    private var localMonitor: Any?
+    private var monitors: [Any] = []
     private let lock = NSLock()
     private var times: [Double] = []
 
@@ -32,26 +32,22 @@ final class RecorderTypingSampler {
     }
 
     func start() {
-        guard globalMonitor == nil, localMonitor == nil else { return }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.record(event)
-        }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.record(event)
+        guard monitors.isEmpty else { return }
+        let observe: (NSEvent) -> Void = { [weak self] in self?.record($0) }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: observe)
+        let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            observe(event)
             return event
         }
+        monitors = [global, local].compactMap { $0 }
     }
 
     func stop() -> RecorderTypingTrack {
-        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
-        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
-        globalMonitor = nil
-        localMonitor = nil
-        return lock.withLock {
-            let track = RecorderTypingTrack(times: times)
-            times.removeAll()
-            return track
-        }
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        monitors.removeAll()
+        var completed = RecorderTypingTrack()
+        lock.withLock { swap(&completed.times, &times) }
+        return completed
     }
 
     private func record(_ event: NSEvent) {

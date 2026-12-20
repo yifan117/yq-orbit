@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: use the shared agent ordering and held reading for the floating strip.
 
 import SwiftUI
 
@@ -213,33 +214,42 @@ struct NotchCapsuleRestingView: View {
             HStack(spacing: 5) {
                 switch service.idleContent {
                 case .battery:
-                    let symbol = NotchRestingBattery.symbol(for: service.power)
-                    let tint = NotchRestingBattery.tint(for: service.power, tint: lowBatteryTint,
-                                                        threshold: lowBatteryThreshold, early: earlyBatteryWarning,
-                                                        earlyThreshold: earlyBatteryThreshold)
-                    Image(systemName: symbol).font(.system(size: CapsuleLayout.symbolSize))
-                        .capsuleCentred(symbol, weight: .regular)
-                        .foregroundStyle(tint)
-                    if let percent = service.power.chargePercent {
-                        Text("\(percent)%").font(Font(CapsuleLayout.smallFont as CTFont)).lineLimit(1)
-                            .foregroundStyle(tint)
-                    }
+                    batteryReading
                 case .agents:
                     NotchAgentRestingWing(leading: true)
                     NotchAgentRestingWing(leading: false)
                 case .music:
-                    if let artwork = music.artwork {
-                        NotchMusicCover(artwork: artwork, side: CapsuleLayout.artworkSide(geometry),
-                                        radius: CapsuleLayout.artworkSide(geometry) / 2)
-                    }
-                    if music.playback?.isPlaying == true {
-                        NotchLiveEqualizerBars(bars: 3, barWidth: 2, height: 10, tint: music.artworkTint?.color ?? .white)
-                    }
+                    playerReading
                 case .none:
                     EmptyView()
                 }
             }
             .foregroundStyle(.white.opacity(0.9))
+        }
+    }
+
+    @ViewBuilder private var batteryReading: some View {
+        let power = service.power
+        let symbol = NotchRestingBattery.symbol(for: power)
+        let tint = NotchRestingBattery.tint(for: power, tint: lowBatteryTint, threshold: lowBatteryThreshold,
+                                            early: earlyBatteryWarning, earlyThreshold: earlyBatteryThreshold)
+        Image(systemName: symbol).font(.system(size: CapsuleLayout.symbolSize))
+            .capsuleCentred(symbol, weight: .regular)
+            .foregroundStyle(tint)
+        if let charge = power.chargePercent {
+            Text("\(charge)%").font(Font(CapsuleLayout.smallFont as CTFont)).lineLimit(1)
+                .foregroundStyle(tint)
+        }
+    }
+
+    @ViewBuilder private var playerReading: some View {
+        if let artwork = music.artwork {
+            let side = CapsuleLayout.artworkSide(geometry)
+            NotchMusicCover(artwork: artwork, side: side, radius: side / 2)
+        }
+        if music.playback?.isPlaying == true {
+            let tint = music.artworkTint?.color ?? .white
+            NotchLiveEqualizerBars(bars: 3, barWidth: 2, height: 10, tint: tint)
         }
     }
 }
@@ -417,9 +427,7 @@ private struct NotchCapsuleCompanionMark: View {
                 }
             }
         case .agents:
-            NotchCapsuleAgentMarks(providers: AgentProvider.allCases.filter { provider in
-                usage.snapshot.live.contains { $0.provider == provider }
-            })
+            NotchCapsuleAgentMarks(providers: NotchLiveAgents.providers(in: usage.snapshot.live))
         case .music:
             let side = CapsuleLayout.artworkSide(geometry)
             NotchMusicCover(artwork: music.artwork, side: side, radius: side / 2, source: music.playback?.track)
@@ -447,17 +455,13 @@ struct NotchCapsuleAgentStrip: View {
     @AppStorage(DefaultsKey.notchAgentsLimitDisplay) private var display = NotchAgentLimitDisplay.remaining.rawValue
     @AppStorage(DefaultsKey.notchAgentsLimitFocus) private var focus = NotchAgentLimitFocus.mostUsed.rawValue
 
-    private func working(_ live: [AgentLiveSession]) -> [AgentProvider] {
-        AgentProvider.allCases.filter { provider in live.contains { $0.provider == provider } }
-    }
-
     var body: some View {
         // The last agent stopping empties the list before the strip has left.
         NotchStripHold(usage.snapshot.live, shows: !usage.snapshot.live.isEmpty) { row(live: $0) }
     }
 
     @ViewBuilder private func row(live: [AgentLiveSession]) -> some View {
-        let working = working(live)
+        let working = NotchLiveAgents.providers(in: live)
         NotchCapsuleRow(size: size, geometry: displayGeometry ?? service.geometry) {
             HStack(spacing: CapsuleLayout.spacing) {
                 NotchCapsuleAgentMarks(providers: working)
@@ -482,11 +486,8 @@ struct NotchCapsuleAgentStrip: View {
     }
 
     private func reading(at now: Date, live: [AgentLiveSession]) -> String {
-        var snapshot = usage.snapshot
-        snapshot.live = live
-        return NotchAgentSupport.stripReading(snapshot, readout: NotchAgentReadout(rawValue: readout) ?? .elapsed,
-                                              display: NotchAgentLimitDisplay(rawValue: display) ?? .remaining,
-                                              focus: NotchAgentLimitFocus(rawValue: focus) ?? .mostUsed, now: now)
+        NotchLiveAgents.reading(usage.snapshot, sessions: live, readout: readout,
+                                display: display, focus: focus, at: now)
     }
 }
 
@@ -589,52 +590,60 @@ struct NotchCapsuleCalendarStrip: View {
         if let countdown {
             let companion = service.compactCompanion
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                let title = CapsuleLayout.calendarTitle(countdown, language: l10n.language)
-                let remaining = NotchCalendarSupport.countdownText(until: countdown.target, now: context.date)
-                let showsJoin = joinButton && countdown.event.meetingURL != nil
-                NotchCapsuleRow(size: size, geometry: geometry,
-                                leading: companion == .music ? CapsuleLayout.artworkInset(geometry) : CapsuleLayout.endPadding) {
-                    if let companion {
-                        // Paired, what shares the capsule takes the title's place,
-                        // and the title moves to the tooltip and VoiceOver.
-                        HStack(spacing: CapsuleLayout.markGap(.calendar)) {
-                            NotchCapsuleCompanionMark(companion: companion, geometry: geometry)
-                            if showsJoin { joinControl }
-                            Self.clockMark(countdown, now: context.date)
-                        }
-                    } else {
-                        HStack(spacing: CapsuleLayout.spacing) {
-                            Self.dot(countdown.event)
-                            Text(title).capsuleTitle().truncationMode(.tail)
-                            if showsJoin { joinControl }
-                            // The time left keeps its place; the start or end time
-                            // beside it gives way first when the bar is short.
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: CapsuleLayout.markSpacing) {
-                                    Self.clock(remaining, ongoing: countdown.ongoing)
-                                    Text(NotchCalendarSupport.timeText(countdown, locale: l10n.language.formattingLocale()))
-                                        .font(Font(CapsuleLayout.smallFont as CTFont))
-                                        .foregroundStyle(.white.opacity(0.55))
-                                        .lineLimit(1).fixedSize()
-                                }
-                                Self.clock(remaining, ongoing: countdown.ongoing)
-                            }
-                            .padding(.leading, CapsuleLayout.groupSpacing - CapsuleLayout.spacing)
-                            .layoutPriority(1)
-                        }
-                    }
-                }
-                .modifier(NotchCapsuleCalendarAccessibility(
-                    label: "\(countdown.ongoing ? text.ongoing : text.next): \(title)",
-                    value: NotchCalendarSupport.countdownAccessibilityText(
-                        until: countdown.target, now: context.date, locale: l10n.language.formattingLocale()),
-                    hint: FeatureStrings.notch(l10n.language).open,
-                    help: title,
-                    join: showsJoin ? text.joinMeeting : nil,
-                    onJoin: showsJoin ? { service.joinCountdownMeeting() } : nil))
+                countdownRow(countdown, companion: companion, now: context.date)
             }
             .accessibilityIdentifier("notch.calendarCountdown")
         }
+    }
+
+    private func countdownRow(_ countdown: NotchCalendarCountdown, companion: NotchCompactActivity?,
+                              now: Date) -> some View {
+        let language = l10n.language
+        let title = CapsuleLayout.calendarTitle(countdown, language: language)
+        let showsJoin = joinButton && countdown.event.meetingURL != nil
+        let inset = companion == .music ? CapsuleLayout.artworkInset(geometry) : CapsuleLayout.endPadding
+        return NotchCapsuleRow(size: size, geometry: geometry, leading: inset) {
+            if let companion {
+                // A paired strip keeps the title in help and VoiceOver only.
+                HStack(spacing: CapsuleLayout.markGap(.calendar)) {
+                    NotchCapsuleCompanionMark(companion: companion, geometry: geometry)
+                    if showsJoin { joinControl }
+                    Self.clockMark(countdown, now: now)
+                }
+            } else {
+                HStack(spacing: CapsuleLayout.spacing) {
+                    Self.dot(countdown.event)
+                    Text(title).capsuleTitle().truncationMode(.tail)
+                    if showsJoin { joinControl }
+                    countdownTimes(countdown, now: now, locale: language.formattingLocale())
+                }
+            }
+        }
+        .modifier(NotchCapsuleCalendarAccessibility(
+            label: "\(countdown.ongoing ? text.ongoing : text.next): \(title)",
+            value: NotchCalendarSupport.countdownAccessibilityText(
+                until: countdown.target, now: now, locale: language.formattingLocale()),
+            hint: FeatureStrings.notch(language).open, help: title,
+            join: showsJoin ? text.joinMeeting : nil,
+            onJoin: showsJoin ? { service.joinCountdownMeeting() } : nil))
+    }
+
+    private func countdownTimes(_ countdown: NotchCalendarCountdown, now: Date, locale: Locale) -> some View {
+        let remaining = NotchCalendarSupport.countdownText(until: countdown.target, now: now)
+        let clock = Self.clock(remaining, ongoing: countdown.ongoing)
+        // Drop the start or end time before giving up the countdown.
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: CapsuleLayout.markSpacing) {
+                clock
+                Text(NotchCalendarSupport.timeText(countdown, locale: locale))
+                    .font(Font(CapsuleLayout.smallFont as CTFont))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1).fixedSize()
+            }
+            clock
+        }
+        .padding(.leading, CapsuleLayout.groupSpacing - CapsuleLayout.spacing)
+        .layoutPriority(1)
     }
 
     private var joinControl: some View {

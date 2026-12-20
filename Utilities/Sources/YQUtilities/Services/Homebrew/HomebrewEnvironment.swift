@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: parse shell exports with bounded key and value splitting.
 
 import Foundation
 
@@ -80,18 +81,19 @@ enum HomebrewEnvironment {
                                   timeout: TimeInterval = loginShellTimeout,
                                   baseEnvironment: [String: String] = ProcessInfo.processInfo.environment)
         -> [String: String] {
-        guard !shellPath.isEmpty else { return [:] }
+        if shellPath.isEmpty { return [:] }
         let environment = loginShellEnvironment(base: baseEnvironment)
-        for interactive in [true, false] {
-            let command = loginShellCommand(shellPath: shellPath, interactive: interactive)
-            let result = BoundedProcessRunner.runInNewSession(command.executable, command.arguments,
+        let marker = Data(dumpMarker.utf8)
+        func dump(interactive: Bool) -> [String: String]? {
+            let shell = loginShellCommand(shellPath: shellPath, interactive: interactive)
+            let process = BoundedProcessRunner.runInNewSession(shell.executable, shell.arguments,
                                                               timeout: timeout, maxOutputBytes: 1024 * 1024,
                                                               environment: environment)
-            guard result.status == 0, !result.timedOut,
-                  result.output.range(of: Data(dumpMarker.utf8)) != nil else { continue }
-            return parse(nullSeparated: result.output)
+            guard !process.timedOut, process.status == 0, process.output.range(of: marker) != nil else { return nil }
+            return parse(nullSeparated: process.output)
         }
-        return [:]
+        // An empty but correctly marked environment is a successful read.
+        return dump(interactive: true) ?? dump(interactive: false) ?? [:]
     }
 
     /// Everything up to and including the marker is whatever the startup files
@@ -102,17 +104,14 @@ enum HomebrewEnvironment {
     /// is not an identifier is still dropped, which is what is left of a
     /// greeting from a shell that never reached the marker at all.
     static func parse(nullSeparated data: Data) -> [String: String] {
-        var environment: [String: String] = [:]
-        var dump = data[...]
-        if let marker = data.range(of: Data(dumpMarker.utf8), options: .backwards) {
-            dump = data[marker.upperBound...]
+        let start = data.range(of: Data(dumpMarker.utf8), options: .backwards)?.upperBound ?? data.startIndex
+        return data[start...].split(separator: 0).reduce(into: [:]) { exports, field in
+            let pair = field.split(separator: UInt8(ascii: "="), maxSplits: 1, omittingEmptySubsequences: false)
+            guard pair.count == 2 else { return }
+            let key = String(decoding: pair[0], as: UTF8.self)
+            if key.range(of: "^[A-Za-z_][A-Za-z0-9_]*$", options: .regularExpression) != nil {
+                exports[key] = String(decoding: pair[1], as: UTF8.self)
+            }
         }
-        for entry in dump.split(separator: 0) {
-            guard let separator = entry.firstIndex(of: UInt8(ascii: "=")) else { continue }
-            let name = String(decoding: entry[entry.startIndex..<separator], as: UTF8.self)
-            guard name.range(of: "^[A-Za-z_][A-Za-z0-9_]*$", options: .regularExpression) != nil else { continue }
-            environment[name] = String(decoding: entry[entry.index(after: separator)...], as: UTF8.self)
-        }
-        return environment
     }
 }

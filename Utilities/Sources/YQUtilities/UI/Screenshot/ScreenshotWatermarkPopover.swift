@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Shared image picking, resolved preview files once and bound placement sliders directly.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -105,11 +106,10 @@ struct ScreenshotWatermarkPopover: View {
     }
 
     private var imageRow: some View {
-        let path = model.watermarkStyle.imagePath
+        let file = model.watermarkStyle.imagePath.map { URL(fileURLWithPath: $0) }
         return HStack(spacing: 8) {
             Group {
-                if let path,
-                   let thumbnail = BackdropPickerAssets.thumbnail(for: URL(fileURLWithPath: path)) {
+                if let thumbnail = file.flatMap(BackdropPickerAssets.thumbnail(for:)) {
                     Image(nsImage: thumbnail)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
@@ -119,9 +119,9 @@ struct ScreenshotWatermarkPopover: View {
                 }
             }
             .frame(width: 28, height: 22)
-            Text(path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? strings.backdropNone)
+            Text(file?.lastPathComponent ?? strings.backdropNone)
                 .font(.system(size: 12))
-                .foregroundStyle(path == nil ? .secondary : .primary)
+                .foregroundStyle(file == nil ? .secondary : .primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 4)
@@ -146,15 +146,15 @@ struct ScreenshotWatermarkPopover: View {
 
     private func presetSwatch(_ preset: ScreenshotSupport.WatermarkStyle, index: Int) -> some View {
         let selected = model.watermarkStyle.sanitized() == preset
+        let file = preset.kind == .image ? preset.imagePath.map { URL(fileURLWithPath: $0) } : nil
         let name = preset.kind == .image
-            ? URL(fileURLWithPath: preset.imagePath ?? "").lastPathComponent
+            ? (file ?? URL(fileURLWithPath: "")).lastPathComponent
             : preset.text
         return Button {
             model.watermarkStyle = preset
         } label: {
             Group {
-                if preset.kind == .image, let path = preset.imagePath,
-                   let thumbnail = BackdropPickerAssets.thumbnail(for: URL(fileURLWithPath: path)) {
+                if let thumbnail = file.flatMap(BackdropPickerAssets.thumbnail(for:)) {
                     Image(nsImage: thumbnail)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
@@ -229,19 +229,19 @@ struct ScreenshotWatermarkPopover: View {
             }
             HStack(spacing: 8) {
                 sliderLabel(strings.watermarkSizeLabel)
-                Slider(value: sizeBinding, in: 0...1)
+                Slider(value: $model.watermarkStyle.size, in: 0...1)
                     .controlSize(.small)
                     .accessibilityLabel(strings.watermarkSizeLabel)
             }
             HStack(spacing: 8) {
                 sliderLabel(strings.watermarkOpacityLabel)
-                Slider(value: opacityBinding, in: ScreenshotSupport.WatermarkStyle.opacityRange)
+                Slider(value: $model.watermarkStyle.opacity, in: ScreenshotSupport.WatermarkStyle.opacityRange)
                     .controlSize(.small)
                     .accessibilityLabel(strings.watermarkOpacityLabel)
             }
             HStack(spacing: 8) {
                 sliderLabel(strings.watermarkRotationLabel)
-                Slider(value: rotationBinding,
+                Slider(value: $model.watermarkStyle.rotation,
                        in: ScreenshotSupport.WatermarkStyle.rotationRange,
                        step: 1)
                     .controlSize(.small)
@@ -321,40 +321,8 @@ struct ScreenshotWatermarkPopover: View {
         }
     }
 
-    private var sizeBinding: Binding<Double> {
-        Binding {
-            model.watermarkStyle.size
-        } set: { value in
-            model.watermarkStyle.size = value
-        }
-    }
-
-    private var opacityBinding: Binding<Double> {
-        Binding {
-            model.watermarkStyle.opacity
-        } set: { value in
-            model.watermarkStyle.opacity = value
-        }
-    }
-
-    private var rotationBinding: Binding<Double> {
-        Binding {
-            model.watermarkStyle.rotation
-        } set: { value in
-            model.watermarkStyle.rotation = value
-        }
-    }
-
-    // MARK: - Actions
-
     private func chooseImage() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.image]
-        if panel.runModal() == .OK, let url = panel.url {
-            model.watermarkStyle.imagePath = url.path
-        }
+        guard let file = BackdropPickerAssets.pickImage() else { return }
+        model.watermarkStyle.imagePath = file.path
     }
 }

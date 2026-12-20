@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Share overlay interval validation and resolve anchor axes independently.
 
 import CoreGraphics
 import Foundation
@@ -19,17 +20,19 @@ struct RecorderTextOverlay: Codable, Equatable, Identifiable, RecorderTimelineBl
         /// Where the text sits, 0...1 with a top-left origin, before the
         /// margin is taken off.
         var unitPoint: CGPoint {
+            let column: CGFloat
+            let row: CGFloat
             switch self {
-            case .topLeading: return CGPoint(x: 0, y: 0)
-            case .top: return CGPoint(x: 0.5, y: 0)
-            case .topTrailing: return CGPoint(x: 1, y: 0)
-            case .leading: return CGPoint(x: 0, y: 0.5)
-            case .center: return CGPoint(x: 0.5, y: 0.5)
-            case .trailing: return CGPoint(x: 1, y: 0.5)
-            case .bottomLeading: return CGPoint(x: 0, y: 1)
-            case .bottom: return CGPoint(x: 0.5, y: 1)
-            case .bottomTrailing: return CGPoint(x: 1, y: 1)
+            case .topLeading, .leading, .bottomLeading: column = 0
+            case .top, .center, .bottom: column = 0.5
+            case .topTrailing, .trailing, .bottomTrailing: column = 1
             }
+            switch self {
+            case .topLeading, .top, .topTrailing: row = 0
+            case .leading, .center, .trailing: row = 0.5
+            case .bottomLeading, .bottom, .bottomTrailing: row = 1
+            }
+            return CGPoint(x: column, y: row)
         }
 
         /// Where something of `contentSize` sits on the canvas, in Core
@@ -102,21 +105,35 @@ struct RecorderTextOverlay: Codable, Equatable, Identifiable, RecorderTimelineBl
     }
 
     func sanitized(duration recordingDuration: Double) -> RecorderTextOverlay? {
-        guard recordingDuration > 0, start.isFinite, end.isFinite else { return nil }
-        var copy = self
-        copy.text = String(text.prefix(200))
-        copy.start = max(0, min(start, recordingDuration))
-        copy.end = max(0, min(end, recordingDuration))
-        copy.size = size.isFinite
-            ? min(Self.sizeRange.upperBound, max(Self.sizeRange.lowerBound, size))
-            : 0.06
-        guard copy.duration >= 0.2 else { return nil }
-        return copy
+        guard var caption = clippedOverlay(to: recordingDuration) else { return nil }
+        caption.text = String(text.prefix(200))
+        caption.size = Self.overlayValue(size, in: Self.sizeRange, fallback: 0.06)
+        return caption
     }
 
     static func normalized(_ overlays: [RecorderTextOverlay],
                            duration: Double) -> [RecorderTextOverlay] {
         overlays.compactMap { $0.sanitized(duration: duration) }
             .sorted { $0.start < $1.start }
+    }
+}
+
+// Caption, watermark and redaction intervals share the same acceptance
+// threshold. Clip before checking it so edits outside the take cannot count.
+extension RecorderTimelineBlock {
+    func clippedOverlay(to limit: Double) -> Self? {
+        guard limit > 0, start.isFinite, end.isFinite else { return nil }
+        let lower = max(0, start)
+        let upper = min(limit, end)
+        guard upper - lower >= 0.2 else { return nil }
+        var block = self
+        block.start = lower
+        block.end = upper
+        return block
+    }
+
+    static func overlayValue(_ value: Double, in range: ClosedRange<Double>, fallback: Double) -> Double {
+        guard value.isFinite else { return fallback }
+        return min(range.upperBound, max(range.lowerBound, value))
     }
 }

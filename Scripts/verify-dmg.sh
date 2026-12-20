@@ -3,8 +3,9 @@ set -euo pipefail
 image="${1:?Pass the disk image}"
 expected="${2:?Pass the verified Orbit.app}"
 : "${ORBIT_TEAM_ID:?Set the Apple Developer team}"
-[[ "$ORBIT_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]
-codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$ORBIT_TEAM_ID\"" "$image"
+signing="$(dirname "$0")/dmg_signing.py"
+[[ "${expected##*/}" == Orbit.app ]] || exit 1
+python3 "$signing" "$expected" --image "$image"
 xcrun stapler validate "$image"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$image"
 hdiutil verify "$image"
@@ -16,7 +17,7 @@ trap cleanup EXIT
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$image" >/dev/null
 [[ -L "$mount/Applications" && "$(readlink "$mount/Applications")" == /Applications ]]
 [[ -s "$mount/.DS_Store" ]]
-codesign --verify --deep --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$ORBIT_TEAM_ID\" and identifier \"com.yifan117.Orbit\"" "$mount/Orbit.app"
+python3 "$signing" "$mount/Orbit.app"
 xcrun stapler validate "$mount/Orbit.app"
 spctl --assess --type execute --verbose=2 "$mount/Orbit.app"
 source_hash=$(codesign -dvvv "$expected" 2>&1 | awk -F= '/^CDHash=/{print $2}')

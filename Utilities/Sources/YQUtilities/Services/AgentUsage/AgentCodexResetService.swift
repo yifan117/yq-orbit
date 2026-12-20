@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Separate shell discovery from reset checks and reuse unanswered attempts on retry.
 
 import AppKit
 import Combine
@@ -55,27 +56,23 @@ final class AgentCodexResetService: ObservableObject {
     }
 
     func refresh(searchingShell: Bool = false) {
-        guard !checking, !redeeming else { return }
+        guard !(checking || redeeming) else { return }
         checking = true
         attempted = Date()
-        let apps = Self.apps()
-        let known = shellPath
-        queue.async { [weak self] in
-            let path = searchingShell && known == nil ? AgentCodexServer.loginShellPath() : known
-            let result: Result<AgentCodexResetSummary, AgentCodexServer.Failure>
-            if let executable = Self.executable(apps: apps, searchPath: path) {
-                result = AgentCodexServer.check(executable, environment: AgentCodexServer.environment(for: executable,
-                                                                                                     searchPath: path))
-            } else {
-                result = .failure(.missing)
-            }
-            DispatchQueue.main.async {
+        queue.async { [weak self, apps = Self.apps(), known = shellPath] in
+            let path = known ?? (searchingShell ? AgentCodexServer.loginShellPath() : nil)
+            let result = Self.executable(apps: apps, searchPath: path).map { tool in
+                let environment = AgentCodexServer.environment(for: tool, searchPath: path)
+                return AgentCodexServer.check(tool, environment: environment)
+            } ?? .failure(.missing)
+
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.shellPath = path
                 self.checking = false
                 switch result {
-                case .success(let summary): self.accept(summary)
-                case .failure(let failure): self.fail(failure)
+                case .failure(let reason): self.fail(reason)
+                case .success(let reading): self.accept(reading)
                 }
             }
         }
@@ -87,20 +84,23 @@ final class AgentCodexResetService: ObservableObject {
         guard !redeeming, let summary, summary.available > 0 else { return }
         redeeming = true
         let now = Date()
-        let attempt = pending.flatMap { now.timeIntervalSince($0.date) < Self.retryWindow ? $0 : nil }
-            ?? Attempt(key: UUID().uuidString, credit: summary.resets.first?.id, date: now)
-        pending = attempt
-        let apps = Self.apps()
-        let path = shellPath
-        queue.async { [weak self] in
-            guard let executable = Self.executable(apps: apps, searchPath: path) else {
-                DispatchQueue.main.async { self?.finishRedeem(.failure(.missing), summary: nil) }
-                return
+        let attempt: Attempt
+        if let pending, now.timeIntervalSince(pending.date) < Self.retryWindow {
+            // The latest summary may already omit the credit used by a lost reply.
+            attempt = pending
+        } else {
+            attempt = Attempt(key: UUID().uuidString, credit: summary.resets.first?.id, date: now)
+            pending = attempt
+        }
+
+        queue.async { [weak self, apps = Self.apps(), path = shellPath] in
+            let reply = Self.executable(apps: apps, searchPath: path).map { tool in
+                let environment = AgentCodexServer.environment(for: tool, searchPath: path)
+                return AgentCodexServer.redeem(tool, environment: environment, credit: attempt.credit, key: attempt.key)
             }
-            let result = AgentCodexServer.redeem(executable, environment: AgentCodexServer.environment(for: executable,
-                                                                                                      searchPath: path),
-                                                 credit: attempt.credit, key: attempt.key)
-            DispatchQueue.main.async { self?.finishRedeem(result.outcome, summary: result.summary) }
+            DispatchQueue.main.async { [weak self] in
+                self?.finishRedeem(reply?.outcome ?? .failure(.missing), summary: reply?.summary)
+            }
         }
     }
 

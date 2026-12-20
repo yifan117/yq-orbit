@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Share the choice mapping between labels and window styles.
 
 import Foundation
 
@@ -17,15 +18,19 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     /// A stored value from an older or hand-edited preference never breaks the
     /// picker; anything unknown falls back to following the system.
     static func sanitized(_ raw: String?) -> AppAppearance {
-        guard let raw, let value = AppAppearance(rawValue: raw) else { return fallback }
-        return value
+        raw.flatMap(Self.init(rawValue:)) ?? fallback
     }
 
     func title(_ strings: AppearanceStrings) -> String {
+        select(system: strings.system, light: strings.light, dark: strings.dark)
+    }
+
+    /// The picker and the window override share one exhaustive mapping.
+    func select<Value>(system: Value, light: Value, dark: Value) -> Value {
         switch self {
-        case .system: return strings.system
-        case .light: return strings.light
-        case .dark: return strings.dark
+        case .system: return system
+        case .light: return light
+        case .dark: return dark
         }
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -129,11 +130,10 @@ struct KeyboardDebounceSettings: View {
     }
 
     private var keyWindows: [KeyWindowRow] {
-        KeyboardDebounceConfig.decodeKeyWindows(keyWindowsRaw)
-            .map { KeyWindowRow(keyCode: $0.key, window: $0.value) }
-            .sorted {
-                KeyboardDebounceKeyCatalog.label(for: $0.keyCode) < KeyboardDebounceKeyCatalog.label(for: $1.keyCode)
-            }
+        let entries = KeyboardDebounceConfig.decodeKeyWindows(keyWindowsRaw).map { code, window in
+            (label: KeyboardDebounceKeyCatalog.label(for: code), row: KeyWindowRow(keyCode: code, window: window))
+        }
+        return entries.sorted { $0.label < $1.label }.map { $0.row }
     }
 
     private func binding(for keyCode: Int64) -> Binding<Int> {
@@ -146,15 +146,16 @@ struct KeyboardDebounceSettings: View {
     }
 
     private func setWindow(_ value: Int, for keyCode: Int64) {
-        var windows = KeyboardDebounceConfig.decodeKeyWindows(keyWindowsRaw)
-        windows[keyCode] = Defaults.sanitizedKeyboardDebounceWindow(value)
-        keyWindowsRaw = KeyboardDebounceConfig.encodeKeyWindows(windows)
-        KeyboardDebounceService.shared.syncWithPreferences()
+        updateWindow(Defaults.sanitizedKeyboardDebounceWindow(value), for: keyCode)
     }
 
     private func removeWindow(for keyCode: Int64) {
+        updateWindow(nil, for: keyCode)
+    }
+
+    private func updateWindow(_ duration: Int?, for keyCode: Int64) {
         var windows = KeyboardDebounceConfig.decodeKeyWindows(keyWindowsRaw)
-        windows.removeValue(forKey: keyCode)
+        windows[keyCode] = duration
         keyWindowsRaw = KeyboardDebounceConfig.encodeKeyWindows(windows)
         KeyboardDebounceService.shared.syncWithPreferences()
     }

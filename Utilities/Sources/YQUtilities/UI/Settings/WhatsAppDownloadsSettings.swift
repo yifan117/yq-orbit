@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import SwiftUI
@@ -384,29 +385,29 @@ struct WhatsAppDownloadsSettings: View {
         }
     }
 
+    private func categorySelection(_ category: WhatsAppDownloadCategory?,
+                                   storage: Binding<String>, changed: @escaping () -> Void) -> Binding<Bool> {
+        let all = Set(WhatsAppDownloadCategory.allCases)
+        return Binding {
+            let selected = WhatsAppDownloadSupport.decodedCategories(storage.wrappedValue)
+            return category.map { selected.contains($0) } ?? (selected.count == all.count)
+        } set: { enabled in
+            var selection = enabled ? all : []
+            if let category {
+                let existing = WhatsAppDownloadSupport.decodedCategories(storage.wrappedValue)
+                selection = enabled ? existing.union([category]) : existing.subtracting([category])
+            }
+            storage.wrappedValue = WhatsAppDownloadSupport.encodedCategories(selection)
+            changed()
+        }
+    }
+
     private var allOrganizerCategoriesBinding: Binding<Bool> {
-        Binding(
-            get: { enabledOrganizerCategories.count == WhatsAppDownloadCategory.allCases.count },
-            set: { all in
-                organizerCategoriesRaw = WhatsAppDownloadSupport.encodedCategories(
-                    all ? Set(WhatsAppDownloadCategory.allCases) : [])
-                organizer.syncWithPreferences()
-            })
+        categorySelection(nil, storage: $organizerCategoriesRaw) { organizer.syncWithPreferences() }
     }
 
     private func organizerCategoryBinding(_ category: WhatsAppDownloadCategory) -> Binding<Bool> {
-        Binding(
-            get: { enabledOrganizerCategories.contains(category) },
-            set: { enabled in
-                var categories = enabledOrganizerCategories
-                if enabled { categories.insert(category) } else { categories.remove(category) }
-                organizerCategoriesRaw = WhatsAppDownloadSupport.encodedCategories(categories)
-                organizer.syncWithPreferences()
-            })
-    }
-
-    private var enabledOrganizerCategories: Set<WhatsAppDownloadCategory> {
-        WhatsAppDownloadSupport.decodedCategories(organizerCategoriesRaw)
+        categorySelection(category, storage: $organizerCategoriesRaw) { organizer.syncWithPreferences() }
     }
 
     private var organizerDestinationDisplayPath: String {
@@ -438,30 +439,11 @@ struct WhatsAppDownloadsSettings: View {
     }
 
     private var allCategoriesBinding: Binding<Bool> {
-        Binding(
-            get: { enabledCategories.count == WhatsAppDownloadCategory.allCases.count },
-            set: { all in
-                categoriesRaw = WhatsAppDownloadSupport.encodedCategories(
-                    all ? Set(WhatsAppDownloadCategory.allCases) : [])
-                refreshResultsIfVisible()
-            }
-        )
+        categorySelection(nil, storage: $categoriesRaw, changed: refreshResultsIfVisible)
     }
 
     private func categoryBinding(_ category: WhatsAppDownloadCategory) -> Binding<Bool> {
-        Binding(
-            get: { enabledCategories.contains(category) },
-            set: { enabled in
-                var categories = enabledCategories
-                if enabled { categories.insert(category) } else { categories.remove(category) }
-                categoriesRaw = WhatsAppDownloadSupport.encodedCategories(categories)
-                refreshResultsIfVisible()
-            }
-        )
-    }
-
-    private var enabledCategories: Set<WhatsAppDownloadCategory> {
-        WhatsAppDownloadSupport.decodedCategories(categoriesRaw)
+        categorySelection(category, storage: $categoriesRaw, changed: refreshResultsIfVisible)
     }
 
     @ViewBuilder

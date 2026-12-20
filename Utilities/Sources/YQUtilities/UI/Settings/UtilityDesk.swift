@@ -3,10 +3,10 @@
 import SwiftUI
 
 enum UtilityPlace: Int, CaseIterable {
-    case mine, tasks, find, library, access
+    case mine, tasks, find, library, access, discover
 
     var symbol: String {
-        ["square.grid.2x2", "square.stack", "magnifyingglass", "books.vertical", "lock.shield"][rawValue]
+        ["square.grid.2x2", "square.stack", "magnifyingglass", "books.vertical", "lock.shield", "safari"][rawValue]
     }
 }
 
@@ -65,9 +65,12 @@ final class UtilityNavigation: ObservableObject {
     static let shared = UtilityNavigation()
     @Published var place: UtilityPlace = .mine
     @Published var searchRequest = UUID()
+    @Published var discoverRequest = UUID()
+    @Published var discoverSearch = UUID()
     func open(_ target: UtilityPlace) {
         place = target
         if target == .find { searchRequest = UUID() }
+        if target == .discover { discoverRequest = UUID() }
         SettingsRouter.shared.request(FeatureSettingsDestination(.features))
     }
 }
@@ -144,19 +147,24 @@ struct UtilityDesk<Library: View, Access: View, Row: View, Restart: View>: View 
         switch place {
         case .library: return hub.tabFeatures
         case .access: return hub.tabPermissions
+        case .discover: return "Discover"
         default: return labels[place.rawValue]
         }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            ViewThatFits(in: .horizontal) {
-                tabs(wide: true).fixedSize(horizontal: true, vertical: false)
-                tabs(wide: false)
+            if navigation.place != .discover {
+                ViewThatFits(in: .horizontal) {
+                    tabs(wide: true).fixedSize(horizontal: true, vertical: false)
+                    tabs(wide: false)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                Divider()
             }
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            Divider()
             switch navigation.place {
+            case .discover:
+                DiscoverView(navigation: navigation).id(navigation.discoverRequest)
             case .library: library()
             case .find: finder
             default:
@@ -225,6 +233,7 @@ struct UtilityDesk<Library: View, Access: View, Row: View, Restart: View>: View 
             Spacer(minLength: 0)
             UtilityLogo().frame(maxWidth: 265).frame(height: 110)
         }
+        DiscoverMyTools(navigation: navigation)
         if mine.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 Text(english ? "What would you like your Mac to do?" : l10n.s.obPurposeTitle).font(.title2.bold())

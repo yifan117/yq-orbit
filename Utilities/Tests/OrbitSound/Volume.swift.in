@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+
+import Foundation
+
+enum VolumeChecks {
+    static var trusted = true
+    static func AXIsProcessTrusted() -> Bool { trusted }
+    typealias CGEventMask = UInt64
+    enum CleaningSystemKeyEvent { static let systemDefinedEventTypeRawValue: UInt32 = 14 }
+    final class CFMachPort { var enabled = false }
+    static let kCFAllocatorDefault = 0
+    static func CFMachPortCreateRunLoopSource(_: Int, _ tap: CFMachPort, _: Int) -> CFMachPort? { tap }
+    final class CGEvent {
+        static func tapEnable(tap: CFMachPort, enable: Bool) { tap.enabled = enable }
+        static func tapIsEnabled(tap: CFMachPort) -> Bool { tap.enabled }
+    }
+    enum MainHandledTap {
+        enum Parameter { case cgSessionEventTap, headInsertEventTap, defaultTap }
+        static var creates = 0
+        static var served: CFMachPort?
+        static func create(tap: Parameter, place: Parameter, options: Parameter, eventsOfInterest: CGEventMask,
+                           callback: (Int, Int, CGEvent, UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>?,
+                           userInfo: UnsafeMutableRawPointer?) -> CFMachPort? {
+            precondition(eventsOfInterest == 1 << 14)
+            creates += 1
+            guard creates > 1 else { return nil }
+            let event = CGEvent()
+            precondition(callback(0, 14, event, nil)?.takeUnretainedValue() === event)
+            precondition(callback(0, 14, event, userInfo) == nil)
+            return CFMachPort()
+        }
+        static func serve(_ source: CFMachPort?) { served = source }
+    }
+
+    enum BrightnessSupport {
+        struct SpeakerTarget: Equatable { var deviceID: Int? }
+        enum VolumeKeyAction: Equatable { case toggleMute, step(Int) }
+    }
+    typealias Target = BrightnessSupport.SpeakerTarget
+    final class AppVolumeMixer {
+        static let shared = AppVolumeMixer()
+        enum OutputKeyResult { case applied, unconfirmed }
+        var monitorOutput: (target: Target, muted: Bool?)?
+        var completion: ((OutputKeyResult) -> Void)?
+        var requested: Double?
+        func requestOutputStep(level: (Double) -> Double, raises: Bool, completion: @escaping (OutputKeyResult) -> Void) {
+            requested = level(0.5)
+            precondition(raises)
+            self.completion = completion
+        }
+        func requestOutputMuteToggle(completion: @escaping (OutputKeyResult) -> Void) { self.completion = completion }
+    }
+    enum BrightnessService {
+        static let shared = Self.self
+        struct Settings {
+            let stepPercent = 6.25
+            // LEVEL
+        }
+        static let monitorVolumeKeySettings = Settings()
+        static var confirm: ((String?) -> Void)?
+        static func confirmDefaultOutputUID(for device: Int, completion: @escaping (String?) -> Void) {
+            precondition(device == 1)
+            confirm = completion
+        }
+    }
+    final class PreciseVolumeRollerService {
+        var tap: CFMachPort?, source: CFMachPort?
+        var tapFailed = false
+        func stop() { tap = nil; source = nil; tapFailed = false }
+        func handle(type: Int, event: CGEvent) -> Unmanaged<CGEvent>? { nil }
+        static var shown = 0, clicks: [String?] = []
+        static func showMonitorFeedback() { shown += 1 }
+        static func playVolumeClick(on uid: String? = nil) { clicks.append(uid) }
+        var feedback: (key: Int32, step: Int, monitorTarget: Target?, applied: Bool, released: Bool)?
+        // VOLUME
+    }
+
+    static func run(_ suite: TestSuite) {
+        typealias Service = PreciseVolumeRollerService
+        let service = Service()
+        service.start()
+        suite.expect(service.tapFailed && service.tap == nil, "failed creation permits a later retry")
+        service.start()
+        suite.expect(!service.tapFailed && service.tap?.enabled == true && MainHandledTap.served === service.tap,
+                     "new tap serves and enables its port")
+        service.tap?.enabled = false
+        service.start()
+        service.start()
+        suite.expect(service.tap?.enabled == true && MainHandledTap.creates == 2, "restart reuses the disabled tap")
+        trusted = false
+        service.start()
+        suite.expect(service.tap == nil && !service.tapFailed, "lost trust stops without a creation failure")
+
+        let output = AppVolumeMixer.shared
+        let monitor = Target(deviceID: 1), other = Target(deviceID: 2)
+        output.monitorOutput = (monitor, false)
+        service.feedback = (1, 1, monitor, false, false)
+        service.applyMonitorVolumeKey(.step(1), target: monitor, fine: true, step: 1)
+        output.completion?(.applied)
+        suite.expect(output.requested == 0.51 && Service.shown == 1 && BrightnessService.confirm == nil,
+                     "fine step shows immediately but waits for release to request a click")
+        service.feedback?.released = true
+        service.playFeedbackIfReady()
+        service.feedback = (1, 2, monitor, false, true)
+        BrightnessService.confirm?("old")
+        suite.expect(Service.clicks.isEmpty && service.feedback?.step == 2, "stale confirmation preserves newer feedback")
+        service.applyMonitorVolumeKey(.toggleMute, target: monitor, fine: false, step: 2)
+        output.monitorOutput?.muted = true
+        output.completion?(.applied)
+        suite.expect(Service.shown == 2 && service.feedback == nil && Service.clicks.isEmpty, "muting stays silent")
+
+        func unmute(_ step: Int) {
+            service.feedback = (1, step, monitor, false, true)
+            service.applyMonitorVolumeKey(.toggleMute, target: monitor, fine: false, step: step)
+            output.monitorOutput?.muted = false
+            output.completion?(.applied)
+        }
+        unmute(3)
+        output.monitorOutput = (other, false)
+        BrightnessService.confirm?("old")
+        suite.expect(Service.clicks.isEmpty && service.feedback == nil, "route changes invalidate pending confirmation")
+        output.monitorOutput = (monitor, true)
+        unmute(4)
+        BrightnessService.confirm?("confirmed")
+        BrightnessService.confirm?("duplicate")
+        suite.expect(Service.clicks == ["confirmed"] && service.feedback == nil, "unmute clicks once on confirmed UID")
+        service.feedback = (1, 5, monitor, false, true)
+        service.applyMonitorVolumeKey(.step(1), target: monitor, fine: false, step: 5)
+        output.completion?(.unconfirmed)
+        suite.expect(Service.shown == 4 && service.feedback == nil, "failed requests clear feedback without display")
+        service.feedback = (1, 6, Target(deviceID: nil), true, true)
+        service.playFeedbackIfReady()
+        suite.expect(service.feedback == nil && Service.clicks == ["confirmed"],
+                     "a missing monitor ID cannot leak a click onto the local output")
+        service.feedback = (1, 7, nil, true, true)
+        service.playFeedbackIfReady()
+        suite.expect(Service.clicks == ["confirmed", nil] && service.feedback == nil, "local click requires no confirmation")
+    }
+}

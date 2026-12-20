@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Index exception scopes by identity and isolate pointer-cache decisions.
+// YQ Software Solutions, 2026-12-20. Distinguish snapshot, initial observation and live refresh paths for source exceptions.
 
 import AppKit
 import Combine
@@ -51,13 +53,20 @@ final class MouseAppExceptions: ObservableObject {
     private var trackedSourceScopes: Set<MouseExceptionScope> = []
     private var runningApplicationsObservation: NSKeyValueObservation?
 
-    /// The last resolved answer: what the app answers to, the window it came
-    /// from (nil when the pointer was over nothing), where the pointer was and
-    /// when.
-    private var cachedIdentities: [String] = []
-    private var cachedRegion: CGRect?
-    private var cachedPoint: CGPoint = .zero
-    private var cachedAt: TimeInterval = -1
+    private struct Hit {
+        let identities: [String]
+        let region: CGRect?
+        let point: CGPoint
+        let time: TimeInterval
+    }
+
+    private enum Lookup {
+        case cached([String])
+        case resolve
+        case stale([String]?, schedule: Bool)
+    }
+
+    private var hit: Hit?
     private var pointerRefreshScheduled = false
 
     private static let ownProcessID = Int32(getpid())
@@ -91,13 +100,18 @@ final class MouseAppExceptions: ObservableObject {
                 defaults.set(sanitized, forKey: scope.defaultsKey)
             }
             lists[scope] = sanitized
-            lock.withLock { lookups[scope] = Set(sanitized) }
+            let index = Set(sanitized)
+            lock.withLock { lookups[scope] = index }
         }
+
+        // Only the main thread writes these lists. Keep hashing and the
+        // executable-path scan out of the lock shared with pointer callbacks.
+        let scopes = lists.values
+        let empty = scopes.allSatisfy(\.isEmpty)
+        let needsPaths = scopes.contains { $0.contains(where: MouseAppExceptionSupport.isExecutablePathIdentity) }
         lock.withLock {
-            allEmpty = lookups.values.allSatisfy(\.isEmpty)
-            listsNamePath = lookups.values.contains {
-                $0.contains(where: MouseAppExceptionSupport.isExecutablePathIdentity)
-            }
+            allEmpty = empty
+            listsNamePath = needsPaths
         }
         invalidateCache()
         refreshSourceTracking()
@@ -140,44 +154,31 @@ final class MouseAppExceptions: ObservableObject {
                                at point: CGPoint,
                                sourceProcessID: Int64 = 0,
                                targetProcessID: Int64 = 0) -> Bool {
-        let (exceptions, sources) = lookup(scope)
-        guard !exceptions.isEmpty else { return false }
-        if let pid = MouseAppExceptionSupport.sourceProcessID(sourceProcessID),
-           sources.contains(pid) {
-            return true
-        }
-        if let pid = MouseAppExceptionSupport.sourceProcessID(targetProcessID),
-           sources.contains(pid) {
-            return true
-        }
-        let answer = pointerIdentity(at: point)
-        // An app cannot be told apart from a listed one while it is unknown,
-        // and a list exists to keep hands off, so hands stay off.
-        guard answer.known else { return true }
-        return MouseAppExceptionSupport.isExcepted(answer.identities, exceptions: exceptions)
+        excludes(scope, at: point, source: sourceProcessID, receiver: targetProcessID, checkFront: false)
     }
 
-    /// True when the app under the pointer or the app in front is on this
-    /// feature's list. The side buttons and the button shortcuts send their
-    /// command to the app in front, while the click they swallow belonged to
-    /// the app under the pointer, so an exception on either side means hands
-    /// off.
+    /// A shortcut may affect the front app even when a different app
+    /// would have received the underlying click.
     func excludesActionTarget(_ scope: MouseExceptionScope,
                               at point: CGPoint,
                               sourceProcessID: Int64 = 0) -> Bool {
+        excludes(scope, at: point, source: sourceProcessID, receiver: 0, checkFront: true)
+    }
+
+    private func excludes(_ scope: MouseExceptionScope, at point: CGPoint, source: Int64,
+                          receiver: Int64, checkFront: Bool) -> Bool {
         let (exceptions, sources) = lookup(scope)
         guard !exceptions.isEmpty else { return false }
-        if let pid = MouseAppExceptionSupport.sourceProcessID(sourceProcessID),
-           sources.contains(pid) {
-            return true
+        func listed(_ raw: Int64) -> Bool {
+            MouseAppExceptionSupport.sourceProcessID(raw).map(sources.contains) ?? false
         }
-        let answer = pointerIdentity(at: point)
-        guard answer.known else { return true }
-        if MouseAppExceptionSupport.isExcepted(answer.identities, exceptions: exceptions) {
-            return true
-        }
-        let frontmost = Self.onMain { identities(for: NSWorkspace.shared.frontmostApplication) }
-        return MouseAppExceptionSupport.isExcepted(frontmost, exceptions: exceptions)
+        if listed(source) || listed(receiver) { return true }
+        // Until the first hit test completes, leave the target alone.
+        guard let names = pointerIdentity(at: point) else { return true }
+        if MouseAppExceptionSupport.isExcepted(names, exceptions: exceptions) { return true }
+        guard checkFront else { return false }
+        let front = Self.onMain { identities(for: NSWorkspace.shared.frontmostApplication) }
+        return MouseAppExceptionSupport.isExcepted(front, exceptions: exceptions)
     }
 
     /// Services that intercept wheel events call this with their tap lifecycle.
@@ -203,17 +204,18 @@ final class MouseAppExceptions: ObservableObject {
             return
         }
 
-        if let runningApplications {
-            rebuildSourceProcesses(runningApplications())
-            return
-        }
-        if runningApplicationsObservation == nil {
+        // A provider supplies snapshots directly. Live observation supplies
+        // its own initial snapshot and only needs an explicit refresh on reuse.
+        switch (runningApplications, runningApplicationsObservation) {
+        case (let provider?, _):
+            rebuildSourceProcesses(provider())
+        case (nil, .some):
+            rebuildSourceProcesses(NSWorkspace.shared.runningApplications)
+        case (nil, nil):
             runningApplicationsObservation = NSWorkspace.shared.observe(
                 \.runningApplications, options: [.initial, .new]) { [weak self] workspace, _ in
                     self?.rebuildSourceProcesses(workspace.runningApplications)
-            }
-        } else {
-            rebuildSourceProcesses(NSWorkspace.shared.runningApplications)
+                }
         }
     }
 
@@ -227,14 +229,18 @@ final class MouseAppExceptions: ObservableObject {
     private func rebuildSourceProcesses(_ applications: [NSRunningApplication]) {
         var rebuilt: [MouseExceptionScope: Set<Int32>] = [:]
         let (scopes, exceptionsByScope) = lock.withLock { (trackedSourceScopes, lookups) }
+        var byIdentity: [String: [MouseExceptionScope]] = [:]
+        for scope in scopes {
+            for name in exceptionsByScope[scope] ?? [] {
+                byIdentity[name, default: []].append(scope)
+            }
+        }
         for app in applications {
-            let bundleIDs = sourceBundleIdentifiers(for: app)
-            guard !bundleIDs.isEmpty else { continue }
-            for scope in scopes {
-                guard let exceptions = exceptionsByScope[scope],
-                      MouseAppExceptionSupport.isExcepted(bundleIDs,
-                                                          exceptions: exceptions) else { continue }
-                rebuilt[scope, default: []].insert(app.processIdentifier)
+            for name in sourceBundleIdentifiers(for: app) {
+                guard let matches = byIdentity[name] else { continue }
+                for scope in matches {
+                    rebuilt[scope, default: []].insert(app.processIdentifier)
+                }
             }
         }
         lock.withLock { sourceProcessIDs = rebuilt }
@@ -250,96 +256,73 @@ final class MouseAppExceptions: ObservableObject {
     private func sourceBundleIdentifiers(for app: NSRunningApplication) -> [String] {
         var identifiers = identities(for: app)
 
-        var url = (app.bundleURL ?? app.executableURL)?.standardizedFileURL
-        while let candidate = url, candidate.path != "/" {
-            if candidate.pathExtension.caseInsensitiveCompare("app") == .orderedSame,
-               let bundleID = Bundle(url: candidate)?.bundleIdentifier,
-               !identifiers.contains(bundleID) {
-                identifiers.append(bundleID)
-            }
-            let parent = candidate.deletingLastPathComponent()
-            guard parent != candidate else { break }
-            url = parent
+        guard let url = app.bundleURL ?? app.executableURL else { return identifiers }
+        for bundle in MouseAppExceptionSupport.enclosingApplications(startingAt: url.standardizedFileURL) {
+            if let name = bundle.bundleIdentifier, !identifiers.contains(name) { identifiers.append(name) }
         }
         return identifiers
     }
 
     // MARK: - Resolving
 
-    /// What the app that owns the window under the pointer answers to, falling
-    /// back to the app in front when the pointer is over none. A surface that
-    /// takes the event there answers in place of both. `known` is false only
-    /// on the pointer thread, which never waits for the main one.
-    private func pointerIdentity(at point: CGPoint) -> (known: Bool, identities: [String]) {
-        let now = uptime()
-        // The pointer thread must return even while the main thread is busy.
-        // An answer that aged out still names the window it came from, so the
-        // pointer resting in that window keeps it; anywhere else the answer
-        // belongs to another window and is no answer at all.
-        let isMainThread = Thread.isMainThread
-        var needsRefresh = false
-        let answer = lock.withLock { () -> (settled: Bool, known: Bool, identities: [String]) in
-            guard !allEmpty else { return (true, true, []) }
-            guard MouseAppExceptionSupport.cacheHolds(region: cachedRegion,
-                                                      resolvedPoint: cachedPoint,
-                                                      resolvedAt: cachedAt,
-                                                      point: point,
-                                                      now: now) else {
-                if !isMainThread {
-                    needsRefresh = !pointerRefreshScheduled
-                    if needsRefresh { pointerRefreshScheduled = true }
-                    let sameWindow = MouseAppExceptionSupport.cacheNamesWindow(region: cachedRegion,
-                                                                              point: point)
-                    return (true, sameWindow, sameWindow ? cachedIdentities : [])
-                }
-                return (false, true, [])
-            }
-            return (true, true, cachedIdentities)
+    // Called with the lock held. An expired rectangle can still answer
+    // on the pointer thread while the main thread refreshes it.
+    private func lookup(at point: CGPoint, now: TimeInterval, onMain: Bool) -> Lookup {
+        if allEmpty { return .cached([]) }
+        if let hit, MouseAppExceptionSupport.cacheHolds(region: hit.region, resolvedPoint: hit.point,
+                                                        resolvedAt: hit.time, point: point, now: now) {
+            return .cached(hit.identities)
         }
-        if needsRefresh {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                defer { self.lock.withLock { self.pointerRefreshScheduled = false } }
-                _ = self.pointerIdentity(at: point)
-            }
-        }
-        if answer.settled { return (answer.known, answer.identities) }
+        if onMain { return .resolve }
+        let schedule = !pointerRefreshScheduled
+        pointerRefreshScheduled = true
+        let sameWindow = MouseAppExceptionSupport.cacheNamesWindow(region: hit?.region, point: point)
+        return .stale(sameWindow ? hit?.identities : nil, schedule: schedule)
+    }
 
+    // nil means unknown. An empty array is a completed lookup with no identity.
+    private func pointerIdentity(at point: CGPoint) -> [String]? {
+        let now = uptime()
+        let decision = lock.withLock { lookup(at: point, now: now, onMain: Thread.isMainThread) }
+        switch decision {
+        case .cached(let names):
+            return names
+        case .resolve:
+            let result = resolve(at: point, now: now)
+            lock.withLock { hit = result }
+            return result.identities
+        case .stale(let names, let schedule):
+            if schedule {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    _ = self.pointerIdentity(at: point)
+                    self.lock.withLock { self.pointerRefreshScheduled = false }
+                }
+            }
+            return names
+        }
+    }
+
+    private func resolve(at point: CGPoint, now: TimeInterval) -> Hit {
         let windows = onScreenWindows()
-        let surface = MouseAppExceptionSupport.pointerSurface(in: windows,
-                                                              receivingWindowID: receivingWindow(point),
-                                                              ownProcessID: Self.ownProcessID)
-        // A surface no app owns, such as the menu bar the window server draws
-        // for the app in front, names nobody, so the usual answer stands.
-        let surfaceIdentities = surface.map {
-            MouseAppExceptionSupport.surfaceIdentities(identities(forProcess: $0.processID))
-        } ?? []
-        let resolved: [String]
-        let region: CGRect?
-        if let surface, !surfaceIdentities.isEmpty {
-            // A surface may take less than its rectangle: the Dock's spans the
-            // screen and takes events over the Dock only. One that also takes
-            // them at its center, as Launchpad and menus do, is taken to fill
-            // its rectangle and is cached like a window; any other answers for
-            // its exact spot only, like an answer of nothing.
-            resolved = surfaceIdentities
-            let center = CGPoint(x: surface.frame.midX, y: surface.frame.midY)
-            region = receivingWindow(center) == surface.number ? surface.frame : nil
-        } else {
-            let window = MouseAppExceptionSupport.pointerWindow(in: windows,
-                                                                at: point,
-                                                                ownProcessID: Self.ownProcessID)
-            resolved = window.map { identities(forProcess: $0.processID) }
-                ?? identities(for: NSWorkspace.shared.frontmostApplication)
-            region = window?.frame
+        let own = Self.ownProcessID
+        if let surface = MouseAppExceptionSupport.pointerSurface(
+            in: windows, receivingWindowID: receivingWindow(point), ownProcessID: own
+        ) {
+            let names = MouseAppExceptionSupport.surfaceIdentities(identities(forProcess: surface.processID))
+            if !names.isEmpty {
+                // The Dock can span the screen without taking every event.
+                let center = CGPoint(x: surface.frame.midX, y: surface.frame.midY)
+                let region = receivingWindow(center) == surface.number ? surface.frame : nil
+                return Hit(identities: names, region: region, point: point, time: now)
+            }
         }
-        lock.withLock {
-            cachedIdentities = resolved
-            cachedRegion = region
-            cachedPoint = point
-            cachedAt = now
+        if let window = MouseAppExceptionSupport.pointerWindow(in: windows, at: point, ownProcessID: own) {
+            return Hit(identities: identities(forProcess: window.processID),
+                       region: window.frame, point: point, time: now)
         }
-        return (true, resolved)
+        return Hit(identities: identities(for: NSWorkspace.shared.frontmostApplication),
+                   region: nil, point: point, time: now)
     }
 
     /// While a list names a program by its path, a program answers to the
@@ -359,10 +342,6 @@ final class MouseAppExceptions: ObservableObject {
     }
 
     private func invalidateCache() {
-        lock.withLock {
-            cachedIdentities = []
-            cachedRegion = nil
-            cachedAt = -1
-        }
+        lock.withLock { hit = nil }
     }
 }

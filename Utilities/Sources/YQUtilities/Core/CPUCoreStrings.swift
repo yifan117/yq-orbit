@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified 20 December 2026 by YQ Software Solutions for Orbit Utilities.
 
 import Foundation
 
@@ -17,29 +18,12 @@ struct CPUCoreFeatureStrings {
 
 extension FeatureStrings {
     static func cpuCores(_ language: AppLanguage) -> CPUCoreFeatureStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .uk: return .uk
-        case .zhHans: return .zhHans
-        case .zhTW, .zhHK: return .zhTW
-        }
+        CPUCoreFeatureStrings.translation(for: language)
     }
 }
 
-extension CPUCoreFeatureStrings {
+extension CPUCoreFeatureStrings: OrbitLanguageCatalog {
+    static let zhHK = zhTW
     static let enUS = CPUCoreFeatureStrings(
         title: "Logical CPU cores",
         coreFormat: "Core %d",

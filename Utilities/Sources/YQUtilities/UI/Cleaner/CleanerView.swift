@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import SwiftUI
 import UserNotifications
@@ -243,12 +244,17 @@ struct CleanerView: View {
     }
 
     private func items(for group: DisplayGroup) -> [JunkCleaner.Item] {
+        let categories = group.categories
+        let recommendation: Bool?
         switch group {
-        case .safeCaches: return cleaner.items.filter { $0.category == .caches && $0.recommended }
-        case .otherCaches: return cleaner.items.filter { $0.category == .caches && !$0.recommended }
-        case .developer, .optionalDeveloper:
-            return cleaner.items.filter { $0.category == .developer && $0.recommended == group.isSafe }
-        default: return cleaner.items.filter { group.categories.contains($0.category) }
+        case .safeCaches, .otherCaches, .developer, .optionalDeveloper:
+            recommendation = group.isSafe
+        default:
+            recommendation = nil
+        }
+        return cleaner.items.filter { item in
+            guard categories.contains(item.category) else { return false }
+            return recommendation.map { $0 == item.recommended } ?? true
         }
     }
 
@@ -288,25 +294,10 @@ struct CleanerView: View {
     private var idleState: some View {
         VStack(spacing: compact ? 12 : 18) {
             if !compact { Spacer() }
-            SparkleGlyph(size: compact ? 34 : 46)
-            Text(l10n.s.cleanerIntroTitle)
-                .font(.system(size: compact ? 15 : 17, weight: .semibold))
-            Text(l10n.s.cleanerIntroCaption)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 380)
-            Button(l10n.s.cleanerScan) { cleaner.scan(attended: true, host: scanHost) }
-                .controlSize(.large)
-                .buttonStyle(.borderedProminent)
+            scanIntroduction
             scheduleCard
             screenshotsCard
-            if !compact, !whatsAppEnabled { whatsAppOptInCard }
-            // The Settings page has its own full tool for these downloads;
-            // the panel gets this one-line home so the feature is findable
-            // without opening Settings.
-            if compact, whatsAppEnabled { whatsAppCard }
+            idleDownloads
             if !permissions.fullDiskAccess {
                 FullDiskAccessNote(compact: compact).frame(maxWidth: 380)
             }
@@ -314,6 +305,32 @@ struct CleanerView: View {
         }
         .padding(compact ? 14 : 28)
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var scanIntroduction: some View {
+        SparkleGlyph(size: compact ? 34 : 46)
+        Text(l10n.s.cleanerIntroTitle)
+            .font(.system(size: compact ? 15 : 17, weight: .semibold))
+        Text(l10n.s.cleanerIntroCaption)
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 380)
+        Button(l10n.s.cleanerScan) { cleaner.scan(attended: true, host: scanHost) }
+            .controlSize(.large)
+            .buttonStyle(.borderedProminent)
+    }
+
+    // Settings has a dedicated tool once enabled. The panel hosts its shortcut.
+    @ViewBuilder
+    private var idleDownloads: some View {
+        if compact {
+            if whatsAppEnabled { whatsAppCard }
+        } else if !whatsAppEnabled {
+            whatsAppOptInCard
+        }
     }
 
     // MARK: Forgotten screenshots
@@ -504,12 +521,8 @@ struct CleanerView: View {
 
     /// Five minute steps, plus the stored value when it falls off the grid.
     private var minuteChoices: [Int] {
-        var minutes = Array(stride(from: 0, through: 55, by: 5))
-        if !minutes.contains(scheduleMinute), (0...59).contains(scheduleMinute) {
-            minutes.append(scheduleMinute)
-            minutes.sort()
-        }
-        return minutes
+        let saved = scheduleMinute
+        return (0..<60).filter { $0.isMultiple(of: 5) || $0 == saved }
     }
 
     private static let nextRunFormatter: DateFormatter = {
@@ -629,50 +642,61 @@ struct CleanerView: View {
     @ViewBuilder
     private var scheduleDetails: some View {
         if scheduleFrequency != .off {
-                // The menu panel is too narrow for the weekday beside the time
-                // in most languages, and a row wider than the panel shifts all
-                // of its content past the left edge, so the weekday then takes
-                // its own row.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        weekdayPicker
-                        timePickers
-                        Spacer()
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        weekdayPicker
-                        HStack(spacing: 6) {
-                            timePickers
-                            Spacer()
-                        }
-                    }
+            schedulePickers
+            scheduleNotifications
+            scheduleRunTimes
+        }
+    }
+
+    private var schedulePickers: some View {
+        // A localized weekday can push the time outside the panel.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                weekdayPicker
+                timePickers
+                Spacer()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                weekdayPicker
+                HStack(spacing: 6) {
+                    timePickers
+                    Spacer()
                 }
-                Toggle(l10n.s.cleanerScheduleNotifyToggle, isOn: $scheduleNotify)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11.5))
-                if scheduleNotify, notificationsDenied {
-                    Text(l10n.s.cleanerNotifDenied)
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button(l10n.s.cleanerNotifOpenSettings) {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                    .controlSize(.small)
-                }
-                if let next = scheduler.nextFire {
-                    Text(String(format: l10n.s.cleanerScheduleNextFormat,
-                                Self.nextRunFormatter.string(from: next)))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                if lastAutoRun > 0 {
-                    Text(lastRunLine)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var scheduleNotifications: some View {
+        Toggle(l10n.s.cleanerScheduleNotifyToggle, isOn: $scheduleNotify)
+            .toggleStyle(.checkbox)
+            .font(.system(size: 11.5))
+        if scheduleNotify, notificationsDenied {
+            Text(l10n.s.cleanerNotifDenied)
+                .font(.caption2)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(l10n.s.cleanerNotifOpenSettings) {
+                guard let settings = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+                else { return }
+                NSWorkspace.shared.open(settings)
+            }
+            .controlSize(.small)
+        }
+    }
+
+    @ViewBuilder
+    private var scheduleRunTimes: some View {
+        if let next = scheduler.nextFire {
+            let date = Self.nextRunFormatter.string(from: next)
+            Text(String(format: l10n.s.cleanerScheduleNextFormat, date))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        if lastAutoRun > 0 {
+            Text(lastRunLine)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
         }
     }
 
@@ -1058,15 +1082,21 @@ struct CleanerView: View {
     /// the first is the whole group, the second only tells part from none.
     /// A click on the mixed mark selects the whole group.
     private func groupMarks(_ group: DisplayGroup) -> [Binding<Bool>] {
-        let whole = groupBinding(group)
-        let hasSelection = { items(for: group).contains(where: \.include) }
-        return [
-            Binding(get: { whole.wrappedValue },
-                    set: { include in
-                        whole.wrappedValue = include || (hasSelection() && !whole.wrappedValue)
-                    }),
-            Binding(get: hasSelection, set: { _ in }),
-        ]
+        let all = groupBinding(group)
+        let any = Binding<Bool>(get: { items(for: group).contains(where: \.include) },
+                                set: { _ in })
+        let control = Binding<Bool>(get: { all.wrappedValue }, set: { requested in
+            // SwiftUI can send false on a mixed checkbox. In that state
+            // the first click completes the selection.
+            if requested {
+                all.wrappedValue = true
+            } else {
+                let members = items(for: group)
+                let mixed = members.contains(where: \.include) && members.contains { !$0.include }
+                all.wrappedValue = mixed
+            }
+        })
+        return [control, any]
     }
 
     private func prettyPath(_ url: URL) -> String {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Track incremental and restored prefix checks with explicit verification outcomes.
 
 import Darwin
 import Foundation
@@ -29,22 +30,27 @@ struct CursorTranscriptAccess {
     }
 
     func entries(at components: [String]) -> [String] {
-        for name in components {
-            guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/"), !name.utf8.contains(0) else { return [] }
-        }
-        let fd = descriptor(for: components.joined(separator: "/"), flags: O_RDONLY | O_DIRECTORY)
+        guard components.allSatisfy({ part in
+            !part.isEmpty && !part.hasPrefix(".") && !part.contains("/") && !part.utf8.contains(0)
+        }) else { return [] }
+
+        let relative = components.joined(separator: "/")
+        let fd = descriptor(for: relative, flags: O_RDONLY | O_DIRECTORY)
         guard fd >= 0 else { return [] }
         guard let stream = fdopendir(fd) else { close(fd); return [] }
         defer { closedir(stream) }
-        var names: [String] = []
-        while let entry = readdir(stream) {
-            let length = Int(entry.pointee.d_namlen)
-            let name = withUnsafeBytes(of: &entry.pointee.d_name) { bytes in
-                String(bytes: bytes.prefix(length), encoding: .utf8)
+
+        // Decode each name while readdir still owns its buffer. Invalid UTF-8
+        // must never produce a replacement spelling for a later lookup.
+        let records = AnyIterator { readdir(stream) }
+        return records.compactMap { record in
+            let count = Int(record.pointee.d_namlen)
+            return withUnsafeBytes(of: &record.pointee.d_name) { bytes -> String? in
+                guard let name = String(bytes: bytes.prefix(count), encoding: .utf8),
+                      !name.hasPrefix(".") else { return nil }
+                return name
             }
-            if let name, !name.hasPrefix(".") { names.append(name) }
         }
-        return names
     }
 
     struct File {
@@ -108,52 +114,65 @@ struct CursorTranscriptPrefix {
         }
     }
 
-    private struct Check {
-        let end: UInt64
-        let expected: UInt64
-        var offset: UInt64 = 0
-        var value = CursorTranscriptPrefix.basis
+    /// Snapshot the expected checksum and EOF together. A new write queues a
+    /// separate verification even if this one has already crossed the edit.
+    private struct Pass {
+        let length: UInt64
+        let target: UInt64
+        var consumed: UInt64 = 0
+        var hash = CursorTranscriptPrefix.basis
 
-        mutating func advance(in file: CursorTranscriptAccess.File, budget: UInt64) -> Bool {
-            let count = Int(min(budget, end - offset))
-            var buffer = [UInt8](repeating: 0, count: count)
-            let ok = buffer.withUnsafeMutableBytes { file.read(into: $0, at: offset) }
-            guard ok else { return false }
-            value = buffer.withUnsafeBytes { CursorTranscriptPrefix.mix($0, into: value) }
-            offset += UInt64(count)
-            return offset < end || value == expected
+        enum Result { case incomplete, verified, mismatch }
+
+        mutating func read(_ file: CursorTranscriptAccess.File, limit: UInt64) -> Result {
+            let size = Int(min(length - consumed, limit))
+            if size == 0 { return hash == target ? .verified : .mismatch }
+            let next = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: size) { storage -> UInt64? in
+                let raw = UnsafeMutableRawBufferPointer(storage)
+                guard file.read(into: raw, at: consumed) else { return nil }
+                return CursorTranscriptPrefix.mix(UnsafeRawBufferPointer(raw), into: hash)
+            }
+            guard let next else { return .mismatch }
+            consumed += UInt64(size)
+            hash = next
+            if consumed < length { return .incomplete }
+            return hash == target ? .verified : .mismatch
         }
     }
 
-    private var check: Check?
-    private var queued = false
-    var needsVerification: Bool { check != nil || queued }
-    var checkedBytes: UInt64 { check?.offset ?? 0 }
+    private var active: Pass?
+    private var pending = false
+    var needsVerification: Bool { pending || active != nil }
+    var checkedBytes: UInt64 { active?.consumed ?? 0 }
 
     mutating func matches(_ file: CursorTranscriptAccess.File, offset: UInt64, grew: Bool) -> Bool {
-        if grew && offset > 0 { queued = true }
-        if check == nil && queued {
-            check = Check(end: offset, expected: checksum)
-            queued = false
+        pending = pending || (grew && offset != 0)
+        guard needsVerification else { return true }
+        if active == nil {
+            active = Pass(length: offset, target: checksum)
+            pending = false
         }
-        guard var pass = check else { return true }
-        // Freeze each pass's endpoint. An edit behind its current position
-        // schedules another pass while this one continues toward its endpoint.
-        let budget = grew ? min(64 << 10, max(8192, pass.end / 8)) : 1 << 20
-        guard pass.advance(in: file, budget: budget) else { return false }
-        check = pass.offset == pass.end ? nil : pass
+        guard var step = active else { return true }
+        let slice = min(max(8192, step.length / 8), 65536)
+        switch step.read(file, limit: grew ? slice : 1 << 20) {
+        case .mismatch: return false
+        case .incomplete: active = step
+        case .verified: active = nil
+        }
         return true
     }
 
-    /// Nil leaves the checkpoint untouched when a stop interrupts verification.
     static func matches(_ file: CursorTranscriptAccess.File, upTo offset: UInt64, checksum: UInt64,
                         shouldContinue: () -> Bool) -> Bool? {
         guard offset <= UInt64(max(0, file.info.st_size)) else { return false }
-        var pass = Check(end: offset, expected: checksum)
-        repeat {
-            guard shouldContinue() else { return nil }
-            guard pass.advance(in: file, budget: 1 << 20) else { return false }
-        } while pass.offset < offset
-        return true
+        var step = Pass(length: offset, target: checksum)
+        while shouldContinue() {
+            switch step.read(file, limit: 1 << 20) {
+            case .incomplete: continue
+            case .verified: return true
+            case .mismatch: return false
+            }
+        }
+        return nil
     }
 }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Validate one command header while skipping message and argument text.
+// YQ modification 2026-12-20: Classify user controls once and separate Claude billing fields from turn handling.
 
 import Foundation
 
@@ -12,70 +14,58 @@ struct ClaudeReader: AgentHarnessReader {
     func parse(_ line: Data, state: inout AgentLogState, now: Date) -> [AgentLogEntry] {
         if AgentLogParser.contains(line, #""type":"assistant""#) { return claudeAssistant(line, state: &state, now: now) }
         guard AgentLogParser.contains(line, #""type":"user""#) else { return [] }
-        // A local command prints its output without asking the model anything.
-        // An output that arrives while a turn is open closes it again. Only
-        // the person's own text counts: a tool result can quote the same words.
-        if AgentLogParser.contains(line, "[Request interrupted by user") || AgentLogParser.contains(line, "<local-command-std"),
-           let json = AgentLogParser.object(line), json["type"] as? String == "user", endsTurn(json) {
-            guard json["isSidechain"] as? Bool != true else { return [] }
-            let open = state.turnOpen
-            state.turnOpen = false
-            return open ? [.turnEnded(nil, completed: false, duration: nil)] : []
+        let interrupt = AgentLogParser.contains(line, "[Request interrupted by user")
+            || AgentLogParser.contains(line, "<local-command-std")
+        let terminal = AgentLogParser.contains(line, #""toolEndsTurn":true"#)
+        let command = AgentLogParser.contains(line, "<command-name>")
+        // Most tool results need only a heartbeat. Decode at most once when
+        // the message could carry a control or match an outstanding command.
+        let heartbeat: [AgentLogEntry] = state.turnOpen ? [.turnActive(nil)] : []
+        guard !state.turnOpen || !state.runningCommands.isEmpty || interrupt || terminal || command else {
+            return heartbeat
         }
-        // A tool that ends the turn, like the structured output a scripted
-        // session returns, gets no reply after its result: the session is done.
-        if AgentLogParser.contains(line, #""toolEndsTurn":true"#), let json = AgentLogParser.object(line), json["type"] as? String == "user",
-           json["toolEndsTurn"] as? Bool == true, json["isSidechain"] as? Bool != true {
-            let open = state.turnOpen
-            state.turnOpen = false
-            return open ? [.turnEnded(AgentLogParser.timestamp(json["timestamp"]) ?? now, completed: true, duration: nil)] : []
+        let skipPrompt = !state.turnOpen && AgentLogParser.contains(line, #""isSidechain":true"#)
+        if skipPrompt && !interrupt && !terminal && !command { return [] }
+        guard let json = AgentLogParser.object(line), json["type"] as? String == "user" else { return heartbeat }
+        let child = json["isSidechain"] as? Bool == true
+        if interrupt && endsTurn(json) {
+            return child ? [] : close(&state, at: nil)
         }
-        // /clear resets the context and may have no reply. A project command
-        // uses the same tags and starts work as soon as the user invokes it.
-        if AgentLogParser.contains(line, "<command-name>"), let json = AgentLogParser.object(line),
-           json["type"] as? String == "user", json["isMeta"] as? Bool != true, json["isSidechain"] as? Bool != true,
-           let command = messageTexts(json, singleBlock: true).compactMap(localCommand).first {
+        guard !child else { return heartbeat }
+        if terminal && json["toolEndsTurn"] as? Bool == true {
+            return close(&state, at: AgentLogParser.timestamp(json["timestamp"]) ?? now)
+        }
+        guard json["isMeta"] as? Bool != true else { return heartbeat }
+        if command, let text = messageTexts(json, singleBlock: true).first, let action = localCommand(text) {
             adopt(json, into: &state)
-            if command == .clear {
-                // A resumed transcript can still have an unfinished tool call.
-                // Resetting the context discards it without a completion notice.
-                let wasOpen = state.turnOpen
-                state.turnOpen = false
-                state.runningCommands.removeAll()
-                if wasOpen { return [.turnEnded(nil, completed: false, duration: nil)] }
-            }
-            return []
+            guard action == .clear else { return [] }
+            state.runningCommands.removeAll()
+            return close(&state, at: nil)
         }
-        // Tool results arrive inside a turn and can be large; while a turn is
-        // open, the line only has to say that work goes on.
         if state.turnOpen {
-            if !state.runningCommands.isEmpty, let json = AgentLogParser.object(line), json["type"] as? String == "user",
-               json["isMeta"] as? Bool != true, json["isSidechain"] as? Bool != true {
-                let content = (json["message"] as? [String: Any])?["content"]
-                let results = (content as? [[String: Any]] ?? []).filter { $0["type"] as? String == "tool_result" }
-                if !results.isEmpty {
-                    // A result can quote other commands or contain a log.
-                    // Only its own call identifier completes that command.
-                    for result in results {
-                        if let id = result["tool_use_id"] as? String { state.runningCommands.remove(id) }
-                    }
-                } else {
-                    // A prompt inside an open turn, as when a session killed
-                    // in the middle of a command resumes, leaves it behind.
-                    state.runningCommands = []
+            if !state.runningCommands.isEmpty {
+                let message = json["message"] as? [String: Any]
+                let blocks = message?["content"] as? [[String: Any]] ?? []
+                var hasResult = false
+                for block in blocks where block["type"] as? String == "tool_result" {
+                    hasResult = true
+                    if let key = block["tool_use_id"] as? String { state.runningCommands.remove(key) }
                 }
+                if !hasResult { state.runningCommands.removeAll() }
             }
-            return [.turnActive(nil)]
+            return heartbeat
         }
-        // A subagent's prompts and tool output never open a turn, and its
-        // tool output can be large: no need to decode it to know that.
-        if AgentLogParser.contains(line, #""isSidechain":true"#) { return [] }
-        guard let json = AgentLogParser.object(line), json["type"] as? String == "user",
-              json["isMeta"] as? Bool != true, json["isSidechain"] as? Bool != true else { return [] }
+        guard !skipPrompt else { return [] }
         adopt(json, into: &state)
+        state.runningCommands.removeAll()
         state.turnOpen = true
-        state.runningCommands = []
         return [.turnBegan(AgentLogParser.timestamp(json["timestamp"]) ?? now)]
+    }
+
+    private func close(_ state: inout AgentLogState, at date: Date?) -> [AgentLogEntry] {
+        guard state.turnOpen else { return [] }
+        state.turnOpen = false
+        return [.turnEnded(date, completed: date != nil, duration: nil)]
     }
 
     private func claudeAssistant(_ line: Data, state: inout AgentLogState, now: Date) -> [AgentLogEntry] {
@@ -89,17 +79,7 @@ struct ClaudeReader: AgentHarnessReader {
         let request = json["requestId"] as? String ?? ""
         if let usage = message["usage"] as? [String: Any], !model.isEmpty, !model.hasPrefix("<") {
             state.model = model
-            var billable = AgentBillable()
-            billable.tokens = AgentTokens(
-                input: AgentLogParser.int(usage["input_tokens"]),
-                cacheWrite: AgentLogParser.int(usage["cache_creation_input_tokens"]),
-                cacheRead: AgentLogParser.int(usage["cache_read_input_tokens"]),
-                output: AgentLogParser.int(usage["output_tokens"]),
-                reasoning: AgentLogParser.int((usage["output_tokens_details"] as? [String: Any])?["thinking_tokens"]))
-            billable.longCacheWrite = AgentLogParser.int((usage["cache_creation"] as? [String: Any])?["ephemeral_1h_input_tokens"])
-            billable.serviceTier = usage["speed"] as? String == "fast" ? .fast : .standard
-            billable.domestic = usage["inference_geo"] as? String == "us"
-            billable.webSearches = AgentLogParser.int((usage["server_tool_use"] as? [String: Any])?["web_search_requests"])
+            let billable = charges(usage)
             let key = id.isEmpty && request.isEmpty
                 ? "claude:\(state.session):\(date.timeIntervalSince1970)" : "claude:\(id):\(request)"
             let priced = AgentPricing.cost(billable, model: model)
@@ -134,8 +114,22 @@ struct ClaudeReader: AgentHarnessReader {
         return entries
     }
 
-    /// The interruption or local command output the person's message holds,
-    /// never text inside a tool result.
+    private func charges(_ usage: [String: Any]) -> AgentBillable {
+        func count(_ field: String, in group: String? = nil) -> Int {
+            if let group { return AgentLogParser.int((usage[group] as? [String: Any])?[field]) }
+            return AgentLogParser.int(usage[field])
+        }
+        var cost = AgentBillable()
+        cost.domestic = usage["inference_geo"] as? String == "us"
+        cost.serviceTier = usage["speed"] as? String == "fast" ? .fast : .standard
+        cost.webSearches = count("web_search_requests", in: "server_tool_use")
+        cost.longCacheWrite = count("ephemeral_1h_input_tokens", in: "cache_creation")
+        cost.tokens = AgentTokens(input: count("input_tokens"), cacheWrite: count("cache_creation_input_tokens"),
+                                  cacheRead: count("cache_read_input_tokens"), output: count("output_tokens"),
+                                  reasoning: count("thinking_tokens", in: "output_tokens_details"))
+        return cost
+    }
+
     private func endsTurn(_ json: [String: Any]) -> Bool {
         messageTexts(json).contains { $0.hasPrefix("[Request interrupted by user") }
             || messageTexts(json, singleBlock: true).contains(where: isLocalOutput)
@@ -145,21 +139,26 @@ struct ClaudeReader: AgentHarnessReader {
 
     private func localCommand(_ text: String) -> LocalCommand? {
         guard text.hasPrefix("<command-") else { return nil }
-        // Arguments can contain other command names, including on a new line.
-        var header = text[...]
-        if let args = text.range(of: "<command-args>") {
-            guard text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("</command-args>") else { return nil }
-            header = text[..<args.lowerBound]
+        let args = text.range(of: "<command-args>")
+        if args != nil && !text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("</command-args>") {
+            return nil
         }
-        let fields = header.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-        let names = fields.filter { !$0.isEmpty && !($0.hasPrefix("<command-message>") && $0.hasSuffix("</command-message>")) }
-        guard names.count == 1, let name = names.first else { return nil }
-        switch name {
-        case "<command-name>/clear</command-name>", "<command-name>/reset</command-name>",
-             "<command-name>/new</command-name>": return .clear
-        case "<command-name>/model</command-name>": return .model
-        default: return nil
+        let header = text[..<(args?.lowerBound ?? text.endIndex)]
+        var command: LocalCommand?
+        for line in header.split(whereSeparator: \.isNewline) {
+            let field = line.trimmingCharacters(in: .whitespaces)
+            if field.isEmpty || (field.hasPrefix("<command-message>") && field.hasSuffix("</command-message>")) {
+                continue
+            }
+            guard command == nil else { return nil }
+            switch field {
+            case "<command-name>/model</command-name>": command = .model
+            case "<command-name>/clear</command-name>", "<command-name>/new</command-name>",
+                 "<command-name>/reset</command-name>": command = .clear
+            default: return nil
+            }
         }
+        return command
     }
 
     private func isLocalOutput(_ text: String) -> Bool {

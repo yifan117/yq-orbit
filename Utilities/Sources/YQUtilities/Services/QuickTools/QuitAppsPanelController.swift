@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Unified refresh and routed keyboard commands through the focused action.
+// Modified by YQ Software Solutions on 2026-12-20. Grouped monitor lifetimes and unified completion of single-app quit requests.
 
 import AppKit
 import Carbon.HIToolbox
@@ -14,9 +16,7 @@ final class QuitAppsPanelController {
 
     private var panel: QuitAppsPanel?
     private var model: QuitAppsModel?
-    private var keyMonitor: Any?
-    private var localMonitor: Any?
-    private var globalMonitor: Any?
+    private var monitors: [Any] = []
     private var workspaceObservers: [NSObjectProtocol] = []
     private var rowsSubscription: AnyCancellable?
     private var typedPrefix = ""
@@ -35,21 +35,35 @@ final class QuitAppsPanelController {
             DispatchQueue.main.async { self.show(scope: scope, frontmostPID: frontmostPID) }
             return
         }
-        if let panel, let model {
-            model.scope = scope
-            model.frontmostPID = frontmostPID
-            model.reload()
-            model.focus = .button(model.restingButton)
+        let list = model ?? QuitAppsModel(scope: scope, frontmostPID: frontmostPID)
+        if model != nil {
+            list.scope = scope
+            list.frontmostPID = frontmostPID
+        }
+        list.reload()
+        list.focus = .button(list.restingButton)
+        if let panel {
             panel.orderFrontRegardless()
             panel.makeKey()
             return
         }
+        model = list
+        let panel = makePanel(for: list)
+        self.panel = panel
+        installMonitors(for: panel)
+        observeWorkspace(list)
+        rowsSubscription = list.$rows.dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.fitToContent() }
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.12
+            panel.animator().alphaValue = 1
+        }
+    }
 
-        let model = QuitAppsModel(scope: scope, frontmostPID: frontmostPID)
-        model.reload()
-        model.focus = .button(model.restingButton)
-        self.model = model
-
+    private func makePanel(for model: QuitAppsModel) -> QuitAppsPanel {
         let content = QuitAppsView(
             model: model,
             strings: FeatureStrings.quickToggles(L10n.shared.language),
@@ -82,34 +96,15 @@ final class QuitAppsPanelController {
         let origin = CGPoint(x: visible.midX - size.width / 2,
                              y: visible.midY - size.height / 2 + visible.height * 0.12)
         panel.setFrame(CGRect(origin: origin, size: size), display: false)
-        self.panel = panel
-
-        installMonitors(for: panel)
-        observeWorkspace(model)
-        rowsSubscription = model.$rows
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.fitToContent() }
-
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        panel.makeKey()
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.12
-            panel.animator().alphaValue = 1
-        }
+        return panel
     }
 
     func close() {
-        for monitor in [keyMonitor, localMonitor, globalMonitor].compactMap({ $0 }) {
-            NSEvent.removeMonitor(monitor)
-        }
-        keyMonitor = nil
-        localMonitor = nil
-        globalMonitor = nil
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        monitors.removeAll()
         let center = NSWorkspace.shared.notificationCenter
-        for observer in workspaceObservers { center.removeObserver(observer) }
-        workspaceObservers = []
+        workspaceObservers.forEach { center.removeObserver($0) }
+        workspaceObservers.removeAll()
         rowsSubscription = nil
         typedPrefix = ""
         panel?.orderOut(nil)
@@ -130,12 +125,11 @@ final class QuitAppsPanelController {
     private func quitOne(_ pid: pid_t) {
         guard let model, !model.quitting.contains(pid) else { return }
         model.quitting.insert(pid)
-        guard QuickTogglesService.shared.quitApp(pid: pid) else {
-            model.quitting.remove(pid)
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.quitSettleDelay) { [weak model] in
-            model?.quitting.remove(pid)
+        let settle: () -> Void = { [weak model] in model?.quitting.remove(pid) }
+        if QuickTogglesService.shared.quitApp(pid: pid) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.quitSettleDelay) { settle() }
+        } else {
+            settle()
         }
     }
 
@@ -171,62 +165,70 @@ final class QuitAppsPanelController {
 
     // MARK: - Keyboard
 
+    private static let arrowMoves: [Int: QuitAppsMove] = [
+        kVK_UpArrow: .up, kVK_DownArrow: .down, kVK_LeftArrow: .left, kVK_RightArrow: .right
+    ]
+
     /// Every key that reaches the window is handled or swallowed here, so a
     /// stray key never beeps.
     private func handleKey(_ event: NSEvent) {
         guard let model else { return }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        switch Int(event.keyCode) {
+        let key = Int(event.keyCode)
+        if let movement = Self.arrowMoves[key] {
+            model.move(movement)
+            return
+        }
+        switch key {
+        case kVK_Tab:
+            model.move(flags.contains(.shift) ? .previous : .next)
         case kVK_Escape:
             close()
         case kVK_Return, kVK_ANSI_KeypadEnter:
             guard !event.isARepeat else { return }
-            if flags.contains(.command), flags.contains(.option) {
-                if model.buttons.contains(.allExceptFront) { quitAll(.allExceptFront) }
-            } else if flags.contains(.command) {
-                if model.buttons.contains(.all) { quitAll(.all) }
-            } else {
+            guard flags.contains(.command) else {
                 activate(model.focus)
+                return
             }
+            let target: QuitAppsButton = flags.contains(.option) ? .allExceptFront : .all
+            if model.buttons.contains(target) { activate(.button(target)) }
         case kVK_Delete where flags.contains(.command):
-            guard !event.isARepeat else { return }
-            if case .row(let pid) = model.focus { quitOne(pid) }
-        case kVK_UpArrow: model.move(.up)
-        case kVK_DownArrow: model.move(.down)
-        case kVK_LeftArrow: model.move(.left)
-        case kVK_RightArrow: model.move(.right)
-        case kVK_Tab: model.move(flags.contains(.shift) ? .previous : .next)
+            if !event.isARepeat, case .row = model.focus { activate(model.focus) }
         default:
             guard flags.isDisjoint(with: [.command, .control]),
-                  let typed = event.characters, !typed.isEmpty,
-                  typed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
+                  let text = event.characters, !text.isEmpty,
+                  text.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
             else { return }
-            let now = Date()
-            if now.timeIntervalSince(lastTypedAt) > Self.typeAheadReset { typedPrefix = "" }
-            lastTypedAt = now
-            typedPrefix += typed
-            if let pid = QuickTogglesSupport.quitAppsRow(
-                matching: typedPrefix, in: model.rows.map { ($0.pid, $0.name) }) {
-                model.focus = .row(pid)
-            }
+            search(text, in: model, at: Date())
+        }
+    }
+
+    private func search(_ text: String, in model: QuitAppsModel, at time: Date) {
+        let continuing = time.timeIntervalSince(lastTypedAt) <= Self.typeAheadReset
+        typedPrefix = continuing ? typedPrefix + text : text
+        lastTypedAt = time
+        let names = model.rows.map { ($0.pid, $0.name) }
+        if let match = QuickTogglesSupport.quitAppsRow(matching: typedPrefix, in: names) {
+            model.focus = .row(match)
         }
     }
 
     private func installMonitors(for panel: NSPanel) {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        let keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.window === panel else { return event }
             self?.handleKey(event)
             return nil
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+        let local = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
             if event.window !== self?.panel { self?.close() }
             return event
         }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            if !AssistiveKeyboard.ownsCocoaPoint(NSEvent.mouseLocation) { self?.close() }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+            guard !AssistiveKeyboard.ownsCocoaPoint(NSEvent.mouseLocation) else { return }
+            self?.close()
         }
+        monitors = [keys, local, global].compactMap { $0 }
     }
 }
 
@@ -287,28 +289,32 @@ final class QuitAppsModel: ObservableObject {
     }
 
     func reload() {
-        let previousRows = rows.map(\.pid)
-        let exceptions = Set(QuickTogglesService.shared.quitAllExceptions)
-        let listed = NSWorkspace.shared.runningApplications.filter {
-            QuickTogglesSupport.listsApp(bundleIdentifier: $0.bundleIdentifier,
-                                         activationPolicyRawValue: $0.activationPolicy.rawValue,
-                                         isTerminated: $0.isTerminated)
+        let previous = rows.map(\.pid)
+        let kept = Set(QuickTogglesService.shared.quitAllExceptions)
+        let workspace = NSWorkspace.shared
+        var updated = [Row]()
+        for app in workspace.runningApplications {
+            let bundle = app.bundleIdentifier
+            guard QuickTogglesSupport.listsApp(bundleIdentifier: bundle,
+                                               activationPolicyRawValue: app.activationPolicy.rawValue,
+                                               isTerminated: app.isTerminated) else { continue }
+            let pid = app.processIdentifier
+            updated.append(Row(pid: pid, name: app.localizedName ?? bundle ?? "",
+                               icon: app.icon ?? workspace.icon(for: .application),
+                               isKept: bundle.map(kept.contains) ?? false,
+                               isFrontmost: pid == frontmostPID))
         }
-        rows = listed.map { app in
-            Row(pid: app.processIdentifier,
-                name: app.localizedName ?? app.bundleIdentifier ?? "",
-                icon: app.icon ?? NSWorkspace.shared.icon(for: .application),
-                isKept: app.bundleIdentifier.map(exceptions.contains) ?? false,
-                isFrontmost: app.processIdentifier == frontmostPID)
+        updated.sort { a, b in
+            if a.isFrontmost == b.isFrontmost {
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            }
+            return a.isFrontmost
         }
-        .sorted { lhs, rhs in
-            if lhs.isFrontmost != rhs.isFrontmost { return lhs.isFrontmost }
-            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-        }
-        quitting.formIntersection(rows.map(\.pid))
+        rows = updated
+        let current = updated.map(\.pid)
+        quitting.formIntersection(current)
         focus = QuickTogglesSupport.quitAppsFocusAfterListChange(
-            focus, previousRows: previousRows, rows: rows.map(\.pid),
-            buttons: buttons, resting: restingButton)
+            focus, previousRows: previous, rows: current, buttons: buttons, resting: restingButton)
     }
 }
 

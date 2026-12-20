@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate client discovery, source ranking and command validation.
 
 import AppKit
 import Foundation
@@ -40,26 +41,24 @@ enum NotchNativePlayback {
     static var includeOtherPlayers = false
 
     static var sourceReply: [String: Any] {
-        lock.lock(); defer { lock.unlock() }
-        var reply: [String: Any] = ["sources": sources.map(\.reply), "sourceIsAutomatic": selection == nil]
-        // The chosen source stays marked while the automatic player fills a gap.
-        reply["selectedPID"] = selection?.pid
-        return reply
+        let (choices, manual) = lock.withLock { (sources, selection) }
+        var fields: [String: Any] = ["sourceIsAutomatic": manual == nil, "sources": choices.map(\.reply)]
+        fields["selectedPID"] = manual?.pid
+        return fields
     }
 
-    /// When the chosen source, waiting for its next track, is due for release.
-    /// Nil once that time has passed, so a failed read never repeats at once.
     static var pendingRelease: TimeInterval? {
-        lock.lock(); defer { lock.unlock() }
-        guard selection != nil, let releaseAt, releaseAt > ProcessInfo.processInfo.systemUptime else { return nil }
-        return releaseAt
+        lock.withLock {
+            guard let deadline = releaseAt, selection != nil else { return nil }
+            return deadline > ProcessInfo.processInfo.systemUptime ? deadline : nil
+        }
     }
 
     static func choose(_ requested: NotchPlaybackSource.Selection?) {
-        lock.lock(); defer { lock.unlock() }
-        guard requested == nil || sources.contains(where: { $0.selection == requested && $0.hasTrack }) else { return }
-        selection = requested
-        releaseAt = nil
+        lock.withLock {
+            if let requested, !sources.contains(where: { $0.hasTrack && $0.selection == requested }) { return }
+            (selection, releaseAt) = (requested, nil)
+        }
     }
 
     private struct Identity: Equatable {
@@ -67,252 +66,233 @@ enum NotchNativePlayback {
         let metadata: [String]
 
         init?(_ info: [String: Any]) {
-            let title = (info["kMRMediaRemoteNowPlayingInfoTitle"] as? String ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty else { return nil }
-            let identifier = info["itemIdentifier"] as? String
-                ?? info["kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] as? String
-            item = identifier.flatMap { NotchPlaybackCommand.validIdentifier($0) ? $0 : nil }
-            if item != nil { metadata = []; return }
-            let duration = (info["kMRMediaRemoteNowPlayingInfoDuration"] as? NSNumber)?.doubleValue
-            metadata = [title, info["kMRMediaRemoteNowPlayingInfoArtist"] as? String ?? "",
-                        info["kMRMediaRemoteNowPlayingInfoAlbum"] as? String ?? "",
-                        duration.flatMap { $0.isFinite ? String($0.rounded()) : nil } ?? ""]
+            func field(_ suffix: String) -> String {
+                info["kMRMediaRemoteNowPlayingInfo" + suffix] as? String ?? ""
+            }
+            let name = field("Title").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            let candidate = info["itemIdentifier"] as? String ?? field("ContentItemIdentifier")
+            if NotchPlaybackCommand.validIdentifier(candidate) {
+                item = candidate
+                metadata = []
+            } else {
+                item = nil
+                let seconds = info["kMRMediaRemoteNowPlayingInfoDuration"] as? NSNumber
+                let rounded = seconds.flatMap { $0.doubleValue.isFinite ? String($0.doubleValue.rounded()) : nil }
+                metadata = [name, field("Artist"), field("Album"), rounded ?? ""]
+            }
         }
     }
 
     static var target: Target? {
-        lock.lock()
-        defer { lock.unlock() }
-        return selected
+        lock.withLock { selected }
     }
 
     private static func playPauseCommand(for info: [String: Any]) -> Int32 {
-        // The player's own state outranks a rate it has not updated yet.
-        let rate = (info["isPlaying"] as? Bool).map { $0 ? 1 : 0 }
-            ?? (info["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber)?.doubleValue
-        guard let rate, rate.isFinite else { return 2 }
-        if rate > 0, info["canPause"] as? Bool == true { return 1 }
-        if rate == 0, info["canPlay"] as? Bool == true { return 0 }
-        return 2
+        let playing: Bool
+        if let explicit = info["isPlaying"] as? Bool {
+            playing = explicit
+        } else {
+            guard let value = info["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber,
+                  value.doubleValue.isFinite, value.doubleValue >= 0 else { return 2 }
+            playing = value.doubleValue > 0
+        }
+        guard info[playing ? "canPause" : "canPlay"] as? Bool == true else { return 2 }
+        return playing ? 1 : 0
     }
 
     static func select() -> Target? {
-        var discovered = false
-        defer {
-            if !discovered {
-                // A failed scan is not evidence that the chosen player ended.
-                lock.lock(); sources = []; lock.unlock()
-            }
-        }
+
         typealias ReadClient = @convention(c) (DispatchQueue, @escaping @convention(block) (AnyObject?) -> Void) -> Void
         typealias ReadClients = @convention(c) (DispatchQueue, @escaping @convention(block) (NSArray?) -> Void) -> Void
         typealias PID = @convention(c) (AnyObject) -> Int32
         typealias ClientString = @convention(c) (AnyObject) -> Unmanaged<CFString>?
-        guard let getClient = function(handle, "MRMediaRemoteGetNowPlayingClient", as: ReadClient.self),
-              let getPID = function(handle, "MRNowPlayingClientGetProcessIdentifier", as: PID.self) else { return nil }
-        let group = DispatchGroup()
-        let clientsGroup = DispatchGroup()
-        let resultsLock = NSLock()
-        var systemPID: Int32?
-        var clientPIDs: [Int32] = []
-        var clientPresentation: [Int32: (name: String?, application: String?)] = [:]
-        let getName = function(handle, "MRNowPlayingClientGetDisplayName", as: ClientString.self)
-        let getParent = function(handle, "MRNowPlayingClientGetParentAppBundleIdentifier", as: ClientString.self)
-        group.enter()
-        getClient(callbacks) { client in
-            resultsLock.lock()
-            systemPID = client.map(getPID)
-            resultsLock.unlock()
-            group.leave()
+        typealias Presentation = (name: String?, application: String?)
+        struct Directory {
+            var current: Int32?
+            var registered = [Int32]()
+            var labels = [Int32: Presentation]()
         }
-        // Browsers need to remain discoverable when a music app owns the
-        // system's current player. Enumerate registered clients, not all apps.
-        if let getClients = function(handle, "MRMediaRemoteGetNowPlayingClients", as: ReadClients.self) {
-            clientsGroup.enter()
-            getClients(callbacks) { clients in
-                resultsLock.lock()
-                clientPIDs = (clients as? [AnyObject] ?? []).prefix(16).map(getPID)
-                for client in (clients as? [AnyObject] ?? []).prefix(16) {
-                    clientPresentation[getPID(client)] = (getName?(client)?.takeUnretainedValue() as String?,
-                                                         getParent?(client)?.takeUnretainedValue() as String?)
+
+        let limit = 16
+        func discover() -> Directory? {
+            guard let single = function(handle, "MRMediaRemoteGetNowPlayingClient", as: ReadClient.self),
+                  let pid = function(handle, "MRNowPlayingClientGetProcessIdentifier", as: PID.self) else { return nil }
+            let guardResults = NSLock()
+            var directory = Directory()
+            let primary = DispatchSemaphore(value: 0)
+            single(callbacks) { client in
+                guardResults.withLock { directory.current = client.map(pid) }
+                primary.signal()
+            }
+            // Optional enumeration can time out independently of the current player.
+            let extra = DispatchGroup()
+            if let enumerate = function(handle, "MRMediaRemoteGetNowPlayingClients", as: ReadClients.self) {
+                let name = function(handle, "MRNowPlayingClientGetDisplayName", as: ClientString.self)
+                let parent = function(handle, "MRNowPlayingClientGetParentAppBundleIdentifier", as: ClientString.self)
+                extra.enter()
+                enumerate(callbacks) { clients in
+                    guardResults.withLock {
+                        for client in (clients as? [AnyObject] ?? []).prefix(limit) {
+                            let id = pid(client)
+                            directory.registered.append(id)
+                            directory.labels[id] = (name?(client)?.takeUnretainedValue() as String?,
+                                                    parent?(client)?.takeUnretainedValue() as String?)
+                        }
+                    }
+                    extra.leave()
                 }
-                resultsLock.unlock()
-                clientsGroup.leave()
+            }
+            guard primary.wait(timeout: .now() + 0.5) == .success else { return nil }
+            _ = extra.wait(timeout: .now() + 0.2)
+            return guardResults.withLock { directory }
+        }
+
+        guard let directory = discover() else {
+            // A failed scan gives no information about the lifetime of a manual choice.
+            lock.withLock { sources.removeAll() }
+            return nil
+        }
+        let priority = lock.withLock { [selection?.pid, directory.current, selected?.pid].compactMap { $0 } }
+        let music = NSWorkspace.shared.runningApplications.compactMap { isMusicApp($0) ? $0.processIdentifier : nil }
+        var seen = Set<Int32>()
+        var apps = [NSRunningApplication]()
+        for pid in priority + music + directory.registered where pid > 0 && !seen.contains(pid) {
+            guard let app = NSRunningApplication(processIdentifier: pid) else { continue }
+            seen.insert(pid)
+            apps.append(app)
+            if apps.count == limit { break }
+        }
+
+        // State and metadata can arrive in either order. Keep a route per PID,
+        // then resolve each completed metadata read against the final state map.
+        let readings = NSLock()
+        let metadata = DispatchGroup()
+        let playback = DispatchGroup()
+        var routes = [Int32: Target]()
+        var states = [Int32: Bool]()
+        var completed = [NotchPlaybackSource]()
+        for app in apps {
+            guard var route = makeTarget(app) else { continue }
+            let pid = route.pid
+            let label = directory.labels[pid]
+            if let parent = label?.application, NotchPlaybackCommand.validIdentifier(parent) {
+                route.applicationBundleIdentifier = parent
+            }
+            routes[pid] = route
+            playback.enter()
+            readPlaybackState(route, queue: callbacks) { state in
+                readings.withLock { states[pid] = state }
+                playback.leave()
+            }
+            metadata.enter()
+            readInfo(route, artwork: false, queue: callbacks) { [route] info in
+                let rate = info?["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber
+                let name = info?["kMRMediaRemoteNowPlayingInfoTitle"] as? String ?? ""
+                let entry = NotchPlaybackSource(
+                    pid: pid, bundleIdentifier: route.bundleIdentifier,
+                    isMusicApp: isMusicApp(app, parentBundleIdentifier: route.applicationBundleIdentifier),
+                    isPlaying: (rate?.doubleValue ?? 0) > 0,
+                    hasTrack: !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    displayName: label?.name ?? app.localizedName)
+                readings.withLock { completed.append(entry) }
+                metadata.leave()
             }
         }
-        guard group.wait(timeout: .now() + 0.5) == .success else { return nil }
-        // Failure to enumerate extra sources must not hide the known player.
-        _ = clientsGroup.wait(timeout: .now() + 0.2)
-        resultsLock.lock()
-        let currentPID = systemPID
-        let registeredPIDs = clientPIDs
-        let presentation = clientPresentation
-        resultsLock.unlock()
-        let chosenPID = lock.withLock { selection?.pid }
-        let musicPIDs = NSWorkspace.shared.runningApplications.filter { isMusicApp($0) }.map(\.processIdentifier)
-        var applications: [NSRunningApplication] = []
-        // A bounded fan-out; no timers or queries survive the adapter process.
-        // Past the bound, only the least likely clients are skipped: chosen,
-        // current and followed players first, then music apps, then the rest.
-        for pid in [chosenPID, currentPID, target?.pid].compactMap({ $0 }) + musicPIDs + registeredPIDs {
-            guard applications.count < 16 else { break }
-            if pid > 0, !applications.contains(where: { $0.processIdentifier == pid }),
-               let current = NSRunningApplication(processIdentifier: pid) {
-                applications.append(current)
-            }
+        _ = metadata.wait(timeout: .now() + 1)
+        _ = playback.wait(timeout: .now() + 0.2)
+        let (answers, flags) = readings.withLock { (completed, states) }
+        let ready = answers.map { entry -> NotchPlaybackSource in
+            guard let flag = flags[entry.pid] else { return entry }
+            return .init(pid: entry.pid, bundleIdentifier: entry.bundleIdentifier,
+                         isMusicApp: entry.isMusicApp, isPlaying: flag, hasTrack: entry.hasTrack,
+                         displayName: entry.displayName)
         }
-        var candidates: [(Target, NotchPlaybackSource)] = []
-        // A rate the player has not updated would rank a paused song as
-        // playing. Its own state wins where it answers in time.
-        var states: [Int32: Bool] = [:]
-        let stateReads = DispatchGroup()
-        for app in applications {
-            guard var candidate = makeTarget(app) else { continue }
-            // A browser can publish through a web content helper. Keep its exact
-            // process for routing, and use the parent app only for presentation/opening.
-            candidate.applicationBundleIdentifier = presentation[candidate.pid]?.application
-                .flatMap { NotchPlaybackCommand.validIdentifier($0) ? $0 : nil }
-            stateReads.enter()
-            readPlaybackState(candidate, queue: callbacks) { isPlaying in
-                resultsLock.lock()
-                states[candidate.pid] = isPlaying
-                resultsLock.unlock()
-                stateReads.leave()
-            }
-            group.enter()
-            readInfo(candidate, artwork: false, queue: callbacks) { info in
-                let source = NotchPlaybackSource(pid: candidate.pid, bundleIdentifier: candidate.bundleIdentifier,
-                    isMusicApp: isMusicApp(app, parentBundleIdentifier: candidate.applicationBundleIdentifier),
-                    isPlaying: (info?["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber)?.doubleValue ?? 0 > 0,
-                    hasTrack: (info?["kMRMediaRemoteNowPlayingInfoTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
-                    displayName: presentation[candidate.pid]?.name ?? app.localizedName)
-                resultsLock.lock()
-                candidates.append((candidate, source))
-                resultsLock.unlock()
-                group.leave()
-            }
-        }
-        // Keep completed reads when an unrelated client misses the deadline.
-        _ = group.wait(timeout: .now() + 1)
-        _ = stateReads.wait(timeout: .now() + 0.2)
-        resultsLock.lock()
-        let ready = candidates.map { candidate, source in
-            guard let playing = states[candidate.pid], playing != source.isPlaying else { return (candidate, source) }
-            return (candidate, NotchPlaybackSource(pid: source.pid, bundleIdentifier: source.bundleIdentifier,
-                                                   isMusicApp: source.isMusicApp, isPlaying: playing,
-                                                   hasTrack: source.hasTrack, displayName: source.displayName))
-        }
-        resultsLock.unlock()
+
         let now = ProcessInfo.processInfo.systemUptime
-        lock.lock()
-        if let selection {
-            let app = NSRunningApplication(processIdentifier: selection.pid)
-            let ended = app == nil || app?.isTerminated == true || app.map { resolvedBundleIdentifier(for: $0) } != selection.bundleIdentifier
-            let lostTrack = ready.contains { $0.1.selection == selection && !$0.1.hasTrack }
-            if ready.contains(where: { $0.1.selection == selection && $0.1.hasTrack }) { releaseAt = nil }
-            // A browser clears its track between videos. The choice outlasts
-            // five seconds without one, while the automatic player fills in.
-            if lostTrack, releaseAt == nil { releaseAt = now + 5 }
-            let expired = releaseAt.map { now >= $0 } == true
-            if ended || expired {
-                self.selection = nil
-                releaseAt = nil
+        let choice = lock.withLock { () -> (manual: NotchPlaybackSource.Selection?, waiting: Bool) in
+            if let manual = selection {
+                let app = NSRunningApplication(processIdentifier: manual.pid)
+                let live = app?.isTerminated == false && app.flatMap { resolvedBundleIdentifier(for: $0) } == manual.bundleIdentifier
+                // Silence leaves the deadline alone. Only an explicit empty
+                // track starts the five-second window between browser videos.
+                if let row = ready.first(where: { $0.selection == manual }) {
+                    releaseAt = row.hasTrack ? nil : (releaseAt ?? now + 5)
+                }
+                if !live || releaseAt.map({ now >= $0 }) == true {
+                    (selection, releaseAt) = (nil, nil)
+                }
             }
+            let waiting = selection != nil && releaseAt != nil
+            sources = ready.filter { $0.hasTrack || (waiting && $0.selection == selection) }
+                .sorted { $0.pid < $1.pid }
+            return (selection, waiting)
         }
-        let requested = selection
-        let bridging = requested != nil && releaseAt != nil
-        // The chooser keeps the chosen row, and its checkmark, during a gap.
-        sources = ready.map(\.1).filter { $0.hasTrack || bridging && $0.selection == requested }
-            .sorted { $0.pid < $1.pid }
-        lock.unlock()
-        discovered = true
-        // An unanswered selected player stays selected, but exposes no stale
-        // controls. The empty surface still lets the user choose another one.
-        if let requested, !bridging,
-           !ready.contains(where: { $0.1.selection == requested && $0.1.hasTrack }) { return nil }
-        let source = NotchPlaybackSource.preferred(in: ready.map(\.1), previousPID: target?.pid,
-                                                   systemPID: currentPID, selection: requested,
-                                                   includeOtherPlayers: includeOtherPlayers)
-        guard var chosen = ready.first(where: { $0.1 == source })?.0 else { return nil }
-        typealias IsSystemPlayer = @convention(c) (AnyObject, Selector) -> Bool
-        let systemPlayer = ["isSystemMediaApplication", "isSystemPodcastsApplication", "isSystemBooksApplication"].contains { name in
-            let selector = NSSelectorFromString(name)
-            guard chosen.path.responds(to: selector) else { return false }
-            return unsafeBitCast(chosen.path.method(for: selector), to: IsSystemPlayer.self)(chosen.path, selector)
-        }
-        // A third-party player without Automation can receive native commands
-        // while it owns the system session. Recheck that ownership at delivery.
-        chosen.requiresCurrentPlayer = !systemPlayer && chosen.pid == currentPID
-        chosen.allowsDirectCommands = (systemPlayer
-            && stringConstant("kMRMediaRemoteOptionNowPlayingContentItemID") != nil)
-            || chosen.requiresCurrentPlayer
-        return chosen
+        if let manual = choice.manual, !choice.waiting,
+           !ready.contains(where: { $0.hasTrack && $0.selection == manual }) { return nil }
+
+        guard let winner = NotchPlaybackSource.preferred(in: ready, previousPID: target?.pid,
+            systemPID: directory.current, selection: choice.manual, includeOtherPlayers: includeOtherPlayers),
+              var result = routes[winner.pid] else { return nil }
+        typealias Check = @convention(c) (AnyObject, Selector) -> Bool
+        let builtIn = ["isSystemMediaApplication", "isSystemPodcastsApplication", "isSystemBooksApplication"]
+            .map(NSSelectorFromString).contains { selector in
+                guard result.path.responds(to: selector) else { return false }
+                let check = unsafeBitCast(result.path.method(for: selector), to: Check.self)
+                return check(result.path, selector)
+            }
+        result.requiresCurrentPlayer = !builtIn && result.pid == directory.current
+        result.allowsDirectCommands = builtIn
+            ? stringConstant("kMRMediaRemoteOptionNowPlayingContentItemID") != nil
+            : result.requiresCurrentPlayer
+        return result
     }
 
     @discardableResult
     static func publish(_ target: Target?, info: [String: Any] = [:]) -> NotchPlaybackContext? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard var target, let next = Identity(info) else {
-            selected = target; identity = nil; context = nil
-            return nil
+        let recording = Identity(info)
+        return lock.withLock {
+            guard var route = target, let recording else {
+                (selected, identity, context) = (target, nil, nil)
+                return nil
+            }
+            let samePlayer = selected?.pid == route.pid && selected?.bundleIdentifier == route.bundleIdentifier
+            if !samePlayer || identity != recording {
+                context = NotchPlaybackContext(pid: route.pid, revision: UUID())
+            }
+            route.itemIdentifier = recording.item
+            route.playPauseCommand = playPauseCommand(for: info)
+            (selected, identity) = (route, recording)
+            return context
         }
-        // Position and play/pause updates do not end a recording. Without an
-        // item ID, use only observable recording metadata for its revision.
-        if selected?.pid != target.pid || selected?.bundleIdentifier != target.bundleIdentifier
-            || identity != next {
-            context = NotchPlaybackContext(pid: target.pid, revision: UUID())
-        }
-        target.itemIdentifier = next.item
-        // Some players expose Play and Pause separately. Use the command for
-        // the displayed state, keeping Toggle for players without either one.
-        target.playPauseCommand = playPauseCommand(for: info)
-        selected = target
-        identity = next
-        return context
     }
 
-    /// A supported-command callback may finish after the metadata snapshot.
-    /// Update only the same selected path and recording, without polling again.
     static func updatePlayPauseCommand(for target: Target, info: [String: Any]) {
-        guard let next = Identity(info) else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        guard var current = selected, current.path === target.path,
-              current.pid == target.pid, current.bundleIdentifier == target.bundleIdentifier,
-              identity == next else { return }
-        current.playPauseCommand = playPauseCommand(for: info)
-        selected = current
+        guard let recording = Identity(info) else { return }
+        lock.withLock {
+            guard identity == recording, selected?.path === target.path,
+                  selected?.pid == target.pid, selected?.bundleIdentifier == target.bundleIdentifier else { return }
+            selected?.playPauseCommand = playPauseCommand(for: info)
+        }
     }
 
     static func validatedTarget(for requested: NotchPlaybackContext) -> Target? {
-        lock.lock()
-        let target = context == requested ? selected : nil
-        let expected = identity
-        lock.unlock()
-        guard let target, let expected, target.isRunning else { return nil }
-        // The actual player can advance before its change notification reaches
-        // our reader. Re-read this path without changing music source selection.
-        let group = DispatchGroup()
-        let resultLock = NSLock()
-        var fresh: Identity?
-        group.enter()
-        readInfo(target, artwork: false, queue: callbacks) { info in
-            resultLock.lock()
-            fresh = (info as? [String: Any]).flatMap(Identity.init)
-            resultLock.unlock()
-            group.leave()
+        let (published, route, recording) = lock.withLock { (context, selected, identity) }
+        guard requested == published, let route, route.isRunning, let recording else { return nil }
+        // The callback never touches shared playback state. A late answer
+        // signals only this request, even after the one-second deadline.
+        let done = DispatchSemaphore(value: 0)
+        var confirmed = false
+        readInfo(route, artwork: false, queue: callbacks) { raw in
+            confirmed = (raw as? [String: Any]).flatMap(Identity.init) == recording
+            done.signal()
         }
-        guard group.wait(timeout: .now() + 1) == .success else { return nil }
-        resultLock.lock()
-        let matches = fresh == expected
-        resultLock.unlock()
-        lock.lock()
-        defer { lock.unlock() }
-        guard matches, context == requested, identity == expected,
-              let current = selected, current.path === target.path, current.isRunning else { return nil }
-        return current
+        guard done.wait(timeout: .now() + 1) == .success, confirmed else { return nil }
+        return lock.withLock {
+            guard requested == context, recording == identity, selected?.path === route.path,
+                  selected?.isRunning == true else { return nil }
+            return selected
+        }
     }
 
     static func readInfo(_ target: Target, artwork: Bool, queue: DispatchQueue,
@@ -325,13 +305,12 @@ enum NotchNativePlayback {
             completion(nil); return
         }
         read(target.path, artwork, queue) { info, cover in
-            guard let info else { completion(nil); return }
-            let result = info.mutableCopy() as! NSMutableDictionary
-            if let cover, let copy = function(handle, "MRNowPlayingArtworkCopyImageData", as: CopyArtwork.self),
-               let data = copy(cover)?.takeRetainedValue() {
-                result["kMRMediaRemoteNowPlayingInfoArtworkData"] = data as Data
-            }
-            completion(result)
+            let fields = info?.mutableCopy() as? NSMutableDictionary
+            defer { completion(fields) }
+            guard let fields, let cover,
+                  let load = function(handle, "MRNowPlayingArtworkCopyImageData", as: CopyArtwork.self),
+                  let bytes = load(cover)?.takeRetainedValue() else { return }
+            fields["kMRMediaRemoteNowPlayingInfoArtworkData"] = bytes as Data
         }
     }
 
@@ -367,48 +346,38 @@ enum NotchNativePlayback {
         typealias PID = @convention(c) (AnyObject) -> Int32
         guard let read = function(handle, "MRMediaRemoteGetNowPlayingClient", as: Read.self),
               let getPID = function(handle, "MRNowPlayingClientGetProcessIdentifier", as: PID.self) else { return nil }
-        let group = DispatchGroup()
-        let resultLock = NSLock()
-        var pid: Int32?
-        group.enter()
+        let done = DispatchSemaphore(value: 0)
+        var owner: Int32?
         read(callbacks) { client in
-            resultLock.lock()
-            pid = client.map(getPID)
-            resultLock.unlock()
-            group.leave()
+            owner = client.map(getPID)
+            done.signal()
         }
-        guard group.wait(timeout: .now() + 0.5) == .success else { return nil }
-        return resultLock.withLock { pid }
+        return done.wait(timeout: .now() + 0.5) == .success ? owner : nil
     }
 
     @discardableResult
     static func send(_ command: Int32, options: CFDictionary? = nil, to target: Target) -> Bool {
         typealias Send = @convention(c) (Int32, CFDictionary?, AnyObject, UInt32, DispatchQueue,
             @escaping @convention(block) (UInt32, NSArray?) -> Void) -> Bool
-        guard target.isRunning, target.allowsDirectCommands,
-              !target.requiresCurrentPlayer || currentPlayerPID() == target.pid,
-              let send = function(handle, "MRMediaRemoteSendCommandToPlayer", as: Send.self) else { return false }
-        // The service may redirect unprivileged requests to the global player.
-        // Scope to the recording when possible; an unidentified recording is
-        // allowed only while this process remains the current system player.
-        var scoped = (options as? [String: Any]) ?? [:]
-        if let item = target.itemIdentifier,
-           let itemKey = stringConstant("kMRMediaRemoteOptionNowPlayingContentItemID") {
-            scoped[itemKey] = item
-        } else if !target.requiresCurrentPlayer { return false }
-        let settings = scoped.isEmpty ? nil : scoped as CFDictionary
-        let group = DispatchGroup()
-        let resultLock = NSLock()
-        var delivered = false
-        group.enter()
-        guard send(command, settings, target.path, 0, callbacks, { error, responses in
-            resultLock.lock()
-            delivered = error == 0 && (responses as? [NSNumber])?.contains(where: { $0.intValue == 0 }) == true
-            resultLock.unlock()
-            group.leave()
-        }) else { return false }
-        guard group.wait(timeout: .now() + 2) == .success else { return false }
-        return resultLock.withLock { delivered }
+        guard target.isRunning && target.allowsDirectCommands else { return false }
+        if target.requiresCurrentPlayer && currentPlayerPID() != target.pid { return false }
+        guard let deliver = function(handle, "MRMediaRemoteSendCommandToPlayer", as: Send.self) else { return false }
+        var fields = options as? [String: Any] ?? [:]
+        if let item = target.itemIdentifier, let key = stringConstant("kMRMediaRemoteOptionNowPlayingContentItemID") {
+            fields[key] = item
+        } else if !target.requiresCurrentPlayer {
+            return false
+        }
+
+        let done = DispatchSemaphore(value: 0)
+        var accepted = false
+        let payload = fields.isEmpty ? nil : fields as CFDictionary
+        let queued = deliver(command, payload, target.path, 0, callbacks) { error, results in
+            defer { done.signal() }
+            guard error == 0, let statuses = results as? [NSNumber] else { return }
+            accepted = statuses.contains { $0.intValue == 0 }
+        }
+        return queued && done.wait(timeout: .now() + 2) == .success && accepted
     }
 
     static func stringConstant(_ name: String) -> String? {
@@ -432,26 +401,35 @@ enum NotchNativePlayback {
     }
 
     private static func makeTarget(_ app: NSRunningApplication) -> Target? {
-        guard !app.isTerminated, let identifier = resolvedBundleIdentifier(for: app),
-              let pathClass = NSClassFromString("MRPlayerPath"),
-              let clientClass = NSClassFromString("MRClient"),
-              class_getClassMethod(pathClass, NSSelectorFromString("localPlayerPath")) != nil,
-              class_getInstanceMethod(clientClass, NSSelectorFromString("initWithBundleIdentifier:")) != nil,
-              let localPath = (pathClass as AnyObject).perform(NSSelectorFromString("localPlayerPath"))?.takeUnretainedValue() as? NSObject,
-              let path = localPath.copy() as? NSObject,
-              let allocation = (clientClass as AnyObject).perform(NSSelectorFromString("alloc"))?.takeRetainedValue(),
-              let client = allocation.perform(NSSelectorFromString("initWithBundleIdentifier:"), with: identifier)?.takeUnretainedValue() as? NSObject else { return nil }
-        // The native local path is shared. Only mutate our own copy, otherwise
-        // constructing the next candidate redirects previously selected paths.
+        guard !app.isTerminated, let identifier = resolvedBundleIdentifier(for: app) else { return nil }
+        // The local path belongs to the framework. Only a private copy may
+        // be bound to this process, and no destination is shared across scans.
+        func copyLocalPath() -> NSObject? {
+            let local = NSSelectorFromString("localPlayerPath")
+            guard let factory = NSClassFromString("MRPlayerPath"), class_getClassMethod(factory, local) != nil,
+                  let shared = (factory as AnyObject).perform(local)?.takeUnretainedValue() as? NSObject else { return nil }
+            return shared.copy() as? NSObject
+        }
+        func makeClient() -> NSObject? {
+            let initialize = NSSelectorFromString("initWithBundleIdentifier:")
+            guard let factory = NSClassFromString("MRClient"), class_getInstanceMethod(factory, initialize) != nil,
+                  let instance = (factory as AnyObject).perform(NSSelectorFromString("alloc"))?.takeRetainedValue() else { return nil }
+            return instance.perform(initialize, with: identifier)?.takeUnretainedValue() as? NSObject
+        }
+
+        let bind = NSSelectorFromString("setClient:")
+        let player = NSSelectorFromString("setPlayer:")
+        let process = NSSelectorFromString("setProcessIdentifier:")
+        guard let path = copyLocalPath(), let client = makeClient(), client.responds(to: process),
+              path.responds(to: bind), path.responds(to: player) else { return nil }
         typealias SetPID = @convention(c) (AnyObject, Selector, Int32) -> Void
-        let setPID = NSSelectorFromString("setProcessIdentifier:")
-        guard client.responds(to: setPID), path.responds(to: NSSelectorFromString("setClient:")),
-              path.responds(to: NSSelectorFromString("setPlayer:")) else { return nil }
-        unsafeBitCast(client.method(for: setPID), to: SetPID.self)(client, setPID, app.processIdentifier)
-        path.perform(NSSelectorFromString("setClient:"), with: client)
+        let assign = unsafeBitCast(client.method(for: process), to: SetPID.self)
+        assign(client, process, app.processIdentifier)
+        path.perform(bind, with: client)
+
         // Nil resolves this app's active player; "default" is a different player
         // for apps which publish multiple sessions.
-        path.perform(NSSelectorFromString("setPlayer:"), with: nil)
+        path.perform(player, with: nil)
         return Target(pid: app.processIdentifier, bundleIdentifier: identifier, path: path)
     }
 }

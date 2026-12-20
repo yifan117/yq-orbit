@@ -147,7 +147,28 @@ func timeString(_ seconds: Int) -> String {
     }
   }
 
+  @Published private(set) var showingUtilitiesIntro = false
+
+  // Only a deliberate opening of the island or the Tools palette counts.
+  // Dragging files, hovering and targeted deep links have their own destinations.
+  func prepareFirstOpen(hasCompanion: Bool) {
+    guard hasCompanion, let preferences, !preferences.bool(forKey: "utilitiesIntroSeen") else { return }
+    preferences.set(true, forKey: "utilitiesIntroSeen")
+    showingUtilitiesIntro = true
+    tool = nil
+    search = ""
+    select(.tools, reduceMotion: true)
+  }
+
+  func dismissUtilitiesIntro() { showingUtilitiesIntro = false }
+
+  func chooseTab(_ destination: Tab, reduceMotion: Bool) {
+    preferences?.set(destination.rawValue, forKey: "chosenIslandTab")
+    select(destination, reduceMotion: reduceMotion)
+  }
+
   func select(_ destination: Tab, reduceMotion: Bool) {
+    if destination != .tools && showingUtilitiesIntro { dismissUtilitiesIntro() }
     guard destination != tab else { return }
     switchID &+= 1
     let id = switchID
@@ -173,6 +194,7 @@ func timeString(_ seconds: Int) -> String {
   @Published var expanded = false {
     didSet {
       guard expanded != oldValue else { return }
+      if !expanded && showingUtilitiesIntro { dismissUtilitiesIntro() }
       presentationID &+= 1
       if expanded && !panelMounted { panelMounted = true }
     }
@@ -245,7 +267,11 @@ func timeString(_ seconds: Int) -> String {
   private var requestedSize: CGSize {
     CGSize(width: min(width, panelLimit.width), height: min(height, panelLimit.height))
   }
-  private var bodySize: CGSize { tab.bodySize(requested: requestedSize) }
+  private var bodySize: CGSize {
+    var size = tab.bodySize(requested: requestedSize)
+    if tab == .tools && showingUtilitiesIntro { size.height = max(size.height, 448) }
+    return size
+  }
   var bodyWidth: CGFloat { bodySize.width }
   var bodyHeight: CGFloat { bodySize.height }
   @Published var updateAvailable = false
@@ -262,7 +288,16 @@ func timeString(_ seconds: Int) -> String {
   let workbench = Workbench()
   func restore(_ prefs: UserDefaults, at date: Date = Date()) {
     preferences = prefs
-    myTools = Tool.restoredTools(prefs.stringArray(forKey: "myTools"))
+    // Earlier versions wrote their starter list even if nobody edited it.
+    // Upgrade only that exact sequence, once. Removing Utilities must stick.
+    let saved = prefs.stringArray(forKey: "myTools")
+    let previous = Tool.starterTools.dropFirst().map(\.rawValue)
+    let upgrade = !prefs.bool(forKey: "utilitiesStarterApplied") && saved == previous
+    myTools = Tool.restoredTools(upgrade ? nil : saved)
+    prefs.set(true, forKey: "utilitiesStarterApplied")
+    if let name = prefs.string(forKey: "chosenIslandTab"), let chosen = Tab(rawValue: name) {
+      tab = chosen
+    }
     quickActionIDs = prefs.stringArray(forKey: "quickActionIDs").map(QuickAction.sanitized) ?? QuickAction.defaults
     keepDisplayOn = prefs.object(forKey: "awakeKeepDisplayOn") as? Bool ?? true
     let work = prefs.integer(forKey: "focusMinutes")

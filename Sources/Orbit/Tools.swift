@@ -76,7 +76,7 @@ enum Tool: String, CaseIterable, Identifiable {
     case .cleanup: "workflow trim deduplicate sort lines case whitespace"
     case .compare: "diff differences revisions changes side by side"
     case .developer: "developer json format minify url base64 uuid sha256 hash unix timestamp iso 8601"
-    case .utilities: "mouse dock windows scroll mixer homebrew uninstaller cleaner ports fan monitor open source"
+    case .utilities: "discover mouse dock windows scroll mixer homebrew uninstaller cleaner ports fan monitor open source"
     case .files: "gif video heic png jpg pdf tiff zip unzip"
     case .clipboard: "ocr copy search"
     case .sound: "mute input output volume"
@@ -136,6 +136,7 @@ extension String {
 
 struct ToolsView: View {
   @ObservedObject var state: OrbitState
+  @ObservedObject private var utilities = OrbitUtilities.shared
   @FocusState var searching: Bool
   var detached = false
   @State private var localTool: Tool?
@@ -181,6 +182,17 @@ struct ToolsView: View {
           }
         } else { detail(tool).frame(maxWidth: .infinity, maxHeight: .infinity) }
       } else {
+        if !detached && state.showingUtilitiesIntro && search.isEmpty && !editingTools && !showLibrary {
+          UtilitiesInvitation(open: { launch(.utilities) }, dismiss: state.dismissUtilitiesIntro)
+        }
+        if !utilities.error.isEmpty {
+          HStack {
+            Text(utilities.error).font(.caption).foregroundStyle(peach)
+              .fixedSize(horizontal: false, vertical: true)
+            Button(action: utilities.dismissError) { Image(systemName: "xmark.circle") }
+              .accessibilityLabel("Dismiss Utilities error")
+          }
+        }
         HStack {
           Image(systemName: "magnifyingglass").foregroundStyle(peach)
           TextField("Find a tool, tab or snippet", text: detached ? $query : $state.search)
@@ -236,14 +248,27 @@ struct ToolsView: View {
                 }.accessibilityAddTraits(included ? .isSelected : [])
               } else {
                 HStack(spacing: 1) {
-                  tile(tool.displayTitle, tool.symbol) { launch(tool) }
+                  if tool == .utilities {
+                    tile(tool.displayTitle, tool.symbol) { launch(tool) }
+                      .foregroundStyle(peach)
+                      .accessibilityHint("Opens Discover in Orbit Utilities")
+                      .contextMenu {
+                        Button("Browse Utilities catalogue") {
+                          if detached { localTool = .utilities } else { state.tool = .utilities }
+                        }
+                        Button("Open My tools") { utilities.open() }
+                      }
+                  } else {
+                    tile(tool.displayTitle, tool.symbol) { launch(tool) }
+                  }
                   if let action = QuickAction.catalog.first(where: {
                     tool == .sound ? $0.tab == .audio : $0.tool == tool
                   }), tool != .appearance {
                     PinControl(state: state, action: action, compact: true)
                       .foregroundStyle(state.quickActionIDs.contains(action.id) ? peach : secondaryInk)
                   }
-                }.background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+                }.background(tool == .utilities ? peach.opacity(0.18) : Color.white.opacity(0.05),
+                             in: RoundedRectangle(cornerRadius: 9))
               }
             }
             ForEach(tabMatches, id: \.self) { tab in
@@ -308,7 +333,7 @@ struct ToolsView: View {
   }
   func showTab(_ tab: Tab) {
     if detached { state.expanded = true }
-    state.select(tab, reduceMotion: reduceMotion)
+    state.chooseTab(tab, reduceMotion: reduceMotion)
   }
   func copySnippet(_ key: String) {
     if let value = state.workbench.snippets[key] {
@@ -317,7 +342,9 @@ struct ToolsView: View {
     }
   }
   func launch(_ tool: Tool) {
+    if !detached { state.dismissUtilitiesIntro() }
     switch tool {
+    case .utilities: utilities.discover()
     case .sound:
       if detached { localTool = tool } else { state.tool = nil; showTab(.audio) }
     case .capture: state.capture()
@@ -386,4 +413,33 @@ struct ToolsView: View {
 
 extension Notification.Name {
   static let orbitSearch = Notification.Name("OrbitSearch")
+}
+
+private struct UtilitiesInvitation: View {
+  let open: () -> Void
+  let dismiss: () -> Void
+
+  var body: some View {
+    HStack(spacing: 10) {
+      OrbitGlyph().frame(width: 24, height: 24).accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 3) {
+        Text("Explore Orbit Utilities").font(.system(size: 15, weight: .bold))
+        Text("Find free Mac tools for everyday tasks.").font(.caption).foregroundStyle(.white.opacity(0.86))
+      }
+      Spacer(minLength: 0)
+      Button(action: open) {
+        HStack { Text("Discover"); Image(systemName: "arrow.right") }
+          .fontWeight(.semibold).foregroundStyle(.black).padding(.horizontal, 12)
+          .frame(height: 32).background(peach, in: RoundedRectangle(cornerRadius: 9))
+      }
+      Button(action: dismiss) {
+        Image(systemName: "xmark").frame(width: 24, height: 28).contentShape(Rectangle())
+      }.accessibilityLabel("Dismiss introduction")
+    }
+    .padding(.horizontal, 12).frame(height: 60)
+    .background(LinearGradient(colors: [peach.opacity(0.31), peach.opacity(0.15)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                in: RoundedRectangle(cornerRadius: 12))
+    .overlay(RoundedRectangle(cornerRadius: 12).stroke(peach.opacity(0.25)))
+  }
 }

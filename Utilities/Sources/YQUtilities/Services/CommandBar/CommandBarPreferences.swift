@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 
 import Foundation
 
@@ -107,10 +108,10 @@ enum CommandBarPreferences {
     // MARK: - Sources
 
     static func disabledSources(from raw: String) -> Set<CommandBarSource> {
-        Set(raw.split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .compactMap(CommandBarSource.init(rawValue:))
-            .filter { !$0.isAlwaysOn })
+        raw.split(separator: ",").reduce(into: Set<CommandBarSource>()) { result, token in
+            if let source = CommandBarSource(rawValue: token.trimmingCharacters(in: .whitespaces)),
+               !source.isAlwaysOn { result.insert(source) }
+        }
     }
 
     /// Sorted so the same set always writes the same string.
@@ -146,11 +147,17 @@ enum CommandBarPreferences {
 
     /// The source a row belongs to, decided by its id. Rows with no prefix of
     /// their own are the app's own actions.
-    static func source(ofRowID id: String) -> CommandBarSource {
+    private static let sourcesByPrefix: [Substring: CommandBarSource] = {
+        var lookup: [Substring: CommandBarSource] = [:]
         for source in CommandBarSource.allCases {
-            if let prefix = source.idPrefix, id.hasPrefix(prefix) { return source }
+            if let prefix = source.idPrefix { lookup[prefix[...]] = source }
         }
-        return .actions
+        return lookup
+    }()
+
+    static func source(ofRowID id: String) -> CommandBarSource {
+        guard let separator = id.firstIndex(of: ".") else { return .actions }
+        return sourcesByPrefix[id[...separator]] ?? .actions
     }
 
     /// Whether the Actions browse list shows this row: everything with no
@@ -166,7 +173,8 @@ enum CommandBarPreferences {
     /// switched off the row is the only place left that can still run it, and
     /// that is exactly what the empty bar and the search pool refuse.
     static func isActionRow(_ id: String, disabled: Set<CommandBarSource>) -> Bool {
-        isActionRow(id) && isEnabled(source(ofRowID: id), disabled: disabled)
+        let source = source(ofRowID: id)
+        return source == .actions || (actionBrowseRowIDs.contains(id) && isEnabled(source, disabled: disabled))
     }
 
     /// What a kind of row is worth before a single letter of it is read.
@@ -197,13 +205,14 @@ enum CommandBarPreferences {
     /// Names the person gave to rows: "codex" for the chat app they think of
     /// that way. Several words are allowed and each one finds the row.
     static func decodeAliases(_ raw: String?) -> [String: String] {
-        guard let raw, let data = raw.data(using: .utf8),
-              let map = try? JSONDecoder().decode([String: String].self, from: data)
+        guard let raw, let values = try? JSONDecoder().decode([String: String].self, from: Data(raw.utf8))
         else { return [:] }
-        return map.compactMapValues { value in
-            let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            return clean.isEmpty ? nil : clean
-        }
+        return values.compactMapValues(cleanAlias)
+    }
+
+    private static func cleanAlias(_ input: String) -> String? {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
     }
 
     static func encodeAliases(_ aliases: [String: String]) -> String? {
@@ -226,14 +235,9 @@ enum CommandBarPreferences {
     static func settingAlias(_ alias: String,
                              for rowID: String,
                              in aliases: [String: String]) -> [String: String] {
-        var next = aliases
-        let clean = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.isEmpty {
-            next.removeValue(forKey: rowID)
-        } else {
-            next[rowID] = String(clean.prefix(60))
-        }
-        return next
+        var updated = aliases
+        updated[rowID] = cleanAlias(alias).map { String($0.prefix(60)) }
+        return updated
     }
 
     static func removingAliases(for keys: Set<String>, in aliases: [String: String]) -> [String: String] {
@@ -258,13 +262,9 @@ enum CommandBarPreferences {
     /// over the pool folds the query once instead of once per named row.
     static func aliasHit(_ alias: String, normalizedQuery: String) -> AliasHit? {
         guard !normalizedQuery.isEmpty else { return nil }
-        var best: AliasHit?
-        for word in CommandBarSearch.normalized(alias).split(separator: " ").map(String.init)
-        where !word.isEmpty {
-            if word == normalizedQuery { return .exact }
-            if word.hasPrefix(normalizedQuery) { best = .prefix }
-        }
-        return best
+        let tokens = CommandBarSearch.normalized(alias).split(separator: " ")
+        if tokens.contains(normalizedQuery[...]) { return .exact }
+        return tokens.contains { $0.hasPrefix(normalizedQuery) } ? .prefix : nil
     }
 
     static func aliasMatches(_ alias: String, query: String) -> Bool {
@@ -277,13 +277,11 @@ enum CommandBarPreferences {
     static func rowUsingAlias(_ alias: String,
                               in aliases: [String: String],
                               excluding key: String) -> String? {
-        let wanted = Set(CommandBarSearch.normalized(alias).split(separator: " ").map(String.init))
-        guard !wanted.isEmpty else { return nil }
-        for (rowKey, value) in aliases where rowKey != key {
-            let words = Set(CommandBarSearch.normalized(value).split(separator: " ").map(String.init))
-            if !words.isDisjoint(with: wanted) { return rowKey }
-        }
-        return nil
+        let requested = Set(CommandBarSearch.normalized(alias).split(separator: " "))
+        guard !requested.isEmpty else { return nil }
+        return aliases.first { row, names in
+            row != key && CommandBarSearch.normalized(names).split(separator: " ").contains(where: requested.contains)
+        }?.key
     }
 
     // MARK: - Pins
@@ -302,11 +300,16 @@ enum CommandBarPreferences {
         }
     }
 
+    private static func storedIDs(_ raw: String) -> [String] {
+        raw.split(separator: "\n").compactMap { line in
+            let id = line.trimmingCharacters(in: .whitespaces)
+            return id.isEmpty ? nil : id
+        }
+    }
+
     static func decodePins(_ raw: String) -> [String] {
-        var seen = Set<String>()
-        return raw.split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        let ids = storedIDs(raw)
+        return CommandBarSearch.firstOccurrences(of: ids).map { ids[$0] }
     }
 
     static func encodePins(_ pins: [String]) -> String {
@@ -316,14 +319,12 @@ enum CommandBarPreferences {
     /// Pinning is a toggle: the same gesture puts a row at the top and takes
     /// it back off. New pins go last, so the order the person built stays.
     static func togglingPin(_ rowID: String, in pins: [String]) -> [String] {
-        var next = pins
-        if let index = next.firstIndex(of: rowID) {
-            next.remove(at: index)
-        } else {
-            next.append(rowID)
-            if next.count > 30 { next.removeFirst(next.count - 30) }
+        guard let slot = pins.firstIndex(of: rowID) else {
+            return Array(pins.suffix(29)) + [rowID]
         }
-        return next
+        var remaining = pins
+        remaining.remove(at: slot)
+        return remaining
     }
 
     static func removingPins(for keys: Set<String>, in pins: [String]) -> [String] {
@@ -363,8 +364,7 @@ enum CommandBarPreferences {
     // MARK: - Rows the person never wants to see
 
     static func decodeHidden(_ raw: String) -> Set<String> {
-        Set(raw.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty })
+        Set(storedIDs(raw))
     }
 
     static func encodeHidden(_ hidden: Set<String>) -> String {
@@ -372,9 +372,7 @@ enum CommandBarPreferences {
     }
 
     static func togglingHidden(_ key: String, in hidden: Set<String>) -> Set<String> {
-        var next = hidden
-        if next.contains(key) { next.remove(key) } else { next.insert(key) }
-        return next
+        hidden.symmetricDifference([key])
     }
 
     static func removingHidden(for keys: Set<String>, in hidden: Set<String>) -> Set<String> {
@@ -409,15 +407,12 @@ enum CommandBarPreferences {
 
     static func clampedPanelOrigin(size: CGSize, in visibleFrame: CGRect,
                                    offset: CGSize) -> CGPoint {
-        let margin: CGFloat = 16
-        let wanted = CGPoint(x: visibleFrame.midX - size.width / 2 + offset.width,
-                             y: visibleFrame.minY + visibleFrame.height * 0.72
-                                - size.height + offset.height)
-        let minX = visibleFrame.minX + margin
-        let maxX = max(minX, visibleFrame.maxX - size.width - margin)
-        let minY = visibleFrame.minY + margin
-        let maxY = max(minY, visibleFrame.maxY - size.height - margin)
-        return CGPoint(x: min(max(wanted.x, minX), maxX),
-                       y: min(max(wanted.y, minY), maxY))
+        func position(_ desired: CGFloat, minEdge: CGFloat, maxEdge: CGFloat, extent: CGFloat) -> CGFloat {
+            max(minEdge + 16, min(desired, maxEdge - extent - 16))
+        }
+        let x = visibleFrame.midX - size.width / 2 + offset.width
+        let y = visibleFrame.minY + visibleFrame.height * 0.72 - size.height + offset.height
+        return CGPoint(x: position(x, minEdge: visibleFrame.minX, maxEdge: visibleFrame.maxX, extent: size.width),
+                       y: position(y, minEdge: visibleFrame.minY, maxEdge: visibleFrame.maxY, extent: size.height))
     }
 }

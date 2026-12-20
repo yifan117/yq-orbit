@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Model key presses and plan keyboard mappings.
+// YQ Software Solutions, 2026-12-20. Derive modifier decoding from storage tokens and bind each retry iterator to its token.
 
 import Carbon.HIToolbox
 import Foundation
@@ -69,7 +71,7 @@ enum SuperKeySoloAction: String, CaseIterable, Identifiable {
 
 /// One entry of the keyboard's key mapping table: a source key that arrives as
 /// a destination key, both written as HID usage values.
-struct SuperKeyMapping: Equatable {
+struct SuperKeyMapping: Hashable {
     let source: UInt64
     let destination: UInt64
 }
@@ -103,17 +105,14 @@ enum SuperKeySupport {
 
     static func modifiers(from storedValue: String?) -> GlobalShortcutModifiers {
         guard let storedValue else { return defaultModifiers }
-        var modifiers: GlobalShortcutModifiers = []
-        for token in storedValue.split(separator: "+", omittingEmptySubsequences: false) {
-            switch token {
-            case "control": modifiers.insert(.control)
-            case "option": modifiers.insert(.option)
-            case "shift": modifiers.insert(.shift)
-            case "command": modifiers.insert(.command)
-            default: return defaultModifiers
-            }
+        let tokens = storedValue.split(separator: "+", omittingEmptySubsequences: false)
+        let choices: [GlobalShortcutModifiers] = [.control, .option, .shift, .command]
+        var names = Set(tokens.map(String.init))
+        var result: GlobalShortcutModifiers = []
+        for flag in choices {
+            if let name = flag.storageTokens.first, names.remove(name) != nil { result.insert(flag) }
         }
-        return modifiers.hasPrimaryModifier ? modifiers : defaultModifiers
+        return names.isEmpty && result.hasPrimaryModifier ? result : defaultModifiers
     }
 
     static func storageValue(for modifiers: GlobalShortcutModifiers) -> String {
@@ -163,12 +162,14 @@ enum SuperKeySupport {
                          existing: [SuperKeyMapping],
                          source: SuperKeySource = .capsLock,
                          ownedSource: SuperKeySource? = nil) -> [SuperKeyMapping] {
-        guard enabled || ownedSource != nil else { return existing }
-        let others = existing.filter { !isOwnedMapping($0, source: ownedSource) }
-        guard enabled else { return others }
-        guard !hasMappingConflict(in: existing, source: source, ownedSource: ownedSource)
-        else { return existing }
-        return [SuperKeyMapping(source: source.usage, destination: triggerUsage)] + others
+        var result = [SuperKeyMapping]()
+        if enabled { result.append(.init(source: source.usage, destination: triggerUsage)) }
+        for pair in existing {
+            if isOwnedMapping(pair, source: ownedSource) { continue }
+            if enabled && pair.source == source.usage { return existing }
+            result.append(pair)
+        }
+        return result
     }
 
     /// The source can have only one destination. A mapping shaped like ours is
@@ -184,7 +185,9 @@ enum SuperKeySupport {
     }
 
     static func mappingsMatch(_ lhs: [SuperKeyMapping], _ rhs: [SuperKeyMapping]) -> Bool {
-        lhs.count == rhs.count && lhs.allSatisfy(rhs.contains)
+        guard lhs.count == rhs.count else { return false }
+        if lhs == rhs { return true }
+        return Set(rhs).isSuperset(of: lhs)
     }
 
     struct KeyboardMappingPlan: Equatable {
@@ -208,15 +211,17 @@ enum SuperKeySupport {
                                         source: SuperKeySource = .capsLock,
                                         rechecking: Bool = false) -> PerKeyboardMappingPlan {
         guard !tables.isEmpty else { return .noKeyboard }
-        var plans: [KeyboardMappingPlan] = []
-        for table in tables {
-            if table.contains(where: {
-                $0.source == source.usage && (!rechecking || $0.destination != triggerUsage)
-            }) { return .foreignMapping }
-            plans.append(KeyboardMappingPlan(
-                existing: table,
-                wanted: mappings(enablingSuperKey: true, existing: table, source: source)
-            ))
+        let trigger = SuperKeyMapping(source: source.usage, destination: triggerUsage)
+        var plans = [KeyboardMappingPlan]()
+        plans.reserveCapacity(tables.count)
+        for entries in tables {
+            var found = false
+            for pair in entries where pair.source == trigger.source {
+                guard rechecking, pair == trigger else { return .foreignMapping }
+                found = true
+            }
+            let desired = found ? entries : [trigger] + entries
+            plans.append(.init(existing: entries, wanted: desired))
         }
         return .apply(plans)
     }
@@ -250,6 +255,7 @@ enum SuperKeySupport {
     static func parseMappings(property: Any?) -> [SuperKeyMapping]? {
         guard let property else { return [] }
         guard let entries = property as? [[String: Any]] else { return nil }
+        var seen = Set<SuperKeyMapping>()
         var result: [SuperKeyMapping] = []
         for entry in entries {
             guard let source = entry["HIDKeyboardModifierMappingSrc"] as? NSNumber,
@@ -259,7 +265,7 @@ enum SuperKeySupport {
                 source: source.uint64Value,
                 destination: destination.uint64Value
             )
-            if !result.contains(mapping) { result.append(mapping) }
+            if seen.insert(mapping).inserted { result.append(mapping) }
         }
         return result
     }
@@ -284,33 +290,31 @@ enum SuperKeySupport {
     /// or keyboard hotplug. Bluetooth and USB keyboards often finish attaching
     /// to `hidd` slightly after the initial notification. Never an idle timer.
     struct MappingReapplySchedule {
-        private var generation: UUID?
-        private var delays: ArraySlice<TimeInterval> = []
+        private struct SequenceState {
+            let token = UUID()
+            var remaining: IndexingIterator<[TimeInterval]>
+        }
+        private var active: SequenceState?
 
         mutating func restart(delays: [TimeInterval] = [0, 0.5, 1.5, 3.0]) -> UUID {
-            let token = UUID()
-            generation = token
-            self.delays = ArraySlice(delays)
-            return token
+            let sequence = SequenceState(remaining: delays.makeIterator())
+            active = sequence
+            return sequence.token
         }
 
         func isCurrent(_ token: UUID) -> Bool {
-            generation == token
+            active?.token == token
         }
 
         mutating func nextDelay(for token: UUID) -> TimeInterval? {
             guard isCurrent(token) else { return nil }
-            guard let delay = delays.popFirst() else {
-                cancel()
-                return nil
-            }
+            // Keep the token valid through execution of the last scheduled step.
+            let delay = active?.remaining.next()
+            if delay == nil { cancel() }
             return delay
         }
 
-        mutating func cancel() {
-            generation = nil
-            delays = []
-        }
+        mutating func cancel() { active = nil }
     }
 
     private static func isOwnedMapping(_ mapping: SuperKeyMapping,
@@ -322,16 +326,8 @@ enum SuperKeySupport {
     static func soloEffect(action: SuperKeySoloAction,
                            longHold: Bool,
                            repeated: Bool) -> SuperKeySoloAction {
-        switch action {
-        case .none:
-            return .none
-        case .escape:
-            return repeated ? .none : .escape
-        case .capsLock:
-            return repeated ? .none : .capsLock
-        case .inputSource:
-            return longHold ? .capsLock : .inputSource
-        }
+        if action == .inputSource { return longHold ? .capsLock : .inputSource }
+        return repeated ? .none : action
     }
 
     /// A missing UserKeyMapping is normal on a newly connected keyboard.
@@ -346,11 +342,9 @@ enum SuperKeySupport {
     }
 
     static func nextInputSourceID(currentID: String?, enabledIDs: [String]) -> String? {
-        guard enabledIDs.count > 1 else { return nil }
-        guard let currentID, let index = enabledIDs.firstIndex(of: currentID) else {
-            return enabledIDs.first
-        }
-        return enabledIDs[(index + 1) % enabledIDs.count]
+        guard enabledIDs.count >= 2 else { return nil }
+        let successors = enabledIDs.drop(while: { $0 != currentID }).dropFirst()
+        return successors.first ?? enabledIDs.first
     }
 
     // MARK: - What each event means
@@ -388,80 +382,59 @@ enum SuperKeySupport {
     struct State: Equatable {
         static let soloHoldThresholdNanoseconds: UInt64 = 500_000_000
 
-        private(set) var isHeld = false
-        private(set) var isAlone = false
-        private var triggerDownTimestamp: UInt64?
-        private var didRepeat = false
+        // A held chord cannot later become a solo action. Only a solo
+        // press needs a clock, and releasing it consumes the whole press.
+        private struct Press: Equatable {
+            let soloStart: UInt64?
+            var repeated = false
+        }
+        private var press: Press?
         private var forwardedTriggerDown = false
+        var isHeld: Bool { press != nil }
+        var isAlone: Bool { press?.soloStart != nil }
 
         /// When an app receives F18 before the mapping is armed, it also needs
         /// the repeats and release from that press. A fresh down starts a new
         /// press even if the old keyboard disconnected before sending its up.
         mutating func shouldCapture(_ event: Event, enabled: Bool) -> Bool {
             switch event {
-            case .triggerDown(let isRepeat, _, _):
-                if !enabled || !isRepeat { forwardedTriggerDown = !enabled }
-                return enabled && !forwardedTriggerDown
+            case .triggerDown(let repeatKey, _, _):
+                forwardedTriggerDown = !enabled || (repeatKey && forwardedTriggerDown)
             case .triggerUp:
-                let capture = enabled && !forwardedTriggerDown
-                forwardedTriggerDown = false
-                return capture
-            case .otherKey, .sourceKey, .otherModifier:
+                defer { forwardedTriggerDown = false }
+                return enabled && !forwardedTriggerDown
+            default:
                 return enabled
             }
+            return !forwardedTriggerDown
         }
 
         mutating func decide(_ event: Event) -> Decision {
             switch event {
-            case .triggerDown(let isRepeat, let hasPrimaryModifiers, let timestamp):
-                guard isHeld || !isRepeat else { return .swallow }
-                if !isHeld {
-                    isAlone = !hasPrimaryModifiers
-                    triggerDownTimestamp = hasPrimaryModifiers ? nil : timestamp
-                    didRepeat = false
-                } else if isRepeat {
-                    didRepeat = true
-                }
-                isHeld = true
-                return .swallow
-            case .triggerUp(let timestamp):
-                let wasAlone = isHeld && isAlone
-                let wasLong = wasAlone && triggerDownTimestamp.map {
-                    timestamp >= $0
-                        && timestamp - $0 >= Self.soloHoldThresholdNanoseconds
-                } == true
-                let repeated = didRepeat
-                isHeld = false
-                isAlone = false
-                triggerDownTimestamp = nil
-                didRepeat = false
-                if wasLong { return .soloHold(repeated: repeated) }
-                return wasAlone ? .soloTap(repeated: repeated) : .swallow
-            case .otherKey:
-                guard isHeld else { return .pass }
-                isAlone = false
-                triggerDownTimestamp = nil
-                didRepeat = false
-                return .addModifiers
-            case .otherModifier:
-                if isHeld {
-                    isAlone = false
-                    triggerDownTimestamp = nil
-                    didRepeat = false
-                }
-                return .pass
             case .sourceKey:
                 return .interceptAndRemap
+            case .otherKey, .otherModifier:
+                guard isHeld else { return .pass }
+                press = Press(soloStart: nil)
+                return event == .otherKey ? .addModifiers : .pass
+            case let .triggerDown(repeatKey, modified, time):
+                if repeatKey {
+                    press?.repeated = true
+                } else if press == nil {
+                    press = Press(soloStart: modified ? nil : time)
+                }
+                return .swallow
+            case .triggerUp(let time):
+                defer { reset() }
+                guard let press, let start = press.soloStart else { return .swallow }
+                if time >= start && time - start >= Self.soloHoldThresholdNanoseconds {
+                    return .soloHold(repeated: press.repeated)
+                }
+                return .soloTap(repeated: press.repeated)
             }
         }
 
-        /// Forgets the Super Key hold. A forwarded F18 still belongs to its
-        /// recipient until release, even if the tap restarts in the meantime.
-        mutating func reset() {
-            isHeld = false
-            isAlone = false
-            triggerDownTimestamp = nil
-            didRepeat = false
-        }
+        // A forwarded press still owes the original recipient its release.
+        mutating func reset() { press = nil }
     }
 }

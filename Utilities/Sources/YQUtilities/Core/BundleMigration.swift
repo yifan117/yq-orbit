@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 
@@ -87,17 +88,25 @@ enum BundleMigration {
     /// Trashes a leftover old-named bundle next to us or in /Applications, only
     /// when it carries our bundle id and is provably not the running app.
     private static func retireStrayOldBundle(running: URL) {
-        guard let myID = Bundle.main.bundleIdentifier else { return }
-        let runningPath = running.resolvingSymlinksInPath().standardizedFileURL.path
-        let dirs = Set([running.deletingLastPathComponent().path, "/Applications"])
+        guard let identifier = Bundle.main.bundleIdentifier else { return }
+        let files = FileManager.default
+        func canonicalPath(_ url: URL) -> String {
+            url.resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        let protectedPath = canonicalPath(running)
+        func isRetirable(_ url: URL) -> Bool {
+            canonicalPath(url) != protectedPath
+                && files.fileExists(atPath: url.path)
+                && Bundle(url: url)?.bundleIdentifier == identifier
+        }
 
-        for dir in dirs {
-            let candidate = URL(fileURLWithPath: dir).appendingPathComponent(oldName)
-            let candidatePath = candidate.resolvingSymlinksInPath().standardizedFileURL.path
-            guard candidatePath != runningPath,                       // never ourselves
-                  FileManager.default.fileExists(atPath: candidate.path),
-                  Bundle(url: candidate)?.bundleIdentifier == myID else { continue }
-            try? FileManager.default.trashItem(at: candidate, resultingItemURL: nil)
+        let parent = running.deletingLastPathComponent().path
+        for directory in Set([parent, "/Applications"]) {
+            let legacy = URL(fileURLWithPath: directory).appendingPathComponent(oldName)
+            // Resolve links only for comparison. Trash the original directory entry.
+            if isRetirable(legacy) {
+                try? files.trashItem(at: legacy, resultingItemURL: nil)
+            }
         }
     }
 }

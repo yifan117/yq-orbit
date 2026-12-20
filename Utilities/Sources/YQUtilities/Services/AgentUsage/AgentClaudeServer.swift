@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Pair window identifiers with scopes and validate cached usage after CLI shutdown.
+// YQ Software Solutions modification 2026-12-20 — Parse version components once and separate control replies from protocol traffic.
 
 import Foundation
 
@@ -63,30 +65,43 @@ enum AgentClaudeServer {
     /// them, each manager's newest Node first, and Volta's, Bun's and pnpm's
     /// own. A Claude Code that needs Node finds it on this list too.
     static func toolFolders(home: URL) -> [String] {
-        let path = { (relative: String) -> String in home.appending(path: relative).path }
-        let fnm: [String] = ["Library/Application Support/fnm", ".local/share/fnm", ".fnm"].map(path)
-        // One list per line, as above.
-        var folders: [String] = [path(".volta/bin")]
-        folders += fnm.map { $0 + "/aliases/default/bin" }
-        folders += newest(in: path(".nvm/versions/node")).map { $0 + "/bin" }
-        folders += fnm.flatMap { root in newest(in: root + "/node-versions").map { $0 + "/installation/bin" } }
-        folders += newest(in: path(".asdf/installs/nodejs")).map { $0 + "/bin" }
-        folders += newest(in: path(".local/share/mise/installs/node")).map { $0 + "/bin" }
-        folders += [path(".bun/bin"), path("Library/pnpm"), path(".local/share/pnpm"), path(".npm-global/bin")]
-        return folders
+        func directory(_ name: String) -> String { home.appending(path: name).path }
+        let fnm = ["Library/Application Support/fnm", ".local/share/fnm", ".fnm"]
+        var paths = [directory(".volta/bin")]
+        for location in fnm { paths.append(directory(location) + "/aliases/default/bin") }
+
+        var installs = [(root: ".nvm/versions/node", suffix: "/bin")]
+        for location in fnm { installs.append((location + "/node-versions", "/installation/bin")) }
+        installs.append((".asdf/installs/nodejs", "/bin"))
+        installs.append((".local/share/mise/installs/node", "/bin"))
+        for install in installs {
+            for version in newest(in: directory(install.root)) {
+                paths.append(version + install.suffix)
+            }
+        }
+        let standalone = [".bun/bin", "Library/pnpm", ".local/share/pnpm", ".npm-global/bin"]
+        return paths + standalone.map(directory)
     }
 
     /// The folders in `folder` named for a version, as `v22.11.0` or
     /// `22.11.0`, newest first.
     private static func newest(in folder: String) -> [String] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
-        return names.compactMap { name -> (version: [Int], path: String)? in
-            let parts = (name.hasPrefix("v") ? String(name.dropFirst()) : name).split(separator: ".").map { Int($0) }
-            guard !parts.isEmpty, !parts.contains(nil) else { return nil }
-            return (parts.compactMap { $0 }, folder + "/" + name)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return [] }
+        func version(of name: String) -> [Int]? {
+            let number = name.dropFirst(name.hasPrefix("v") ? 1 : 0)
+            var components = [Int]()
+            for field in number.split(separator: ".") {
+                guard let value = Int(field) else { return nil }
+                components.append(value)
+            }
+            return components.isEmpty ? nil : components
         }
-        .sorted { $1.version.lexicographicallyPrecedes($0.version) }
-        .map(\.path)
+
+        var installs: [(version: [Int], path: String)] = []
+        for name in names {
+            if let parts = version(of: name) { installs.append((parts, folder + "/" + name)) }
+        }
+        return installs.sorted { $1.version.lexicographicallyPrecedes($0.version) }.map(\.path)
     }
 
     /// The PATH a check gives Claude Code: `path`, the one the app gives
@@ -110,27 +125,28 @@ enum AgentClaudeServer {
     /// settings apply as in their own sessions. The profile owns the sign-in.
     static func environment(_ base: [String: String], home: URL,
                             profile: ClaudeAccountProfile = ClaudeAccountProfile()) -> [String: String] {
-        // The app may itself have been launched by another agent or account.
-        // Its tokens, provider routing and config overrides must not replace
-        // the chosen profile's own sign-in. Network settings still apply.
-        var environment = base.filter {
-            optOuts.contains($0.key) || (!$0.key.hasPrefix("CLAUDE_") && !$0.key.hasPrefix("ANTHROPIC_"))
+        // Keep ordinary process settings, but never inherit a different login or routing.
+        var environment = base
+        for key in base.keys where key == "CLAUDECODE" || key.hasPrefix("CLAUDE_") || key.hasPrefix("ANTHROPIC_") {
+            if !optOuts.contains(key) { environment[key] = nil }
         }
-        environment.removeValue(forKey: "CLAUDECODE")
-        if !profile.isDefault { environment["CLAUDE_CONFIG_DIR"] = profile.directory }
+        environment["CLAUDE_CONFIG_DIR"] = profile.isDefault ? nil : profile.directory
         environment["DISABLE_AUTOUPDATER"] = "1"
-        guard let data = try? Data(contentsOf: profile.configurationURL(home: home).appending(path: "settings.json")),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let settings = json["env"] as? [String: Any] else { return environment }
-        // Claude Code lets its settings override the environment, and reads
-        // a number or a switch there as text.
+
+        func overrides() -> [String: Any] {
+            let file = profile.configurationURL(home: home).appending(path: "settings.json")
+            guard let data = try? Data(contentsOf: file),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+            return root["env"] as? [String: Any] ?? [:]
+        }
+        let settings = overrides()
         for key in optOuts + networkSettings {
             switch settings[key] {
             case let text as String: environment[key] = text
-            case let number as NSNumber:
-                environment[key] = CFGetTypeID(number) == CFBooleanGetTypeID()
-                    ? (number.boolValue ? "true" : "false") : number.stringValue
-            default: break
+            case let value as NSNumber where CFGetTypeID(value) == CFBooleanGetTypeID():
+                environment[key] = String(value.boolValue)
+            case let value as NSNumber: environment[key] = value.stringValue
+            default: continue
             }
         }
         return environment
@@ -139,24 +155,22 @@ enum AgentClaudeServer {
     static func limits(_ result: [String: Any], observed: Date) -> AgentLimits? {
         guard result["rate_limits_available"] as? Bool == true,
               let limits = result["rate_limits"] as? [String: Any] else { return nil }
-        let windows: [AgentLimitWindow] = [
-            ("five_hour", AgentLimitWindow.Kind.session, 300, nil as String?),
-            ("seven_day", .weekly, 10_080, nil),
-            ("seven_day_opus", .weekly, 10_080, "Opus"),
-            ("seven_day_sonnet", .weekly, 10_080, "Sonnet")].compactMap { key, kind, minutes, scope in
-                guard let window = limits[key] as? [String: Any],
-                      let percent = window["utilization"] as? NSNumber,
-                      CFGetTypeID(percent) != CFBooleanGetTypeID(), percent.doubleValue.isFinite else { return nil }
-                // An idle window has no renewal yet and keeps its percentage,
-                // as in the Claude app's history; one that renewed before the
-                // reading says nothing about the window now.
-                let resets = window["resets_at"].flatMap { $0 is NSNull ? nil : $0 }
-                let end = (resets as? String).flatMap(AgentTimestamp.parse)
-                guard resets == nil || end.map({ $0 > observed }) == true else { return nil }
-                let id = ["five_hour": "fh", "seven_day": "sd", "seven_day_opus": "so", "seven_day_sonnet": "sn"][key]!
-                return AgentLimitWindow(id: "claude.\(id)", kind: kind, minutes: minutes, scope: scope,
-                                        usedPercent: min(100, max(0, percent.doubleValue)), resetsAt: end)
-            }
+        let periods: [(key: String, id: String, scope: String?)] = [
+            ("five_hour", "fh", nil), ("seven_day", "sd", nil),
+            ("seven_day_opus", "so", "Opus"), ("seven_day_sonnet", "sn", "Sonnet")
+        ]
+        let windows = periods.compactMap { period -> AgentLimitWindow? in
+            guard let data = limits[period.key] as? [String: Any],
+                  let percent = data["utilization"] as? NSNumber,
+                  CFGetTypeID(percent) != CFBooleanGetTypeID(), percent.doubleValue.isFinite else { return nil }
+            let resets = data["resets_at"].flatMap { $0 is NSNull ? nil : $0 }
+            let end = (resets as? String).flatMap(AgentTimestamp.parse)
+            guard resets == nil || end.map({ $0 > observed }) == true else { return nil }
+            let session = period.key == "five_hour"
+            return AgentLimitWindow(id: "claude." + period.id, kind: session ? .session : .weekly,
+                                    minutes: session ? 300 : 10_080, scope: period.scope,
+                                    usedPercent: min(100, max(0, percent.doubleValue)), resetsAt: end)
+        }
         guard !windows.isEmpty else { return nil }
         return AgentLimits(provider: .claude, windows: windows, observedAt: observed, source: .account)
     }
@@ -212,48 +226,61 @@ enum AgentClaudeServer {
                 lock.withLock { conversation = nil }
             }
             guard accepted else { return .failure(.unreachable) }
-            switch ask(channel, id: "initialize", request: ["subtype": "initialize"]) {
-            case .failure(let failure): return .failure(failure)
-            case .success: break
+            let handshake = ask(channel, id: "initialize", request: ["subtype": "initialize"])
+            let usage = handshake.flatMap { _ in
+                ask(channel, id: "usage", request: ["subtype": "get_usage", "skip_behaviors": true])
             }
-            return ask(channel, id: "usage", request: ["subtype": "get_usage", "skip_behaviors": true])
-                .flatMap { result in
-                    guard !self.lock.withLock({ self.cancelled }) else { return .failure(.unreachable) }
-                    guard result["rate_limits_available"] as? Bool == true else { return .failure(.needsSignIn) }
-                    // The saved copy is read once Claude Code has exited, so
-                    // what it fetched for this answer is on disk.
-                    channel.end()
-                    channel.waitForExit(timeout: 3)
-                    let saved = profile.read(home: home)
-                    guard !self.lock.withLock({ self.cancelled }),
-                          identity == saved.identity, profile.isAvailable(home: home) else { return .failure(.unreachable) }
-                    // A copy saved before this check began was answered in place
-                    // of the account, which was not reached.
-                    if let fetched = saved.usageFetched, started.timeIntervalSince(fetched) > AgentClaudeServer.reuse {
-                        return .failure(.unreachable)
-                    }
-                    guard let reading = AgentClaudeServer.limits(result, observed: min(Date(), saved.usageFetched ?? Date()))
-                    else { return .failure(.unreachable) }
-                    return .success(Summary(limits: reading, identity: identity))
-                }
+            switch usage {
+            case .failure(let reason): return .failure(reason)
+            case .success(let result):
+                guard !lock.withLock({ cancelled }) else { return .failure(.unreachable) }
+                guard result["rate_limits_available"] as? Bool == true else { return .failure(.needsSignIn) }
+                // The CLI persists its cache during shutdown.
+                channel.end()
+                channel.waitForExit(timeout: 3)
+                return validate(result, profile: profile, home: home, identity: identity, started: started)
+            }
+        }
+
+        private func validate(_ result: [String: Any], profile: ClaudeAccountProfile, home: URL,
+                              identity: ClaudeAccountProfile.Identity?, started: Date) -> Result<Summary, Failure> {
+            let saved = profile.read(home: home)
+            guard !lock.withLock({ cancelled }), saved.identity == identity, profile.isAvailable(home: home) else {
+                return .failure(.unreachable)
+            }
+            if let fetched = saved.usageFetched, started.timeIntervalSince(fetched) > AgentClaudeServer.reuse {
+                return .failure(.unreachable)
+            }
+            guard let reading = AgentClaudeServer.limits(result, observed: min(Date(), saved.usageFetched ?? Date()))
+            else { return .failure(.unreachable) }
+            return .success(Summary(limits: reading, identity: identity))
         }
 
         private func ask(_ channel: AgentCLIConversation, id: String,
                          request: [String: Any]) -> Result<[String: Any], Failure> {
-            guard channel.send(["type": "control_request", "request_id": id, "request": request]) else { return .failure(.unreachable) }
-            while let message = channel.next() {
-                guard message["type"] as? String == "control_response",
-                      let response = message["response"] as? [String: Any], response["request_id"] as? String == id else { continue }
-                guard response["subtype"] as? String == "success" else {
-                    let error = (response["error"] as? String ?? "").lowercased()
-                    // A CLI from before the request answers "Unsupported control request subtype".
-                    if error.contains("supported") || error.contains("unknown") { return .failure(.outdated) }
-                    if error.contains("auth") || error.contains("login") || error.contains("sign in") { return .failure(.needsSignIn) }
-                    return .failure(.unreachable)
+            let envelope: [String: Any] = ["type": "control_request", "request_id": id, "request": request]
+            guard channel.send(envelope) else { return .failure(.unreachable) }
+
+            // Other traffic, including replies to earlier requests, can precede our answer.
+            func matchingReply() -> [String: Any]? {
+                while let message = channel.next() {
+                    guard message["type"] as? String == "control_response",
+                          let reply = message["response"] as? [String: Any],
+                          reply["request_id"] as? String == id else { continue }
+                    return reply
                 }
-                return .success(response["response"] as? [String: Any] ?? [:])
+                return nil
             }
-            return .failure(.unreachable)
+
+            guard let reply = matchingReply() else { return .failure(.unreachable) }
+            if reply["subtype"] as? String == "success" {
+                return .success(reply["response"] as? [String: Any] ?? [:])
+            }
+            let error = (reply["error"] as? String ?? "").lowercased()
+            // Older versions report "Unsupported control request subtype".
+            if error.contains("supported") || error.contains("unknown") { return .failure(.outdated) }
+            let requiresLogin = ["auth", "login", "sign in"].contains { error.contains($0) }
+            return .failure(requiresLogin ? .needsSignIn : .unreachable)
         }
     }
 }

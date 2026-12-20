@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -195,50 +196,39 @@ struct MouseSettings: View {
     // MARK: - Scrolling
 
     private var scrollCard: some View {
-        SettingsCard(title: l10n.s.scrollSection) {
+        let s = l10n.s
+        func direction(_ binding: Binding<Bool>, _ title: String, symbol: String,
+                       caption: String? = nil) -> some View {
+            SettingsRow(symbol: symbol, title: title, caption: caption) {
+                Toggle(title, isOn: binding)
+                    .labelsHidden()
+                    .onChange(of: binding.wrappedValue) { _, _ in
+                        inverter.syncWithPreferences()
+                        // Another direction or pinch zoom may still need the event tap.
+                        if scrollDirectionEnabled { permissions.requestAccessibility() }
+                    }
+            }
+        }
+
+        return SettingsCard(title: s.scrollSection) {
             if AppFeature.scrollInverter.isAvailable {
-                SettingsRow(symbol: "arrow.up.arrow.down", title: l10n.s.invertVerticalScroll) {
-                    Toggle(l10n.s.invertVerticalScroll, isOn: $invertVertical)
-                        .labelsHidden()
-                        .onChange(of: invertVertical) { _, _ in
-                            ScrollInverter.shared.syncWithPreferences()
-                            if scrollDirectionEnabled { permissions.requestAccessibility() }
-                        }
-                }
-                SettingsRow(symbol: "arrow.left.arrow.right", title: l10n.s.invertHorizontalScroll) {
-                    Toggle(l10n.s.invertHorizontalScroll, isOn: $invertHorizontal)
-                        .labelsHidden()
-                        .onChange(of: invertHorizontal) { _, _ in
-                            ScrollInverter.shared.syncWithPreferences()
-                            if scrollDirectionEnabled { permissions.requestAccessibility() }
-                        }
-                }
+                direction($invertVertical, s.invertVerticalScroll, symbol: "arrow.up.arrow.down")
+                direction($invertHorizontal, s.invertHorizontalScroll, symbol: "arrow.left.arrow.right")
             }
             if AppFeature.scrollHorizontal.isAvailable {
-                SettingsRow(symbol: "arrow.left.and.right", title: l10n.s.scrollHorizontalName,
-                            caption: l10n.s.scrollHorizontalCaption) {
-                    Toggle(l10n.s.scrollHorizontalName, isOn: $horizontalScrollEnabled)
-                        .labelsHidden()
-                        .onChange(of: horizontalScrollEnabled) { _, _ in
-                            ScrollInverter.shared.syncWithPreferences()
-                            if scrollDirectionEnabled { permissions.requestAccessibility() }
-                        }
-                }
+                direction($horizontalScrollEnabled, s.scrollHorizontalName, symbol: "arrow.left.and.right",
+                          caption: s.scrollHorizontalCaption)
                 if horizontalScrollEnabled {
                     modifierKeys($horizontalScrollModifier)
                         .padding(.leading, settingsRowTextInset)
                 }
             }
-            if scrollInversionEnabled, inverter.isRunning {
-                activeBadge(l10n.s.scrollActiveNow)
-            }
-            Text(l10n.s.scrollTrackpadNote)
+            if scrollInversionEnabled && inverter.isRunning { activeBadge(s.scrollActiveNow) }
+            Text(s.scrollTrackpadNote)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if scrollDirectionEnabled {
-                MouseExceptionsList(scope: .scrollDirection)
-            }
+            if scrollDirectionEnabled { MouseExceptionsList(scope: .scrollDirection) }
         }
     }
 
@@ -662,49 +652,40 @@ struct MouseSettings: View {
         pinchZoomEnabled && ScrollZoomModifier(storageValue: pinchZoomModifier) != .none
     }
 
+    private func slider(_ value: Binding<Int>, read: @escaping (Int) -> Int,
+                        changed: @escaping () -> Void = {}) -> Binding<Double> {
+        Binding {
+            Double(read(value.wrappedValue))
+        } set: { amount in
+            value.wrappedValue = Int(amount)
+            changed()
+        }
+    }
+
     private var smoothScrollStepBinding: Binding<Double> {
-        Binding(
-            get: { Double(SmoothScrollSupport.sanitizedStep(smoothScrollStep)) },
-            set: { smoothScrollStep = Int($0) }
-        )
+        slider($smoothScrollStep, read: SmoothScrollSupport.sanitizedStep)
     }
 
     private var smoothScrollResponseBinding: Binding<Double> {
-        Binding(
-            get: { Double(SmoothScrollSupport.sanitizedResponse(smoothScrollResponse)) },
-            set: { smoothScrollResponse = Int($0) }
-        )
+        slider($smoothScrollResponse, read: SmoothScrollSupport.sanitizedResponse)
     }
 
     private var smoothScrollCoastBinding: Binding<Double> {
-        Binding(
-            get: { Double(SmoothScrollSupport.sanitizedCoast(smoothScrollCoast)) },
-            set: { smoothScrollCoast = Int($0) }
-        )
+        slider($smoothScrollCoast, read: SmoothScrollSupport.sanitizedCoast)
     }
 
     private var linearScrollLinesBinding: Binding<Double> {
-        Binding(
-            get: { Double(ScrollWheelSupport.sanitizedLinesPerNotch(linearScrollLines)) },
-            set: { linearScrollLines = Int($0) }
-        )
+        slider($linearScrollLines, read: ScrollWheelSupport.sanitizedLinesPerNotch)
     }
 
     private var scrollSpeedMultiplierBinding: Binding<Double> {
-        Binding(
-            get: { Double(ScrollWheelSupport.sanitizedSpeedMultiplier(scrollSpeedMultiplier)) },
-            set: { scrollSpeedMultiplier = Int($0) }
-        )
+        slider($scrollSpeedMultiplier, read: ScrollWheelSupport.sanitizedSpeedMultiplier)
     }
 
     private var focusFollowsMouseDelayBinding: Binding<Double> {
-        Binding(
-            get: { Double(FocusFollowsMouseSupport.sanitizedDelay(focusFollowsMouseDelay)) },
-            set: {
-                focusFollowsMouseDelay = Int($0)
-                FocusFollowsMouseService.shared.preferencesDidChange()
-            }
-        )
+        slider($focusFollowsMouseDelay, read: FocusFollowsMouseSupport.sanitizedDelay) {
+            FocusFollowsMouseService.shared.preferencesDidChange()
+        }
     }
 
     private var mouseClickDebounceWindowBinding: Binding<Int> {

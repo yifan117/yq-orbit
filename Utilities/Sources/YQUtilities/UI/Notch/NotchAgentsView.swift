@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: model reset availability explicitly and scan usage windows in one pass.
 
 import SwiftUI
 
@@ -141,27 +142,30 @@ struct NotchAgentsView: View {
     }
 
     private func account(_ tile: NotchAgentTile, now: Date) -> NotchAgentAccount? {
-        if tile.provider == .claude, tile.accountID != nil {
-            let strings = FeatureStrings.codexAccounts(l10n.language)
-            return NotchAgentAccount(name: claudeAccountName, limits: usage.snapshot.limits[.claude],
-                plan: usage.snapshot.plans[.claude]?.name, checking: usage.claudeAccountChecking,
+        guard let id = tile.accountID else { return nil }
+        let strings = FeatureStrings.codexAccounts(l10n.language)
+        if tile.provider == .claude {
+            let snapshot = usage.snapshot
+            return NotchAgentAccount(name: claudeAccountName, limits: snapshot.limits[.claude],
+                plan: snapshot.plans[.claude]?.name, checking: usage.claudeAccountChecking,
                 failure: usage.claudeAccountFailure.map(text.claudeCode), refreshHint: strings.refreshHint,
                 checkLabel: strings.check, refresh: usage.checkClaudeAccount)
         }
-        guard let id = tile.accountID, let state = codexAccounts.first(where: { $0.id == id }) else { return nil }
-        let strings = FeatureStrings.codexAccounts(l10n.language)
-        let failure = state.failure.map { failure -> String in
-            switch failure {
-            case .missingCLI: return text.resetsNeedCodex
-            case .invalidProfile: return strings.folderProblem
-            case .needsSignIn: return strings.signIn
-            case .outdated: return strings.update
-            case .unavailable, .cancelled: return strings.failed
-            }
-        }
+
+        guard let state = codexAccounts.first(where: { $0.id == id }) else { return nil }
         return NotchAgentAccount(name: state.profile.name, limits: state.currentLimits(at: now), plan: state.plan,
-                                 checking: state.checking, failure: failure, refreshHint: strings.refreshHint,
-                                 checkLabel: strings.check) { accounts.refresh(id: id, force: true) }
+            checking: state.checking, failure: state.failure.map { codexFailure($0, strings: strings) },
+            refreshHint: strings.refreshHint, checkLabel: strings.check) { accounts.refresh(id: id, force: true) }
+    }
+
+    private func codexFailure(_ failure: CodexAccountUsageError, strings: CodexAccountStrings) -> String {
+        switch failure {
+        case .missingCLI: return text.resetsNeedCodex
+        case .invalidProfile: return strings.folderProblem
+        case .needsSignIn: return strings.signIn
+        case .outdated: return strings.update
+        case .unavailable, .cancelled: return strings.failed
+        }
     }
 
     private var claudeAccountName: String {
@@ -273,10 +277,17 @@ private struct NotchAgentLimitsCard: View {
 
     /// Two rows fit: the session and whichever longer window binds first.
     private var windows: [AgentLimitWindow] {
-        let all = (limits?.windows ?? []).map { AgentLimitSupport.current($0, at: now) }
-        let session = all.first { $0.kind == .session }
-        let longer = all.filter { $0.kind != .session }.max { $0.usedPercent < $1.usedPercent }
-        return [session, longer].compactMap { $0 }
+        var session: AgentLimitWindow?
+        var peak: AgentLimitWindow?
+        for window in limits?.windows ?? [] {
+            let reading = AgentLimitSupport.current(window, at: now)
+            if reading.kind == .session {
+                if session == nil { session = reading }
+            } else if peak.map({ $0.usedPercent < reading.usedPercent }) ?? true {
+                peak = reading
+            }
+        }
+        return [session, peak].compactMap { $0 }
     }
 
     var body: some View {
@@ -573,28 +584,42 @@ private struct NotchAgentSpendCard: View {
 
     @ViewBuilder private func split(_ usage: AgentPeriodUsage) -> some View {
         let byCost = usage.fullyPriced
-        let parts = providers.map { usage.byProvider[$0]?.weight(byCost: byCost) ?? 0 }
-        let total = parts.reduce(0, +)
-        let shown = parts.filter { $0 > 0 }.count
+        let weights = providers.map { usage.byProvider[$0]?.weight(byCost: byCost) ?? 0 }
+        let split = UsageSplit(weights: weights)
         GeometryReader { proxy in
-            let gap: CGFloat = 2
-            // Every agent keeps a visible sliver; the rest shares what is left.
-            let room = max(0, proxy.size.width - gap * CGFloat(max(0, shown - 1)) - 4 * CGFloat(shown))
-            HStack(spacing: gap) {
-                if total <= 0 {
+            HStack(spacing: UsageSplit.spacing) {
+                if split.total <= 0 {
                     Capsule().fill(.white.opacity(0.13))
                 } else {
-                    ForEach(providers.indices, id: \.self) { index in
-                        if parts[index] > 0 {
-                            Capsule(style: .continuous).fill(providers[index].tint.opacity(0.9))
-                                .frame(width: 4 + room * parts[index] / total)
-                        }
+                    ForEach(split.visible, id: \.self) { index in
+                        Capsule(style: .continuous).fill(providers[index].tint.opacity(0.9))
+                            .frame(width: split.width(at: index, in: proxy.size.width))
                     }
                 }
             }
         }
         .frame(height: 4)
         .accessibilityHidden(true)
+    }
+
+    private struct UsageSplit {
+        static let spacing: CGFloat = 2
+        static let minimum: CGFloat = 4
+        let weights: [Double]
+        let total: Double
+        let visible: [Int]
+
+        init(weights: [Double]) {
+            self.weights = weights
+            total = weights.reduce(0, +)
+            visible = weights.indices.filter { weights[$0] > 0 }
+        }
+
+        func width(at index: Int, in available: CGFloat) -> CGFloat {
+            let gaps = CGFloat(max(0, visible.count - 1)) * Self.spacing
+            let room = max(0, available - gaps - CGFloat(visible.count) * Self.minimum)
+            return Self.minimum + room * weights[index] / total
+        }
     }
 
     private func footer(_ usage: AgentPeriodUsage) -> String {
@@ -832,12 +857,11 @@ private struct NotchAgentActivityCard: View {
 
     /// Days in a row with any use, counting today only once it has some.
     private var streak: Int {
-        var count = 0
-        for day in snapshot.days.reversed() {
-            if hasActivity(day) { count += 1 }
-            else if count > 0 || day.id != snapshot.days.last?.id { break }
+        let days = snapshot.days
+        let recent = days.reversed().drop { day in
+            day.id == days.last?.id && !hasActivity(day)
         }
-        return count
+        return recent.prefix(while: hasActivity).count
     }
 
     var body: some View {
@@ -872,10 +896,8 @@ private struct NotchAgentActivityCard: View {
     /// The total for the whole map, its active days and its busiest day; a
     /// hovered day takes the place of the busiest one.
     private func figures(total: AgentTotals, byCost: Bool) -> some View {
-        let activeDays = snapshot.days.lazy.filter(hasActivity).count
-        let busiest = snapshot.days.lazy.filter { $0.total.requests > 0 }
-            .max { $0.total.weight(byCost: byCost) < $1.total.weight(byCost: byCost) }
-        let pointed = hovered.flatMap { date in snapshot.days.first { $0.start == date } }
+        let selection = hovered
+        let summary = activitySummary(byCost: byCost, selection: selection)
         let partial = byCost && total.hasPartialCost
         let amount = value(total, byCost: byCost, partial: partial)
         return VStack(alignment: .leading, spacing: 2) {
@@ -888,14 +910,38 @@ private struct NotchAgentActivityCard: View {
             Text(AgentFormat.span(days: snapshot.days.count, locale: locale))
                 .font(.system(size: 9.5)).foregroundStyle(.secondary).lineLimit(1)
             Spacer(minLength: 4)
-            figure(text.activeDays, "\(activeDays)")
-            if let day = pointed ?? busiest {
-                let dayPartial = byCost && day.total.hasPartialCost
+            figure(text.activeDays, String(summary.active))
+            if let day = summary.day {
+                let label = day.start == selection
+                    ? day.start.formatted(.dateTime.weekday(.wide).locale(locale)) : text.busiestDay
                 let date = day.start.formatted(.dateTime.day().month(.abbreviated).locale(locale))
-                figure(pointed == nil ? text.busiestDay : day.start.formatted(.dateTime.weekday(.wide).locale(locale)),
-                       date + " · " + value(day.total, byCost: byCost, partial: dayPartial), partial: dayPartial)
+                let incomplete = byCost && day.total.hasPartialCost
+                let amount = value(day.total, byCost: byCost, partial: incomplete)
+                figure(label, date + " · " + amount, partial: incomplete)
             }
         }
+    }
+
+    /// Cursor-only days count as active. Only measured requests compete for the peak.
+    private func activitySummary(byCost: Bool, selection: Date?) -> (active: Int, day: (start: Date, total: AgentTotals)?) {
+        var active = 0
+        var pointed: (start: Date, total: AgentTotals)?
+        var busiest: (start: Date, total: AgentTotals)?
+        for bucket in snapshot.days {
+            if hasActivity(bucket) { active += 1 }
+            // After finding the first hovered date, only the count remains.
+            guard pointed == nil else { continue }
+            let total = bucket.total
+            if bucket.start == selection {
+                pointed = (bucket.start, total)
+            } else if total.requests > 0 {
+                if let previous = busiest {
+                    guard previous.total.weight(byCost: byCost) < total.weight(byCost: byCost) else { continue }
+                }
+                busiest = (bucket.start, total)
+            }
+        }
+        return (active, pointed ?? busiest)
     }
 
     private func figure(_ label: String, _ value: String, partial: Bool = false) -> some View {
@@ -960,13 +1006,35 @@ private struct NotchAgentResetsCard: View {
         .onChange(of: resets.summary?.available) { _, _ in confirming = false }
     }
 
+    private enum ResetState {
+        case redeeming, confirmation, retry, empty, pending
+        case result(AgentCodexServer.Outcome?)
+        case failed(AgentCodexServer.Failure)
+        case available(Date?)
+    }
+
+    private var resetState: ResetState {
+        if resets.redeeming { return .redeeming }
+        let summary = resets.summary
+        let available = (summary?.available ?? 0) > 0
+        if confirming && available { return .confirmation }
+        if let finished {
+            if available && finished.outcome == nil { return .retry }
+            return .result(finished.outcome)
+        }
+        if let summary { return available ? .available(summary.nextExpiry) : .empty }
+        if let failure = resets.failure { return .failed(failure) }
+        return .pending
+    }
+
     @ViewBuilder private var content: some View {
-        if resets.redeeming {
+        switch resetState {
+        case .redeeming:
             HStack(spacing: 5) {
                 ProgressView().controlSize(.mini)
                 line(text.resetting)
             }
-        } else if confirming, let summary = resets.summary, summary.available > 0 {
+        case .confirmation:
             action(text.resetConfirm, emphasized: true) {
                 pill(FeatureStrings.clipboard(l10n.language).cancel, prominent: false) { confirming = false }
                 pill(text.confirmReset) {
@@ -974,31 +1042,27 @@ private struct NotchAgentResetsCard: View {
                     resets.redeem()
                 }
             }
-        } else if let finished {
-            if finished.outcome == nil, let summary = resets.summary, summary.available > 0 {
-                // Trying again repeats the same use, which never spends a second reset.
-                VStack(alignment: .leading, spacing: 0) {
-                    outcome(nil)
-                    Spacer(minLength: 4)
-                    useButton
-                }
-            } else {
-                outcome(finished.outcome)
+        case .retry:
+            VStack(alignment: .leading, spacing: 0) {
+                outcome(nil)
+                Spacer(minLength: 4)
+                useButton
             }
-        } else if resets.summary == nil, let failure = resets.failure {
+        case .result(let result):
+            outcome(result)
+        case .failed(let failure):
             action(message(failure)) {
                 pill(FeatureStrings.notchMusicExtras(l10n.language).retry, prominent: false) {
                     resets.refresh(searchingShell: failure == .missing)
                 }
             }
-        } else if let summary = resets.summary {
-            if summary.available > 0 {
-                // A reset a day from expiring is worth using soon.
-                let soon = summary.nextExpiry.map { $0.timeIntervalSince(now) < 86_400 } ?? false
-                action(summary.nextExpiry.map(expiry) ?? "", tint: soon ? .orange : nil) { useButton }
-            } else {
-                line(text.resetsNone)
-            }
+        case .available(let date):
+            let soon = date.map { $0.timeIntervalSince(now) < 86_400 } ?? false
+            action(date.map(expiry) ?? "", tint: soon ? .orange : nil) { useButton }
+        case .empty:
+            line(text.resetsNone)
+        case .pending:
+            EmptyView()
         }
     }
 

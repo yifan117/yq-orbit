@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Revise icon resolution and window state copies.
+// Modified by YQ Software Solutions, 20 December 2026. Share title comparison across window detail and accessibility labels.
 
 import AppKit
 import CoreGraphics
@@ -29,54 +31,48 @@ enum SwitcherAppIconCache {
     static func declaredDockIconURL(bundleURL: URL,
                                     resourceName: String?,
                                     darkMode: Bool) -> URL? {
-        guard let resourceName = resourceName?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !resourceName.isEmpty,
-              !resourceName.hasPrefix("/") else { return nil }
-        let replacements: [(String, String)] = darkMode
-            ? [("-light.", "-dark-color."), ("-light.", "-dark.")]
-            : [("-dark-color.", "-light."), ("-dark.", "-light.")]
-        let names = replacements.compactMap { source, destination in
-            resourceName.contains(source)
-                ? resourceName.replacingOccurrences(of: source, with: destination)
-                : nil
-        } + [resourceName]
-
+        guard let name = resourceName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty, !name.hasPrefix("/") else { return nil }
+        let root = bundleURL.resolvingSymlinksInPath().standardizedFileURL
         let resources = bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true)
             .resolvingSymlinksInPath().standardizedFileURL
-        let bundle = bundleURL.resolvingSymlinksInPath().standardizedFileURL
-        guard resources.path.hasPrefix(bundle.path + "/") else { return nil }
-        for name in names {
-            let candidate = resources.appendingPathComponent(name)
-                .resolvingSymlinksInPath().standardizedFileURL
-            guard candidate.path.hasPrefix(resources.path + "/") else { continue }
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
-               !isDirectory.boolValue {
-                return candidate
+        guard resources.path.hasPrefix(root.path + "/") else { return nil }
+
+        func resource(_ relative: String) -> URL? {
+            let file = resources.appendingPathComponent(relative).resolvingSymlinksInPath().standardizedFileURL
+            guard file.path.hasPrefix(resources.path + "/") else { return nil }
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: file.path, isDirectory: &directory),
+                  !directory.boolValue else { return nil }
+            return file
+        }
+
+        // Each appearance variant is derived from the declared name, never
+        // from a previous substitution. Retain the original as a fallback.
+        for suffix in ["-dark-color.", "-dark."] {
+            let from = darkMode ? "-light." : suffix
+            let to = darkMode ? suffix : "-light."
+            if name.contains(from), let url = resource(name.replacingOccurrences(of: from, with: to)) {
+                return url
             }
         }
-        return nil
+        return resource(name)
     }
 
     private static func stableBundleIcon(pid: pid_t, appearance: NSAppearance) -> NSImage? {
         guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
         let darkMode = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let declaredIcon = app.bundleURL.flatMap { bundleURL -> NSImage? in
-            guard let bundleIdentifier = app.bundleIdentifier,
-                  let resourceName = CFPreferencesCopyAppValue(
-                      "DockIconResourceName" as CFString,
-                      bundleIdentifier as CFString
-                  ) as? String,
-                  let resourceURL = declaredDockIconURL(bundleURL: bundleURL,
-                                                        resourceName: resourceName,
-                                                        darkMode: darkMode)
-            else { return nil }
-            return NSImage(contentsOf: resourceURL)
+        func bundleImage(_ url: URL) -> NSImage {
+            if let identifier = app.bundleIdentifier,
+               let preference = CFPreferencesCopyAppValue("DockIconResourceName" as CFString,
+                                                          identifier as CFString) as? String,
+               let file = declaredDockIconURL(bundleURL: url, resourceName: preference, darkMode: darkMode),
+               let image = NSImage(contentsOf: file) {
+                return image
+            }
+            return NSWorkspace.shared.icon(forFile: url.path)
         }
-        let source = declaredIcon
-            ?? app.bundleURL.map { NSWorkspace.shared.icon(forFile: $0.path) }
-            ?? app.icon
-        guard let source else { return nil }
+        guard let source = app.bundleURL.map(bundleImage) ?? app.icon else { return nil }
         return NSImage(size: source.size, flipped: false) { rect in
             appearance.performAsCurrentDrawingAppearance { source.draw(in: rect) }
             return true
@@ -133,27 +129,27 @@ struct SwitcherItem: Identifiable, Equatable {
     /// titled after its own app would only repeat the line above it, which is
     /// the same rule `displaySubtitle` already applies the other way round.
     func windowDetail(noOpenWindow: String) -> String? {
-        if isAppEntry { return noOpenWindow }
-        return displaySubtitle == nil ? nil : displayTitle
+        guard !isAppEntry else { return noOpenWindow }
+        return distinctLabels?.title
     }
 
     /// Secondary label used when the window title does not already identify the
     /// app. This keeps crowded switcher grids readable without repeating text.
     var displaySubtitle: String? {
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanAppName = appName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanAppName.isEmpty,
-              !cleanTitle.isEmpty,
-              cleanTitle.caseInsensitiveCompare(cleanAppName) != .orderedSame
-        else { return nil }
-        return cleanAppName
+        distinctLabels?.app
+    }
+
+    // Compare cleaned names, but keep the window's original text for presentation.
+    private var distinctLabels: (title: String, app: String)? {
+        let app = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let window = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !window.isEmpty && !app.isEmpty else { return nil }
+        return window.caseInsensitiveCompare(app) == .orderedSame ? nil : (title, app)
     }
 
     var accessibilityTitle: String {
-        if let displaySubtitle {
-            return "\(displayTitle), \(displaySubtitle)"
-        }
-        return displayTitle
+        guard let labels = distinctLabels else { return displayTitle }
+        return "\(labels.title), \(labels.app)"
     }
 
     /// Whether this entry stands for the app itself because it has no window
@@ -176,10 +172,9 @@ struct SwitcherItem: Identifiable, Equatable {
     func spokenLabel(noOpenWindow: String,
                      hiddenApp: String,
                      otherDesktop: String) -> String {
-        var label = isAppEntry ? "\(appName), \(noOpenWindow)" : accessibilityTitle
-        if isAppHidden { label += ", \(hiddenApp)" }
-        if isOnHiddenSpace { label += ", \(otherDesktop)" }
-        return label
+        let subject = isAppEntry ? [appName, noOpenWindow] : [accessibilityTitle]
+        let states = [isAppHidden ? hiddenApp : nil, isOnHiddenSpace ? otherDesktop : nil]
+        return (subject + states.compactMap { $0 }).joined(separator: ", ")
     }
 
     /// Prefer an explicitly declared alternate icon, otherwise use the system
@@ -189,32 +184,17 @@ struct SwitcherItem: Identifiable, Equatable {
     }
 
     func withMinimized(_ minimized: Bool) -> SwitcherItem {
-        SwitcherItem(id: id,
-                     title: title,
-                     appName: appName,
-                     pid: pid,
-                     windowOwnerPID: windowOwnerPID,
-                     windowID: windowID,
-                     isOnScreen: minimized ? false : true,
-                     isAppHidden: isAppHidden,
-                     isMinimized: minimized,
-                     isFullscreen: isFullscreen,
-                     isOnHiddenSpace: isOnHiddenSpace,
-                     frame: frame)
+        updating(onScreen: !minimized, minimized: minimized, hiddenSpace: isOnHiddenSpace)
     }
 
     func withHiddenSpaceState(_ hidden: Bool) -> SwitcherItem {
-        SwitcherItem(id: id,
-                     title: title,
-                     appName: appName,
-                     pid: pid,
-                     windowOwnerPID: windowOwnerPID,
-                     windowID: windowID,
-                     isOnScreen: isOnScreen,
-                     isAppHidden: isAppHidden,
-                     isMinimized: isMinimized,
-                     isFullscreen: isFullscreen,
-                     isOnHiddenSpace: hidden,
+        updating(onScreen: isOnScreen, minimized: isMinimized, hiddenSpace: hidden)
+    }
+
+    private func updating(onScreen: Bool, minimized: Bool, hiddenSpace: Bool) -> SwitcherItem {
+        SwitcherItem(id: id, title: title, appName: appName, pid: pid, windowOwnerPID: windowOwnerPID,
+                     windowID: windowID, isOnScreen: onScreen, isAppHidden: isAppHidden,
+                     isMinimized: minimized, isFullscreen: isFullscreen, isOnHiddenSpace: hiddenSpace,
                      frame: frame)
     }
 

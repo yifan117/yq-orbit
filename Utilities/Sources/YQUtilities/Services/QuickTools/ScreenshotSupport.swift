@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Reworked scroll alignment, text recognition seams and file handling.
 
 import Accelerate
 import Carbon.HIToolbox
@@ -482,233 +483,284 @@ enum ScreenshotSupport {
         case unmatched
     }
 
-    static func scrollingSamplesAreStable(_ previous: ScrollingSample,
-                                          _ current: ScrollingSample,
-                                          contentColumns: Range<Int>? = nil) -> Bool {
-        guard previous.isValid, current.isValid,
-              previous.width == current.width,
-              previous.height == current.height else { return false }
-        let columns = contentColumns ?? 0..<previous.width
-        guard columns.lowerBound >= 0, columns.upperBound <= previous.width,
-              !columns.isEmpty else { return false }
-        // Empty space must not dilute movement in a narrow column of text.
-        return scrollingColumnTiles(in: columns, sampleWidth: previous.width).allSatisfy {
-            scrollingDifference(previous, current, columns: $0) <= 1.5
+    /// Column totals let the stability check, tile search and wide-image
+    /// projection all use the same pass over the two frames.
+    private struct ScrollProfile {
+        let tiles: [Range<Int>]
+        let active: [Range<Int>]
+        let totals: [Int]
+
+        init?(_ a: ScrollingSample, _ b: ScrollingSample, _ restriction: Range<Int>?) {
+            guard a.isValid, b.isValid, a.width == b.width, a.height == b.height else { return nil }
+            let span = restriction ?? 0..<a.width
+            guard !span.isEmpty, span.lowerBound >= 0, span.upperBound <= a.width else { return nil }
+            let step = max(2, a.width / 8)
+            let groups = stride(from: span.lowerBound, to: span.upperBound, by: step).compactMap {
+                start -> Range<Int>? in
+                let end = min(start + step, span.upperBound)
+                return end == start + 1 && start != span.lowerBound ? nil : start..<end
+            }
+            let inset = a.height / 24
+            let rows = inset..<(a.height - inset)
+            var sums = Array(repeating: 0, count: a.width)
+            for y in rows {
+                let base = y * a.width
+                for x in span {
+                    sums[x] += abs(Int(a.pixels[base + x]) - Int(b.pixels[base + x]))
+                }
+            }
+            totals = sums
+            tiles = groups
+            active = groups.filter { group in
+                sums[group].reduce(0, +) * 2 > 3 * group.count * rows.count
+            }
+        }
+
+        /// Retain the most informative columns in each tile, in spatial order.
+        func projection(_ span: Range<Int>) -> [(x: Int, source: Range<Int>)] {
+            if span.count <= 32 { return span.map { ($0, $0..<($0 + 1)) } }
+            let budget = max(1, 32 / tiles.count)
+            var output: [(Int, Range<Int>)] = []
+            for tile in tiles {
+                let ranked = tile.sorted { totals[$0] > totals[$1] }
+                for x in ranked.prefix(budget).sorted() { output.append((x, tile)) }
+            }
+            return output
         }
     }
 
-    /// Finds how many rows two successive views share. The calculation is
-    /// deliberately pure: captures only provide small grayscale samples and
-    /// the exact same matching policy is exercised by the test harness.
+    static func scrollingSamplesAreStable(_ previous: ScrollingSample,
+                                          _ current: ScrollingSample,
+                                          contentColumns: Range<Int>? = nil) -> Bool {
+        ScrollProfile(previous, current, contentColumns)?.active.isEmpty == true
+    }
+
     static func scrollingTransition(previous: ScrollingSample,
                                     current: ScrollingSample,
                                     contentColumns: Range<Int>? = nil) -> ScrollingTransition {
-        guard previous.isValid, current.isValid,
-              previous.width == current.width,
-              previous.height == current.height,
-              previous.height >= 24
-        else { return .unmatched }
-
-        let columns = contentColumns ?? 0..<previous.width
-        guard columns.lowerBound >= 0,
-              columns.upperBound <= previous.width,
-              !columns.isEmpty
-        else { return .unmatched }
-
-        if scrollingSamplesAreStable(previous,
-                                     current,
-                                     contentColumns: columns) {
-            return .end
+        guard previous.height >= 24,
+              let profile = ScrollProfile(previous, current, contentColumns) else { return .unmatched }
+        if profile.active.isEmpty { return .end }
+        if previous.width > 32 {
+            let columns = profile.projection(contentColumns ?? 0..<previous.width)
+            func project(_ image: ScrollingSample) -> ScrollingSample {
+                var buffer = [UInt8](repeating: 0, count: columns.count * image.height)
+                for (index, column) in columns.enumerated() {
+                    var source = column.x
+                    for target in stride(from: index, to: buffer.count, by: columns.count) {
+                        buffer[target] = image.pixels[source]
+                        source += image.width
+                    }
+                }
+                return .init(width: columns.count, height: image.height, pixels: buffer)
+            }
+            let result = scrollingTransition(previous: project(previous), current: project(current))
+            guard case let .advanced(rows, direction, span) = result else { return result }
+            let start = columns[span.lowerBound].source.lowerBound
+            let end = columns[span.upperBound - 1].source.upperBound
+            return .advanced(overlap: rows, direction: direction, contentColumns: start..<end)
         }
 
         let height = previous.height
-        // The final scroll at the bottom of a page is often only a few rows.
-        // Treating every advance below 18% as a mismatch discarded an otherwise
-        // valid capture on short pages just before it could detect the end.
-        let minimumAdvance = max(2, Int((Double(height) * 0.01).rounded()))
-        let maximumAdvance = min(height - 8, Int((Double(height) * 0.88).rounded()))
-        guard minimumAdvance <= maximumAdvance else { return .unmatched }
-
-        struct Match {
-            let advance: Int
-            let reversed: Bool
-            let contentColumns: Range<Int>
-            let supportingTiles: Int
-            let longestRun: Int
-            let matchingRows: Int
-            let difference: Double
-        }
-
-        let tiles = scrollingColumnTiles(in: columns, sampleWidth: previous.width)
-        if previous.width > 32 {
-            // Keep native detail where pixels actually change, instead of
-            // shrinking a wide Terminal until different digits look alike.
-            // Limit the expensive offset search to 32 representative columns.
-            let selected: [(column: Int, bounds: Range<Int>)]
-            if columns.count <= 32 {
-                selected = columns.map { ($0, $0..<($0 + 1)) }
-            } else {
-                let perTile = max(1, 32 / tiles.count)
-                selected = tiles.flatMap { tile in
-                    tile.map { column in
-                        (column: column, difference: scrollingDifference(
-                            previous, current, columns: column..<(column + 1)))
-                    }.sorted {
-                        if $0.difference != $1.difference { return $0.difference > $1.difference }
-                        return $0.column < $1.column
-                    }.prefix(perTile).map(\.column).sorted().map { ($0, tile) }
-                }
-            }
-            func compact(_ sample: ScrollingSample) -> ScrollingSample {
-                var pixels = [UInt8]()
-                pixels.reserveCapacity(selected.count * sample.height)
-                for row in 0..<sample.height {
-                    let start = row * sample.width
-                    for selection in selected { pixels.append(sample.pixels[start + selection.column]) }
-                }
-                return .init(width: selected.count, height: sample.height, pixels: pixels)
-            }
-            let transition = scrollingTransition(previous: compact(previous), current: compact(current))
-            if case .advanced(let overlap, let direction, let matched) = transition {
-                let lower = selected[matched.lowerBound].bounds.lowerBound
-                let upper = selected[matched.upperBound - 1].bounds.upperBound
-                return .advanced(overlap: overlap, direction: direction,
-                                 contentColumns: lower..<upper)
-            }
-            return transition
-        }
-        let movingTiles = tiles.filter {
-            scrollingDifference(previous, current, columns: $0) > 1.5
-        }
-        guard !movingTiles.isEmpty else { return .unmatched }
-
-        // Compute pixel differences in Accelerate, once per offset. The old
-        // nested Swift pixel loops repeated the work for each tile and candidate
-        // and took seconds per Retina frame in unoptimized Developer builds.
-        let previousPixels = previous.pixels.map(Float.init)
-        let currentPixels = current.pixels.map(Float.init)
-        var differences = [Float](repeating: 0, count: previous.pixels.count)
-        var matches: [Match] = []
-        for advance in minimumAdvance...maximumAdvance {
+        let minimum = max(2, Int((0.01 * Double(height)).rounded()))
+        let maximum = min(height - 8, Int((0.88 * Double(height)).rounded()))
+        let run = min(28, max(8, height / 12))
+        let a = previous.pixels.map(Float.init)
+        let b = current.pixels.map(Float.init)
+        var search = OffsetSearch(width: previous.width, required: run, tiles: profile.active)
+        var candidates = [ScrollOffset]()
+        for shift in minimum...maximum {
             if Task.isCancelled { return .unmatched }
-            for reversed in [false, true] {
-                let count = (height - advance) * previous.width
-                previousPixels.withUnsafeBufferPointer { lhs in
-                    currentPixels.withUnsafeBufferPointer { rhs in
-                        vDSP_vsub(rhs.baseAddress! + (reversed ? advance * previous.width : 0), 1,
-                                  lhs.baseAddress! + (reversed ? 0 : advance * previous.width), 1,
-                                  &differences, 1, vDSP_Length(count))
-                    }
+            let overlap = height - shift
+            if let evidence = search.evaluate(earlier: a, later: b, overlap: overlap) {
+                candidates.append(ScrollOffset(rows: shift, direction: .forward, band: evidence))
+            }
+            if let evidence = search.evaluate(earlier: b, later: a, overlap: overlap) {
+                candidates.append(ScrollOffset(rows: shift, direction: .backward, band: evidence))
+            }
+        }
+        guard let winner = candidates.min(by: { $0.precedes($1) }),
+              !candidates.contains(where: { winner.conflicts(with: $0, required: run) })
+        else { return .unmatched }
+        let forward = winner.direction == .forward
+        return scrollingMotion(previous: forward ? previous : current,
+                               current: forward ? current : previous, advance: winner.rows,
+                               columns: winner.band.columns, direction: winner.direction)
+    }
+
+    private struct ScrollOffset {
+        let rows: Int
+        let direction: ScrollingDirection
+        let band: BandEvidence
+
+        func precedes(_ other: Self) -> Bool {
+            // Prefer breadth and precision before rewarding longer overlaps.
+            (-band.columns.count, -band.votes, band.error, -band.streak, -band.hits)
+                < (-other.band.columns.count, -other.band.votes, other.band.error,
+                   -other.band.streak, -other.band.hits)
+        }
+
+        func conflicts(with other: Self, required: Int) -> Bool {
+            if direction == other.direction && abs(rows - other.rows) <= 2 { return false }
+            let alternative = other.band
+            return alternative.error <= band.error + min(band.error, 0.75)
+                && alternative.hits >= max(required, band.hits / 2)
+                && alternative.streak >= max(required, band.streak / 2)
+                && alternative.votes + 1 >= band.votes
+                && alternative.columns.count + 1 >= band.columns.count
+        }
+    }
+
+    private struct BandEvidence {
+        let columns: Range<Int>
+        let votes: Int
+        let hits: Int
+        let streak: Int
+        let error: Double
+    }
+
+    private struct OffsetSearch {
+        let width: Int
+        let required: Int
+        let tiles: [Range<Int>]
+        private let weights: [Float]
+        private var errors = [Float]()
+        private var sums = [Float]()
+        private var signs = [Float]()
+
+        init(width: Int, required: Int, tiles: [Range<Int>]) {
+            self.width = width
+            self.required = required
+            self.tiles = tiles
+            weights = Array(repeating: 1, count: width)
+        }
+
+        mutating func evaluate(earlier: [Float], later: [Float], overlap: Int) -> BandEvidence? {
+            // Only subtract pixels inside the inset shared region. Both
+            // directions reuse the scratch space allocated for the largest overlap.
+            let inset = max(2, overlap / 10)
+            let rows = overlap - 2 * inset
+            guard rows >= required else { return nil }
+            let count = rows * width
+            if errors.count < count {
+                errors = Array(repeating: 0, count: count)
+                sums = Array(repeating: 0, count: rows)
+                signs = sums
+            }
+            let head = inset * width
+            let tail = earlier.count - head - count
+            earlier.withUnsafeBufferPointer { a in
+                later.withUnsafeBufferPointer { b in
+                    vDSP_vsub(b.baseAddress! + head, 1, a.baseAddress! + tail, 1,
+                              &errors, 1, vDSP_Length(count))
                 }
-                vDSP_vabs(differences, 1, &differences, 1, vDSP_Length(count))
-                guard let match = scrollingCandidate(previous: previous,
-                                                     advance: advance,
-                                                     tiles: movingTiles,
-                                                     differences: differences) else { continue }
-                matches.append(Match(advance: advance,
-                                     reversed: reversed,
-                                     contentColumns: match.contentColumns,
-                                     supportingTiles: match.supportingTiles,
-                                     longestRun: match.longestRun,
-                                     matchingRows: match.matchingRows,
-                                     difference: match.difference))
             }
-        }
-        guard !matches.isEmpty else { return .unmatched }
-        matches.sort {
-            if $0.contentColumns.count != $1.contentColumns.count {
-                return $0.contentColumns.count > $1.contentColumns.count
+            vDSP_vabs(errors, 1, &errors, 1, vDSP_Length(count))
+
+            // Each band can bridge one miss across all of its supporting
+            // tiles. A second miss closes it, even if the misses are separated.
+            var best: BandEvidence?
+            var first: Int?
+            var last = 0
+            var votes = 0
+            for index in 0...tiles.count {
+                if index < tiles.count, score(tiles[index], rows: rows, votes: 1) != nil {
+                    if first == nil { first = index }
+                    last = index
+                    votes += 1
+                    continue
+                }
+                guard let start = first else { continue }
+                if index < tiles.count && index - start == votes { continue }
+                first = nil
+                let support = votes
+                votes = 0
+                guard support >= (tiles.count >= 3 ? 2 : 1),
+                      let band = score(tiles[start].lowerBound..<tiles[last].upperBound,
+                                       rows: rows, votes: support) else { continue }
+                if let prior = best,
+                   (prior.columns.count, prior.hits, -prior.error) >= (band.columns.count, band.hits, -band.error) {
+                    continue
+                }
+                best = band
             }
-            if $0.supportingTiles != $1.supportingTiles {
-                return $0.supportingTiles > $1.supportingTiles
-            }
-            // Similar digits can pass the row tolerance at a wrong offset.
-            // Prefer the closer pixel match before rewarding a longer overlap,
-            // which otherwise biases sparse text toward a shorter scroll.
-            if $0.difference != $1.difference { return $0.difference < $1.difference }
-            if $0.longestRun != $1.longestRun { return $0.longestRun > $1.longestRun }
-            return $0.matchingRows > $1.matchingRows
+            return best
         }
 
-        let best = matches[0]
-        let requiredRun = max(8, min(28, height / 12))
-        guard best.longestRun >= requiredRun else {
-            return .unmatched
+        mutating func score(_ columns: Range<Int>, rows: Int, votes: Int) -> BandEvidence? {
+            errors.withUnsafeBufferPointer { buffer in
+                vDSP_desamp(buffer.baseAddress! + columns.lowerBound, vDSP_Stride(width),
+                            weights, &sums, vDSP_Length(rows), vDSP_Length(columns.count))
+            }
+            let limit = Float(8 * columns.count)
+            // Errors are integer byte differences. Assign +1 to misses and
+            // -1 to hits, then reject weak offsets before scanning for runs.
+            var threshold = limit + 1, unit: Float = 1, balance: Float = 0
+            vDSP_vlim(sums, 1, &threshold, &unit, &signs, 1, vDSP_Length(rows))
+            vDSP_sve(signs, 1, &balance, vDSP_Length(rows))
+            let hits = (rows - Int(balance)) / 2
+            guard hits >= max(required, rows / 3) else { return nil }
+            var cost: Float = 0
+            var start = 0, longest = 0
+            sums.withUnsafeBufferPointer { values in
+                var i = 0
+                while i < rows {
+                    if values[i] > limit {
+                        cost += limit
+                        if i - start > longest { longest = i - start }
+                        start = i + 1
+                    } else {
+                        cost += values[i]
+                    }
+                    i += 1
+                }
+            }
+            longest = max(longest, rows - start)
+            guard longest >= required else { return nil }
+            return BandEvidence(columns: columns, votes: votes, hits: hits, streak: longest,
+                                error: Double(cost) / Double(columns.count * rows))
         }
-
-        // Repeated content can match equally well over different lengths.
-        // Require comparable support so a short blank band does not veto a
-        // longer match, but reject any equally precise, substantial rival.
-        // Scale the error margin down for precise matches: an approximate
-        // low-contrast pattern must not veto an exact overlap.
-        let ambiguityTolerance = min(0.75, best.difference)
-        if matches.dropFirst().contains(where: { rival in
-            (rival.reversed != best.reversed || abs(rival.advance - best.advance) > 2)
-                && rival.contentColumns.count >= best.contentColumns.count - 1
-                && rival.supportingTiles >= best.supportingTiles - 1
-                && rival.longestRun >= max(requiredRun, best.longestRun / 2)
-                && rival.matchingRows >= max(requiredRun, best.matchingRows / 2)
-                && rival.difference <= best.difference + ambiguityTolerance
-        }) {
-            return .unmatched
-        }
-        return scrollingMotion(previous: best.reversed ? current : previous,
-                               current: best.reversed ? previous : current,
-                               advance: best.advance, columns: best.contentColumns,
-                               direction: best.reversed ? .backward : .forward)
     }
 
     private static func scrollingMotion(previous: ScrollingSample, current: ScrollingSample,
                                         advance: Int, columns: Range<Int>,
                                         direction: ScrollingDirection) -> ScrollingTransition {
         let overlap = previous.height - advance
-        var firstChange = current.height, lastChange = -1
-        var firstMoving = current.height, lastMoving = -1, moving = 0
-        var stationaryRows = [Int]()
-        var unexplainedChange = false
-        for row in 0..<current.height {
-            var aligned = 0, shifted = 0
-            for column in columns {
-                let index = row * current.width + column
-                let pixel = Int(current.pixels[index])
-                aligned += abs(Int(previous.pixels[index]) - pixel)
-                if row < overlap {
-                    shifted += abs(Int(previous.pixels[index + advance * previous.width]) - pixel)
+        var changed = IndexSet(), fixed = IndexSet(), moving = IndexSet()
+        var unexplained = false
+        for y in 0..<current.height {
+            let start = y * current.width
+            func error(offset: Int) -> Double {
+                var sum = 0
+                let source = start + offset * previous.width
+                for x in columns {
+                    sum += abs(Int(previous.pixels[source + x]) - Int(current.pixels[start + x]))
                 }
+                return Double(sum) / Double(columns.count)
             }
-            let alignedError = Double(aligned) / Double(columns.count)
-            if alignedError > 1.5 {
-                firstChange = min(firstChange, row)
-                lastChange = row
-            }
-            guard row < overlap else { continue }
-            let shiftedError = Double(shifted) / Double(columns.count)
-            if shiftedError <= 8 && alignedError > shiftedError + 1.5 {
-                firstMoving = min(firstMoving, row)
-                lastMoving = row
-                moving += 1
-            } else if alignedError <= 1.5 && shiftedError > alignedError + 1.5 {
-                stationaryRows.append(row)
-            } else if alignedError > 1.5 && shiftedError > 8 {
-                unexplainedChange = true
+            let baseline = error(offset: 0)
+            if baseline > 1.5 { changed.insert(y) }
+            guard y < overlap else { continue }
+            let aligned = error(offset: advance)
+            if baseline <= 1.5 {
+                if aligned > baseline + 1.5 { fixed.insert(y) }
+            } else if aligned > 8 {
+                unexplained = true
+            } else if baseline > aligned + 1.5 {
+                moving.insert(y)
             }
         }
-        guard moving > 0 else { return .unmatched }
-        if lastChange - firstChange + 1 < current.height / 2 {
-            // A moving banner between stationary document features is not a
-            // wheel advance. On a blank background we cannot identify the
-            // document, but a clipped animation cannot explain every changed
-            // row at the proposed offset. A sparse line sliding intact can.
-            if stationaryRows.count > moving,
-               stationaryRows.contains(firstChange - 1),
-               stationaryRows.contains(lastChange + 1) { return .end }
-            if unexplainedChange || lastChange >= overlap { return .unmatched }
+        guard let first = moving.first, let last = moving.last,
+              let top = changed.first, let bottom = changed.last else { return .unmatched }
+        if bottom - top + 1 < current.height / 2 {
+            // A short animated region with stationary neighbours is not a scroll.
+            if fixed.count > moving.count && top > 0 && fixed.contains(top - 1) && fixed.contains(bottom + 1) {
+                return .end
+            }
+            if unexplained || bottom >= overlap { return .unmatched }
         }
-        // Fixed headers and footers are outside the moving content. Their
-        // texture must never outvote a few widely spaced lines of real text.
-        let movingRegion = firstMoving...lastMoving
-        guard stationaryRows.lazy.filter({ movingRegion.contains($0) }).count <= moving
-        else { return .unmatched }
+        // Ignore stationary header and footer texture outside the moving rows.
+        guard fixed.count(in: first..<(last + 1)) <= moving.count else { return .unmatched }
         return .advanced(overlap: overlap, direction: direction, contentColumns: columns)
     }
 
@@ -728,22 +780,20 @@ enum ScreenshotSupport {
               !contentColumns.isEmpty
         else { return 0 }
 
-        var rows = 0
-        for row in stride(from: previous.height - 1, through: 0, by: -1) {
-            let start = row * previous.width
-            var difference = 0
-            for column in contentColumns {
-                difference += abs(Int(previous.pixels[start + column])
-                    - Int(current.pixels[start + column]))
+        let required = max(4, min(12, previous.height / 100))
+        guard required < overlap else { return 0 }
+        let limit = contentColumns.count * 2
+        // Once the suffix reaches the overlap it cannot be a valid footer.
+        for depth in 0..<overlap {
+            let base = (previous.height - depth - 1) * previous.width
+            var remaining = limit
+            for x in contentColumns {
+                let i = base + x
+                remaining -= abs(Int(previous.pixels[i]) - Int(current.pixels[i]))
+                if remaining < 0 { return depth >= required ? depth : 0 }
             }
-            let average = Double(difference) / Double(contentColumns.count)
-            guard average <= 2 else { break }
-            rows += 1
         }
-
-        let minimumRows = max(4, min(12, previous.height / 100))
-        guard rows >= minimumRows, rows < overlap else { return 0 }
-        return rows
+        return 0
     }
 
     /// Rows newly revealed by a forward scroll. A fixed footer shifts this
@@ -756,168 +806,6 @@ enum ScreenshotSupport {
               fixedBottomRows >= 0, fixedBottomRows < overlap
         else { return nil }
         return (overlap - fixedBottomRows)..<(imageHeight - fixedBottomRows)
-    }
-
-    private static func scrollingDifference(_ lhs: ScrollingSample,
-                                            _ rhs: ScrollingSample,
-                                            columns: Range<Int>) -> Double {
-        guard columns.lowerBound >= 0,
-              columns.upperBound <= lhs.width,
-              !columns.isEmpty else { return .infinity }
-        let topInset = max(0, lhs.height / 24)
-        var difference = 0
-        var count = 0
-        for row in topInset..<(lhs.height - topInset) {
-            let start = row * lhs.width
-            for column in columns {
-                difference += abs(Int(lhs.pixels[start + column])
-                    - Int(rhs.pixels[start + column]))
-                count += 1
-            }
-        }
-        return count > 0 ? Double(difference) / Double(count) : .infinity
-    }
-
-    private struct ScrollingCandidate {
-        let contentColumns: Range<Int>
-        let supportingTiles: Int
-        let longestRun: Int
-        let matchingRows: Int
-        let difference: Double
-    }
-
-    private static func scrollingColumnTiles(in columns: Range<Int>,
-                                             sampleWidth: Int) -> [Range<Int>] {
-        let tileWidth = max(2, sampleWidth / 8)
-        var tiles: [Range<Int>] = []
-        var lower = columns.lowerBound
-        while lower < columns.upperBound {
-            let upper = min(columns.upperBound, lower + tileWidth)
-            if upper - lower >= 2 || tiles.isEmpty {
-                tiles.append(lower..<upper)
-            }
-            lower = upper
-        }
-        return tiles
-    }
-
-    private static func scrollingCandidate(previous: ScrollingSample,
-                                           advance: Int,
-                                           tiles: [Range<Int>],
-                                           differences: [Float]) -> ScrollingCandidate? {
-        let requiredRun = max(8, min(28, previous.height / 12))
-        let matches = tiles.map { tile -> (Range<Int>, ScrollingRowMatch?) in
-            guard let match = scrollingMatch(previous: previous,
-                                              advance: advance,
-                                              columns: tile,
-                                              differences: differences),
-                  match.longestRun >= requiredRun,
-                  match.matchingRows >= max(requiredRun, match.comparedRows / 3)
-            else { return (tile, nil) }
-            return (tile, match)
-        }
-
-        let minimumTiles = matches.count >= 3 ? 2 : 1
-        var runs: [[(Range<Int>, ScrollingRowMatch)]] = []
-        var run: [(Range<Int>, ScrollingRowMatch)] = []
-        var skippedOneTile = false
-        for (tile, match) in matches {
-            if let match {
-                run.append((tile, match))
-            } else if !run.isEmpty, !skippedOneTile {
-                skippedOneTile = true
-            } else {
-                if !run.isEmpty { runs.append(run) }
-                run = []
-                skippedOneTile = false
-            }
-        }
-        if !run.isEmpty { runs.append(run) }
-
-        return runs.compactMap { supported -> ScrollingCandidate? in
-            guard supported.count >= minimumTiles,
-                  let first = supported.first,
-                  let last = supported.last else { return nil }
-            let contentColumns = first.0.lowerBound..<last.0.upperBound
-            guard let combined = scrollingMatch(previous: previous,
-                                                 advance: advance,
-                                                 columns: contentColumns,
-                                                 differences: differences),
-                  combined.longestRun >= requiredRun,
-                  combined.matchingRows >= max(requiredRun, combined.comparedRows / 3)
-            else { return nil }
-            return ScrollingCandidate(contentColumns: contentColumns,
-                                      supportingTiles: supported.count,
-                                      longestRun: combined.longestRun,
-                                      matchingRows: combined.matchingRows,
-                                      difference: combined.difference)
-        }.max {
-            if $0.contentColumns.count != $1.contentColumns.count {
-                return $0.contentColumns.count < $1.contentColumns.count
-            }
-            if $0.matchingRows != $1.matchingRows {
-                return $0.matchingRows < $1.matchingRows
-            }
-            return $0.difference > $1.difference
-        }
-    }
-
-    private struct ScrollingRowMatch {
-        let longestRun: Int
-        let matchingRows: Int
-        let comparedRows: Int
-        let difference: Double
-    }
-
-    private static func scrollingMatch(previous: ScrollingSample,
-                                       advance: Int,
-                                       columns: Range<Int>,
-                                       differences: [Float]) -> ScrollingRowMatch? {
-        let width = previous.width
-        // Trim the shared rows, not the whole viewport. A viewport-sized inset
-        // can erase a valid smaller overlap and strand a long capture on its
-        // last accepted frame, or favor a blank band at the wrong offset.
-        let edgeInset = max(2, (previous.height - advance) / 10)
-        let lastRow = previous.height - advance - edgeInset
-        guard lastRow > edgeInset,
-              columns.lowerBound >= 0,
-              columns.upperBound <= width,
-              !columns.isEmpty else { return nil }
-
-        let rowCount = lastRow - edgeInset
-        var rowDifferences = [Float](repeating: 0, count: rowCount)
-        let weights = [Float](repeating: 1, count: columns.count)
-        differences.withUnsafeBufferPointer { buffer in
-            vDSP_desamp(buffer.baseAddress! + edgeInset * width + columns.lowerBound,
-                        vDSP_Stride(width), weights, &rowDifferences,
-                        vDSP_Length(rowCount), vDSP_Length(columns.count))
-        }
-        var longestRun = 0
-        var run = 0
-        var matchingRows = 0
-        var totalDifference: Float = 0
-        let threshold = Float(columns.count * 8)
-        rowDifferences.withUnsafeBufferPointer { rows in
-            var row = 0
-            while row < rowCount {
-                if rows[row] <= threshold {
-                    totalDifference += rows[row]
-                    run += 1
-                    matchingRows += 1
-                    if run > longestRun { longestRun = run }
-                } else {
-                    // Bound the influence of a changing block without treating
-                    // its rows as matches or discarding their error entirely.
-                    totalDifference += threshold
-                    run = 0
-                }
-                row += 1
-            }
-        }
-        return ScrollingRowMatch(longestRun: longestRun,
-                                 matchingRows: matchingRows,
-                                 comparedRows: rowCount,
-                                 difference: Double(totalDifference) / Double(rowCount * columns.count))
     }
 
     static func scrollingPixelRange(sampleColumns: Range<Int>,
@@ -1121,22 +1009,22 @@ enum ScreenshotSupport {
         screens: [(frame: CGRect, visibleFrame: CGRect)],
         fallback: CGRect
     ) -> CGRect {
-        var selected: (frame: CGRect, visibleFrame: CGRect)?
-        var selectedArea: CGFloat = 0
+        var underPointer: CGRect?
+        var best: (area: CGFloat, containsPointer: Bool, visible: CGRect)?
         for screen in screens {
-            let overlap = anchor.intersection(screen.frame)
-            let area = overlap.isNull ? 0 : max(0, overlap.width) * max(0, overlap.height)
-            let winsTie = area == selectedArea
-                && area > 0
-                && NSMouseInRect(pointer, screen.frame, false)
-                && !(selected.map { NSMouseInRect(pointer, $0.frame, false) } ?? false)
-            if area > selectedArea || winsTie {
-                selected = screen
-                selectedArea = area
+            let hit = NSMouseInRect(pointer, screen.frame, false)
+            if hit && underPointer == nil { underPointer = screen.visibleFrame }
+            let common = anchor.intersection(screen.frame)
+            guard !common.isEmpty else { continue }
+            let area = common.width * common.height
+            guard area > 0 else { continue }
+            if let prior = best {
+                if prior.area > area { continue }
+                if prior.area == area && (prior.containsPointer || !hit) { continue }
             }
+            best = (area, hit, screen.visibleFrame)
         }
-        if let selected { return selected.visibleFrame }
-        return screens.first { NSMouseInRect(pointer, $0.frame, false) }?.visibleFrame ?? fallback
+        return best?.visible ?? underPointer ?? fallback
     }
 
     /// Places the capture preview beside the selection in automatic mode, or
@@ -1146,54 +1034,30 @@ enum ScreenshotSupport {
                                   pointer: CGPoint,
                                   visibleFrame: CGRect,
                                   position: QuickPreviewPosition = .automatic) -> CGRect {
-        let inset: CGFloat = position == .automatic ? 10 : 16
-        let usable = visibleFrame.insetBy(dx: inset, dy: inset)
-
-        if position != .automatic {
-            let x: CGFloat
-            let y: CGFloat
-            switch position {
-            case .automatic, .bottomRight:
-                x = max(usable.minX, usable.maxX - size.width)
-                y = usable.minY
-            case .topLeft:
-                x = usable.minX
-                y = max(usable.minY, usable.maxY - size.height)
-            case .topRight:
-                x = max(usable.minX, usable.maxX - size.width)
-                y = max(usable.minY, usable.maxY - size.height)
-            case .bottomLeft:
-                x = usable.minX
-                y = usable.minY
-            }
+        let padding: CGFloat = position == .automatic ? 10 : 16
+        let space = visibleFrame.insetBy(dx: padding, dy: padding)
+        let left = space.minX, right = max(left, space.maxX - size.width)
+        let bottom = space.minY, top = max(bottom, space.maxY - size.height)
+        guard position == .automatic else {
+            let x = position == .topLeft || position == .bottomLeft ? left : right
+            let y = position == .topLeft || position == .topRight ? top : bottom
             return CGRect(origin: CGPoint(x: x, y: y), size: size)
         }
-
         let gap: CGFloat = 14
-        var x = anchor.maxX + gap
-        if x + size.width > usable.maxX {
-            x = anchor.minX - size.width - gap
-        }
-        if x < usable.minX || x + size.width > usable.maxX {
-            x = pointer.x + gap
-        }
+        let beside = anchor.maxX + gap
+        let opposite = anchor.minX - size.width - gap
+        let preferredX = beside + size.width > space.maxX ? opposite : beside
+        let x = preferredX < left || preferredX + size.width > space.maxX ? pointer.x + gap : preferredX
 
-        var y = anchor.midY - size.height / 2
-        if y < usable.minY || y + size.height > usable.maxY {
-            let below = anchor.minY - size.height - gap
-            let above = anchor.maxY + gap
-            if below >= usable.minY {
-                y = below
-            } else if above + size.height <= usable.maxY {
-                y = above
-            } else {
-                y = pointer.y - size.height / 2
-            }
-        }
-
-        x = min(max(x, usable.minX), max(usable.minX, usable.maxX - size.width))
-        y = min(max(y, usable.minY), max(usable.minY, usable.maxY - size.height))
-        return CGRect(origin: CGPoint(x: x, y: y), size: size)
+        let middle = anchor.midY - size.height / 2
+        let below = anchor.minY - size.height - gap
+        let above = anchor.maxY + gap
+        let y: CGFloat
+        if middle >= bottom && middle + size.height <= space.maxY { y = middle }
+        else if below >= bottom { y = below }
+        else if above + size.height <= space.maxY { y = above }
+        else { y = pointer.y - size.height / 2 }
+        return CGRect(origin: CGPoint(x: min(max(x, left), right), y: min(max(y, bottom), top)), size: size)
     }
 
     // MARK: - Editor layout
@@ -1356,61 +1220,67 @@ enum ScreenshotSupport {
         guard Int64(data.count) <= copiedFileMaximumBytes else {
             throw CocoaError(.fileWriteOutOfSpace)
         }
+        let leaf = (name as NSString).lastPathComponent
+        guard !["", ".", ".."].contains(leaf), !leaf.contains("/"), !leaf.utf8.contains(0),
+              let path = copiedCachePath(directory) else { throw CocoaError(.fileWriteInvalidFileName) }
         return try copiedFileLock.withLock {
-            let safeName = (name as NSString).lastPathComponent
-            guard !safeName.isEmpty, safeName != ".", safeName != "..",
-                  !safeName.contains("/"), !safeName.utf8.contains(0),
-                  let path = copiedCachePath(directory) else { throw CocoaError(.fileWriteInvalidFileName) }
             let folder = openCopiedDirectory(path, create: true)
             guard folder >= 0 else { throw CocoaError(.fileWriteNoPermission) }
             defer { close(folder) }
-            var info = stat()
-            guard fstat(folder, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o700 == 0o700,
-                  info.st_mode & 0o077 == 0 || fchmod(folder, 0o700) == 0 else {
+            var identity = stat()
+            guard fstat(folder, &identity) == 0, identity.st_uid == geteuid(),
+                  identity.st_mode & 0o700 == 0o700 else { throw CocoaError(.fileWriteNoPermission) }
+            if identity.st_mode & 0o077 != 0 && fchmod(folder, 0o700) != 0 {
                 throw CocoaError(.fileWriteNoPermission)
             }
+            let published = try publishCopy(data, named: leaf, in: folder, identity: identity, path: path)
+            return directory.appendingPathComponent(published, isDirectory: false)
+        }
+    }
 
-            // Keep the payload private from the first byte. Publish the complete
-            // file in the same opened folder without replacing any existing name.
-            let temporary = ".\(UUID().uuidString)"
-            let fd = openat(folder, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
-            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            var created = stat()
-            guard fstat(fd, &created) == 0 else { throw CocoaError(.fileWriteUnknown) }
-            var pending: String? = temporary
-            defer {
-                if let pending { removeCopy(pending, in: folder, matching: created) }
-            }
-            guard created.st_mode & 0o777 == 0o600 else { throw CocoaError(.fileWriteNoPermission) }
+    /// The directory descriptor stays open across publication and verification. A
+    /// failed operation owns only the inode it created, even after rename.
+    private static func publishCopy(_ data: Data, named leaf: String, in folder: Int32,
+                                    identity: stat, path: String) throws -> String {
+        let staging = "." + UUID().uuidString
+        let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
+        let fd = openat(folder, staging, flags, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var initial = stat()
+        guard fstat(fd, &initial) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        var rollback = staging
+        do {
+            guard initial.st_mode & 0o777 == 0o600 else { throw CocoaError(.fileWriteNoPermission) }
             try file.write(contentsOf: data)
             try file.close()
-            let uniqueName = uniqueFileName(safeName) { candidate in
-                var existing = stat()
-                return fstatat(folder, candidate, &existing, AT_SYMLINK_NOFOLLOW) == 0
+            let destination = uniqueFileName(leaf) { proposed in
+                var info = stat()
+                return fstatat(folder, proposed, &info, AT_SYMLINK_NOFOLLOW) == 0
             }
-            guard renameatx_np(folder, temporary, folder, uniqueName, UInt32(RENAME_EXCL)) == 0 else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            pending = uniqueName
-            guard let saved = copyInfo(uniqueName, in: folder),
-                  saved.st_dev == created.st_dev, saved.st_ino == created.st_ino,
-                  saved.st_nlink == 1, saved.st_mode & 0o777 == 0o600,
-                  saved.st_size == data.count else { throw CocoaError(.fileWriteUnknown) }
+            guard renameatx_np(folder, staging, folder, destination, UInt32(RENAME_EXCL)) == 0
+            else { throw CocoaError(.fileWriteUnknown) }
+            rollback = destination
+            guard let saved = copyInfo(destination, in: folder), saved.st_size == data.count,
+                  saved.st_ino == initial.st_ino, saved.st_dev == initial.st_dev,
+                  saved.st_mode & 0o777 == 0o600, saved.st_nlink == 1 else { throw CocoaError(.fileWriteUnknown) }
             let version = CopyVersion(saved)
-            recordCopy(uniqueName, version: version, in: folder, directory: info)
-
-            // A rename of an ancestor must not hand the caller a redirected URL.
-            let check = open(path + "/" + uniqueName, O_EVTONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
-            guard check >= 0 else { throw CocoaError(.fileWriteUnknown) }
-            defer { close(check) }
-            var published = stat()
-            guard fstat(check, &published) == 0, CopyVersion(published) == version else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            pending = nil
-            return directory.appendingPathComponent(uniqueName, isDirectory: false)
+            recordCopy(destination, version: version, in: folder, directory: identity)
+            guard verifiedCopy(at: path + "/" + destination, version: version)
+            else { throw CocoaError(.fileWriteUnknown) }
+            return destination
+        } catch {
+            removeCopy(rollback, in: folder, matching: initial)
+            throw error
         }
+    }
+
+    private static func verifiedCopy(at path: String, version: CopyVersion) -> Bool {
+        let fd = open(path, O_EVTONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var info = stat()
+        return fstat(fd, &info) == 0 && CopyVersion(info) == version
     }
 
     static func copiedFilesDirectory(fileManager: FileManager = .default,
@@ -1478,18 +1348,23 @@ enum ScreenshotSupport {
 
     private static func recordCopy(_ name: String, version: CopyVersion, in folder: Int32, directory: stat) {
         var index = copyIndex(in: folder)
-        // Reclaim records for pruned, cancelled or moved copies in batches.
+        // Revalidate old entries in batches, before adding the new version.
         if index.count >= 2 * copiedFileMaximumCount {
-            index = index.filter { name, version in
-                copyInfo(name, in: folder).map(CopyVersion.init) == version
+            index = index.filter { entry in
+                guard let info = copyInfo(entry.key, in: folder) else { return false }
+                return CopyVersion(info) == entry.value
             }
         }
         index[name] = version
-        if let data = try? PropertyListEncoder().encode(index), data.count <= copyIndexLimit,
-           data.withUnsafeBytes({ fsetxattr(folder, copyIndexAttribute, $0.baseAddress, $0.count, 0, 0) }) == 0 {
-            sessionCopyIndex = nil
-        } else {
-            sessionCopyIndex = (directory.st_dev, directory.st_ino, index)
+        sessionCopyIndex = persistCopyIndex(index, in: folder)
+            ? nil : (directory.st_dev, directory.st_ino, index)
+    }
+
+    private static func persistCopyIndex(_ index: [String: CopyVersion], in folder: Int32) -> Bool {
+        guard let bytes = try? PropertyListEncoder().encode(index),
+              bytes.count <= copyIndexLimit else { return false }
+        return bytes.withUnsafeBytes { buffer in
+            fsetxattr(folder, copyIndexAttribute, buffer.baseAddress, buffer.count, 0, 0) == 0
         }
     }
 
@@ -1539,30 +1414,23 @@ enum ScreenshotSupport {
                                        preserving current: URL,
                                        maximumCount: Int,
                                        maximumBytes: Int64) -> [URL] {
-        let currentPath = current.standardizedFileURL.path
-        guard let currentFile = files.first(where: {
-            $0.url.standardizedFileURL.path == currentPath
-        }) else { return [] }
-        var count = 1
-        var bytes = max(0, currentFile.bytes)
-        var victims: [URL] = []
-        for file in files.sorted(by: {
-            $0.date == $1.date
-                ? $0.url.standardizedFileURL.path < $1.url.standardizedFileURL.path
-                : $0.date > $1.date
-        })
-            where file.url.standardizedFileURL.path != currentPath {
-            if count < maximumCount
-                && file.bytes >= 0
-                && bytes <= maximumBytes
-                && file.bytes <= maximumBytes - bytes {
-                count += 1
-                bytes += file.bytes
-            } else {
-                victims.append(file.url)
-            }
+        let pinned = current.standardizedFileURL.path
+        let entries = files.map { (path: $0.url.standardizedFileURL.path, file: $0) }
+        guard let published = entries.first(where: { $0.path == pinned }) else { return [] }
+        let reserved = max(0, published.file.bytes)
+        var capacity = maximumBytes >= reserved ? maximumBytes - reserved : -1
+        var slots = max(1, maximumCount) - 1
+        let others = entries.filter { $0.path != pinned }.sorted {
+            if $0.file.date != $1.file.date { return $0.file.date > $1.file.date }
+            return $0.path < $1.path
         }
-        return victims
+        return others.compactMap { entry in
+            let size = entry.file.bytes
+            guard slots > 0, size >= 0, size <= capacity else { return entry.file.url }
+            slots -= 1
+            capacity -= size
+            return nil
+        }
     }
 
     /// Applies the cache bounds only after `current` has reached the pasteboard.
@@ -1577,34 +1445,31 @@ enum ScreenshotSupport {
             let index = copyIndex(in: folder)
             guard let published = copyInfo(current.lastPathComponent, in: folder),
                   index[current.lastPathComponent] == CopyVersion(published) else { return }
-            var files: [CopiedFilePruneCandidate] = []
+            let currentPath = current.standardizedFileURL.path
+            let cutoff = now.addingTimeInterval(-86_400)
+            var victims: [URL] = []
+            var fresh: [CopiedFilePruneCandidate] = []
             while let entry = readdir(stream) {
                 let length = Int(entry.pointee.d_namlen)
-                let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                let decoded = withUnsafeBytes(of: &entry.pointee.d_name) {
                     String(bytes: $0.prefix(length), encoding: .utf8)
                 }
-                guard let name, (name as NSString).pathExtension.lowercased() == "png",
+                guard let name = decoded, (name as NSString).pathExtension.lowercased() == "png",
                       let version = index[name], let info = copyInfo(name, in: folder),
                       version == CopyVersion(info) else { continue }
-                let url = directory.appendingPathComponent(name, isDirectory: false)
                 let time = info.st_mtimespec
-                let date = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
-                files.append(CopiedFilePruneCandidate(url: url, date: date, bytes: info.st_size))
+                let modified = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
+                let url = directory.appendingPathComponent(name, isDirectory: false)
+                if modified < cutoff && url.standardizedFileURL.path != currentPath {
+                    victims.append(url)
+                } else {
+                    fresh.append(.init(url: url, date: modified, bytes: info.st_size))
+                }
             }
-            let currentPath = current.standardizedFileURL.path
-            let cutoff = now.addingTimeInterval(-24 * 3600)
-            let expired = files.filter {
-                $0.url.standardizedFileURL.path != currentPath && $0.date < cutoff
-            }
-            let expiredURLs = Set(expired.map(\.url))
-            let currentFiles = files.filter { !expiredURLs.contains($0.url) }
-            let budgetVictims = copiedFilePruneVictims(
-                currentFiles,
-                preserving: current,
-                maximumCount: copiedFileMaximumCount,
-                maximumBytes: copiedFileMaximumBytes
-            )
-            for victim in expired.map(\.url) + budgetVictims {
+            victims += copiedFilePruneVictims(fresh, preserving: current,
+                                              maximumCount: copiedFileMaximumCount,
+                                              maximumBytes: copiedFileMaximumBytes)
+            for victim in victims {
                 let name = victim.lastPathComponent
                 guard let info = copyInfo(name, in: folder), info.st_ino != published.st_ino,
                       index[name] == CopyVersion(info) else { continue }
@@ -1617,21 +1482,20 @@ enum ScreenshotSupport {
         directory: URL = FileManager.default.temporaryDirectory
     ) {
         let manager = FileManager.default
-        guard let children = try? manager.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-        let prefix = "ScreenshotDrag-"
-        for child in children {
-            let name = child.lastPathComponent
-            guard name.hasPrefix(prefix),
-                  UUID(uuidString: String(name.dropFirst(prefix.count))) != nil,
-                  let values = try? child.resourceValues(
-                    forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-                  values.isDirectory == true,
-                  values.isSymbolicLink != true else { continue }
-            try? manager.removeItem(at: child)
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        func isDragFolder(_ url: URL) -> Bool {
+            let name = url.lastPathComponent
+            let prefix = "ScreenshotDrag-"
+            guard name.hasPrefix(prefix), UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
+            else { return false }
+            guard let metadata = try? url.resourceValues(forKeys: keys) else { return false }
+            return metadata.isDirectory == true && metadata.isSymbolicLink != true
+        }
+
+        let entries = try? manager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
+        for entry in entries ?? [] where isDragFolder(entry) {
+            try? manager.removeItem(at: entry)
         }
     }
 
@@ -1687,19 +1551,21 @@ enum ScreenshotSupport {
         }
         return result
     }
-    /// Replaces runs like "%#", "%##", "%###" with `number`, zero-padded to
-    /// the run's length (minus the leading "%"). Matches are expanded from
-    /// the end of the string backwards so earlier ranges stay valid.
+    /// Stream the unchanged substrings between valid sequence fields.
     private static func applyingNumberTokens(_ pattern: String, number: Int) -> String {
-        guard let regex = try? NSRegularExpression(pattern: "%#+") else { return pattern }
-        let fullRange = NSRange(pattern.startIndex..<pattern.endIndex, in: pattern)
-        var result = pattern
-        let matches = regex.matches(in: pattern, range: fullRange)
-        for match in matches.reversed() {
-            guard let range = Range(match.range, in: result) else { continue }
-            let padding = max(match.range.length - 1, 1)
-            result.replaceSubrange(range, with: String(format: "%0\(padding)d", number))
+        var remaining = pattern.unicodeScalars[...]
+        var result = ""
+        while let marker = remaining.firstIndex(of: "%") {
+            result.unicodeScalars.append(contentsOf: remaining[..<marker])
+            remaining = remaining[marker...].dropFirst()
+            let width = remaining.prefix(while: { $0 == "#" }).count
+            if width == 0 { result += "%" }
+            else {
+                result += String(format: "%0\(width)d", number)
+                remaining = remaining.dropFirst(width)
+            }
         }
+        result.unicodeScalars.append(contentsOf: remaining)
         return result
     }
 
@@ -1827,23 +1693,29 @@ enum ScreenshotSupport {
         }
 
         static func bindings(from raw: String?) -> [Tool: GlobalShortcut] {
-            var result: [Tool: GlobalShortcut] = [:]
-            for entry in (raw ?? "").split(separator: ",") {
-                let pair = entry.split(separator: "=", maxSplits: 1)
-                guard pair.count == 2, let tool = Tool(rawValue: String(pair[0])), tool != .image,
-                      let shortcut = GlobalShortcut(storageValue: String(pair[1]), requiringModifier: false),
-                      !isReservedEditorKey(shortcut) else { continue }
-                result[tool] = shortcut
+            guard let raw, !raw.isEmpty else { return [:] }
+            // Resolve repeated tools first. A later valid assignment can
+            // release its previous key for another tool in the same backup.
+            var latest: [Tool: GlobalShortcut] = [:]
+            for entry in raw.split(separator: ",") {
+                let fields = entry.split(separator: "=", maxSplits: 1)
+                guard fields.count == 2, let tool = Tool(rawValue: String(fields[0])), tool != .image,
+                      let key = GlobalShortcut(storageValue: String(fields[1]), requiringModifier: false),
+                      !isReservedEditorKey(key) else { continue }
+                latest[tool] = key
             }
-            // Edited backups can contain duplicate bindings. Keep one owner,
-            // in rail-default order, so routing and the displayed keys agree.
-            var seen = Set<GlobalShortcut>()
-            for tool in editorTools {
-                if let shortcut = result[tool], !seen.insert(shortcut).inserted {
-                    result[tool] = nil
-                }
+
+            // Claim keys in default rail order, independent of import order.
+            var claimed = Set<GlobalShortcut>()
+            return editorTools.reduce(into: [:]) { owners, tool in
+                guard let key = latest[tool], claimed.insert(key).inserted else { return }
+                owners[tool] = key
             }
-            return result
+        }
+
+        // Both saved and active bindings have at most one owner per key.
+        private static func owner(of key: GlobalShortcut, in bindings: [Tool: GlobalShortcut]) -> Tool? {
+            bindings.first { $0.value == key }?.key
         }
 
         /// A layout or Caps Lock change can make a saved symbol type a rail
@@ -1876,15 +1748,17 @@ enum ScreenshotSupport {
                                  bindingsRaw: String?, enabled: Bool, capsLockOn: Bool = false) -> Tool? {
             guard enabled else { return nil }
             let bindings = activeBindings(from: bindingsRaw, capsLockOn: capsLockOn)
-            // The event's printed digit is authoritative, including input
-            // methods whose output differs from the underlying keycap table.
-            if !modifiers.hasPrimaryModifier, let number, (1...shortcutLimit).contains(number) {
-                guard let tool = shortcutTool(number: number, orderRaw: orderRaw, enabled: true),
-                      bindings[tool] == nil else { return nil }
-                return tool
+            // A printed rail digit consumes the event even if its tool was rebound.
+            if !modifiers.hasPrimaryModifier, let slot = railDigit(number) {
+                let target = shortcutTool(number: slot, orderRaw: orderRaw, enabled: true)
+                return target.flatMap { bindings[$0] == nil ? $0 : nil }
             }
-            let shortcut = GlobalShortcut(keyCode: keyCode, modifiers: modifiers)
-            return editorTools.first(where: { bindings[$0] == shortcut })
+            return owner(of: GlobalShortcut(keyCode: keyCode, modifiers: modifiers), in: bindings)
+        }
+
+        private static func railDigit(_ number: Int?) -> Int? {
+            guard let number, (1...shortcutLimit).contains(number) else { return nil }
+            return number
         }
 
         /// The rail slot a recorded key names, read from what the key types
@@ -1893,14 +1767,16 @@ enum ScreenshotSupport {
         /// through Caps Lock. Recording carries the actual lock state rather
         /// than trying to recover it from the stored shortcut's modifiers.
         static func shortcutDigit(_ shortcut: GlobalShortcut, capsLockOn: Bool = false) -> Int? {
-            guard !shortcut.modifiers.hasPrimaryModifier else { return nil }
-            let shifted = shortcut.modifiers.contains(.shift)
-            let typed = GlobalShortcut.layoutKeyLabel(for: shortcut.keyCode, usesCommand: false,
-                                                      usesShift: shifted, capsLockOn: capsLockOn)
-                ?? (shifted || capsLockOn ? nil : shortcut.displayString)
-            guard let typed, let digit = Int(typed), (1...shortcutLimit).contains(digit)
-            else { return nil }
-            return digit
+            let modifiers = shortcut.modifiers
+            guard !modifiers.hasPrimaryModifier else { return nil }
+            let shifted = modifiers.contains(.shift)
+            if let label = GlobalShortcut.layoutKeyLabel(for: shortcut.keyCode, usesCommand: false,
+                                                        usesShift: shifted, capsLockOn: capsLockOn) {
+                return railDigit(Int(label))
+            }
+            // A display label describes the unshifted, unlocked layout only.
+            guard !shifted, !capsLockOn else { return nil }
+            return railDigit(Int(shortcut.displayString))
         }
 
         /// What the rail badge and the recorder show for a tool: its own
@@ -1939,13 +1815,13 @@ enum ScreenshotSupport {
             systemConflict: (GlobalShortcut) -> Bool
         ) -> BindingRejection? {
             if isReservedEditorKey(shortcut) { return .reserved }
-            let bindings = bindings(from: bindingsRaw)
-            if let other = editorTools.first(where: { $0 != tool && bindings[$0] == shortcut }) {
+            if let other = owner(of: shortcut, in: bindings(from: bindingsRaw)), other != tool {
                 return .tool(other)
             }
-            if let role = roleConflict(shortcut) { return .role(role) }
-            if let title = windowLayoutConflict(shortcut) { return .windowLayout(title) }
-            return systemConflict(shortcut) ? .system : nil
+            // Coalescing stops at the first owner, keeping system lookup last.
+            return roleConflict(shortcut).map(BindingRejection.role)
+                ?? windowLayoutConflict(shortcut).map(BindingRejection.windowLayout)
+                ?? (systemConflict(shortcut) ? .system : nil)
         }
 
         /// A recorded digit moves the tool; clearing moves it below the first
@@ -2833,24 +2709,23 @@ enum ScreenshotSupport {
     /// are covered too, and words far apart, like table columns, stay apart.
     /// Each run is padded past the antialiased edges of its glyphs.
     static func textRuns(from words: [RecognizedWord]) -> [CGRect] {
-        var runs: [CGRect] = []
-        var current: (rect: CGRect, line: Int)?
-        for word in words where word.rect.width > 0 && word.rect.height > 0 {
-            if let run = current, run.line == word.line {
-                let height = max(run.rect.height, word.rect.height)
-                let gap = max(word.rect.minX - run.rect.maxX, run.rect.minX - word.rect.maxX, 0)
-                let overlap = min(run.rect.maxY, word.rect.maxY) - max(run.rect.minY, word.rect.minY)
-                if gap <= height * 1.5,
-                   overlap >= min(run.rect.height, word.rect.height) / 2 {
-                    current = (run.rect.union(word.rect), run.line)
-                    continue
-                }
-            }
-            if let run = current { runs.append(paddedTextRun(run.rect)) }
-            current = (word.rect, word.line)
+        func canJoin(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+            let sharedHeight = min(lhs.maxY, rhs.maxY) - max(lhs.minY, rhs.minY)
+            guard sharedHeight >= min(lhs.height, rhs.height) / 2 else { return false }
+            let limit = 1.5 * max(lhs.height, rhs.height)
+            return lhs.minX - rhs.maxX <= limit && rhs.minX - lhs.maxX <= limit
         }
-        if let run = current { runs.append(paddedTextRun(run.rect)) }
-        return runs
+        var boxes = [CGRect]()
+        var line: Int?
+        for word in words where word.rect.width > 0 && word.rect.height > 0 {
+            if word.line == line, let tail = boxes.last, canJoin(tail, word.rect) {
+                boxes[boxes.count - 1] = tail.union(word.rect)
+            } else {
+                boxes.append(word.rect)
+                line = word.line
+            }
+        }
+        return boxes.map(paddedTextRun)
     }
 
     private static func paddedTextRun(_ rect: CGRect) -> CGRect {
@@ -2934,29 +2809,32 @@ enum ScreenshotSupport {
     static func transparentCornerRadius(of image: CGImage) -> CGFloat {
         let side = min(image.width, image.height, 512) / 2
         guard side >= 2 else { return 0 }
-        let corners = [(x: 0, y: 0, stepX: 1, stepY: 1),
-                       (x: image.width - side, y: 0, stepX: -1, stepY: 1),
-                       (x: 0, y: image.height - side, stepX: 1, stepY: -1),
-                       (x: image.width - side, y: image.height - side, stepX: -1, stepY: -1)]
-        var reach = Int.max
-        for corner in corners {
-            guard let crop = image.cropping(to: CGRect(x: corner.x, y: corner.y, width: side, height: side)),
-                  let context = CGContext(data: nil, width: side, height: side,
-                                          bitsPerComponent: 8, bytesPerRow: side * 4,
-                                          space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-                  let pixels = context.data
-            else { return 0 }
-            context.draw(crop, in: CGRect(x: 0, y: 0, width: side, height: side))
-            // Rows run top down in the buffer, as in the picture.
-            let startX = corner.stepX > 0 ? 0 : side - 1
-            let startY = corner.stepY > 0 ? 0 : side - 1
-            guard let opaqueAt = (0..<side).first(where: { step in
-                let x = startX + step * corner.stepX
-                let y = startY + step * corner.stepY
-                return pixels.load(fromByteOffset: (y * side + x) * 4 + 3, as: UInt8.self) > 127
-            }) else { return 0 }
-            reach = min(reach, opaqueAt)
+        guard let context = CGContext(data: nil, width: side, height: side,
+                                      bitsPerComponent: 8, bytesPerRow: side * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let bytes = context.data else { return 0 }
+        let tile = CGRect(x: 0, y: 0, width: side, height: side)
+        var reach = side
+        for y in [0, image.height - side] {
+            for x in [0, image.width - side] {
+                let source = tile.offsetBy(dx: CGFloat(x), dy: CGFloat(y))
+                guard let crop = image.cropping(to: source) else { return 0 }
+                context.clear(tile)
+                context.draw(crop, in: tile)
+                let column = x == 0 ? 0 : side - 1
+                let row = y == 0 ? 0 : side - 1
+                let start = row * side + column
+                let step = (y == 0 ? side : -side) + (x == 0 ? 1 : -1)
+                var offset = start * 4 + 3
+                var depth = 0
+                while depth < side && bytes.load(fromByteOffset: offset, as: UInt8.self) <= 127 {
+                    depth += 1
+                    offset += step * 4
+                }
+                guard depth > 0, depth < side else { return 0 }
+                reach = min(reach, depth)
+            }
         }
         // The arc crosses the diagonal at r · (1 − 1/√2) from the corner.
         return (CGFloat(reach) / (1 - 1 / 2.0.squareRoot())).rounded()
@@ -3009,56 +2887,48 @@ enum ScreenshotSupport {
         }
 
         init(from decoder: Decoder) throws {
-            let values = try decoder.container(keyedBy: CodingKeys.self)
-            kind = try values.decode(Kind.self, forKey: .kind)
-            presetID = try values.decodeIfPresent(String.self, forKey: .presetID)
-            colors = try values.decodeIfPresent([[Double]].self, forKey: .colors)
-            imagePath = try values.decodeIfPresent(String.self, forKey: .imagePath)
-            padding = try values.decode(Double.self, forKey: .padding)
-            cornerRadius = try values.decode(Double.self, forKey: .cornerRadius)
-            blur = try values.decodeIfPresent(Double.self, forKey: .blur) ?? 0
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            try self.init(kind: fields.decode(Kind.self, forKey: .kind),
+                          presetID: fields.decodeIfPresent(String.self, forKey: .presetID),
+                          colors: fields.decodeIfPresent([[Double]].self, forKey: .colors),
+                          imagePath: fields.decodeIfPresent(String.self, forKey: .imagePath),
+                          padding: fields.decode(Double.self, forKey: .padding),
+                          cornerRadius: fields.decode(Double.self, forKey: .cornerRadius))
+            // Presets saved before blur was introduced use the initial slider value.
+            if let savedBlur = try fields.decodeIfPresent(Double.self, forKey: .blur) {
+                blur = savedBlur
+            }
         }
 
-        func encode(to encoder: Encoder) throws {
-            var values = encoder.container(keyedBy: CodingKeys.self)
-            try values.encode(kind, forKey: .kind)
-            try values.encodeIfPresent(presetID, forKey: .presetID)
-            try values.encodeIfPresent(colors, forKey: .colors)
-            try values.encodeIfPresent(imagePath, forKey: .imagePath)
-            try values.encode(padding, forKey: .padding)
-            try values.encode(cornerRadius, forKey: .cornerRadius)
-            try values.encode(blur, forKey: .blur)
-        }
+        // CodingKeys lets Swift synthesise encode(to:), omitting absent metadata.
+        // Only decoding needs special handling for presets saved before blur.
 
         /// Clamps sliders, validates colors and drops broken configurations
         /// back to .none, so a damaged persisted value can never wedge the
         /// editor.
         func sanitized() -> BackdropStyle {
             var style = self
-            style.padding = style.padding.isFinite ? max(0, min(1, style.padding)) : 0.5
-            style.cornerRadius = style.cornerRadius.isFinite
-                ? max(0, min(1, style.cornerRadius)) : 0.1
-            style.blur = style.blur.isFinite ? max(0, min(1, style.blur)) : 0
-            switch style.kind {
-            case .none:
-                break
+            func unit(_ value: Double, fallback: Double) -> Double {
+                value.isFinite ? max(0, min(1, value)) : fallback
+            }
+            style.padding = unit(padding, fallback: 0.5)
+            style.cornerRadius = unit(cornerRadius, fallback: 0.1)
+            style.blur = unit(blur, fallback: 0)
+            switch kind {
+            case .none: break
             case .preset:
-                guard let id = style.presetID, BackdropID(rawValue: id) != nil,
-                      BackdropID(rawValue: id) != BackdropID.none
+                guard let id = presetID.flatMap(BackdropID.init(rawValue:)), id != .none
                 else { return style.demoted() }
-            case .solid:
-                guard let colors = style.colors, colors.count == 1,
-                      colors.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) })
-                else { return style.demoted() }
-                style.colors = colors.map { $0.map { max(0, min(1, $0)) } }
-            case .gradient:
-                guard let colors = style.colors, colors.count == 2,
-                      colors.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) })
-                else { return style.demoted() }
-                style.colors = colors.map { $0.map { max(0, min(1, $0)) } }
+            case .solid, .gradient:
+                guard let colors, colors.count == (kind == .solid ? 1 : 2) else { return style.demoted() }
+                var stops = [[Double]]()
+                for stop in colors {
+                    guard stop.count == 3, stop.allSatisfy(\.isFinite) else { return style.demoted() }
+                    stops.append(stop.map { max(0, min(1, $0)) })
+                }
+                style.colors = stops
             case .image:
-                guard let path = style.imagePath, !path.isEmpty
-                else { return style.demoted() }
+                if imagePath?.isEmpty != false { return style.demoted() }
             }
             return style
         }
@@ -3102,22 +2972,19 @@ enum ScreenshotSupport {
     /// each band owns the rows up to the middle of what it shares.
     /// `mergedRecognition` uses that seam to keep a word read twice once.
     static func recognitionTiles(width: Int, height: Int) -> [(rect: CGRect, ownedRows: Range<CGFloat>)] {
-        let maximumTilePixels = 12_000_000
-        let tileHeight = min(height, max(512, min(4096, maximumTilePixels / max(width, 1))))
-        // Even, so the owned rows of two bands meet on the same row.
-        let overlap = tileHeight < height ? min(256, tileHeight / 4) & ~1 : 0
-        var tiles: [(rect: CGRect, ownedRows: Range<CGFloat>)] = []
-        var tileY = 0
-        while tileY < height {
-            let bandHeight = min(tileHeight, height - tileY)
-            let isLast = tileY + bandHeight >= height
-            tiles.append((CGRect(x: 0, y: tileY, width: width, height: bandHeight),
-                          CGFloat(tileY == 0 ? 0 : tileY + overlap / 2)
-                            ..< CGFloat(isLast ? height : tileY + bandHeight - overlap / 2)))
-            if isLast { break }
-            tileY += bandHeight - overlap
+        guard height > 0 else { return [] }
+        let band = min(4096, max(512, 12_000_000 / max(1, width)))
+        let margin = min(128, band / 8)
+        let step = band - 2 * margin
+        let extra = max(0, height - band)
+        let last = extra / step + (extra % step == 0 ? 0 : 1)
+        return (0...last).map { index in
+            let top = index * step
+            let size = min(band, height - top)
+            let start = index == 0 ? 0 : top + margin
+            let end = index == last ? height : top + size - margin
+            return (CGRect(x: 0, y: top, width: width, height: size), CGFloat(start)..<CGFloat(end))
         }
-        return tiles
     }
 
     /// A word one recognition band read, in image pixels. `rect` is nil when
@@ -3145,76 +3012,65 @@ enum ScreenshotSupport {
     static func mergedRecognition(_ reads: [[BandWord]?],
                                   tiles: [(rect: CGRect, ownedRows: Range<CGFloat>)])
         -> (words: [RecognizedWord], runs: [CGRect]?) {
-        let bands = zip(tiles, reads).map { (tile: $0.0, words: $0.1 ?? []) }
-        var dropped = bands.map { [Bool](repeating: false, count: $0.words.count) }
-        for upper in bands.indices.dropLast() {
-            let lower = upper + 1
-            let shared = bands[lower].tile.rect.minY..<bands[upper].tile.rect.maxY
-            let seam = bands[upper].tile.ownedRows.upperBound
-            func sharedWords(_ band: Int) -> [(index: Int, rect: CGRect)] {
-                bands[band].words.indices.compactMap { index -> (index: Int, rect: CGRect)? in
-                    guard let rect = bands[band].words[index].rect,
-                          rect.maxY > shared.lowerBound, rect.minY < shared.upperBound
-                    else { return nil }
-                    return (index, rect)
+        let count = min(tiles.count, reads.count)
+        let complete = reads.count == tiles.count && reads.allSatisfy { $0 != nil }
+        var words = Array(repeating: [RecognizedWord](), count: count)
+        var coverage = [RecognizedWord]()
+        var omissions = IndexSet()
+        var topPadding: CGFloat = 0
+
+        // Finalise one band at a time. Only the lower side of the current
+        // seam needs to survive into the next pass.
+        for i in 0..<count {
+            let band = reads[i] ?? []
+            let owned = tiles[i].ownedRows
+            var carry = IndexSet()
+            var bottomPadding: CGFloat = 0
+            if i + 1 < count {
+                let top = tiles[i + 1].rect.minY
+                let bottom = tiles[i].rect.maxY
+                bottomPadding = (bottom - top) / 4
+                let next = reads[i + 1] ?? []
+                func atSeam(_ rect: CGRect) -> Bool { rect.maxY > top && rect.minY < bottom }
+                var available = IndexSet(next.indices.filter { next[$0].rect.map(atSeam) == true })
+                for (j, word) in band.enumerated() {
+                    guard let box = word.rect, atSeam(box) else { continue }
+                    var best: (index: Int, score: CGFloat, middle: CGFloat)?
+                    for k in available {
+                        guard let other = next[k].rect else { continue }
+                        let shared = box.intersection(other)
+                        guard !shared.isEmpty else { continue }
+                        let fraction = (shared.width * shared.height)
+                            / min(box.width * box.height, other.width * other.height)
+                        let equal = word.text == next[k].text
+                            && shared.height >= min(box.height, other.height) / 2
+                        guard equal || fraction >= 0.5 else { continue }
+                        let score = fraction + (equal ? 1 : 0)
+                        if let best, score <= best.score { continue }
+                        best = (k, score, (box.midY + other.midY) / 2)
+                    }
+                    guard let match = best else { continue }
+                    available.remove(match.index)
+                    if match.middle < owned.upperBound { carry.insert(match.index) }
+                    else { omissions.insert(j) }
                 }
             }
-            var unpaired = sharedWords(lower)
-            for (index, rect) in sharedWords(upper) {
-                let text = bands[upper].words[index].text
-                // The other band's read of this word has the same text over
-                // at least half its height, or a box covering at least half of
-                // the smaller one. The same word on the next line is not it,
-                // or it would take the only read of a line one band missed.
-                let match = unpaired.indices.compactMap { candidate -> (candidate: Int, score: CGFloat)? in
-                    let other = unpaired[candidate].rect
-                    let common = rect.intersection(other)
-                    guard !common.isNull, common.width > 0, common.height > 0 else { return nil }
-                    let share = common.width * common.height
-                        / min(rect.width * rect.height, other.width * other.height)
-                    let sameText = bands[lower].words[unpaired[candidate].index].text == text
-                        && common.height >= min(rect.height, other.height) / 2
-                    guard sameText || share >= 0.5 else { return nil }
-                    return (candidate, share + (sameText ? 1 : 0))
-                }.max { $0.score < $1.score }
-                guard let match else { continue }
-                let other = unpaired.remove(at: match.candidate)
-                if (rect.midY + other.rect.midY) / 2 < seam {
-                    dropped[lower][other.index] = true
-                } else {
-                    dropped[upper][index] = true
+            let protected = (owned.lowerBound - topPadding)..<(owned.upperBound + bottomPadding)
+            for (j, word) in band.enumerated() {
+                let visible = word.rect != nil && !omissions.contains(j)
+                let item = RecognizedWord(text: word.text, rect: word.rect ?? word.lineBox, line: word.line)
+                if visible {
+                    let owner = (0..<count).first { tiles[$0].ownedRows.contains(item.rect.midY) }
+                    words[owner ?? i].append(item)
+                }
+                if complete && (visible || word.rect == nil || protected.contains(item.rect.midY)) {
+                    coverage.append(item)
                 }
             }
+            omissions = carry
+            topPadding = bottomPadding
         }
-        // Kept words follow the band that owns each, so a word kept from
-        // the other band of a seam still copies among the lines around it.
-        var ownedWords = [[RecognizedWord]](repeating: [], count: bands.count)
-        var covered: [RecognizedWord] = []
-        for (index, band) in bands.enumerated() {
-            // Both guesses of a word near a seam become runs: each band's
-            // owned rows reach a quarter of the shared rows past the seam.
-            let above = index > 0
-                ? (bands[index - 1].tile.rect.maxY - band.tile.rect.minY) / 4 : 0
-            let below = index + 1 < bands.count
-                ? (band.tile.rect.maxY - bands[index + 1].tile.rect.minY) / 4 : 0
-            let nearOwned = (band.tile.ownedRows.lowerBound - above)
-                ..< (band.tile.ownedRows.upperBound + below)
-            for (position, word) in band.words.enumerated() {
-                guard let rect = word.rect else {
-                    covered.append(RecognizedWord(text: word.text, rect: word.lineBox, line: word.line))
-                    continue
-                }
-                let kept = !dropped[index][position]
-                let recognized = RecognizedWord(text: word.text, rect: rect, line: word.line)
-                if kept {
-                    let owner = bands.firstIndex { $0.tile.ownedRows.contains(rect.midY) } ?? index
-                    ownedWords[owner].append(recognized)
-                }
-                if kept || nearOwned.contains(rect.midY) { covered.append(recognized) }
-            }
-        }
-        let everyBandRead = reads.count == tiles.count && !reads.contains { $0 == nil }
-        return (ownedWords.flatMap { $0 }, everyBandRead ? textRuns(from: covered) : nil)
+        return (words.flatMap { $0 }, complete ? textRuns(from: coverage) : nil)
     }
 
     /// Words a selection drag touches, in reading order. A hairline drag
@@ -3230,41 +3086,47 @@ enum ScreenshotSupport {
     /// Joins selected words with spaces inside a line and newlines between
     /// lines, whatever order the indexes arrive in.
     static func joinedWords(_ words: [RecognizedWord], selected: [Int]) -> String {
-        let picked = selected.sorted().compactMap { words.indices.contains($0) ? words[$0] : nil }
-        guard !picked.isEmpty else { return "" }
-        var lines: [String] = []
-        var currentLine = picked[0].line
-        var currentWords: [String] = []
-        for word in picked {
-            if word.line != currentLine {
-                lines.append(currentWords.joined(separator: " "))
-                currentWords = []
-                currentLine = word.line
-            }
-            currentWords.append(word.text)
+        var output = ""
+        var previous: Int?
+        for i in selected.sorted() where words.indices.contains(i) {
+            let word = words[i]
+            if let previous { output += previous == word.line ? " " : "\n" }
+            output += word.text
+            previous = word.line
         }
-        lines.append(currentWords.joined(separator: " "))
-        return lines.joined(separator: "\n")
+        return output
     }
 
     /// Saved custom backdrops, capped at the configured limit.
     static let backdropPresetLimit = 12
 
+    /// Decode the entire list before selecting the newest usable entries.
+    /// Invalid styles do not take up one of the saved slots.
+    private static func recentPresets<T: Decodable>(_ raw: String?, validate: (T) -> T?) -> [T] {
+        guard let raw, let list = try? JSONDecoder().decode([T].self, from: Data(raw.utf8)) else { return [] }
+        var recent = [T]()
+        for candidate in list.reversed() {
+            guard let style = validate(candidate) else { continue }
+            recent.append(style)
+            if recent.count == backdropPresetLimit { break }
+        }
+        return recent.reversed()
+    }
+
+    private static func storePresets<T: Encodable>(_ styles: [T]) -> String {
+        guard let data = try? JSONEncoder().encode(Array(styles.suffix(backdropPresetLimit))) else { return "[]" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     static func decodedBackdropPresets(_ raw: String?) -> [BackdropStyle] {
-        guard let raw, !raw.isEmpty,
-              let data = raw.data(using: .utf8),
-              let presets = try? JSONDecoder().decode([BackdropStyle].self, from: data)
-        else { return [] }
-        return presets.map { $0.sanitized() }
-            .filter { $0.kind != .none }
-            .suffix(backdropPresetLimit)
-            .map { $0 }
+        recentPresets(raw) { value in
+            let style = value.sanitized()
+            return style.kind == .none ? nil : style
+        }
     }
 
     static func encodedBackdropPresets(_ presets: [BackdropStyle]) -> String {
-        guard let data = try? JSONEncoder().encode(Array(presets.suffix(backdropPresetLimit)))
-        else { return "[]" }
-        return String(data: data, encoding: .utf8) ?? "[]"
+        storePresets(presets)
     }
 
     // MARK: - Watermark
@@ -3367,20 +3229,14 @@ enum ScreenshotSupport {
 
     /// Saved watermarks, capped like the backdrops.
     static func decodedWatermarkPresets(_ raw: String?) -> [WatermarkStyle] {
-        guard let raw, !raw.isEmpty,
-              let data = raw.data(using: .utf8),
-              let presets = try? JSONDecoder().decode([WatermarkStyle].self, from: data)
-        else { return [] }
-        return presets.map { $0.sanitized() }
-            .filter { $0.kind != .none }
-            .suffix(backdropPresetLimit)
-            .map { $0 }
+        recentPresets(raw) { value in
+            let style = value.sanitized()
+            return style.kind == .none ? nil : style
+        }
     }
 
     static func encodedWatermarkPresets(_ presets: [WatermarkStyle]) -> String {
-        guard let data = try? JSONEncoder().encode(Array(presets.suffix(backdropPresetLimit)))
-        else { return "[]" }
-        return String(data: data, encoding: .utf8) ?? "[]"
+        storePresets(presets)
     }
 
     /// Point size of watermark text in image pixels: factor 0 is a discreet

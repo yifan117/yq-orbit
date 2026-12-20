@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Tie each registered shortcut to its Carbon handle.
 
 import Carbon.HIToolbox
 import Combine
@@ -12,9 +13,14 @@ final class SoundOutputSwitcher: ObservableObject {
     @Published private(set) var registrationFailed = false
     @Published private(set) var lastSwitchFailed = false
 
-    private var hotKeyRef: EventHotKeyRef?
+    private struct Registration {
+        let shortcut: GlobalShortcut
+        let handle: EventHotKeyRef
+    }
+
+    private static let identifier = EventHotKeyID(signature: 0x5655_534F, id: 4) // VUSO
+    private var registration: Registration?
     private var eventHandler: EventHandlerRef?
-    private var registeredShortcut: GlobalShortcut?
 
     private init() {}
 
@@ -55,44 +61,37 @@ final class SoundOutputSwitcher: ObservableObject {
     private func registerHotkey() {
         let shortcut = GlobalShortcut.saved(for: DefaultsKey.soundOutputSwitcherShortcut,
                                             fallback: .soundOutputSwitcherDefault)
-        if hotKeyRef != nil, registeredShortcut == shortcut { return }
+        guard registration?.shortcut != shortcut else { return }
         unregisterHotkey()
-        if eventHandler == nil {
-            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                     eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(GetEventDispatcherTarget(), { _, event, userData -> OSStatus in
-                guard let userData else { return OSStatus(eventNotHandledErr) }
-                var id = EventHotKeyID()
-                if let event {
-                    GetEventParameter(event, EventParamName(kEventParamDirectObject),
-                                      EventParamType(typeEventHotKeyID), nil,
-                                      MemoryLayout<EventHotKeyID>.size, nil, &id)
-                }
-                guard id.signature == 0x5655_534F, id.id == 4
-                else { return OSStatus(eventNotHandledErr) }
-                let service = Unmanaged<SoundOutputSwitcher>.fromOpaque(userData).takeUnretainedValue()
-                DispatchQueue.main.async { service.switchToNextOutput() }
-                return noErr
-            }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &eventHandler)
-        }
-        let id = EventHotKeyID(signature: 0x5655_534F, id: 4) // 'VUSO'
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(shortcut.carbonKeyCode,
-                                         shortcut.carbonModifiers,
-                                         id,
-                                         GetEventDispatcherTarget(),
-                                         0,
-                                         &ref)
-        if status == noErr, let ref {
-            hotKeyRef = ref
-            registeredShortcut = shortcut
-            registrationFailed = false
-            SystemShortcutTakeover.claim(DefaultsKey.soundOutputSwitcherShortcut, shortcut: shortcut)
-        } else {
-            hotKeyRef = nil
-            registeredShortcut = nil
-            registrationFailed = true
-        }
+        installHandlerIfNeeded()
+        var handle: EventHotKeyRef?
+        let status = RegisterEventHotKey(shortcut.carbonKeyCode, shortcut.carbonModifiers,
+                                         Self.identifier, GetEventDispatcherTarget(), 0, &handle)
+        guard status == noErr, let handle else { registrationFailed = true; return }
+        registration = Registration(shortcut: shortcut, handle: handle)
+        registrationFailed = false
+        SystemShortcutTakeover.claim(DefaultsKey.soundOutputSwitcherShortcut, shortcut: shortcut)
+    }
+
+    private func installHandlerIfNeeded() {
+        guard eventHandler == nil else { return }
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        InstallEventHandler(GetEventDispatcherTarget(), { _, event, context in
+            guard let event, let context, SoundOutputSwitcher.matches(event) else {
+                return OSStatus(eventNotHandledErr)
+            }
+            let owner = Unmanaged<SoundOutputSwitcher>.fromOpaque(context).takeUnretainedValue()
+            DispatchQueue.main.async { owner.switchToNextOutput() }
+            return noErr
+        }, 1, &spec, context, &eventHandler)
+    }
+
+    private static func matches(_ event: EventRef) -> Bool {
+        var key = EventHotKeyID()
+        GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                          nil, MemoryLayout<EventHotKeyID>.size, nil, &key)
+        return key.id == identifier.id && key.signature == identifier.signature
     }
 
     /// Lets go of the global key while a shortcut field is listening, so the
@@ -101,12 +100,11 @@ final class SoundOutputSwitcher: ObservableObject {
     func suspendShortcut() { unregisterHotkey() }
 
     private func unregisterHotkey() {
-        if let hotKeyRef {
-            UnregisterEventHotKey(hotKeyRef)
+        if let registration {
+            UnregisterEventHotKey(registration.handle)
             SystemShortcutTakeover.release(DefaultsKey.soundOutputSwitcherShortcut)
         }
-        hotKeyRef = nil
-        registeredShortcut = nil
+        registration = nil
         registrationFailed = false
         lastSwitchFailed = false
     }

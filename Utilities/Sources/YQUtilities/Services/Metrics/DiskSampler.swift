@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Separate local volume eligibility from capacity and device metadata.
+// Modified by YQ Software Solutions on 2026-12-20: track per-disk activity and share registry traversal.
 
 import Darwin
 import Foundation
@@ -17,8 +19,27 @@ final class DiskSampler {
         var smart: DiskSMARTReading?
     }
 
-    private var previous: [String: (counters: DiskIOCounters, time: TimeInterval)] = [:]
-    private var sessionTotals: [String: DiskIOCounters] = [:]
+    private struct Activity {
+        var time: TimeInterval
+        var counters: DiskIOCounters
+        var totals = DiskIOCounters()
+
+        mutating func update(_ next: DiskIOCounters, at now: TimeInterval) -> (Double?, Double?) {
+            let elapsed = now - time
+            defer {
+                counters = next
+                time = now
+            }
+            guard elapsed > 0, elapsed <= DiskSampler.maxGap else { return (nil, nil) }
+            let read = next.read - min(next.read, counters.read)
+            let written = next.written - min(next.written, counters.written)
+            totals.read += read
+            totals.written += written
+            return (Double(read) / elapsed, Double(written) / elapsed)
+        }
+    }
+
+    private var activity: [String: Activity] = [:]
     private var metadataCache: [String: (metadata: DiskMetadata, updatedAt: TimeInterval, isFull: Bool)] = [:]
     private static let metadataRefreshInterval: TimeInterval = 30
     /// Panel closed: identity metadata only changes on (re)mount, so a full
@@ -34,37 +55,35 @@ final class DiskSampler {
 
     func sample(now: TimeInterval, refreshMetadata: Bool = true) -> DiskReading {
         let counters = Self.readCounters()
-        let devices = Self.mountedVolumes().map { volume -> DiskDeviceReading in
-            let metadata = metadata(for: volume, now: now, refresh: refreshMetadata)
-            let wholeDisk = metadata.wholeDisk
-            let counter = Self.bestCounter(from: metadata.ioCounterIDs, counters: counters)
-            let ioCounters = counter?.counters ?? DiskIOCounters()
-            let diskID = counter?.id ?? wholeDisk ?? metadata.bsdName ?? volume.mountPath
-            let rates = ratesAndTotals(for: diskID, counters: ioCounters, now: now)
-            let isInternal = metadata.isInternal ?? volume.isInternal
-            let isRemovable = metadata.isRemovable ?? volume.isRemovable
-            let isEjectable = (metadata.isEjectable ?? volume.isEjectable) || (!isInternal && isRemovable)
-            return DiskDeviceReading(id: volume.mountPath,
-                                     name: volume.name,
-                                     mountPath: volume.mountPath,
-                                     volumeUUID: volume.volumeUUID,
-                                     bsdName: metadata.bsdName,
-                                     wholeDisk: wholeDisk,
-                                     ioCounterID: counter?.id,
-                                     fileSystem: metadata.fileSystem
-                                         ?? DiskSupport.fileSystemLabel(type: volume.fileSystemType),
-                                     totalBytes: volume.totalBytes,
-                                     freeBytes: volume.freeBytes,
-                                     purgeableBytes: volume.purgeableBytes,
-                                     usedBytes: volume.usedBytes,
-                                     isInternal: isInternal,
-                                     isRemovable: isRemovable,
-                                     isEjectable: isEjectable,
-                                     smart: metadata.smart,
-                                     readBytesPerSec: rates.readBytesPerSec,
-                                     writeBytesPerSec: rates.writeBytesPerSec,
-                                     totalReadBytes: rates.totalRead,
-                                     totalWrittenBytes: rates.totalWritten)
+
+        // A mount keeps its own capacity and identity even when several volumes
+        // share a physical counter. Only a matched counter supplies ioCounterID.
+        func attachActivity(to device: inout DiskDeviceReading, candidates: [String]) {
+            let match = Self.bestCounter(from: candidates, counters: counters)
+            let key = match?.id ?? device.wholeDisk ?? device.bsdName ?? device.mountPath
+            let rates = ratesAndTotals(for: key, counters: match?.counters ?? DiskIOCounters(), now: now)
+            device.ioCounterID = match?.id
+            device.readBytesPerSec = rates.readBytesPerSec
+            device.writeBytesPerSec = rates.writeBytesPerSec
+            device.totalReadBytes = rates.totalRead
+            device.totalWrittenBytes = rates.totalWritten
+        }
+
+        let devices = Self.mountedVolumes().map { volume in
+            let info = metadata(for: volume, now: now, refresh: refreshMetadata)
+            let isInternal = info.isInternal ?? volume.isInternal
+            let isRemovable = info.isRemovable ?? volume.isRemovable
+            let isEjectable = (info.isEjectable ?? volume.isEjectable) || (!isInternal && isRemovable)
+            var device = DiskDeviceReading(
+                id: volume.mountPath, name: volume.name, mountPath: volume.mountPath,
+                volumeUUID: volume.volumeUUID, bsdName: info.bsdName, wholeDisk: info.wholeDisk,
+                fileSystem: info.fileSystem ?? DiskSupport.fileSystemLabel(type: volume.fileSystemType),
+                totalBytes: volume.totalBytes, freeBytes: volume.freeBytes,
+                purgeableBytes: volume.purgeableBytes, usedBytes: volume.usedBytes,
+                isInternal: isInternal, isRemovable: isRemovable, isEjectable: isEjectable,
+                smart: info.smart)
+            attachActivity(to: &device, candidates: info.ioCounterIDs)
+            return device
         }
         return DiskReading(devices: devices.sorted(by: sortVolumes))
     }
@@ -81,47 +100,24 @@ final class DiskSampler {
 
     private func ratesAndTotals(for diskID: String, counters: DiskIOCounters, now: TimeInterval)
         -> (readBytesPerSec: Double?, writeBytesPerSec: Double?, totalRead: UInt64?, totalWritten: UInt64?) {
-        defer { previous[diskID] = (counters, now) }
-        var totals = sessionTotals[diskID] ?? DiskIOCounters()
-        guard let prev = previous[diskID], now > prev.time, now - prev.time <= Self.maxGap else {
-            sessionTotals[diskID] = totals
-            return (nil, nil, totals.read, totals.written)
-        }
-
-        let speed = MetricFormat.diskSpeed(previous: prev.counters, current: counters, elapsed: now - prev.time)
-        if counters.read >= prev.counters.read {
-            totals.read += counters.read - prev.counters.read
-        }
-        if counters.written >= prev.counters.written {
-            totals.written += counters.written - prev.counters.written
-        }
-        sessionTotals[diskID] = totals
-        return (speed.read, speed.write, totals.read, totals.written)
+        var disk = activity[diskID] ?? Activity(time: now, counters: counters)
+        let (read, write) = disk.update(counters, at: now)
+        activity[diskID] = disk
+        return (read, write, disk.totals.read, disk.totals.written)
     }
 
     private func metadata(for volume: MountedVolume, now: TimeInterval, refresh: Bool) -> DiskMetadata {
-        if let cached = metadataCache[volume.mountPath],
-           now - cached.updatedAt < Self.metadataRefreshInterval,
-           cached.isFull || !refresh {
-            return cached.metadata
+        let path = volume.mountPath
+        if let entry = metadataCache[path], entry.isFull || !refresh {
+            // Reuse physical APFS identity across background samples. Capacity
+            // still comes from this tick's mounted volume, including real zeros.
+            let lifetime = entry.isFull && !refresh
+                ? Self.backgroundMetadataRefreshInterval : Self.metadataRefreshInterval
+            if now - entry.updatedAt < lifetime { return entry.metadata }
         }
-        // Panel closed: keep reusing the last full lookup instead of building a
-        // lightweight identity. Synthesized APFS BSD names carry no
-        // IOBlockStorageDriver statistics (they live on the physical store, e.g.
-        // disk0), so a lightweight identity would zero the IO metric and fork
-        // session totals under a new disk ID. Capacity is read separately on
-        // every sample and never falls back to this identity cache, even when
-        // the current free or used count is zero. A background cold start pays
-        // a single diskutil run per volume.
-        if !refresh,
-           let cached = metadataCache[volume.mountPath],
-           cached.isFull,
-           now - cached.updatedAt < Self.backgroundMetadataRefreshInterval {
-            return cached.metadata
-        }
-        let metadata = Self.diskutilInfo(for: volume.mountPath)
-        metadataCache[volume.mountPath] = (metadata, now, true)
-        return metadata
+        let result = Self.diskutilInfo(for: path)
+        metadataCache[path] = (result, now, true)
+        return result
     }
 
     private func sortVolumes(_ lhs: DiskDeviceReading, _ rhs: DiskDeviceReading) -> Bool {
@@ -147,50 +143,32 @@ final class DiskSampler {
     }
 
     private static func mountedVolumes() -> [MountedVolume] {
-        let keys: Set<URLResourceKey> = [
-            .volumeNameKey,
-            .volumeLocalizedNameKey,
-            .volumeTotalCapacityKey,
-            .volumeAvailableCapacityKey,
-            .volumeIsInternalKey,
-            .volumeIsReadOnlyKey,
-            .volumeIsRemovableKey,
-            .volumeIsEjectableKey,
-            .volumeIsLocalKey,
-            .volumeUUIDStringKey,
+        let properties: Set<URLResourceKey> = [
+            .volumeNameKey, .volumeLocalizedNameKey, .volumeUUIDStringKey, .volumeIsLocalKey,
+            .volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeIsReadOnlyKey,
+            .volumeIsInternalKey, .volumeIsRemovableKey, .volumeIsEjectableKey
         ]
-        guard let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys),
-                                                               options: [.skipHiddenVolumes]) else {
-            return []
+        let mounts = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(properties),
+                                                           options: [.skipHiddenVolumes]) ?? []
+        var result: [MountedVolume] = []
+        result.reserveCapacity(mounts.count)
+        for mount in mounts {
+            guard let resource = try? mount.resourceValues(forKeys: properties), resource.volumeIsLocal != false,
+                  let size = positiveUInt(resource.volumeTotalCapacity), size > 0 else { continue }
+            // A missing free space measurement must never trigger a full disk alert.
+            let free = positiveUInt(resource.volumeAvailableCapacity)
+            let important = importantFree(for: mount, isReadOnly: resource.volumeIsReadOnly == true)
+            guard let capacity = DiskSupport.capacity(total: size, rawFree: free, importantFree: important) else { continue }
+            let identity = statfsIdentity(for: mount.path)
+            let label = resource.volumeLocalizedName ?? resource.volumeName ?? mount.lastPathComponent
+            result.append(MountedVolume(
+                name: label.isEmpty ? mount.path : label, mountPath: mount.path, volumeUUID: resource.volumeUUIDString,
+                totalBytes: size, freeBytes: capacity.free, purgeableBytes: capacity.purgeable, usedBytes: capacity.used,
+                isInternal: resource.volumeIsInternal == true, isRemovable: resource.volumeIsRemovable == true,
+                isEjectable: resource.volumeIsEjectable == true, bsdName: identity.bsdName,
+                fileSystemType: identity.fileSystemType))
         }
-
-        return urls.compactMap { url in
-            guard let values = try? url.resourceValues(forKeys: keys),
-                  values.volumeIsLocal != false,
-                  let total = positiveUInt(values.volumeTotalCapacity),
-                  total > 0 else { return nil }
-            // Missing capacity is not evidence that a volume is full. As with
-            // a missing total, leave it out until a current reading is available.
-            guard let capacity = DiskSupport.capacity(
-                total: total,
-                rawFree: positiveUInt(values.volumeAvailableCapacity),
-                importantFree: importantFree(for: url, isReadOnly: values.volumeIsReadOnly == true)
-            ) else { return nil }
-            let name = values.volumeLocalizedName ?? values.volumeName ?? url.lastPathComponent
-            let identity = statfsIdentity(for: url.path)
-            return MountedVolume(name: name.isEmpty ? url.path : name,
-                                 mountPath: url.path,
-                                 volumeUUID: values.volumeUUIDString,
-                                 totalBytes: total,
-                                 freeBytes: capacity.free,
-                                 purgeableBytes: capacity.purgeable,
-                                 usedBytes: capacity.used,
-                                 isInternal: values.volumeIsInternal ?? false,
-                                 isRemovable: values.volumeIsRemovable ?? false,
-                                 isEjectable: values.volumeIsEjectable ?? false,
-                                 bsdName: identity.bsdName,
-                                 fileSystemType: identity.fileSystemType)
-        }
+        return result
     }
 
     private static func statfsIdentity(for mountPath: String) -> (bsdName: String?, fileSystemType: String?) {
@@ -279,13 +257,8 @@ final class DiskSampler {
         guard let identifier, !identifier.isEmpty else { return nil }
         let trimmed = identifier.replacingOccurrences(of: "/dev/", with: "")
         guard trimmed.hasPrefix("disk") else { return nil }
-        var index = trimmed.index(trimmed.startIndex, offsetBy: 4)
-        let numberStart = index
-        while index < trimmed.endIndex, trimmed[index].isNumber {
-            index = trimmed.index(after: index)
-        }
-        guard index > numberStart else { return nil }
-        return String(trimmed[..<index])
+        let digits = trimmed.dropFirst(4).prefix { $0.isNumber }
+        return digits.isEmpty ? nil : "disk" + digits
     }
 
     private static func runDiskutilInfo(_ mountPath: String) -> [String: Any]? {
@@ -302,51 +275,31 @@ final class DiskSampler {
     }
 
     static func readCounters() -> [String: DiskIOCounters] {
-        var counters = readBlockStorageCounters()
-        for (key, value) in readMediaCounters() where counters[key] == nil {
-            counters[key] = value
+        // Media may report both partition and whole-disk entries. Driver
+        // statistics win where both sources report the same device.
+        let drivers = registryCounters("IOBlockStorageDriver", name: wholeDiskBSDName) { stats in
+            DiskIOCounters(read: DiskSupport.uint(stats["Bytes (Read)"]) ?? 0,
+                           written: DiskSupport.uint(stats["Bytes (Write)"]) ?? 0)
         }
-        return counters
+        let media = registryCounters("IOMedia", name: { property("BSD Name", from: $0) as? String },
+                                     decode: counters)
+        return drivers.merging(media) { driver, _ in driver }
     }
 
-    private static func readBlockStorageCounters() -> [String: DiskIOCounters] {
-        var iterator = io_iterator_t()
-        guard IOServiceGetMatchingServices(kIOMainPortDefault,
-                                           IOServiceMatching("IOBlockStorageDriver"),
+    private static func registryCounters(_ service: String,
+                                         name: (io_registry_entry_t) -> String?,
+                                         decode: ([String: Any]) -> DiskIOCounters?) -> [String: DiskIOCounters] {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(service),
                                            &iterator) == kIOReturnSuccess else { return [:] }
         defer { IOObjectRelease(iterator) }
-
         var result: [String: DiskIOCounters] = [:]
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
-            if let bsdName = wholeDiskBSDName(descendingFrom: service),
-               let stats = property("Statistics", from: service) as? [String: Any] {
-                result[bsdName] = DiskIOCounters(read: DiskSupport.uint(stats["Bytes (Read)"]) ?? 0,
-                                                 written: DiskSupport.uint(stats["Bytes (Write)"]) ?? 0)
-            }
-            IOObjectRelease(service)
-            service = IOIteratorNext(iterator)
-        }
-        return result
-    }
-
-    private static func readMediaCounters() -> [String: DiskIOCounters] {
-        var iterator = io_iterator_t()
-        guard IOServiceGetMatchingServices(kIOMainPortDefault,
-                                           IOServiceMatching("IOMedia"),
-                                           &iterator) == kIOReturnSuccess else { return [:] }
-        defer { IOObjectRelease(iterator) }
-
-        var result: [String: DiskIOCounters] = [:]
-        var media = IOIteratorNext(iterator)
-        while media != 0 {
-            if let bsdName = property("BSD Name", from: media) as? String,
-               let stats = property("Statistics", from: media) as? [String: Any],
-               let counters = counters(from: stats) {
-                result[bsdName] = counters
-            }
-            IOObjectRelease(media)
-            media = IOIteratorNext(iterator)
+        while case let entry = IOIteratorNext(iterator), entry != 0 {
+            defer { IOObjectRelease(entry) }
+            guard let id = name(entry),
+                  let stats = property("Statistics", from: entry) as? [String: Any],
+                  let reading = decode(stats) else { continue }
+            result[id] = reading
         }
         return result
     }
@@ -375,14 +328,9 @@ final class DiskSampler {
         }
         defer { IOObjectRelease(iterator) }
 
-        var child = IOIteratorNext(iterator)
-        while child != 0 {
-            if let name = wholeDiskBSDName(descendingFrom: child) {
-                IOObjectRelease(child)
-                return name
-            }
-            IOObjectRelease(child)
-            child = IOIteratorNext(iterator)
+        while case let child = IOIteratorNext(iterator), child != 0 {
+            defer { IOObjectRelease(child) }
+            if let disk = wholeDiskBSDName(descendingFrom: child) { return disk }
         }
         return nil
     }

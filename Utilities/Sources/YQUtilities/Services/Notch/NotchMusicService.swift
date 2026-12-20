@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Route adapter messages and coordinate playback transitions.
 
 import AppKit
 import Combine
@@ -135,57 +136,51 @@ final class NotchMusicService: ObservableObject {
         var cachedImage: NSImage?
         var cachedTint: NotchArtworkTint?
         let reader = NotchMusicPipeReader { [weak self] data in
-            let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            if let reply, reply["validationRequest"] != nil {
-                DispatchQueue.main.async {
-                    guard let self, self.generation == requested else { return }
-                    self.receiveValidation(reply)
+            // Route every response through the same generation check, including
+            // acknowledgements that don't carry any track metadata.
+            func deliver(_ action: @escaping (NotchMusicService) -> Void) {
+                DispatchQueue.main.async { [weak self] in
+                    if let self, self.generation == requested { action(self) }
                 }
-                return
             }
-            if let reply,
-               reply["queueRequest"] != nil || reply["queueAction"] != nil {
-                DispatchQueue.main.async {
-                    guard let self, self.generation == requested else { return }
-                    self.receiveQueue(reply)
+            let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            if let fields {
+                if fields["validationRequest"] != nil {
+                    return deliver { $0.receiveValidation(fields) }
                 }
-                return
-            }
-            if let sent = reply?["sent"] as? Bool {
-                DispatchQueue.main.async {
-                    guard let self, self.generation == requested else { return }
-                    self.commandFailed = !sent
+                if fields["queueRequest"] != nil || fields["queueAction"] != nil {
+                    return deliver { $0.receiveQueue(fields) }
                 }
-                return
+                if let sent = fields["sent"] as? Bool {
+                    return deliver { $0.commandFailed = !sent }
+                }
             }
-            var next = NotchPlayback.decode(data, previousArtwork: playerArtwork,
-                                           commandContext: reply.flatMap(NotchPlaybackContext.init(reply:)),
-                                           canSendCommandsDirectly: reply?["canSendCommandsDirectly"] as? Bool == true)
-            playerArtwork = next?.track.artworkData
-            // A cover already found for a Firefox-family browser replaces
-            // the player's missing or small cover before it is decoded.
-            if let playback = next, let cover = NotchBrowserArtwork.shared.artwork(for: playback) {
-                next = playback.withArtwork(cover)
+
+            let original = NotchPlayback.decode(
+                data, previousArtwork: playerArtwork,
+                commandContext: fields.flatMap(NotchPlaybackContext.init(reply:)),
+                canSendCommandsDirectly: fields?["canSendCommandsDirectly"] as? Bool == true
+            )
+            playerArtwork = original?.track.artworkData
+            let displayed = original.map { track in
+                NotchBrowserArtwork.shared.artwork(for: track).map { track.withArtwork($0) } ?? track
             }
-            if cachedArtwork != next?.track.artworkData {
-                cachedArtwork = next?.track.artworkData
-                cachedImage = cachedArtwork.flatMap { ImageThumbnailer.thumbnail(data: $0, pointSize: 160, scale: 2) }
+            let bytes = displayed?.track.artworkData
+            if bytes != cachedArtwork {
+                cachedArtwork = bytes
+                cachedImage = bytes.flatMap { ImageThumbnailer.thumbnail(data: $0, pointSize: 160, scale: 2) }
                 cachedTint = cachedImage.flatMap(NotchMusicService.artworkTint(of:))
             }
-            let image = cachedImage
-            let tint = cachedTint
-            let automatic = reply?["sourceIsAutomatic"] as? Bool
-            let selectedPID = automatic == false ? NotchPlaybackSource.decodePID(reply?["selectedPID"]) : nil
-            let sources = NotchPlaybackSource.decode(reply?["sources"], selectedPID: selectedPID)
-            DispatchQueue.main.async {
-                guard let self, self.generation == requested,
-                      self.acceptsSourceReply(automatic: automatic, sources: sources) else { return }
-                // A pipe reply may still be decoding when the player stops
-                // or restarts. Only the accepted adapter may start or cancel
-                // a lookup, including while a chosen source is restored.
-                self.requestBrowserArtwork(for: next)
-                self.receive(Reading(playback: next, artwork: image, tint: tint, sources: sources,
-                                     automatic: automatic, selectedPID: selectedPID))
+
+            let automatic = fields?["sourceIsAutomatic"] as? Bool
+            let pid = automatic == false ? NotchPlaybackSource.decodePID(fields?["selectedPID"]) : nil
+            let reading = Reading(playback: displayed, artwork: cachedImage, tint: cachedTint,
+                                  sources: NotchPlaybackSource.decode(fields?["sources"], selectedPID: pid),
+                                  automatic: automatic, selectedPID: pid)
+            deliver { service in
+                guard service.acceptsSourceReply(automatic: automatic, sources: reading.sources) else { return }
+                service.requestBrowserArtwork(for: reading.playback)
+                service.receive(reading)
             }
         }
         output.fileHandleForReading.readabilityHandler = { handle in
@@ -224,14 +219,12 @@ final class NotchMusicService: ObservableObject {
     /// reaches it. That reading is not shown, so the automatic player does not
     /// flash. A choice the adapter reports gone is forgotten.
     private func acceptsSourceReply(automatic: Bool?, sources: [NotchPlaybackSource]) -> Bool {
-        let restoring = restoringSource
-        restoringSource = false
-        guard automatic == true, let chosenSource else { return true }
-        guard sources.contains(where: { $0.selection == chosenSource }) else {
-            self.chosenSource = nil
-            return true
+        defer { restoringSource = false }
+        if automatic == true, let choice = chosenSource {
+            if sources.contains(where: { $0.selection == choice }) { return !restoringSource }
+            chosenSource = nil
         }
-        return !restoring
+        return true
     }
 
     /// A player moving on to its next song can clear its metadata for a
@@ -245,23 +238,23 @@ final class NotchMusicService: ObservableObject {
         // A player that still lists a song when another player's paused song
         // takes its place was paused. During a gap it had left, the song it
         // lists again can be its next one, still loading.
-        let listing = gapWork == nil ? reading.sources : []
-        if let current = playback, !awaitingPlayback,
-           NotchTrackChange.isBetweenSongs(reading.playback, after: current, sources: listing) {
-            gapReading = reading
-            guard gapWork == nil else { return }
-            let requested = generation
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.generation == requested, let reading = self.gapReading else { return }
-                self.endPlaybackGap()
-                self.apply(reading)
-            }
-            gapWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + NotchPlayback.gapGracePeriod, execute: work)
-            return
+        let waiting = gapWork != nil
+        guard !awaitingPlayback, let current = playback,
+              NotchTrackChange.isBetweenSongs(reading.playback, after: current,
+                                               sources: waiting ? [] : reading.sources) else {
+            endPlaybackGap()
+            return apply(reading)
         }
-        endPlaybackGap()
-        apply(reading)
+
+        gapReading = reading
+        if waiting { return }
+        let deadline = DispatchWorkItem { [weak self, generation] in
+            guard let self, self.generation == generation, let latest = self.gapReading else { return }
+            self.endPlaybackGap()
+            self.apply(latest)
+        }
+        gapWork = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + NotchPlayback.gapGracePeriod, execute: deadline)
     }
 
     private func endPlaybackGap() {
@@ -357,20 +350,16 @@ final class NotchMusicService: ObservableObject {
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
               let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         var pixel = [UInt8](repeating: 0, count: 4)
-        let drawn = pixel.withUnsafeMutableBytes { buffer -> Bool in
+        return pixel.withUnsafeMutableBytes { buffer -> NotchArtworkTint? in
             guard let base = buffer.baseAddress,
-                  let context = CGContext(data: base, width: 1, height: 1, bitsPerComponent: 8,
-                                          bytesPerRow: 4, space: space,
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            else { return false }
-            context.interpolationQuality = .medium
-            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-            return true
+                  let canvas = CGContext(data: base, width: 1, height: 1, bitsPerComponent: 8,
+                                         bytesPerRow: 4, space: space,
+                                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            canvas.interpolationQuality = .medium
+            canvas.draw(cgImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            func channel(_ offset: Int) -> Double { Double(buffer[offset]) / 255 }
+            return NotchArtworkTint.from(red: channel(0), green: channel(1), blue: channel(2))
         }
-        guard drawn else { return nil }
-        return NotchArtworkTint.from(red: Double(pixel[0]) / 255,
-                                     green: Double(pixel[1]) / 255,
-                                     blue: Double(pixel[2]) / 255)
     }
 
     func stop() {
@@ -397,13 +386,7 @@ final class NotchMusicService: ObservableObject {
         queueVisible = false
         NotchLyricsService.shared.hide()
         NotchBrowserArtwork.shared.cancel()
-        queueRequest = nil
-        queueReply = nil
-        upcoming = nil
-        queueCovers = .init()
-        queueLoading = false
-        queueActionPending = false
-        queueActionFailed = false
+        clearQueue(discardCovers: true)
         generation = UUID()
         output?.fileHandleForReading.readabilityHandler = nil
         try? input?.fileHandleForWriting.close()
@@ -431,10 +414,13 @@ final class NotchMusicService: ObservableObject {
         // Choosing what is already in effect changes nothing in the adapter,
         // so the page, its lyrics and the island's size stay as they are. A
         // choice stays in effect while the automatic player fills its gap.
-        if selection == nil ? sourceIsAutomatic
-            : !sourceIsAutomatic && selectedSourcePID == selection?.pid { return }
-        guard selection == nil || sources.contains(where: { $0.selection == selection }),
-              send(.source(selection)) else { return }
+        switch selection {
+        case nil: guard !sourceIsAutomatic else { return }
+        case let source?:
+            guard sourceIsAutomatic || selectedSourcePID != source.pid,
+                  sources.contains(where: { $0.selection == source }) else { return }
+        }
+        guard send(.source(selection)) else { return }
         chosenSource = selection
         cancelAutomationAction()
         setQueueVisible(false)
@@ -451,19 +437,23 @@ final class NotchMusicService: ObservableObject {
 
     func setQueueVisible(_ visible: Bool) {
         queueVisible = visible && NotchQueueSupport.isEnabled() && playback != nil
-        guard queueVisible else {
+        if queueVisible {
+            if queueRequest == nil { refreshQueue() }
+        } else {
             commandWriter.setQueueRequest(nil)
             if queueRequest != nil { send(.queueStop) }
-            queueRequest = nil
-            queueReply = nil
-            upcoming = nil
-            queueLoading = false
-            queueActionPending = false
-            queueActionFailed = false
-            return
+            clearQueue(discardCovers: false)
         }
-        guard queueRequest == nil else { return }
-        refreshQueue()
+    }
+
+    private func clearQueue(discardCovers: Bool) {
+        queueRequest = nil
+        queueReply = nil
+        upcoming = nil
+        if discardCovers { queueCovers = .init() }
+        queueLoading = false
+        queueActionPending = false
+        queueActionFailed = false
     }
 
     func syncQueuePreference() {
@@ -551,12 +541,12 @@ final class NotchMusicService: ObservableObject {
     @discardableResult
     func send(_ command: Command, context: NotchPlaybackContext?) -> Bool {
         switch command {
-        case .queue, .queuePlay: guard queueVisible, NotchQueueSupport.isEnabled() else { return false }
-        default: break
-        }
-        switch command {
-        case .source, .queueStop: break
-        default: guard playback != nil else { return false }
+        case .source, .queueStop:
+            break
+        case .queue, .queuePlay:
+            guard queueVisible, NotchQueueSupport.isEnabled(), playback != nil else { return false }
+        default:
+            guard playback != nil else { return false }
         }
         guard process?.isRunning == true, let input else { return false }
         if command.requiresPlaybackContext {
@@ -593,10 +583,16 @@ final class NotchMusicService: ObservableObject {
     func canPerform(_ command: Command) -> Bool {
         guard let playback, playback.commandContext != nil, !commandPending else { return false }
         if case .seek = command { return canSeek }
-        if playback.canSendCommandsDirectly { return !lacksTrackSkipping(command) }
-        guard let available = automationAvailability, available.access == .granted else { return false }
-        if command == .toggle { return available.capabilities.canToggle }
-        return available.capabilities.event(for: command, isPlaying: playback.isPlaying) != nil
+        switch (playback.canSendCommandsDirectly, automationAvailability) {
+        case (true, _):
+            return !lacksTrackSkipping(command)
+        case (false, let inspected?) where inspected.access == .granted:
+            let capabilities = inspected.capabilities
+            return command == .toggle ? capabilities.canToggle
+                : capabilities.event(for: command, isPlaying: playback.isPlaying) != nil
+        default:
+            return false
+        }
     }
 
     /// The player itself says it cannot skip this way, so the button is hidden.
@@ -615,21 +611,24 @@ final class NotchMusicService: ObservableObject {
     }
 
     private func updateAutomation(for playback: NotchPlayback?) {
-        if let action = automationAction, action.playback.commandContext != playback?.commandContext { cancelAutomationAction() }
-        guard let playback, !playback.canSendCommandsDirectly, let target = NotchMusicAutomation.Target(playback) else {
-            automationDiscovery.cancel()
-            automationConsentCancellation.cancel()
-            automationTarget = nil
+        if let action = automationAction, action.playback.commandContext != playback?.commandContext {
+            cancelAutomationAction()
+        }
+        let candidate = playback.flatMap { reading in
+            reading.canSendCommandsDirectly ? nil : NotchMusicAutomation.Target(reading)
+        }
+        if let candidate, candidate == automationTarget { return }
+
+        automationDiscovery.cancel()
+        automationConsentCancellation.cancel()
+        automationTarget = candidate
+        guard let target = candidate else {
             automationAvailability = nil
             cancelAutomationAction()
             return
         }
-        guard target != automationTarget else { return }
-        automationConsentCancellation.cancel()
-        automationDiscovery.cancel()
         let cancellation = DispatchWorkItem {}
         automationDiscovery = cancellation
-        automationTarget = target
         // Every page that shows the controls asks for a fresh look at the
         // same player. Its last answer stays on screen until the new one
         // lands, instead of the fallback row flashing on each open; sending
@@ -650,24 +649,25 @@ final class NotchMusicService: ObservableObject {
     /// Consent never queues the old gesture. The next press supplies a fresh
     /// recording context, which is re-read again before any Apple Event is sent.
     func requestAutomationAccess() {
-        guard !requestingAutomation, let available = automationAvailability,
-              available.access == .consent, available.target.isCurrent else { return }
+        guard !requestingAutomation, let available = automationAvailability, available.access == .consent else { return }
+        let target = available.target
+        guard target.isCurrent else { return }
+
         requestingAutomation = true
-        let requested = generation
-        let context = playback?.commandContext
         let cancellation = DispatchWorkItem {}
         automationConsentCancellation = cancellation
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            if !cancellation.isCancelled, available.target.isCurrent {
-                _ = AppleScriptRunner.consentToAutomate(bundleID: available.target.bundleIdentifier)
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.requestingAutomation = false
-                guard !cancellation.isCancelled, self.generation == requested, self.playback?.commandContext == context,
-                      self.automationTarget == available.target else { return }
-                self.refreshAutomation()
-            }
+        let finish = { [weak self, generation, context = playback?.commandContext] in
+            guard let self else { return }
+            self.requestingAutomation = false
+            guard !cancellation.isCancelled, generation == self.generation,
+                  context == self.playback?.commandContext, target == self.automationTarget else { return }
+            self.refreshAutomation()
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            // A cancelled or vanished player still needs to release the pending UI.
+            defer { DispatchQueue.main.async { finish() } }
+            guard !cancellation.isCancelled, target.isCurrent else { return }
+            _ = AppleScriptRunner.consentToAutomate(bundleID: target.bundleIdentifier)
         }
     }
 
@@ -695,23 +695,30 @@ final class NotchMusicService: ObservableObject {
 
     private func receiveValidation(_ reply: [String: Any]) {
         guard awaitingAutomationValidation, let action = automationAction,
-              reply["validationRequest"] as? String == action.id.uuidString else { return }
+              let request = reply["validationRequest"] as? String, request == action.id.uuidString else { return }
         awaitingAutomationValidation = false
-        guard reply["validationOK"] as? Bool == true, playback?.commandContext == action.playback.commandContext else {
-            cancelAutomationAction(); commandFailed = true; return
+        guard reply["validationOK"] as? Bool == true,
+              action.playback.commandContext == playback?.commandContext else {
+            cancelAutomationAction()
+            commandFailed = true
+            return
         }
-        automationTimeout?.cancel(); automationTimeout = nil
+        automationTimeout?.cancel()
+        automationTimeout = nil
+
+        // A later command can take ownership while delivery is in progress.
         let cancellation = automationCancellation
         let validatedAt = ProcessInfo.processInfo.systemUptime
-        queue.async { [weak self] in
-            let succeeded = NotchMusicAutomation.send(action.command, playback: action.playback,
+        let complete = { [weak self, id = action.id] (delivered: Bool) in
+            guard let self, !cancellation.isCancelled, self.automationAction?.id == id else { return }
+            self.cancelAutomationAction()
+            self.commandFailed = !delivered
+            if !delivered { self.refreshAutomation() }
+        }
+        queue.async {
+            let delivered = NotchMusicAutomation.send(action.command, playback: action.playback,
                 availability: action.availability, cancellation: cancellation, validatedAt: validatedAt)
-            DispatchQueue.main.async {
-                guard let self, !cancellation.isCancelled, self.automationAction?.id == action.id else { return }
-                self.cancelAutomationAction()
-                self.commandFailed = !succeeded
-                if !succeeded { self.refreshAutomation() }
-            }
+            DispatchQueue.main.async { complete(delivered) }
         }
     }
 
@@ -737,16 +744,21 @@ private final class NotchMusicPipeReader {
         // Backpressure keeps native metadata bursts from queuing unbounded
         // buffers. The pipe invokes this off-main and delivery never waits on UI.
         queue.sync {
-            self.buffer.append(data)
-            if self.buffer.count > RadialNowPlayingSupport.maximumAdapterReplyBytes {
-                self.buffer.removeAll(keepingCapacity: false)
+            guard data.count <= RadialNowPlayingSupport.maximumAdapterReplyBytes - buffer.count else {
+                buffer = Data()
                 return
             }
-            while let end = self.buffer.firstIndex(of: 0x0A) {
-                let line = Data(self.buffer[..<end])
-                self.buffer.removeSubrange(...end)
-                self.receive(line)
+            // The previous tail has no newline. Scan only the new bytes,
+            // keeping any incomplete UTF-8 sequence intact for the next call.
+            var start = data.startIndex
+            for end in data.indices where data[end] == 0x0A {
+                buffer.append(contentsOf: data[start..<end])
+                let line = buffer
+                buffer = Data()
+                receive(line)
+                start = data.index(after: end)
             }
+            buffer.append(contentsOf: data[start...])
         }
     }
 }

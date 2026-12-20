@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import SwiftUI
@@ -808,19 +809,19 @@ struct CommandBarView: View {
     /// Everything the eye gets from a row, said in words: the name, where it
     /// lives, its value or shortcut, and the states that are only a colour.
     private func accessibilityLabel(_ entry: CommandBarEntry) -> String {
-        var parts = [entry.title, entry.subtitle]
-        if let value = entry.answerValue { parts.append(value) }
-        if let shortcut = service.rowShortcut(for: entry)?.displayString
-            ?? entry.shortcut?.displayString ?? entry.menuShortcut { parts.append(shortcut) }
-        if entry.isActive { parts.append(text.stateOn) }
-        if service.isPinned(entry) { parts.append(text.pinnedTitle) }
+        let shortcut = service.rowShortcut(for: entry)?.displayString
+            ?? entry.shortcut?.displayString ?? entry.menuShortcut
+        let state = entry.isActive ? text.stateOn : nil
+        let pin = service.isPinned(entry) ? text.pinnedTitle : nil
+        let notice: String?
         switch entry.trouble {
-        case .needsSetup(let feature, _): parts.append(String(format: text.needsSetupFormat, feature))
-        case .needsPermission: parts.append(text.needsPermissionHint)
-        case .warning(let message): parts.append(message)
-        case nil: break
+        case .warning(let message): notice = message
+        case .needsPermission: notice = text.needsPermissionHint
+        case .needsSetup(let feature, _): notice = String(format: text.needsSetupFormat, feature)
+        case nil: notice = nil
         }
-        return parts.filter { !$0.isEmpty }.joined(separator: ", ")
+        let fields: [String?] = [entry.title, entry.subtitle, entry.answerValue, shortcut, state, pin, notice]
+        return fields.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     /// The title with the letters that actually matched in accent, so the row
@@ -828,44 +829,53 @@ struct CommandBarView: View {
     @ViewBuilder
     private func titleView(_ entry: CommandBarEntry) -> some View {
         if entry.isAnswer {
-            let font = Font.system(size: 17, weight: .semibold, design: .rounded)
+            let rounded = Font.system(size: 17, weight: .semibold, design: .rounded)
+            // Colour codes mix digits and letters, so keep their natural spacing.
             Text(entry.title)
-                // Tabular digits keep a sum steady while typing; in a color
-                // value they leave gaps between letters and digits.
-                .font(entry.isColor ? font : font.monospacedDigit())
+                .font(entry.isColor ? rounded : rounded.monospacedDigit())
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
         } else {
             let offsets = service.highlightOffsets(for: entry)
-            if offsets.isEmpty {
-                Text(entry.title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(entry.title)
-            } else {
-                Text(highlighted(entry.title, offsets: offsets))
-                    .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+            Group {
+                if offsets.isEmpty {
+                    Text(entry.title).foregroundStyle(.primary).help(entry.title)
+                } else {
+                    Text(highlighted(entry.title, offsets: offsets))
+                }
             }
+            .font(.system(size: 13, weight: .medium))
+            .lineLimit(1)
+            .truncationMode(.tail)
         }
     }
 
     private func highlighted(_ title: String, offsets: Set<Int>) -> AttributedString {
+        // Append a whole run at once. Offsets count user-visible characters.
         var result = AttributedString()
-        for (index, character) in title.enumerated() {
-            var piece = AttributedString(String(character))
-            if offsets.contains(index) {
-                piece.foregroundColor = UtilityStyle.accent
-                piece.font = .system(size: 13, weight: .bold)
+        var start = title.startIndex
+        var highlighted = offsets.contains(0)
+        func flush(to end: String.Index) {
+            guard start != end else { return }
+            var run = AttributedString(String(title[start..<end]))
+            if highlighted {
+                run.foregroundColor = UtilityStyle.accent
+                run.font = .system(size: 13, weight: .bold)
             } else {
-                piece.foregroundColor = .primary
+                run.foregroundColor = .primary
             }
-            result.append(piece)
+            result.append(run)
+            start = end
         }
+        for (offset, index) in title.indices.enumerated() {
+            let next = offsets.contains(offset)
+            if next != highlighted {
+                flush(to: index)
+                highlighted = next
+            }
+        }
+        flush(to: title.endIndex)
         return result
     }
 
@@ -1091,9 +1101,9 @@ struct CommandBarView: View {
             uninstallReviewHeader
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
+                    let groups = Dictionary(grouping: uninstaller.items, by: \.category)
                     ForEach(AppUninstaller.Category.allCases, id: \.self) { category in
-                        let group = uninstaller.items.filter { $0.category == category }
-                        if !group.isEmpty {
+                        if let group = groups[category] {
                             uninstallCategoryGroup(group, category: category)
                         }
                     }
@@ -1113,36 +1123,34 @@ struct CommandBarView: View {
     /// small floating window, so nothing here is rebuilt from scratch.
     @ViewBuilder
     private var uninstallHomebrewStatus: some View {
-        if uninstaller.homebrewCheckFailed {
-            UninstallerHomebrewFailureNote(onRetry: uninstaller.retryHomebrewCheck)
-                .padding(.horizontal, 17)
-        } else if let package = uninstaller.selectedHomebrewPackage {
-            if let status = homebrew.operationStatus,
-               status.action == .uninstall,
-               status.package?.id == package.id {
-                HomebrewOperationOutputView(homebrew: homebrew, output: .status(status), compact: true)
-                    .padding(.horizontal, 17)
-                if let tap = homebrew.untrustedTap {
-                    HomebrewTrustCard(tap: tap, compact: true)
-                        .padding(.horizontal, 17)
+        Group {
+            if uninstaller.homebrewCheckFailed {
+                UninstallerHomebrewFailureNote(onRetry: uninstaller.retryHomebrewCheck)
+            } else if let package = uninstaller.selectedHomebrewPackage {
+                if let status = homebrew.operationStatus, status.action == .uninstall,
+                   status.package?.id == package.id {
+                    HomebrewOperationOutputView(homebrew: homebrew, output: .status(status), compact: true)
+                    if let tap = homebrew.untrustedTap {
+                        HomebrewTrustCard(tap: tap, compact: true)
+                    }
+                    if let error = homebrew.errorMessage, !error.isEmpty {
+                        uninstallLabel(error, symbol: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                } else {
+                    let title = String(format: l10n.s.uninstallerHomebrewPackageFormat, package.displayName)
+                    uninstallLabel(title, symbol: "shippingbox").foregroundStyle(.secondary)
                 }
-                if let error = homebrew.errorMessage, !error.isEmpty {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 17)
-                }
-            } else {
-                Label(String(format: l10n.s.uninstallerHomebrewPackageFormat, package.displayName),
-                      systemImage: "shippingbox")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 17)
+                Divider()
             }
-            Divider().padding(.horizontal, 17)
         }
+        .padding(.horizontal, 17)
+    }
+
+    private func uninstallLabel(_ title: String, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.system(size: 9.5))
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var uninstallReviewHeader: some View {

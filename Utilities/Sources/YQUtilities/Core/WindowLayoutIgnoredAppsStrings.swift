@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified 20 December 2026 by YQ Software Solutions for Orbit Utilities.
 
 import Foundation
 
@@ -13,30 +14,11 @@ struct WindowLayoutIgnoredAppsStrings {
 
 extension FeatureStrings {
     static func windowLayoutIgnoredApps(_ language: AppLanguage) -> WindowLayoutIgnoredAppsStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .uk: return .uk
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        }
+        WindowLayoutIgnoredAppsStrings.translation(for: language)
     }
 }
 
-extension WindowLayoutIgnoredAppsStrings {
+extension WindowLayoutIgnoredAppsStrings: OrbitLanguageCatalog {
     static let enUS = WindowLayoutIgnoredAppsStrings(sectionTitle: "Ignore apps", listTitle: "Pause in these apps", addButton: "Add an app…", removeButton: "Remove", caption: "Window Layout does not use mouse or keyboard input while one of these apps is focused.")
 
     static let nl = WindowLayoutIgnoredAppsStrings(sectionTitle: "Negeer apps", listTitle: "Pauzeer in deze apps", addButton: "Voeg een app toe…", removeButton: "Verwijder", caption: "Vensterindeling gebruikt geen muis- of toetsenbordinvoer zolang een van deze apps focus heeft.")

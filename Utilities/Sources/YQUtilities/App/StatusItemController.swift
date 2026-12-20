@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 import Combine
@@ -32,7 +33,17 @@ final class StatusItemController {
     private var defaultsObserver: NSObjectProtocol?
     /// Last combination applied by updateIconAppearance, so refresh ticks
     /// don't re-render an unchanged icon every 2 seconds.
-    private var lastIconStateKey = ""
+    private struct IconState: Equatable {
+        let hidesGlyph: Bool
+        let hidesItem: Bool
+        let update: Bool
+        let awake: Bool
+        let tint: KeepAwakeIconTint
+        let style: KeepAwakeActiveIcon
+        let symbol: String
+        let muted: Bool
+    }
+    private var appliedIcon: IconState?
     /// Mirrors only the island's fullscreen presentation state. A notification
     /// avoids loading NotchService when its feature was never installed.
     private(set) var islandHiddenInFullscreen = false
@@ -40,8 +51,7 @@ final class StatusItemController {
     /// Dynamic Island or for separate metrics, as opposed to macOS dropping
     /// it. Recovery leaves such an item alone.
     private(set) var mainItemHiddenByChoice = false
-    private var heldMicBadgeActive: Bool?
-    private var heldKeepAwakeSignal: Bool?
+    private var heldSignals: (muted: Bool, awake: Bool)?
     /// A settings reply already waiting for the next turn of the run loop.
     private var settingsSyncScheduled = false
     /// How many readings in a row each metric has failed to render, so an
@@ -54,8 +64,8 @@ final class StatusItemController {
     /// True while a refresh is running. Anything the menu bar announces back
     /// to us in the middle of one is a consequence of that same work, so it
     /// is answered once afterwards rather than on top of it.
-    private var isRefreshing = false
-    private var refreshRequestedWhileRunning = false
+    private enum RefreshState { case idle, drawing, invalidated }
+    private var refreshState = RefreshState.idle
     /// True once the clipboard preview's own subscriptions are wired up.
     /// Merely referencing ClipboardHistoryService.shared brings the whole
     /// service to life — its saved history file and image folder included —
@@ -81,7 +91,7 @@ final class StatusItemController {
     /// landing in the range opens that reading's detail instead of the panel.
     private struct CombinedMetricHitRun {
         let metric: MenuBarMetric
-        let range: NSRange
+        var range: NSRange
     }
 
     /// Cached so the countdown tooltip doesn't allocate a DateFormatter (expensive)
@@ -105,13 +115,14 @@ final class StatusItemController {
               let cell = button.cell as? NSButtonCell else { return button.bounds }
         let imageRect = cell.imageRect(forBounds: button.bounds)
         guard imageRect.minX.isFinite, imageRect.maxX.isFinite else { return button.bounds }
-        let minX = max(button.bounds.minX, imageRect.minX)
-        let maxX = min(button.bounds.maxX, imageRect.maxX)
-        guard maxX > minX else { return button.bounds }
-        return NSRect(x: minX,
-                      y: button.bounds.minY,
-                      width: maxX - minX,
-                      height: button.bounds.height)
+        return anchorSpan(imageRect.minX, imageRect.maxX, in: button.bounds) ?? button.bounds
+    }
+
+    private func anchorSpan(_ start: CGFloat, _ end: CGFloat, in bounds: NSRect) -> NSRect? {
+        let left = max(bounds.minX, start)
+        let right = min(bounds.maxX, end)
+        guard left < right else { return nil }
+        return NSRect(x: left, y: bounds.minY, width: right - left, height: bounds.height)
     }
 
     func containsStatusItem(at screenPoint: NSPoint) -> Bool {
@@ -129,6 +140,16 @@ final class StatusItemController {
                                                       accessibilityFrame: button.accessibilityFrame(),
                                                       reportedFrame: reported, bounds: button.bounds,
                                                       flipped: button.isFlipped)
+    }
+
+    private func configure(_ button: NSStatusBarButton, action: Selector, singleLine: Bool) {
+        button.font = MenuBarRenderer.statusFont(stacked: false)
+        button.alignment = .left
+        button.cell?.lineBreakMode = .byClipping
+        button.cell?.usesSingleLineMode = singleLine
+        button.target = self
+        button.action = action
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
     }
 
     init() {
@@ -150,7 +171,7 @@ final class StatusItemController {
         //
         // A fresh NSStatusItem starts blank; the memoized icon state belongs
         // to the previous instance and must not suppress the first apply.
-        lastIconStateKey = ""
+        appliedIcon = nil
         // Recovery must place the full content from the start. A square slot
         // can fit while its expanded title is dropped, leaving a stale frame
         // that incorrectly makes the recovery look successful.
@@ -162,13 +183,7 @@ final class StatusItemController {
         statusItem.isVisible = true
         if let button = statusItem.button {
             button.image = BlackHoleGlyph.image(active: false)
-            button.font = MenuBarRenderer.statusFont(stacked: false)
-            button.alignment = .left
-            button.cell?.lineBreakMode = .byClipping
-            button.cell?.usesSingleLineMode = false
-            button.target = self
-            button.action = #selector(clicked)
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            configure(button, action: #selector(clicked), singleLine: false)
         }
         refresh()
         syncMonitorMode()
@@ -199,56 +214,39 @@ final class StatusItemController {
         installStatusItem()
     }
 
+    private func observe<P: Publisher>(_ publisher: P,
+                                       perform: @escaping (StatusItemController, P.Output) -> Void)
+        where P.Failure == Never {
+        publisher.receive(on: DispatchQueue.main)
+            .sink { [weak self] value in
+                if let self { perform(self, value) }
+            }
+            .store(in: &cancellables)
+    }
+
     private func bind() {
-        KeepAwakeManager.shared.$isActive
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.updateIconAppearance()
-                self?.refresh()
-            }
-            .store(in: &cancellables)
-
-        UpdateService.shared.$state
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.updateIconAppearance() }
-            .store(in: &cancellables)
-
-        let micMute = MicMuteService.shared
-        micMute.$isMuted.combineLatest(micMute.$warning)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refresh() }
-            .store(in: &cancellables)
-
         let awake = KeepAwakeManager.shared
-        awake.$endDate.combineLatest(awake.$activeAutomationConditions, awake.$waitingForPower)
+        observe(awake.$isActive) { controller, _ in
+            controller.updateIconAppearance()
+            controller.refresh()
+        }
+        observe(UpdateService.shared.$state) { controller, _ in controller.updateIconAppearance() }
+        let mic = MicMuteService.shared
+        observe(mic.$isMuted.combineLatest(mic.$warning)) { controller, _ in controller.refresh() }
+        let session = awake.$endDate.combineLatest(awake.$activeAutomationConditions, awake.$waitingForPower)
             .removeDuplicates { $0 == $1 }
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refresh() }
-            .store(in: &cancellables)
-
-        L10n.shared.$language
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refresh() }
-            .store(in: &cancellables)
-
-        SystemMonitor.shared.$snapshot
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard MenuBarMetric.anyEnabled(in: .standard) else { return }
-                self?.refresh()
-            }
-            .store(in: &cancellables)
-
-        NotificationCenter.default.publisher(for: NotchService.fullscreenVisibilityDidChange)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] notification in
-                guard let self, let hidden = notification.userInfo?["hidden"] as? Bool,
-                      hidden != self.islandHiddenInFullscreen else { return }
-                self.islandHiddenInFullscreen = hidden
-                self.refresh()
-            }
-            .store(in: &cancellables)
-
+        observe(session) { controller, _ in controller.refresh() }
+        observe(L10n.shared.$language) { controller, _ in controller.refresh() }
+        observe(SystemMonitor.shared.$snapshot) { controller, _ in
+            if MenuBarMetric.anyEnabled(in: .standard) { controller.refresh() }
+        }
+        let visibility = NotificationCenter.default.publisher(for: NotchService.fullscreenVisibilityDidChange)
+        observe(visibility) { controller, notification in
+            guard let hidden = notification.userInfo?["hidden"] as? Bool,
+                  hidden != controller.islandHiddenInFullscreen else { return }
+            controller.islandHiddenInFullscreen = hidden
+            controller.refresh()
+        }
         bindClipboardPreviewIfAvailable()
 
         // A preference written away from the main thread must not wait for
@@ -287,15 +285,9 @@ final class StatusItemController {
     private func bindClipboardPreviewIfAvailable() {
         guard !clipboardBindingsInstalled, AppFeature.clipboardHistory.isAvailable else { return }
         clipboardBindingsInstalled = true
-        ClipboardHistoryService.shared.$latestPasteboardEntry
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.syncClipboardPreviewItem() }
-            .store(in: &cancellables)
-
-        ClipboardHistoryService.shared.$isRunning
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.syncClipboardPreviewItem() }
-            .store(in: &cancellables)
+        let history = ClipboardHistoryService.shared
+        observe(history.$latestPasteboardEntry) { controller, _ in controller.syncClipboardPreviewItem() }
+        observe(history.$isRunning) { controller, _ in controller.syncClipboardPreviewItem() }
     }
 
     deinit {
@@ -348,7 +340,7 @@ final class StatusItemController {
     }
 
     private var renderedMicBadgeActive: Bool {
-        heldMicBadgeActive ?? currentMicBadgeActive
+        heldSignals?.muted ?? currentMicBadgeActive
     }
 
     private var currentKeepAwakeSignal: Bool {
@@ -359,7 +351,7 @@ final class StatusItemController {
     /// Whether a running Keep Awake session brings back the glyph the
     /// metrics option hides. Held with the mic badge while a panel is open.
     private var keepAwakeSignal: Bool {
-        heldKeepAwakeSignal ?? currentKeepAwakeSignal
+        heldSignals?.awake ?? currentKeepAwakeSignal
     }
 
     /// Keeps the variable-width mic badge, and whether Keep Awake brings the
@@ -367,18 +359,9 @@ final class StatusItemController {
     /// open panel: either one would resize or show an item and move the
     /// panel with it. The current state is rendered after it closes.
     func setMicBadgeHeld(_ held: Bool) {
-        if held {
-            guard heldMicBadgeActive == nil else { return }
-            heldMicBadgeActive = currentMicBadgeActive
-            heldKeepAwakeSignal = currentKeepAwakeSignal
-            return
-        }
-        guard heldMicBadgeActive != nil else { return }
-        heldMicBadgeActive = nil
-        heldKeepAwakeSignal = nil
-        // The title's leading space follows the glyph, so the whole refresh
-        // runs, not just the icon; refresh() ends with updateIconAppearance().
-        refresh()
+        guard held != (heldSignals != nil) else { return }
+        heldSignals = held ? (currentMicBadgeActive, currentKeepAwakeSignal) : nil
+        if !held { refresh() }
     }
 
     /// Reflects keep-awake state and an available update in the icon. Updates
@@ -410,96 +393,75 @@ final class StatusItemController {
     private func updateIconAppearance() {
         guard let button = statusItem?.button else { return }
         let defaults = UserDefaults.standard
-        let updateAvailable: Bool
-        if case .available = UpdateService.shared.state {
-            updateAvailable = true
-        } else {
-            updateAvailable = false
-        }
-        let micBadgeActive = renderedMicBadgeActive
-        let optionEnabled = defaults.bool(forKey: DefaultsKey.menuBarHideIconWithMetrics)
-        let separateMetrics = defaults.bool(forKey: DefaultsKey.menuBarSeparateMetrics)
-        let signal = updateAvailable || micBadgeActive
-        let islandHides = MenuBarSpacingSupport.islandHidesStatusIcon(
-            in: defaults, hiddenInFullscreen: islandHiddenInFullscreen) && !signal
-        let hidden = islandHides || MenuBarSpacingSupport.shouldHideStatusIcon(
-            optionEnabled: optionEnabled,
-            separateMetrics: separateMetrics,
-            metricsEnabled: MenuBarMetric.anyEnabled(in: defaults),
-            renderedTitleLength: button.attributedTitle.length,
-            mustShowForSignal: signal || keepAwakeSignal)
-        // In the separate-items mode the metrics are their own clickable
-        // items, so hiding means the whole main item steps aside instead of
-        // just its image (which is all that item has). With Dynamic Island
-        // standing in, the item goes whenever it has no text of its own.
-        let automaticMainItemHidden = (islandHides && button.attributedTitle.length == 0)
-            || MenuBarSpacingSupport.shouldHideMainStatusItem(
-                optionEnabled: optionEnabled,
-                separateMetrics: separateMetrics,
-                metricItemsShown: renderedMetricItemCount,
-                renderedTitleLength: button.attributedTitle.length,
-                mustShowForSignal: signal || keepAwakeSignal)
-        let mainItemHidden = orbitBarPlacement.map { !$0 } ?? automaticMainItemHidden
-        let hideGlyph = hidden && orbitBarPlacement != true
-        mainItemHiddenByChoice = mainItemHidden
-        let keepAwakeActive = KeepAwakeManager.shared.isActive
-
-        // refresh() runs on every monitor tick and lands here; re-rendering
-        // the same image every 2 seconds would be wasted composition, so the
-        // image is only touched when some ingredient actually changed.
-        let stateKey = [String(hideGlyph), String(mainItemHidden), String(updateAvailable),
-                        String(keepAwakeActive), KeepAwakeIconTint.current.rawValue,
-                        KeepAwakeActiveIcon.current.rawValue, BlackHoleGlyph.chosenSymbolName,
-                        String(micBadgeActive)].joined(separator: "|")
-        guard stateKey != lastIconStateKey else { return }
-        lastIconStateKey = stateKey
-
-        statusItem.isVisible = !mainItemHidden
-
-        guard !hideGlyph else {
-            // A non-nil image lets macOS apply the inactive-display appearance
-            // to the title while keeping the glyph visually absent.
+        let visibility = automaticVisibility(titleLength: button.attributedTitle.length,
+                                             separate: defaults.bool(forKey: DefaultsKey.menuBarSeparateMetrics),
+                                             hasMetrics: MenuBarMetric.anyEnabled(in: defaults))
+        mainItemHiddenByChoice = orbitBarPlacement.map { !$0 } ?? visibility.item
+        let state = IconState(hidesGlyph: visibility.glyph && orbitBarPlacement != true,
+                              hidesItem: mainItemHiddenByChoice, update: visibility.update,
+                              awake: KeepAwakeManager.shared.isActive, tint: .current, style: .current,
+                              symbol: BlackHoleGlyph.chosenSymbolName, muted: visibility.muted)
+        guard state != appliedIcon else { return }
+        appliedIcon = state
+        statusItem.isVisible = !state.hidesItem
+        if state.hidesGlyph {
             button.image = Self.emptyStatusImage
-            return
-        }
-        let stateImage: NSImage?
-        if updateAvailable {
-            stateImage = BlackHoleGlyph.attentionImage()
         } else {
-            stateImage = BlackHoleGlyph.image(active: keepAwakeActive)
-        }
-        if micBadgeActive {
-            button.image = BlackHoleGlyph.micMutedImage(over: stateImage) ?? stateImage
-        } else {
-            button.image = stateImage
+            let image = state.update ? BlackHoleGlyph.attentionImage() : BlackHoleGlyph.image(active: state.awake)
+            button.image = state.muted ? (BlackHoleGlyph.micMutedImage(over: image) ?? image) : image
         }
     }
 
+    // Title padding follows the automatic glyph decision even when Orbit
+    // explicitly places the item in the bar.
+    private func automaticVisibility(titleLength: Int, separate: Bool, hasMetrics: @autoclosure () -> Bool)
+        -> (glyph: Bool, item: Bool, update: Bool, muted: Bool) {
+        let defaults = UserDefaults.standard
+        let update: Bool
+        if case .available = UpdateService.shared.state { update = true } else { update = false }
+        let muted = renderedMicBadgeActive
+        let signal = update || muted
+        if MenuBarSpacingSupport.islandHidesStatusIcon(in: defaults, hiddenInFullscreen: islandHiddenInFullscreen),
+           !signal {
+            return (true, titleLength == 0, update, muted)
+        }
+        let enabled = defaults.bool(forKey: DefaultsKey.menuBarHideIconWithMetrics)
+        let metrics = hasMetrics()
+        let required = signal || keepAwakeSignal
+        let glyph = MenuBarSpacingSupport.shouldHideStatusIcon(
+            optionEnabled: enabled, separateMetrics: separate, metricsEnabled: metrics,
+            renderedTitleLength: titleLength, mustShowForSignal: required)
+        let item = MenuBarSpacingSupport.shouldHideMainStatusItem(
+            optionEnabled: enabled, separateMetrics: separate, metricItemsShown: renderedMetricItemCount,
+            renderedTitleLength: titleLength, mustShowForSignal: required)
+        return (glyph, item, update, muted)
+    }
+
     @objc private func clicked() {
-        let event = NSApp.currentEvent
-        if event?.type == .rightMouseUp {
+        guard let event = NSApp.currentEvent else { onLeftClick?(); return }
+        if event.type == .rightMouseUp {
             onRightClick?(statusItem.button)
             return
         }
-        // Readings take their own clicks only when asked to. Otherwise the
-        // whole combined item opens the panel, which is the only way to reach
-        // it once the glyph is hidden (issues #4777, #4825, #4838).
-        if UserDefaults.standard.bool(forKey: DefaultsKey.menuBarReadingClicks),
-           !combinedMetricHitRuns.isEmpty, let event, event.type == .leftMouseUp, let button = statusItem.button {
-            let mouse = NSEvent.mouseLocation
-            let screen = NSScreen.screens.first { $0.frame.contains(mouse) }
-            let drawnPoint = screen.flatMap { localPoint(mouse, on: $0, in: button) }
-            // With a replicated menu bar, neither system frame may describe
-            // this display. A mouse-up delivered to this button's own window
-            // still carries a local position even if its screen origin is stale.
-            let eventPoint = event.window != nil && event.window === button.window
-                ? button.convert(event.locationInWindow, from: nil) : nil
-            if let point = drawnPoint ?? eventPoint, let hit = combinedMetric(at: point, in: button) {
-                onMetricClick?(hit.metric, button, hit.rect)
-                return
-            }
+        guard event.type == .leftMouseUp, !combinedMetricHitRuns.isEmpty,
+              UserDefaults.standard.bool(forKey: DefaultsKey.menuBarReadingClicks),
+              let button = statusItem.button,
+              let location = readingClick(event, button: button),
+              let reading = combinedMetric(at: location, in: button) else {
+            onLeftClick?()
+            return
         }
-        onLeftClick?()
+        onMetricClick?(reading.metric, button, reading.rect)
+    }
+
+    private func readingClick(_ event: NSEvent, button: NSStatusBarButton) -> NSPoint? {
+        let point = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
+           let local = localPoint(point, on: screen, in: button) { return local }
+        // On a replicated menu bar only trust the event's local coordinates
+        // when its window is known to own this button.
+        guard let window = event.window, window === button.window else { return nil }
+        return button.convert(event.locationInWindow, from: nil)
     }
 
     /// Maps a click inside the combined title to the reading drawn under it.
@@ -526,22 +488,14 @@ final class StatusItemController {
         layout.addTextContainer(container)
         layout.ensureLayout(for: container)
 
-        for run in combinedMetricHitRuns where NSMaxRange(run.range) <= title.length {
+        for run in combinedMetricHitRuns {
+            guard NSMaxRange(run.range) <= title.length else { continue }
             let glyphs = layout.glyphRange(forCharacterRange: run.range, actualCharacterRange: nil)
-            let rect = layout.boundingRect(forGlyphRange: glyphs, in: container)
-            if point.x >= titleRect.minX + rect.minX,
-               point.x <= titleRect.minX + rect.maxX {
-                // AppKit intersects the popover's anchoring rect with the
-                // button's bounds, so clamp a reading clipped by a crowded bar.
-                let minX = max(button.bounds.minX, titleRect.minX + rect.minX)
-                let maxX = min(button.bounds.maxX, titleRect.minX + rect.maxX)
-                guard maxX > minX else { break }
-                let anchor = NSRect(x: minX,
-                                    y: button.bounds.minY,
-                                    width: maxX - minX,
-                                    height: button.bounds.height)
-                return (run.metric, anchor)
-            }
+            let box = layout.boundingRect(forGlyphRange: glyphs, in: container)
+            let left = titleRect.minX + box.minX
+            let right = titleRect.minX + box.maxX
+            guard left <= point.x && point.x <= right else { continue }
+            return anchorSpan(left, right, in: button.bounds).map { (run.metric, $0) }
         }
         return nil
     }
@@ -557,19 +511,44 @@ final class StatusItemController {
 
     /// Updates the countdown title and tooltip from the current session state.
     func refresh() {
-        guard !isRefreshing else {
-            refreshRequestedWhileRunning = true
-            return
-        }
-        isRefreshing = true
-        defer {
-            isRefreshing = false
-            if refreshRequestedWhileRunning {
-                refreshRequestedWhileRunning = false
+        switch refreshState {
+        case .drawing, .invalidated:
+            refreshState = .invalidated
+        case .idle:
+            refreshState = .drawing
+            performRefresh()
+            let repeatOnNextTurn = refreshState == .invalidated
+            refreshState = .idle
+            if repeatOnNextTurn {
                 DispatchQueue.main.async { [weak self] in self?.refresh() }
             }
         }
-        performRefresh()
+    }
+
+    private static func countdown(seconds: TimeInterval?) -> String {
+        guard let seconds else { return "∞" }
+        let minutes = max(1, Int(seconds) / 60)
+        if minutes < 60 { return "\(minutes) min" }
+        let (hours, remainder) = minutes.quotientAndRemainder(dividingBy: 60)
+        return String(format: "%d:%02d", hours, remainder)
+    }
+
+    private func applyTitle(_ title: NSMutableAttributedString, stacked: Bool, to button: NSStatusBarButton) {
+        let font = MenuBarRenderer.statusFont(stacked: stacked)
+        let range = NSRange(location: 0, length: title.length)
+        title.addAttribute(.font, value: font, range: range)
+        if stacked {
+            let style = NSMutableParagraphStyle()
+            style.alignment = .left
+            style.lineBreakMode = .byClipping
+            style.minimumLineHeight = MenuBarRenderer.statusLineHeight(stacked: true)
+            style.maximumLineHeight = style.minimumLineHeight
+            title.addAttributes([.paragraphStyle: style, .baselineOffset: -0.4], range: range)
+        }
+        if button.font?.isEqual(font) != true { button.font = font }
+        if !MenuBarSpacingSupport.metricTitleMatches(title, current: button.attributedTitle) {
+            button.attributedTitle = title
+        }
     }
 
     private func performRefresh() {
@@ -581,127 +560,37 @@ final class StatusItemController {
         let metrics = MenuBarMetric.enabled(in: defaults)
         let separateMetrics = defaults.bool(forKey: DefaultsKey.menuBarSeparateMetrics)
 
-        syncTitleTimer(keepAwakeActive: manager.isActive,
-                       showsCountdown: defaults.bool(forKey: DefaultsKey.showCountdown),
-                       endDate: manager.endDate)
-
-        // Compose the title from the keep-awake countdown (when shown) followed by
-        // the pinned live metrics. Built attributed so the memory pressure dot can
-        // carry its green/yellow/red color; all other runs stay adaptive.
-        let title = NSMutableAttributedString()
-        var includesCountdown = false
-        if manager.isActive, defaults.bool(forKey: DefaultsKey.showCountdown) {
-            let countdown: String
-            if let end = manager.endDate {
-                let remaining = max(0, Int(end.timeIntervalSinceNow))
-                let hours = remaining / 3600
-                let minutes = (remaining % 3600) / 60
-                countdown = hours > 0 ? String(format: "%d:%02d", hours, minutes) : "\(max(minutes, 1)) min"
-            } else {
-                countdown = "∞"
-            }
-            title.append(NSAttributedString(string: countdown))
-            includesCountdown = true
-        }
-        var metricHitRuns: [CombinedMetricHitRun] = []
+        let countdownEnabled = defaults.bool(forKey: DefaultsKey.showCountdown)
+        syncTitleTimer(keepAwakeActive: manager.isActive, showsCountdown: countdownEnabled, endDate: manager.endDate)
+        let countdown = manager.isActive && countdownEnabled
+            ? Self.countdown(seconds: manager.endDate?.timeIntervalSinceNow) : ""
+        let title = NSMutableAttributedString(string: countdown)
+        var runs: [CombinedMetricHitRun] = []
         if separateMetrics {
             refreshMetricStatusItems(metrics: metrics, snapshot: snapshot, strings: strings)
         } else {
-            removeMetricStatusItems(except: Set<String>())
+            removeMetricStatusItems(except: [])
             renderedMetricItemCount = 0
             if !metrics.isEmpty {
-                let combined = Self.combinedMetricTitle(for: metrics,
-                                                        snapshot: snapshot,
-                                                        strings: strings,
-                                                        allowStacked: !includesCountdown,
-                                                        linePrefix: " ")
-                if combined.title.length > 0 {
-                    if title.length > 0 { title.append(NSAttributedString(string: "  ")) }
-                    let metricsStart = title.length
-                    title.append(combined.title)
-                    metricHitRuns = combined.runs.map {
-                        CombinedMetricHitRun(metric: $0.metric,
-                                             range: NSRange(location: $0.range.location + metricsStart,
-                                                            length: $0.range.length))
-                    }
-                }
+                runs = Self.appendMetrics(metrics, snapshot: snapshot, strings: strings, to: title)
             }
         }
 
-        // Every write below invalidates the button's layout and redraws the
-        // status window even when the value is identical — and this runs on
-        // every monitor tick and defaults change. Rounded metric strings
-        // repeat most ticks, so skipping no-op writes skips that churn.
-        if statusItem.length != NSStatusItem.variableLength {
-            statusItem.length = NSStatusItem.variableLength
-        }
-
+        if statusItem.length != NSStatusItem.variableLength { statusItem.length = NSStatusItem.variableLength }
         if title.length == 0 {
-            if button.attributedTitle.length != 0 {
-                button.attributedTitle = NSAttributedString(string: "")
-            }
-            if button.imagePosition != .imageOnly {
-                button.imagePosition = .imageOnly
-            }
-            combinedMetricHitRuns = []
+            if button.attributedTitle.length > 0 { button.attributedTitle = title }
+            if button.imagePosition != .imageOnly { button.imagePosition = .imageOnly }
         } else {
-            // The leading space separates the glyph from the text; with the
-            // glyph hidden by the metrics-only option or by Dynamic Island it
-            // would be pure dead padding on the item's left edge. Same
-            // decision inputs as updateIconAppearance, with a sentinel length:
-            // the title is known non-empty on this branch.
-            let updateAvailable: Bool
-            if case .available = UpdateService.shared.state {
-                updateAvailable = true
-            } else {
-                updateAvailable = false
+            let visibility = automaticVisibility(titleLength: title.length, separate: separateMetrics,
+                                                 hasMetrics: !metrics.isEmpty)
+            if !visibility.glyph {
+                title.insert(NSAttributedString(string: " "), at: 0)
+                for index in runs.indices { runs[index].range.location += 1 }
             }
-            let signal = updateAvailable || renderedMicBadgeActive
-            let glyphHidden = (MenuBarSpacingSupport.islandHidesStatusIcon(
-                in: defaults, hiddenInFullscreen: islandHiddenInFullscreen) && !signal)
-                || MenuBarSpacingSupport.shouldHideStatusIcon(
-                    optionEnabled: defaults.bool(forKey: DefaultsKey.menuBarHideIconWithMetrics),
-                    separateMetrics: separateMetrics,
-                    metricsEnabled: !metrics.isEmpty,
-                    renderedTitleLength: 1,
-                    mustShowForSignal: signal || keepAwakeSignal)
-            let full = NSMutableAttributedString(string: glyphHidden ? "" : " ")
-            full.append(title)
-            let stacked = full.string.contains("\n")
-            let font = MenuBarRenderer.statusFont(stacked: stacked)
-            full.addAttribute(.font, value: font, range: NSRange(location: 0, length: full.length))
-            if stacked {
-                let paragraph = NSMutableParagraphStyle()
-                paragraph.alignment = .left
-                paragraph.lineBreakMode = .byClipping
-                paragraph.minimumLineHeight = MenuBarRenderer.statusLineHeight(stacked: true)
-                paragraph.maximumLineHeight = MenuBarRenderer.statusLineHeight(stacked: true)
-                full.addAttribute(.paragraphStyle,
-                                  value: paragraph,
-                                  range: NSRange(location: 0, length: full.length))
-                full.addAttribute(.baselineOffset,
-                                  value: -0.4,
-                                  range: NSRange(location: 0, length: full.length))
-            }
-            if button.font?.isEqual(font) != true {
-                button.font = font
-            }
-            if !MenuBarSpacingSupport.metricTitleMatches(full, current: button.attributedTitle) {
-                button.attributedTitle = full
-            }
-            if button.imagePosition != .imageLeading {
-                button.imagePosition = .imageLeading
-            }
-            // The runs were measured against the countdown-and-metrics title;
-            // the button prepends its glyph space, so move them into the
-            // title's final coordinates.
-            let prefixLength = full.length - title.length
-            combinedMetricHitRuns = metricHitRuns.map {
-                CombinedMetricHitRun(metric: $0.metric,
-                                     range: NSRange(location: $0.range.location + prefixLength,
-                                                    length: $0.range.length))
-            }
+            applyTitle(title, stacked: title.string.contains("\n"), to: button)
+            if button.imagePosition != .imageLeading { button.imagePosition = .imageLeading }
         }
+        combinedMetricHitRuns = runs
 
         var toolTip: String
         if manager.isActive {
@@ -734,148 +623,95 @@ final class StatusItemController {
                                           snapshot: SystemSnapshot,
                                           strings: Strings) {
         let groups = Self.metricStatusGroups(for: metrics, strings: strings)
-        let wanted = Set(groups.map(\.id))
-        removeMetricStatusItems(except: wanted)
-        var rendered = 0
-        defer { renderedMetricItemCount = rendered }
-
+        removeMetricStatusItems(except: Set(groups.map(\.id)))
+        var count = 0
         for group in groups {
-            let title = MenuBarRenderer.attributed(for: snapshot,
-                                                   metrics: group.metrics,
-                                                   allowStacked: false)
-            let empties = title.length > 0 ? 0 : (metricEmptyRenders[group.id] ?? 0) + 1
-            metricEmptyRenders[group.id] = empties
-            guard MenuBarSpacingSupport.keepsMetricStatusItem(
-                hasRenderedTitle: title.length > 0,
-                itemExists: metricStatusItems[group.id] != nil,
-                consecutiveEmptyRenders: empties) else {
-                // The reading has been gone long enough to call it gone.
-                removeMetricStatusItem(for: group.id)
-                continue
+            let title = MenuBarRenderer.attributed(for: snapshot, metrics: group.metrics, allowStacked: false)
+            let id = group.id
+            if title.length == 0 {
+                let misses = (metricEmptyRenders[id] ?? 0) + 1
+                guard MenuBarSpacingSupport.keepsMetricStatusItem(
+                    hasRenderedTitle: false, itemExists: metricStatusItems[id] != nil,
+                    consecutiveEmptyRenders: misses) else {
+                    removeMetricStatusItem(for: id)
+                    continue
+                }
+                metricEmptyRenders[id] = misses
+            } else {
+                metricEmptyRenders[id] = 0
+                count += 1
             }
-            if title.length > 0 { rendered += 1 }
-
-            metricStatusItemFocus[group.id] = group.focusMetric
-            let item = metricStatusItems[group.id] ?? installMetricStatusItem(for: group)
-            if item.length != NSStatusItem.variableLength {
-                item.length = NSStatusItem.variableLength
-            }
-            guard let button = item.button else { continue }
-
-            let full = NSMutableAttributedString(attributedString: title)
-            let font = MenuBarRenderer.statusFont(stacked: false)
-            full.addAttribute(.font,
-                              value: font,
-                              range: NSRange(location: 0, length: full.length))
-            if button.font?.isEqual(font) != true {
-                button.font = font
-            }
-            if !MenuBarSpacingSupport.metricTitleMatches(full, current: button.attributedTitle) {
-                button.attributedTitle = full
-            }
-            if button.image !== Self.emptyStatusImage {
-                button.image = Self.emptyStatusImage
-            }
-            if button.imagePosition != .noImage {
-                button.imagePosition = .noImage
-            }
-            if button.toolTip != group.title {
-                button.toolTip = group.title
-            }
+            metricStatusItemFocus[id] = group.focusMetric
+            let item = metricStatusItems[id] ?? installMetricStatusItem(for: group)
+            guard let button = textButton(for: item) else { continue }
+            applyTitle(NSMutableAttributedString(attributedString: title), stacked: false, to: button)
+            hideImage(on: button)
+            if button.toolTip != group.title { button.toolTip = group.title }
         }
+        renderedMetricItemCount = count
+    }
+
+    private func textButton(for item: NSStatusItem, visible: Bool? = nil) -> NSStatusBarButton? {
+        if item.length != NSStatusItem.variableLength { item.length = NSStatusItem.variableLength }
+        if let visible, item.isVisible != visible { item.isVisible = visible }
+        return item.button
+    }
+
+    // A non-nil image keeps AppKit's inactive-display dimming.
+    private func hideImage(on button: NSStatusBarButton) {
+        if button.image !== Self.emptyStatusImage { button.image = Self.emptyStatusImage }
+        if button.imagePosition != .noImage { button.imagePosition = .noImage }
     }
 
     /// How the enabled metrics split into separate items. Static so the
     /// Settings preview draws the same split the bar does.
     static func metricStatusGroups(for metrics: [MenuBarMetric], strings: Strings) -> [MetricStatusGroup] {
-        guard MenuBarMetricAppearance.current.allowsCombinedTemperatures,
-              UserDefaults.standard.bool(forKey: DefaultsKey.menuBarCombineTemperatures) else {
-            return metrics.map {
-                MetricStatusGroup(id: $0.rawValue, metrics: [$0], focusMetric: $0, title: $0.title(strings))
-            }
-        }
-
+        let combine = MenuBarMetricAppearance.current.allowsCombinedTemperatures
+            && UserDefaults.standard.bool(forKey: DefaultsKey.menuBarCombineTemperatures)
         let enabled = Set(metrics)
-        var emittedIDs = Set<String>()
-        var groups: [MetricStatusGroup] = []
-
-        func appendComponentGroup(id: String,
-                                  primary: MenuBarMetric,
-                                  temperature: MenuBarMetric,
-                                  primaryTitle: String) {
-            guard emittedIDs.insert(id).inserted else { return }
-            var groupedMetrics: [MenuBarMetric] = []
-            if enabled.contains(primary) { groupedMetrics.append(primary) }
-            if enabled.contains(temperature) { groupedMetrics.append(temperature) }
-            guard let focusMetric = groupedMetrics.first else { return }
-            let title = groupedMetrics.count > 1 ? primaryTitle : focusMetric.title(strings)
-            groups.append(MetricStatusGroup(id: id,
-                                            metrics: groupedMetrics,
-                                            focusMetric: focusMetric,
-                                            title: title))
-        }
-
-        for metric in metrics {
+        var seen: Set<MenuBarMetric> = []
+        func pair(for metric: MenuBarMetric) -> [MenuBarMetric] {
             switch metric {
-            case .cpu, .cpuTemperature:
-                appendComponentGroup(id: "cpu",
-                                     primary: .cpu,
-                                     temperature: .cpuTemperature,
-                                     primaryTitle: strings.monitorShowCPU)
-            case .gpu, .gpuTemperature:
-                appendComponentGroup(id: "gpu",
-                                     primary: .gpu,
-                                     temperature: .gpuTemperature,
-                                     primaryTitle: strings.monitorShowGPU)
-            case .battery, .batteryTemperature:
-                appendComponentGroup(id: "battery",
-                                     primary: .battery,
-                                     temperature: .batteryTemperature,
-                                     primaryTitle: strings.batteryLabel)
-            case .memory, .network, .diskUsage, .diskActivity, .batteryTime, .peripheralBattery, .power,
-                 .fanSpeed, .connectedDevices:
-                let id = metric.rawValue
-                guard emittedIDs.insert(id).inserted else { continue }
-                groups.append(MetricStatusGroup(id: id,
-                                                metrics: [metric],
-                                                focusMetric: metric,
-                                                title: metric.title(strings)))
+            case .cpu, .cpuTemperature: return [.cpu, .cpuTemperature]
+            case .gpu, .gpuTemperature: return [.gpu, .gpuTemperature]
+            case .battery, .batteryTemperature: return [.battery, .batteryTemperature]
+            default: return [metric]
             }
         }
-
-        return groups
+        return metrics.compactMap { metric in
+            let members = combine ? pair(for: metric) : [metric]
+            let primary = members[0]
+            guard !combine || seen.insert(primary).inserted else { return nil }
+            let readings = members.filter(enabled.contains)
+            guard let focus = readings.first else { return nil }
+            return MetricStatusGroup(id: primary.rawValue, metrics: readings,
+                                     focusMetric: focus, title: focus.title(strings))
+        }
     }
 
     /// Builds the combined title one reading group at a time so each run's
     /// character range is known. The title shown by the item comes from the
     /// same groups that produce the runs, so a future renderer or grouping
     /// change cannot hand a click to the wrong reading.
-    private static func combinedMetricTitle(for metrics: [MenuBarMetric],
-                                            snapshot: SystemSnapshot,
-                                            strings: Strings,
-                                            allowStacked: Bool,
-                                            linePrefix: String) -> (title: NSAttributedString,
-                                                                    runs: [CombinedMetricHitRun]) {
-        let groups = metricStatusGroups(for: metrics, strings: strings)
-        let glue = MenuBarSpacingSupport.blockGlue(readableStyle: false,
-                                                   spacing: MenuBarMetricSpacing.current)
-        let title = NSMutableAttributedString()
+    // Measure runs directly in the countdown-prefixed string. Empty groups
+    // contribute neither glue nor a hit area.
+    private static func appendMetrics(_ metrics: [MenuBarMetric], snapshot: SystemSnapshot,
+                                      strings: Strings, to title: NSMutableAttributedString) -> [CombinedMetricHitRun] {
+        let stacked = title.length == 0
+        let glue = MenuBarSpacingSupport.blockGlue(readableStyle: false, spacing: .current)
         var runs: [CombinedMetricHitRun] = []
-        for group in groups {
-            let part = MenuBarRenderer.attributed(for: snapshot,
-                                                  metrics: group.metrics,
-                                                  allowStacked: allowStacked,
-                                                  linePrefix: linePrefix)
+        for group in metricStatusGroups(for: metrics, strings: strings) {
+            let part = MenuBarRenderer.attributed(for: snapshot, metrics: group.metrics,
+                                                  allowStacked: stacked, linePrefix: " ")
             guard part.length > 0 else { continue }
             if title.length > 0 {
-                title.append(NSAttributedString(string: glue))
+                title.append(NSAttributedString(string: runs.isEmpty ? "  " : glue))
             }
-            runs.append(CombinedMetricHitRun(metric: group.focusMetric,
-                                             range: NSRange(location: title.length,
-                                                            length: part.length)))
+            let range = NSRange(location: title.length, length: part.length)
             title.append(part)
+            runs.append(CombinedMetricHitRun(metric: group.focusMetric, range: range))
         }
-        return (title, runs)
+        return runs
     }
 
     private func installMetricStatusItem(for group: MetricStatusGroup) -> NSStatusItem {
@@ -890,13 +726,7 @@ final class StatusItemController {
         metricStatusItemFocus[group.id] = group.focusMetric
         item.isVisible = true
         if let button = item.button {
-            button.font = MenuBarRenderer.statusFont(stacked: false)
-            button.alignment = .left
-            button.cell?.lineBreakMode = .byClipping
-            button.cell?.usesSingleLineMode = true
-            button.target = self
-            button.action = #selector(metricClicked(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            configure(button, action: #selector(metricClicked(_:)), singleLine: true)
             button.identifier = NSUserInterfaceItemIdentifier("\(Self.metricAutosavePrefix).\(group.id)")
         }
         return item
@@ -945,79 +775,28 @@ final class StatusItemController {
     /// toggling the option or the character limit takes effect immediately.
     private func syncClipboardPreviewItem() {
         let defaults = UserDefaults.standard
-        // Checked before ever touching ClipboardHistoryService.shared: merely
-        // referencing it brings the whole service to life — its saved history
-        // file and image folder included — and this runs on every settings
-        // change, not just clipboard ones.
+        // Delay construction until all preference checks have passed.
         guard AppFeature.clipboardHistory.isAvailable,
               defaults.bool(forKey: DefaultsKey.clipboardHistoryEnabled),
-              defaults.bool(forKey: DefaultsKey.clipboardHistoryMenuBarPreview)
-        else {
+              defaults.bool(forKey: DefaultsKey.clipboardHistoryMenuBarPreview),
+              ClipboardHistoryService.shared.isRunning else {
             removeClipboardPreviewStatusItem()
             return
         }
-        let history = ClipboardHistoryService.shared
-        guard history.isRunning else {
-            removeClipboardPreviewStatusItem()
-            return
-        }
-
-        // The feature itself is on; keep the item itself alive even with
-        // nothing to show right now (e.g. right after Clear All) rather than
-        // removing it — macOS does not reliably restore a dragged position
-        // for an item recreated later, so removing it would land it back at
-        // the default spot the next time something is copied. Hidden rather
-        // than shown blank, though: an empty title would otherwise sit in
-        // the bar as a bare gap.
-        //
-        // No fallback to recentEntries here: latestPasteboardEntry is
-        // matched against the pasteboard's real content as soon as history
-        // starts watching (at launch, and whenever the feature is toggled
-        // back on) and kept correct from then on (nil means the pasteboard
-        // was actually cleared, or the last change was deliberately not
-        // recorded), so falling back to history would undo exactly that —
-        // e.g. auto clear wiping the pasteboard while the entry stays in
-        // history.
-        let entry = history.latestPasteboardEntry
-        let maxCharacters = Defaults.sanitizedClipboardMenuBarPreviewLength(
+        // Keep the existing slot while empty. Only the latest entry can
+        // represent the pasteboard after a clear or an excluded copy.
+        let entry = ClipboardHistoryService.shared.latestPasteboardEntry
+        let limit = Defaults.sanitizedClipboardMenuBarPreviewLength(
             defaults.integer(forKey: DefaultsKey.clipboardHistoryMenuBarPreviewLength))
-        let text = entry?.menuBarText(maxCharacters: maxCharacters) ?? ""
-
+        let text = entry?.menuBarText(maxCharacters: limit) ?? ""
         let item = clipboardPreviewStatusItem ?? installClipboardPreviewStatusItem()
-        if item.length != NSStatusItem.variableLength {
-            item.length = NSStatusItem.variableLength
-        }
-        if item.isVisible != (entry != nil) {
-            item.isVisible = entry != nil
-        }
-        guard let button = item.button else { return }
-        // A non-nil empty image, not the metric items' actual glyph: same
-        // reasoning as their own emptyStatusImage use, so this text also
-        // dims correctly on an inactive display instead of staying full
-        // strength beside metrics that do.
-        if button.image !== Self.emptyStatusImage {
-            button.image = Self.emptyStatusImage
-        }
-        if button.imagePosition != .noImage {
-            button.imagePosition = .noImage
-        }
+        guard let button = textButton(for: item, visible: entry != nil) else { return }
+        hideImage(on: button)
         let font = MenuBarRenderer.statusFont(stacked: false)
-        if button.font?.isEqual(font) != true {
-            button.font = font
-        }
-        if button.title != text {
-            button.title = text
-        }
-        // menuBarText again rather than entry.preview directly: preview's
-        // .files case joins every file name with no bound of its own, so a
-        // large batch of files would otherwise make an unbounded tooltip.
-        // tooltipCharacters, not previewCharacters: previewCharacters is
-        // sized for a list row's three lines, which would still let a whole
-        // page of copied prose through as a hover tooltip.
+        if button.font?.isEqual(font) != true { button.font = font }
+        if button.title != text { button.title = text }
         let tooltip = entry?.menuBarText(maxCharacters: ClipboardHistoryEditing.tooltipCharacters) ?? ""
-        if button.toolTip != tooltip {
-            button.toolTip = tooltip
-        }
+        if button.toolTip != tooltip { button.toolTip = tooltip }
     }
 
     private func installClipboardPreviewStatusItem() -> NSStatusItem {
@@ -1030,13 +809,7 @@ final class StatusItemController {
         clipboardPreviewStatusItem = item
         item.isVisible = true
         if let button = item.button {
-            button.font = MenuBarRenderer.statusFont(stacked: false)
-            button.alignment = .left
-            button.cell?.lineBreakMode = .byClipping
-            button.cell?.usesSingleLineMode = true
-            button.target = self
-            button.action = #selector(clipboardPreviewClicked)
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            configure(button, action: #selector(clipboardPreviewClicked), singleLine: true)
         }
         return item
     }
@@ -1176,20 +949,20 @@ enum BlackHoleGlyph {
         image.draw(in: NSRect(x: 0, y: 0, width: CGFloat(wide), height: CGFloat(high)))
         NSGraphicsContext.restoreGraphicsState()
 
-        var minX = wide, minY = high, maxX = -1, maxY = -1
-        for y in 0..<high {
-            for x in 0..<wide where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.05 {
-                minX = min(minX, x); maxX = max(maxX, x)
-                minY = min(minY, y); maxY = max(maxY, y)
+        // Only the first and last painted pixel of each row affect the
+        // union. Bitmap coordinates start at the top of the image.
+        var bounds = CGRect.null
+        for row in 0..<high {
+            func painted(_ x: Int) -> Bool {
+                (rep.colorAt(x: x, y: row)?.alphaComponent ?? 0) > 0.05
             }
+            guard let left = (0..<wide).first(where: painted) else { continue }
+            let right = ((left + 1)..<wide).last(where: painted) ?? left
+            bounds = bounds.union(CGRect(x: left, y: high - row - 1, width: right - left + 1, height: 1))
         }
-        guard maxX >= minX, maxY >= minY else { return nil }
-        // colorAt() reads top-down; NSImage coordinates run bottom-up.
-        let unit = CGFloat(sampling)
-        return NSRect(x: CGFloat(minX) / unit,
-                      y: CGFloat(high - 1 - maxY) / unit,
-                      width: CGFloat(maxX - minX + 1) / unit,
-                      height: CGFloat(maxY - minY + 1) / unit)
+        guard !bounds.isNull else { return nil }
+        let scale = 1 / CGFloat(sampling)
+        return bounds.applying(CGAffineTransform(scaleX: scale, y: scale))
     }
 
     /// A blue, full-strength glyph used to flag an available update. Non-template
@@ -1209,25 +982,20 @@ enum BlackHoleGlyph {
         guard let badge = NSImage(systemSymbolName: "mic.slash.fill",
                                   accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold)) else { return nil }
-        let gap: CGFloat = 2
-        let badgeSize = badge.size
-        let height = max(underlying.size.height, badgeSize.height)
-        let size = NSSize(width: underlying.size.width + gap + badgeSize.width, height: height)
+        let badgeX = underlying.size.width + 2
+        let size = NSSize(width: badgeX + badge.size.width, height: max(underlying.size.height, badge.size.height))
         let composed = NSImage(size: size, flipped: false) { _ in
-            let glyphRect = NSRect(x: 0, y: (height - underlying.size.height) / 2,
-                                   width: underlying.size.width, height: underlying.size.height)
-            underlying.draw(in: glyphRect, from: .zero, operation: .sourceOver, fraction: 1)
-            if underlying.isTemplate {
-                // Template pixels carry no usable color of their own.
-                NSColor.labelColor.setFill()
-                glyphRect.fill(using: .sourceAtop)
+            func draw(_ image: NSImage, x: CGFloat, tint: NSColor?) {
+                let origin = NSPoint(x: x, y: (size.height - image.size.height) / 2)
+                let rect = NSRect(origin: origin, size: image.size)
+                image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+                if let tint {
+                    tint.setFill()
+                    rect.fill(using: .sourceAtop)
+                }
             }
-            let badgeRect = NSRect(x: underlying.size.width + gap,
-                                   y: (height - badgeSize.height) / 2,
-                                   width: badgeSize.width, height: badgeSize.height)
-            badge.draw(in: badgeRect, from: .zero, operation: .sourceOver, fraction: 1)
-            NSColor.systemRed.setFill()
-            badgeRect.fill(using: .sourceAtop)
+            draw(underlying, x: 0, tint: underlying.isTemplate ? .labelColor : nil)
+            draw(badge, x: badgeX, tint: .systemRed)
             return true
         }
         composed.isTemplate = false

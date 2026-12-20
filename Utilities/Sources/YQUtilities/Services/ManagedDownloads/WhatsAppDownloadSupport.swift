@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions on 2026-12-20: Share download metadata and file identity checks across both services.
 
 import Foundation
 import UniformTypeIdentifiers
@@ -24,10 +26,55 @@ enum WhatsAppDuplicateAction: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Pure classification and retention rules for the WhatsApp downloads
-/// manager. Keeping every judgment here makes the destructive boundary easy
-/// to test without touching a real Downloads folder.
+/// Read-only file inspection and shared rules for WhatsApp downloads.
 enum WhatsAppDownloadSupport {
+    // Both review and organisation need the same evidence before acting on a file.
+    struct Download {
+        let url: URL
+        let fingerprint: String
+        let size: Int64
+        let downloadedAt: Date
+        let modifiedAt: Date
+        let category: WhatsAppDownloadCategory
+    }
+
+    static let metadataKeys: Set<URLResourceKey> = [
+        .isRegularFileKey, .isSymbolicLinkKey, .isAliasFileKey, .isDirectoryKey,
+        .isPackageKey, .isHiddenKey, .fileSizeKey, .contentTypeKey, .quarantinePropertiesKey,
+        .addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey
+    ]
+
+    static func fingerprint(for url: URL) -> String? {
+        guard let info = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let volume = info[.systemNumber] as? NSNumber,
+              let file = info[.systemFileNumber] as? NSNumber else { return nil }
+        return String(volume.uint64Value) + ":" + String(file.uint64Value)
+    }
+
+    static func download(at url: URL, in root: URL, recursive: Bool = false) -> Download? {
+        let file = url.standardizedFileURL
+        let inside = recursive ? isDescendant(file, of: root) : isDirectChild(file, of: root)
+        guard inside, !isIncompleteFile(extension: file.pathExtension),
+              let info = try? file.resourceValues(forKeys: metadataKeys), info.isRegularFile == true
+        else { return nil }
+        let rejected = [info.isDirectory, info.isPackage, info.isSymbolicLink, info.isAliasFile, info.isHidden]
+        guard !rejected.contains(true), let origin = info.quarantineProperties,
+              isWhatsAppAgent(origin["LSQuarantineAgentName"] as? String) else { return nil }
+        let timestamp = origin["LSQuarantineTimeStamp"] as? Date
+        guard let received = timestamp ?? info.addedToDirectoryDate ?? info.creationDate,
+              let identity = fingerprint(for: file) else { return nil }
+        return Download(url: file, fingerprint: identity, size: Int64(info.fileSize ?? 0),
+                        downloadedAt: received, modifiedAt: info.contentModificationDate ?? received,
+                        category: category(contentTypeIdentifier: info.contentType?.identifier,
+                                           extension: file.pathExtension))
+    }
+
+    static func contents(of root: URL) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: Array(metadataKeys),
+            options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles])
+    }
+
     static let allowedRetentionDays = [1, 2, 7, 14, 30]
     static let allowedOrganizerDelayMinutes = [1, 5, 15, 60]
     static let organizerUndoLifetime: TimeInterval = 7 * 86_400
@@ -149,20 +196,24 @@ enum WhatsAppDownloadSupport {
 
     static func category(contentTypeIdentifier: String?,
                          extension rawExtension: String) -> WhatsAppDownloadCategory {
-        let ext = rawExtension.lowercased()
-        if archiveExtensions.contains(ext) { return .archive }
-        if documentExtensions.contains(ext) { return .document }
-
-        if let identifier = contentTypeIdentifier,
-           let type = UTType(identifier) {
-            if type.conforms(to: .image) { return .image }
-            if type.conforms(to: .movie) || type.conforms(to: .video) { return .video }
-            if type.conforms(to: .audio) { return .audio }
-            if type.conforms(to: .archive) { return .archive }
-            if type.conforms(to: .pdf) || type.conforms(to: .text) { return .document }
-        }
-        return .other
+        let suffix = rawExtension.lowercased()
+        if let known = suffixes[suffix] { return known }
+        guard let identifier = contentTypeIdentifier, let type = UTType(identifier) else { return .other }
+        return typeRules.first { type.conforms(to: $0.parent) }?.category ?? .other
     }
+
+    private static let suffixes: [String: WhatsAppDownloadCategory] = {
+        var lookup = Dictionary(uniqueKeysWithValues: documentExtensions.map {
+            ($0, WhatsAppDownloadCategory.document)
+        })
+        for suffix in archiveExtensions { lookup[suffix] = .archive }
+        return lookup
+    }()
+
+    private static let typeRules: [(parent: UTType, category: WhatsAppDownloadCategory)] = [
+        (.image, .image), (.movie, .video), (.video, .video), (.audio, .audio),
+        (.archive, .archive), (.pdf, .document), (.text, .document),
+    ]
 
     /// A file is old enough only when both its download/addition date and its
     /// latest edit are beyond the retention window. Editing a document in
@@ -183,8 +234,8 @@ enum WhatsAppDownloadSupport {
                                    now: Date,
                                    retentionDays: Int,
                                    enabledCategories: Set<WhatsAppDownloadCategory>) -> Bool {
-        enabledCategories.contains(category)
-            && isOldEnough(downloadedAt: downloadedAt, modifiedAt: modifiedAt,
+        guard enabledCategories.contains(category) else { return false }
+        return isOldEnough(downloadedAt: downloadedAt, modifiedAt: modifiedAt,
                            now: now, retentionDays: retentionDays)
     }
 
@@ -196,15 +247,14 @@ enum WhatsAppDownloadSupport {
                                               enabledCategories: Set<WhatsAppDownloadCategory>,
                                               includeExisting: Bool,
                                               automaticStartDate: Date?) -> Bool {
-        guard isEligibleForRules(category: category,
-                                 downloadedAt: downloadedAt,
-                                 modifiedAt: modifiedAt,
-                                 now: now,
-                                 retentionDays: retentionDays,
-                                 enabledCategories: enabledCategories) else { return false }
-        if includeExisting { return true }
-        guard let automaticStartDate else { return false }
-        return downloadedAt >= automaticStartDate
+        // Check the opt-in boundary against arrival, even when a later edit
+        // pushed the retention deadline past the start of automation.
+        if !includeExisting {
+            guard let start = automaticStartDate, downloadedAt >= start else { return false }
+        }
+        return isEligibleForRules(category: category, downloadedAt: downloadedAt,
+                                  modifiedAt: modifiedAt, now: now, retentionDays: retentionDays,
+                                  enabledCategories: enabledCategories)
     }
 
     static func nextAutomaticCheck(after date: Date,

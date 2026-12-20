@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Bind menu actions to snapshots and coalesce volume updates.
 
 import AppKit
 import FinderSync
@@ -9,14 +10,38 @@ import notify
 final class FinderNewFileExtension: FIFinderSync {
     private struct Action {
         let id: UUID
-        // Finder can omit the toolbar's target in a File Provider folder.
         let directory: URL?
+
+        func resolve(in snapshot: FinderNewFileSnapshot?) -> URL? {
+            guard let snapshot, snapshot.enabled, snapshot.entries.contains(where: { $0.id == id }) else { return nil }
+            let request = directory.map { FinderNewFileRequest(customID: id, directory: $0) }
+                ?? FinderNewFileRequest(choosingDirectoryFor: id)
+            return request.isValid() ? request.url : nil
+        }
     }
 
-    // Finder serializes menu items. Tags survive; representedObject may not.
-    // Never reuse a tag, even when old menu snapshots are discarded.
-    private var actions: [Int: Action] = [:]
-    private var nextTag = 1
+    // Only the tag survives Finder's serialisation. Expiring old actions
+    // never makes their numbers available to a later menu.
+    private struct MenuActions {
+        private var next = 1
+        private var pending = [Int: Action]()
+
+        mutating func beginMenu() {
+            if pending.count > 256 { pending.removeAll(keepingCapacity: true) }
+        }
+
+        mutating func register(_ action: Action) -> Int? {
+            guard next < Int.max else { return nil }
+            defer { next += 1 }
+            pending[next] = action
+            return next
+        }
+
+        mutating func consume(_ tag: Int) -> Action? { pending.removeValue(forKey: tag) }
+    }
+
+    private var actions = MenuActions()
+
     private var volumeWatcher: FinderNewFileVolumeWatcher?
 
     override init() {
@@ -39,39 +64,34 @@ final class FinderNewFileExtension: FIFinderSync {
     }
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu? {
-        let controller = FIFinderSyncController.default()
         guard let snapshot = FinderNewFileExchange.snapshot(), snapshot.enabled, !snapshot.entries.isEmpty else { return nil }
-        let directory = Self.destination(for: menuKind, snapshot: snapshot,
-                                         target: controller.targetedURL,
-                                         selection: controller.selectedItemURLs)
-        if menuKind != .toolbarItemMenu {
-            guard let directory, FinderNewFileRequest.isLocalDirectoryURL(directory) else { return nil }
-        }
-        let strings = FinderNewFileStrings.localized(snapshot.language)
-        // Finder owns this menu and follows the Mac's appearance, not the
-        // app's own light/dark preference. Finder also re-encodes extension
-        // menu images and drops the template flag, so resolve the menu's
-        // appearance once and bake that tone into every image.
-        let dark = NSApplication.shared.effectiveAppearance
-            .bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        if actions.count > 256 { actions.removeAll() }
-        let submenu = NSMenu()
-        for entry in snapshot.entries {
-            guard nextTag < Int.max else { break }
-            let item = NSMenuItem(title: entry.title, action: #selector(create(_:)), keyEquivalent: "")
-            item.image = Self.menuImage(entry.symbol, dark: dark)
-            item.target = self
-            item.tag = nextTag
-            actions[nextTag] = Action(id: entry.id, directory: directory)
-            nextTag += 1
-            submenu.addItem(item)
-        }
-        if menuKind == .toolbarItemMenu { return submenu }
+        let finder = FIFinderSyncController.default()
+        let folder = Self.destination(for: menuKind, snapshot: snapshot,
+                                      target: finder.targetedURL, selection: finder.selectedItemURLs)
+        let toolbar = menuKind == .toolbarItemMenu
+        guard toolbar || folder.map(FinderNewFileRequest.isLocalDirectoryURL) == true else { return nil }
+
+        let appearance = NSApplication.shared.effectiveAppearance
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let menu = NSMenu()
-        let parent = NSMenuItem(title: strings.title, action: nil, keyEquivalent: "")
-        parent.image = Self.menuImage("doc.badge.plus", dark: dark)
-        parent.submenu = submenu
-        menu.addItem(parent)
+        let list: NSMenu
+        if toolbar {
+            list = menu
+        } else {
+            let title = FinderNewFileStrings.localized(snapshot.language).title
+            let parent = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            parent.image = Self.menuImage("doc.badge.plus", dark: dark)
+            list = NSMenu()
+            parent.submenu = list
+        }
+        actions.beginMenu()
+        for entry in snapshot.entries {
+            guard let tag = actions.register(Action(id: entry.id, directory: folder)) else { break }
+            let option = list.addItem(withTitle: entry.title, action: #selector(create(_:)), keyEquivalent: "")
+            option.tag = tag
+            option.target = self
+            option.image = Self.menuImage(entry.symbol, dark: dark)
+        }
         return menu
     }
 
@@ -88,44 +108,36 @@ final class FinderNewFileExtension: FIFinderSync {
 
     static func destination(for kind: FIMenuKind, snapshot: FinderNewFileSnapshot,
                             target: () -> URL?, selection: () -> [URL]?) -> URL? {
-        // An installed extension still gets menu requests when the feature is off.
-        guard snapshot.enabled, !snapshot.entries.isEmpty else { return nil }
+        guard snapshot.enabled && !snapshot.entries.isEmpty else { return nil }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey]
         switch kind {
-        case .contextualMenuForContainer, .contextualMenuForSidebar:
-            return target()
-        case .toolbarItemMenu:
-            guard let folder = target(), FinderNewFileRequest.isLocalDirectoryURL(folder),
-                  let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
-                  values.isDirectory == true, values.isPackage == false else { return nil }
-            return folder
         case .contextualMenuForItems:
-            guard let items = selection(), items.count == 1,
-                  let item = items.first else { return nil }
-            let values = try? item.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-            if values?.isDirectory == true && values?.isPackage != true { return item }
-            if values == nil && item.hasDirectoryPath { return item }
-            return item.deletingLastPathComponent()
-        default:
-            return nil
+            guard let chosen = selection(), chosen.count == 1 else { return nil }
+            let item = chosen[0]
+            let folder = (try? item.resourceValues(forKeys: keys)).map {
+                $0.isDirectory == true && $0.isPackage != true
+            } ?? item.hasDirectoryPath
+            return folder ? item : item.deletingLastPathComponent()
+        case .toolbarItemMenu:
+            // A File Provider can omit the target. Never infer it from a selection.
+            return target().flatMap { url in
+                guard FinderNewFileRequest.isLocalDirectoryURL(url),
+                      let facts = try? url.resourceValues(forKeys: keys),
+                      facts.isDirectory == true && facts.isPackage == false else { return nil }
+                return url
+            }
+        case .contextualMenuForSidebar, .contextualMenuForContainer: return target()
+        default: return nil
         }
     }
 
     @objc private func create(_ item: NSMenuItem) {
-        guard let action = actions.removeValue(forKey: item.tag) else { return }
-        guard let snapshot = FinderNewFileExchange.snapshot(), snapshot.enabled,
-              snapshot.entries.contains(where: { $0.id == action.id }) else { return }
-        let request: FinderNewFileRequest
-        if let directory = action.directory {
-            request = FinderNewFileRequest(customID: action.id, directory: directory)
-        } else {
-            request = FinderNewFileRequest(choosingDirectoryFor: action.id)
-        }
-        guard request.isValid() else { return }
-        guard let url = request.url else { return }
-
-        let appURL = Bundle.main.bundleURL.deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
+        guard let action = actions.consume(item.tag),
+              let url = action.resolve(in: FinderNewFileExchange.snapshot()) else { return }
+        // Walk out of PlugIns and Contents to the containing app.
+        let appURL = (0..<3).reduce(Bundle.main.bundleURL) { path, _ in path.deletingLastPathComponent() }
         guard appURL.pathExtension == "app" else { return }
+
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         configuration.addsToRecentItems = false
@@ -146,15 +158,13 @@ final class FinderNewFileVolumeWatcher {
     // mount, unmount and mount point rename.
     static let kernelEvents = [kNotifyVFSMount, kNotifyVFSUnmount, kNotifyVFSUpdate]
 
-    private var workspace: NotificationCenter?
     private let mountedVolumes: () -> [URL]
     private let apply: (Set<URL>) -> Void
-    private var workspaceObservers: [NSObjectProtocol] = []
-    private var kernelTokens: [Int32] = []
+    private var cancelSubscriptions: [() -> Void] = []
     private var observed: Set<URL>?
-    private enum RefreshState { case idle, refreshing, pending }
-    // A notification during registration is covered by the first snapshot.
-    private var refreshState = RefreshState.refreshing
+    // Registration counts as a read so no event can trigger an early snapshot.
+    private var reading = true
+    private var needsSnapshot = false
 
     init(workspace: NotificationCenter? = nil,
          kernelEvents: [String] = FinderNewFileVolumeWatcher.kernelEvents,
@@ -174,74 +184,62 @@ final class FinderNewFileVolumeWatcher {
     }
 
     private func start(workspace: NotificationCenter, kernelEvents: [String]) {
-        self.workspace = workspace
-        let update: () -> Void = { [weak self] in self?.refresh() }
-        for name in Self.workspaceEvents {
-            workspaceObservers.append(workspace.addObserver(forName: name, object: nil, queue: nil) { _ in
-                Self.onMain(update)
-            })
+        let update = { [weak self] in self?.refresh() }
+        cancelSubscriptions = Self.workspaceEvents.map { name in
+            let handle = workspace.addObserver(forName: name, object: nil, queue: nil) { _ in
+                Self.onMain { update() }
+            }
+            return { workspace.removeObserver(handle) }
         }
-        for name in kernelEvents {
+        for event in kernelEvents {
             var token = NOTIFY_TOKEN_INVALID
-            let status = notify_register_dispatch(name, &token, .main) { _ in update() }
-            if status == NOTIFY_STATUS_OK { kernelTokens.append(token) }
+            guard notify_register_dispatch(event, &token, .main, { _ in update() }) == NOTIFY_STATUS_OK else { continue }
+            cancelSubscriptions.append { [token] in _ = notify_cancel(token) }
         }
-        // Subscribe to both sources before taking the first snapshot.
-        refreshState = .idle
+        reading = false
         refresh()
     }
 
-    deinit {
-        if let workspace { workspaceObservers.forEach(workspace.removeObserver) }
-        kernelTokens.forEach { notify_cancel($0) }
-    }
+    deinit { cancelSubscriptions.forEach { $0() } }
 
-    /// One mount is reported by both sources; Finder is told once.
     private func refresh() {
-        // A synchronous notification during a read or apply must not let
-        // the older snapshot overwrite the newer one.
-        guard refreshState == .idle else {
-            refreshState = .pending
-            return
+        needsSnapshot = true
+        guard !reading else { return }
+        reading = true
+        defer { reading = false }
+        while needsSnapshot {
+            needsSnapshot = false
+            let next = Self.observedDirectoryURLs(mountedVolumes: mountedVolumes())
+            guard next != observed else { continue }
+            observed = next
+            apply(next)
         }
-        repeat {
-            refreshState = .refreshing
-            let urls = Self.observedDirectoryURLs(mountedVolumes: mountedVolumes())
-            if urls != observed {
-                observed = urls
-                apply(urls)
-            }
-        } while refreshState == .pending
-        refreshState = .idle
     }
 
     static func observedDirectoryURLs(mountedVolumes: [URL]) -> Set<URL> {
-        var urls: Set<URL> = [
-            URL(fileURLWithPath: "/", isDirectory: true),
-            URL(fileURLWithPath: "/Volumes", isDirectory: true)
-        ]
-        urls.formUnion(mountedVolumes)
-        return urls
+        let roots = ["/", "/Volumes"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        return Set(mountedVolumes).union(roots)
     }
 
     /// Read the kernel's mount table. FileManager's volume list is cached and
     /// can still be stale when a mount or rename notification arrives. This
     /// returns the cached statistics and never waits for a slow server.
     static func visibleMountPoints() -> [URL] {
-        let count = getfsstat(nil, 0, MNT_NOWAIT)
-        guard count > 0 else { return [] }
-        // Spare entries cover a volume mounted between the two calls.
-        var mounts = Array<statfs>(repeating: .init(), count: Int(count) + 8)
-        let filled = getfsstat(&mounts, Int32(mounts.count * MemoryLayout<statfs>.stride), MNT_NOWAIT)
-        guard filled > 0 else { return [] }
-        return mounts.prefix(Int(filled)).compactMap { mount in
-            guard mount.f_flags & UInt32(MNT_DONTBROWSE) == 0 else { return nil }
-            return withUnsafeBytes(of: mount.f_mntonname) { name in
-                name.baseAddress.map {
-                    URL(fileURLWithFileSystemRepresentation: $0.assumingMemoryBound(to: CChar.self),
-                        isDirectory: true, relativeTo: nil)
+        let estimate = getfsstat(nil, 0, MNT_NOWAIT)
+        guard estimate > 0 else { return [] }
+        // Allow for additional mounts between sizing and reading the table.
+        return withUnsafeTemporaryAllocation(of: statfs.self, capacity: Int(estimate) + 8) { buffer in
+            guard let bytes = Int32(exactly: buffer.count * MemoryLayout<statfs>.stride) else { return [] }
+            let count = Int(getfsstat(buffer.baseAddress, bytes, MNT_NOWAIT))
+            guard count > 0 else { return [] }
+            var visible = [URL]()
+            for var mount in buffer.prefix(count) where mount.f_flags & UInt32(MNT_DONTBROWSE) == 0 {
+                withUnsafeBytes(of: &mount.f_mntonname) { bytes in
+                    guard let path = bytes.bindMemory(to: CChar.self).baseAddress else { return }
+                    visible.append(URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil))
                 }
             }
+            return visible
         }
     }
 }

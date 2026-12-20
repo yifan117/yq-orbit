@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate baseline discovery from connection announcements.
 
 import Foundation
 import IOBluetooth
@@ -55,20 +56,18 @@ final class NotchAccessoryConnectionMonitor {
         stop()
         let session = Session()
         self.session = session
-        let makeSource = makeSource
-        let perform = perform
-        let deliver = deliver
-        perform { [session] in
+        let cancelled = { [weak session] in session?.isCancelled ?? true }
+        let publish: (NotchAccessoryConnectionEvent) -> Void = { [deliver] event in
+            guard !cancelled() else { return }
+            deliver {
+                if !cancelled() { onEvent(event) }
+            }
+        }
+        perform { [perform, makeSource] in
             guard !session.isCancelled else { return }
             let source = makeSource(perform)
             session.source = source
-            source.start(isCancelled: { [weak session] in session?.isCancelled ?? true }) { [weak session] event in
-                guard let session, !session.isCancelled else { return }
-                deliver { [weak session] in
-                    guard let session, !session.isCancelled else { return }
-                    onEvent(event)
-                }
-            }
+            source.start(isCancelled: cancelled, onEvent: publish)
         }
     }
 
@@ -105,18 +104,9 @@ private final class NotchAccessoryBluetoothSource: NSObject, NotchAccessoryConne
         self.isCancelled = isCancelled
         self.onEvent = onEvent
         guard !isCancelled() else { return }
-        let devices = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []
-        var baseline = Set<String>()
-        for device in devices {
-            guard !isCancelled() else { return }
-            let connected = device.isConnected()
-            guard !isCancelled() else { return }
-            if connected, let id = device.addressString {
-                baseline.insert(id)
-                observeDisconnect(device, id: id)
-            }
-        }
-        connectionState.establishBaseline(baseline)
+        let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []
+        guard let connected = baseline(for: paired, cancelled: isCancelled) else { return }
+        connectionState.establishBaseline(connected)
         guard !isCancelled() else { return }
         let notification = IOBluetoothDevice.register(forConnectNotifications: self,
             selector: #selector(deviceConnected(_:device:)))
@@ -125,6 +115,18 @@ private final class NotchAccessoryBluetoothSource: NSObject, NotchAccessoryConne
         else { connectNotification = notification }
     }
 
+    private func baseline(for devices: [IOBluetoothDevice], cancelled: () -> Bool) -> Set<String>? {
+        var ids = Set<String>()
+        for device in devices {
+            guard !cancelled() else { return nil }
+            let connected = device.isConnected()
+            guard !cancelled() else { return nil }
+            guard connected, let id = device.addressString else { continue }
+            ids.insert(id)
+            observeDisconnect(device, id: id)
+        }
+        return ids
+    }
     func stop() {
         isCancelled = { true }
         onEvent = nil
@@ -145,19 +147,21 @@ private final class NotchAccessoryBluetoothSource: NSObject, NotchAccessoryConne
     @objc private func deviceConnected(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
         perform { [weak self] in
             guard let self, !self.isCancelled(), self.connectNotification === notification,
-                  device.isConnected() else { return }
-            guard !self.isCancelled() else { return }
+                  device.isConnected(), !self.isCancelled() else { return }
             let major = UInt32(device.deviceClassMajor)
             guard !self.isCancelled(), NotchAccessorySupport.announcesConnection(majorClass: major),
-                  let id = device.addressString, self.connectionState.connected(id) else { return }
-            self.observeDisconnect(device, id: id)
-            guard !self.isCancelled(),
-                  let name = device.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return }
-            guard !self.isCancelled() else { return }
-            let minor = UInt32(device.deviceClassMinor)
-            guard !self.isCancelled() else { return }
-            self.onEvent?(.connected(name: name, majorClass: major, minorClass: minor))
+                  let address = device.addressString, self.connectionState.connected(address) else { return }
+            self.observeDisconnect(device, id: address)
+            self.announce(device, major: major)
         }
+    }
+
+    private func announce(_ device: IOBluetoothDevice, major: UInt32) {
+        guard !isCancelled(), let name = device.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty, !isCancelled() else { return }
+        let event = NotchAccessoryConnectionEvent.connected(name: name, majorClass: major,
+                                                             minorClass: UInt32(device.deviceClassMinor))
+        if !isCancelled() { onEvent?(event) }
     }
 
     @objc private func deviceDisconnected(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {

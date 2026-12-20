@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Share window parsing and draw verified attachment layers incrementally.
 
 import AppKit
 import ApplicationServices
@@ -189,70 +190,69 @@ enum ScreenshotCaptureEngine {
             }
             // A filtered display capture includes the window's composited
             // video layers without exposing pixels belonging to other apps.
-            if preferComposited && plan == nil {
-                plan = .init(windowIDs: [windowID], bounds: target.frame)
-            }
-            if let plan,
-               let composited = await captureAttached(plan) {
-                return composited
-            }
-            // A window spanning two displays has no single display image to
-            // crop from; draw each window's own buffer at its place instead
-            // of dropping the dialog on it.
-            if let plan, plan.windowIDs.count > 1,
-               let composited = await composeAttached(plan, frames: Dictionary(
-                   onScreen.map { ($0.id, $0.frame) }, uniquingKeysWith: { first, _ in first })) {
-                return composited
+            if plan == nil && preferComposited { plan = .init(windowIDs: [windowID], bounds: target.frame) }
+            if let plan {
+                if let result = await captureAttached(plan) { return result }
+                if plan.windowIDs.count > 1 {
+                    let wanted = Set(plan.windowIDs)
+                    var frames = [CGWindowID: CGRect]()
+                    for window in onScreen where wanted.contains(window.id) && frames[window.id] == nil {
+                        frames[window.id] = window.frame
+                    }
+                    if let result = await composeAttached(plan, frames: frames) { return result }
+                }
             }
         }
-        // The frozen chooser promised the whole isolated window. A display
-        // seam or an offscreen portion must never turn into a cropped preview.
+        // Frozen selections promise a complete window. Only ordinary
+        // captures may retain a clipped server buffer as a last resort.
+        let fallback: CGImage?
         if preferComposited {
-            return await captureIndependentWindow(windowID, scale: scale, requireFullFrame: true)
-                .map { ($0, scale) }
-        }
-        var clippedFallback: CGImage?
-        let capturedImage = await WindowPreviewProvider.captureViaWindowServer(windowID)
-        guard !Task.isCancelled else { return nil }
-        if let image = capturedImage {
-            let bounds = windowBounds(windowID)
-            if bounds.map({ SwitcherSupport.captureCoversWindow(imageWidth: image.width,
-                                                                imageHeight: image.height,
-                                                                windowSize: $0.size) }) ?? true {
-                return (image, scale)
+            fallback = nil
+        } else {
+            fallback = await WindowPreviewProvider.captureViaWindowServer(windowID)
+            guard !Task.isCancelled else { return nil }
+            if let image = fallback {
+                guard let size = windowBounds(windowID)?.size else { return (image, scale) }
+                if SwitcherSupport.captureCoversWindow(imageWidth: image.width, imageHeight: image.height,
+                                                       windowSize: size) { return (image, scale) }
             }
-            clippedFallback = image
         }
-        let capture = await captureIndependentWindow(windowID, scale: scale)
-        return (capture ?? clippedFallback).map { ($0, scale) }
+        let independent = await captureIndependentWindow(windowID, scale: scale, requireFullFrame: preferComposited)
+        return (independent ?? fallback).map { ($0, scale) }
     }
 
     /// The window drawn on its own by ScreenCaptureKit, whole wherever it
     /// sits. Watch reads a window through this as well, in its capture turn.
     static func captureIndependentWindow(_ windowID: CGWindowID, scale: CGFloat,
                                          requireFullFrame: Bool = false) async -> CGImage? {
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(
-            false, onScreenWindowsOnly: true),
-            let window = content.windows.first(where: { $0.windowID == windowID })
-        else { return nil }
-        let configuration = SCStreamConfiguration()
-        configuration.width = max(1, Int((window.frame.width * scale).rounded()))
-        configuration.height = max(1, Int((window.frame.height * scale).rounded()))
-        // The resolution choice only exists for an independent window, and
-        // its automatic setting may render below the window's own scale and
-        // stretch the result to the size asked for. The recorder already asks
-        // for the best one; this is the only window stream here.
-        configuration.captureResolution = .best
-        if requireFullFrame { configuration.ignoreGlobalClipSingleWindow = true }
-        configuration.showsCursor = false
-        configuration.colorSpaceName = CGColorSpace.sRGB
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter,
-                                                                      configuration: configuration),
-              !requireFullFrame || ScreenshotCapturePolicy.layerCoversFrame(
-                imageWidth: image.width, imageHeight: image.height, frame: window.frame, scale: scale)
-        else { return nil }
-        return image
+        func configuration(for frame: CGRect) -> SCStreamConfiguration {
+            func pixels(_ points: CGFloat) -> Int {
+                max(1, Int((points * scale).rounded()))
+            }
+            let stream = SCStreamConfiguration()
+            stream.width = pixels(frame.width)
+            stream.height = pixels(frame.height)
+            // Automatic resolution can upscale a lower-resolution window buffer.
+            stream.captureResolution = .best
+            stream.colorSpaceName = CGColorSpace.sRGB
+            stream.showsCursor = false
+            if requireFullFrame { stream.ignoreGlobalClipSingleWindow = true }
+            return stream
+        }
+
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let target = content.windows.first(where: { $0.windowID == windowID }) else { return nil }
+            let stream = configuration(for: target.frame)
+            let image = try await SCScreenshotManager.captureImage(
+                contentFilter: SCContentFilter(desktopIndependentWindow: target), configuration: stream)
+            guard requireFullFrame else { return image }
+            let complete = ScreenshotCapturePolicy.layerCoversFrame(
+                imageWidth: image.width, imageHeight: image.height, frame: target.frame, scale: scale)
+            return complete ? image : nil
+        } catch {
+            return nil
+        }
     }
 
     /// On-screen windows front to back, as the attached-window decision needs
@@ -296,15 +296,17 @@ enum ScreenshotCaptureEngine {
         guard let windows = accessibilityElements(application, kAXWindowsAttribute as CFString)
         else { return nil }
 
-        var elementsByID: [CGWindowID: AXUIElement] = [:]
-        for window in windows {
-            if let id = AXWindowResolver.windowID(for: window) {
-                elementsByID[id] = window
-            }
+        // Only index the proposed group. Reading backwards keeps the last
+        // element for a repeated ID and lets us stop once the group is complete.
+        var missing = Set(candidateWindowIDs)
+        missing.insert(targetWindowID)
+        var elementsByID = [CGWindowID: AXUIElement]()
+        for window in windows.reversed() {
+            guard let id = AXWindowResolver.windowID(for: window), missing.remove(id) != nil else { continue }
+            elementsByID[id] = window
+            if missing.isEmpty { break }
         }
-        guard !elementsByID.isEmpty,
-              elementsByID[targetWindowID] != nil
-        else { return nil }
+        guard !missing.contains(targetWindowID) else { return nil }
 
         var confirmed: Set<CGWindowID> = []
         for candidateID in candidateWindowIDs {
@@ -350,9 +352,14 @@ enum ScreenshotCaptureEngine {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(
             false, onScreenWindowsOnly: true)
         else { return nil }
-        let windows = plan.windowIDs.compactMap { id in
-            content.windows.first { $0.windowID == id }
+        let wanted = Set(plan.windowIDs)
+        var lookup = [CGWindowID: Int]()
+        let snapshot = content.windows
+        for (index, window) in snapshot.enumerated() where wanted.contains(window.windowID) {
+            if lookup[window.windowID] == nil { lookup[window.windowID] = index }
+            if lookup.count == wanted.count { break }
         }
+        let windows = plan.windowIDs.compactMap { lookup[$0].map { snapshot[$0] } }
         // If any of the target is missing from this display, fall back to
         // the complete window buffers. A clipped still cannot stand in.
         guard windows.count == plan.windowIDs.count,
@@ -428,51 +435,39 @@ enum ScreenshotCaptureEngine {
               !candidates.isEmpty else { return nil }
         var content: SCShareableContent?
         func independentCapture(_ id: CGWindowID, frame: CGRect, scale: CGFloat) async -> CGImage? {
-            if content == nil {
-                content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            func snapshot() async throws -> SCShareableContent {
+                if let content { return content }
+                let fetched = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                content = fetched
+                return fetched
             }
-            guard let window = content?.windows.first(where: { $0.windowID == id }) else { return nil }
-            let configuration = SCStreamConfiguration()
-            configuration.width = max(1, Int((frame.width * scale).rounded()))
-            configuration.height = max(1, Int((frame.height * scale).rounded()))
-            configuration.captureResolution = .best
-            configuration.showsCursor = false
-            configuration.colorSpaceName = CGColorSpace.sRGB
-            // A desktop-independent window may extend beyond its source display.
-            // Requested dimensions alone do not restore pixels clipped there.
-            configuration.ignoreGlobalClipSingleWindow = true
-            return try? await SCScreenshotManager.captureImage(
-                contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration)
+
+            func pixels(_ length: CGFloat) -> Int {
+                max(1, Int((length * scale).rounded()))
+            }
+
+            guard let available = try? await snapshot(),
+                  let target = available.windows.first(where: { $0.windowID == id }) else { return nil }
+            let filter = SCContentFilter(desktopIndependentWindow: target)
+            let stream = SCStreamConfiguration()
+            stream.width = pixels(frame.width)
+            stream.height = pixels(frame.height)
+            stream.captureResolution = .best
+            stream.showsCursor = false
+            stream.colorSpaceName = CGColorSpace.sRGB
+            // The layer can span displays. Request all pixels beyond the display edge too.
+            stream.ignoreGlobalClipSingleWindow = true
+            return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: stream)
         }
 
-        // The clicked window sets the scale every other layer must match.
-        var targetImage = await WindowPreviewProvider.captureViaWindowServer(targetID)
-        guard let targetCapture = ScreenshotCapturePolicy.compositeTargetCapture(
-            buffer: targetImage.map { ($0.width, $0.height) }, frame: targetFrame, candidates: candidates)
+        let first = await WindowPreviewProvider.captureViaWindowServer(targetID)
+        guard let policy = ScreenshotCapturePolicy.compositeTargetCapture(
+            buffer: first.map { ($0.width, $0.height) }, frame: targetFrame, candidates: candidates)
         else { return nil }
-        let scale = targetCapture.scale
-        if case .recapture = targetCapture {
-            targetImage = await independentCapture(targetID, frame: targetFrame, scale: scale)
-        }
-        guard let targetImage,
-              ScreenshotCapturePolicy.layerCoversFrame(imageWidth: targetImage.width,
-                                                       imageHeight: targetImage.height,
-                                                       frame: targetFrame, scale: scale)
-        else { return nil }
-
-        var layers: [(image: CGImage, frame: CGRect)] = [(targetImage, targetFrame)]
-        for id in plan.windowIDs.dropFirst() {
-            guard let frame = frames[id] else { return nil }
-            var image = await WindowPreviewProvider.captureViaWindowServer(id)
-            if image.map({ !ScreenshotCapturePolicy.layerCoversFrame(imageWidth: $0.width, imageHeight: $0.height,
-                                                                     frame: frame, scale: scale) }) ?? true {
-                image = await independentCapture(id, frame: frame, scale: scale)
-            }
-            guard let image,
-                  ScreenshotCapturePolicy.layerCoversFrame(imageWidth: image.width, imageHeight: image.height,
-                                                           frame: frame, scale: scale)
-            else { return nil }
-            layers.append((image, frame))
+        let scale = policy.scale
+        func covers(_ image: CGImage, _ frame: CGRect) -> Bool {
+            ScreenshotCapturePolicy.layerCoversFrame(imageWidth: image.width, imageHeight: image.height,
+                                                     frame: frame, scale: scale)
         }
         let width = max(1, Int((plan.bounds.width * scale).rounded()))
         let height = max(1, Int((plan.bounds.height * scale).rounded()))
@@ -483,9 +478,29 @@ enum ScreenshotCaptureEngine {
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
         context.interpolationQuality = .high
-        for layer in layers {
-            context.draw(layer.image, in: ScreenshotCapturePolicy.compositeRect(
-                for: layer.frame, in: plan.bounds, scale: scale))
+        // Composite incrementally. Keep the scale fixed even if a later
+        // layer needs an independent capture to replace a clipped buffer.
+        for (index, id) in plan.windowIDs.enumerated() {
+            guard let frame = frames[id] else { return nil }
+            let buffer: CGImage?
+            if index == 0 {
+                switch policy {
+                case .buffer: buffer = first
+                case .recapture: buffer = nil
+                }
+            } else {
+                buffer = await WindowPreviewProvider.captureViaWindowServer(id)
+            }
+            let image: CGImage
+            if let buffer, covers(buffer, frame) {
+                image = buffer
+            } else {
+                guard let replacement = await independentCapture(id, frame: frame, scale: scale),
+                      covers(replacement, frame) else { return nil }
+                image = replacement
+            }
+            let rect = ScreenshotCapturePolicy.compositeRect(for: frame, in: plan.bounds, scale: scale)
+            context.draw(image, in: rect)
         }
         return context.makeImage().map { ($0, scale) }
     }
@@ -510,28 +525,16 @@ enum ScreenshotCaptureEngine {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]]
         else { return [] }
-        let ownPID = Int32(ProcessInfo.processInfo.processIdentifier)
-        let decorations = ScreenshotCapturePolicy.decorationWindowIDs(frontToBack: captureWindows(in: info))
-        return info.compactMap { entry in
-            guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0,
-                  let pid = entry[kCGWindowOwnerPID as String] as? Int32,
-                  let id = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let boundsDict = entry[kCGWindowBounds as String] as? [String: CGFloat]
-            else { return nil }
-            guard !decorations.contains(id),
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let visible = captureWindows(in: info)
+        let borders = ScreenshotCapturePolicy.decorationWindowIDs(frontToBack: visible)
+        return visible.compactMap { window in
+            guard window.frame.width >= 40, window.frame.height >= 40, !borders.contains(window.id),
                   ScreenshotCapturePolicy.canPickWindow(
-                id,
-                isOwnWindow: pid == ownPID,
-                hideYQUtilitiesWindows: hideYQUtilitiesWindows,
-                protectedWindowIDs: protectedWindowIDs)
-            else { return nil }
-            let bounds = CGRect(x: boundsDict["X"] ?? 0,
-                                y: boundsDict["Y"] ?? 0,
-                                width: boundsDict["Width"] ?? 0,
-                                height: boundsDict["Height"] ?? 0)
-            guard bounds.width >= 40, bounds.height >= 40 else { return nil }
-            if let alpha = entry[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { return nil }
-            return (id: id, bounds: bounds)
+                    window.id, isOwnWindow: window.ownerPID == ownPID,
+                    hideYQUtilitiesWindows: hideYQUtilitiesWindows,
+                    protectedWindowIDs: protectedWindowIDs) else { return nil }
+            return (window.id, window.frame)
         }
     }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Darwin
 import Foundation
@@ -41,15 +42,23 @@ enum SystemInfo {
               let desc = descRef.takeUnretainedValue() as? [String: Any]
         else { return nil }
 
-        let current = desc["Current Capacity"] as? Int ?? 0
-        let max = desc["Max Capacity"] as? Int ?? 100
-        let percent = max > 0 ? Int((Double(current) / Double(max) * 100).rounded()) : current
-        let charging = desc["Is Charging"] as? Bool ?? false
-        let state = desc["Power Source State"] as? String ?? ""
-        return BatteryInfo(percent: percent,
-                           isCharging: charging,
-                           isOnBattery: state == "Battery Power",
-                           isOnExternalPower: state == "AC Power")
+        return batteryInfo(from: desc)
+    }
+
+    // A missing state cannot establish either external or battery power.
+    static func batteryInfo(from fields: [String: Any]) -> BatteryInfo {
+        let charge = fields["Current Capacity"] as? Int ?? 0
+        let capacity = fields["Max Capacity"] as? Int ?? 100
+        let percentage: Int
+        if capacity <= 0 {
+            percentage = charge
+        } else {
+            let fraction = Double(charge) / Double(capacity)
+            percentage = Int((fraction * 100).rounded())
+        }
+        let source = fields["Power Source State"] as? String
+        return BatteryInfo(percent: percentage, isCharging: fields["Is Charging"] as? Bool ?? false,
+                           isOnBattery: source == "Battery Power", isOnExternalPower: source == "AC Power")
     }
 
     static func memoryUsage() -> (used: UInt64, appUsed: UInt64, total: UInt64, compressed: UInt64, cached: UInt64, swapUsed: UInt64?)? {

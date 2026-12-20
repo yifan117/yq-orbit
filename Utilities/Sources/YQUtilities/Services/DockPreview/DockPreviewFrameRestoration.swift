@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Index pre-hold window bounds by owner and window number.
+// Modified by YQ Software Solutions on 2026-12-20. Separated retryable work area changes from stale activation requests.
 
 import AppKit
 
 /// Captured before the temporary Dock preference can change any window bounds.
 /// Keep all visible windows so moving between Dock icons retains the same baseline.
 struct DockPreviewFrameRestoration {
-    private let windows: [[String: Any]]
+    private struct WindowKey: Hashable {
+        let owner: pid_t
+        let number: CGWindowID
+    }
+
+    // Keep only the geometry needed after the hold. Preserve the first
+    // record even if its bounds are missing or unreadable.
+    private let frames: [WindowKey: CGRect]
+
     private let screens: [Screen]
 
     private struct Screen {
@@ -16,8 +26,19 @@ struct DockPreviewFrameRestoration {
     }
 
     init() {
-        windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                             kCGNullWindowID) as? [[String: Any]] ?? []
+        let records = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                  kCGNullWindowID) as? [[String: Any]] ?? []
+        var snapshot = [WindowKey: CGRect]()
+        snapshot.reserveCapacity(records.count)
+        for record in records {
+            guard let pid = record[kCGWindowOwnerPID as String] as? NSNumber,
+                  let number = record[kCGWindowNumber as String] as? NSNumber else { continue }
+            let key = WindowKey(owner: pid.int32Value, number: number.uint32Value)
+            guard snapshot[key] == nil else { continue }
+            let bounds = record[kCGWindowBounds as String] as? [String: Any]
+            snapshot[key] = bounds.flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } ?? .null
+        }
+        frames = snapshot
         screens = NSScreen.screens.compactMap { screen in
             guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
             else { return nil }
@@ -29,12 +50,8 @@ struct DockPreviewFrameRestoration {
     func restoration(for item: SwitcherItem, isCurrent: @escaping () -> Bool) -> (() -> Void)? {
         guard let windowID = item.windowID, !item.isFullscreen, !item.isMinimized,
               !item.isOnHiddenSpace,
-              let window = windows.first(where: {
-                  ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID
-                      && ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == item.windowOwnerPID
-              }),
-              let bounds = window[kCGWindowBounds as String] as? [String: Any],
-              let original = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+              let original = frames[WindowKey(owner: item.windowOwnerPID, number: windowID)],
+              !original.isNull,
               let screen = screens.first(where: { $0.visibleFrame.contains(original) }),
               let currentScreen = Self.screen(screen.id)
         else { return nil }
@@ -52,21 +69,23 @@ struct DockPreviewFrameRestoration {
 
     private static func restore(_ item: SwitcherItem, original: CGRect, screen: Screen,
                                 heldVisibleFrame: CGRect, isCurrent: @escaping () -> Bool, attempt: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0.15 : 0.05)) {
-            guard isCurrent(), let currentScreen = Self.screen(screen.id),
-                  axFrame(currentScreen.frame) == screen.frame,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid,
-                  WindowActivator.focusedWindowID(for: item.windowOwnerPID) == item.windowID
-            else { return }
-            guard axFrame(currentScreen.visibleFrame) == screen.visibleFrame else {
-                if attempt < 15 {
-                    restore(item, original: original, screen: screen,
-                            heldVisibleFrame: heldVisibleFrame, isCurrent: isCurrent, attempt: attempt + 1)
-                }
+        let delay: TimeInterval = attempt == 0 ? 0.15 : 0.05
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard isCurrent(), let display = Self.screen(screen.id), axFrame(display.frame) == screen.frame else {
                 return
             }
-            WindowActivator.restoreFrameAfterDockHold(item, original: original,
-                                                      heldVisibleFrame: heldVisibleFrame)
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            guard front == item.pid, WindowActivator.focusedWindowID(for: item.windowOwnerPID) == item.windowID
+            else { return }
+
+            // Only a work area that has yet to expand can become eligible
+            // later. Identity or screen changes above consume the request.
+            if axFrame(display.visibleFrame) == screen.visibleFrame {
+                WindowActivator.restoreFrameAfterDockHold(item, original: original, heldVisibleFrame: heldVisibleFrame)
+            } else if attempt < 15 {
+                restore(item, original: original, screen: screen, heldVisibleFrame: heldVisibleFrame,
+                        isCurrent: isCurrent, attempt: attempt + 1)
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Unified preview configuration and event handling.
 
 import AppKit
 import AVFoundation
@@ -35,9 +36,7 @@ final class CameraPreviewService: ObservableObject {
     /// here and only state lands back on the main thread.
     private let sessionQueue = DispatchQueue(label: "com.yqsoftware.utilities.camera-preview")
     private var panel: NSPanel?
-    private var keyMonitor: Any?
-    private var localClickMonitor: Any?
-    private var outsideClickMonitor: Any?
+    private var eventMonitors: [Any] = []
     private var activationObserver: NSObjectProtocol?
     private var deviceObservers: [NSObjectProtocol] = []
     /// When the permission dialog resolves, the app that was frontmost
@@ -50,18 +49,16 @@ final class CameraPreviewService: ObservableObject {
     }
 
     func syncWithPreferences() {
+        let key = DefaultsKey.cameraPreviewShortcut
         let available = AppFeature.cameraPreview.isAvailable
-        let enabled = available
-            && UserDefaults.standard.bool(forKey: DefaultsKey.cameraPreviewShortcutEnabled)
-        let shortcut = GlobalShortcut.saved(for: DefaultsKey.cameraPreviewShortcut,
-                                            fallback: .cameraPreviewDefault)
-        shortcutRegistrationFailed = !hotkey.sync(enabled: enabled, shortcut: shortcut,
-                                                  storageKey: DefaultsKey.cameraPreviewShortcut)
-        if !available {
-            hide()
-        } else if !NotchCameraSupport.isEnabled() {
-            hideEmbedded()
-        }
+        let registered = hotkey.sync(
+            enabled: available && UserDefaults.standard.bool(forKey: DefaultsKey.cameraPreviewShortcutEnabled),
+            shortcut: .saved(for: key, fallback: .cameraPreviewDefault),
+            storageKey: key
+        )
+        shortcutRegistrationFailed = !registered
+        guard available else { return hide() }
+        if !NotchCameraSupport.isEnabled() { hideEmbedded() }
     }
 
     func suspend() {
@@ -75,19 +72,25 @@ final class CameraPreviewService: ObservableObject {
 
     private var isPresented: Bool { isVisible || isEmbeddedPresented }
 
-    var keepsNotchPermissionPrompt: Bool {
-        isEmbeddedPresented && (state == .waitingPermission
-            || permissionResolvedAt.map { Date().timeIntervalSince($0) < 1 } == true)
+    private var recentPermissionResponse: Bool {
+        guard let permissionResolvedAt else { return false }
+        return Date().timeIntervalSince(permissionResolvedAt) < 1
     }
 
-    /// The notch calls this only from its explicit camera button. Ownership
-    /// transfers from the floating mirror; the two never capture together.
-    func showEmbedded() {
+    var keepsNotchPermissionPrompt: Bool {
+        isEmbeddedPresented && (state == .waitingPermission || recentPermissionResponse)
+    }
+
+    private var canEmbed: Bool {
         let notch = NotchService.shared
-        guard SessionActivity.shared.isActive,
-            NotchCameraSupport.canPresent(expanded: notch.expanded, selected: notch.selected,
-            appPanel: notch.showingAppPanel, captureControls: notch.captureControls != nil),
-            !isEmbeddedPresented else { return }
+        return NotchCameraSupport.canPresent(
+            expanded: notch.expanded, selected: notch.selected,
+            appPanel: notch.showingAppPanel, captureControls: notch.captureControls != nil
+        )
+    }
+
+    func showEmbedded() {
+        guard SessionActivity.shared.isActive, canEmbed, !isEmbeddedPresented else { return }
         hide()
         isEmbeddedPresented = true
         beginCapture()
@@ -99,19 +102,19 @@ final class CameraPreviewService: ObservableObject {
     }
 
     func toggle() {
-        if isPresented {
-            hide()
-        } else {
-            show()
-        }
+        isPresented ? hide() : show()
     }
 
     func show() {
-        guard AppFeature.cameraPreview.isAvailable, SessionActivity.shared.isActive else { return }
-        if showInNotchIfEnabled() { return }
-        guard !isVisible else { return }
+        guard AppFeature.cameraPreview.isAvailable, SessionActivity.shared.isActive,
+              !showInNotchIfEnabled(), !isVisible else { return }
         hideEmbedded()
         let panel = ensurePanel()
+        present(panel)
+        beginCapture()
+    }
+
+    private func present(_ panel: NSPanel) {
         installMonitors(for: panel)
         position(panel)
         panel.alphaValue = 0
@@ -121,16 +124,13 @@ final class CameraPreviewService: ObservableObject {
             context.duration = 0.13
             panel.animator().alphaValue = 1
         }
-        beginCapture()
     }
 
     @discardableResult
     func showInNotchIfEnabled() -> Bool {
         guard SessionActivity.shared.isActive, NotchCameraSupport.isEnabled() else { return false }
-        let notch = NotchService.shared
-        notch.open(.camera)
-        guard NotchCameraSupport.canPresent(expanded: notch.expanded, selected: notch.selected,
-            appPanel: notch.showingAppPanel, captureControls: notch.captureControls != nil) else { return false }
+        NotchService.shared.open(.camera)
+        guard canEmbed else { return false }
         showEmbedded()
         return isEmbeddedPresented
     }
@@ -140,7 +140,7 @@ final class CameraPreviewService: ObservableObject {
         isEmbeddedPresented = false
         permissionResolvedAt = nil
         removeMonitors()
-        removeDeviceObservers()
+        unsubscribe(&deviceObservers)
         stopSession()
         panel?.orderOut(nil)
         state = .idle
@@ -151,139 +151,126 @@ final class CameraPreviewService: ObservableObject {
     // MARK: - Capture
 
     private func beginCapture() {
-        captureGeneration = UUID()
-        let generation = captureGeneration
+        let ticket = UUID()
+        captureGeneration = ticket
         switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized:
-            startSession()
-        case .notDetermined:
-            state = .waitingPermission
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                DispatchQueue.main.async {
-                    Permissions.shared.refresh()
-                    guard let self, self.isPresented, self.captureGeneration == generation else { return }
-                    self.permissionResolvedAt = Date()
-                    // The system dialog appears mid fade-in and was observed
-                    // leaving the panel stuck transparent; the resolution is
-                    // the moment the mirror must be fully there.
-                    self.panel?.alphaValue = 1
-                    if granted {
-                        self.startSession()
-                    } else {
-                        self.state = .denied
-                    }
-                }
-            }
-        case .denied, .restricted:
-            state = .denied
-        @unknown default:
-            state = .denied
+        case .authorized: startSession()
+        case .notDetermined: requestPermission(for: ticket)
+        default: state = .denied
         }
+    }
+
+    private func requestPermission(for ticket: UUID) {
+        state = .waitingPermission
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
+            DispatchQueue.main.async {
+                Permissions.shared.refresh()
+                guard let self, self.isPresented, ticket == self.captureGeneration else { return }
+                self.permissionResolvedAt = Date()
+                // The permission sheet can interrupt the panel animation.
+                self.panel?.alphaValue = 1
+                guard allowed else {
+                    self.state = .denied
+                    return
+                }
+                self.startSession()
+            }
+        }
+    }
+
+    private func observe(_ names: [Notification.Name], on object: AnyObject? = nil,
+                         perform action: @escaping (CameraPreviewService) -> Void) -> [NSObjectProtocol] {
+        names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                if let self, self.isPresented { action(self) }
+            }
+        }
+    }
+
+    private func unsubscribe(_ tokens: inout [NSObjectProtocol]) {
+        tokens.forEach(NotificationCenter.default.removeObserver)
+        tokens.removeAll()
     }
 
     private func startSession() {
         guard isPresented else { return }
-        // A session may still be alive when a queued permission callback or
-        // a device replug lands here; two running sessions would fight over
-        // the camera, so the old one always stops first.
         stopSession()
         state = .starting
-        installDeviceObservers()
+        if deviceObservers.isEmpty {
+            deviceObservers = observe([.AVCaptureDeviceWasConnected, .AVCaptureDeviceWasDisconnected]) {
+                $0.handleDevicesChanged()
+            }
+        }
         refreshDevices()
-        guard let device = preferredDevice() else {
+        let preferred = AVCaptureDevice.userPreferredCamera.flatMap { choice in
+            containsCamera(choice.uniqueID) ? choice : nil
+        }
+        guard let device = preferred ?? devices.first else {
             state = .noCamera
             return
         }
         selectedDeviceID = device.uniqueID
-        let session = AVCaptureSession()
-        let request = CameraPreviewRequest()
-        sessionRequest = request
-        self.session = session
-        for name in [AVCaptureSession.runtimeErrorNotification, AVCaptureSession.wasInterruptedNotification] {
-            sessionObservers.append(NotificationCenter.default.addObserver(forName: name, object: session,
-                queue: .main) { [weak self] _ in
-                    guard let self, self.isPresented, self.session === session else { return }
-                    self.stopSession()
-                    self.state = .unavailable
-                })
+        let capture = AVCaptureSession()
+        sessionRequest = CameraPreviewRequest()
+        session = capture
+        sessionObservers = observe([AVCaptureSession.runtimeErrorNotification,
+                                    AVCaptureSession.wasInterruptedNotification], on: capture) { service in
+            guard service.session === capture else { return }
+            service.stopSession()
+            service.state = .unavailable
         }
+        configure(device, starting: true)
+    }
+
+    // Replacing an input keeps the session running. Only the initial
+    // configuration chooses a preset and starts capture.
+    private func configure(_ device: AVCaptureDevice, starting: Bool) {
+        guard let capture = session, let ticket = sessionRequest else { return }
         sessionQueue.async { [weak self] in
-            guard !request.isCancelled else { return }
-            session.beginConfiguration()
-            if session.canSetSessionPreset(.medium) { session.sessionPreset = .medium }
-            if let input = try? AVCaptureDeviceInput(device: device),
-               session.canAddInput(input) {
-                session.addInput(input)
+            guard !ticket.isCancelled else { return }
+            capture.beginConfiguration()
+            if starting {
+                if capture.canSetSessionPreset(.medium) { capture.sessionPreset = .medium }
+            } else {
+                capture.inputs.forEach(capture.removeInput)
             }
-            session.commitConfiguration()
-            let hasInput = !session.inputs.isEmpty
-            if hasInput, !request.isCancelled {
-                session.startRunning()
+            if let source = try? AVCaptureDeviceInput(device: device), capture.canAddInput(source) {
+                capture.addInput(source)
             }
-            let isRunning = hasInput && session.isRunning
+            capture.commitConfiguration()
+            let connected = !capture.inputs.isEmpty
+            if starting && connected && !ticket.isCancelled { capture.startRunning() }
+            let running = connected && capture.isRunning
             DispatchQueue.main.async {
-                guard let self, self.isPresented, self.session === session else { return }
-                self.state = isRunning ? .running : .unavailable
-                if !isRunning { self.stopSession() }
+                guard let self, self.session === capture, self.isPresented else { return }
+                self.state = running ? .running : .unavailable
+                if !running { self.stopSession() }
             }
         }
     }
 
     private func stopSession() {
-        sessionObservers.forEach(NotificationCenter.default.removeObserver)
-        sessionObservers.removeAll()
-        sessionRequest?.cancel(); sessionRequest = nil
-        guard let session else { return }
-        self.session = nil
+        unsubscribe(&sessionObservers)
+        sessionRequest?.cancel()
+        sessionRequest = nil
+        guard let retiring = session else { return }
+        session = nil
         sessionQueue.async {
-            if session.isRunning {
-                session.stopRunning()
-            }
-            for input in session.inputs {
-                session.removeInput(input)
-            }
+            if retiring.isRunning { retiring.stopRunning() }
+            retiring.inputs.forEach(retiring.removeInput)
         }
     }
 
     func retryCapture() {
-        guard isPresented, state == .unavailable else { return }
-        beginCapture()
+        if isPresented && state == .unavailable { beginCapture() }
     }
 
     func selectCamera(_ device: AVCaptureDevice) {
-        activateCamera(device, rememberChoice: true)
-    }
-
-    private func activateCamera(_ device: AVCaptureDevice, rememberChoice: Bool) {
-        guard device.uniqueID != selectedDeviceID else { return }
+        guard selectedDeviceID != device.uniqueID else { return }
         selectedDeviceID = device.uniqueID
-        if rememberChoice {
-            // The system remembers this choice per app, so the next preview
-            // opens on the same camera without a key of our own. Only an
-            // explicit pick may land here: a fallback after a disconnect
-            // would overwrite the remembered camera with a stand-in.
-            AVCaptureDevice.userPreferredCamera = device
-        }
-        guard let session, let request = sessionRequest else { return }
-        sessionQueue.async { [weak self] in
-            guard !request.isCancelled else { return }
-            session.beginConfiguration()
-            for input in session.inputs {
-                session.removeInput(input)
-            }
-            if let input = try? AVCaptureDeviceInput(device: device),
-               session.canAddInput(input) {
-                session.addInput(input)
-            }
-            session.commitConfiguration()
-            let hasInput = !session.inputs.isEmpty
-            let isRunning = hasInput && session.isRunning
-            DispatchQueue.main.async {
-                guard let self, self.isPresented, self.session === session else { return }
-                self.state = isRunning ? .running : .unavailable
-                if !isRunning { self.stopSession() }
-            }
-        }
+        // A disconnect must never replace this explicit preference.
+        AVCaptureDevice.userPreferredCamera = device
+        configure(device, starting: false)
     }
 
     private func refreshDevices() {
@@ -295,56 +282,25 @@ final class CameraPreviewService: ObservableObject {
         devices = discovery.devices
     }
 
-    private func preferredDevice() -> AVCaptureDevice? {
-        if let preferred = AVCaptureDevice.userPreferredCamera,
-           devices.contains(where: { $0.uniqueID == preferred.uniqueID }) {
-            return preferred
-        }
-        return devices.first
-    }
-
-    /// Cameras coming and going (a Continuity iPhone arriving, a USB camera
-    /// unplugged) only matter while the panel is up, so the observers live
-    /// exactly as long as it does.
-    private func installDeviceObservers() {
-        guard deviceObservers.isEmpty else { return }
-        let center = NotificationCenter.default
-        for name in [NSNotification.Name.AVCaptureDeviceWasConnected,
-                     NSNotification.Name.AVCaptureDeviceWasDisconnected] {
-            deviceObservers.append(center.addObserver(forName: name, object: nil,
-                                                      queue: .main) { [weak self] _ in
-                self?.handleDevicesChanged()
-            })
-        }
-    }
-
-    private func removeDeviceObservers() {
-        for observer in deviceObservers {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        deviceObservers = []
+    private func containsCamera(_ id: String?) -> Bool {
+        devices.contains { $0.uniqueID == id }
     }
 
     private func handleDevicesChanged() {
-        guard isPresented else { return }
         refreshDevices()
-        let selectedStillHere = devices.contains { $0.uniqueID == selectedDeviceID }
         switch state {
-        case .running, .starting:
-            if !selectedStillHere {
-                if let fallback = devices.first {
-                    activateCamera(fallback, rememberChoice: false)
-                } else {
-                    stopSession()
-                    state = .noCamera
-                }
+        case .noCamera where !devices.isEmpty:
+            startSession()
+        case .starting, .running:
+            guard !containsCamera(selectedDeviceID) else { return }
+            guard let replacement = devices.first else {
+                stopSession()
+                state = .noCamera
+                return
             }
-        case .noCamera:
-            if !devices.isEmpty {
-                startSession()
-            }
-        case .idle, .waitingPermission, .denied, .unavailable:
-            break
+            selectedDeviceID = replacement.uniqueID
+            configure(replacement, starting: false)
+        default: return
         }
     }
 
@@ -403,65 +359,43 @@ final class CameraPreviewService: ObservableObject {
         state != .waitingPermission
     }
 
+    private func dismissIfOutside(_ panel: NSPanel?, event: NSEvent, global: Bool) {
+        guard let panel, panel.isVisible, dismissesOnOutsideInteraction else { return }
+        let belongsToPanel = global ? event.windowNumber == panel.windowNumber : event.window === panel
+        guard !belongsToPanel, !Self.mouseIsInside(panel) else { return }
+        if global && AssistiveKeyboard.ownsCocoaPoint(NSEvent.mouseLocation) { return }
+        hide()
+    }
+
     private func installMonitors(for panel: NSPanel) {
         removeMonitors()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak panel] event in
-            guard let self, let panel, event.window === panel else { return event }
-            if event.keyCode == UInt16(kVK_Escape) {
-                self.hide()
-                return nil
-            }
-            return event
-        }
-        let mouseEvents: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseEvents) { [weak self, weak panel] event in
-            guard let self, let panel, panel.isVisible, self.dismissesOnOutsideInteraction else { return event }
-            if event.window !== panel, !Self.mouseIsInside(panel) {
-                self.hide()
-            }
-            return event
-        }
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseEvents) { [weak self, weak panel] event in
-            guard let self, let panel, panel.isVisible, self.dismissesOnOutsideInteraction else { return }
-            if event.windowNumber != panel.windowNumber, !Self.mouseIsInside(panel),
-               // Every key on the Accessibility Keyboard is a click outside this
-               // panel. Dismissing on those makes the panel impossible to type into.
-               !AssistiveKeyboard.ownsCocoaPoint(NSEvent.mouseLocation) {
-                self.hide()
-            }
-        }
-        // Joining the meeting (or just moving on) activates another app;
-        // the mirror has done its job and leaves on its own.
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            guard let self,
-                  self.dismissesOnOutsideInteraction,
-                  let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.bundleIdentifier != Bundle.main.bundleIdentifier,
-                  app.bundleIdentifier != AssistiveKeyboard.bundleID
-            else { return }
-            if let resolved = self.permissionResolvedAt,
-               Date().timeIntervalSince(resolved) < 1.0 { return }
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let escape = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak panel] event in
+            guard let self, let panel, event.window === panel, event.keyCode == UInt16(kVK_Escape) else { return event }
             self.hide()
+            return nil
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self, weak panel] event in
+            self?.dismissIfOutside(panel, event: event, global: false)
+            return event
+        }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self, weak panel] event in
+            self?.dismissIfOutside(panel, event: event, global: true)
+        }
+        eventMonitors = [escape, local, global].compactMap { $0 }
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self, self.dismissesOnOutsideInteraction,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            if app.bundleIdentifier == Bundle.main.bundleIdentifier || app.bundleIdentifier == AssistiveKeyboard.bundleID { return }
+            if !self.recentPermissionResponse { self.hide() }
         }
     }
 
     private func removeMonitors() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
-        if let localClickMonitor {
-            NSEvent.removeMonitor(localClickMonitor)
-            self.localClickMonitor = nil
-        }
-        if let outsideClickMonitor {
-            NSEvent.removeMonitor(outsideClickMonitor)
-            self.outsideClickMonitor = nil
-        }
+        eventMonitors.forEach(NSEvent.removeMonitor)
+        eventMonitors.removeAll()
         if let activationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
             self.activationObserver = nil

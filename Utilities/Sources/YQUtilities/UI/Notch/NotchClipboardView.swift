@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: coordinate delayed card changes and use a single search snapshot per key.
 
 import SwiftUI
 
@@ -153,11 +154,9 @@ struct NotchClipboardView: View {
         .onChange(of: entries.map(\.id)) { _, _ in highlightedID = searchHighlight(keeping: highlightedID) }
         .onChange(of: service.clipboardPastePress) { _, press in
             guard let press, !preview else { return }
-            guard entries.indices.contains(press.index) else {
-                NSSound.beep()
-                return
-            }
-            activate(entries[press.index])
+            let visible = entries
+            guard visible.indices.contains(press.index) else { return NSSound.beep() }
+            activate(visible[press.index])
         }
         .task(id: copiedID) {
             // The tick confirms one copy; leaving it on the row forever would
@@ -186,19 +185,22 @@ struct NotchClipboardView: View {
     /// one's outline and top, and otherwise moves by whole entries, the
     /// fewest that show that much, so the entry at its top is never cut.
     private func follow(_ id: UUID, from previous: UUID?, in proxy: ScrollViewProxy) {
-        var target = id, anchor: UnitPoint?
-        if previous == nil {
-            let list = size.height - (searchOpen ? NotchLayout.clipboardSearchHeight + NotchLayout.rowSpacing : 0)
-            guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
-            let rows = NotchSupport.clipboardOpeningScroll(index: index, rowHeight: rowHeight,
-                                                           spacing: NotchLayout.clipboardCardSpacing,
-                                                           shown: NotchLayout.clipboardCompactCardHeight / 2,
-                                                           visibleHeight: list)
-            guard rows > 0 else { return }
-            target = entries[rows].id
-            anchor = .top
+        let destination: (UUID, UnitPoint?)
+        if previous != nil {
+            destination = (id, nil)
+        } else {
+            let cards = entries
+            guard let row = cards.firstIndex(where: { $0.id == id }) else { return }
+            let reserved = searchOpen ? NotchLayout.clipboardSearchHeight + NotchLayout.rowSpacing : 0
+            let start = NotchSupport.clipboardOpeningScroll(
+                index: row, rowHeight: rowHeight, spacing: NotchLayout.clipboardCardSpacing,
+                shown: NotchLayout.clipboardCompactCardHeight / 2, visibleHeight: size.height - reserved)
+            guard start > 0 else { return }
+            destination = (cards[start].id, .top)
         }
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { proxy.scrollTo(target, anchor: anchor) }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+            proxy.scrollTo(destination.0, anchor: destination.1)
+        }
     }
 
     /// A new search starts from its top result instead of a row it hid. Text
@@ -303,34 +305,29 @@ struct NotchClipboardView: View {
     /// keeps it open; resting on another one or leaving the list closes it.
     private func hover(_ entry: ClipboardHistoryEntry, _ inside: Bool) {
         guard !preview, !comfortable else { return }
-        if inside {
-            if closing?.id == entry.id {
-                closing?.task.cancel()
-                closing = nil
-            }
+        let id = entry.id
+        // A pending close belongs to one card. A new dwell supersedes
+        // any previous dwell, including one for the same card.
+        if inside || dwell?.id == id {
             dwell?.task.cancel()
             dwell = nil
-            hoveredID = entry.id
-            guard expandedID != entry.id else { return }
-            dwell = (entry.id, Task { @MainActor in
-                try? await Task.sleep(for: .seconds(NotchClipboardCardSize.dwell))
-                guard !Task.isCancelled, hoveredID == entry.id else { return }
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { expandedID = entry.id }
-            })
-        } else {
-            if dwell?.id == entry.id {
-                dwell?.task.cancel()
-                dwell = nil
-            }
-            if hoveredID == entry.id { hoveredID = nil }
-            guard expandedID == entry.id else { return }
-            closing?.task.cancel()
-            closing = (entry.id, Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(150))
-                guard !Task.isCancelled, expandedID == entry.id else { return }
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { expandedID = nil }
-            })
         }
+        if inside || hoveredID == id { hoveredID = inside ? id : nil }
+        let expanded = expandedID == id
+        if (inside ? closing?.id == id : expanded) {
+            closing?.task.cancel()
+            closing = nil
+        }
+        guard inside != expanded else { return }
+        let delay: Duration = inside ? .seconds(NotchClipboardCardSize.dwell) : .milliseconds(150)
+        let task = Task { @MainActor in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, (inside ? hoveredID : expandedID) == id else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                expandedID = inside ? id : nil
+            }
+        }
+        if inside { dwell = (id, task) } else { closing = (id, task) }
     }
 
     /// The icon of the app the entry was copied from, or the kind of entry when that is unknown.
@@ -494,8 +491,11 @@ struct NotchClipboardView: View {
 
     /// The highlighted row, or with no search the entry copied last.
     private func searchHighlight(keeping current: UUID?) -> UUID? {
-        NotchSupport.searchHighlight(keeping: current, in: entries.map(\.id), query: query)
-            ?? NotchSupport.restingClipboardHighlight(entries.map { ($0.id, $0.isPinned) })
+        let cards = entries
+        if let match = NotchSupport.searchHighlight(keeping: current, in: cards.map(\.id), query: query) {
+            return match
+        }
+        return NotchSupport.restingClipboardHighlight(cards.map { ($0.id, $0.isPinned) })
     }
 
     /// The search field stays mounted and focused while it is hidden, so its
@@ -546,24 +546,23 @@ struct NotchClipboardView: View {
         let characters = event.modifierFlags.contains(.control) ? event.charactersIgnoringModifiers : event.characters
         guard let key = NotchSupport.clipboardKey(keyCode: event.keyCode, characters: characters ?? "",
                                                   modifiers: event.modifierFlags, composing: composing) else { return false }
-        let ids = entries.map(\.id)
         switch key {
-        case .move(let backwards):
-            guard !ids.isEmpty else { return false }
-            keysMoved = true
-            highlightedID = NotchSupport.steppedItem(from: highlightedID, in: ids, backwards: backwards)
-            return true
-        case .paste:
-            guard let id = NotchSupport.clipboardPasteTarget(highlighted: highlightedID, in: ids),
-                  let entry = entries.first(where: { $0.id == id }) else { return false }
-            activate(entry)
-            return true
         case .reveal:
             searchOpen = true
-            // The focus Tab took elsewhere comes back for the keys that follow.
             if !editing { searching = true }
             return false
+        case .move(let backwards):
+            let order = entries.map(\.id)
+            guard !order.isEmpty else { return false }
+            keysMoved = true
+            highlightedID = NotchSupport.steppedItem(from: highlightedID, in: order, backwards: backwards)
+        case .paste:
+            let cards = entries
+            guard let target = NotchSupport.clipboardPasteTarget(highlighted: highlightedID, in: cards.map(\.id)),
+                  let selected = cards.first(where: { $0.id == target }) else { return false }
+            activate(selected)
         }
+        return true
     }
 
     private func activate(_ entry: ClipboardHistoryEntry) {
@@ -639,20 +638,17 @@ struct NotchClipboardView: View {
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             }
         case .files:
-            // One image file shows itself; anything else reads as its name
-            // or its count, the way the panel lists files.
-            if entry.filePaths.count == 1, let path = entry.filePaths.first,
-               ClipboardImageStore.isImageFile(atPath: path) {
-                thumbnail(ClipboardThumbnailImage(source: .file(path: path),
+            let paths = entry.filePaths
+            let single = paths.count == 1 ? paths.first : nil
+            if let single, ClipboardImageStore.isImageFile(atPath: single) {
+                thumbnail(ClipboardThumbnailImage(source: .file(path: single),
                                                   failureText: entry.fileNames.first ?? entry.preview),
                           compact: compact)
-                    .help(path)
+                    .help(single)
             } else {
-                // A count of several files is no text the search reads.
-                let name = searchText(entry.filePaths.count == 1
-                                          ? (entry.fileNames.first ?? entry.preview)
-                                          : String(format: text.fileCountFormat, entry.filePaths.count),
-                                      matching: entry.filePaths.count == 1 ? searchTokens : [])
+                let title = single == nil ? String(format: text.fileCountFormat, paths.count)
+                                          : (entry.fileNames.first ?? entry.preview)
+                let name = searchText(title, matching: single == nil ? [] : searchTokens)
                 // A compact row leads with the files' own icon already, and
                 // opened it keeps that icon rather than becoming a folder.
                 Group {
@@ -666,7 +662,7 @@ struct NotchClipboardView: View {
                 .lineLimit(compact ? 1 : 2)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
-                .help(entry.filePaths.joined(separator: "\n"))
+                .help(paths.joined(separator: "\n"))
             }
         case .text:
             HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -726,18 +722,17 @@ private struct ClipboardKeyMonitor: NSViewRepresentable {
         func install(for view: NSView) {
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak view] event in
                 guard let self, let window = view?.window, event.window === window else { return event }
-                let editor = (window.firstResponder as? NSTextView).flatMap { $0.isFieldEditor ? $0 : nil }
-                // Another text view, such as a dialog's, keeps its keys.
-                if editor == nil, window.firstResponder is NSTextView { return event }
-                let composing = editor?.hasMarkedText() == true
-                if self.handleKey(event, composing, editor != nil) {
-                    return nil
+                guard let editor = window.firstResponder as? NSTextView else {
+                    return self.handleKey(event, false, false) ? nil : event
                 }
-                // A dead key reports no character and marks its accent only
-                // once the editor has it, so the field shows then.
-                if let editor, !composing {
+                guard editor.isFieldEditor else { return event }
+                let marked = editor.hasMarkedText()
+                guard !self.handleKey(event, marked, true) else { return nil }
+                // Let the editor process a dead key before checking for new marked text.
+                if !marked {
                     DispatchQueue.main.async { [weak self, weak editor] in
-                        if editor?.hasMarkedText() == true { self?.composed() }
+                        guard editor?.hasMarkedText() == true else { return }
+                        self?.composed()
                     }
                 }
                 return event

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import ApplicationServices
@@ -42,25 +43,22 @@ enum AXWindowResolver {
               AXUIElementGetPid(axApp, &appPID) == .success,
               appPID > 0, appPID != ProcessInfo.processInfo.processIdentifier,
               pid == nil || pid == appPID else { return nil }
-        var publishedValue: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &publishedValue) == .success,
-           let publishedWindows = publishedValue as? [AXUIElement] {
-            for candidate in publishedWindows {
-                if let window = actionElement(candidate, matching: windowID, ownerPID: appPID) {
-                    return window
-                }
+        // Keep each read lazy. Main and focused are useful even when the
+        // application declined to provide its complete list.
+        for key in [kAXWindowsAttribute, kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            var response: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(axApp, key as CFString, &response) == .success,
+                  let response else { continue }
+            let candidates: [AXUIElement]
+            if key == kAXWindowsAttribute {
+                guard let list = response as? [AXUIElement] else { continue }
+                candidates = list
+            } else {
+                guard CFGetTypeID(response) == AXUIElementGetTypeID() else { continue }
+                candidates = [response as! AXUIElement]
             }
-        }
-
-        for attribute in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
-            var attributeValue: CFTypeRef?
-            if AXUIElementCopyAttributeValue(axApp, attribute as CFString, &attributeValue) == .success,
-               let value = attributeValue,
-               CFGetTypeID(value) == AXUIElementGetTypeID() {
-                let candidate = (value as! AXUIElement)
-                if let window = actionElement(candidate, matching: windowID, ownerPID: appPID) {
-                    return window
-                }
+            for item in candidates {
+                if let match = actionElement(item, matching: windowID, ownerPID: appPID) { return match }
             }
         }
 
@@ -86,34 +84,44 @@ enum AXWindowResolver {
         guard windowID != 0, deadline.isFinite,
               AXUIElementGetPid(axApp, &pid) == .success,
               pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return nil }
-        for attribute in [kAXWindowsAttribute, kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
-            guard prepareForRequest(axApp, deadline: deadline) else { return nil }
-            var value: CFTypeRef?
-            let result = AXUIElementCopyAttributeValue(axApp, attribute as CFString, &value)
-            if result == .cannotComplete { return nil }
-            guard result == .success, let value else { continue }
-            let candidates: [AXUIElement]
-            if attribute as String == kAXWindowsAttribute as String {
-                candidates = value as? [AXUIElement] ?? []
-            } else if CFGetTypeID(value) == AXUIElementGetTypeID() {
-                candidates = [value as! AXUIElement]
-            } else {
-                continue
+        enum Check { case match, skip, stop }
+        func check(_ item: AXUIElement) -> Check {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return .stop }
+            guard prepareForRequest(item, deadline: deadline) else { return .skip }
+            var actual: CGWindowID = 0
+            switch _AXUIElementGetWindow(item, &actual) {
+            case .cannotComplete: return .stop
+            case .success where actual == windowID: break
+            default: return .skip
             }
-            for candidate in candidates {
-                guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                guard prepareForRequest(candidate, deadline: deadline) else { continue }
-                var id: CGWindowID = 0
-                let idResult = _AXUIElementGetWindow(candidate, &id)
-                if idResult == .cannotComplete { return nil }
-                guard idResult == .success, id == windowID,
-                      prepareForRequest(candidate, deadline: deadline) else { continue }
-                var role: CFTypeRef?
-                let roleResult = AXUIElementCopyAttributeValue(candidate, kAXRoleAttribute as CFString, &role)
-                if roleResult == .cannotComplete { return nil }
-                guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                if roleResult == .success, role as? String == kAXWindowRole as String {
-                    return candidate
+            guard prepareForRequest(item, deadline: deadline) else { return .skip }
+            var value: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(item, kAXRoleAttribute as CFString, &value)
+            guard status != .cannotComplete, ProcessInfo.processInfo.systemUptime < deadline else { return .stop }
+            return status == .success && value as? String == kAXWindowRole as String ? .match : .skip
+        }
+
+        for key in [kAXWindowsAttribute, kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            guard prepareForRequest(axApp, deadline: deadline) else { return nil }
+            var response: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(axApp, key as CFString, &response) {
+            case .cannotComplete: return nil
+            case .success: break
+            default: continue
+            }
+            guard let response else { continue }
+            let candidates: [AXUIElement]
+            if key == kAXWindowsAttribute {
+                candidates = response as? [AXUIElement] ?? []
+            } else {
+                guard CFGetTypeID(response) == AXUIElementGetTypeID() else { continue }
+                candidates = [response as! AXUIElement]
+            }
+            for item in candidates {
+                switch check(item) {
+                case .match: return item
+                case .skip: continue
+                case .stop: return nil
                 }
             }
         }
@@ -148,35 +156,46 @@ enum AXWindowResolver {
     static func elementsOnHiddenSpace(windowIDs: Set<CGWindowID>, pid: pid_t,
                                       budget: TimeInterval = remoteLookupBudget,
                                       isCancelled: () -> Bool = { false }) -> [CGWindowID: AXUIElement] {
-        let requestedIDs = windowIDs.subtracting([0])
-        guard let createWithRemoteToken, !requestedIDs.isEmpty, budget.isFinite, budget > 0,
+        var remaining = windowIDs
+        remaining.remove(0)
+        guard let createWithRemoteToken, !remaining.isEmpty, budget.isFinite, budget > 0,
               pid > 0, pid != ProcessInfo.processInfo.processIdentifier, !isCancelled() else { return [:] }
         let deadline = ProcessInfo.processInfo.systemUptime + budget
-        var found: [CGWindowID: AXUIElement] = [:]
+
+        // Write the fixed 12-byte prefix once. The counter is unaligned and
+        // must immediately follow the marker, without struct padding.
         var token = Data(count: 20)
-        for elementID in 0..<remoteElementIDLimit {
-            guard !isCancelled(), ProcessInfo.processInfo.systemUptime < deadline else { break }
-            token.withUnsafeMutableBytes { bytes in
-                bytes.storeBytes(of: pid, toByteOffset: 0, as: pid_t.self)
-                bytes.storeBytes(of: Int32(0), toByteOffset: 4, as: Int32.self)
-                bytes.storeBytes(of: Int32(0x636f_636f), toByteOffset: 8, as: Int32.self)
-                bytes.storeBytes(of: elementID, toByteOffset: 12, as: UInt64.self)
-            }
-            guard let element = createWithRemoteToken(token as CFData)?.takeRetainedValue(),
-                  !isCancelled(), prepareForRequest(element, deadline: deadline) else { continue }
-            var windowID: CGWindowID = 0
-            let result = _AXUIElementGetWindow(element, &windowID)
-            if result == .cannotComplete { return [:] }
-            guard result == .success, requestedIDs.contains(windowID), found[windowID] == nil,
-                  !isCancelled(), prepareForRequest(element, deadline: deadline) else { continue }
-            var role: CFTypeRef?
-            let roleResult = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)
-            if roleResult == .cannotComplete { return [:] }
-            guard roleResult == .success, role as? String == kAXWindowRole as String else { continue }
-            found[windowID] = element
-            if found.count == requestedIDs.count { break }
+        token.withUnsafeMutableBytes { bytes in
+            bytes.storeBytes(of: pid, as: pid_t.self)
+            bytes.storeBytes(of: UInt32(0x636f_636f), toByteOffset: 8, as: UInt32.self)
         }
-        return found
+        var matches: [CGWindowID: AXUIElement] = [:]
+        for serial in 0..<remoteElementIDLimit {
+            guard !isCancelled(), ProcessInfo.processInfo.systemUptime < deadline else { break }
+            token.withUnsafeMutableBytes {
+                $0.storeBytes(of: serial, toByteOffset: 12, as: UInt64.self)
+            }
+            guard let candidate = createWithRemoteToken(token as CFData)?.takeRetainedValue(),
+                  !isCancelled(), prepareForRequest(candidate, deadline: deadline) else { continue }
+
+            var id: CGWindowID = 0
+            switch _AXUIElementGetWindow(candidate, &id) {
+            case .cannotComplete: return [:]
+            case .success where remaining.contains(id): break
+            default: continue
+            }
+            guard !isCancelled(), prepareForRequest(candidate, deadline: deadline) else { continue }
+            var value: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(candidate, kAXRoleAttribute as CFString, &value) {
+            case .cannotComplete: return [:]
+            case .success where value as? String == kAXWindowRole as String:
+                matches[id] = candidate
+                remaining.remove(id)
+                if remaining.isEmpty { return matches }
+            default: continue
+            }
+        }
+        return matches
     }
 
     /// A zero timeout restores the global default, so an exhausted budget must

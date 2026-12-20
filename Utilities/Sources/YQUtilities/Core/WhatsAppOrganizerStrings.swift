@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Consolidated feature language selection.
 
 import Foundation
 
-struct WhatsAppOrganizerStrings {
+struct WhatsAppOrganizerStrings: OrbitLanguageCatalog {
     let title: String
     let experimental: String
     let description: String
@@ -36,26 +37,7 @@ struct WhatsAppOrganizerStrings {
     let privacyNote: String
 
     static func localized(_ language: AppLanguage) -> WhatsAppOrganizerStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .tr: return .tr
-        case .ru: return .ru
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        WhatsAppOrganizerStrings.translation(for: language)
     }
 }
 

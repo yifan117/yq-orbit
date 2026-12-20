@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Normalise numeric battery fields and select the lowest accessory in one pass.
+// Modified by YQ Software Solutions on 2026-12-20: resolve composite HID priority and decode connected Bluetooth accessories.
 
 import Foundation
 
@@ -44,39 +46,18 @@ enum PeripheralBatterySupport {
     ]
 
     static func percent(from value: Any?) -> Int? {
-        let raw: Double?
-        switch value {
-        case let number as NSNumber:
-            raw = number.doubleValue
-        case let int as Int:
-            raw = Double(int)
-        case let double as Double:
-            raw = double
-        case let float as Float:
-            raw = Double(float)
-        case let string as String:
-            let cleaned = string
-                .replacingOccurrences(of: "%", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            raw = Double(cleaned)
-        default:
-            raw = nil
+        let number: Double?
+        if let text = value as? String {
+            number = Double(text.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespacesAndNewlines))
+        } else {
+            number = (value as? NSNumber)?.doubleValue
         }
-        guard let raw, raw.isFinite else { return nil }
-        // Failable, not clamping: a value past Int.max is a device lying, not a
-        // 0...100 reading, so it returns nil like every other unusable input.
-        guard let rounded = Int(exactly: raw.rounded()) else { return nil }
-        guard (0...100).contains(rounded) else { return nil }
-        return rounded
+        guard let rounded = number?.rounded(), (0...100).contains(rounded) else { return nil }
+        return Int(rounded)
     }
 
     static func percent(in properties: [String: Any]) -> Int? {
-        for key in percentKeys {
-            if let percent = percent(from: properties[key]) {
-                return percent
-            }
-        }
-        return nil
+        percentKeys.lazy.compactMap { percent(from: properties[$0]) }.first
     }
 
     static func bool(from value: Any?) -> Bool {
@@ -111,21 +92,12 @@ enum PeripheralBatterySupport {
     }
 
     static func name(in properties: [String: Any]) -> String? {
-        for key in ["Product", "ProductName", "DeviceName", "IOProviderClass"] {
-            if let name = string(from: properties[key]) {
-                return name
-            }
-        }
-        return nil
+        ["Product", "ProductName", "DeviceName", "IOProviderClass"].lazy
+            .compactMap { string(from: properties[$0]) }.first
     }
 
     static func isBuiltIn(_ properties: [String: Any]) -> Bool {
-        for key in ["Built-In", "BuiltIn", "Builtin", "built-in"] {
-            if bool(from: properties[key]) {
-                return true
-            }
-        }
-        return false
+        ["Built-In", "BuiltIn", "Builtin", "built-in"].contains { bool(from: properties[$0]) }
     }
 
     static func usagePairs(from value: Any?) -> [[String: Any]] {
@@ -146,46 +118,39 @@ enum PeripheralBatterySupport {
                      primaryUsagePage: Int?,
                      primaryUsage: Int?,
                      usagePairs: [[String: Any]]) -> PeripheralBatteryKind {
-        let normalized = [product, minorType]
-            .compactMap { $0 }
-            .joined(separator: " ")
-            .lowercased()
-        if normalized.contains("keyboard") { return .keyboard }
-        if normalized.contains("mouse") { return .mouse }
-        if normalized.contains("trackpad") || normalized.contains("track pad") { return .trackpad }
-        if normalized.contains("airpods")
-            || normalized.contains("headphone")
-            || normalized.contains("headset")
-            || normalized.contains("buds") {
-            return .audio
+        let label = (product + " " + (minorType ?? "")).lowercased()
+        let rules: [(PeripheralBatteryKind, [String])] = [
+            (.keyboard, ["keyboard"]), (.mouse, ["mouse"]), (.trackpad, ["trackpad", "track pad"]),
+            (.audio, ["airpods", "headphone", "headset", "buds"])
+        ]
+        for (category, terms) in rules where terms.contains(where: { label.contains($0) }) {
+            return category
         }
 
-        var usages: [(page: Int, usage: Int)] = []
-        if let primaryUsagePage, let primaryUsage {
-            usages.append((primaryUsagePage, primaryUsage))
-        }
-        for pair in usagePairs {
-            let page = int(from: pair["DeviceUsagePage"])
-                ?? int(from: pair["PrimaryUsagePage"])
-                ?? int(from: pair["UsagePage"])
-            let usage = int(from: pair["DeviceUsage"])
-                ?? int(from: pair["PrimaryUsage"])
-                ?? int(from: pair["Usage"])
-            if let page, let usage {
-                usages.append((page, usage))
+        // Explicit product labels outrank HID reports. A composite device
+        // can report several usages, with mouse taking highest priority.
+        var best = PeripheralBatteryKind.device
+        func consider(_ page: Int?, _ usage: Int?) {
+            guard let page, let usage else { return }
+            switch (page, usage) {
+            case (1, 2): best = .mouse
+            case (1, 6), (7, _): best = .keyboard
+            case (13, 5) where best == .device: best = .trackpad
+            default: break
             }
         }
-
-        if usages.contains(where: { $0.page == 1 && $0.usage == 2 }) {
-            return .mouse
+        consider(primaryUsagePage, primaryUsage)
+        for pair in usagePairs {
+            if best == .mouse { break }
+            func field(_ key: String) -> Int? {
+                for prefix in ["Device", "Primary", ""] {
+                    if let value = int(from: pair[prefix + key]) { return value }
+                }
+                return nil
+            }
+            consider(field("UsagePage"), field("Usage"))
         }
-        if usages.contains(where: { ($0.page == 1 && $0.usage == 6) || $0.page == 7 }) {
-            return .keyboard
-        }
-        if usages.contains(where: { $0.page == 13 && $0.usage == 5 }) {
-            return .trackpad
-        }
-        return .device
+        return best
     }
 
     static func shouldInclude(name: String?, isBuiltIn: Bool, percent: Int?) -> Bool {
@@ -194,90 +159,70 @@ enum PeripheralBatterySupport {
     }
 
     static func bluetoothDevices(fromSystemProfilerJSON data: Data) -> [PeripheralBatteryDevice] {
-        var devices: [PeripheralBatteryDevice] = []
-        for (name, properties) in connectedBluetoothEntries(from: data) {
-            guard let percent = bluetoothPercent(in: properties) else { continue }
-            let minorType = string(from: properties["device_minorType"])
-            let kind = kind(product: name,
-                            minorType: minorType,
-                            primaryUsagePage: nil,
-                            primaryUsage: nil,
-                            usagePairs: [])
-            let id = string(from: properties["device_address"])
-                .map { "Bluetooth:\($0)" }
-                ?? "BluetoothName:\(name.lowercased())"
-            devices.append(PeripheralBatteryDevice(id: id,
-                                                   name: name,
-                                                   percent: percent,
-                                                   kind: kind))
+        let devices = connectedBluetoothEntries(from: data).compactMap { entry -> PeripheralBatteryDevice? in
+            guard let level = bluetoothPercent(in: entry.properties) else { return nil }
+            let address = string(from: entry.properties["device_address"])
+            let id = address.map { "Bluetooth:" + $0 } ?? "BluetoothName:" + entry.name.lowercased()
+            return PeripheralBatteryDevice(id: id, name: entry.name, percent: level, kind: entry.kind)
         }
         return sorted(devices)
     }
 
     static func bluetoothKindsByName(fromSystemProfilerJSON data: Data) -> [String: PeripheralBatteryKind] {
-        var result: [String: PeripheralBatteryKind] = [:]
-        for (name, properties) in connectedBluetoothEntries(from: data) {
-            let minorType = string(from: properties["device_minorType"])
-            result[normalizedBluetoothName(name)] = kind(product: name,
-                                                         minorType: minorType,
-                                                         primaryUsagePage: nil,
-                                                         primaryUsage: nil,
-                                                         usagePairs: [])
+        connectedBluetoothEntries(from: data).reduce(into: [:]) { kinds, entry in
+            kinds[normalizedBluetoothName(entry.name)] = entry.kind
         }
-        return result
     }
 
     static func mergingBluetoothReadings(_ readings: [BluetoothBatteryReading],
                                          into devices: [PeripheralBatteryDevice],
                                          knownKinds: [String: PeripheralBatteryKind]) -> [PeripheralBatteryDevice] {
-        var result = devices
-        var seenIDs = Set(devices.map(\.id))
-        var seenNames = Set(devices.map { normalizedBluetoothName($0.name) })
+        var ids = Set(devices.map(\.id))
+        var names = Set(devices.map { normalizedBluetoothName($0.name) })
 
-        for reading in readings {
-            let normalizedName = normalizedBluetoothName(reading.name)
+        func additionalDevice(_ reading: BluetoothBatteryReading) -> PeripheralBatteryDevice? {
+            guard (0...100).contains(reading.percent) else { return nil }
+            let key = normalizedBluetoothName(reading.name)
+            guard !key.isEmpty else { return nil }
+
+            // The first valid reading claims its ID even when the profiler
+            // already supplies the name. Duplicate IDs never claim new names.
             let id = "BluetoothGATT:\(reading.id)"
-            guard !normalizedName.isEmpty,
-                  (0...100).contains(reading.percent),
-                  seenIDs.insert(id).inserted,
-                  seenNames.insert(normalizedName).inserted else {
-                continue
-            }
-            let kind = knownKinds[normalizedName]
-                ?? kind(product: reading.name,
-                        primaryUsagePage: nil,
-                        primaryUsage: nil,
-                        usagePairs: [])
-            result.append(PeripheralBatteryDevice(id: id,
-                                                  name: reading.name,
-                                                  percent: reading.percent,
-                                                  kind: kind))
+            guard ids.insert(id).inserted, names.insert(key).inserted else { return nil }
+            let category = knownKinds[key] ?? kind(product: reading.name, primaryUsagePage: nil,
+                                                    primaryUsage: nil, usagePairs: [])
+            return PeripheralBatteryDevice(id: id, name: reading.name, percent: reading.percent, kind: category)
         }
-        return sorted(result)
+
+        var merged = devices
+        for reading in readings {
+            if let extra = additionalDevice(reading) { merged.append(extra) }
+        }
+        return sorted(merged)
     }
 
-    private static func connectedBluetoothEntries(from data: Data) -> [(String, [String: Any])] {
-        guard !data.isEmpty,
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let controllers = root["SPBluetoothDataType"] as? [Any] else {
-            return []
+    private struct Accessory {
+        let name: String
+        let properties: [String: Any]
+        var kind: PeripheralBatteryKind {
+            PeripheralBatterySupport.kind(product: name,
+                                          minorType: PeripheralBatterySupport.string(from: properties["device_minorType"]),
+                                          primaryUsagePage: nil, primaryUsage: nil, usagePairs: [])
         }
+    }
 
-        var entries: [(String, [String: Any])] = []
-        for controllerValue in controllers {
-            guard let controller = dictionary(from: controllerValue),
-                  let connected = controller["device_connected"] as? [Any] else {
-                continue
-            }
-            for entryValue in connected {
-                guard let entry = dictionary(from: entryValue) else { continue }
-                for (name, propertiesValue) in entry {
-                    guard let properties = dictionary(from: propertiesValue) else { continue }
-                    entries.append((name, properties))
+    private static func connectedBluetoothEntries(from data: Data) -> [Accessory] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let controllers = root["SPBluetoothDataType"] as? [Any] else { return [] }
+
+        return controllers.compactMap(dictionary).flatMap { controller -> [Accessory] in
+            let entries = controller["device_connected"] as? [Any] ?? []
+            return entries.compactMap(dictionary).flatMap { names in
+                names.compactMap { name, raw in
+                    dictionary(from: raw).map { Accessory(name: name, properties: $0) }
                 }
             }
         }
-        return entries
     }
 
     private static func normalizedBluetoothName(_ name: String) -> String {
@@ -285,23 +230,13 @@ enum PeripheralBatterySupport {
     }
 
     private static func bluetoothPercent(in properties: [String: Any]) -> Int? {
-        for key in ["device_batteryLevelMain", "device_batteryLevel"] {
-            if let percent = percent(from: properties[key]) {
-                return percent
-            }
+        let prefix = "device_batteryLevel"
+        if let main = percent(from: properties[prefix + "Main"]) ?? percent(from: properties[prefix]) {
+            return main
         }
-
-        let partKeys = [
-            "device_batteryLevelLeft",
-            "device_batteryLevelRight",
-            "device_batteryLevelCase",
-        ]
-        var values = partKeys.compactMap { percent(from: properties[$0]) }
-        let knownKeys = Set(partKeys + ["device_batteryLevelMain", "device_batteryLevel"])
-        values += properties
-            .filter { key, _ in key.hasPrefix("device_batteryLevel") && !knownKeys.contains(key) }
-            .compactMap { percent(from: $0.value) }
-        return values.min()
+        return properties.compactMap { key, value in
+            key.hasPrefix(prefix) ? percent(from: value) : nil
+        }.min()
     }
 
     private static func dictionary(from value: Any) -> [String: Any]? {
@@ -314,17 +249,19 @@ enum PeripheralBatterySupport {
         return nil
     }
 
-    static func sorted(_ devices: [PeripheralBatteryDevice]) -> [PeripheralBatteryDevice] {
-        devices.sorted {
-            if $0.percent != $1.percent { return $0.percent < $1.percent }
-            if $0.kind != $1.kind { return $0.kind < $1.kind }
-            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+    private static func precedes(_ left: PeripheralBatteryDevice, _ right: PeripheralBatteryDevice) -> Bool {
+        if left.percent == right.percent, left.kind == right.kind {
+            return left.name.localizedCaseInsensitiveCompare(right.name) == .orderedAscending
         }
+        return (left.percent, left.kind) < (right.percent, right.kind)
+    }
+
+    static func sorted(_ devices: [PeripheralBatteryDevice]) -> [PeripheralBatteryDevice] {
+        devices.sorted(by: precedes)
     }
 
     static func menuBarMetric(for devices: [PeripheralBatteryDevice]) -> (label: String, value: String)? {
-        let devices = sorted(devices)
-        guard let first = devices.first else { return nil }
+        guard let first = devices.min(by: precedes) else { return nil }
         let extra = devices.count > 1 ? "+\(min(9, devices.count - 1))" : ""
         return (first.kind.menuLabel, "\(first.percent)%\(extra)")
     }

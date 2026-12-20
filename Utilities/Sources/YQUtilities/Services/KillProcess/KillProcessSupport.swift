@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: traverse process generations with a single queue.
 
 import Foundation
 
@@ -30,24 +31,22 @@ enum KillProcessSupport {
     /// once, so a self-parenting or circular row cannot loop, and the total
     /// is capped well above any real process tree.
     static func descendants(of root: pid_t, parents: [(pid: pid_t, ppid: pid_t)]) -> [pid_t] {
-        var children: [pid_t: [pid_t]] = [:]
-        for row in parents {
-            children[row.ppid, default: []].append(row.pid)
-        }
-        var result: [pid_t] = []
-        var seen: Set<pid_t> = [root]
-        var frontier = [root]
-        while !frontier.isEmpty, result.count < 4096 {
-            var next: [pid_t] = []
-            for parent in frontier {
-                for child in children[parent] ?? [] where seen.insert(child).inserted {
-                    next.append(child)
+        let families = Dictionary(grouping: parents, by: { $0.ppid })
+        var visited: Set<pid_t> = [root]
+        var queue = [root]
+        var cursor = 0
+        // The size limit applies between complete generations.
+        while cursor < queue.count && queue.count <= 4096 {
+            let end = queue.count
+            for index in cursor..<end {
+                guard let family = families[queue[index]] else { continue }
+                for member in family where visited.insert(member.pid).inserted {
+                    queue.append(member.pid)
                 }
             }
-            result.append(contentsOf: next)
-            frontier = next
+            cursor = end
         }
-        return result
+        return Array(queue.dropFirst())
     }
 
     static func normalizedStartDescription(_ value: String) -> String? {

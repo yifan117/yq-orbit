@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 import QuartzCore
@@ -16,52 +17,46 @@ final class NotchDecorativeClock {
     static let rate: Float = 30
 
     private let step: (CFTimeInterval) -> Void
-    private var link: CADisplayLink?
+    private(set) var displayLink: CADisplayLink? {
+        willSet { displayLink?.invalidate() }
+    }
 
     /// `step` receives the time the frame being prepared will show at.
     init(step: @escaping (CFTimeInterval) -> Void) {
         self.step = step
     }
 
-    var isRunning: Bool { link != nil }
+    var isRunning: Bool { displayLink != nil }
 
-    /// The display link while it runs, so tests can check its rate and that
-    /// stopping takes it off the run loop.
-    var displayLink: CADisplayLink? { link }
-
-    /// Steps in time with the display that shows `view`.
     func start(in view: NSView) {
-        guard link == nil else { return }
-        let link = view.displayLink(target: Target(clock: self), selector: #selector(Target.fire(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: Self.rate / 2, maximum: Self.rate,
+        guard !isRunning else { return }
+        // The display link retains its target. The target must not keep
+        // either this clock or the step callback alive.
+        let receiver = Target { [weak self] time in self?.step(time) }
+        let next = view.displayLink(target: receiver, selector: #selector(Target.fire(_:)))
+        next.preferredFrameRateRange = CAFrameRateRange(minimum: Self.rate / 2, maximum: Self.rate,
                                                         preferred: Self.rate)
-        link.add(to: .main, forMode: .common)
-        self.link = link
+        next.add(to: .main, forMode: .common)
+        displayLink = next
     }
 
-    func stop() {
-        link?.invalidate()
-        link = nil
-    }
+    func stop() { displayLink = nil }
 
-    deinit { link?.invalidate() }
+    deinit { displayLink?.invalidate() }
 
-    /// A display link retains its target. The clock is held weakly, so a
-    /// discarded view releases it, and the link with it, even while it runs.
     private final class Target: NSObject {
-        weak var clock: NotchDecorativeClock?
-        init(clock: NotchDecorativeClock) { self.clock = clock }
-        @objc func fire(_ link: CADisplayLink) { clock?.step(link.targetTimestamp) }
+        let tick: (CFTimeInterval) -> Void
+        init(_ tick: @escaping (CFTimeInterval) -> Void) { self.tick = tick }
+        @objc func fire(_ link: CADisplayLink) { tick(link.targetTimestamp) }
     }
 
     /// Where a swing to and fro stands at `phase`, counted in half cycles: 0
     /// at its start, 1 at its far end and 0 again two halves later, easing in
     /// and out at both ends like the animation it replaces.
     static func swing(_ phase: Double) -> Double {
-        let half = phase.truncatingRemainder(dividingBy: 2)
-        let travelled = half < 0 ? half + 2 : half
-        let out = travelled <= 1 ? travelled : 2 - travelled
-        return (1 - cos(.pi * out)) / 2
+        // IEEE remainder folds each cycle around its nearest even phase.
+        let fraction = abs(phase.remainder(dividingBy: 2))
+        return (1 - cos(.pi * fraction)) / 2
     }
 
     /// How far a pulse that starts over every `period` seconds has eased out

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 
@@ -49,50 +51,37 @@ struct CommandBarQueryMemory: Equatable {
     /// letters also answers the first one and two. Folded the same way the
     /// ranking folds, so memory and search agree about accents and case.
     static func prefixes(of query: String) -> [String] {
-        let normalized = CommandBarSearch.normalized(query)
-        guard !normalized.isEmpty else { return [] }
-        var seen = Set<String>()
-        var result: [String] = []
-        for length in 1...min(normalized.count, longestPrefix) {
-            let prefix = String(normalized.prefix(length))
-                .trimmingCharacters(in: .whitespaces)
-            guard !prefix.isEmpty, seen.insert(prefix).inserted else { continue }
-            result.append(prefix)
+        let text = CommandBarSearch.normalized(query).prefix(longestPrefix)
+        var growing = ""
+        var results: [String] = []
+        for character in text {
+            growing.append(character)
+            let prefix = growing.trimmingCharacters(in: .whitespaces)
+            if !prefix.isEmpty, results.last != prefix { results.append(prefix) }
         }
-        return result
+        return results
     }
 
-    /// Notes that this row was the answer to what was typed. `step` counts
-    /// choices, and only has to grow.
     mutating func record(query: String, id: String, step: Int) {
-        for prefix in Self.prefixes(of: query) {
-            var forPrefix = picks[prefix] ?? [:]
-            var pick = forPrefix[id] ?? Pick(count: 0, step: step)
-            pick.count = min(pick.count + 1, 99)
-            pick.step = step
-            forPrefix[id] = pick
-            // The rows that answer to one prefix: the least chosen goes first,
-            // so a row picked once by mistake cannot hold a place forever.
-            if forPrefix.count > Self.idsPerQuery {
-                let surplus = forPrefix.sorted {
-                    $0.value.count != $1.value.count
-                        ? $0.value.count < $1.value.count
-                        : $0.value.step < $1.value.step
-                }.prefix(forPrefix.count - Self.idsPerQuery)
-                for entry in surplus { forPrefix.removeValue(forKey: entry.key) }
+        for queryKey in Self.prefixes(of: query) {
+            var bucket = picks[queryKey] ?? [:]
+            let score = bucket[id]?.count ?? 0
+            bucket[id] = Pick(count: min(99, score + 1), step: step)
+            // Each insertion can displace at most one choice.
+            if bucket.count > Self.idsPerQuery, let victim = bucket.min(by: {
+                ($0.value.count, $0.value.step) < ($1.value.count, $1.value.step)
+            }) {
+                bucket[victim.key] = nil
             }
-            picks[prefix] = forPrefix
+            picks[queryKey] = bucket
         }
         guard picks.count > Self.queryLimit else { return }
-        // And the prefixes themselves: the ones not used for longest go.
-        let stale = picks.sorted {
-            ($0.value.values.map(\.step).max() ?? 0) < ($1.value.values.map(\.step).max() ?? 0)
-        }.prefix(picks.count - Self.queryLimit)
-        for entry in stale { picks.removeValue(forKey: entry.key) }
+        let dates = picks.map { (prefix: $0.key, last: $0.value.values.map(\.step).max() ?? 0) }
+        for item in dates.sorted(by: { $0.last < $1.last }).dropLast(Self.queryLimit) {
+            picks[item.prefix] = nil
+        }
     }
 
-    /// What this row is worth for exactly these letters. Nothing at all for a
-    /// row that was never chosen after them.
     func boost(query: String, id: String) -> Int {
         boost(normalizedQuery: CommandBarSearch.normalized(query), id: id)
     }
@@ -107,9 +96,11 @@ struct CommandBarQueryMemory: Equatable {
     /// Forgets one row everywhere, for the person who asks the bar to stop
     /// putting it first.
     mutating func forget(id: String) {
-        for (prefix, var forPrefix) in picks where forPrefix[id] != nil {
-            forPrefix.removeValue(forKey: id)
-            if forPrefix.isEmpty { picks.removeValue(forKey: prefix) } else { picks[prefix] = forPrefix }
+        picks = picks.compactMapValues { choices in
+            guard choices[id] != nil else { return choices }
+            var remaining = choices
+            remaining[id] = nil
+            return remaining.isEmpty ? nil : remaining
         }
     }
 

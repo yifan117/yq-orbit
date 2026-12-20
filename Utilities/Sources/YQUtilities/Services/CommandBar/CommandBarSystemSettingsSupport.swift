@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 
@@ -20,10 +21,12 @@ enum CommandBarSystemSettingsSupport {
     /// `x-apple.systempreferences:` address. Both are required, because the
     /// address is the only way a row has of opening it.
     static func isOpenablePane(info: [String: Any]) -> Bool {
-        guard let attributes = info["EXAppExtensionAttributes"] as? [String: Any],
-              let settings = attributes["SettingsExtensionAttributes"] as? [String: Any]
-        else { return false }
-        return settings["allowsXAppleSystemPreferencesURLScheme"] as? Bool == true
+        attributes(in: info)?["allowsXAppleSystemPreferencesURLScheme"] as? Bool == true
+    }
+
+    private static func attributes(in info: [String: Any]) -> [String: Any]? {
+        let extensionInfo = info["EXAppExtensionAttributes"] as? [String: Any]
+        return extensionInfo?["SettingsExtensionAttributes"] as? [String: Any]
     }
 
     /// What to call a pane. The display name macOS resolves is the one System
@@ -56,36 +59,33 @@ enum CommandBarSystemSettingsSupport {
     /// running the same macOS.
     static func keywords(fromSearchTerms terms: [String: Any],
                          limit: Int = keywordLimit) -> String {
-        var seen = Set<String>()
-        var words: [String] = []
-        for key in terms.keys.sorted() {
-            guard let group = terms[key] as? [String: Any],
-                  let strings = group["localizableStrings"] as? [[String: Any]]
-            else { continue }
-            for entry in strings {
-                // The section title first: it is the phrase a person is
-                // likeliest to type, and the index words are its synonyms.
-                let title = entry["title"] as? String ?? ""
-                let index = entry["index"] as? String ?? ""
-                for word in ([title] + index.split(separator: ",").map(String.init)) {
-                    let clean = word.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !clean.isEmpty, clean.count <= 40,
-                          seen.insert(clean.lowercased()).inserted else { continue }
-                    words.append(clean)
-                    if words.count >= limit { return words.joined(separator: " ") }
+        var spellings = Set<String>()
+        var output: [String] = []
+        func add(_ item: String) -> Bool {
+            let term = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty, term.count <= 40, spellings.insert(term.lowercased()).inserted else { return false }
+            output.append(term)
+            return output.count >= limit
+        }
+        groups: for key in terms.keys.sorted() {
+            let section = terms[key] as? [String: Any]
+            let rows = section?["localizableStrings"] as? [[String: Any]] ?? []
+            for row in rows {
+                if let title = row["title"] as? String, add(title) { break groups }
+                guard let index = row["index"] as? String else { continue }
+                for field in index.split(separator: ",") {
+                    if add(String(field)) { break groups }
                 }
             }
         }
-        return words.joined(separator: " ")
+        return output.joined(separator: " ")
     }
 
     /// The old preference pane a Settings pane grew out of, when it says so.
     /// Several panes keep their translated index words only in that older
     /// bundle, and it is named right there in the newer one.
     static func legacyPaneName(info: [String: Any]) -> String? {
-        guard let attributes = info["EXAppExtensionAttributes"] as? [String: Any],
-              let settings = attributes["SettingsExtensionAttributes"] as? [String: Any],
-              let name = settings["legacyPrefPaneBundleName"] as? String,
+        guard let name = attributes(in: info)?["legacyPrefPaneBundleName"] as? String,
               !name.isEmpty
         else { return nil }
         return name

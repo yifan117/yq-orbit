@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import SwiftUI
 
@@ -157,18 +158,8 @@ struct FeedbackView: View {
             .padding(.vertical, 16)
         }
         .onChange(of: message) { oldValue, newValue in
-            if newValue.utf16.count > 2_000 {
-                var limited = ""
-                var units = 0
-                for character in newValue {
-                    let piece = String(character)
-                    let pieceUnits = piece.utf16.count
-                    if units + pieceUnits > 2_000 { break }
-                    limited.append(contentsOf: piece)
-                    units += pieceUnits
-                }
-                message = limited.isEmpty ? oldValue : limited
-            }
+            let limited = Self.limit(newValue, fallback: oldValue)
+            if newValue.utf16.count > 2_000 { message = limited }
             if errorMessage != nil { errorMessage = nil }
         }
     }
@@ -214,27 +205,42 @@ struct FeedbackView: View {
         .padding(40)
     }
 
+    // The server counts UTF-16 units. Back up to the preceding Character
+    // boundary when the limit falls inside an emoji or a combining sequence.
+    private static func limit(_ value: String, fallback: String) -> String {
+        let units = value.utf16
+        guard var end = units.index(units.startIndex, offsetBy: 2_000, limitedBy: units.endIndex),
+              end != units.endIndex else { return value }
+        while end != units.startIndex {
+            if let boundary = end.samePosition(in: value) { return String(value[..<boundary]) }
+            units.formIndex(before: &end)
+        }
+        return fallback
+    }
+
     private func send() {
         guard canSend else { return }
         isSending = true
         errorMessage = nil
         Task {
+            defer { isSending = false }
             do {
-                try await FeedbackService.shared.submit(
-                    kind: kind,
-                    message: message,
-                    diagnostics: includeDiagnostics ? diagnostics : nil
-                )
-                wasSent = true
-                message = ""
-            } catch FeedbackError.rateLimited {
-                errorMessage = strings.rateLimitError
-            } catch FeedbackError.unavailable {
-                errorMessage = strings.unavailableError
+                let report = includeDiagnostics ? diagnostics : nil
+                try await FeedbackService.shared.submit(kind: kind, message: message, diagnostics: report)
             } catch {
-                errorMessage = strings.genericError
+                errorMessage = submissionErrorText(error)
+                return
             }
-            isSending = false
+            wasSent = true
+            message = ""
+        }
+    }
+
+    private func submissionErrorText(_ error: Error) -> String {
+        switch error {
+        case FeedbackError.rateLimited: return strings.rateLimitError
+        case FeedbackError.unavailable: return strings.unavailableError
+        default: return strings.genericError
         }
     }
 }

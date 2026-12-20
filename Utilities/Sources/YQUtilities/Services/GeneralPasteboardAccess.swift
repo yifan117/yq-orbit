@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Route timed reads through the shared serial handoff.
 
 import Foundation
 
@@ -60,15 +61,17 @@ final class GeneralPasteboardAccess {
         let deadline = now() + timeout
         let delivery = PasteboardResultDelivery(completion)
         let cancelDeadline = scheduleDeadline(timeout) { delivery.complete(nil) }
-        queue.async {
-            let isExpired = { self.now() >= deadline }
-            let value = isExpired() ? nil : work(isExpired)
-            DispatchQueue.main.async {
-                cancelDeadline()
-                didFinish(value)
-                delivery.complete(isExpired() ? nil : value)
-            }
-        }
+        let expired = { self.now() >= deadline }
+        // Use the same queue-to-main handoff as an untimed request. Completion
+        // of the underlying operation is independent of the deadline result.
+        self.async({ () -> T? in
+            guard !expired() else { return nil }
+            return work(expired)
+        }, then: { value in
+            cancelDeadline()
+            didFinish(value)
+            delivery.complete(expired() ? nil : value)
+        })
     }
 }
 

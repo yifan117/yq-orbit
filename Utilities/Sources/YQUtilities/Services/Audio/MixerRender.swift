@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Share channel routing for constant and sliding gains.
+// Modified by YQ Software Solutions on 2026-12-20. Validate tap format flags together and clear output tails by byte range.
 
 import Accelerate
 import CoreAudio
@@ -14,21 +16,21 @@ struct MixerTapFormat: Equatable {
     let flags: AudioFormatFlags
 
     init?(_ format: AudioStreamBasicDescription, allowNonInterleaved: Bool = false) {
-        let channels = Int(format.mChannelsPerFrame)
-        let planar = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
-        guard format.mFormatID == kAudioFormatLinearPCM,
-              format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
-              format.mFormatFlags & kAudioFormatFlagIsPacked != 0,
-              allowNonInterleaved || !planar,
-              format.mFormatFlags & kAudioFormatFlagIsBigEndian == kAudioFormatFlagsNativeEndian,
-              format.mBitsPerChannel == 32, channels > 0,
-              UInt64(format.mBytesPerFrame) == UInt64(planar ? 1 : channels) * 4,
-              format.mFramesPerPacket == 1,
-              format.mBytesPerPacket == format.mBytesPerFrame,
-              format.mSampleRate.isFinite, format.mSampleRate > 0 else { return nil }
+        let flags = format.mFormatFlags
+        let required = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagsNativeEndian
+        let checked = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsBigEndian
+        guard format.mFormatID == kAudioFormatLinearPCM, flags & checked == required,
+              format.mSampleRate > 0, format.mSampleRate.isFinite,
+              format.mChannelsPerFrame > 0, format.mBitsPerChannel == 32 else { return nil }
+
+        let planar = flags & kAudioFormatFlagIsNonInterleaved != 0
+        let width = planar ? 1 : Int(format.mChannelsPerFrame)
+        guard allowNonInterleaved || !planar,
+              Int(format.mBytesPerFrame) == width * MemoryLayout<Float>.stride,
+              format.mFramesPerPacket == 1, format.mBytesPerPacket == format.mBytesPerFrame else { return nil }
+        self.flags = flags
+        channels = Int(format.mChannelsPerFrame)
         sampleRate = format.mSampleRate
-        self.channels = channels
-        flags = format.mFormatFlags
     }
 
     /// A direct tap avoids the system's stereo mixdown attenuation on wide
@@ -40,8 +42,14 @@ struct MixerTapFormat: Equatable {
                                  format: MixerTapFormat?) -> Bool {
         guard outputDevice != 0, streamCount == 1, startingChannel == 1,
               let format, format.channels > 2 else { return false }
-        let devices = Set(processDevices.flatMap { $0 })
-        return devices == [outputDevice]
+        var connected = false
+        for routes in processDevices {
+            for route in routes {
+                guard route == outputDevice else { return false }
+                connected = true
+            }
+        }
+        return connected
     }
 }
 
@@ -89,17 +97,14 @@ enum MixerRender {
     /// microphone out of its speakers, so the app stays silent instead.
     static func tapBufferIndex(in buffers: UnsafeMutableAudioBufferListPointer,
                                tapChannels: Int) -> Int? {
-        var lone: Int?
-        for index in stride(from: buffers.count - 1, through: 0, by: -1)
-        where buffers[index].mNumberChannels > 0 {
-            if Int(buffers[index].mNumberChannels) == tapChannels {
-                // An empty tap is still the tap. Looking farther back could
-                // play a live microphone with the same channel count.
-                return buffers[index].mData == nil ? nil : index
-            }
-            if buffers.count == 1, buffers[index].mData != nil { lone = index }
+        // Decide ownership before checking the pointer. Falling back from
+        // a matching nil tap could expose microphone samples.
+        let match = buffers.indices.last {
+            let width = buffers[$0].mNumberChannels
+            return width > 0 && (buffers.count == 1 || Int(width) == tapChannels)
         }
-        return lone
+        guard let match, buffers[match].mData != nil else { return nil }
+        return match
     }
 
     /// Which source channel feeds one output channel, or nil when the device
@@ -122,19 +127,18 @@ enum MixerRender {
     /// a frame with no samples behind it.
     static func silence(_ output: UnsafeMutableAudioBufferListPointer, from frame: Int = 0) {
         for buffer in output {
-            // A suspended callback may receive a new, unsupported format.
-            // Silence all bytes without interpreting them as Float32.
+            guard let bytes = buffer.mData else { continue }
+            let size = Int(buffer.mDataByteSize)
+            // No format assumptions for suspended callbacks. Partial
+            // clears cover complete Float frames only.
             if frame == 0 {
-                if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
-                continue
+                memset(bytes, 0, size)
+            } else {
+                let stride = Int(buffer.mNumberChannels) * MemoryLayout<Float>.stride
+                guard stride > 0, frame > 0, frame < size / stride else { continue }
+                let start = stride * frame
+                memset(bytes + start, 0, size - size % stride - start)
             }
-            let channels = Int(buffer.mNumberChannels)
-            guard channels > 0,
-                  let destination = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
-            let unwritten = frames(bytes: buffer.mDataByteSize,
-                                   channels: buffer.mNumberChannels) - frame
-            guard unwritten > 0 else { continue }
-            vDSP_vclr(destination + frame * channels, 1, vDSP_Length(unwritten * channels))
         }
     }
 
@@ -145,70 +149,7 @@ enum MixerRender {
     static func render(source: AudioBuffer,
                        into output: UnsafeMutableAudioBufferListPointer,
                        gain: Float) -> Int {
-        var written = 0
-        defer { silence(output, from: written) }
-        let sourceChannels = Int(source.mNumberChannels)
-        guard sourceChannels > 0,
-              let samples = source.mData?.assumingMemoryBound(to: Float.self) else { return 0 }
-
-        var frames = self.frames(bytes: source.mDataByteSize, channels: source.mNumberChannels)
-        var outputChannels = 0
-        var hasWritableOutput = false
-        for buffer in output where buffer.mNumberChannels > 0 {
-            outputChannels += Int(buffer.mNumberChannels)
-            guard buffer.mData != nil else { continue }
-            hasWritableOutput = true
-            frames = min(frames, self.frames(bytes: buffer.mDataByteSize,
-                                             channels: buffer.mNumberChannels))
-        }
-        guard frames > 0, outputChannels > 0, hasWritableOutput else { return 0 }
-        var gain = gain
-
-        // The usual shape: one interleaved buffer wanting exactly what the
-        // tap produced. One pass, nothing to map.
-        if output.count == 1, Int(output[0].mNumberChannels) == sourceChannels,
-           let destination = output[0].mData?.assumingMemoryBound(to: Float.self) {
-            vDSP_vsmul(samples, 1, &gain, destination, 1, vDSP_Length(frames * sourceChannels))
-            written = frames
-            return written
-        }
-
-        // One channel to play with: fold the source into it instead of
-        // handing over every other sample.
-        if outputChannels == 1, sourceChannels > 1 {
-            guard let buffer = output.first(where: { $0.mNumberChannels == 1 && $0.mData != nil }),
-                  let destination = buffer.mData?.assumingMemoryBound(to: Float.self) else { return 0 }
-            var scale = gain / Float(sourceChannels)
-            vDSP_vsmul(samples, vDSP_Stride(sourceChannels), &scale,
-                       destination, 1, vDSP_Length(frames))
-            for channel in 1..<sourceChannels {
-                vDSP_vsma(samples + channel, vDSP_Stride(sourceChannels), &scale,
-                          destination, 1, destination, 1, vDSP_Length(frames))
-            }
-            written = frames
-            return written
-        }
-
-        var firstOutputChannel = 0
-        var didWriteSourceChannel = false
-        for buffer in output {
-            let channels = Int(buffer.mNumberChannels)
-            guard channels > 0 else { continue }
-            defer { firstOutputChannel += channels }
-            guard let destination = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
-            for channel in 0..<channels {
-                guard let sourceChannel = sourceChannel(for: firstOutputChannel + channel,
-                                                        sourceChannels: sourceChannels) else {
-                    vDSP_vclr(destination + channel, vDSP_Stride(channels), vDSP_Length(frames))
-                    continue
-                }
-                didWriteSourceChannel = true
-                vDSP_vsmul(samples + sourceChannel, vDSP_Stride(sourceChannels), &gain,
-                           destination + channel, vDSP_Stride(channels), vDSP_Length(frames))
-            }
-        }
-        written = didWriteSourceChannel ? frames : 0
-        return written
+        mix(source, output, start: gain, target: nil)
     }
 
     /// The gain an engine put on the last block it wrote, which the next
@@ -256,86 +197,88 @@ enum MixerRender {
         return written
     }
 
-    /// Three paths like `render(source:into:gain:)`, with the gain moving from
-    /// `start` to `target` over the frames it writes. The first takes only
-    /// stereo onto one stereo buffer; one channel to one and four to four go
-    /// through the per-channel loop, which routes them the same way. vDSP
-    /// leaves each start value where its ramp ended, so every channel starts
-    /// again from the same `start`.
     private static func renderSliding(source: AudioBuffer,
                                       into output: UnsafeMutableAudioBufferListPointer,
                                       from start: Float,
                                       to target: Float) -> Int {
+        mix(source, output, start: start, target: target)
+    }
+
+    // Nil planes occupy speaker positions, but cannot shorten the block.
+    // All writable planes share a frame count, hence a common ramp slope.
+    private static func mix(_ source: AudioBuffer, _ output: UnsafeMutableAudioBufferListPointer,
+                            start: Float, target: Float?) -> Int {
         var written = 0
         defer { silence(output, from: written) }
-        let sourceChannels = Int(source.mNumberChannels)
-        guard sourceChannels > 0,
-              let samples = source.mData?.assumingMemoryBound(to: Float.self) else { return 0 }
-
-        var frames = self.frames(bytes: source.mDataByteSize, channels: source.mNumberChannels)
-        var outputChannels = 0
-        var hasWritableOutput = false
-        for buffer in output where buffer.mNumberChannels > 0 {
-            outputChannels += Int(buffer.mNumberChannels)
-            guard buffer.mData != nil else { continue }
-            hasWritableOutput = true
-            frames = min(frames, self.frames(bytes: buffer.mDataByteSize,
-                                             channels: buffer.mNumberChannels))
-        }
-        guard frames > 0, outputChannels > 0, hasWritableOutput else { return 0 }
-        var step = (target - start) / Float(frames)
-        let length = vDSP_Length(frames)
-
-        // Interleaved stereo onto one interleaved stereo buffer: one pass
-        // that ramps both sides.
-        if output.count == 1, sourceChannels == 2, Int(output[0].mNumberChannels) == 2,
-           let destination = output[0].mData?.assumingMemoryBound(to: Float.self) {
-            var pairStart = start
-            vDSP_vrampmul2(samples, samples + 1, 2, &pairStart, &step,
-                           destination, destination + 1, 2, length)
-            written = frames
-            return written
-        }
-
-        // One channel to play with: fold the source into it. Each source
-        // channel carries its share of the ramp, so together they slide from
-        // `start` to `target`.
-        if outputChannels == 1, sourceChannels > 1 {
-            guard let buffer = output.first(where: { $0.mNumberChannels == 1 && $0.mData != nil }),
-                  let destination = buffer.mData?.assumingMemoryBound(to: Float.self) else { return 0 }
-            var foldStep = step / Float(sourceChannels)
-            var foldStart = start / Float(sourceChannels)
-            vDSP_vrampmul(samples, vDSP_Stride(sourceChannels), &foldStart, &foldStep, destination, 1, length)
-            for channel in 1..<sourceChannels {
-                foldStart = start / Float(sourceChannels)
-                vDSP_vrampmuladd(samples + channel, vDSP_Stride(sourceChannels), &foldStart, &foldStep,
-                                 destination, 1, length)
+        let stride = Int(source.mNumberChannels)
+        var count = frames(bytes: source.mDataByteSize, channels: source.mNumberChannels)
+        guard count > 0, let samples = source.mData?.assumingMemoryBound(to: Float.self) else { return 0 }
+        var speakers = 0
+        for buffer in output where buffer.mNumberChannels != 0 {
+            speakers += Int(buffer.mNumberChannels)
+            if buffer.mData != nil {
+                count = min(count, frames(bytes: buffer.mDataByteSize, channels: buffer.mNumberChannels))
             }
-            written = frames
-            return written
         }
-
-        var firstOutputChannel = 0
-        var didWriteSourceChannel = false
+        guard count > 0 else { return 0 }
+        let length = vDSP_Length(count)
+        var step = ((target ?? start) - start) / Float(count)
         var channelStart = start
+        var scale = start
+        var first = 0
         for buffer in output {
-            let channels = Int(buffer.mNumberChannels)
-            guard channels > 0 else { continue }
-            defer { firstOutputChannel += channels }
-            guard let destination = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
-            for channel in 0..<channels {
-                guard let sourceChannel = sourceChannel(for: firstOutputChannel + channel,
-                                                        sourceChannels: sourceChannels) else {
-                    vDSP_vclr(destination + channel, vDSP_Stride(channels), length)
+            let width = Int(buffer.mNumberChannels)
+            defer { first += width }
+            guard width > 0, let dest = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
+            if output.count == 1 && width == stride {
+                if target == nil {
+                    vDSP_vsmul(samples, 1, &scale, dest, 1, vDSP_Length(count * width))
+                    written = count
+                    break
+                }
+                if width == 2 {
+                    vDSP_vrampmul2(samples, samples + 1, 2, &channelStart, &step, dest, dest + 1, 2, length)
+                    written = count
+                    break
+                }
+            }
+            if speakers == 1 && stride > 1 {
+                fold(samples, channels: stride, into: dest, length: length,
+                     start: start, step: target == nil ? nil : step)
+                written = count
+                break
+            }
+            for c in 0..<width {
+                guard let sourceChannel = sourceChannel(for: first + c, sourceChannels: stride) else {
+                    vDSP_vclr(dest + c, width, length)
                     continue
                 }
-                didWriteSourceChannel = true
+                written = count
+                if target == nil {
+                    vDSP_vsmul(samples + sourceChannel, stride, &scale, dest + c, width, length)
+                    continue
+                }
+                // vDSP advances its start pointer on each call.
                 channelStart = start
-                vDSP_vrampmul(samples + sourceChannel, vDSP_Stride(sourceChannels), &channelStart, &step,
-                              destination + channel, vDSP_Stride(channels), length)
+                vDSP_vrampmul(samples + sourceChannel, stride, &channelStart, &step, dest + c, width, length)
             }
         }
-        written = didWriteSourceChannel ? frames : 0
         return written
+    }
+
+    private static func fold(_ input: UnsafePointer<Float>, channels: Int,
+                             into mono: UnsafeMutablePointer<Float>, length: vDSP_Length,
+                             start: Float, step: Float?) {
+        let share = start / Float(channels)
+        var delta = (step ?? 0) / Float(channels)
+        for c in 0..<channels {
+            var gain = share
+            switch (step != nil, c == 0) {
+            case (false, true): vDSP_vsmul(input, channels, &gain, mono, 1, length)
+            case (false, false): vDSP_vsma(input + c, channels, &gain, mono, 1, mono, 1, length)
+            case (true, true): vDSP_vrampmul(input, channels, &gain, &delta, mono, 1, length)
+            case (true, false): vDSP_vrampmuladd(input + c, channels, &gain, &delta, mono, 1, length)
+            }
+        }
     }
 }

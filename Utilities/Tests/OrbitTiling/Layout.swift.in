@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// Added by YQ Software Solutions on 2026-12-20.
+
+enum DefaultsKey {
+    static let windowLayoutMarginPercent = "margin"
+    static let windowGestureRaiseWindow = "raise"
+}
+enum UserDefaults {
+    static var standard: Self.Type { Self.self }
+    static func object(forKey key: String) -> Any? { nil }
+    static func bool(forKey key: String) -> Bool { key == DefaultsKey.windowGestureRaiseWindow }
+}
+
+// Deliver only explicitly fired timers, including the cancelled case.
+final class Timer {
+    var active = true
+    let fire: (Timer) -> Void
+    init(timeInterval: TimeInterval, repeats: Bool, block: @escaping (Timer) -> Void) {
+        precondition(timeInterval == 0.3 && !repeats)
+        fire = block
+    }
+    func invalidate() { active = false }
+}
+enum RunLoop {
+    enum Mode { case common }
+    static var main: Self.Type { Self.self }
+    static func add(_ timer: Timer, forMode: Mode) {}
+}
+
+struct CGEvent {}
+final class AXUIElement {
+    var steps = [String]()
+    var onResolve: (() -> Void)?
+}
+struct NSRunningApplication {
+    let processIdentifier: pid_t = 11
+    let window: AXUIElement
+    func activate(options: [Int]) -> Bool { window.steps.append("activate"); return true }
+}
+let kAXRaiseAction = "raise"
+func AXUIElementPerformAction(_ window: AXUIElement, _ action: CFString) { window.steps.append(action as String) }
+struct EnhancedUserInterfaceSuspension {
+    let window: AXUIElement
+    func resume() { window.steps.append("resume") }
+    static func suspend(forAppOf window: AXUIElement) -> Self {
+        window.steps.append("suspend")
+        return Self(window: window)
+    }
+}
+enum AXWindowResolver {
+    static func windowID(for window: AXUIElement) -> CGWindowID? {
+        window.steps.append("lookup")
+        window.onResolve?()
+        return 9
+    }
+}
+
+final class Layout {
+    let frameTolerance = WindowLayoutGeometry.frameTolerance
+    let anchorTolerance: CGFloat = 36
+    var settleTimers = [CGWindowID: Timer]()
+    var settledFrames = [WindowLayoutWindowKey: WindowLayoutSettledFrame]()
+    var observed: WindowLayoutFrame?
+    func frame(of window: AXUIElement) -> WindowLayoutFrame? {
+        window.steps.append("read")
+        return observed
+    }
+    func appKitFrame(fromAX frame: WindowLayoutFrame) -> CGRect { CGRect(origin: frame.origin, size: frame.size) }
+
+    func checkRefresh(_ suite: TestSuite) {
+        let key = WindowLayoutWindowKey(processID: 11, processLaunchTime: 0, windowID: 9,
+                                        application: NSObject(), element: NSObject())
+        let window = AXUIElement()
+        let target = WindowLayoutFrame(origin: .zero, size: CGSize(width: 600, height: 900))
+        var initial = target
+        initial.size.width = 840
+        let saved = WindowLayoutSettledFrame(requested: target, actual: initial, pressedAction: .leftHalf)
+        func schedule() -> Timer {
+            scheduleSettledFrameRefresh(for: window, windowKey: key,
+                                        targetRect: appKitFrame(fromAX: target), action: .leftHalf)
+            return settleTimers[key.windowID]!
+        }
+        settledFrames[key] = saved
+        let cancelled = schedule()
+        cancelSettle(for: key.windowID)
+        suite.expect(!cancelled.active && window.steps.isEmpty, "superseded refresh must never read AX")
+        var clamp = target
+        clamp.size.width = 720
+        var dragged = clamp
+        dragged.origin.x = frameTolerance + 1
+        for sample in [nil, dragged, clamp, target] {
+            settledFrames[key] = saved
+            let timer = schedule()
+            observed = sample
+            timer.fire(timer)
+            var expected = saved
+            if let sample, sample == clamp || sample == target { expected.actual = sample }
+            suite.expect(settleTimers.isEmpty && settledFrames[key] == expected,
+                         "only a valid late frame updates history and preserves the pressed action")
+        }
+        settledFrames[key] = nil
+        window.steps = []
+        let timer = schedule()
+        timer.fire(timer)
+        suite.expect(window.steps.isEmpty && settleTimers.isEmpty, "pruned history suppresses delayed reads")
+    }
+
+    var pendingGesture: PendingWindowGesture?
+    var activeGesture: WindowPointerGesture?
+    var gestureAssistiveMode: EnhancedUserInterfaceSuspension?
+    var pointerTapDemand: WindowLayoutPointerDemand = [.edgeSnap]
+    var edgeSnapSystemDrag = WindowEdgeSnapSystemDrag.idle
+    var edgeSnapOptionClaims: UInt64 = 7
+    var forwarded: WindowEdgeSnapPointerInput?
+    var applied: CGPoint?
+    func forwardToEdgeSnap(_ gesture: WindowPointerGesture, _ input: WindowEdgeSnapPointerInput) {
+        gesture.window.steps.append("snap")
+        forwarded = input
+    }
+    func enqueueGestureApply(_ gesture: WindowPointerGesture, pointer: CGPoint) {
+        gesture.window.steps.append("apply")
+        applied = pointer
+    }
+    static func checkDrag(_ suite: TestSuite) {
+        let origin = CGPoint(x: 32, y: 20)
+        let pointer = CGPoint(x: 70, y: 40)
+        let frame = CGRect(x: 0, y: 0, width: 800, height: 500)
+        for scenario in ["move", "resize", "claimed", "disabled", "no claim", "claim during lookup"] {
+            let host = Layout()
+            let window = AXUIElement()
+            if scenario == "claimed" { host.edgeSnapSystemDrag = .claimed }
+            if scenario == "disabled" { host.pointerTapDemand = [] }
+            if scenario == "claim during lookup" { window.onResolve = { [weak host] in host?.edgeSnapOptionClaims += 1 } }
+            let press = PendingWindowGesture(down: CGEvent(), button: .primary,
+                kind: scenario == "resize" ? .resize(.left) : .move, window: window,
+                app: NSRunningApplication(window: window), originalFrame: frame, origin: origin,
+                optionClaimsAtPress: scenario == "no claim" ? nil : 7)
+            host.pendingGesture = press
+            host.gestureAssistiveMode = EnhancedUserInterfaceSuspension(window: window)
+            host.promote(press, pointer: pointer)
+            var steps = ["resume", "suspend", "activate", "raise"]
+            if scenario == "move" || scenario == "claim during lookup" { steps.append("lookup") }
+            if scenario == "move" { steps.append("snap") }
+            suite.expect(window.steps == steps + ["apply"], "only eligible moves resolve before applying, \(scenario)")
+            suite.expect(host.pendingGesture == nil && host.activeGesture?.pointerStart == origin
+                && host.activeGesture?.snapsAtEdges == (scenario == "move") && host.applied == pointer,
+                "retain the original anchor and apply the current pointer, \(scenario)")
+            if scenario == "move" {
+                guard case let .moveGestureBegan(start, rect, id, pid)? = host.forwarded else {
+                    suite.expect(false, "missing snap handoff")
+                    continue
+                }
+                suite.expect(start == origin && rect == frame && id == 9 && pid == 11, "forward the pressed window")
+            }
+        }
+    }
+}
+
+let suite = TestSuite()
+OrbitTilingRegressionTests.run(suite)
+// Persisted exclusions use standardised paths, including when TMPDIR ends in a slash.
+let scratch = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).standardizedFileURL
+Bookmarks.check(suite, scratch)
+let layout = Layout()
+layout.checkRefresh(suite)
+Layout.checkDrag(suite)
+suite.finish()

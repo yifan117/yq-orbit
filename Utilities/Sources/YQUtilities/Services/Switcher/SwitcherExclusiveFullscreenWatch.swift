@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Model pending and superseded reads.
 
 import AppKit
 
@@ -14,8 +15,12 @@ final class SwitcherExclusiveFullscreenWatch {
     private let onObservation: (Bool) -> Void
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var timer: Timer?
-    private var reading = false
-    private var needsFreshRead = false
+    private enum Sample {
+        case idle
+        case reading
+        case superseded
+    }
+    private var sample: Sample = .idle
 
     init(frontmostPID: @escaping () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
          read: @escaping Read = SwitcherExclusiveFullscreenWatch.readWindowServer,
@@ -63,29 +68,33 @@ final class SwitcherExclusiveFullscreenWatch {
         timer = nil
         for (center, token) in observers { center.removeObserver(token) }
         observers.removeAll()
-        needsFreshRead = false
+        // A stopped watch may still own a worker. Restart waits for it and
+        // discards its reply even if the active process has not changed.
+        if sample != .idle { sample = .superseded }
     }
 
     func refresh(environmentChanged: Bool = false) {
         guard timer != nil else { return }
-        if reading {
-            // Timer ticks may share a read. An activation, display change or
-            // restart needs a new sample even if the frontmost PID is the same.
-            if environmentChanged { needsFreshRead = true }
+        switch sample {
+        case .superseded:
+            return
+        case .reading:
+            if environmentChanged { sample = .superseded }
+        case .idle:
+            guard let owner = frontmostPID() else { return }
+            sample = .reading
+            read(owner) { [weak self] value in self?.complete(value, owner: owner) }
+        }
+    }
+
+    private func complete(_ value: Bool?, owner: pid_t) {
+        let expired = sample == .superseded
+        sample = .idle
+        guard timer != nil else { return }
+        guard !expired, frontmostPID() == owner else {
+            refresh()
             return
         }
-        guard let pid = frontmostPID() else { return }
-        reading = true
-        read(pid) { [weak self] result in
-            guard let self else { return }
-            self.reading = false
-            guard self.timer != nil else { return }
-            if self.needsFreshRead || self.frontmostPID() != pid {
-                self.needsFreshRead = false
-                self.refresh()
-            } else if let result {
-                self.onObservation(result)
-            }
-        }
+        if let value { onObservation(value) }
     }
 }

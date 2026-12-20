@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Overlay lifecycle.
 
 import AppKit
 import Metal
@@ -32,19 +34,16 @@ final class ExtraBrightnessService: ObservableObject {
     /// The boost is currently visible on the panel.
     @Published private(set) var boosting = false
 
-    /// The multiply windows, one per `ExtraBrightnessSupport.overlayFrames`
-    /// piece, and their layers in the same order.
-    private var overlayWindows: [NSWindow] = []
-    private var overlayLayers: [CAMetalLayer] = []
-    /// A one-pixel corner window without the multiply filter. The multiply
-    /// layer alone does not reliably make macOS engage the panel's headroom,
-    /// but a plain extended range pixel does (verified on this hardware).
-    /// Its layer keeps re-presenting on every poll tick: macOS only sustains
-    /// the headroom while extended range content keeps being presented, and
-    /// revokes it about a second after the last present (the boost visibly
-    /// dropped out on XDR hardware when only the first frame was shown).
-    private var triggerWindow: NSWindow?
-    private var triggerLayer: CAMetalLayer?
+    // Keep each window paired with the drawable source it presents.
+    private struct Surface {
+        let window: NSWindow
+        let layer: CAMetalLayer
+    }
+
+    private var halves: [Surface] = []
+    private var overlayWindows: [NSWindow] { halves.map(\.window) }
+    private var trigger: Surface?
+    private var triggerWindow: NSWindow? { trigger?.window }
     /// A Space of the overlay's own (the island's helper), holding every
     /// window above. On macOS 27 Mission Control drops each window of the
     /// current desktop that a larger window above covers, see-through or
@@ -66,13 +65,7 @@ final class ExtraBrightnessService: ObservableObject {
     /// nextDrawable would stall the main thread, so presents pause and a
     /// fresh render happens on wake.
     private var screensAsleep = false
-    /// The factor currently on screen, moved one smoothing step per tick
-    /// toward the instantaneous target (see the ramp constants in
-    /// ExtraBrightnessSupport): the grant wobbles while HDR video plays and
-    /// rendering it raw flashed the whole screen in visible steps.
-    private var renderedFactor = 1.0
-    /// Consecutive poll ticks that read no engaged headroom.
-    private var disengagedTicks = 0
+    private var history = ExtraBrightnessSupport.BoostHistory()
     /// The display the overlay was built for. Fullscreen video makes the
     /// same panel re-announce itself (refresh rate and EDR mode changes);
     /// those must reuse the live windows, not rebuild them.
@@ -81,17 +74,7 @@ final class ExtraBrightnessService: ObservableObject {
     private init() {}
 
     func syncWithPreferences() {
-        refreshSupported()
-        let enabled = AppFeature.extraBrightness.isAvailable
-            && UserDefaults.standard.bool(forKey: DefaultsKey.extraBrightnessEnabled)
-        if enabled, supported {
-            start()
-        } else if enabled {
-            installObserver()
-            stop(preservingObservers: true)
-        } else {
-            stop()
-        }
+        reconcileScreen(preferencesChanged: true)
     }
 
     /// Re-applies a level change immediately instead of waiting for the poll.
@@ -144,16 +127,9 @@ final class ExtraBrightnessService: ObservableObject {
         return NSScreen.screens.first { Self.displayID(of: $0) == overlayDisplayID }
     }
 
-    private func refreshSupported() {
-        let now = Self.builtInXDRScreen() != nil
-        if supported != now { supported = now }
-    }
-
     // MARK: - Lifecycle
 
-    private func start() {
-        guard pollTimer == nil else { return }
-        guard let screen = Self.builtInXDRScreen() else { return }
+    private func start(on screen: NSScreen) {
         showOverlay(on: screen)
         installObserver()
         // Four presents a second: the headroom grant follows recent extended
@@ -185,19 +161,8 @@ final class ExtraBrightnessService: ObservableObject {
         nativeCaptureCheckPending = false
         nativeCaptureActive = false
         if !preservingObservers { removeObserver() }
-        overlayWindows.forEach { $0.orderOut(nil) }
-        overlayWindows = []
-        overlayLayers = []
-        overlayDisplayID = nil
-        triggerWindow?.orderOut(nil)
-        triggerWindow = nil
-        triggerLayer = nil
-        overlaySpace?.close()
-        overlaySpace = nil
-        commandQueue = nil
-        metalDevice = nil
-        renderedFactor = 1.0
-        disengagedTicks = 0
+        removeSurfaces()
+        history = .init()
         if boosting { boosting = false }
     }
 
@@ -248,56 +213,53 @@ final class ExtraBrightnessService: ObservableObject {
             handleScreenChange()
             return
         }
-        if !overlayWindows.isEmpty, let triggerWindow,
-           ExtraBrightnessSupport.canReuseSpaceWindows(
-               sameDisplay: overlayDisplayID == Self.displayID(of: screen),
-               inOwnSpace: overlaySpace != nil,
-               overlayOnActiveSpace: overlayWindows.allSatisfy(\.isOnActiveSpace),
-               triggerOnActiveSpace: triggerWindow.isOnActiveSpace) {
-            renderIfNeeded()
-            return
-        }
-        showOverlay(on: screen)
+        let windows = overlayWindows
+        let reusable = !windows.isEmpty && triggerWindow.map { trigger in
+            ExtraBrightnessSupport.canReuseSpaceWindows(
+                sameDisplay: overlayDisplayID == Self.displayID(of: screen), inOwnSpace: overlaySpace != nil,
+                overlayOnActiveSpace: windows.allSatisfy(\.isOnActiveSpace),
+                triggerOnActiveSpace: trigger.isOnActiveSpace)
+        } == true
+        if !reusable { showOverlay(on: screen) }
         renderIfNeeded()
     }
 
     private func handleScreenChange() {
-        refreshSupported()
-        let enabled = AppFeature.extraBrightness.isAvailable
-            && UserDefaults.standard.bool(forKey: DefaultsKey.extraBrightnessEnabled)
-        guard enabled else {
+        reconcileScreen(preferencesChanged: false)
+    }
+
+    private func reconcileScreen(preferencesChanged: Bool) {
+        let panel = Self.builtInXDRScreen()
+        if supported != (panel != nil) { supported = panel != nil }
+        guard AppFeature.extraBrightness.isAvailable,
+              UserDefaults.standard.bool(forKey: DefaultsKey.extraBrightnessEnabled) else {
             stop()
             return
         }
-        guard let screen = Self.builtInXDRScreen() else {
-            // Built-in display gone (clamshell): release everything; the
-            // preference stays on and a later screen change brings it back.
+        guard let panel else {
+            // Keep listening while the lid is closed.
+            if preferencesChanged { installObserver() }
             stop(preservingObservers: true)
             return
         }
         guard pollTimer != nil else {
-            start()
+            start(on: panel)
             return
         }
-        // The same panel re-announces itself in storms: an EDR headroom ramp
-        // alone fires this notification over a hundred times in two seconds
-        // (measured), and HDR video starting or going fullscreen ramps the
-        // headroom every time. Rebuilding the overlay for each one blinked
-        // the boost off and on; with the panel and frame unchanged nothing
-        // happens here at all and the poll keeps its own pace.
-        if !overlayWindows.isEmpty, overlayDisplayID == Self.displayID(of: screen) {
-            let frames = ExtraBrightnessSupport.overlayFrames(for: screen.frame)
-            if overlayWindows.map(\.frame) != frames {
-                for (window, frame) in zip(overlayWindows, frames) {
-                    window.setFrame(frame, display: false)
-                }
-                triggerWindow?.setFrame(Self.triggerFrame(on: screen), display: false)
-                renderIfNeeded()
-            }
-        } else {
-            showOverlay(on: screen)
-            renderIfNeeded()
+        guard !preferencesChanged else { return }
+        let windows = overlayWindows
+        switch ExtraBrightnessSupport.geometryChange(sameDisplay: overlayDisplayID == Self.displayID(of: panel),
+                                                     existing: windows.map(\.frame), screen: panel.frame) {
+        case .unchanged:
+            // A headroom notification alone must never restart the boost.
+            return
+        case .replace:
+            showOverlay(on: panel)
+        case .resize(let frames):
+            for (window, frame) in zip(windows, frames) { window.setFrame(frame, display: false) }
+            triggerWindow?.setFrame(Self.triggerFrame(on: panel), display: false)
         }
+        renderIfNeeded()
     }
 
     private static func displayID(of screen: NSScreen) -> UInt32? {
@@ -333,15 +295,21 @@ final class ExtraBrightnessService: ObservableObject {
         nativeCaptureCheckPending = true
         let generation = nativeCaptureGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let captureWindows = ExtraBrightnessSupport.nativeCaptureWindowNumbers()
+            let windows = ExtraBrightnessSupport.nativeCaptureWindowNumbers()
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.nativeCaptureGeneration == generation else { return }
-                self.nativeCaptureCheckPending = false
-                let active = ExtraBrightnessSupport.nativeCaptureSelectorReceivesInput(captureWindows)
-                guard self.nativeCaptureActive != active else { return }
-                self.nativeCaptureActive = active
-                self.renderIfNeeded()
+                self?.finishNativeCaptureCheck(windows, generation: generation)
             }
+        }
+    }
+
+    @MainActor private func finishNativeCaptureCheck(_ windows: Set<Int>, generation: Int) {
+        // A stale completion must leave the newer generation's pending flag alone.
+        guard generation == nativeCaptureGeneration else { return }
+        nativeCaptureCheckPending = false
+        let receivesInput = ExtraBrightnessSupport.nativeCaptureSelectorReceivesInput(windows)
+        if receivesInput != nativeCaptureActive {
+            nativeCaptureActive = receivesInput
+            renderIfNeeded()
         }
     }
 
@@ -366,124 +334,81 @@ final class ExtraBrightnessService: ObservableObject {
 
     // MARK: - Overlay
 
-    private func showOverlay(on screen: NSScreen) {
-        overlayWindows.forEach { $0.orderOut(nil) }
-        overlayWindows = []
-        overlayLayers = []
-        triggerWindow?.orderOut(nil)
+    private func removeSurfaces() {
+        for surface in halves { surface.window.orderOut(nil) }
+        trigger?.window.orderOut(nil)
+        halves.removeAll()
+        trigger = nil
+        overlayDisplayID = nil
         overlaySpace?.close()
-        overlaySpace = NotchOverlaySpace()
-
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue() else { return }
-        for frame in ExtraBrightnessSupport.overlayFrames(for: screen.frame) {
-            let window = NSWindow(contentRect: frame, styleMask: [.borderless],
-                                  backing: .buffered, defer: false)
-            // Above regular windows and the menu bar so the whole picture is
-            // boosted evenly; it ignores clicks, so it is never in the way.
-            window.level = Self.overlayWindowLevel
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.hasShadow = false
-            window.ignoresMouseEvents = true
-            window.isReleasedWhenClosed = false
-            window.animationBehavior = .none
-            // Legacy capture paths should not include the boosted composite;
-            // the native window picker can still select this window.
-            window.sharingType = .none
-            window.collectionBehavior = Self.overlayCollectionBehavior
-
-            let layer = CAMetalLayer()
-            layer.device = device
-            layer.pixelFormat = .rgba16Float
-            layer.wantsExtendedDynamicRangeContent = true
-            layer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
-            layer.isOpaque = false
-            // The window server multiplies everything beneath by this layer's
-            // pixels. A uniform color needs no resolution: two by two is plenty.
-            layer.compositingFilter = "multiply"
-            layer.drawableSize = CGSize(width: 2, height: 2)
-            layer.frame = CGRect(origin: .zero, size: frame.size)
-
-            let view = NSView(frame: NSRect(origin: .zero, size: frame.size))
-            view.wantsLayer = true
-            view.layer = layer
-            window.contentView = view
-            overlayWindows.append(window)
-            overlayLayers.append(layer)
-        }
-
-        overlayDisplayID = Self.displayID(of: screen)
-        metalDevice = device
-        commandQueue = queue
-        // First frame before the windows show: a rebuild mid-boost must come
-        // up already multiplying, never with an empty (neutral) layer.
-        render(factor: renderedFactor, waitUntilScheduled: true)
-        overlayWindows.forEach { overlaySpace?.add($0) }
-        overlayWindows.forEach { $0.orderFrontRegardless() }
-        showTrigger(on: screen, device: device, queue: queue)
+        overlaySpace = nil
+        commandQueue = nil
+        metalDevice = nil
     }
 
-    /// The one-pixel plain extended range window that makes macOS engage the
-    /// panel's headroom (the multiply layer alone does not). It sits in the
-    /// bottom right corner of the screen and is kept dim, so at most it reads
-    /// as a faint dot there while the boost is on.
-    private func showTrigger(on screen: NSScreen, device: MTLDevice, queue: MTLCommandQueue) {
-        triggerWindow?.orderOut(nil)
-        triggerWindow = nil
-        triggerLayer = nil
+    private enum Role { case multiply, trigger }
 
-        let window = NSWindow(contentRect: Self.triggerFrame(on: screen), styleMask: [.borderless],
-                              backing: .buffered, defer: false)
-        window.level = Self.overlayWindowLevel
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.isReleasedWhenClosed = false
+    private static func makeSurface(_ role: Role, frame: CGRect, device: MTLDevice) -> Surface {
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.collectionBehavior = overlayCollectionBehavior
+        window.level = overlayWindowLevel
         window.animationBehavior = .none
+        window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        window.hasShadow = false
+        window.backgroundColor = .clear
+        window.isOpaque = false
         window.sharingType = .none
-        window.collectionBehavior = Self.overlayCollectionBehavior
 
         let layer = CAMetalLayer()
         layer.device = device
         layer.pixelFormat = .rgba16Float
         layer.wantsExtendedDynamicRangeContent = true
         layer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
-        layer.drawableSize = CGSize(width: 1, height: 1)
-        layer.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
-
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        switch role {
+        case .multiply:
+            layer.isOpaque = false
+            layer.compositingFilter = "multiply"
+            layer.drawableSize = CGSize(width: 2, height: 2)
+        case .trigger:
+            layer.drawableSize = CGSize(width: 1, height: 1)
+        }
+        let bounds = CGRect(origin: .zero, size: frame.size)
+        layer.frame = bounds
+        let view = NSView(frame: bounds)
         view.wantsLayer = true
         view.layer = layer
         window.contentView = view
-        triggerWindow = window
-        triggerLayer = layer
-        presentTrigger(waitUntilScheduled: true)
-        overlaySpace?.add(window)
-        window.orderFrontRegardless()
+        return Surface(window: window, layer: layer)
     }
 
-    /// One clear pass of the extended range pixel. Called on every poll tick
-    /// while the boost is on: the headroom grant follows recent presents, so
-    /// a single frame engages it only to lose it a moment later.
-    private func presentTrigger(waitUntilScheduled: Bool = false) {
-        guard let layer = triggerLayer,
-              let queue = commandQueue,
-              let drawable = layer.nextDrawable(),
-              let commands = queue.makeCommandBuffer() else { return }
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        // Comfortably in extended range so the headroom engages, but dim
-        // enough that the single pixel stays unobtrusive.
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 1.8, green: 1.8, blue: 1.8, alpha: 1.0)
-        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
-        encoder.endEncoding()
-        commands.present(drawable)
-        commands.commit()
-        if waitUntilScheduled { commands.waitUntilScheduled() }
+    private func showOverlay(on screen: NSScreen) {
+        removeSurfaces()
+        overlaySpace = NotchOverlaySpace()
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return }
+        metalDevice = device
+        commandQueue = queue
+        overlayDisplayID = Self.displayID(of: screen)
+        halves = ExtraBrightnessSupport.overlayFrames(for: screen.frame).map {
+            Self.makeSurface(.multiply, frame: $0, device: device)
+        }
+        // Schedule the previous gain before revealing either half. Both must
+        // join the dedicated Space before the first window becomes visible.
+        render(wait: true)
+        for half in halves { overlaySpace?.add(half.window) }
+        for half in halves { half.window.orderFrontRegardless() }
+
+        let pixel = Self.makeSurface(.trigger, frame: Self.triggerFrame(on: screen), device: device)
+        trigger = pixel
+        presentTrigger(wait: true)
+        overlaySpace?.add(pixel.window)
+        pixel.window.orderFrontRegardless()
+    }
+
+    // A plain EDR pixel sustains the grant even when multiplication alone
+    // would lose it. Present it independently of the paired overlay drawables.
+    private func presentTrigger(wait: Bool = false) {
+        if let trigger { _ = present([trigger], grey: 1.8, wait: wait) }
     }
 
     /// Renders the multiply color for the current level and headroom, every
@@ -498,7 +423,7 @@ final class ExtraBrightnessService: ObservableObject {
     /// snaps straight to the target.
     private func renderIfNeeded(immediate: Bool = false) {
         guard !screensAsleep else { return }
-        guard let screen = overlayScreen, !overlayLayers.isEmpty else { return }
+        guard let screen = overlayScreen, !halves.isEmpty else { return }
         // SecurityAgent's Touch ID / password panel and the Mac App Store's
         // PassKit purchase-authorization sheet (used even for free "Get"
         // installs) both stayed permanently hidden behind this overlay while
@@ -521,47 +446,38 @@ final class ExtraBrightnessService: ObservableObject {
         let level = Double(UserDefaults.standard.integer(forKey: DefaultsKey.extraBrightnessLevel)) / 100.0
         let headroom = Double(screen.maximumExtendedDynamicRangeColorComponentValue)
         let potential = Double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue)
-        let engaged = headroom > ExtraBrightnessSupport.headroomThreshold
-        disengagedTicks = engaged ? 0 : disengagedTicks + 1
-        let instantaneous = ExtraBrightnessSupport.renderFactor(level: level, currentEDR: headroom,
-                                                                potentialEDR: potential,
-                                                                reference: Self.panelReference)
-        if immediate {
-            renderedFactor = instantaneous
-        } else {
-            let target = ExtraBrightnessSupport.gracedTarget(instantaneous: instantaneous,
-                                                             previous: renderedFactor,
-                                                             engaged: engaged,
-                                                             disengagedTicks: disengagedTicks)
-            renderedFactor = ExtraBrightnessSupport.rampedFactor(previous: renderedFactor,
-                                                                 target: target)
-        }
-        render(factor: renderedFactor)
+        history.update(level: level, current: headroom, potential: potential,
+                       reference: Self.panelReference, immediate: immediate)
+        render()
     }
 
-    /// One clear-only render pass per window, no shaders: each drawable is a
-    /// uniform gray at `factor`, which the compositing filter multiplies with
-    /// the screen. All halves present from one command buffer, or none does,
-    /// so they never show different factors.
-    private func render(factor: Double, waitUntilScheduled: Bool = false) {
-        let drawables = overlayLayers.compactMap { $0.nextDrawable() }
-        guard !drawables.isEmpty, drawables.count == overlayLayers.count,
-              let queue = commandQueue,
-              let commands = queue.makeCommandBuffer() else { return }
-        for drawable in drawables {
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = drawable.texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: factor, green: factor,
-                                                                blue: factor, alpha: 1.0)
-            guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
-            encoder.endEncoding()
-            commands.present(drawable)
-        }
-        commands.commit()
-        if waitUntilScheduled { commands.waitUntilScheduled() }
-        let visible = factor > 1.001
+    private func render(wait: Bool = false) {
+        guard present(halves, grey: history.factor, wait: wait) else { return }
+        let visible = history.factor > 1.001
         if boosting != visible { boosting = visible }
+    }
+
+    /// A group shares one command buffer. If any drawable or encoder is
+    /// missing, abandon the entire frame to avoid a seam between halves.
+    private func present(_ surfaces: [Surface], grey: Double, wait: Bool) -> Bool {
+        let frames = surfaces.compactMap { $0.layer.nextDrawable() }
+        guard !frames.isEmpty, frames.count == surfaces.count,
+              let buffer = commandQueue?.makeCommandBuffer() else { return false }
+
+        let colour = MTLClearColor(red: grey, green: grey, blue: grey, alpha: 1)
+        for frame in frames {
+            let pass = MTLRenderPassDescriptor()
+            let attachment = pass.colorAttachments[0]!
+            attachment.loadAction = .clear
+            attachment.storeAction = .store
+            attachment.texture = frame.texture
+            attachment.clearColor = colour
+            guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
+            encoder.endEncoding()
+            buffer.present(frame)
+        }
+        buffer.commit()
+        if wait { buffer.waitUntilScheduled() }
+        return true
     }
 }

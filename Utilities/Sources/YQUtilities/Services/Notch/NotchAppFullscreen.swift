@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: separate per-display ownership from full-screen window confirmation.
 
 import AppKit
 import CoreGraphics
@@ -39,24 +40,32 @@ enum NotchAppFullscreen {
                                 displays: [CGDirectDisplayID: CGRect], menuBarHidden: Bool,
                                 confirmed: Set<CGWindowID>)
         -> (displays: Set<CGDirectDisplayID>, confirmed: Set<CGWindowID>) {
-        var covered = Set<CGDirectDisplayID>(), kept = Set<CGWindowID>()
-        let frontmostWindow = windows.first(where: {
-            $0.layer == 0 && $0.alpha > 0 && $0.ownerPID == frontmostPID
-        })?.number
-        for (id, frame) in displays {
-            let front = windows.first(where: {
-                $0.layer == 0 && $0.alpha > 0 && $0.ownerPID != ownPID && !$0.bounds.intersection(frame).isEmpty
-            })?.ownerPID
-            for window in windows where window.alpha > 0 && window.ownerPID != ownPID
-                && covers(window.bounds, frame) {
-                if window.layer > 0, window.layer != draggingLayer {
-                    if window.ownerPID == front || window.ownerPID == frontmostPID { covered.insert(id) }
-                } else if window.layer == 0,
-                          (window.ownerPID == frontmostPID && menuBarHidden)
-                            || (confirmed.contains(window.number) && window.number != frontmostWindow) {
-                    kept.insert(window.number)
-                    if window.ownerPID == front { covered.insert(id) }
-                }
+        let normal = windows.filter { $0.layer == 0 && $0.alpha > 0 }
+        let leading = normal.first { $0.ownerPID == frontmostPID }?.number
+        var owners: [CGDirectDisplayID: pid_t] = [:]
+        for window in normal where window.ownerPID != ownPID {
+            for (id, frame) in displays where owners[id] == nil && !frame.intersection(window.bounds).isEmpty {
+                owners[id] = window.ownerPID
+            }
+            if owners.count == displays.count { break }
+        }
+
+        // Confirmation belongs to a normal window even if it is behind
+        // another app. Coverage belongs to the current owner of the display.
+        var kept = Set<CGWindowID>()
+        var covered = Set<CGDirectDisplayID>()
+        for window in windows where window.ownerPID != ownPID && window.alpha > 0 {
+            let active = window.ownerPID == frontmostPID
+            let ordinary = window.layer == 0
+            if ordinary {
+                let remembered = window.number != leading && confirmed.contains(window.number)
+                guard remembered || (active && menuBarHidden) else { continue }
+            } else if window.layer < 0 || window.layer == draggingLayer {
+                continue
+            }
+            for (id, frame) in displays where covers(window.bounds, frame) {
+                if ordinary { kept.insert(window.number) }
+                if owners[id] == window.ownerPID || (!ordinary && active) { covered.insert(id) }
             }
         }
         return (covered, kept)
@@ -91,20 +100,21 @@ enum NotchAppFullscreen {
     /// did not answer. Shared with the window switcher's exclusive full
     /// screen check.
     static func onScreenWindows(ownerPID: pid_t? = nil) -> [WindowInfo]? {
-        guard let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                       kCGNullWindowID) as? [[String: Any]]
-        else { return nil }
-        return entries.compactMap { entry in
-            guard let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  ownerPID == nil || ownerPID == pid,
-                  let number = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  let bounds = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary)
-            else { return nil }
-            let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-            return WindowInfo(number: number, ownerPID: pid, layer: layer, alpha: alpha, bounds: rect)
-        }
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        let rows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
+        return rows?.compactMap { window(from: $0, ownerPID: ownerPID) }
+    }
+
+    static func window(from row: [String: Any], ownerPID: pid_t?) -> WindowInfo? {
+        func number(_ key: CFString) -> NSNumber? { row[key as String] as? NSNumber }
+        guard let owner = number(kCGWindowOwnerPID)?.int32Value else { return nil }
+        if let ownerPID, owner != ownerPID { return nil }
+
+        guard let id = number(kCGWindowNumber), let layer = number(kCGWindowLayer),
+              let fields = row[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: fields) else { return nil }
+        return WindowInfo(number: id.uint32Value, ownerPID: owner, layer: layer.intValue,
+                          alpha: number(kCGWindowAlpha)?.doubleValue ?? 1, bounds: bounds)
     }
 
     static func activeDisplays() -> [CGDirectDisplayID: CGRect] {

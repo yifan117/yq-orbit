@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import CoreGraphics
 
@@ -125,8 +126,13 @@ enum SpaceHopSupport {
     /// macOS 27. Nil then keeps callers on their earlier behavior instead of
     /// dropping every window of a hidden app.
     static func windowsHiddenWithApp(windowTags: [CGWindowID: UInt64]) -> Set<CGWindowID>? {
-        guard windowTags.values.contains(where: { $0 != 0 }) else { return nil }
-        return Set(windowTags.filter { isHiddenWithApp(windowTags: $0.value) }.keys)
+        var hidden = Set<CGWindowID>()
+        var answered = false
+        for (id, bits) in windowTags where bits != 0 {
+            answered = true
+            if isHiddenWithApp(windowTags: bits) { hidden.insert(id) }
+        }
+        return answered ? hidden : nil
     }
 
     /// How many "move a space" presses take the user from the visible Space to
@@ -136,14 +142,22 @@ enum SpaceHopSupport {
     static func arrowSteps(orderedSpacesPerDisplay: [[UInt64]],
                            visibleSpaces: Set<UInt64>,
                            target: UInt64) -> Int? {
-        guard let row = orderedSpacesPerDisplay.first(where: { $0.contains(target) }) else { return nil }
-        guard !visibleSpaces.contains(target) else { return nil }
-        guard let targetIndex = row.firstIndex(of: target),
-              let currentIndex = row.firstIndex(where: { visibleSpaces.contains($0) })
-        else { return nil }
-        let steps = targetIndex - currentIndex
-        guard steps != 0, abs(steps) <= maximumArrowSteps else { return nil }
-        return steps
+        guard !visibleSpaces.isEmpty, !visibleSpaces.contains(target) else { return nil }
+        for row in orderedSpacesPerDisplay {
+            var start: Int?
+            var end: Int?
+            for (index, space) in row.enumerated() {
+                if end == nil && space == target { end = index }
+                if start == nil && visibleSpaces.contains(space) { start = index }
+                if let start, let end {
+                    let count = end - start
+                    return abs(count) <= maximumArrowSteps ? count : nil
+                }
+            }
+            // The first display listing the target owns the route.
+            if end != nil { return nil }
+        }
+        return nil
     }
 
     /// Translates the modifier mask reported for a system Spaces shortcut into
@@ -152,12 +166,8 @@ enum SpaceHopSupport {
     /// replayed Spaces shortcut whose modifiers match the registered ones
     /// exactly (arrow keys carry the function bit on real presses).
     static func eventFlags(fromCarbonModifiers modifiers: UInt32) -> CGEventFlags {
-        var flags = CGEventFlags()
-        if modifiers & 0x20000 != 0 { flags.insert(.maskShift) }
-        if modifiers & 0x40000 != 0 { flags.insert(.maskControl) }
-        if modifiers & 0x80000 != 0 { flags.insert(.maskAlternate) }
-        if modifiers & 0x100000 != 0 { flags.insert(.maskCommand) }
-        if modifiers & 0x800000 != 0 { flags.insert(.maskSecondaryFn) }
+        let supported: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand, .maskSecondaryFn]
+        let flags = CGEventFlags(rawValue: UInt64(modifiers)).intersection(supported)
         return flags
     }
 }

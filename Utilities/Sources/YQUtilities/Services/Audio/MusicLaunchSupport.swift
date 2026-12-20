@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Match media press flags as a masked event word.
+// Modified by YQ Software Solutions on 2026-12-20. Check launch chronology and distinguish expired keys from newer gestures.
 
 import Foundation
 
@@ -33,15 +35,16 @@ enum MusicLaunchSupport {
     /// music app. Releases, auto-repeat and volume or brightness keys do not
     /// count, so those never arm the blocker.
     static func isMusicLaunchTrigger(subtype: Int, data1: Int) -> Bool {
-        guard subtype == auxiliaryControlButtonsSubtype else { return false }
-        let raw = UInt32(truncatingIfNeeded: data1)
-        let state = Int((raw >> 8) & 0xFF)
-        guard state == keyDownState, (raw & 0x1) == 0 else { return false }
-        return musicLaunchKeyCodes.contains(keyCode(data1: data1))
+        // Match the state byte and the repeat bit, preserving the other
+        // flag bits that macOS may include with an auxiliary button.
+        let flags = UInt16(truncatingIfNeeded: data1)
+        return subtype == auxiliaryControlButtonsSubtype
+            && (flags & 0xff01) == UInt16(keyDownState << 8)
+            && musicLaunchKeyCodes.contains(keyCode(data1: data1))
     }
 
     static func keyCode(data1: Int) -> UInt16 {
-        UInt16((UInt32(truncatingIfNeeded: data1) >> 16) & 0xFFFF)
+        UInt16(truncatingIfNeeded: data1 >> 16)
     }
 
     /// procNotFound and connectionInvalid: the player was not listening yet,
@@ -57,10 +60,10 @@ enum MusicLaunchSupport {
     static func shouldBlockLaunch(now: TimeInterval,
                                   lastTriggerAt: TimeInterval?,
                                   secondsSinceUserGesture: TimeInterval) -> Bool {
-        guard now.isFinite, now >= 0, let lastTriggerAt,
-              lastTriggerAt.isFinite, lastTriggerAt >= 0,
-              !secondsSinceUserGesture.isNaN, secondsSinceUserGesture >= 0 else { return false }
-        let elapsed = now - lastTriggerAt
-        return (0...launchArmWindow).contains(elapsed) && secondsSinceUserGesture > elapsed
+        guard let press = lastTriggerAt, press.isFinite, press >= 0,
+              now.isFinite, now >= press else { return false }
+        let age = now - press
+        // A strict comparison also rejects a tie, NaN or negative age.
+        return age <= launchArmWindow && age < secondsSinceUserGesture
     }
 }

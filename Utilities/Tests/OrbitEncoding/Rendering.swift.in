@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// YQ modification 2026-12-20 — Exercise the fast path with a fake device and real in-memory bitmaps.
+
+import class Metal.MTLTextureDescriptor
+
+final class RecorderGIFWriter {
+    var writes: [[Int]] = []
+    func appendEncodedFrames(_ batch: [Int]) throws { writes.append(batch) }
+    static func transparent(_ image: CGImage) -> Bool { hasTransparency(image) }
+}
+
+final class Fast {
+    enum Failure: Error { case unavailable, cancelled }
+    struct Compression {
+        var batch: [Int]?
+        func frames() throws -> [Int] {
+            guard let batch else { throw Failure.unavailable }
+            return batch
+        }
+    }
+    struct MTLDevice {
+        static var missing: String?
+        func makeCommandQueue() -> Int? { 1 }
+        func makeLibrary(source: String, options: Int?) throws -> Self { self }
+        func makeFunction(name: String) -> String? { name == Self.missing ? nil : name }
+        func makeComputePipelineState(function: String) throws -> String { function }
+        func makeTexture(descriptor: MTLTextureDescriptor) -> MTLTextureDescriptor? { descriptor }
+    }
+    typealias MTLComputePipelineState = String
+    typealias MTLTexture = MTLTextureDescriptor
+    struct CIContext {
+        enum Option { case cacheIntermediates }
+        init(mtlDevice: MTLDevice, options: [Option: Bool]) {}
+    }
+    final class Resources {
+        static let shared = Resources(), source = ""
+        let device: MTLDevice, queue: Int, context: CIContext, lookup: String, mapping: String
+        static func fixtureDevice() -> MTLDevice? { MTLDevice() }
+        static func available() -> Bool { Resources() != nil }
+        // RESOURCE INIT
+    }
+    let writer: RecorderGIFWriter, resources: Resources, texture: MTLTexture
+    let width: Int, height: Int, sourceByteLimit: Int, framesPerBatch: Int
+    let isCancelled: @Sendable () -> Bool
+    var inFlight: Compression?
+    // WRITER INIT
+
+    static func check(_ suite: TestSuite) throws {
+        MTLDevice.missing = "map_pixels"
+        suite.expect(!Resources.available(), "an incomplete library rejects acceleration")
+        MTLDevice.missing = nil
+        let sink = RecorderGIFWriter()
+        func make(_ w: CGFloat, _ h: CGFloat, limit: Int = 1, cancelled: Bool = false) -> Fast? {
+            Fast(writer: sink, size: CGSize(width: w, height: h), sourceByteLimit: limit) { cancelled }
+        }
+        for invalid: CGFloat in [0, 0.25, 1.5, 8193, .nan, .infinity] {
+            suite.expect(make(invalid, 1) == nil && make(1, invalid) == nil, "reject invalid side \(invalid)")
+        }
+        suite.expect(make(1, 1, limit: 0) == nil && make(1, 1)?.framesPerBatch == 16
+                     && make(8192, 8192)?.framesPerBatch == 1, "bound source and indexed storage independently")
+        let job = make(4000, 3000)!
+        suite.expect(job.framesPerBatch == 10 && job.texture.width == 4000 && job.texture.height == 3000
+                     && job.texture.pixelFormat == .bgra8Unorm && job.texture.storageMode == .private
+                     && job.texture.usage == [.shaderRead, .shaderWrite, .renderTarget]
+                     && job.resources.lookup == "make_lookup" && job.resources.mapping == "map_pixels",
+                     "non-square render target uses the proper pipelines and batch size")
+        let cancelled = make(5, 3, cancelled: true)!
+        try cancelled.drain()
+        cancelled.inFlight = Compression(batch: [3])
+        do { try cancelled.drain(); suite.expect(false, "cancelled batch accepted") } catch Failure.cancelled {}
+        job.inFlight = Compression(batch: nil)
+        do { try job.drain(); suite.expect(false, "broken batch accepted") } catch Failure.unavailable {}
+        suite.expect(job.inFlight == nil && cancelled.inFlight == nil && sink.writes.isEmpty,
+                     "failed and cancelled batches release ownership without writing")
+        job.inFlight = Compression(batch: [2, 1])
+        try job.drain()
+        try job.drain()
+        suite.expect(sink.writes == [[2, 1]], "drain commits the batch exactly once in producer order")
+    }
+}
+
+enum ScreenshotRenderer {
+    static var factors: [CGFloat] = []
+    static func blurredBackdrop(_ image: CGImage, factor: CGFloat) -> CGImage {
+        factors.append(factor)
+        return image
+    }
+}
+enum Plate {
+    static func check(_ suite: TestSuite) {
+        func bitmap(_ width: Int, _ height: Int) -> CGContext {
+            CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 4 * width,
+                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        }
+        let mask = bitmap(7, 3)
+        mask.setBlendMode(.copy)
+        mask.setFillColor(CGColor(gray: 0, alpha: 1))
+        mask.fill(CGRect(x: 0, y: 0, width: 7, height: 3))
+        suite.expect(!RecorderGIFWriter.transparent(mask.makeImage()!), "opaque black has no transparent pixels")
+        for alpha: CGFloat in [254 / 255, 0] {
+            mask.setFillColor(CGColor(gray: 0, alpha: alpha))
+            mask.fill(CGRect(x: 6, y: 0, width: 1, height: 1))
+            suite.expect(RecorderGIFWriter.transparent(mask.makeImage()!), "detect one nonopaque trailing pixel")
+        }
+
+        let canvas = CGSize(width: 64, height: 64)
+        let card = CGRect(x: 16, y: 16, width: 32, height: 32)
+        func red(_ style: ScreenshotSupport.BackdropStyle) -> [UInt8] {
+            let plate = backgroundPlate(style: style, canvas: canvas, card: card, corner: 0)!
+            let result = bitmap(64, 64)
+            result.draw(plate.cgImage!, in: CGRect(origin: .zero, size: canvas))
+            return [0, 32 * 64 + 32].map { result.data!.load(fromByteOffset: 4 * $0, as: UInt8.self) }
+        }
+        suite.expect(red(.init()) == [0, 0] && ScreenshotRenderer.factors.isEmpty, "unadorned plate starts black")
+        suite.expect(red(.init(kind: .solid, colors: [[1, 0, 0]], blur: 0.25)) == [255, 0]
+                     && ScreenshotRenderer.factors == [0.25], "blur the fill once and draw the card over it")
+    }
+}

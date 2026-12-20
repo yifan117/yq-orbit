@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 import Darwin
@@ -31,20 +32,16 @@ enum ReopenRequestSupport {
     private static let systemServiceDirectories = ["/System/", "/usr/libexec/", "/usr/sbin/", "/Library/Apple/"]
 
     static func isPersonOpeningApp(_ sender: Sender?) -> Bool {
-        // Nothing to judge by keeps the way back in.
         guard let sender else { return true }
-        if let identifier = sender.bundleIdentifier?.lowercased(), identifier.hasPrefix("com.apple."),
-           assistantIdentifierFragments.contains(where: { identifier.contains($0) }) {
-            return false
+        // The identifier can reject a reopen even when LaunchServices
+        // describes the sender as an application. Its path alone cannot.
+        let identifier = sender.bundleIdentifier?.lowercased() ?? ""
+        if identifier.hasPrefix("com.apple.") {
+            let suffix = identifier.dropFirst("com.apple.".count)
+            if assistantIdentifierFragments.contains(where: { suffix.contains($0) }) { return false }
         }
-        // A system process that is not an app, such as the App Intents daemon
-        // or Siri's action runner, opens apps for its own reasons. Command-line
-        // tools a person runs, such as `open` and `osascript`, stay accepted.
-        if !sender.isApplication, let path = sender.executablePath,
-           systemServiceDirectories.contains(where: { path.hasPrefix($0) }) {
-            return false
-        }
-        return true
+        guard !sender.isApplication, let executable = sender.executablePath else { return true }
+        return !systemServiceDirectories.contains(where: executable.hasPrefix)
     }
 
     /// Names the sender in the app's log without a full path.
@@ -59,8 +56,16 @@ enum ReopenRequestSupport {
               value > 0 else { return nil }
         let pid = pid_t(value)
         let app = NSRunningApplication(processIdentifier: pid)
-        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        let path = proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : nil
-        return Sender(bundleIdentifier: app?.bundleIdentifier, executablePath: path, isApplication: app != nil)
+        return Sender(bundleIdentifier: app?.bundleIdentifier, executablePath: executable(of: pid),
+                      isApplication: app != nil)
+    }
+
+    private static func executable(of pid: pid_t) -> String? {
+        var bytes = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        return bytes.withUnsafeMutableBufferPointer { storage in
+            guard let start = storage.baseAddress,
+                  proc_pidpath(pid, start, UInt32(storage.count)) > 0 else { return nil }
+            return String(cString: start)
+        }
     }
 }

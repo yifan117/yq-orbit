@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+
+let suite = TestSuite()
+enum DefaultsKey { static let notchLiveEqualizer = "test" }
+
+final class Jobs {
+    static let main = Jobs()
+    var jobs: [() -> Void] = []
+    func async(execute job: @escaping () -> Void) { jobs.append(job) }
+    func asyncAfter(deadline: DispatchTime, execute job: @escaping () -> Void) { async(execute: job) }
+    func asyncAfter(deadline: DispatchTime, execute job: DispatchWorkItem) { jobs.append { job.perform() } }
+    func drain() { while !jobs.isEmpty { jobs.removeFirst()() } }
+}
+
+final class Audio {
+    enum ProcessInfo {
+        static let processInfo = Clock()
+        final class Clock { var systemUptime = 0.0 }
+    }
+    struct Ring {
+        var frame: [Float] = []
+        func hasHeard(gain: Float) -> Bool { gain == 2 && !frame.isEmpty }
+        func latest(into output: inout [Float]) -> Bool {
+            guard frame.count == output.count else { return false }
+            output = frame
+            return true
+        }
+    }
+    struct Analyzer {
+        let bands = [0..<1, 1..<2]
+        func magnitudes(of samples: [Float]) -> [Float] { samples }
+    }
+    var analyzer: Analyzer? = Analyzer()
+    var stopped = false, ring = Ring(), smoother = NotchAudioLevelSupport.Smoother()
+    let startedAt = 0.0, levelCompensation: Float = 2
+    var samples: [Float] = [0, 0], reports: [[Double]] = []
+    func onLevels(_ levels: [Double]) { reports.append(levels) }
+    func onSilence() { stopped = true }
+    func release(reporting callback: () -> Void) { callback() }
+
+    typealias AudioDeviceIOProcID = Int
+    static let teardownQueue = Jobs()
+    static var events: [String] = []
+    static func AudioDeviceDestroyIOProcID(_ id: UInt32, _ proc: Int) { events.append("proc \(id) \(proc)") }
+    static func AudioHardwareDestroyAggregateDevice(_ id: UInt32) { events.append("aggregate \(id)") }
+    static func AudioHardwareDestroyProcessTap(_ id: UInt32) { events.append("tap \(id)") }
+    // Insert AudioLevelService
+
+    func check() {
+        ProcessInfo.processInfo.systemUptime = 8.0.nextDown
+        analyse()
+        suite.expect(!stopped && reports.isEmpty, "warmup never publishes silence")
+        ProcessInfo.processInfo.systemUptime = 8
+        analyse()
+        suite.expect(stopped, "the silent tap stops exactly at the grace deadline")
+        stopped = false
+        ring.frame = [0.5]
+        analyse()
+        suite.expect(!stopped && reports.isEmpty, "an incomplete audible frame waits without giving up")
+        ring.frame = [0.5, 0]
+        analyse()
+        suite.expect(samples == [1, 0] && reports.count == 1 && reports.first?.last == 0,
+                     "the complete frame is scaled once and reported")
+        analyse()
+        suite.expect(samples == [1, 0] && reports.count == 2, "repeated analysis never compounds compensation")
+        stopped = true
+        analyse()
+        suite.expect(reports.count == 2, "no level delivery after stop")
+
+        Self.destroy(aggregateID: 0, ioProc: 1, tapID: 0)
+        Self.destroy(aggregateID: 0, ioProc: 2, tapID: 3)
+        Self.destroy(aggregateID: 4, ioProc: 5, tapID: 6)
+        Self.destroy(aggregateID: 7, ioProc: nil, tapID: 0)
+        suite.expect(Self.events.isEmpty && Self.teardownQueue.jobs.count == 3, "teardown is deferred and skips empty handles")
+        Self.teardownQueue.drain()
+        var expected = ["proc 4 5", "aggregate 4", "aggregate 7"]
+        if #available(macOS 14.4, *) { expected = ["tap 3", "proc 4 5", "aggregate 4", "tap 6", "aggregate 7"] }
+        suite.expect(Self.events == expected, "teardown respects ownership and dependency order")
+    }
+}
+
+typealias NotchMusicIdentity = String
+enum NotchLyricsSupport {
+    typealias ArtistIdentity = String
+    static func artistCacheKey(for track: String) -> String { track }
+}
+
+final class Lyrics {
+    let generation = UUID()
+    var artistCache: [String: (identity: String?, failed: Bool, expires: Date)] = [:]
+    var searches = 0
+    func acceptsResult(for track: String, generation requested: UUID) -> Bool { requested == generation }
+    func searchArtist(_ track: String, identity: String?, failed: Bool, generation: UUID) {
+        suite.expect(artistCache[track]?.failed == failed && artistCache[track]?.identity == identity,
+                     "the matching result is cached before continuing")
+        searches += 1
+    }
+    // Insert LyricsService
+
+    func check() {
+        cacheArtist(nil, for: "stale", failed: true, generation: UUID())
+        suite.expect(artistCache.isEmpty && searches == 0, "stale metadata cannot resume a search")
+        for i in 0..<32 { artistCache[String(i)] = (nil, false, Date().addingTimeInterval(Double(i + 1) * 60)) }
+        artistCache["expired"] = (nil, false, .distantPast)
+        for (artist, failed, ttl) in [(nil, true, 15.0), (nil, false, 600), ("artist", false, 3600)] {
+            let before = Date()
+            cacheArtist(artist, for: "new", failed: failed, generation: generation)
+            let expiry = artistCache["new"]?.expires ?? .distantPast
+            suite.expect(expiry >= before.addingTimeInterval(ttl) && expiry <= Date().addingTimeInterval(ttl),
+                         "metadata lifetime reflects the lookup outcome")
+        }
+        suite.expect(searches == 3 && artistCache.count <= 32 && artistCache["expired"] == nil
+                     && artistCache["0"] == nil && artistCache["31"] != nil, "prune expired entries and evict earliest first")
+    }
+}
+
+final class Media {
+    var selectedTool = MediaTool.imageCompressor, isRunning = false
+    var inputURL: URL?, events: [String] = []
+    var workspace: Media { self }
+    var media: Media { self }
+    func applyInputs(_ urls: [URL], for tool: MediaTool) { inputURL = urls.first; events.append("inputs") }
+    func applyMediaDefaults(for url: URL?, tool: MediaTool) { events.append(url?.lastPathComponent ?? "missing") }
+    func rejectUnsupportedInput() { events.append("reject") }
+    func reset(for workspace: Media) { events.append("reset") }
+    // Insert MediaWorkspaceView
+
+    func check() throws {
+        let image = FileManager.default.temporaryDirectory.appendingPathComponent("sample.png")
+        try Data().write(to: image)
+        setInputs([])
+        isRunning = true
+        setInputs([])
+        isRunning = false
+        setInputs([image], resetsMedia: false)
+        setInputs([image])
+        suite.expect(events == ["reject", "inputs", "sample.png", "inputs", "sample.png", "reset"],
+                     "only idle rejection changes status and reset follows defaults for the new input")
+    }
+}
+
+enum NotchNotificationSupport {
+    static var dismiss = true, enabled = true, movesNativeWindow = true
+    static let nativeCloseGrace = 0.1
+    static func isEnabled() -> Bool { enabled }
+    static func dismissesNative() -> Bool { dismiss }
+}
+struct NotchNativeNotificationAccess { let pid: pid_t }
+enum NotchNotificationSources {
+    struct Source { let name: String }
+    static func source(for labels: [String]) -> Source? { Source(name: "fixture") }
+}
+final class Reader {
+    struct Bundle {
+        init?(path: String) { return nil }
+        func localizedString(forKey: String, value: String, table: String) -> String { value }
+    }
+    let allowed: () -> Bool, allowsNativeClose: () -> Bool, displays: () -> [CGRect]
+    let sourceApplicationName: ([String]) -> String?
+    var incomplete = false
+    var usable: Bool { !incomplete && allowed() }
+    init(access: NotchNativeNotificationAccess, allowed: @escaping () -> Bool,
+         sourceApplicationName: @escaping ([String]) -> String?, allowsNativeClose: @escaping () -> Bool,
+         nativeCloseTitle: String, displays: @escaping () -> [CGRect]) {
+        self.allowed = allowed
+        self.sourceApplicationName = sourceApplicationName
+        self.allowsNativeClose = allowsNativeClose
+        self.displays = displays
+        suite.expect(access.pid == 17 && nativeCloseTitle == "Close", "reader keeps the PID and fallback title")
+    }
+    static var trusted = true
+    static var snapshot: CGError = .success
+    static func CGGetActiveDisplayList(_ capacity: UInt32, _ ids: UnsafeMutablePointer<UInt32>?,
+                                       _ count: inout UInt32) -> CGError {
+        guard let ids else { count = 2; return .success }
+        ids[0] = 9
+        count = 1
+        return snapshot
+    }
+    static func CGDisplayBounds(_ id: UInt32) -> CGRect { CGRect(x: Int(id), y: 0, width: 1, height: 2) }
+    // Insert NotificationReader
+    // Insert NotificationReaderCore
+
+    func check() {
+        suite.expect(sourceApplicationName([]) == nil && sourceApplicationName(["a"]) == "fixture",
+                     "empty labels skip source resolution")
+        suite.expect(displays().map(\.minX) == [9], "a shrinking display list uses only returned IDs")
+        Self.snapshot = .failure
+        suite.expect(displays().isEmpty, "a failed display snapshot grants no visibility information")
+        Self.trusted = false
+        suite.expect(!allowed(), "lost trust blocks the reader")
+        Self.trusted = true
+        let missing: Int?? = fetch { nil as Int? }
+        suite.expect(missing != nil && missing! == nil, "a valid absent attribute survives the fetch")
+        let late = fetch { NotchNotificationSupport.enabled = false; return 1 }
+        suite.expect(late == nil && !incomplete, "revocation discards a late value")
+        NotchNotificationSupport.enabled = true
+        let failed: Int? = fetch { throw CocoaError(.fileReadUnknown) }
+        suite.expect(failed == nil && incomplete && fetch({ 2 }) == nil, "a throwing read blocks all subsequent reads")
+    }
+}
+func AXIsProcessTrusted() -> Bool { Reader.trusted }
+
+final class Notifications {
+    typealias DispatchQueue = Jobs
+    typealias AXUIElement = Int
+    struct Item { let id = UUID() }
+    final class Adapter {
+        var hidesWindows = false, prehideRetryDelay: Double? = 0.25
+        var closed: [UUID] = []
+        func prehide(_ window: Int) { hidesWindows = true }
+        func closeNative(_ id: UUID) -> Bool { closed.append(id); return true }
+    }
+    let queue = Jobs(), items = [Item()]
+    var reader: Adapter? = Adapter(), generation = UUID(), pendingScan: DispatchWorkItem?
+    var monitoring = true, hidesNative = false, reading = false, rescan = false
+    var scans = 0, restores: [Double?] = []
+    func scheduleNativeRestore(after retry: Double?) { restores.append(retry) }
+    func scan() { scans += 1 }
+    // Insert NotificationService
+
+    func check() {
+        scheduleScan()
+        scheduleScan()
+        suite.expect(Jobs.main.jobs.count == 1, "coalesce pending scans")
+        reading = true
+        Jobs.main.drain()
+        suite.expect(rescan && scans == 0 && pendingScan == nil, "an intervening read defers the pending scan")
+        rescan = false
+        scheduleScan()
+        suite.expect(rescan && pendingScan == nil, "a running read takes responsibility for rescan")
+        reading = false
+        scheduleScan()
+        Jobs.main.drain()
+        suite.expect(scans == 1, "a later idle scan still runs")
+        prehide(1)
+        suite.expect(hidesNative && reader?.hidesWindows == false, "shutdown sees the queued move")
+        queue.drain()
+        generation = UUID()
+        Jobs.main.drain()
+        suite.expect(restores.isEmpty, "a previous session cannot schedule restoration")
+        prehide(2)
+        queue.drain()
+        Jobs.main.drain()
+        suite.expect(restores == [0.25], "restore uses the reader's remaining grace")
+
+        let id = items[0].id
+        closeNative(UUID())
+        suite.expect(Jobs.main.jobs.isEmpty, "a missing item cannot schedule a close")
+        closeNative(id)
+        generation = UUID()
+        Jobs.main.drain()
+        closeNative(id)
+        NotchNotificationSupport.dismiss = false
+        Jobs.main.drain()
+        suite.expect(queue.jobs.isEmpty, "session and consent are rechecked after grace")
+        NotchNotificationSupport.dismiss = true
+        closeNative(id)
+        Jobs.main.drain()
+        suite.expect(reader?.closed.isEmpty == true, "closing waits for the serial reader queue")
+        queue.drain()
+        suite.expect(reader?.closed == [id], "only the eligible item closes once")
+    }
+}
+
+OrbitTracksRegressionTests.run(suite)
+NotchBrowserArtworkLifecycleTests.run(suite)
+Audio().check()
+Lyrics().check()
+try Media().check()
+let cancellation = DispatchWorkItem {}
+let reader = Reader(pid: 17, cancellation: cancellation)
+reader.check()
+cancellation.cancel()
+suite.expect(!reader.allowed(), "cancellation is checked on every read")
+let notifications = Notifications()
+notifications.check()
+for failure in suite.failures { print(failure) }
+print("OrbitTracks: \(suite.checks) checks, \(suite.failures.count) failures")
+exit(suite.failures.isEmpty ? 0 : 1)

@@ -1,7 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
+
+/// Resolve each display name once. The shared picker uses identity for
+/// equal names, while the other lists retain their source order for ties.
+@MainActor
+enum SettingsAppOrder {
+    static func byName<S: Sequence>(_ ids: S, breakTies: Bool = false) -> [String] where S.Element == String {
+        let entries = ids.map { (id: $0, title: InstalledApps.name(for: $0)) }
+        return entries.sorted { left, right in
+            switch left.title.localizedCaseInsensitiveCompare(right.title) {
+            case .orderedAscending: return true
+            case .orderedSame: return breakTies && left.id < right.id
+            case .orderedDescending: return false
+            }
+        }.map { $0.id }
+    }
+}
 
 /// The "apps this feature treats differently" block four Settings pages carry:
 /// a disclosure row with a count, one line per app with its icon and a minus
@@ -128,40 +145,27 @@ struct AppBundleList<Accessory: View>: View {
     }
 
     private var sortedBundleIDs: [String] {
-        bundleIDs.sorted {
-            let byName = InstalledApps.name(for: $0)
-                .localizedCaseInsensitiveCompare(InstalledApps.name(for: $1))
-            // Equal display names — three runtimes all named "java" — fall
-            // back to the identity so the rows hold one order between renders.
-            return byName == .orderedSame ? $0 < $1 : byName == .orderedAscending
-        }
+        SettingsAppOrder.byName(bundleIDs, breakTies: true)
     }
 
     private var appPickerSheet: some View {
         let listed = Set(bundleIDs)
+        func dismissPicker() { showingAppPicker = false }
+
+        // A running app may already have an identity. Resolve files only as
+        // a fallback and enforce the same policy on both selection paths.
+        func select(_ url: URL, explicitIdentity: String? = nil) {
+            dismissPicker()
+            guard let identity = explicitIdentity ?? MouseAppExceptionSupport.pickedIdentity(for: url),
+                  acceptsExecutables || !MouseAppExceptionSupport.isExecutablePathIdentity(identity) else { return }
+            onAdd(identity)
+        }
+
         return AppPickerView(canBrowseApplications: reachesEveryApp,
-                             acceptsExecutables: acceptsExecutables) {
-            showingAppPicker = false
-        } onSelect: { url in
-            // Closed first: a file with nothing to be named by is nothing to
-            // add, but the sheet still did its job and has to go away.
-            showingAppPicker = false
-            // What the picked file will be reported as once it runs (#1009),
-            // which is a bundle identifier or a path depending on the file,
-            // never on which of the two the sheet was pointed at. A list that
-            // takes only apps drops a path rather than storing an entry its
-            // own matcher would ignore.
-            guard let identity = MouseAppExceptionSupport.pickedIdentity(for: url),
-                  acceptsExecutables
-                      || !MouseAppExceptionSupport.isExecutablePathIdentity(identity) else { return }
-            onAdd(identity)
-        } onSelectApp: { app in
-            showingAppPicker = false
-            guard let identity = app.explicitIdentity ?? MouseAppExceptionSupport.pickedIdentity(for: app.url),
-                  acceptsExecutables
-                      || !MouseAppExceptionSupport.isExecutablePathIdentity(identity) else { return }
-            onAdd(identity)
-        } loadApps: {
+                             acceptsExecutables: acceptsExecutables,
+                             onCancel: dismissPicker,
+                             onSelect: { select($0) },
+                             onSelectApp: { select($0.url, explicitIdentity: $0.explicitIdentity) }) {
             InstalledApps.installedBundleApplications(excluding: listed,
                                                        includeRunningApplications: reachesEveryApp,
                                                        acceptsExecutables: acceptsExecutables)

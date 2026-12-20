@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Separate log validation from bounded streaming and batch turn expiry.
+// YQ modification 2026-12-20 — Reconcile streamed readings and isolate log and turn transitions.
+// YQ Software Solutions modification 2026-12-20 — Merge unresolved response coverage with anonymous transcript activity.
 
 import CoreServices
 import Darwin
@@ -53,21 +56,25 @@ final class AgentUsageStore {
 
     /// Any copy with counters resolves the missing usage for that response ID.
     func transcriptActivity(for state: AgentLogState) -> CursorTranscriptActivity {
-        var activity = CursorTranscriptActivity(project: state.project, minutes: state.cursorUnmeteredMinutes,
-                                               modelMinutes: state.cursorUnmeteredModelMinutes,
-                                               undatedThrough: state.cursorUndatedResponseThrough)
+        var minutes = state.cursorUnmeteredMinutes
+        var latest = state.cursorUnmeteredModelMinutes
+        var bound = state.cursorUndatedResponseThrough
         for (id, response) in state.cursorUnmeteredResponses {
-            guard index[CursorReader.usageKey(session: state.session, id: id)] == nil else { continue }
-            if let minute = response.minute {
-                activity.minutes.insert(minute)
-                if !response.model.isEmpty {
-                    activity.modelMinutes[response.model] = max(activity.modelMinutes[response.model] ?? minute, minute)
-                }
-            } else if let through = response.undatedThrough {
-                activity.undatedThrough = max(activity.undatedThrough ?? .distantPast, through)
+            let key = CursorReader.usageKey(session: state.session, id: id)
+            guard index[key] == nil else { continue }
+            switch (response.minute, response.undatedThrough) {
+            case (let minute?, _):
+                minutes.insert(minute)
+                let model = response.model
+                if !model.isEmpty { latest[model] = max(minute, latest[model] ?? minute) }
+            case (nil, let through?):
+                bound = max(bound ?? .distantPast, through)
+            case (nil, nil):
+                continue
             }
         }
-        return activity
+        return CursorTranscriptActivity(project: state.project, minutes: minutes,
+                                        modelMinutes: latest, undatedThrough: bound)
     }
 
     func cursorUsageRevision(for session: String) -> UInt64 { cursorUsageRevisions[session]?.revision ?? 0 }
@@ -100,234 +107,202 @@ final class AgentUsageStore {
     func apply(_ entries: [AgentLogEntry], file: String, provider: AgentProvider,
                tracksTurns: Bool, parent: String? = nil, modified: Date, now: Date = Date()) -> [AgentUsageEvent] {
         var events: [AgentUsageEvent] = []
+        let owner = tracksTurns ? file : parent
         for entry in entries {
             switch entry {
-            case .usage(let key, let record, let billable):
-                // Copilot's session totals and Cursor's occasional metered replies
-                // do not describe a complete live turn.
-                let historyOnly = provider == .copilot || (provider == .cursor && key.hasPrefix("cursor-transcript:"))
-                let turn = historyOnly ? nil : tracksTurns ? file : parent
-                add(record, billable: billable, key: key, source: file, turn: turn, subagent: !tracksTurns)
-            case .usageModel(let key, let model):
-                guard let position = index[key] else { continue }
-                if provider == .cursor {
-                    // Keep model attribution with the copy that supplied the counts, including on replay.
-                    guard sources[position].contains(file) else { continue }
-                    var reading = cursorCopies[position]?[file] ?? records[position]
-                    guard reading.model.isEmpty else { continue }
-                    reading.model = model
-                    updateCursorResponse(reading, at: position, from: file)
-                    continue
+            case let .usage(key, record, bill):
+                let historical = provider == .copilot || (provider == .cursor && key.hasPrefix("cursor-transcript:"))
+                let change = ingest(record, bill: bill, key: key, source: file)
+                if !historical, let owner, let change {
+                    credit(change, for: record, to: owner, useContext: tracksTurns)
                 }
-                guard records[position].model.isEmpty else { continue }
-                records[position].model = model
-                // Incremental token updates keep the same model; attribution
-                // changes instead rebuild model buckets from the records.
-                summary.invalidate()
-            case .limits(let reading):
+            case let .usageModel(key, model):
+                attribute(model, to: key, file: file, provider: provider)
+            case let .limits(reading):
                 updateLimits(reading)
-            case .plan(let plan, let date):
-                // An archived session read again from its start holds an
-                // older plan than the one in use.
-                guard codexPlanObserved <= date else { continue }
-                codexPlan = plan
-                codexPlanObserved = date
-            case .turnBegan(let date):
-                guard tracksTurns else { continue }
-                settled[file] = nil
-                // A log rewritten in place is read again from its start; the
-                // turn it already holds keeps what its responses added, which
-                // the second reading skips as repeats.
-                if let turn = turns[file] ?? waiting[file], abs(turn.started.timeIntervalSince(date)) < 1 { continue }
-                waiting[file] = nil
-                turns[file] = AgentLiveSession(id: file, provider: provider, started: date,
-                                               lastActivity: max(date, turns[file]?.lastActivity ?? date),
-                                               model: "", project: "", tokens: AgentTokens(), cost: 0)
-            case .turnContext(let model, let project):
-                guard tracksTurns else { continue }
-                if var turn = turns[file] {
-                    if !model.isEmpty { turn.model = model }
-                    if !project.isEmpty { turn.project = project }
-                    turns[file] = turn
-                } else if var turn = waiting[file] {
-                    if !model.isEmpty { turn.model = model }
-                    if !project.isEmpty { turn.project = project }
-                    waiting[file] = turn
+            case let .plan(name, observed):
+                if observed >= codexPlanObserved {
+                    (codexPlan, codexPlanObserved) = (name, observed)
                 }
-            case .turnActive(let date):
-                guard tracksTurns else { continue }
-                settled[file] = nil
-                let moment = date ?? modified
-                if var turn = turns[file] ?? waiting.removeValue(forKey: file) {
-                    turn.lastActivity = max(turn.lastActivity, moment)
-                    turns[file] = turn
-                } else {
-                    turns[file] = AgentLiveSession(id: file, provider: provider, started: moment, lastActivity: moment,
-                                                   model: "", project: "", tokens: AgentTokens(), cost: 0)
-                }
-            case .turnSettled(let date):
-                guard tracksTurns, var turn = turns[file] ?? waiting.removeValue(forKey: file) else { continue }
-                turn.lastActivity = max(turn.lastActivity, date)
-                turns[file] = turn
-                settled[file] = date
-            case .turnEnded(let date, let completed, let duration):
-                guard tracksTurns else { continue }
-                settled[file] = nil
-                // A turn that went quiet on the way ends as the whole turn.
-                let quiet = waiting.removeValue(forKey: file)
-                guard let turn = turns.removeValue(forKey: file) ?? quiet, completed, reportsTransitions else { continue }
-                let end = date ?? modified
-                guard now.timeIntervalSince(end) <= Self.lateEnd else { continue }
-                events.append(.finished(provider: provider,
-                                        duration: max(0, duration ?? end.timeIntervalSince(turn.started)),
-                                        cost: turn.cost, tokens: turn.tokens.total, project: turn.project))
             case .reset:
-                let baseFile = file.components(separatedBy: "#").first ?? file
-                forget(file: baseFile)
+                forget(file: String(file.prefix { $0 != "#" }))
+            default:
+                if tracksTurns, let notice = transition(entry, file: file, provider: provider, modified: modified, now: now) {
+                    events.append(notice)
+                }
             }
         }
         return events
     }
 
-    /// A log removed while its turn ran, like a deleted chat, ends that turn
-    /// without a notice: nothing finished. True when one was showing.
-    @discardableResult
-    func forget(file: String) -> Bool {
-        waiting[file] = nil
-        settled = settled.filter { $0.key != file && !$0.key.hasPrefix(file + "#") }
-        var removed = turns.removeValue(forKey: file) != nil
-        for key in turns.keys where key.hasPrefix(file + "#") {
-            turns.removeValue(forKey: key)
-            removed = true
+    private func attribute(_ model: String, to key: String, file: String, provider: AgentProvider) {
+        guard let position = index[key] else { return }
+        if provider != .cursor {
+            if records[position].model.isEmpty {
+                records[position].model = model
+                summary.invalidate()
+            }
+            return
         }
-        for key in waiting.keys where key.hasPrefix(file + "#") {
-            waiting.removeValue(forKey: key)
-        }
-        return removed
+        guard sources[position].contains(file) else { return }
+        var copy = cursorCopies[position]?[file] ?? records[position]
+        guard copy.model.isEmpty else { return }
+        copy.model = model
+        updateCursorResponse(copy, at: position, from: file)
     }
 
-    /// `source` is the log the response was read from; `file` names the log
-    /// whose turn it counts toward. A subagent's responses leave that turn's
-    /// model and project alone.
-    private func add(_ record: AgentUsageRecord, billable: AgentBillable, key: String, source: String,
-                     turn file: String?, subagent: Bool) {
-        var delta = record.tokens
-        var extra = record.cost ?? 0
-        if let position = index[key] {
-            if key.hasPrefix("cursor-transcript:"), record.provider == .cursor {
-                updateCursorResponse(record, at: position, from: source)
-                return
-            }
-            if !sources[position].contains(source) { sources[position].append(source) }
-            let old = records[position]
-            let previous = billables[position]
-            let merged = old.tokens.merged(with: record.tokens)
-            let tier = mergedServiceTier(previous, billable, provider: record.provider)
-            let assumesStandardTier = previous.assumesStandardTier && billable.assumesStandardTier
-            let hasEventTimestamp = previous.hasEventTimestamp || billable.hasEventTimestamp
-            var date = old.date
-            if record.provider == .codex && billable.hasEventTimestamp {
-                if !previous.hasEventTimestamp {
-                    date = record.date
-                } else if record.date < date, tier == .ultrafast || AgentPricing.price(for: old.model)?.ultrafast != nil {
-                    // Copies of a response can arrive out of order across a rate change.
-                    date = record.date
-                }
-            }
-            let pricingChanged = record.provider == .codex && (tier != previous.serviceTier || date != old.date
-                || assumesStandardTier != previous.assumesStandardTier || hasEventTimestamp != previous.hasEventTimestamp)
-            if merged == old.tokens && !pricingChanged {
-                if record.provider == .opencode {
-                    let newCost: Double?
-                    let isReported: Bool
-                    if record.reportedCost {
-                        newCost = record.cost
-                        isReported = true
-                    } else if old.reportedCost {
-                        newCost = old.cost
-                        isReported = true
-                    } else {
-                        newCost = record.cost ?? old.cost
-                        isReported = false
-                    }
-                    if newCost != old.cost || isReported != old.reportedCost {
-                        summary.recordChanged(at: position, previous: old)
-                        let extra = (newCost ?? 0) - (old.cost ?? 0)
-                        records[position].cost = newCost
-                        records[position].reportedCost = isReported
-                        if let file, var turn = turns[file] ?? waiting[file],
-                           record.date >= turn.started.addingTimeInterval(-1) {
-                            waiting[file] = nil
-                            turn.cost += extra
-                            turns[file] = turn
-                        }
-                    }
-                }
-                return
-            }
-            if date == old.date { summary.recordChanged(at: position, previous: old) } else { summary.invalidate() }
-            var combined = previous
-            combined.tokens = merged
-            combined.longCacheWrite = max(combined.longCacheWrite, billable.longCacheWrite)
-            combined.webSearches = max(combined.webSearches, billable.webSearches)
-            combined.serviceTier = tier
-            combined.assumesStandardTier = assumesStandardTier
-            combined.hasEventTimestamp = hasEventTimestamp
-            combined.domestic = combined.domestic || billable.domestic
-            combined.isAggregate = combined.isAggregate || billable.isAggregate
-            let priced = AgentPricing.cost(combined, model: old.model, at: hasEventTimestamp ? date : nil)
-            let newCost: Double?
-            let isReported: Bool
-            if record.provider == .opencode {
-                if record.reportedCost {
-                    newCost = record.cost
-                    isReported = true
-                } else if old.reportedCost {
-                    newCost = old.cost
-                    isReported = true
-                } else {
-                    newCost = priced.cost ?? record.cost ?? old.cost
-                    isReported = false
-                }
-            } else {
-                newCost = priced.cost
-                isReported = false
-            }
-            delta = AgentTokens(input: merged.input - old.tokens.input,
-                                cacheWrite: merged.cacheWrite - old.tokens.cacheWrite,
-                                cacheRead: merged.cacheRead - old.tokens.cacheRead,
-                                output: merged.output - old.tokens.output,
-                                reasoning: merged.reasoning - old.tokens.reasoning)
-            extra = (newCost ?? 0) - (old.cost ?? 0)
-            billables[position] = combined
-            records[position].date = date
-            records[position].tokens = merged
-            records[position].cost = newCost
-            records[position].savings = priced.savings
-            records[position].reportedCost = isReported
-        } else {
-            summary.recordChanged(at: records.count, previous: nil)
-            index[key] = records.count
+    private func transition(_ entry: AgentLogEntry, file: String, provider: AgentProvider,
+                            modified: Date, now: Date) -> AgentUsageEvent? {
+        let current = turns[file] ?? waiting[file]
+        func start(_ date: Date) -> AgentLiveSession {
+            AgentLiveSession(id: file, provider: provider, started: date, lastActivity: date,
+                             model: "", project: "", tokens: AgentTokens(), cost: 0)
+        }
+        switch entry {
+        case let .turnContext(model, project):
+            if turns[file] != nil { turns[file]?.identify(model, project) }
+            else { waiting[file]?.identify(model, project) }
+        case let .turnBegan(date):
+            settled[file] = nil
+            // Replaying the original start must not clear streamed totals.
+            if let current, abs(date.timeIntervalSince(current.started)) < 1 { break }
+            var next = start(date)
+            if let active = turns[file] { next.lastActivity = max(date, active.lastActivity) }
+            waiting[file] = nil
+            turns[file] = next
+        case let .turnActive(date):
+            let time = date ?? modified
+            resume(current ?? start(time), file: file, time: time, settledAt: nil)
+        case let .turnSettled(date):
+            if let current { resume(current, file: file, time: date, settledAt: date) }
+        case let .turnEnded(date, completed, duration):
+            waiting[file] = nil
+            turns[file] = nil
+            settled[file] = nil
+            let end = date ?? modified
+            guard let current, completed, reportsTransitions, now.timeIntervalSince(end) <= Self.lateEnd else { break }
+            let elapsed = duration ?? end.timeIntervalSince(current.started)
+            return .finished(provider: provider, duration: max(0, elapsed), cost: current.cost,
+                             tokens: current.tokens.total, project: current.project)
+        default: break
+        }
+        return nil
+    }
+
+    private func resume(_ session: AgentLiveSession, file: String, time: Date, settledAt: Date?) {
+        var active = session
+        active.lastActivity = max(active.lastActivity, time)
+        waiting[file] = nil
+        settled[file] = settledAt
+        turns[file] = active
+    }
+
+    /// A single database can own several turns, keyed by file#session.
+    @discardableResult
+    func forget(file: String) -> Bool {
+        removeTurns(for: [file])
+    }
+
+    /// A provider can correct the price without reporting fresh activity.
+    private enum Credit {
+        case response(AgentTokens, Double)
+        case adjustment(Double)
+    }
+
+    private func credit(_ credit: Credit, for record: AgentUsageRecord, to file: String, useContext: Bool) {
+        if case .response = credit {
+            replies[file] = max(record.date, replies[file] ?? record.date)
+        }
+        guard var active = turns[file] ?? waiting[file],
+              record.date >= active.started.addingTimeInterval(-1) else { return }
+        switch credit {
+        case let .adjustment(amount):
+            active.cost += amount
+        case let .response(tokens, amount):
+            active.tokens += tokens
+            active.cost += amount
+            active.lastActivity = max(record.date, active.lastActivity)
+            if useContext { active.identify(record.model, record.project) }
+        }
+        waiting[file] = nil
+        turns[file] = active
+    }
+
+    /// Keep the first reading's attribution. Only additions to an existing
+    /// response can be credited to a turn, even when another file supplied them.
+    private func ingest(_ record: AgentUsageRecord, bill: AgentBillable, key: String, source: String) -> Credit? {
+        guard let slot = index[key] else {
+            let slot = records.count
+            summary.recordChanged(at: slot, previous: nil)
+            index[key] = slot
             records.append(record)
-            billables.append(billable)
+            billables.append(bill)
             sources.append([source])
             if record.provider == .cursor { cursorKeyCountChanged(for: record.session, by: 1) }
+            return .response(record.tokens, record.cost ?? 0)
         }
-        guard let file else { return }
-        // Noted before the turn check, which skips a reply dated before its
-        // turn started: the model answered all the same.
-        replies[file] = max(replies[file] ?? record.date, record.date)
-        guard var turn = turns[file] ?? waiting[file],
-              record.date >= turn.started.addingTimeInterval(-1) else { return }
-        waiting[file] = nil
-        turn.tokens += delta
-        turn.cost += extra
-        turn.lastActivity = max(turn.lastActivity, record.date)
-        if !subagent {
-            if !record.model.isEmpty { turn.model = record.model }
-            if !record.project.isEmpty { turn.project = record.project }
+        if record.provider == .cursor && key.hasPrefix("cursor-transcript:") {
+            updateCursorResponse(record, at: slot, from: source)
+            return nil
         }
-        turns[file] = turn
+        if !sources[slot].contains(source) { sources[slot].append(source) }
+
+        let old = records[slot]
+        let previous = billables[slot]
+        var next = old
+        var terms = previous
+        next.tokens = old.tokens.merged(with: record.tokens)
+        terms.serviceTier = mergedServiceTier(previous, bill, provider: record.provider)
+        terms.assumesStandardTier = previous.assumesStandardTier && bill.assumesStandardTier
+        terms.hasEventTimestamp = previous.hasEventTimestamp || bill.hasEventTimestamp
+
+        // File modification times are provisional. Copies of a scheduled
+        // model can straddle a rate change, so use the earliest real time.
+        let codex = record.provider == .codex
+        if codex && bill.hasEventTimestamp {
+            if !previous.hasEventTimestamp || (record.date < old.date &&
+                (terms.serviceTier == .ultrafast || AgentPricing.price(for: old.model)?.ultrafast != nil)) {
+                next.date = record.date
+            }
+        }
+        let revised = codex && (terms != previous || old.date != next.date)
+        let repricing = revised || old.tokens != next.tokens
+        if repricing {
+            terms.tokens = next.tokens
+            terms.longCacheWrite = max(bill.longCacheWrite, previous.longCacheWrite)
+            terms.webSearches = max(bill.webSearches, previous.webSearches)
+            terms.domestic = bill.domestic || previous.domestic
+            terms.isAggregate = bill.isAggregate || previous.isAggregate
+            let quote = AgentPricing.cost(terms, model: old.model, at: terms.hasEventTimestamp ? next.date : nil)
+            next.cost = quote.cost
+            next.savings = quote.savings
+            next.reportedCost = false
+        }
+        if record.provider == .opencode {
+            let reported = record.reportedCost ? record : (old.reportedCost ? old : nil)
+            if let reported {
+                next.cost = reported.cost
+                next.reportedCost = true
+            } else {
+                let estimate = repricing ? next.cost : nil
+                next.cost = estimate ?? record.cost ?? old.cost
+            }
+        }
+        guard repricing || old.cost != next.cost || old.reportedCost != next.reportedCost else { return nil }
+        replace(slot, with: next, bill: repricing ? terms : previous)
+        let amount = (next.cost ?? 0) - (old.cost ?? 0)
+        return repricing ? .response(next.tokens - old.tokens, amount) : .adjustment(amount)
+    }
+
+    private func replace(_ position: Int, with record: AgentUsageRecord, bill: AgentBillable) {
+        let old = records[position]
+        if old.date != record.date || old.project != record.project || old.model != record.model {
+            summary.invalidate()
+        } else {
+            summary.recordChanged(at: position, previous: old)
+        }
+        records[position] = record
+        billables[position] = bill
     }
 
     /// A copied Codex response may be missing the settings that selected its tier.
@@ -339,55 +314,55 @@ final class AgentUsageStore {
     }
 
     private func updateCursorResponse(_ incoming: AgentUsageRecord, at position: Int, from file: String) {
-        let singleSource = sources[position].count == 1 && sources[position][0] == file
-        let previous = singleSource ? records[position] : cursorCopies[position]?[file]
-        let reading: AgentUsageRecord
-        if let previous {
-            let tokens = previous.tokens.merged(with: incoming.tokens)
-            let model = previous.model.isEmpty ? incoming.model : previous.model
-            guard tokens != previous.tokens || model != previous.model else { return }
-            reading = AgentUsageRecord(provider: .cursor, date: previous.date, model: model, project: previous.project,
-                                       session: previous.session, tokens: tokens, cost: nil, savings: 0)
-        } else {
-            reading = incoming
+        guard let original = sources[position].first else { return }
+        let only = sources[position].count == 1 && original == file
+        let prior = only ? records[position] : cursorCopies[position]?[file]
+        var next = incoming
+        if let prior {
+            next = AgentUsageRecord(provider: .cursor, date: prior.date,
+                                    model: prior.model.isEmpty ? incoming.model : prior.model,
+                                    project: prior.project, session: prior.session,
+                                    tokens: prior.tokens.merged(with: incoming.tokens), cost: nil, savings: 0)
+            if next.tokens == prior.tokens && next.model == prior.model { return }
         }
-        if singleSource {
-            selectCursorReading(reading, at: position)
-        } else {
-            if cursorCopies[position] == nil {
-                cursorCopies[position] = [sources[position][0]: records[position]]
-            }
-            cursorCopies[position]?[file] = reading
-            if !sources[position].contains(file) { sources[position].append(file) }
-            selectCursorCopy(at: position)
+        if only {
+            selectCursorReading(next, at: position)
+            return
         }
+
+        // Start retaining individual readings only when another file appears.
+        cursorCopies[position, default: [original: records[position]]][file] = next
+        if !sources[position].contains(file) { sources[position].append(file) }
+        selectCursorCopy(at: position)
     }
 
-    /// Copies can contain different streamed prefixes. Choose one whole reading
-    /// so a copied transcript cannot synthesize new totals or move between projects
-    /// according to scan order.
+    /// A transcript is indivisible. Select the greatest total and resolve
+    /// ties by path, independent of log enumeration and dictionary order.
     @discardableResult
     private func selectCursorCopy(at position: Int) -> Bool {
-        guard let winner = cursorCopies[position]?.min(by: { lhs, rhs in
-            if lhs.value.tokens.total != rhs.value.tokens.total { return lhs.value.tokens.total > rhs.value.tokens.total }
-            return lhs.key < rhs.key
-        }) else { return false }
-        return selectCursorReading(winner.value, at: position)
+        guard let copies = cursorCopies[position] else { return false }
+        var best: String?
+        var largest = Int.min
+        for (file, copy) in copies {
+            let count = copy.tokens.total
+            if count > largest || (count == largest && (best.map { file < $0 } ?? true)) {
+                best = file
+                largest = count
+            }
+        }
+        guard let best, let selected = copies[best] else { return false }
+        return selectCursorReading(selected, at: position)
     }
 
     @discardableResult
     private func selectCursorReading(_ reading: AgentUsageRecord, at position: Int) -> Bool {
-        let old = records[position]
-        let newBucket = old.date != reading.date || old.project != reading.project || old.model != reading.model
-        guard newBucket || old.tokens != reading.tokens else { return false }
-        if newBucket { summary.invalidate() } else { summary.recordChanged(at: position, previous: old) }
-        let billable = AgentBillable(tokens: reading.tokens)
-        let priced = AgentPricing.cost(billable, model: reading.model, at: reading.date)
-        var selected = reading
-        selected.cost = priced.cost
-        selected.savings = priced.savings
-        records[position] = selected
-        billables[position] = billable
+        let current = records[position]
+        guard current.tokens != reading.tokens || current.date != reading.date
+                || current.project != reading.project || current.model != reading.model else { return false }
+        let terms = AgentBillable(tokens: reading.tokens)
+        var result = reading
+        (result.cost, result.savings) = AgentPricing.cost(terms, model: reading.model, at: reading.date)
+        replace(position, with: result, bill: terms)
         return true
     }
 
@@ -429,12 +404,14 @@ final class AgentUsageStore {
     /// It waits aside for a while, since work can resume after an approval
     /// or a long command.
     func closeIdleTurns(now: Date, after idle: TimeInterval) {
-        for (file, turn) in turns where now.timeIntervalSince(turn.lastActivity) >= idle {
-            turns[file] = nil
-            waiting[file] = turn
+        let idleFiles = turns.compactMap { file, session in
+            now.timeIntervalSince(session.lastActivity) >= idle ? file : nil
         }
-        waiting = waiting.filter { now.timeIntervalSince($0.value.lastActivity) < Self.resumeWindow(for: $0.value.provider) }
-        replies = replies.filter { turns[$0.key] != nil || waiting[$0.key] != nil }
+        for file in idleFiles { waiting[file] = turns.removeValue(forKey: file) }
+        waiting = waiting.filter { _, session in
+            now.timeIntervalSince(session.lastActivity) < Self.resumeWindow(for: session.provider)
+        }
+        replies = replies.filter { file, _ in turns[file] != nil || waiting[file] != nil }
     }
 
     /// A turn whose last step ended expecting more, with nothing after it
@@ -443,13 +420,16 @@ final class AgentUsageStore {
     /// True when one was showing.
     @discardableResult
     func closeSettledTurns(now: Date) -> Bool {
-        var removed = false
-        for (file, date) in settled where now.timeIntervalSince(date) >= AgentLogParser.openCodeSettle {
-            settled[file] = nil
-            waiting[file] = nil
-            if turns.removeValue(forKey: file) != nil { removed = true }
+        let expired = settled.compactMap { key, stamp in
+            now.timeIntervalSince(stamp) >= AgentLogParser.openCodeSettle ? key : nil
         }
-        return removed
+        let count = turns.count
+        for key in expired {
+            turns.removeValue(forKey: key)
+            waiting.removeValue(forKey: key)
+            settled.removeValue(forKey: key)
+        }
+        return turns.count != count
     }
 
     /// A Claude session quit or killed in the middle of a turn, as when its
@@ -462,18 +442,21 @@ final class AgentUsageStore {
     @discardableResult
     func closeEndedTurns(_ processes: AgentSessionRegistry, atLaunch: Bool = false) -> Bool {
         registered.formIntersection(turns.keys)
-        var closed = false
+        let inferAtLaunch = atLaunch && processes.listed
+        var expired = Set<String>()
         for (file, turn) in turns where turn.provider == .claude {
-            let session = ((file as NSString).lastPathComponent as NSString).deletingPathExtension
+            let name = (file as NSString).lastPathComponent
+            let session = (name as NSString).deletingPathExtension
             if processes.running.contains(session) {
                 registered.insert(file)
-            } else if processes.ended.contains(session)
-                        || (processes.complete && (registered.contains(file) || (atLaunch && processes.listed))) {
-                registered.remove(file)
-                closed = forget(file: file) || closed
+                continue
             }
+            let missing = processes.complete && (inferAtLaunch || registered.contains(file))
+            if missing || processes.ended.contains(session) { expired.insert(file) }
         }
-        return closed
+        guard !expired.isEmpty else { return false }
+        registered.subtract(expired)
+        return removeTurns(for: expired)
     }
 
     /// Claude Code retries for minutes without a word while the Mac is
@@ -495,11 +478,11 @@ final class AgentUsageStore {
             entry.value.provider == .claude && !commands.contains(entry.key)
                 && (replies[entry.key] ?? .distantPast) < offline
         }
-        let closed = turns.contains(where: ends)
+        let visible = turns.count
         turns = turns.filter { !ends($0) }
         waiting = waiting.filter { !ends($0) }
         settled = settled.filter { turns[$0.key] != nil || waiting[$0.key] != nil }
-        return closed
+        return turns.count != visible
     }
 
     var showsClaudeTurn: Bool { turns.values.contains { $0.provider == .claude } }
@@ -524,32 +507,43 @@ final class AgentUsageStore {
     }
 
     var saved: Saved {
-        var keys = [String](repeating: "", count: records.count)
-        for (key, position) in index { keys[position] = key }
-        let kept = records.indices.filter { records[$0].provider != .opencode }.map {
-            Saved.Record(key: keys[$0], record: records[$0], billable: billables[$0], sources: sources[$0])
+        func persistent(_ sessions: [String: AgentLiveSession]) -> [AgentLiveSession] {
+            sessions.values.filter { $0.provider != .opencode }.sorted { $0.id < $1.id }
         }
-        return Saved(records: kept,
-                     limits: limits.values.sorted { $0.provider.rawValue < $1.provider.rawValue },
-                     codexPlan: codexPlan, codexPlanObserved: codexPlanObserved,
-                     turns: turns.values.filter { $0.provider != .opencode }.sorted { $0.id < $1.id },
-                     waiting: waiting.values.filter { $0.provider != .opencode }.sorted { $0.id < $1.id })
+
+        var keys = Array(repeating: "", count: records.count)
+        for (key, slot) in index { keys[slot] = key }
+        var result = Saved()
+        for (slot, record) in records.enumerated() where record.provider != .opencode {
+            result.records.append(.init(key: keys[slot], record: record,
+                                        billable: billables[slot], sources: sources[slot]))
+        }
+        result.codexPlan = codexPlan
+        result.codexPlanObserved = codexPlanObserved
+        result.limits = limits.values.sorted { $0.provider.rawValue < $1.provider.rawValue }
+        result.turns = persistent(turns)
+        result.waiting = persistent(waiting)
+        return result
     }
 
     convenience init(saved: Saved) {
         self.init()
-        records = saved.records.map(\.record)
-        billables = saved.records.map(\.billable)
-        sources = saved.records.map(\.sources)
-        for (position, entry) in saved.records.enumerated() {
-            index[entry.key] = position
-            if entry.record.provider == .cursor { cursorKeyCountChanged(for: entry.record.session, by: 1) }
+        let size = saved.records.count
+        records.reserveCapacity(size)
+        sources.reserveCapacity(size)
+        billables.reserveCapacity(size)
+        index.reserveCapacity(size)
+        for row in saved.records {
+            index[row.key] = records.count
+            records.append(row.record)
+            billables.append(row.billable)
+            sources.append(row.sources)
+            if row.record.provider == .cursor { cursorKeyCountChanged(for: row.record.session, by: 1) }
         }
-        limits = Dictionary(saved.limits.map { ($0.provider, $0) }, uniquingKeysWith: { $1 })
-        codexPlan = saved.codexPlan
-        codexPlanObserved = saved.codexPlanObserved
-        turns = Dictionary(saved.turns.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
-        waiting = Dictionary(saved.waiting.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+        for item in saved.limits { setLimits(item) }
+        (codexPlan, codexPlanObserved) = (saved.codexPlan, saved.codexPlanObserved)
+        for session in saved.turns { turns[session.id] = session }
+        for session in saved.waiting { waiting[session.id] = session }
     }
 
     /// Keeps memory bounded to the history the island can show.
@@ -564,28 +558,43 @@ final class AgentUsageStore {
     /// notice.
     @discardableResult
     func forget(files: Set<String>) -> Bool {
-        var changed = false
-        for file in files where forget(file: file) { changed = true }
-        return forgetUsage(files: files) || changed
+        guard !files.isEmpty else { return false }
+        let removed = removeTurns(for: files)
+        return forgetUsage(files: files) || removed
+    }
+
+    private func removeTurns(for files: Set<String>) -> Bool {
+        func belongs(_ key: String) -> Bool {
+            if files.contains(key) { return true }
+            for i in key.indices where key[i] == "#" {
+                if files.contains(String(key[..<i])) { return true }
+            }
+            return false
+        }
+        let count = turns.count
+        turns = turns.filter { !belongs($0.key) }
+        waiting = waiting.filter { !belongs($0.key) }
+        settled = settled.filter { !belongs($0.key) }
+        return turns.count != count
     }
 
     /// Rebuild a rewritten transcript's counters without losing its observed turn.
     @discardableResult
     func forgetUsage(files: Set<String>) -> Bool {
         guard !files.isEmpty else { return false }
-        var emptied = false
-        var replaced = false
-        for position in sources.indices where sources[position].contains(where: files.contains) {
-            sources[position].removeAll(where: files.contains)
-            if cursorCopies[position] != nil {
-                cursorCopies[position] = cursorCopies[position]?.filter { !files.contains($0.key) }
-                if selectCursorCopy(at: position) { replaced = true }
-                if sources[position].count < 2 { cursorCopies[position] = nil }
-            }
-            emptied = emptied || sources[position].isEmpty
+        var compact = false
+        var updated = false
+        for slot in sources.indices where sources[slot].contains(where: files.contains) {
+            sources[slot].removeAll(where: files.contains)
+            if sources[slot].isEmpty { compact = true }
+            guard var copies = cursorCopies[slot] else { continue }
+            for path in copies.keys where files.contains(path) { copies.removeValue(forKey: path) }
+            cursorCopies[slot] = copies
+            if selectCursorCopy(at: slot) { updated = true }
+            if sources[slot].count < 2 { cursorCopies.removeValue(forKey: slot) }
         }
-        if emptied { keepRecords { !sources[$0].isEmpty } }
-        return emptied || replaced
+        if compact { keepRecords { !sources[$0].isEmpty } }
+        return compact || updated
     }
 
     /// The logs holding a response that one of `files` also holds.
@@ -600,29 +609,41 @@ final class AgentUsageStore {
         Set(sources.joined()).union(turns.keys).union(waiting.keys)
     }
 
+    /// Compact all columns in source order. Until the last read finishes
+    /// the write position can only trail the position being examined.
     private func keepRecords(where keep: (Int) -> Bool) {
         summary.invalidate()
-        var kept: [AgentUsageRecord] = []
-        var keptBillables: [AgentBillable] = []
-        var keptSources: [[String]] = []
-        var positions: [Int: Int] = [:]
-        for offset in records.indices {
-            guard keep(offset) else {
-                if records[offset].provider == .cursor { cursorKeyCountChanged(for: records[offset].session, by: -1) }
+        var destination = 0
+        var mapping = Array(repeating: -1, count: records.count)
+        for source in records.indices {
+            if !keep(source) {
+                if records[source].provider == .cursor {
+                    cursorKeyCountChanged(for: records[source].session, by: -1)
+                }
+                cursorCopies[source] = nil
                 continue
             }
-            positions[offset] = kept.count
-            kept.append(records[offset])
-            keptBillables.append(billables[offset])
-            keptSources.append(sources[offset])
+            if source != destination {
+                records[destination] = records[source]
+                billables[destination] = billables[source]
+                sources[destination] = sources[source]
+                cursorCopies[destination] = cursorCopies.removeValue(forKey: source)
+            }
+            mapping[source] = destination
+            destination += 1
         }
-        cursorCopies = Dictionary(uniqueKeysWithValues: cursorCopies.compactMap { old, copies in
-            positions[old].map { ($0, copies) }
-        })
-        index = index.compactMapValues { positions[$0] }
-        records = kept
-        billables = keptBillables
-        sources = keptSources
+        let removed = records.count - destination
+        records.removeLast(removed)
+        billables.removeLast(removed)
+        sources.removeLast(removed)
+        index = index.compactMapValues { mapping[$0] < 0 ? nil : mapping[$0] }
+    }
+}
+
+private extension AgentLiveSession {
+    mutating func identify(_ name: String, _ workspace: String) {
+        if !name.isEmpty { model = name }
+        if !workspace.isEmpty { project = workspace }
     }
 }
 
@@ -663,20 +684,21 @@ struct AgentLogRoot: Equatable {
 
     /// Discovery and live file events admit the same provider-specific logs.
     func accepts(_ path: String) -> Bool {
-        let prefix = url.path + "/"
-        guard path.hasPrefix(prefix) else { return false }
+        let root = url.path + "/"
+        guard path.hasPrefix(root) else { return false }
         if provider == .opencode { return path == url.appending(path: AgentOpenCodeReader.database).path }
         guard path.hasSuffix(".jsonl") else { return false }
-        let parts = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false)
-        if provider == .copilot {
-            return parts.count == 2 && !parts[0].isEmpty && !parts[0].hasPrefix(".") && parts[1] == "events.jsonl"
-        }
-        if provider == .cursor {
-            guard (3...4).contains(parts.count), !parts[0].isEmpty, !parts[0].hasPrefix("."),
-                  parts[1] == "agent-transcripts", !parts[2].isEmpty, !parts[2].hasPrefix(".") else { return false }
+        guard provider == .cursor || provider == .copilot else { return true }
+        let parts = path.dropFirst(root.count).split(separator: "/", omittingEmptySubsequences: false)
+        func visible(_ component: Substring) -> Bool { !component.isEmpty && component.first != "." }
+        guard let folder = parts.first, visible(folder) else { return false }
+        switch (provider, parts.count) {
+        case (.copilot, 2): return parts[1] == "events.jsonl"
+        case (.cursor, 3), (.cursor, 4):
+            guard parts[1] == "agent-transcripts", visible(parts[2]) else { return false }
             return parts.count == 3 || parts[3] == parts[2] + ".jsonl"
+        default: return false
         }
-        return true
     }
 }
 
@@ -745,24 +767,32 @@ struct AgentSessionRegistry: Equatable {
     static func read(_ folders: [URL], isRunning: (Int32) -> Bool = AgentSessionRegistry.isRunning) -> AgentSessionRegistry {
         var registry = AgentSessionRegistry()
         for folder in folders {
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { continue }
+            guard let items = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { continue }
             registry.listed = true
-            for name in names where name.hasSuffix(".json") && Int32(name.dropLast(5)) != nil {
-                guard let data = try? Data(contentsOf: folder.appending(path: name)), data.count < 1 << 16,
-                      let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                      let pid = json["pid"] as? Int, let session = json["sessionId"] as? String, !session.isEmpty else {
-                    registry.complete = false
-                    continue
-                }
-                // A session run in a container or virtual machine that shares
-                // this folder names a process this Mac cannot see.
-                if let domain = json["pidDomain"] as? String, domain != "darwin" { continue }
-                if isRunning(Int32(clamping: pid)) { registry.running.insert(session) } else { registry.ended.insert(session) }
+            for item in items where item.hasSuffix(".json") && Int32(item.dropLast(5)) != nil {
+                registry.observe(folder.appending(path: item), running: isRunning)
             }
         }
-        // A session resumed by a new process after an old one was killed.
-        registry.ended.subtract(registry.running)
         return registry
+    }
+
+    /// A session may have moved to another process while the stale record
+    /// still exists. Once a live PID is observed it wins for this scan.
+    private mutating func observe(_ file: URL, running check: (Int32) -> Bool) {
+        guard let data = try? Data(contentsOf: file), data.count < 65_536,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = object["sessionId"] as? String, !id.isEmpty,
+              let pid = object["pid"] as? Int else {
+            complete = false
+            return
+        }
+        if let domain = object["pidDomain"] as? String, domain != "darwin" { return }
+        if check(Int32(clamping: pid)) {
+            running.insert(id)
+            ended.remove(id)
+        } else if !running.contains(id) {
+            ended.insert(id)
+        }
     }
 
     static func isRunning(_ pid: Int32) -> Bool {
@@ -935,22 +965,7 @@ final class AgentLogCursor {
     /// saved offset: replaced by another file, or cut short and written
     /// again in place.
     convenience init?(saved: Saved, cursorRoot: URL? = nil, shouldContinue: () -> Bool = { true }) {
-        let sample: UInt64
-        if saved.provider == .cursor {
-            guard let cursorRoot, let file = CursorTranscriptAccess(root: cursorRoot).openFile(at: saved.path),
-                  UInt64(file.info.st_ino) == saved.identity,
-                  let edges = file.fingerprint(upTo: saved.offset) else { return nil }
-            let unchanged = UInt64(max(0, file.info.st_size)) == saved.offset
-                && Self.modificationDate(file.info) == saved.modified && saved.cursorSample == edges
-            guard unchanged || CursorTranscriptPrefix.matches(file, upTo: saved.offset, checksum: saved.fingerprint,
-                                                              shouldContinue: shouldContinue) == true else { return nil }
-            sample = edges
-        } else {
-            var info = stat()
-            guard stat(saved.path, &info) == 0, UInt64(info.st_ino) == saved.identity,
-                  AgentLogReader.fingerprint(saved.path, upTo: saved.offset) == saved.fingerprint else { return nil }
-            sample = saved.fingerprint
-        }
+        guard let sample = Self.verifiedSample(saved, root: cursorRoot, shouldContinue: shouldContinue) else { return nil }
         self.init(path: saved.path, provider: saved.provider, cursorRoot: cursorRoot)
         offset = saved.offset
         identity = saved.identity
@@ -959,6 +974,24 @@ final class AgentLogCursor {
         state = saved.state
         fingerprinted = (saved.offset, saved.identity, sample)
         if provider == .cursor { cursorPrefix = CursorTranscriptPrefix(restoring: saved.fingerprint) }
+    }
+
+    private static func verifiedSample(_ checkpoint: Saved, root: URL?, shouldContinue: () -> Bool) -> UInt64? {
+        guard checkpoint.provider == .cursor else {
+            var metadata = stat()
+            guard stat(checkpoint.path, &metadata) == 0, UInt64(metadata.st_ino) == checkpoint.identity,
+                  let digest = AgentLogReader.fingerprint(checkpoint.path, upTo: checkpoint.offset),
+                  digest == checkpoint.fingerprint else { return nil }
+            return digest
+        }
+        guard let root, let log = CursorTranscriptAccess(root: root).openFile(at: checkpoint.path),
+              UInt64(log.info.st_ino) == checkpoint.identity,
+              let sampled = log.fingerprint(upTo: checkpoint.offset) else { return nil }
+        if checkpoint.cursorSample == sampled, checkpoint.offset == UInt64(max(0, log.info.st_size)),
+           checkpoint.modified == modificationDate(log.info) { return sampled }
+        let matches = CursorTranscriptPrefix.matches(log, upTo: checkpoint.offset, checksum: checkpoint.fingerprint,
+                                                     shouldContinue: shouldContinue)
+        return matches == true ? sampled : nil
     }
 
     /// Claude Code keeps a session's subagents in `<session>/subagents/`,
@@ -994,90 +1027,131 @@ enum AgentLogReader {
     static func readCursor(_ cursor: AgentLogCursor, into store: AgentUsageStore, now: Date,
                            since horizon: Date = .distantPast, shouldContinue: () -> Bool = { true }, report: (AgentUsageEvent) -> Void) -> Bool {
         guard shouldContinue() else { return false }
-        guard let file = cursor.cursorAccess?.openFile(at: cursor.path) else {
-            let hadActivity = cursor.state.cursorLastActivity != nil
+        let path = cursor.path
+        guard let file = cursor.cursorAccess?.openFile(at: path) else {
+            let visible = cursor.state.cursorLastActivity != nil
             cursor.startOver(identity: 0)
-            return store.forget(files: [cursor.path]) || hadActivity
+            return store.forget(files: [path]) || visible
         }
-        let coverageStart = max(horizon, now.addingTimeInterval(-AgentUsageSnapshot.historyDuration))
-        var changed = cursor.dropCursorCoverage(before: coverageStart)
-        let previous = (turnOpen: cursor.state.turnOpen, cursorPromptCount: cursor.state.cursorPromptCount,
-                        cursorPromptTimestamp: cursor.state.cursorPromptTimestamp, cursorLastActivity: cursor.state.cursorLastActivity)
-        let previousPrompt = cursor.cursorPromptFingerprint
-        defer { if !cursor.state.turnOpen { cursor.cursorPromptFingerprint = nil } }
-        var preservedPrefix = false
-        var replay = cursor.offset == 0
-        var replayStart: Date?
-        var succeeded = false
-        func apply(_ entries: [AgentLogEntry]) {
-            store.apply(entries, file: cursor.path, provider: .cursor, tracksTurns: true,
-                        modified: cursor.modified, now: now).forEach(report)
+        let oldest = max(now.addingTimeInterval(-AgentUsageSnapshot.historyDuration), horizon)
+        var changed = cursor.dropCursorCoverage(before: oldest)
+        var replay = TranscriptReplay(cursor)
+        defer {
+            if !cursor.state.turnOpen { cursor.cursorPromptFingerprint = nil }
+        }
+        func deliver(_ entries: [AgentLogEntry]) {
+            let notices = store.apply(entries, file: path, provider: .cursor, tracksTurns: true,
+                                      modified: cursor.modified, now: now)
+            notices.forEach(report)
         }
         readRegularFile(cursor, secured: file, shouldContinue: shouldContinue, onRestart: {
-            // After a cache restore there is no in-memory prompt fingerprint.
-            // An atomic replacement may still contain the saved file prefix.
-            if previous.turnOpen && previousPrompt == nil && cursor.offset > 0 {
-                guard let matches = CursorTranscriptPrefix.matches(file, upTo: cursor.boundary, checksum: cursor.cursorPrefix.boundaryChecksum,
-                                                                   shouldContinue: shouldContinue) else { return false }
-                preservedPrefix = matches
-            }
-            replay = true
-            if cursor.offset > 0 { changed = store.forgetUsage(files: [cursor.path]) || changed }
+            guard replay.restart(cursor, file: file, shouldContinue: shouldContinue) else { return false }
+            if cursor.offset > 0 && store.forgetUsage(files: [path]) { changed = true }
             return true
         }) { line in
             cursor.cachedCoverage = nil
-            let moment = min(cursor.modified, now)
-            let promptCount = cursor.state.cursorPromptCount
-            let entries = CursorReader(replaying: replay, coverageWindow: (coverageStart, now))
-                .parse(line, state: &cursor.state, now: moment)
+            let ordinal = cursor.state.cursorPromptCount
+            let reader = CursorReader(replaying: replay.active, coverageWindow: (oldest, now))
+            let entries = reader.parse(line, state: &cursor.state, now: min(now, cursor.modified))
             guard !entries.isEmpty else { return }
-            if cursor.state.cursorPromptCount != promptCount {
+            changed = true
+            if ordinal != cursor.state.cursorPromptCount {
                 cursor.cursorPromptFingerprint = CursorReader.promptFingerprint(line)
             }
-            changed = true
-            for entry in entries {
-                if case .usage(_, let record, _) = entry {
-                    // An incomplete set of replies cannot measure this live turn.
-                    if record.date >= horizon, record.date <= now {
-                        store.apply([entry], file: cursor.path, provider: .cursor, tracksTurns: false,
+            for event in entries {
+                switch event {
+                case .usage(_, let response, _):
+                    // Sparse metering belongs in history only.
+                    if response.date >= horizon && response.date <= now {
+                        store.apply([event], file: path, provider: .cursor, tracksTurns: false,
                                     modified: cursor.modified, now: now)
                     }
-                } else if replay {
-                    switch entry {
-                    case .usageModel: apply([entry])
-                    case .turnBegan(let date): replayStart = date; succeeded = false
-                    case .turnEnded(_, let completed, _): succeeded = completed
-                    default: break
-                    }
-                } else {
-                    apply([entry])
+                case .usageModel: deliver([event])
+                default:
+                    if replay.active { replay.observe(event) }
+                    else { deliver([event]) }
                 }
             }
         }
-        guard replay else { return changed }
-        guard shouldContinue(), cursor.offset == UInt64(max(0, file.info.st_size)) else {
-            // No partial replay is a valid checkpoint for a later launch.
+        guard replay.active else { return changed }
+        guard shouldContinue(), UInt64(max(0, file.info.st_size)) == cursor.offset else {
             cursor.startOver(identity: cursor.identity)
-            return store.forget(files: [cursor.path]) || changed
+            return store.forget(files: [path]) || changed
         }
-        let sameTurn = previous.turnOpen && previous.cursorPromptCount > 0
-            && previous.cursorPromptCount == cursor.state.cursorPromptCount
-            && previous.cursorPromptTimestamp == cursor.state.cursorPromptTimestamp
-            && (previousPrompt.map { $0 == cursor.cursorPromptFingerprint } ?? preservedPrefix)
-        let moment = min(cursor.modified, now)
-        if cursor.state.turnOpen, let start = replayStart, let last = cursor.state.cursorLastActivity {
-            if !sameTurn || (store.turns[cursor.path] == nil && store.waiting[cursor.path] == nil) {
-                store.forget(file: cursor.path)
-                // An attached file can already contain history. The clock on a
-                // newly observed live turn starts at its last write.
-                apply([.turnBegan(store.reportsTransitions ? moment : start)])
+        let updates = replay.resolve(cursor, store: store, observed: min(cursor.modified, now))
+        for update in updates {
+            if case .turnEnded = update { changed = true }
+            deliver([update])
+        }
+        return changed || replay.lastActivity != cursor.state.cursorLastActivity
+    }
+
+    /// Replaying a replacement file can describe several past turns. Hold
+    /// their transitions until the whole transcript is available, and compare
+    /// only the last prompt with the one that was open before the read.
+    private struct TranscriptReplay {
+        let lastActivity: Date?
+        let open: Bool
+        let ordinal: Int
+        let time: Date?
+        let fingerprint: UInt64?
+        var active: Bool
+        private var samePrefix = false
+        private var began: Date?
+        private var success = false
+
+        init(_ log: AgentLogCursor) {
+            active = log.offset == 0
+            lastActivity = log.state.cursorLastActivity
+            open = log.state.turnOpen
+            ordinal = log.state.cursorPromptCount
+            time = log.state.cursorPromptTimestamp
+            fingerprint = log.cursorPromptFingerprint
+        }
+
+        mutating func restart(_ log: AgentLogCursor, file: CursorTranscriptAccess.File,
+                              shouldContinue: () -> Bool) -> Bool {
+            // A restored archive has no prompt fingerprint. Verify the
+            // committed prefix before clearing any cached usage.
+            if open && fingerprint == nil && log.offset > 0 {
+                let checksum = log.cursorPrefix.boundaryChecksum
+                guard let intact = CursorTranscriptPrefix.matches(file, upTo: log.boundary,
+                    checksum: checksum, shouldContinue: shouldContinue) else { return false }
+                samePrefix = intact
             }
-            apply([.turnActive(last), .turnContext(model: "", project: cursor.state.project)])
-        } else if previous.turnOpen {
-            apply([.turnEnded(moment, completed: sameTurn && succeeded, duration: nil)])
-            changed = true
+            active = true
+            return true
         }
-        return changed || previous.cursorLastActivity != cursor.state.cursorLastActivity
+
+        mutating func observe(_ event: AgentLogEntry) {
+            switch event {
+            case let .turnBegan(start):
+                began = start
+                success = false
+            case let .turnEnded(_, completed, _):
+                success = completed
+            default: break
+            }
+        }
+
+        func resolve(_ log: AgentLogCursor, store: AgentUsageStore, observed: Date) -> [AgentLogEntry] {
+            let state = log.state
+            let matches = fingerprint.map { $0 == log.cursorPromptFingerprint } ?? samePrefix
+            let same = open && matches && ordinal > 0 && ordinal == state.cursorPromptCount
+                && time == state.cursorPromptTimestamp
+            guard state.turnOpen, let began, let last = state.cursorLastActivity else {
+                return open ? [.turnEnded(observed, completed: same && success, duration: nil)] : []
+            }
+            var updates: [AgentLogEntry] = []
+            let tracked = store.turns[log.path] != nil || store.waiting[log.path] != nil
+            if !same || !tracked {
+                store.forget(file: log.path)
+                updates.append(.turnBegan(store.reportsTransitions ? observed : began))
+            }
+            updates.append(.turnActive(last))
+            updates.append(.turnContext(model: "", project: state.project))
+            return updates
+        }
     }
 
     /// A hash of the log's first and last few kilobytes before `offset`, and
@@ -1119,62 +1193,66 @@ enum AgentLogReader {
     /// so the turn each one works for already stands when its responses are
     /// read.
     static func discover(_ roots: [AgentLogRoot], since horizon: Date) -> [(path: String, provider: AgentProvider)] {
-        var found: [(path: String, provider: AgentProvider, modified: Date, subagent: Bool)] = []
-        let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey]
-        func include(_ url: URL, from root: AgentLogRoot) {
-            guard root.accepts(url.path),
-                  let values = try? url.resourceValues(forKeys: Set(keys)), values.isRegularFile == true,
-                  let modified = values.contentModificationDate, modified >= horizon else { return }
-            let subagent = root.provider == .claude && AgentLogCursor.parent(of: url.path) != nil
-            found.append((url.path, root.provider, modified, subagent))
+        typealias Log = (path: String, provider: AgentProvider, date: Date)
+        var main: [Log] = []
+        var children: [Log] = []
+        let metadata: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
+
+        func consider(_ url: URL, in root: AgentLogRoot) {
+            guard root.accepts(url.path), let info = try? url.resourceValues(forKeys: metadata),
+                  info.isRegularFile == true, let time = info.contentModificationDate, time >= horizon else { return }
+            let log: Log = (url.path, root.provider, time)
+            if root.provider == .claude && AgentLogCursor.parent(of: log.path) != nil {
+                children.append(log)
+            } else {
+                main.append(log)
+            }
         }
+
+        let manager = FileManager.default
         for root in roots {
-            // Cursor keeps tools, terminals and canvases beside transcripts.
-            // Enumerate only the two expected directory levels under the root.
-            if root.provider == .cursor {
-                let access = CursorTranscriptAccess(root: root.url)
-                for project in access.entries(at: []) {
-                    let directory = root.url.appending(path: project, directoryHint: .isDirectory)
-                        .appending(path: "agent-transcripts", directoryHint: .isDirectory)
-                    let entries = access.entries(at: [project, "agent-transcripts"])
-                    let sessions = Set(entries.map { $0.hasSuffix(".jsonl") ? String($0.dropLast(6)) : $0 })
-                    for session in sessions {
-                        let files = CursorTranscriptFiles(directory: directory, session: session)
-                        if let file = files.preferred(in: access), file.modified >= horizon {
-                            found.append((file.path, .cursor, file.modified, false))
-                        }
-                    }
+            switch root.provider {
+            case .cursor:
+                visitTranscripts(root.url) { path, date in
+                    if date >= horizon { main.append((path, .cursor, date)) }
                 }
-                continue
-            }
-            guard root.exists else { continue }
-            // OpenCode keeps its database beside the snapshots, clones and
-            // logs of its data folder, which are never walked.
-            if root.provider == .opencode {
-                let path = root.url.appending(path: AgentOpenCodeReader.database).path
-                if let modified = AgentOpenCodeReader.modified(path), modified >= horizon {
-                    found.append((path, root.provider, modified, false))
+            case .opencode:
+                guard root.exists else { continue }
+                let db = root.url.appending(path: AgentOpenCodeReader.database).path
+                if let date = AgentOpenCodeReader.modified(db), date >= horizon { main.append((db, .opencode, date)) }
+            case .copilot:
+                // Session folders may also contain an entire checkout.
+                guard root.exists, let folders = try? manager.contentsOfDirectory(at: root.url,
+                    includingPropertiesForKeys: nil, options: .skipsHiddenFiles) else { continue }
+                for folder in folders { consider(folder.appending(path: "events.jsonl"), in: root) }
+            case .claude, .codex:
+                guard root.exists, let walk = manager.enumerator(at: root.url, includingPropertiesForKeys: Array(metadata),
+                                                               options: .skipsPackageDescendants) else { continue }
+                for case let path as URL in walk where path.path.hasSuffix(".jsonl") {
+                    consider(path, in: root)
                 }
-                continue
-            }
-            // A Copilot session can contain a complete workspace checkout,
-            // databases and checkpoints. Its log has one fixed shallow path;
-            // recursively walking the workspace can delay the first snapshot
-            // indefinitely on a large repository.
-            if root.provider == .copilot {
-                let sessions = (try? FileManager.default.contentsOfDirectory(
-                    at: root.url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-                for session in sessions { include(session.appending(path: "events.jsonl"), from: root) }
-                continue
-            }
-            guard let enumerator = FileManager.default.enumerator(at: root.url, includingPropertiesForKeys: keys,
-                                                                  options: [.skipsPackageDescendants]) else { continue }
-            for case let url as URL in enumerator where url.path.hasSuffix(".jsonl") {
-                include(url, from: root)
             }
         }
-        return found.sorted { $0.subagent != $1.subagent ? $1.subagent : $0.modified < $1.modified }
-            .map { ($0.path, $0.provider) }
+        main.sort { $0.date < $1.date }
+        children.sort { $0.date < $1.date }
+        var logs = main.map { ($0.path, $0.provider) }
+        logs.append(contentsOf: children.lazy.map { ($0.path, $0.provider) })
+        return logs
+    }
+
+    private static func visitTranscripts(_ root: URL, visit: (String, Date) -> Void) {
+        let access = CursorTranscriptAccess(root: root)
+        for project in access.entries(at: []) {
+            let components = [project, "agent-transcripts"]
+            let folder = components.reduce(root) { $0.appending(path: $1, directoryHint: .isDirectory) }
+            var checked = Set<String>()
+            for item in access.entries(at: components) {
+                let session = item.hasSuffix(".jsonl") ? String(item.dropLast(6)) : item
+                guard checked.insert(session).inserted else { continue }
+                let paths = CursorTranscriptFiles(directory: folder, session: session)
+                if let selected = paths.preferred(in: access) { visit(selected.path, selected.modified) }
+            }
+        }
     }
 
     /// Reads what was appended since the last call and hands over each
@@ -1185,27 +1263,23 @@ enum AgentLogReader {
                              shouldContinue: () -> Bool = { true },
                              including: ((Data, Range<Int>) -> Bool)? = nil, line: (Data) -> Void) {
         guard shouldContinue() else { return }
-        if cursor.provider == .opencode {
+        let secured: CursorTranscriptAccess.File?
+        switch cursor.provider {
+        case .opencode:
             AgentOpenCodeReader.readAppended(cursor, since: horizon, shouldContinue: shouldContinue, line: line)
             return
-        }
-        if cursor.provider == .cursor {
+        case .cursor:
             guard let file = cursor.cursorAccess?.openFile(at: cursor.path) else { return }
-            readRegularFile(cursor, secured: file, shouldContinue: shouldContinue, including: including, line: line)
-        } else {
-            readRegularFile(cursor, secured: nil, shouldContinue: shouldContinue, including: including, line: line)
+            secured = file
+        default: secured = nil
         }
+        readRegularFile(cursor, secured: secured, shouldContinue: shouldContinue, including: including, line: line)
     }
 
     private static func readRegularFile(_ cursor: AgentLogCursor, secured: CursorTranscriptAccess.File?,
                                         shouldContinue: () -> Bool, onRestart: () -> Bool = { true },
                                         including: ((Data, Range<Int>) -> Bool)? = nil, line: (Data) -> Void) {
-        var info = stat()
-        if let secured {
-            info = secured.info
-        } else {
-            guard cursor.provider != .cursor, stat(cursor.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return }
-        }
+        guard let info = metadata(for: cursor, secured: secured) else { return }
         let size = UInt64(max(0, info.st_size))
         let identity = UInt64(info.st_ino)
         let modified = AgentLogCursor.modificationDate(info)
@@ -1226,20 +1300,31 @@ enum AgentLogReader {
         defer { cursor.fingerprintRead(descriptor: secured?.handle.fileDescriptor) }
         guard size > cursor.offset, let handle = secured?.handle ?? FileHandle(forReadingAtPath: cursor.path) else { return }
         defer { if secured == nil { try? handle.close() } }
-        do { try handle.seek(toOffset: cursor.offset) } catch { return }
-        while cursor.offset < size, shouldContinue() {
-            let wanted = Int(min(UInt64(chunkSize), size - cursor.offset))
-            // A first read can cover gigabytes; each chunk and what was parsed
-            // from it are released before the next one.
-            let read: Bool = autoreleasepool {
-                guard let chunk = try? handle.read(upToCount: wanted), !chunk.isEmpty else { return false }
-                cursor.offset += UInt64(chunk.count)
-                split(chunk, cursor: cursor, including: including, line: line)
-                if secured != nil { cursor.cursorPrefix.append(chunk, pending: cursor.pending.count) }
-                return true
+        do {
+            try handle.seek(toOffset: cursor.offset)
+            while cursor.offset < size, shouldContinue() {
+                let limit = Int(min(size - cursor.offset, UInt64(chunkSize)))
+                let consumed = try autoreleasepool { () throws -> Int in
+                    guard let bytes = try handle.read(upToCount: limit), !bytes.isEmpty else { return 0 }
+                    cursor.offset += UInt64(bytes.count)
+                    split(bytes, cursor: cursor, including: including, line: line)
+                    if secured != nil { cursor.cursorPrefix.append(bytes, pending: cursor.pending.count) }
+                    return bytes.count
+                }
+                if consumed == 0 { return }
             }
-            guard read else { break }
+        } catch {
+            // Preserve the last consumed offset for the next poll.
+            return
         }
+    }
+
+    private static func metadata(for log: AgentLogCursor, secured: CursorTranscriptAccess.File?) -> stat? {
+        if let secured { return secured.info }
+        var result = stat()
+        guard log.provider != .cursor, stat(log.path, &result) == 0,
+              result.st_mode & S_IFMT == S_IFREG else { return nil }
+        return result
     }
 
     /// Skip unrelated payloads before copying a line. Only top-level event
@@ -1259,39 +1344,35 @@ enum AgentLogReader {
 
     private static func split(_ chunk: Data, cursor: AgentLogCursor,
                               including: ((Data, Range<Int>) -> Bool)?, line: (Data) -> Void) {
+        let carried = cursor.pending.count
         var buffer = cursor.pending
-        buffer.append(chunk)
+        if carried == 0 { buffer = chunk } else { buffer.append(chunk) }
         var start = 0
-        let count = buffer.count
-        var lines: [Range<Int>] = []
-        buffer.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            // What was carried over holds no line break; a long line is
-            // not searched again with every chunk it spans.
-            var position = cursor.pending.count
-            while position < count, let found = memchr(base + position, 0x0A, count - position) {
-                let end = base.distance(to: UnsafeRawPointer(found))
-                lines.append(start..<end)
-                start = end + 1
-                position = start
+        // Scan only new bytes. Emit each complete line immediately so
+        // memory stays bounded even for chunks full of tiny events.
+        chunk.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            var offset = 0
+            while offset < bytes.count, let lf = memchr(base + offset, 10, bytes.count - offset) {
+                let end = base.distance(to: UnsafeRawPointer(lf))
+                let range = start..<(carried + end)
+                offset = end + 1
+                start = carried + offset
+                if cursor.discarding {
+                    cursor.discarding = false
+                } else if (1...maximumLine).contains(range.count), including?(buffer, range) != false {
+                    line(buffer.subdata(in: range))
+                }
             }
         }
-        for range in lines {
-            if cursor.discarding {
-                cursor.discarding = false
-                continue
-            }
-            if !range.isEmpty, range.count <= maximumLine, including?(buffer, range) != false {
-                line(buffer.subdata(in: range))
-            }
-        }
-        // Once a line is oversized, scan only for its terminator. Retaining
-        // subsequent fragments would rebuild a buffer we can never deliver.
-        if cursor.discarding || count - start > maximumLine {
+        let remaining = buffer.count - start
+        cursor.discarding = cursor.discarding || remaining > maximumLine
+        if cursor.discarding || remaining == 0 {
             cursor.pending = Data()
-            cursor.discarding = true
+        } else if start == 0 {
+            cursor.pending = buffer
         } else {
-            cursor.pending = start < count ? buffer.subdata(in: start..<count) : Data()
+            cursor.pending = buffer.subdata(in: start..<buffer.count)
         }
     }
 }
@@ -1315,43 +1396,42 @@ final class AgentLogWatcher {
     func start(_ paths: [String]) -> Bool {
         stop()
         guard !paths.isEmpty else { return false }
-        // The stream holds the watcher until it is released, so a callback
-        // already queued can never outlive it.
-        var context = FSEventStreamContext(
-            version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: { info in
-                guard let info else { return nil }
-                _ = Unmanaged<AgentLogWatcher>.fromOpaque(info).retain()
-                return info
-            },
-            release: { info in
-                guard let info else { return }
-                Unmanaged<AgentLogWatcher>.fromOpaque(info).release()
-            },
-            copyDescription: nil)
-        let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
-            guard let info else { return }
-            let watcher = Unmanaged<AgentLogWatcher>.fromOpaque(info).takeUnretainedValue()
-            let changed = (unsafeBitCast(paths, to: NSArray.self) as? [String]) ?? []
-            let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
-                                                | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped)
-            let rescan = (0..<count).contains { flags[$0] & lost != 0 }
-            watcher.handler(changed, rescan)
+
+        // FSEvents owns a reference until the last queued delivery is done.
+        typealias Owner = Unmanaged<AgentLogWatcher>
+        var context = FSEventStreamContext()
+        context.info = Owner.passUnretained(self).toOpaque()
+        context.retain = { pointer in
+            guard let pointer else { return nil }
+            return UnsafeRawPointer(Owner.fromOpaque(pointer).retain().toOpaque())
         }
-        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes
-                                             | kFSEventStreamCreateFlagWatchRoot)
-        guard let created = FSEventStreamCreate(kCFAllocatorDefault, callback, &context, paths as CFArray,
-                                                FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 1.0, flags) else {
-            return false
+        context.release = { pointer in
+            if let pointer { Owner.fromOpaque(pointer).release() }
         }
-        FSEventStreamSetDispatchQueue(created, queue)
-        guard FSEventStreamStart(created) else {
-            FSEventStreamInvalidate(created)
-            FSEventStreamRelease(created)
-            return false
+
+        let deliver: FSEventStreamCallback = { _, pointer, count, rawPaths, events, _ in
+            guard let pointer else { return }
+            let owner = Owner.fromOpaque(pointer).takeUnretainedValue()
+            let batch = Unmanaged<CFArray>.fromOpaque(rawPaths).takeUnretainedValue()
+            let invalidating = FSEventStreamEventFlags(
+                kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
+                | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagUserDropped)
+            let flags = UnsafeBufferPointer(start: events, count: count)
+            owner.handler(batch as? [String] ?? [], flags.contains { $0 & invalidating != 0 })
         }
-        stream = created
-        return true
+
+        let options = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes
+            | kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagFileEvents)
+        guard let candidate = FSEventStreamCreate(kCFAllocatorDefault, deliver, &context, paths as CFArray,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 1, options) else { return false }
+        FSEventStreamSetDispatchQueue(candidate, queue)
+        if FSEventStreamStart(candidate) {
+            stream = candidate
+            return true
+        }
+        FSEventStreamInvalidate(candidate)
+        FSEventStreamRelease(candidate)
+        return false
     }
 
     func stop() {

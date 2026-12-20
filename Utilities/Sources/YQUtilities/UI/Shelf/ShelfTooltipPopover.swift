@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import SwiftUI
@@ -78,18 +79,22 @@ final class ShelfTooltipPopover {
         // that scheduled this (including onto a different app entirely).
         let ownerScreenFrame = ownerWindow.convertToScreen(owner.convert(owner.bounds, to: nil))
         let screen = ownerWindow.screen?.visibleFrame ?? NSScreen.pointerVisibleFrame
-        var origin = NSPoint(x: ownerScreenFrame.minX, y: ownerScreenFrame.minY - Self.gap - size.height)
-        if origin.y < screen.minY {
-            // Not enough room below the tile - flip above it instead of
-            // letting the clamp below just pin it in place, which would
-            // otherwise overlap the bottom of the tile it's describing.
-            origin.y = ownerScreenFrame.maxY + Self.gap
-        }
-        origin.x = min(max(screen.minX, origin.x), screen.maxX - size.width)
-        origin.y = min(max(screen.minY, origin.y), screen.maxY - size.height)
-
-        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        let frame = Self.placement(size: size, owner: ownerScreenFrame, screen: screen)
+        panel.setFrame(frame, display: true)
         panel.orderFront(nil)
+    }
+
+    private static func placement(size: NSSize, owner: NSRect, screen: NSRect) -> NSRect {
+        // Prefer below the tile. If that crosses the bottom of the display,
+        // try above before constraining both axes to the visible frame.
+        func fit(_ value: CGFloat, minimum: CGFloat, maximum: CGFloat, length: CGFloat) -> CGFloat {
+            min(max(minimum, value), maximum - length)
+        }
+        let below = owner.minY - gap - size.height
+        let y = below < screen.minY ? owner.maxY + gap : below
+        let origin = NSPoint(x: fit(owner.minX, minimum: screen.minX, maximum: screen.maxX, length: size.width),
+                             y: fit(y, minimum: screen.minY, maximum: screen.maxY, length: size.height))
+        return NSRect(origin: origin, size: size)
     }
 
     private func ensurePanel() -> NSPanel {

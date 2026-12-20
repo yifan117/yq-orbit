@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: skip measuring a second title line when the first already exceeds the best width.
 
 import AppKit
 import SwiftUI
@@ -523,9 +524,15 @@ struct NotchActionTile: View {
             (String(text) as NSString).size(withAttributes: [.font: font]).width
         }
         if width == .standard, let titleLines { return max(measure(titleLines.0), measure(titleLines.1)) }
-        return title.indices.filter { title[$0] == " " }.map { space in
-            max(measure(title[..<space]), measure(title[title.index(after: space)...]))
-        }.min() ?? measure(title[...])
+        var best: CGFloat?
+        for boundary in title.indices where title[boundary] == " " {
+            let first = measure(title[..<boundary])
+            if let best, first >= best { continue }
+            let second = measure(title[title.index(after: boundary)...])
+            let candidate = max(first, second)
+            best = min(best ?? candidate, candidate)
+        }
+        return best ?? measure(title[...])
     }
 
     private func readingTitle(_ text: String) -> some View {

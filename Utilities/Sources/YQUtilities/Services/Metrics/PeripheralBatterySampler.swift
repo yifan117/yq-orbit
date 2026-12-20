@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Snapshot battery inputs under lock and reserve one Bluetooth refresh per interval.
+// Modified by YQ Software Solutions on 2026-12-20. Separate Bluetooth teardown from locked cache transitions.
 
 import Foundation
 import CoreBluetooth
@@ -51,78 +53,75 @@ final class PeripheralBatterySampler {
 
     /// SystemMonitor supplies the combined demand, not one surface's demand.
     func setEnabled(_ enabled: Bool) {
-        lock.lock()
-        guard self.enabled != enabled else { lock.unlock(); return }
-        self.enabled = enabled
-        generation = UUID()
-        cachedAt = -.greatestFiniteMagnitude
-        let oldRequest = request
-        request = nil
-        if oldRequest != nil {
-            bluetoothStartedAt = -.greatestFiniteMagnitude
-            bluetoothFinishedAt = -.greatestFiniteMagnitude
-        }
-        // Devices read before a pause longer than the refresh interval may
-        // have been disconnected or recharged since. The refresh that the
-        // first sample starts brings back the ones still connected.
-        if enabled, currentTime() - bluetoothObservedAt >= bluetoothCacheInterval {
-            cachedBluetoothDevices = []
-        }
-        if let oldRequest {
+        let interrupted: BoundedProcessCancellation? = lock.withLock {
+            guard enabled != self.enabled else { return nil }
+            self.enabled = enabled
+            generation = UUID()
+            cachedAt = -.greatestFiniteMagnitude
+
+            let previous = request
+            request = nil
+            if previous != nil {
+                // An interrupted refresh must be immediately eligible on resume.
+                bluetoothStartedAt = -.greatestFiniteMagnitude
+                bluetoothFinishedAt = -.greatestFiniteMagnitude
+            }
+            if enabled, currentTime() - bluetoothObservedAt >= bluetoothCacheInterval {
+                cachedBluetoothDevices.removeAll()
+            }
+
+            guard let previous else { return nil }
+            // Enqueue before another generation can reserve a reader.
             bluetoothQueue.async { [weak self] in
-                guard let self, self.bluetoothBatteryRead?.request === oldRequest else { return }
-                self.bluetoothBatteryRead?.reader.cancel()
+                guard let self, let active = self.bluetoothBatteryRead, active.request === previous else { return }
+                active.reader.cancel()
                 self.bluetoothBatteryRead = nil
             }
+            return previous
         }
-        lock.unlock()
-        oldRequest?.cancel()
+        // Cancelling a profiler process can call back into the sampler.
+        interrupted?.cancel()
     }
 
     func sample(now: TimeInterval) -> PeripheralBatterySample {
-        lock.lock()
-        guard enabled else { lock.unlock(); return PeripheralBatterySample() }
-        let sampleGeneration = generation
-        lock.unlock()
+        guard let token = lock.withLock({ enabled ? generation : nil }) else { return PeripheralBatterySample() }
         startBluetoothRefreshIfNeeded(now: now)
-
-        lock.lock()
-        guard enabled, generation == sampleGeneration else { lock.unlock(); return PeripheralBatterySample() }
-        if now - cachedAt < fastCacheInterval {
-            let result = cached
-            lock.unlock()
-            return result
+        enum Input {
+            case ready(PeripheralBatterySample)
+            case combine([PeripheralBatteryDevice], TimeInterval)
         }
-        let bluetoothDevices = cachedBluetoothDevices
-        let bluetoothTime = bluetoothObservedAt
-        lock.unlock()
-
-        let fastDevices = readFast()
-        let devices = Self.uniqueDevices(from: fastDevices + bluetoothDevices)
-        var observedAt = Dictionary(fastDevices.map { ($0.id, now) }, uniquingKeysWith: { max($0, $1) })
-        for device in bluetoothDevices { observedAt[device.id] = bluetoothTime }
-        let result = PeripheralBatterySample(devices: devices, observedAt: observedAt)
-
-        lock.lock()
-        defer { lock.unlock() }
-        guard enabled, generation == sampleGeneration else { return PeripheralBatterySample() }
-        cached = result
-        cachedAt = now
-        return result
+        let input: Input = lock.withLock {
+            guard enabled, token == generation else { return .ready(PeripheralBatterySample()) }
+            if now - cachedAt < fastCacheInterval { return .ready(cached) }
+            return .combine(cachedBluetoothDevices, bluetoothObservedAt)
+        }
+        switch input {
+        case .ready(let sample): return sample
+        case .combine(let wireless, let timestamp):
+            let local = readFast()
+            var times = [String: TimeInterval]()
+            for device in local { times[device.id] = now }
+            for device in wireless { times[device.id] = timestamp }
+            let sample = PeripheralBatterySample(devices: Self.uniqueDevices(from: local + wireless), observedAt: times)
+            return lock.withLock {
+                guard enabled, token == generation else { return PeripheralBatterySample() }
+                cachedAt = now
+                cached = sample
+                return sample
+            }
+        }
     }
 
     private func startBluetoothRefreshIfNeeded(now: TimeInterval) {
-        lock.lock()
-        guard enabled, PeripheralBatteryRefreshPolicy.shouldStartBluetoothRefresh(
-            now: now, lastStartedAt: bluetoothStartedAt, lastFinishedAt: bluetoothFinishedAt,
-            isRunning: request != nil, interval: bluetoothCacheInterval) else {
-            lock.unlock()
-            return
+        let reservation: BoundedProcessCancellation? = lock.withLock {
+            guard enabled, PeripheralBatteryRefreshPolicy.shouldStartBluetoothRefresh(
+                now: now, lastStartedAt: bluetoothStartedAt, lastFinishedAt: bluetoothFinishedAt,
+                isRunning: request != nil, interval: bluetoothCacheInterval) else { return nil }
+            bluetoothStartedAt = now
+            request = BoundedProcessCancellation()
+            return request
         }
-        let request = BoundedProcessCancellation()
-        self.request = request
-        bluetoothStartedAt = now
-        lock.unlock()
+        guard let request = reservation else { return }
 
         bluetoothQueue.async { [weak self] in
             guard let self, !request.isCancelled else { return }
@@ -147,15 +146,15 @@ final class PeripheralBatterySampler {
 
     private func finishBluetoothRefresh(with devices: [PeripheralBatteryDevice],
                                         request: BoundedProcessCancellation, observedAt: TimeInterval) {
-        lock.lock()
-        guard enabled, self.request === request, !request.isCancelled else { lock.unlock(); return }
-        cachedBluetoothDevices = devices
-        bluetoothObservedAt = observedAt
-        bluetoothFinishedAt = currentTime()
-        self.request = nil
-        cachedAt = -.greatestFiniteMagnitude
-        let onRefresh = onBluetoothRefresh
-        lock.unlock()
+        let onRefresh: (() -> Void)? = lock.withLock {
+            guard enabled, self.request === request, !request.isCancelled else { return nil }
+            self.request = nil
+            cachedAt = -.greatestFiniteMagnitude
+            cachedBluetoothDevices = devices
+            bluetoothObservedAt = observedAt
+            bluetoothFinishedAt = currentTime()
+            return onBluetoothRefresh
+        }
         onRefresh?()
     }
 
@@ -173,24 +172,22 @@ final class PeripheralBatterySampler {
     }
 
     private static func readMatchingServices(named className: String) -> [PeripheralBatteryDevice] {
-        guard let matching = IOServiceMatching(className) else { return [] }
         var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+        guard let query = IOServiceMatching(className),
+              IOServiceGetMatchingServices(kIOMainPortDefault, query, &iterator) == KERN_SUCCESS else {
             return []
         }
         defer { IOObjectRelease(iterator) }
 
         var devices: [PeripheralBatteryDevice] = []
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
-            if let properties = properties(for: service),
-               let device = device(from: properties, service: service) {
-                devices.append(device)
-            }
-            IOObjectRelease(service)
-            service = IOIteratorNext(iterator)
+        while true {
+            let entry = IOIteratorNext(iterator)
+            guard entry != 0 else { return devices }
+            defer { IOObjectRelease(entry) }
+            guard let attributes = properties(for: entry),
+                  let battery = device(from: attributes, service: entry) else { continue }
+            devices.append(battery)
         }
-        return devices
     }
 
     private static func properties(for service: io_object_t) -> [String: Any]? {
@@ -247,19 +244,11 @@ final class PeripheralBatterySampler {
     }
 
     private static func uniqueDevices(from devices: [PeripheralBatteryDevice]) -> [PeripheralBatteryDevice] {
-        var byID: [String: PeripheralBatteryDevice] = [:]
-        for device in devices {
-            byID[device.id] = device
+        let latest = Dictionary(devices.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        var seen: [PeripheralBatteryKind: Set<String>] = [:]
+        return PeripheralBatterySupport.sorted(Array(latest.values)).filter { device in
+            seen[device.kind, default: []].insert(device.name.lowercased()).inserted
         }
-
-        var seenNames = Set<String>()
-        var result: [PeripheralBatteryDevice] = []
-        for device in PeripheralBatterySupport.sorted(Array(byID.values)) {
-            let key = "\(device.name.lowercased())|\(device.kind.rawValue)"
-            guard seenNames.insert(key).inserted else { continue }
-            result.append(device)
-        }
-        return result
     }
 }
 
@@ -300,27 +289,27 @@ private final class BluetoothBatteryRead: NSObject, PeripheralBluetoothReading, 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         guard !finished, !cancellation.isCancelled else { return }
         switch central.state {
-        case .poweredOn:
-            guard !didRetrieve else { return }
-            didRetrieve = true
-            let connected = central.retrieveConnectedPeripherals(withServices: [Self.batteryService])
-            guard !connected.isEmpty else {
-                finish()
-                return
-            }
-            for peripheral in connected {
-                guard !cancellation.isCancelled else { finish(); return }
-                peripherals[peripheral.identifier] = peripheral
-                pending.insert(peripheral.identifier)
-                peripheral.delegate = self
-                central.connect(peripheral)
-            }
         case .unknown, .resetting:
+            return
+        case .poweredOn:
             break
-        case .unsupported, .unauthorized, .poweredOff:
+        default:
             finish()
-        @unknown default:
-            finish()
+            return
+        }
+
+        // A reset may deliver another poweredOn while connections are pending.
+        guard !didRetrieve else { return }
+        didRetrieve = true
+        let devices = central.retrieveConnectedPeripherals(withServices: [Self.batteryService])
+        guard !devices.isEmpty else { finish(); return }
+        for device in devices {
+            guard !cancellation.isCancelled else { finish(); return }
+            let id = device.identifier
+            peripherals[id] = device
+            pending.insert(id)
+            device.delegate = self
+            central.connect(device)
         }
     }
 
@@ -363,24 +352,17 @@ private final class BluetoothBatteryRead: NSObject, PeripheralBluetoothReading, 
         peripheral.readValue(for: characteristic)
     }
 
-    func peripheral(_ peripheral: CBPeripheral,
-                    didUpdateValueFor characteristic: CBCharacteristic,
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard !finished, !cancellation.isCancelled else { return }
         defer { complete(peripheral) }
-        guard error == nil,
-              characteristic.uuid == Self.batteryLevel,
-              let data = characteristic.value,
-              data.count == 1,
-              let name = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !name.isEmpty else {
-            return
-        }
-        let percent = Int(data[data.startIndex])
-        guard percent <= 100 else { return }
-        readings.append(BluetoothBatteryReading(id: peripheral.identifier.uuidString,
-                                                name: name,
-                                                percent: percent))
+        guard error == nil, characteristic.uuid == Self.batteryLevel,
+              let value = characteristic.value, value.count == 1,
+              let level = value.first, level <= 100 else { return }
+
+        let name = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let name, !name.isEmpty else { return }
+        readings.append(.init(id: peripheral.identifier.uuidString, name: name, percent: Int(level)))
     }
 
     private func complete(_ peripheral: CBPeripheral) {

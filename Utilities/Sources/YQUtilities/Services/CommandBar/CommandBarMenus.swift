@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 
 import AppKit
 import ApplicationServices
@@ -43,49 +44,40 @@ enum CommandBarMenus {
         AXUIElementSetMessagingTimeout(app, 0.35)
         guard let menuBar = copyElement(app, kAXMenuBarAttribute) else { return [] }
 
-        var collected: [CommandBarMenuItem] = []
-        for menu in children(of: menuBar) {
-            guard let title = copyString(menu, kAXTitleAttribute), !title.isEmpty,
-                  !skippedTopLevelTitles.contains(title) else { continue }
-            // The bar of a menu holds one submenu per title; its children are
-            // the commands.
-            for child in children(of: menu) {
-                collect(child, path: [title], into: &collected, depth: 1)
-                if collected.count >= maximumItems { return collected }
+        // Walk depth first in Accessibility order. Menu containers count toward
+        // the depth limit but only named menu items contribute breadcrumbs.
+        typealias Node = (element: AXUIElement, path: [String], depth: Int)
+        var pending: [Node] = []
+        var result: [CommandBarMenuItem] = []
+        for root in children(of: menuBar) {
+            guard let name = copyString(root, kAXTitleAttribute), !name.isEmpty,
+                  !skippedTopLevelTitles.contains(name) else { continue }
+            for child in children(of: root).reversed() { pending.append((child, [name], 1)) }
+            while let node = pending.popLast() {
+                let role = copyString(node.element, kAXRoleAttribute)
+                var path = node.path
+                let descendants: [AXUIElement]
+                if role == kAXMenuRole as String {
+                    descendants = children(of: node.element)
+                } else {
+                    guard role == kAXMenuItemRole as String,
+                          let title = copyString(node.element, kAXTitleAttribute), !title.isEmpty else { continue }
+                    descendants = children(of: node.element)
+                    if descendants.isEmpty {
+                        guard isEnabled(node.element) else { continue }
+                        result.append(CommandBarMenuItem(path: path, title: title,
+                                                         shortcut: shortcut(of: node.element), element: node.element))
+                        if result.count == maximumItems { return result }
+                        continue
+                    }
+                    path.append(title)
+                }
+                if node.depth < maximumDepth {
+                    for child in descendants.reversed() { pending.append((child, path, node.depth + 1)) }
+                }
             }
         }
-        return collected
-    }
-
-    private static func collect(_ element: AXUIElement,
-                                path: [String],
-                                into collected: inout [CommandBarMenuItem],
-                                depth: Int) {
-        guard depth <= maximumDepth, collected.count < maximumItems else { return }
-        let role = copyString(element, kAXRoleAttribute)
-        if role == kAXMenuRole as String {
-            for child in children(of: element) {
-                collect(child, path: path, into: &collected, depth: depth + 1)
-            }
-            return
-        }
-        guard role == kAXMenuItemRole as String,
-              let title = copyString(element, kAXTitleAttribute),
-              !title.isEmpty else { return }
-
-        let submenus = children(of: element)
-        if !submenus.isEmpty {
-            // A title that only opens another menu is not a command.
-            for child in submenus {
-                collect(child, path: path + [title], into: &collected, depth: depth + 1)
-            }
-            return
-        }
-        guard isEnabled(element) else { return }
-        collected.append(CommandBarMenuItem(path: path,
-                                            title: title,
-                                            shortcut: shortcut(of: element),
-                                            element: element))
+        return result
     }
 
     /// Presses a menu command. The bar never activates, so the app that owns
@@ -143,11 +135,9 @@ enum CommandBarMenus {
         // The classic Carbon mask: shift is bit 0, option bit 1, control bit 2,
         // and bit 3 is the one that DROPS Command. Written in the order macOS
         // writes modifiers.
-        var glyphs = ""
-        if modifiers & 0x04 != 0 { glyphs += "⌃" }
-        if modifiers & 0x02 != 0 { glyphs += "⌥" }
-        if modifiers & 0x01 != 0 { glyphs += "⇧" }
-        if modifiers & 0x08 == 0 { glyphs += "⌘" }
-        return glyphs + character.uppercased()
+        let enabled = modifiers ^ 0x08
+        let symbols = [(4, "⌃"), (2, "⌥"), (1, "⇧"), (8, "⌘")]
+        let prefix = symbols.compactMap { mask, symbol in enabled & mask == 0 ? nil : symbol }.joined()
+        return prefix + character.uppercased()
     }
 }

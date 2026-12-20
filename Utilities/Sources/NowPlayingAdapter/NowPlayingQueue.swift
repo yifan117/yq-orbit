@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Coordinate pending reads and validate queue snapshots and actions.
 
 import Foundation
 import ImageIO
@@ -19,15 +20,27 @@ enum NotchNativeQueue {
     private static var revision = UUID()
     private static let lifetimeLock = NSLock()
     private static var desiredRequest: UUID?
-    private static var refreshPending = false
-    private static var refreshGeneration = UUID()
+    private enum Refresh { case idle, scheduled, reading }
+    private static var refreshState = Refresh.idle
+
     private static var observer: NSObjectProtocol?
     private static let handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY)
 
     private struct Identity: Equatable {
         let pid: Int32
         let item: String
+
+        init(pid: Int32, item: String) {
+            self.pid = pid
+            self.item = item
+        }
+
+        init?(info: [String: Any]) {
+            guard let pid = info["pid"] as? Int32, let item = info["itemIdentifier"] as? String else { return nil }
+            self.init(pid: pid, item: item)
+        }
     }
+
     private struct Snapshot {
         let target: NotchNativePlayback.Target
         let identity: Identity
@@ -37,71 +50,63 @@ enum NotchNativeQueue {
     }
 
     static func configure(_ id: UUID?) {
-        lifetimeLock.lock()
-        desiredRequest = id
-        lifetimeLock.unlock()
+        lifetimeLock.withLock { desiredRequest = id }
         work.async {
-            lifetimeLock.lock()
-            let current = desiredRequest == id
-            lifetimeLock.unlock()
-            guard current else { return }
+            guard lifetimeLock.withLock({ desiredRequest == id }) else { return }
+            let center = NotificationCenter.default
+            if let observer { center.removeObserver(observer) }
+            observer = nil
             requestID = id
             revision = UUID()
-            if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
-            if id != nil {
-                observer = NotificationCenter.default.addObserver(
-                    forName: Notification.Name("kMRMediaRemoteNowPlayingPlaybackQueueDidChangeNotification"),
-                    object: nil, queue: nil) { _ in refresh() }
-                refreshNow()
-            }
+            guard id != nil else { return }
+            let change = Notification.Name("kMRMediaRemoteNowPlayingPlaybackQueueDidChangeNotification")
+            observer = center.addObserver(forName: change, object: nil, queue: nil) { _ in refresh() }
+            refreshNow()
         }
     }
 
     static func observe(_ info: [String: Any]) {
-        lifetimeLock.lock()
-        let active = desiredRequest != nil
-        lifetimeLock.unlock()
-        guard active else { return }
-        let next = (info["pid"] as? Int32).flatMap { pid in
-            (info["itemIdentifier"] as? String).map { Identity(pid: pid, item: $0) }
-        }
+        guard lifetimeLock.withLock({ desiredRequest != nil }) else { return }
+        let incoming = Identity(info: info)
         work.async {
-            guard identity != next else { return }
-            identity = next
+            if incoming == identity { return }
+            identity = incoming
             revision = UUID()
-            if requestID != nil { refreshNow() }
+            refreshNow()
         }
     }
 
+    // Notifications before the read share its result. Notifications during
+    // the read reserve one more turn behind any queued user commands.
     static func refresh() {
-        lifetimeLock.lock()
-        guard desiredRequest != nil else { lifetimeLock.unlock(); return }
-        refreshGeneration = UUID()
-        guard !refreshPending else { lifetimeLock.unlock(); return }
-        refreshPending = true
-        lifetimeLock.unlock()
-        work.async { drainRefresh() }
+        let schedule = lifetimeLock.withLock {
+            guard desiredRequest != nil else { return false }
+            defer { refreshState = .scheduled }
+            return refreshState == .idle
+        }
+        if schedule { work.async { drainRefresh() } }
     }
 
     private static func drainRefresh() {
-        lifetimeLock.lock()
-        let requested = refreshGeneration
-        lifetimeLock.unlock()
-        if requestID != nil { refreshNow() }
-        lifetimeLock.lock()
-        let again = desiredRequest != nil && requested != refreshGeneration
-        if !again { refreshPending = false }
-        lifetimeLock.unlock()
-        if again { work.async { drainRefresh() } }
+        lifetimeLock.withLock { refreshState = .reading }
+        refreshNow()
+        let repeatRead = lifetimeLock.withLock {
+            if refreshState == .scheduled && desiredRequest != nil { return true }
+            refreshState = .idle
+            return false
+        }
+        if repeatRead { work.async { drainRefresh() } }
     }
 
     private static func refreshNow() {
-        guard let requestID, isCurrent(requestID) else { return }
-        revision = UUID()
-        let snapshot = readSnapshot(covers: false)
-        guard isCurrent(requestID) else { return }
-        emit(reply(requestID, snapshot))
-        if let snapshot, !snapshot.items.isEmpty { readCovers(request: requestID, token: revision) }
+        guard let id = requestID, isCurrent(id) else { return }
+        let token = UUID()
+        revision = token
+        let result = readSnapshot(covers: false)
+        guard isCurrent(id) else { return }
+        emit(reply(id, result))
+        guard result?.items.isEmpty == false else { return }
+        readCovers(request: id, token: token)
     }
 
     private static func reply(_ request: UUID, _ snapshot: Snapshot?) -> [String: Any] {
@@ -117,157 +122,156 @@ enum NotchNativeQueue {
     }
 
     private static func readCovers(request: UUID, token: UUID) {
-        lifetimeLock.lock()
-        coverToken = token
-        lifetimeLock.unlock()
+        lifetimeLock.withLock { coverToken = token }
         covers.async {
-            lifetimeLock.lock()
-            let current = coverToken == token && desiredRequest == request
-            lifetimeLock.unlock()
-            guard current, let snapshot = readSnapshot(covers: true) else { return }
+            let wanted = lifetimeLock.withLock { desiredRequest == request && coverToken == token }
+            guard wanted, let enriched = readSnapshot(covers: true) else { return }
             work.async {
-                guard requestID == request, revision == token, isCurrent(request) else { return }
-                emit(reply(request, snapshot))
+                if revision == token && requestID == request && isCurrent(request) {
+                    emit(reply(request, enriched))
+                }
             }
         }
     }
 
     static func play(_ selected: NotchQueueSelection) {
         work.async {
-            let request = selected.requestID
-            let identifier = selected.itemIdentifier
-            guard selected.isValid, requestID == request, isCurrent(request),
-                  let fresh = readSnapshot(covers: false), fresh.canPlay,
-                  let current = fresh.items.first(where: { $0["id"] as? String == identifier }),
-                  let offset = current["offset"] as? Int,
-                  selected.matches(pid: fresh.identity.pid, currentIdentifier: fresh.identity.item,
-                                   itemIdentifier: identifier, offset: offset),
-                  let offsetKey = NotchNativePlayback.stringConstant("kMRMediaRemoteOptionPlaybackQueueOffset"),
-                  let itemKey = NotchNativePlayback.stringConstant("kMRMediaRemoteOptionContentItemID"), isCurrent(request) else {
-                emit(["queueAction": request.uuidString, "queueActionOK": false])
+            let id = selected.requestID
+            guard selected.isValid, id == requestID, isCurrent(id),
+                  let queue = readSnapshot(covers: false), issue(selected, in: queue) else {
+                emit(["queueAction": id.uuidString, "queueActionOK": false])
                 return
             }
-            guard NotchNativePlayback.target?.pid == fresh.target.pid,
-                  NotchNativePlayback.send(131, options: [offsetKey: offset, itemKey: identifier] as CFDictionary, to: fresh.target) else {
-                emit(["queueAction": request.uuidString, "queueActionOK": false])
-                return
-            }
-            // A transport acceptance is not proof that a player changed songs.
-            // Observe the target identifier before reporting the action as done.
-            let token = revision
-            verify(request: request, target: identifier, pid: fresh.identity.pid, token: token, attempts: 3)
+            verify(request: id, target: selected.itemIdentifier, pid: selected.pid, token: revision, attempts: 3)
         }
+    }
+
+    private static func issue(_ selection: NotchQueueSelection, in snapshot: Snapshot) -> Bool {
+        // Duplicate identifiers always resolve to the first native occurrence.
+        let item = selection.itemIdentifier
+        guard snapshot.canPlay,
+              let row = snapshot.items.first(where: { $0["id"] as? String == item }),
+              let index = row["offset"] as? Int,
+              selection.matches(pid: snapshot.identity.pid, currentIdentifier: snapshot.identity.item,
+                                itemIdentifier: item, offset: index),
+              let position = NotchNativePlayback.stringConstant("kMRMediaRemoteOptionPlaybackQueueOffset"),
+              let identifier = NotchNativePlayback.stringConstant("kMRMediaRemoteOptionContentItemID") else { return false }
+        guard isCurrent(selection.requestID), NotchNativePlayback.target?.pid == snapshot.target.pid else { return false }
+        let options: [String: Any] = [position: index, identifier: item]
+        return NotchNativePlayback.send(131, options: options as CFDictionary, to: snapshot.target)
     }
 
     private static func verify(request: UUID, target: String, pid: Int32, token: UUID, attempts: Int) {
         work.asyncAfter(deadline: .now() + 0.5) {
-            guard requestID == request, isCurrent(request) else { return }
-            let current = currentIdentity()
-            if current == Identity(pid: pid, item: target) {
-                emit(["queueAction": request.uuidString, "queueActionOK": true])
-                refreshNow()
-            } else if attempts > 1, revision == token, current?.pid == pid {
+            guard request == requestID && isCurrent(request) else { return }
+            let observed = currentIdentity()
+            let success = observed == Identity(pid: pid, item: target)
+            if !success && attempts > 1 && revision == token && observed?.pid == pid {
                 verify(request: request, target: target, pid: pid, token: token, attempts: attempts - 1)
-            } else {
-                emit(["queueAction": request.uuidString, "queueActionOK": false])
-                refreshNow()
+                return
             }
+            emit(["queueAction": request.uuidString, "queueActionOK": success])
+            refreshNow()
         }
+    }
+
+    // Only the waiting call consumes the value, and only after the callback
+    // has finished writing. A timeout leaves no shared state for a late reply.
+    private static func response<Value>(within seconds: TimeInterval,
+                                        start: (@escaping (Value?) -> Void) -> Void) -> Value? {
+        let done = DispatchSemaphore(value: 0)
+        var result: Value?
+        start { value in
+            result = value
+            done.signal()
+        }
+        return done.wait(timeout: .now() + seconds) == .success ? result : nil
     }
 
     private static func currentIdentity(target: NotchNativePlayback.Target? = NotchNativePlayback.target) -> Identity? {
         guard let target, target.isRunning else { return nil }
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var item: String?
-        group.enter()
-        NotchNativePlayback.readInfo(target, artwork: false, queue: callbacks) { value in
-            lock.lock()
-            item = value?["kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] as? String
-            lock.unlock()
-            group.leave()
+        return response(within: 1) { finish in
+            NotchNativePlayback.readInfo(target, artwork: false, queue: callbacks) { info in
+                guard let item = info?["kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] as? String,
+                      NotchPlaybackCommand.validIdentifier(item) else { finish(nil); return }
+                finish(Identity(pid: target.pid, item: item))
+            }
         }
-        guard group.wait(timeout: .now() + 1) == .success else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        guard let item, NotchPlaybackCommand.validIdentifier(item) else { return nil }
-        return Identity(pid: target.pid, item: item)
+    }
+
+    private static func makeRequest(covers: Bool) -> NSObject? {
+        typealias Create = @convention(c) (AnyObject, Selector, NSRange) -> Unmanaged<AnyObject>?
+        let selector = NSSelectorFromString("defaultPlaybackQueueRequestWithRange:")
+        guard let factory = NSClassFromString("MRPlaybackQueueRequest"),
+              let method = class_getClassMethod(factory, selector),
+              let encoding = method_getTypeEncoding(method), String(cString: encoding).contains("{_NSRange=QQ}") else { return nil }
+        let create = unsafeBitCast(method_getImplementation(method), to: Create.self)
+        let bounds = NSRange(location: 0, length: NotchQueueSelection.maximumItems + 1)
+        guard let request = create(factory, selector, bounds)?.takeUnretainedValue() as? NSObject,
+              setFlag(request, "setIncludeMetadata:"), setFlag(request, "setIncludeInfo:") else { return nil }
+        if covers {
+            for setter in ["setArtworkWidth:", "setArtworkHeight:"] {
+                guard setDimension(request, setter, Double(coverPixels)) else { return nil }
+            }
+        }
+        return request
     }
 
     private static func readSnapshot(covers: Bool) -> Snapshot? {
-        typealias Create = @convention(c) (AnyObject, Selector, NSRange) -> Unmanaged<AnyObject>?
-        typealias Read = @convention(c) (AnyObject, AnyObject, DispatchQueue, @escaping @convention(block) (AnyObject?, NSError?) -> Void) -> Void
-        guard let target = NotchNativePlayback.target, let before = currentIdentity(target: target),
+        typealias Read = @convention(c) (AnyObject, AnyObject, DispatchQueue,
+            @escaping @convention(block) (AnyObject?, NSError?) -> Void) -> Void
+        guard let target = NotchNativePlayback.target, let anchor = currentIdentity(target: target),
               let read = function(handle, "MRMediaRemoteRequestNowPlayingPlaybackQueueForPlayerSync", as: Read.self),
-              let factory = NSClassFromString("MRPlaybackQueueRequest"),
-              let method = class_getClassMethod(factory, NSSelectorFromString("defaultPlaybackQueueRequestWithRange:")),
-              let encoding = method_getTypeEncoding(method), String(cString: encoding).contains("{_NSRange=QQ}"),
-              let request = unsafeBitCast(method_getImplementation(method), to: Create.self)(
-                factory, NSSelectorFromString("defaultPlaybackQueueRequestWithRange:"), NSRange(location: 0, length: NotchQueueSelection.maximumItems + 1))?
-                .takeUnretainedValue() as? NSObject,
-              setFlag(request, "setIncludeMetadata:"), setFlag(request, "setIncludeInfo:"),
-              !covers || setDimension(request, "setArtworkWidth:", Double(coverPixels))
-                && setDimension(request, "setArtworkHeight:", Double(coverPixels)) else { return nil }
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var received: NSObject?
-        group.enter()
-        read(request, target.path, callbacks) { queue, error in
-            lock.lock()
-            if error == nil { received = queue as? NSObject }
-            lock.unlock()
-            group.leave()
+              let request = makeRequest(covers: covers) else { return nil }
+
+        let answer: NSObject? = response(within: covers ? 3 : 1.5) { finish in
+            read(request, target.path, callbacks) { result, error in
+                finish(error == nil ? result as? NSObject : nil)
+            }
         }
-        guard group.wait(timeout: .now() + (covers ? 3 : 1.5)) == .success else { return nil }
-        lock.lock()
-        let answer = received
-        lock.unlock()
+        func unchanged() -> Bool {
+            currentIdentity(target: target) == anchor && NotchNativePlayback.target?.pid == target.pid
+        }
         guard let answer, let items = object(answer, "contentItems") as? [NSObject],
-              !items.isEmpty, items.count <= NotchQueueSelection.maximumItems + 1,
-              object(items[0], "identifier") as? String == before.item,
-              currentIdentity(target: target) == before, NotchNativePlayback.target?.pid == target.pid else { return nil }
-        var rows: [[String: Any]] = []
-        for (offset, item) in items.enumerated().dropFirst() {
-            guard let identifier = object(item, "identifier") as? String, NotchPlaybackCommand.validIdentifier(identifier),
-                  let metadata = object(item, "metadata") as? NSObject,
-                  let title = object(metadata, "title") as? String, !title.isEmpty else { continue }
-            // Retain the native offset when an incomplete entry is omitted.
-            // Reindexing filtered metadata could play a different song.
-            var row: [String: Any] = ["id": identifier, "offset": offset, "title": String(title.prefix(1024)),
-                                      "artist": String((object(metadata, "trackArtistName") as? String ?? "").prefix(1024))]
-            if covers, let cover = cover(of: item) { row["artworkBase64"] = cover.base64EncodedString() }
-            rows.append(row)
-        }
-        // A player that publishes only its playing song still answers with
-        // that one song. Without a queue it can play from, nothing after it
-        // means it shares no queue, not that its queue is empty. A command
-        // list that did not arrive in time proves neither.
-        let playsFromQueue = supportsPlayItem(target: target)
-        guard items.count > 1 || playsFromQueue != false else { return nil }
-        let canPlay = target.allowsDirectCommands && target.itemIdentifier != nil && playsFromQueue == true
-        guard currentIdentity(target: target) == before, NotchNativePlayback.target?.pid == target.pid else { return nil }
-        return Snapshot(target: target, identity: before, items: rows, canPlay: canPlay,
-                        currentCover: covers ? cover(of: items[0]) : nil)
+              let playing = items.first, items.count <= NotchQueueSelection.maximumItems + 1,
+              object(playing, "identifier") as? String == anchor.item, unchanged() else { return nil }
+
+        // Filter after enumerating so unavailable tracks still occupy their native positions.
+        let rows = items.indices.dropFirst().compactMap { row(items[$0], offset: $0, covers: covers) }
+        let support = supportsPlayItem(target: target)
+        // A missing capability response cannot rule out a shared, empty queue.
+        if items.count == 1 && support == false { return nil }
+        guard unchanged() else { return nil }
+        let actionable = support == true && target.allowsDirectCommands && target.itemIdentifier != nil
+        return Snapshot(target: target, identity: anchor, items: rows, canPlay: actionable,
+                        currentCover: covers ? cover(of: playing) : nil)
     }
 
-    /// Nil when the player's commands could not be read in time.
+    private static func row(_ item: NSObject, offset: Int, covers: Bool) -> [String: Any]? {
+        guard let id = object(item, "identifier") as? String, NotchPlaybackCommand.validIdentifier(id),
+              let details = object(item, "metadata") as? NSObject else { return nil }
+        func text(_ property: String) -> String {
+            String((object(details, property) as? String ?? "").prefix(1024))
+        }
+        let title = text("title")
+        guard !title.isEmpty else { return nil }
+        var fields: [String: Any] = ["offset": offset, "id": id, "artist": text("trackArtistName"), "title": title]
+        if covers { fields["artworkBase64"] = cover(of: item)?.base64EncodedString() }
+        return fields
+    }
+
     private static func supportsPlayItem(target: NotchNativePlayback.Target) -> Bool? {
         typealias ID = @convention(c) (AnyObject) -> Int32
         typealias Enabled = @convention(c) (AnyObject) -> Bool
         guard let id = function(handle, "MRMediaRemoteCommandInfoGetCommand", as: ID.self),
               let enabled = function(handle, "MRMediaRemoteCommandInfoGetEnabled", as: Enabled.self) else { return nil }
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var supported: Bool?
-        group.enter()
-        NotchNativePlayback.supportedCommands(target, queue: callbacks) { commands in
-            let value = commands?.contains(where: { id($0 as AnyObject) == 131 && enabled($0 as AnyObject) })
-            lock.lock(); supported = value; lock.unlock(); group.leave()
+        return response(within: 0.3) { finish in
+            NotchNativePlayback.supportedCommands(target, queue: callbacks) { commands in
+                finish(commands.map { commands in
+                    commands.contains(where: { id($0 as AnyObject) == 131 && enabled($0 as AnyObject) })
+                })
+            }
         }
-        guard group.wait(timeout: .now() + 0.3) == .success else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        return supported
     }
 
     private static func cover(of item: NSObject) -> Data? {
@@ -311,8 +315,6 @@ enum NotchNativeQueue {
     }
 
     private static func isCurrent(_ request: UUID) -> Bool {
-        lifetimeLock.lock()
-        defer { lifetimeLock.unlock() }
-        return desiredRequest == request
+        lifetimeLock.withLock { desiredRequest == request }
     }
 }

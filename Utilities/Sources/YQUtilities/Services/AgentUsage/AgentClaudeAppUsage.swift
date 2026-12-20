@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Decode desktop samples by schema and resolve window expiry by kind.
+// YQ Software Solutions modification 2026-12-20 — Advance through chronological observations when testing scheduled renewals.
 
 import Darwin
 import Foundation
@@ -35,25 +37,36 @@ enum AgentClaudeAppUsage {
     /// Keep the allowance and its displayed date scoped to the same login.
     static func history(home: URL, profile: ClaudeAccountProfile.Reading, reusing cached: History? = nil) -> History? {
         guard !profile.rejected else { return nil }
+        func admissible(_ file: stat) -> Bool {
+            file.st_mode & S_IFMT == S_IFREG && (0...maximumSize).contains(Int(file.st_size))
+        }
         let path = historyURL(home: home).path
-        var info = stat()
-        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maximumSize else { return nil }
+        var candidate = stat()
+        guard lstat(path, &candidate) == 0, admissible(candidate) else { return nil }
+
+        // Only the open file can supply the cache key and expected byte count.
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maximumSize else { return nil }
-        let version = ClaudeAccountProfile.FileVersion(info)
-        if let cached, cached.version == version { return cached }
-        // Retry I/O failures. A malformed file only needs decoding once.
-        guard let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: maximumSize + 1),
-              data.count == info.st_size, data.count <= maximumSize else { return nil }
-        let samples = Self.samples(from: data) ?? []
-        // A partial login cannot identify a tagged organization. Older
-        // Desktop files without organization tags still work.
-        if let identity = profile.identity, identity.organization == nil, samples.contains(where: { $0.organization != nil }) {
-            return History(version: version, samples: [])
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, admissible(opened) else { return nil }
+        let version = ClaudeAccountProfile.FileVersion(opened)
+        if let cached, version == cached.version { return cached }
+
+        // Read one extra byte to detect growth. Retry short reads but cache invalid JSON.
+        guard let data = try? handle.read(upToCount: Int(opened.st_size) + 1),
+              data.count == opened.st_size else { return nil }
+        let decoded = samples(from: data) ?? []
+        let selected: [Sample]
+        switch profile.identity {
+        case nil: selected = decoded
+        case let identity? where identity.organization == nil:
+            // A partial login can only use history without any organisation tags.
+            selected = decoded.allSatisfy { $0.organization == nil } ? decoded : []
+        case let identity?: selected = readings(decoded, organization: identity.organization)
         }
-        return History(version: version, samples: readings(samples, organization: profile.identity?.organization))
+        return History(version: version, samples: selected)
     }
 
     struct Sample: Equatable {
@@ -73,22 +86,16 @@ enum AgentClaudeAppUsage {
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let version = (json["version"] as? NSNumber)?.intValue, version == 1 || version == 2,
               let entries = json["samples"] as? [[String: Any]] else { return nil }
-        var result: [Sample] = []
-        for entry in entries {
-            guard let milliseconds = (entry["t"] as? NSNumber)?.doubleValue, milliseconds.isFinite,
-                  milliseconds > 0 else { continue }
-            // The first version kept its two windows beside the time.
-            let values = version == 1 ? entry : (entry["u"] as? [String: Any] ?? [:])
-            var used: [String: Double] = [:]
-            for window in windows {
-                guard let number = values[window.key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-                      number.doubleValue.isFinite else { continue }
-                used[window.key] = min(100, max(0, number.doubleValue))
+        return entries.compactMap { entry -> Sample? in
+            guard let time = (entry["t"] as? NSNumber)?.doubleValue, time > 0, time.isFinite else { return nil }
+            let fields = version == 1 ? entry : entry["u"] as? [String: Any] ?? [:]
+            let usage = windows.reduce(into: [String: Double]()) { values, spec in
+                guard let number = fields[spec.key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return }
+                let percent = number.doubleValue
+                if percent.isFinite { values[spec.key] = max(0, min(percent, 100)) }
             }
-            result.append(Sample(date: Date(timeIntervalSince1970: milliseconds / 1_000),
-                                 organization: entry["org"] as? String, used: used))
-        }
-        return result.sorted { $0.date < $1.date }
+            return Sample(date: Date(timeIntervalSince1970: time / 1000), organization: entry["org"] as? String, used: usage)
+        }.sorted { $0.date < $1.date }
     }
 
     /// The latest reading as limit windows. The file keeps percentages, not
@@ -102,24 +109,23 @@ enum AgentClaudeAppUsage {
         guard let latest = samples.last, latest.date <= now.addingTimeInterval(300),
               now.timeIntervalSince(latest.date) < 7 * 86_400 else { return nil }
         let history = samples.filter { $0.organization == latest.organization }
-        var result: [AgentLimitWindow] = []
-        for window in windows {
-            guard let used = latest.used[window.key] else { continue }
-            let length = TimeInterval(window.minutes) * 60
-            // An old reading says nothing about a session that renewed since.
-            if window.kind == .session, now.timeIntervalSince(latest.date) >= length { continue }
-            let session = window.kind == .session
-                ? sessionEnd(history, used: used, start: sessionStart, length: length) : nil
-            let resets = window.kind == .session
-                ? session?.latest
-                : renewal(history, key: window.key, length: length, after: latest.date)
-            // A window that renewed after the reading has spent an unknown
-            // amount since, and without a date a day-old week may have too.
-            if let resets, resets <= now { continue }
-            if resets == nil, now.timeIntervalSince(latest.date) >= 86_400 { continue }
-            result.append(AgentLimitWindow(id: "claude.\(window.key)", kind: window.kind, minutes: window.minutes,
-                                           scope: window.scope, usedPercent: used, resetsAt: resets,
-                                           estimatedResetsAt: session?.estimate))
+        let age = now.timeIntervalSince(latest.date)
+        let result = windows.compactMap { spec -> AgentLimitWindow? in
+            guard let usage = latest.used[spec.key] else { return nil }
+            let duration = TimeInterval(spec.minutes) * 60
+            let deadline: Date?
+            var estimate: Date?
+            if spec.kind == .session {
+                guard age < duration else { return nil }
+                let span = sessionEnd(history, used: usage, start: sessionStart, length: duration)
+                deadline = span?.latest
+                estimate = span?.estimate
+            } else {
+                deadline = renewal(history, key: spec.key, length: duration, after: latest.date)
+            }
+            guard deadline.map({ $0 > now }) ?? (age < 86_400) else { return nil }
+            return AgentLimitWindow(id: "claude.\(spec.key)", kind: spec.kind, minutes: spec.minutes,
+                                    scope: spec.scope, usedPercent: usage, resetsAt: deadline, estimatedResetsAt: estimate)
         }
         guard !result.isEmpty else { return nil }
         return AgentLimits(provider: .claude, windows: result, observedAt: latest.date, source: .claudeApp)
@@ -207,20 +213,25 @@ enum AgentClaudeAppUsage {
     /// the schedule's renewals go by without a drop, as when a plan change
     /// moves it.
     private static func renewal(_ history: [Sample], key: String, length: TimeInterval, after reading: Date) -> Date? {
-        let drops = history.indices.dropFirst().compactMap { index -> Drop? in
-            guard let before = history[index - 1].used[key], let after = history[index].used[key],
-                  after + 1 < before else { return nil }
-            return Drop(earliest: history[index - 1].date, latest: history[index].date)
+        var drops = [Drop]()
+        for (left, right) in zip(history, history.dropFirst()) {
+            if let start = left.used[key], let end = right.used[key], end + 1 < start {
+                drops.append(Drop(earliest: left.date, latest: right.date))
+            }
         }
         guard let last = drops.last else { return nil }
         var moment = last.moment
         for index in drops.indices.reversed() {
-            let spans = drops.indices.filter { $0 != index }.compactMap {
-                confirmation(of: drops[index], by: drops[$0], length: length)
+            // Keep the intersection and latest supporting observation without storing every pair.
+            let candidate = drops[index]
+            var agreed: Drop? = candidate
+            var support: Drop?
+            for partner in drops.indices where partner != index {
+                guard let span = confirmation(of: candidate, by: drops[partner], length: length) else { continue }
+                support = span
+                agreed = agreed?.overlap(span)
             }
-            guard let newest = spans.last else { continue }
-            // Partners that disagree on where the renewal lies leave the newest to speak.
-            let agreed = spans.reduce(Optional(drops[index])) { $0?.overlap($1) }
+            guard let newest = support else { continue }
             let confirmed = (agreed ?? newest).moment
             if !missed(confirmed, history: history, drops: drops, key: key, length: length, until: reading) {
                 moment = confirmed
@@ -238,13 +249,32 @@ enum AgentClaudeAppUsage {
     /// schedule once it shows; until then the last drop stands.
     private static func missed(_ moment: Date, history: [Sample], drops: [Drop], key: String,
                                length: TimeInterval, until reading: Date) -> Bool {
+        // Both lists follow the desktop history's chronological order. Once
+        // an observation or drop falls behind the hour, no later week needs it.
+        var samples = history[...]
+        var changes = drops[...]
         var next = moment.addingTimeInterval(length)
         while next <= reading {
-            let start = next.addingTimeInterval(-3_600), end = next.addingTimeInterval(3_600)
-            if let before = history.last(where: { $0.date >= start && $0.date < next && $0.used[key] != nil })?.used[key],
-               let after = history.first(where: { $0.date > next && $0.date <= end && $0.used[key] != nil })?.used[key],
-               before >= 10, after + 1 >= before,
-               !drops.contains(where: { $0.latest >= start && $0.earliest <= end }) { return true }
+            let start = next.addingTimeInterval(-3_600)
+            let end = next.addingTimeInterval(3_600)
+            samples = samples.drop(while: { $0.date < start })
+            changes = changes.drop(while: { $0.latest < start })
+
+            // Only the nearest readings for this allowance count. A sample
+            // exactly at renewal cannot establish usage on either side.
+            var before: Double?
+            var after: Double?
+            for sample in samples {
+                if sample.date > end { break }
+                guard let usage = sample.used[key] else { continue }
+                if sample.date < next { before = usage }
+                if sample.date > next {
+                    after = usage
+                    break
+                }
+            }
+            let sawDrop = changes.first.map { $0.earliest <= end } ?? false
+            if let before, let after, before >= 10, after + 1 >= before, !sawDrop { return true }
             next.addTimeInterval(length)
         }
         return false

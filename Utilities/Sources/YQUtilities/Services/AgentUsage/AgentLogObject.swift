@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Index envelopes with a bounded scanner and parse decimal fields in place.
 
 import Darwin
 import Foundation
@@ -14,100 +15,117 @@ struct AgentLogObject {
     init?(_ data: Data, range: Range<Int>? = nil, firstArrayElement: Bool = false) {
         let range = range ?? 0..<data.count
         guard range.lowerBound >= 0, range.upperBound <= data.count else { return nil }
-        let fields: [String: Range<Int>]? = data.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            var position = range.lowerBound
-            func space() {
-                while position < range.upperBound, [9, 10, 13, 32].contains(bytes[position]) { position += 1 }
+        let fields = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> [String: Range<Int>]? in
+            var scan = Scanner(bytes: raw.bindMemory(to: UInt8.self), index: range.lowerBound, end: range.upperBound)
+            if firstArrayElement && !scan.take(UInt8(ascii: "[")) { return nil }
+            guard scan.take(UInt8(ascii: "{")) else { return nil }
+            var index: [String: Range<Int>] = [:]
+            if scan.next != UInt8(ascii: "}") {
+                repeat {
+                    guard scan.next == UInt8(ascii: "\"") else { return nil }
+                    let start = scan.index
+                    guard scan.skipString(), scan.index - start <= 256,
+                          let name = Self.string(data, range: start..<scan.index),
+                          index[name] == nil, scan.take(UInt8(ascii: ":")), scan.next != nil else { return nil }
+                    let offset = scan.index
+                    guard scan.skipField() else { return nil }
+                    index[name] = offset..<scan.index
+                } while scan.take(UInt8(ascii: ","))
             }
-            func quoted() -> Range<Int>? {
-                let start = position
-                guard position < range.upperBound, bytes[position] == 0x22 else { return nil }
-                position += 1
-                while position < range.upperBound {
-                    guard let base = bytes.baseAddress,
-                          let found = memchr(base + position, 0x22, range.upperBound - position) else { return nil }
-                    let quote = base.distance(to: found.assumingMemoryBound(to: UInt8.self))
-                    var back = quote
-                    while back > start, bytes[back - 1] == 0x5C { back -= 1 }
-                    position = quote + 1
-                    if (quote - back).isMultiple(of: 2) { return start..<position }
-                }
-                return nil
-            }
-            func value() -> Range<Int>? {
-                let start = position
-                guard position < range.upperBound else { return nil }
-                if bytes[position] == 0x22 { return quoted() }
-                if bytes[position] == 0x7B || bytes[position] == 0x5B {
-                    var closing: [UInt8] = []
-                    repeat {
-                        guard position < range.upperBound else { return nil }
-                        switch bytes[position] {
-                        case 0x22:
-                            guard quoted() != nil else { return nil }
-                            continue
-                        case 0x7B: closing.append(0x7D)
-                        case 0x5B: closing.append(0x5D)
-                        case 0x7D, 0x5D:
-                            guard closing.popLast() == bytes[position] else { return nil }
-                        default: break
-                        }
-                        guard closing.count <= 128 else { return nil }
-                        position += 1
-                    } while !closing.isEmpty
-                } else {
-                    while position < range.upperBound, ![9, 10, 13, 32, 0x2C, 0x7D].contains(bytes[position]) {
-                        position += 1
-                    }
-                }
-                return position > start ? start..<position : nil
-            }
-            space()
+            guard scan.take(UInt8(ascii: "}")) else { return nil }
+            let trailer = scan.next
             if firstArrayElement {
-                guard position < range.upperBound, bytes[position] == 0x5B else { return nil }
-                position += 1
-                space()
+                return trailer == UInt8(ascii: ",") || trailer == UInt8(ascii: "]") ? index : nil
             }
-            guard position < range.upperBound, bytes[position] == 0x7B else { return nil }
-            position += 1
-            space()
-            var fields: [String: Range<Int>] = [:]
-            if position < range.upperBound, bytes[position] != 0x7D {
-                while true {
-                    guard let keyRange = quoted(), keyRange.count <= 256,
-                          let key = Self.string(data, range: keyRange),
-                          fields[key] == nil else { return nil }
-                    space()
-                    guard position < range.upperBound, bytes[position] == 0x3A else { return nil }
-                    position += 1
-                    space()
-                    guard let field = value() else { return nil }
-                    fields[key] = field
-                    space()
-                    guard position < range.upperBound else { return nil }
-                    if bytes[position] != 0x2C { break }
-                    position += 1
-                    space()
-                }
-            }
-            guard position < range.upperBound, bytes[position] == 0x7D else { return nil }
-            position += 1
-            space()
-            if firstArrayElement {
-                guard position < range.upperBound, [0x2C, 0x5D].contains(bytes[position]) else { return nil }
-                return fields
-            }
-            return position == range.upperBound ? fields : nil
+            return trailer == nil ? index : nil
         }
         guard let fields else { return nil }
         self.data = data
         self.fields = fields
     }
 
+    /// Exists only inside withUnsafeBytes. Offsets stay relative to the original line.
+    private struct Scanner {
+        let bytes: UnsafeBufferPointer<UInt8>
+        var index: Int
+        let end: Int
+
+        var next: UInt8? {
+            mutating get {
+                while index < end {
+                    switch bytes[index] {
+                    case 9, 10, 13, 32: index += 1
+                    default: return bytes[index]
+                    }
+                }
+                return nil
+            }
+        }
+
+        mutating func take(_ byte: UInt8) -> Bool {
+            guard next == byte else { return false }
+            index += 1
+            return true
+        }
+
+        mutating func skipString() -> Bool {
+            guard index < end, bytes[index] == UInt8(ascii: "\""), let base = bytes.baseAddress else { return false }
+            index += 1
+            while index < end {
+                guard let hit = memchr(base + index, Int32(UInt8(ascii: "\"")), end - index) else { return false }
+                let quote = base.distance(to: hit.assumingMemoryBound(to: UInt8.self))
+                var cursor = quote
+                var escaped = false
+                while cursor > index && bytes[cursor - 1] == UInt8(ascii: "\\") {
+                    cursor -= 1
+                    escaped.toggle()
+                }
+                index = quote + 1
+                if !escaped { return true }
+            }
+            return false
+        }
+
+        mutating func skipField() -> Bool {
+            switch bytes[index] {
+            case UInt8(ascii: "\""): return skipString()
+            case UInt8(ascii: "["), UInt8(ascii: "{"): return skipContainer(remaining: 128)
+            default:
+                let start = index
+                while index < end {
+                    switch bytes[index] {
+                    case 9, 10, 13, 32, UInt8(ascii: ","), UInt8(ascii: "}"): return index > start
+                    default: index += 1
+                    }
+                }
+                return false
+            }
+        }
+
+        // Validate balanced delimiters without constructing the contents of a tool result.
+        mutating func skipContainer(remaining: Int) -> Bool {
+            guard remaining > 0 else { return false }
+            let closing = bytes[index] == UInt8(ascii: "[") ? UInt8(ascii: "]") : UInt8(ascii: "}")
+            index += 1
+            while index < end {
+                switch bytes[index] {
+                case UInt8(ascii: "\""):
+                    if !skipString() { return false }
+                case UInt8(ascii: "["), UInt8(ascii: "{"):
+                    if !skipContainer(remaining: remaining - 1) { return false }
+                case UInt8(ascii: "]"), UInt8(ascii: "}"):
+                    index += 1
+                    return bytes[index - 1] == closing
+                default: index += 1
+                }
+            }
+            return false
+        }
+    }
+
     func value(_ key: String) -> Any? {
         guard let range = fields[key] else { return nil }
-        if data[range.lowerBound] == 0x22 { return Self.string(data, range: range) }
+        if data[range.lowerBound] == UInt8(ascii: "\"") { return Self.string(data, range: range) }
         return try? JSONSerialization.jsonObject(with: data.subdata(in: range), options: .fragmentsAllowed)
     }
 
@@ -122,9 +140,13 @@ struct AgentLogObject {
     }
 
     func unsignedInteger(_ key: String) -> Int? {
-        guard let range = fields[key], (1...15).contains(range.count),
-              data[range].allSatisfy({ (48...57).contains($0) }) else { return nil }
-        return Int(String(decoding: data[range], as: UTF8.self))
+        guard let range = fields[key], range.count <= 15 else { return nil }
+        var result = 0
+        for byte in data[range] {
+            guard (48...57).contains(byte) else { return nil }
+            result = result * 10 + Int(byte - 48)
+        }
+        return result
     }
 
     private static func string(_ data: Data, range: Range<Int>) -> String? {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Resolve slider and nested scroll view priority.
 
 import AppKit
 
@@ -23,11 +24,7 @@ enum HorizontalWheelScrolling {
     /// event was used.
     static func handle(_ event: NSEvent) -> Bool {
         guard event.type == .scrollWheel, let cgEvent = event.cgEvent else { return false }
-        let traits = ScrollWheelEventTraits(
-            isContinuous: cgEvent.getIntegerValueField(.scrollWheelEventIsContinuous) != 0,
-            momentumPhase: cgEvent.getIntegerValueField(.scrollWheelEventMomentumPhase),
-            scrollPhase: cgEvent.getIntegerValueField(.scrollWheelEventScrollPhase),
-            scrollCount: cgEvent.getIntegerValueField(.scrollWheelEventScrollCount))
+        let traits = ScrollWheelEventTraits(cgEvent)
         let secondsSinceGesturePhase = lastGesturePhaseTimestamp.map { event.timestamp - $0 }
         if traits.momentumPhase != 0 || traits.scrollPhase != 0 { lastGesturePhaseTimestamp = event.timestamp }
         // Trackpads swipe sideways on their own; modifier combinations keep
@@ -45,19 +42,19 @@ enum HorizontalWheelScrolling {
     /// The strip holding `view`, when it scrolls only sideways and nothing
     /// around it scrolls down.
     static func sidewaysStrip(at view: NSView) -> NSScrollView? {
-        guard !sequence(first: view, next: { $0.superview }).contains(where: {
-            ($0 as? SliderScrollTarget)?.acceptsSliderScroll == true
-        }), let strip = (view as? NSScrollView) ?? view.enclosingScrollView else { return nil }
-        var enclosing = strip.superview?.enclosingScrollView
-        var enclosingScrollsVertically = false
-        while let outer = enclosing, !enclosingScrollsVertically {
-            enclosingScrollsVertically = scrolls(outer, vertically: true)
-            enclosing = outer.superview?.enclosingScrollView
+        // A slider anywhere along the responder path retains priority.
+        var ancestor: NSView? = view
+        while let current = ancestor {
+            if (current as? SliderScrollTarget)?.acceptsSliderScroll == true { return nil }
+            ancestor = current.superview
         }
-        return ScrollWheelSupport.wheelMovesStripSideways(
+        guard let strip = (view as? NSScrollView) ?? view.enclosingScrollView else { return nil }
+        let parents = sequence(first: strip, next: { $0.superview?.enclosingScrollView }).dropFirst()
+        let eligible = ScrollWheelSupport.wheelMovesStripSideways(
             stripScrollsHorizontally: scrolls(strip, vertically: false),
             stripScrollsVertically: scrolls(strip, vertically: true),
-            enclosingScrollsVertically: enclosingScrollsVertically) ? strip : nil
+            enclosingScrollsVertically: parents.contains { scrolls($0, vertically: true) })
+        return eligible ? strip : nil
     }
 
     static func scroll(_ strip: NSScrollView, sideways event: CGEvent) -> Bool {

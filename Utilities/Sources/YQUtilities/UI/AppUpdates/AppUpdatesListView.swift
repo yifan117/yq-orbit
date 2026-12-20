@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import SwiftUI
@@ -339,7 +340,8 @@ struct AppUpdatesListView: View {
     }
 
     private func row(_ item: AppUpdatesSupport.Item) -> some View {
-        HStack(spacing: 9) {
+        let labels = presentation(for: item)
+        return HStack(spacing: 9) {
             if item.isSelectable {
                 Toggle(isOn: Binding(get: { updates.selection.contains(item.id) },
                                      set: { _ in updates.toggle(item) })) {
@@ -365,7 +367,7 @@ struct AppUpdatesListView: View {
                         .font(.system(size: compact ? 11.5 : 12.5, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(sourceBadge(for: item))
+                    Text(labels.badge)
                         .font(.system(size: 8.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(UtilityStyle.accent)
                         .padding(.horizontal, 5)
@@ -382,13 +384,13 @@ struct AppUpdatesListView: View {
             Button {
                 updates.update(item)
             } label: {
-                Text(actionTitle(for: item))
+                Text(labels.action)
                     .font(.system(size: compact ? 10 : 11, weight: .medium))
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(isBusy)
-            .help(actionHint(for: item))
+            .help(labels.hint)
 
             // The context menu alone was easy to miss; same actions, visible.
             // The panel row has no width to spare for it (its badge and
@@ -436,27 +438,11 @@ struct AppUpdatesListView: View {
         return NSWorkspace.shared.icon(forFile: path)
     }
 
-    private func sourceBadge(for item: AppUpdatesSupport.Item) -> String {
+    private func presentation(for item: AppUpdatesSupport.Item) -> (badge: String, action: String, hint: String) {
         switch item.source {
-        case .packageManager: return text.homebrewBadge
-        case .appStore: return text.appStoreBadge
-        case .onlineCatalog: return text.onlineBadge
-        }
-    }
-
-    private func actionTitle(for item: AppUpdatesSupport.Item) -> String {
-        switch item.source {
-        case .packageManager: return text.updateOne
-        case .appStore: return text.appStoreBadge
-        case .onlineCatalog: return text.openApp
-        }
-    }
-
-    private func actionHint(for item: AppUpdatesSupport.Item) -> String {
-        switch item.source {
-        case .packageManager: return text.updateOne
-        case .appStore: return text.storeHint
-        case .onlineCatalog: return text.openAppHint
+        case .packageManager: return (text.homebrewBadge, text.updateOne, text.updateOne)
+        case .appStore: return (text.appStoreBadge, text.appStoreBadge, text.storeHint)
+        case .onlineCatalog: return (text.onlineBadge, text.openApp, text.openAppHint)
         }
     }
 

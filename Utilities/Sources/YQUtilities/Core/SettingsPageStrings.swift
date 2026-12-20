@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified 20 December 2026 by YQ Software Solutions for Orbit Utilities.
 
 import Foundation
 
@@ -20,30 +21,11 @@ struct SettingsPageStrings {
 
 extension FeatureStrings {
     static func settingsPages(_ language: AppLanguage) -> SettingsPageStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .uk: return .uk
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        }
+        SettingsPageStrings.translation(for: language)
     }
 }
 
-extension SettingsPageStrings {
+extension SettingsPageStrings: OrbitLanguageCatalog {
     static let uk = SettingsPageStrings(
         energyDescription: "Не давайте Mac заснути, керуйте екранами та заощаджуйте заряд акумулятора.",
         monitorDescription: "Що смуга меню й панель показують про Mac та коли попереджати вас.",

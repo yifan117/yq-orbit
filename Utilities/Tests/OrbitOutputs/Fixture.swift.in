@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// Modified by YQ Software Solutions on 2026-12-20. Simulate default writes and observation without audio hardware.
+
+enum AppFeature { case mixer, audioPriority, soundOutputSwitcher }
+enum AirPlayRouteManager {
+    static let airPlaySentinelUID = "airplay"
+    static let shared = AirPlayRouteManager.self
+    static var stops = 0
+    static func deactivate() { stops += 1 }
+}
+enum NSWorkspace {
+    static let shared = NSWorkspace.self
+    static let notificationCenter = NSWorkspace.self
+    static var removals = 0
+    static func removeObserver(_ observer: Int) { removals += 1 }
+}
+struct L10n {
+    static let shared = L10n()
+    var s: Self { self }
+    let mixerOutputUnavailable = "unavailable"
+}
+final class DispatchQueue {
+    static let main = DispatchQueue()
+    var jobs: [() -> Void] = []
+    func async(execute job: @escaping () -> Void) { jobs.append(job) }
+    func run() { while !jobs.isEmpty { jobs.removeFirst()() } }
+}
+
+final class AppVolumeMixer {
+    struct Device: Equatable {
+        let uid: String
+        let canBeDefaultOutput: Bool
+        let audioObjectID: AudioObjectID
+    }
+    static var status: OSStatus = noErr
+    static var writes: [AudioObjectID] = []
+    static func setDefaultDevice(_ id: AudioObjectID, selector: AudioObjectPropertySelector) -> OSStatus {
+        precondition(selector == kAudioHardwarePropertyDefaultOutputDevice)
+        writes.append(id)
+        return status
+    }
+
+    let halQueue = DispatchQueue()
+    var listenerInstalled = true
+    var refresh = MixerRefreshCoordinator()
+    var refreshes = 0
+    var builds = MixerEngineBuilds()
+    var engines: [String: any MixerGainTarget] = [:]
+    var reconcileAfterOutputSwitch = false
+    var changes = 0
+    var apps: [MixerApp] = [] { didSet { changes += 1 } }
+    var hiddenApps = ["hidden"]
+    var outputDevices = [Device(uid: "input", canBeDefaultOutput: false, audioObjectID: 7),
+                         Device(uid: "new", canBeDefaultOutput: true, audioObjectID: 9)]
+    var currentOutputDeviceUID: String? = "old"
+    var currentSystemSoundOutputDeviceUID: String? = "alerts"
+    var coreAudioOutputVolume: Double? = 0.5 { didSet { changes += 1 } }
+    var coreAudioOutputMuted: Bool? = false { didSet { changes += 1 } }
+    var outputSwitchError: String? { didSet { changes += 1 } }
+    var needsPermission = true
+    var processMonitoringEnabled = true
+    var wakeObserver: Int? = 1
+    var airPlayActive = true
+    var sessionRoutes = ["a": "old"]
+    var sessionVolumes = ["a": 0.5]
+    var events: [String] = []
+    func refreshApps() { refreshes += 1 }
+    func stopAll() { events.append("playback") }
+    func pruneRunningListeners(keeping objects: Set<AudioObjectID>) {
+        precondition(objects.isEmpty && !refresh.isReading)
+        events.append("processes")
+    }
+    func removeGlobalListeners() { listenerInstalled = false; events.append("global") }
+    func refreshMonitorOutput() {
+        precondition(coreAudioOutputVolume == nil && coreAudioOutputMuted == nil)
+        events.append("monitor")
+    }
+
+    // MIXER METHODS
+}
+
+let suite = TestSuite()
+let mixer = AppVolumeMixer()
+func row(_ id: String, pinned: Bool) -> MixerApp {
+    MixerApp(id: id, persistenceID: id, ownerPid: 7, name: id, audioObjects: [42], isPlaying: true,
+             selectedOutputDeviceUID: pinned ? "old" : nil, effectiveOutputDeviceUID: "old",
+             outputDeviceUnavailable: false, volume: 0.5)
+}
+let pinned = row("player", pinned: true)
+mixer.apps = [pinned, row("game", pinned: false)]
+mixer.setPriorityOutputDeviceUID("input")
+suite.expect(mixer.halQueue.jobs.isEmpty && mixer.outputSwitchError == "unavailable" && mixer.refreshes == 1,
+             "ineligible priority device schedules only rediscovery")
+let read = mixer.refresh.begin()!
+mixer.setPriorityOutputDeviceUID(" new ")
+suite.expect(AppVolumeMixer.writes.isEmpty, "priority switching leaves the main queue before writing")
+mixer.halQueue.run()
+suite.expect(AppVolumeMixer.writes == [9] && mixer.refresh.isReading && !mixer.reconcileAfterOutputSwitch,
+             "HAL completion waits for main before touching the UI")
+DispatchQueue.main.run()
+suite.expect(mixer.apps[0] == pinned && mixer.apps[1].defaultChange?.targetUID == "new"
+             && mixer.currentOutputDeviceUID == "old" && mixer.currentSystemSoundOutputDeviceUID == "alerts"
+             && mixer.outputSwitchError == nil && mixer.reconcileAfterOutputSwitch
+             && !mixer.refresh.finish(read) && mixer.refreshes == 2,
+             "priority preserves pins and leaves actual defaults to a fresh snapshot")
+
+AppVolumeMixer.status = -33
+let before = mixer.apps
+mixer.reconcileAfterOutputSwitch = false
+let changesBeforeError = mixer.changes
+for _ in 0..<2 {
+    mixer.setPriorityOutputDeviceUID("new")
+    mixer.halQueue.run()
+    DispatchQueue.main.run()
+}
+suite.expect(mixer.changes == changesBeforeError + 1, "a repeated OSStatus error publishes only once")
+suite.expect(mixer.outputSwitchError == "OSStatus -33" && !mixer.reconcileAfterOutputSwitch
+             && mixer.apps == before && mixer.refreshes == 4, "failed writes leave pending routes alone")
+
+AppVolumeMixer.status = noErr
+mixer.setPriorityOutputDeviceUID("new")
+mixer.halQueue.run()
+let stale = mixer.refresh.begin()!
+mixer.stop()
+let changes = mixer.changes
+DispatchQueue.main.run()
+suite.expect(!mixer.refresh.finish(stale) && mixer.refreshes == 4 && !mixer.reconcileAfterOutputSwitch,
+             "neither late reads nor a delayed priority completion restart a stopped mixer")
+suite.expect(mixer.events == ["playback", "processes", "global", "monitor"] && mixer.apps.isEmpty
+             && mixer.hiddenApps.isEmpty && mixer.outputDevices.isEmpty && mixer.sessionVolumes.isEmpty
+             && mixer.sessionRoutes.isEmpty && mixer.currentOutputDeviceUID == nil
+             && mixer.currentSystemSoundOutputDeviceUID == nil && mixer.outputSwitchError == nil
+             && !mixer.needsPermission && !mixer.processMonitoringEnabled, "hub teardown clears session and UI state")
+mixer.stop()
+suite.expect(changes == mixer.changes && NSWorkspace.removals == 1 && AirPlayRouteManager.stops == 1,
+             "repeat teardown avoids publishing unchanged values and releases observers once")
+suite.finish()

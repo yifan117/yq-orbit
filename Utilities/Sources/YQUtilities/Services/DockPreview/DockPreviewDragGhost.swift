@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Keep the drag surface and its fixed image dimensions together.
 
 import AppKit
 
@@ -16,8 +17,18 @@ import AppKit
 final class DockPreviewDragGhost {
     static let shared = DockPreviewDragGhost()
 
-    private var window: NSWindow?
-    private var size: CGSize = .zero
+    private struct Drag {
+        let surface: NSWindow
+        let size: CGSize
+
+        func place(at pointer: CGPoint) {
+            let rect = CGRect(x: pointer.x, y: pointer.y - size.height,
+                              width: size.width, height: size.height)
+            surface.setFrame(rect, display: true)
+        }
+    }
+
+    private var active: Drag?
 
     private static let scale: CGFloat = 0.22
     private static let opacity: CGFloat = 0.55
@@ -27,15 +38,19 @@ final class DockPreviewDragGhost {
     func begin(image: CGImage, at pointer: CGPoint) {
         end()
 
-        let size = CGSize(width: CGFloat(image.width) * Self.scale,
-                          height: CGFloat(image.height) * Self.scale)
-        guard size.width >= 1, size.height >= 1 else { return }
-        self.size = size
+        let extent = CGSize(width: CGFloat(image.width) * Self.scale,
+                            height: CGFloat(image.height) * Self.scale)
+        guard min(extent.width, extent.height) >= 1 else { return }
+        let drag = Drag(surface: makeSurface(image, size: extent), size: extent)
+        active = drag
+        drag.place(at: pointer)
+        drag.surface.orderFrontRegardless()
+    }
 
-        let ghost = NSWindow(contentRect: CGRect(origin: .zero, size: size),
-                             styleMask: [.borderless],
-                             backing: .buffered,
-                             defer: false)
+    private func makeSurface(_ image: CGImage, size: CGSize) -> NSWindow {
+        let bounds = CGRect(origin: .zero, size: size)
+        let ghost = NSWindow(contentRect: bounds, styleMask: .borderless,
+                             backing: .buffered, defer: false)
         ghost.backgroundColor = .clear
         ghost.isOpaque = false
         ghost.hasShadow = true
@@ -44,29 +59,21 @@ final class DockPreviewDragGhost {
         ghost.animationBehavior = .none
         ghost.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
 
-        let view = NSImageView(frame: CGRect(origin: .zero, size: size))
-        view.image = NSImage(cgImage: image, size: size)
+        let view = NSImageView(frame: bounds)
         view.imageScaling = .scaleAxesIndependently
         view.alphaValue = Self.opacity
+        view.image = NSImage(cgImage: image, size: size)
         ghost.contentView = view
-
-        window = ghost
-        move(to: pointer)
-        ghost.orderFrontRegardless()
+        return ghost
     }
 
-    /// `pointer` is an AppKit screen point; the ghost hangs below and right of
-    /// it so the corner the drop uses is the one under the cursor.
     func move(to pointer: CGPoint) {
-        guard let window else { return }
-        window.setFrame(CGRect(origin: CGPoint(x: pointer.x, y: pointer.y - size.height),
-                               size: size),
-                        display: true)
+        active?.place(at: pointer)
     }
 
     func end() {
-        window?.orderOut(nil)
-        window = nil
-        size = .zero
+        let previous = active
+        active = nil
+        previous?.surface.orderOut(nil)
     }
 }

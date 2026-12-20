@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import SwiftUI
@@ -219,51 +220,34 @@ private struct HomebrewOperationStatusView: View {
         }
     }
 
-    private var title: String {
+    private var resultMessage: String? {
         switch status.result {
-        case .running:
-            if status.action == .updateHomebrew {
-                return l10n.s.homebrewOperationUpdateHomebrew
-            }
-            if status.action == .upgradeAll {
-                return l10n.s.homebrewOperationUpgradeAll
-            }
-            return String(format: runningTitleFormat, packageDisplayName)
-        case .succeeded:
-            if status.action == .updateHomebrew {
-                return l10n.s.homebrewOperationUpdatedHomebrew
-            }
-            if status.action == .upgradeAll {
-                return l10n.s.homebrewOperationUpgradedAll
-            }
-            return String(format: succeededTitleFormat, packageDisplayName)
-        case .failed:
-            return String(format: l10n.s.homebrewOperationFailedFormat, packageDisplayName)
-        case .cancelled:
-            return l10n.s.homebrewOperationCancelled
-        case .needsTerminal:
-            return l10n.s.homebrewOperationTerminal
+        case .failed: return String(format: l10n.s.homebrewOperationFailedFormat, packageDisplayName)
+        case .cancelled: return l10n.s.homebrewOperationCancelled
+        case .needsTerminal: return l10n.s.homebrewOperationTerminal
+        case .running, .succeeded: return nil
+        }
+    }
+
+    private var title: String {
+        if let message = resultMessage { return message }
+        let format = status.result == .running ? runningTitleFormat : succeededTitleFormat
+        switch status.action {
+        case .updateHomebrew, .upgradeAll: return format
+        case .install, .uninstall, .upgrade: return String(format: format, packageDisplayName)
         }
     }
 
     private var phaseText: String {
-        switch status.result {
-        case .cancelled:
-            return l10n.s.homebrewOperationCancelled
-        case .failed:
-            return String(format: l10n.s.homebrewOperationFailedFormat, packageDisplayName)
-        case .needsTerminal:
-            return l10n.s.homebrewOperationTerminal
-        case .running, .succeeded:
-            switch status.phase {
-            case .preparing: return l10n.s.homebrewOperationPreparing
-            case .downloading: return l10n.s.homebrewOperationDownloading
-            case .installing: return l10n.s.homebrewOperationInstalling
-            case .uninstalling: return l10n.s.homebrewOperationUninstalling
-            case .upgrading: return l10n.s.homebrewOperationUpgrading
-            case .finalizing: return l10n.s.homebrewOperationFinalizing
-            case .refreshing: return l10n.s.homebrewOperationRefreshing
-            }
+        if let message = resultMessage { return message }
+        switch status.phase {
+        case .preparing: return l10n.s.homebrewOperationPreparing
+        case .downloading: return l10n.s.homebrewOperationDownloading
+        case .installing: return l10n.s.homebrewOperationInstalling
+        case .uninstalling: return l10n.s.homebrewOperationUninstalling
+        case .upgrading: return l10n.s.homebrewOperationUpgrading
+        case .finalizing: return l10n.s.homebrewOperationFinalizing
+        case .refreshing: return l10n.s.homebrewOperationRefreshing
         }
     }
 

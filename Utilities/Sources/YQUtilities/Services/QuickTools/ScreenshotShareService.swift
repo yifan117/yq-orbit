@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Reconcile active records once per refresh and classify upload responses.
 
 import AppKit
 import Foundation
@@ -55,20 +56,12 @@ final class ScreenshotShareService: ObservableObject {
     }
 
     func refresh(now: Date = Date()) {
-        guard let stored = try? loadRecords() else {
-            records = normalizedRecords(records, now: now)
-            scheduleExpiryRefresh(now: now)
-            return
+        let persisted = try? loadRecords()
+        let active = normalizedRecords((persisted ?? []) + records, now: now)
+        // Until a write succeeds, a removed link may still be on disk.
+        if let persisted, persisted == active || (try? saveRecords(active)) != nil {
+            removedRecordIDs.removeAll()
         }
-        let active = normalizedRecords(stored + records, now: now)
-        if active != stored {
-            guard (try? saveRecords(active)) != nil else {
-                records = active
-                scheduleExpiryRefresh(now: now)
-                return
-            }
-        }
-        removedRecordIDs.removeAll()
         records = active
         scheduleExpiryRefresh(now: now)
     }
@@ -104,25 +97,22 @@ final class ScreenshotShareService: ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
 
-        let data: Data
-        let response: URLResponse
+        let response: (Data, URLResponse)
         do {
-            (data, response) = try await session.upload(for: request, from: pngData)
+            response = try await session.upload(for: request, from: pngData)
         } catch {
             throw ScreenshotShareError.unavailable
         }
-        guard let http = response as? HTTPURLResponse else {
-            throw ScreenshotShareError.invalidResponse
+        switch (response.1 as? HTTPURLResponse)?.statusCode {
+        case 201: break
+        case 429, 503, 507: throw ScreenshotShareError.unavailable
+        case nil: throw ScreenshotShareError.invalidResponse
+        default: throw ScreenshotShareError.rejected
         }
-        guard http.statusCode == 201 else {
-            throw http.statusCode == 429 || http.statusCode == 503 || http.statusCode == 507
-                ? ScreenshotShareError.unavailable
-                : ScreenshotShareError.rejected
-        }
-        guard data.count <= 64 * 1_024,
-              let decoded = try? decoder.decode(ScreenshotShareResponse.self, from: data),
-              let record = ScreenshotSharingSupport.record(response: decoded,
-                                                            endpoint: serviceEndpoint)
+        let body = response.0
+        guard body.count <= 65_536,
+              let decoded = try? decoder.decode(ScreenshotShareResponse.self, from: body),
+              let record = ScreenshotSharingSupport.record(response: decoded, endpoint: serviceEndpoint)
         else { throw ScreenshotShareError.invalidResponse }
 
         removedRecordIDs.remove(record.id)
@@ -148,16 +138,26 @@ final class ScreenshotShareService: ObservableObject {
         if record.expiresAt > Date() {
             try await deleteRemote(record)
         }
-        removedRecordIDs.insert(record.id)
+        // The remote call can suspend. Reconcile against current state only
+        // after the link has expired or revocation has succeeded.
+        removeLocalLink(id: record.id)
+    }
+
+    private func removeLocalLink(id: String) {
+        removedRecordIDs.insert(id)
         let stored = try? loadRecords()
         let remaining = normalizedRecords((stored ?? []) + records)
         records = remaining
         scheduleExpiryRefresh()
-        // Remote deletion already succeeded (or expiration already removed
-        // the image), so a local cleanup problem must not report a false
-        // deletion failure to the person.
-        if stored != nil, (try? saveRecords(remaining)) != nil {
-            removedRecordIDs.remove(record.id)
+
+        // Never overwrite an unreadable index. A failed cleanup keeps this
+        // ID hidden until refresh can reconcile the store.
+        guard stored != nil else { return }
+        do {
+            try saveRecords(remaining)
+            removedRecordIDs.remove(id)
+        } catch {
+            return
         }
     }
 
@@ -170,22 +170,23 @@ final class ScreenshotShareService: ObservableObject {
     }
 
     private func deleteRemote(_ record: ScreenshotShareRecord) async throws {
-        let url = record.endpoint.appendingPathComponent("v1", isDirectory: true)
+        let request = deletionRequest(for: record)
+        let result = try? await session.data(for: request)
+        // A missing link is already gone. All other failures must allow retry.
+        switch (result?.1 as? HTTPURLResponse)?.statusCode {
+        case 204, 404: return
+        default: throw ScreenshotShareError.unavailable
+        }
+    }
+
+    private func deletionRequest(for record: ScreenshotShareRecord) -> URLRequest {
+        let collection = record.endpoint.appendingPathComponent("v1", isDirectory: true)
             .appendingPathComponent("screenshots", isDirectory: true)
-            .appendingPathComponent(record.id, isDirectory: false)
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: collection.appendingPathComponent(record.id, isDirectory: false))
         request.httpMethod = "DELETE"
         request.setValue("Bearer \(record.deleteToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let response: URLResponse
-        do {
-            (_, response) = try await session.data(for: request)
-        } catch {
-            throw ScreenshotShareError.unavailable
-        }
-        guard let http = response as? HTTPURLResponse,
-              http.statusCode == 204 || http.statusCode == 404
-        else { throw ScreenshotShareError.unavailable }
+        return request
     }
 
     private var storageDirectory: URL? {
@@ -194,39 +195,36 @@ final class ScreenshotShareService: ObservableObject {
     }
 
     private func loadRecords() throws -> [ScreenshotShareRecord] {
-        guard let file = storageDirectory?.appendingPathComponent("records.json") else {
-            throw ScreenshotShareError.localStorage
-        }
-        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
-        do {
-            let data = try Data(contentsOf: file)
-            return try decoder.decode([ScreenshotShareRecord].self, from: data)
-        } catch {
-            throw ScreenshotShareError.localStorage
-        }
+        guard let directory = storageDirectory else { throw ScreenshotShareError.localStorage }
+        let path = directory.appendingPathComponent("records.json").path
+        let files = FileManager.default
+        guard files.fileExists(atPath: path) else { return [] }
+
+        // A damaged index must fail the upload preflight, even when just
+        // one entry is unreadable. Replacing it would lose deletion tokens.
+        guard let bytes = files.contents(atPath: path),
+              let stored = try? decoder.decode([ScreenshotShareRecord].self, from: bytes)
+        else { throw ScreenshotShareError.localStorage }
+        return stored
     }
 
     private func saveRecords(_ records: [ScreenshotShareRecord]) throws {
-        guard let directory = storageDirectory else {
+        guard let directory = storageDirectory, PrivateFileStore.createDirectory(at: directory)
+        else { throw ScreenshotShareError.localStorage }
+
+        let index = directory.appendingPathComponent("records.json")
+        let data: Data
+        do {
+            data = try encoder.encode(records)
+        } catch {
             throw ScreenshotShareError.localStorage
         }
-        guard PrivateFileStore.createDirectory(at: directory),
-              let data = try? encoder.encode(records),
-              PrivateFileStore.write(data, to: directory.appendingPathComponent("records.json"))
-        else { throw ScreenshotShareError.localStorage }
+        guard PrivateFileStore.write(data, to: index) else { throw ScreenshotShareError.localStorage }
     }
 
     private func normalizedRecords(_ candidates: [ScreenshotShareRecord],
                                    now: Date = Date()) -> [ScreenshotShareRecord] {
-        var byID: [String: ScreenshotShareRecord] = [:]
-        for record in candidates
-        where record.expiresAt > now && !removedRecordIDs.contains(record.id) {
-            if let existing = byID[record.id], existing.expiresAt >= record.expiresAt {
-                continue
-            }
-            byID[record.id] = record
-        }
-        return byID.values.sorted { $0.expiresAt < $1.expiresAt }
+        ScreenshotSharingSupport.activeRecords(candidates, removed: removedRecordIDs, now: now)
     }
 
     private func scheduleExpiryRefresh(now: Date = Date()) {

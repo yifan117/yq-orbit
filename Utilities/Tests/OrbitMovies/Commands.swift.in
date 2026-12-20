@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// YQ modification 2026-12-20 — Use a command log in place of the editor and its window.
+
+import AppKit
+import Carbon.HIToolbox
+
+enum RecorderZoomLane { enum Kind { case zoom, text, image, blur } }
+
+final class Commands {
+    var model: Commands { self }
+    var isExporting = false
+    var isAimingZoom = false
+    var isPickingBlurArea = false
+    var cutSelection: ClosedRange<Double>?
+    var selected = [RecorderZoomLane.Kind]()
+    var log = [String]()
+
+    func save() { log.append("save") }
+    func saveAs() { log.append("saveAs") }
+    func undo() { log.append("undo") }
+    func redo() { log.append("redo") }
+    func copySelected() { log.append("copy") }
+    func copyAndDelete() { log.append("copyAndDelete") }
+    func togglePlay() { log.append("play") }
+    func cutSelectedRange() { log.append("cut") }
+    func discard() { log.append("discard") }
+    func cancelExport() { log.append("cancel") }
+    func endAiming() { log.append("aim") }
+    func endPickingBlurArea() { log.append("area") }
+    func laneSelection(_ kind: RecorderZoomLane.Kind) -> UUID? { selected.contains(kind) ? UUID() : nil }
+    func selectZoom(_ id: UUID?) { log.append("clear zoom") }
+    func selectLaneItem(_ kind: RecorderZoomLane.Kind, id: UUID?) { log.append("clear \(kind)") }
+    func removeSelectedLaneItem(_ kind: RecorderZoomLane.Kind) { log.append("remove \(kind)") }
+
+    // Production methods
+
+    func check(_ key: Int, _ flags: NSEvent.ModifierFlags, _ expected: String?, editing: Bool = false) {
+        log.removeAll()
+        let consumed = handleKey(key, flags: flags, editing: editing)
+        precondition(consumed == (expected != nil) && log == (expected.map { [$0] } ?? []), "key \(key) produced \(log)")
+    }
+
+    func checkPresets() {
+        let cases: [(MediaVideoCodec, Int, Double, String)] = [
+            (.hevc, 480, 0.399, "LowQuality"), (.hevc, 1920, 0.4, "HEVC1920x1080"),
+            (.hevc, 1921, 0.5, "HEVC3840x2160"), (.hevc, 100, 0.82, "HEVCHighestQuality"),
+            (.h264, 640, 0.579, "MediumQuality"), (.h264, 640, 0.58, "640x480"),
+            (.h264, 641, 0.81, "960x540"), (.h264, 1921, 0.7, "HighestQuality")
+        ]
+        for (codec, edge, level, name) in cases {
+            precondition(avconvertPreset(codec: codec, maxDimension: edge, quality: level) == "Preset" + name)
+        }
+    }
+}
+
+let keys = Commands()
+keys.checkPresets()
+keys.check(kVK_ANSI_S, [.command, .shift], "saveAs", editing: true)
+keys.check(kVK_ANSI_Z, .command, nil, editing: true)
+keys.check(kVK_ANSI_C, [.command, .option], "copyAndDelete")
+keys.check(kVK_ANSI_C, [.command, .capsLock], nil)
+keys.check(kVK_Delete, [], "discard")
+keys.selected = [.blur, .image, .text, .zoom]
+keys.check(kVK_Delete, [], "remove zoom")
+keys.cutSelection = 1...2
+keys.check(kVK_ForwardDelete, [], "cut")
+keys.check(kVK_Escape, [], "clear zoom")
+keys.isPickingBlurArea = true
+keys.isAimingZoom = true
+keys.check(kVK_Escape, [], "aim")
+keys.isExporting = true
+keys.check(kVK_Escape, [], "cancel")
+keys.check(kVK_Escape, .command, nil)
+keys.check(kVK_ANSI_S, .command, nil)
+print("Editor commands and media presets OK")

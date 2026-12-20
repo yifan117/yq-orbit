@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Track retained checks while matching saved profiles.
+// YQ Software Solutions modification 2026-12-20 — Skip removed homes iteratively and isolate profile check dispatch.
 
 import AppKit
 import Combine
@@ -77,17 +79,17 @@ final class CodexProfileLimitsService: ObservableObject {
     /// due, and only while the page shows.
     func synchronize() {
         if !isEnabled { cancelChecks() }
-        let wanted = CodexAccountProfile.decode(defaults.string(forKey: DefaultsKey.notchAgentsCodexProfiles) ?? "")
-        if states.map(\.profile) != wanted {
-            let previous = states
-            states = wanted.map { profile in
-                // A renamed home keeps its reading and its check.
-                guard var state = previous.first(where: { $0.id == profile.id && $0.profile.directory == profile.directory })
-                else { return CodexProfileLimitsState(profile: profile) }
-                state.profile = profile
-                return state
-            }
-            let kept = Set(states.filter(\.checking).map(\.id))
+        defer {
+            syncTimer()
+            if visible { refresh() }
+        }
+
+        let saved = defaults.string(forKey: DefaultsKey.notchAgentsCodexProfiles) ?? ""
+        let profiles = CodexAccountProfile.decode(saved)
+        guard !states.elementsEqual(profiles, by: { $0.profile == $1 }) else { return }
+
+        // Reconcile the queue against the checks carried over to the new list.
+        func reconcileChecks(_ kept: Set<String>) {
             waiting.removeAll { !kept.contains($0.id) }
             if let running, !kept.contains(running.id) {
                 running.cancellation.cancel()
@@ -95,8 +97,16 @@ final class CodexProfileLimitsService: ObservableObject {
                 startNext()
             }
         }
-        syncTimer()
-        if visible { refresh() }
+        let previous = states
+        var kept = Set<String>()
+        states = profiles.map { profile in
+            guard var state = previous.first(where: { $0.id == profile.id && $0.profile.directory == profile.directory })
+            else { return CodexProfileLimitsState(profile: profile) }
+            if state.checking { kept.insert(state.id) }
+            state.profile = profile
+            return state
+        }
+        reconcileChecks(kept)
     }
 
     /// A Settings preview shows what is known without asking.
@@ -127,35 +137,52 @@ final class CodexProfileLimitsService: ObservableObject {
     /// home. One already waiting or under way is not asked twice.
     func refresh(id: String? = nil, force: Bool = false, now: Date = Date()) {
         guard isEnabled, visible || force else { return }
-        for index in states.indices where id == nil || states[index].id == id {
+        for index in states.indices {
             let state = states[index]
-            if state.checking {
-                if force, let place = waiting.firstIndex(where: { $0.id == state.id }) { waiting[place].asked = true }
+            if let id, state.id != id { continue }
+            guard !state.checking else {
+                if force { promoteWaitingCheck(for: state.id) }
                 continue
             }
-            guard force || state.isDue(at: now) else { continue }
-            states[index].checking = true
-            waiting.append((state.id, force))
+            if force || state.isDue(at: now) {
+                states[index].checking = true
+                waiting.append((state.id, force))
+            }
         }
         startNext()
     }
 
+    // A manual request survives page dismissal without moving ahead of other
+    // homes. A check already running needs no change.
+    private func promoteWaitingCheck(for id: String) {
+        guard let index = waiting.firstIndex(where: { $0.id == id }) else { return }
+        waiting[index].asked = true
+    }
+
     private func startNext() {
-        guard running == nil, !waiting.isEmpty else { return }
-        let next = waiting.removeFirst()
-        guard let index = states.firstIndex(where: { $0.id == next.id }) else { return startNext() }
+        guard running == nil else { return }
+        while !waiting.isEmpty {
+            let next = waiting.removeFirst()
+            guard let index = states.firstIndex(where: { $0.id == next.id }) else { continue }
+            let searching = next.asked && states[index].failure == .missingCLI && shellPath == nil
+            startCheck(at: index, searching: searching)
+            return
+        }
+    }
+
+    private func startCheck(at index: Int, searching: Bool) {
         let profile = states[index].profile
-        let searching = next.asked && states[index].failure == .missingCLI && shellPath == nil
         states[index].attempted = Date()
-        let cancellation = BoundedProcessCancellation()
-        running = (next.id, cancellation)
+        let ticket = BoundedProcessCancellation()
+        running = (profile.id, ticket)
         let known = shellPath, shell = loginShellPath
         let read = reader ?? Self.reader(apps: Self.apps())
         queue.async { [weak self] in
             let path = searching ? shell() : known
-            let result = read(profile, path, cancellation)
-            DispatchQueue.main.async {
-                guard let self, self.running?.cancellation === cancellation else { return }
+            let result = read(profile, path, ticket)
+            DispatchQueue.main.async { [weak self] in
+                // The same home may have been queued again after cancellation.
+                guard let self, self.running?.cancellation === ticket else { return }
                 self.running = nil
                 if let path { self.shellPath = path }
                 self.finish(profile, result)

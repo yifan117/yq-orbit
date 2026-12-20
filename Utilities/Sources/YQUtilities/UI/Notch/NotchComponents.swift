@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: bind menu callbacks to entries and reuse modal level handling.
 
 import AppKit
 import SwiftUI
@@ -943,20 +944,22 @@ struct NotchDeviceMenu: View {
 /// pops up from. Menu tracking keeps the island open on its own.
 final class NotchMenuAnchor: NSObject {
     fileprivate weak var view: NSView?
-    private var actions: [() -> Void] = []
+    private final class Selection: NSObject {
+        let perform: () -> Void
+        init(_ action: @escaping () -> Void) { perform = action }
+    }
 
     func popUp(_ items: [NotchMenuItem]) {
         guard let view else { return }
-        actions = items.map(\.action)
         let menu = NSMenu()
         menu.autoenablesItems = false
         // The island is dark whatever the system is, so its menus are too.
         menu.appearance = NSAppearance(named: .darkAqua)
-        for (index, item) in items.enumerated() {
+        for item in items {
             guard !item.isSeparator else { menu.addItem(.separator()); continue }
             let entry = NSMenuItem(title: item.title, action: #selector(choose(_:)), keyEquivalent: "")
             entry.target = self
-            entry.tag = index
+            entry.representedObject = Selection(item.action)
             entry.state = item.checked ? .on : .off
             entry.isEnabled = item.enabled
             if let symbol = item.symbol {
@@ -966,18 +969,18 @@ final class NotchMenuAnchor: NSObject {
         }
         // A menu whose top lands on the menu bar's edge opens scrolled past its
         // first entry, so a button against the bar opens it a little below.
-        var location = NSPoint.zero
-        if let window = view.window, let screen = window.screen {
-            let bottom = window.convertPoint(toScreen: view.convert(location, to: nil)).y
-            let edge = screen.visibleFrame.maxY - 3
-            if bottom > edge { location.y -= bottom - edge }
-        }
-        menu.popUp(positioning: nil, at: location, in: view)
+        menu.popUp(positioning: nil, at: menuOrigin(in: view), in: view)
+    }
+
+    private func menuOrigin(in view: NSView) -> NSPoint {
+        guard let window = view.window, let display = window.screen else { return .zero }
+        let origin = window.convertPoint(toScreen: view.convert(NSPoint.zero, to: nil))
+        let clearance = display.visibleFrame.maxY - 3 - origin.y
+        return NSPoint(x: 0, y: min(0, clearance))
     }
 
     @objc private func choose(_ sender: NSMenuItem) {
-        guard actions.indices.contains(sender.tag) else { return }
-        actions[sender.tag]()
+        (sender.representedObject as? Selection)?.perform()
     }
 }
 
@@ -1031,25 +1034,13 @@ extension NSAlert {
     }
 
     private func run(above presenter: NSWindow?) -> NSApplication.ModalResponse {
-        var observers: [NSObjectProtocol] = []
-        if let presenter {
-            // The modal session puts the alert at the modal panel level, which can
-            // be below the presenter, and puts it back there when it activates the app or
-            // makes the alert key. Raise it once running and after each of those.
-            let level = NSWindow.Level(rawValue: max(presenter.level.rawValue + 1, NSWindow.Level.modalPanel.rawValue))
-            let alertWindow = window
-            let raise: (Notification) -> Void = { _ in alertWindow.level = level }
-            observers = [NSWindow.didBecomeKeyNotification, NSApplication.didBecomeActiveNotification].map {
-                NotificationCenter.default.addObserver(forName: $0, object: nil, queue: .main, using: raise)
-            }
-            DispatchQueue.main.async { alertWindow.level = level }
+        let level = presenter.map {
+            NSWindow.Level(rawValue: max($0.level.rawValue + 1, NSWindow.Level.modalPanel.rawValue))
         }
-        NSApp.activate(ignoringOtherApps: true)
-        let response = runModal()
-        observers.forEach(NotificationCenter.default.removeObserver)
-        // A closed island declines key status, so this only returns to an open one.
-        if let presenter, presenter.isVisible { presenter.makeKey() }
-        return response
+        return NotchIslandAlert.present(above: presenter, level: level, raise: { [self] in window.level = $0 }) {
+            NSApp.activate(ignoringOtherApps: true)
+            return runModal()
+        }
     }
 }
 
@@ -1059,22 +1050,10 @@ extension NSSavePanel {
     /// below the island, and a sheet would move and reskin its surface.
     func runAboveIsland() -> NSApplication.ModalResponse {
         let island = NotchService.shared.presentationWindow
-        var observers: [NSObjectProtocol] = []
-        if let island {
-            // The modal session resets the level when it activates the app or
-            // makes the panel key. Raise it once running and after each reset.
-            let level = NSWindow.Level(rawValue: island.level.rawValue + 1)
-            let raise: (Notification) -> Void = { [weak self] _ in self?.level = level }
-            observers = [NSWindow.didBecomeKeyNotification, NSApplication.didBecomeActiveNotification].map {
-                NotificationCenter.default.addObserver(forName: $0, object: nil, queue: .main, using: raise)
-            }
-            DispatchQueue.main.async { [weak self] in self?.level = level }
+        let level = island.map { NSWindow.Level(rawValue: $0.level.rawValue + 1) }
+        return NotchIslandAlert.present(above: island, level: level, raise: { [weak self] in self?.level = $0 }) {
+            NSApp.activate(ignoringOtherApps: true)
+            return runModal()
         }
-        NSApp.activate(ignoringOtherApps: true)
-        let response = runModal()
-        observers.forEach(NotificationCenter.default.removeObserver)
-        // A closed island declines key status, so this only returns to an open one.
-        if let island, island.isVisible { island.makeKey() }
-        return response
     }
 }

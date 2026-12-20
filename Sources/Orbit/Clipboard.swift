@@ -14,6 +14,7 @@ import Vision
   private var count = 0
   private var paused = false
   private var recognition: Task<Void, Never>?
+  private var accurateReady = false
 
   static func allowed(_ types: [String]) -> Bool {
     !types.contains { type in
@@ -41,6 +42,8 @@ import Vision
     count = NSPasteboard.general.changeCount
   }
   func clear() {
+    // Discard copies made before Clear history but not yet seen by the polling timer.
+    if active && !paused { count = NSPasteboard.general.changeCount }
     recognition?.cancel()
     entries.removeAll()
   }
@@ -84,29 +87,56 @@ import Vision
       entries.removeLast()
     }
     if let data = entry.image {
-      let id = entry.id
-      recognition?.cancel()
-      recognition = Task {
-        let result = await Task.detached(priority: .utility) { Self.recognize(data) }.value
-        if !Task.isCancelled, let i = entries.firstIndex(where: { $0.id == id }), !result.isEmpty {
-          entries[i].text = result
-        }
+      recognizeImage(data, id: entry.id) { try Self.recognize($0, level: $1) }
+    }
+  }
+
+  // Vision can spend tens of seconds preparing accurate recognition on first use.
+  // Publish a fast result first until an accurate request has succeeded in this store.
+  func recognizeImage(
+    _ data: Data, id: UUID,
+    using read: @escaping @Sendable (CGImage, VNRequestTextRecognitionLevel) throws -> String
+  ) {
+    recognition?.cancel()
+    let levels: [VNRequestTextRecognitionLevel] =
+      accurateReady ? [.accurate, .fast] : [.fast, .accurate]
+    recognition = Task.detached(priority: .utility) { [weak self] in
+      guard !Task.isCancelled, let image = Self.thumbnail(data) else { return }
+      for level in levels {
+        guard !Task.isCancelled else { return }
+        guard let text = try? read(image, level) else { continue }
+        guard await self?.applyRecognition(text, id: id, level: level) == true else { return }
       }
     }
   }
 
-  nonisolated static func recognize(_ data: Data) -> String {
-    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-      let image = CGImageSourceCreateThumbnailAtIndex(
-        source, 0,
-        [
-          kCGImageSourceCreateThumbnailFromImageAlways: true,
-          kCGImageSourceCreateThumbnailWithTransform: true,
-          kCGImageSourceThumbnailMaxPixelSize: 2600,
-        ] as CFDictionary)
-    else { return "" }
+  private func applyRecognition(
+    _ text: String, id: UUID, level: VNRequestTextRecognitionLevel
+  ) -> Bool {
+    guard !Task.isCancelled, let i = entries.firstIndex(where: { $0.id == id }) else { return false }
+    if !text.isEmpty && text != entries[i].text { entries[i].text = text }
+    if level == .accurate { accurateReady = true }
+    // A successful accurate request, including one with no text, needs no fallback.
+    return level == .fast
+  }
+
+  nonisolated private static func thumbnail(_ data: Data) -> CGImage? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    return CGImageSourceCreateThumbnailAtIndex(
+      source, 0,
+      [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: 2600,
+      ] as CFDictionary)
+  }
+
+  nonisolated private static func recognize(
+    _ image: CGImage, level: VNRequestTextRecognitionLevel
+  ) throws -> String {
     let request = VNRecognizeTextRequest()
-    try? VNImageRequestHandler(cgImage: image).perform([request])
+    request.recognitionLevel = level
+    try VNImageRequestHandler(cgImage: image).perform([request])
     return (request.results ?? []).prefix(500).compactMap { $0.topCandidates(1).first?.string }
       .joined(separator: "\n")
   }

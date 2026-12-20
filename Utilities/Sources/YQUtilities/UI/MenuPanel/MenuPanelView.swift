@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: unify focus, tool routing, layout reporting and time formatting.
 
 import AppKit
 import Combine
@@ -31,22 +32,17 @@ final class MenuPanelFocus: ObservableObject {
 
     private init() {}
 
-    func showNormalPanel() {
-        serial += 1
-        activeMetric = nil
-        request = MenuPanelFocusRequest(target: .normal, serial: serial)
-    }
+    func showNormalPanel() { publish(.normal) }
+    func focus(_ section: PanelSectionID) { publish(.section(section)) }
+    func focus(_ metric: MetricDetailKind) { publish(.metric(metric)) }
 
-    func focus(_ section: PanelSectionID) {
+    private func publish(_ target: MenuPanelFocusTarget) {
         serial += 1
-        activeMetric = nil
-        request = MenuPanelFocusRequest(target: .section(section), serial: serial)
-    }
-
-    func focus(_ metric: MetricDetailKind) {
-        serial += 1
-        activeMetric = metric
-        request = MenuPanelFocusRequest(target: .metric(metric), serial: serial)
+        switch target {
+        case .metric(let kind): activeMetric = kind
+        case .section, .normal: activeMetric = nil
+        }
+        request = .init(target: target, serial: serial)
     }
 
     func clearMetricFocus() {
@@ -264,7 +260,8 @@ struct MenuPanelView: View {
     }
 
     private var activeSection: PanelSectionID {
-        visibleSections.contains(selectedSection) ? selectedSection : (visibleSections.first ?? .keepAwake)
+        let tabs = visibleSections
+        return tabs.contains(selectedSection) ? selectedSection : tabs.first ?? .keepAwake
     }
 
     private var navigableScrollHeight: CGFloat {
@@ -325,30 +322,42 @@ struct MenuPanelView: View {
     /// whether or not a section is currently populated.
     @ViewBuilder
     private func section(for id: PanelSectionID, collapsible: Bool = true) -> some View {
-        switch id {
-        case .keepAwake: KeepAwakeCard(collapsible: collapsible)
-        case .brightness: if showBrightness { BrightnessSection(collapsible: collapsible) }
-        case .mixer: if showMixer { mixerOrPrioritySection(collapsible: collapsible) }
-        case .system:
-            if showSystem {
+        // Navigation already filters the tabs. Only mount content that can run
+        // in this host, even when it retains the last selection after closing.
+        let shouldMount: Bool = switch id {
+        case .keepAwake, .utilities, .controls, .toggles: true
+        case .brightness: showBrightness
+        case .mixer: showMixer
+        case .system: showSystem
+        case .network: showNetwork
+        case .disk: showDisk
+        case .power: showPower
+        case .wallpaper: showWallpaper
+        case .fanControl:
+            // Detach the curve editor while the retained popover is off screen.
+            showFanControl && (notchSize != nil || panelFocus.popoverIsVisible)
+        }
+
+        if shouldMount {
+            switch id {
+            case .keepAwake: KeepAwakeCard(collapsible: collapsible)
+            case .brightness: BrightnessSection(collapsible: collapsible)
+            case .mixer: mixerOrPrioritySection(collapsible: collapsible)
+            case .system:
                 SystemSection(collapsible: collapsible) {
                     focusedSection = nil
                     selectedMetric = .connectedDevices
                 }
+            case .network: NetworkSection(collapsible: collapsible)
+            case .disk: DiskSection(collapsible: collapsible)
+            case .power: PowerSection(collapsible: collapsible)
+            case .fanControl: FanControlSection(collapsible: collapsible)
+            case .utilities:
+                UtilitiesSection(mediaHost: mediaHost, collapsible: collapsible, startCleaning: startCleaning)
+            case .controls: QuickControlsSection(collapsible: collapsible)
+            case .toggles: QuickTogglesSection(collapsible: collapsible)
+            case .wallpaper: WallpaperSection(collapsible: collapsible)
             }
-        case .network: if showNetwork { NetworkSection(collapsible: collapsible) }
-        case .disk: if showDisk { DiskSection(collapsible: collapsible) }
-        case .power: if showPower { PowerSection(collapsible: collapsible) }
-        case .fanControl:
-            // The popover retains its host after closing; detach the curve editor
-            // so cooling heartbeats cannot keep laying out an unseen panel.
-            if showFanControl, notchSize != nil || panelFocus.popoverIsVisible {
-                FanControlSection(collapsible: collapsible)
-            }
-        case .utilities: UtilitiesSection(mediaHost: mediaHost, collapsible: collapsible, startCleaning: startCleaning)
-        case .controls: QuickControlsSection(collapsible: collapsible)
-        case .toggles: QuickTogglesSection(collapsible: collapsible)
-        case .wallpaper: if showWallpaper { WallpaperSection(collapsible: collapsible) }
         }
     }
 
@@ -609,53 +618,18 @@ struct UtilitiesSection: View {
                      supportsEditing: true,
                      editButtonVisible: !isHostingUtility,
                      resetAction: resetPanelDefaults) { editing in
-            if showUninstaller {
-                PanelUninstallerView {
-                    showUninstaller = false
-                }
-            } else if showCleanerPanel {
-                PanelCleanerView {
-                    showCleanerPanel = false
-                }
-            } else if showURLCleaner {
-                PanelURLCleanerView {
-                    showURLCleaner = false
-                }
-            } else if showHomebrewPanel {
-                PanelHomebrewView {
-                    showHomebrewPanel = false
-                }
-            } else if showMediaPanel {
-                PanelMediaView(host: mediaHost) {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showMediaPanel = false
-                }
-            } else if showClipboardPanel {
-                PanelClipboardView {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showClipboardPanel = false
-                }
-            } else if showRecentCapturesPanel {
-                PanelRecentCapturesView {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showRecentCapturesPanel = false
-                }
-            } else if showWindowLayoutPanel {
-                PanelWindowLayoutView {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showWindowLayoutPanel = false
-                }
-            } else if showAppUpdatesPanel {
-                PanelAppUpdatesView {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showAppUpdatesPanel = false
-                }
-            } else if showPortManagerPanel {
-                PanelPortManagerView {
-                    PanelInteractionState.shared.viewKeepsPopoverOpen = false
-                    showPortManagerPanel = false
-                }
-            } else {
+            switch hostedSettingsPage {
+            case .uninstaller: PanelUninstallerView { showUninstaller = false }
+            case .cleaner: PanelCleanerView { showCleanerPanel = false }
+            case .urlCleaner: PanelURLCleanerView { showURLCleaner = false }
+            case .homebrew: PanelHomebrewView { showHomebrewPanel = false }
+            case .media: PanelMediaView(host: mediaHost) { closeTool($showMediaPanel) }
+            case .clipboard: PanelClipboardView { closeTool($showClipboardPanel) }
+            case .screenshot: PanelRecentCapturesView { closeTool($showRecentCapturesPanel) }
+            case .windowLayout: PanelWindowLayoutView { closeTool($showWindowLayoutPanel) }
+            case .appUpdates: PanelAppUpdatesView { closeTool($showAppUpdatesPanel) }
+            case .portManager: PanelPortManagerView { closeTool($showPortManagerPanel) }
+            default:
                 PanelRowGroup(items: items(editing: editing), showsDragHandles: editing) { item in
                     PanelReorderableItem(item: item,
                                          isEnabled: editing,
@@ -686,26 +660,30 @@ struct UtilitiesSection: View {
     /// hosted tool is covered by the one list. Mirrored by the `onChange`
     /// beside it, and cleared only where this section leaves the screen.
     private var hostedSettingsPage: SettingsPage? {
-        if showUninstaller { return .uninstaller }
-        if showCleanerPanel { return .cleaner }
-        if showURLCleaner { return .urlCleaner }
-        if showHomebrewPanel { return .homebrew }
-        if showMediaPanel { return .media }
-        if showClipboardPanel { return .clipboard }
-        if showRecentCapturesPanel { return .screenshot }
-        if showWindowLayoutPanel { return .windowLayout }
-        if showAppUpdatesPanel { return .appUpdates }
-        if showPortManagerPanel { return .portManager }
-        return nil
+        // Match the panel's presentation order if two tools overlap during a handoff.
+        let routes: [(presented: KeyPath<Self, Bool>, page: SettingsPage)] = [
+            (\.showUninstaller, .uninstaller),
+            (\.showCleanerPanel, .cleaner),
+            (\.showURLCleaner, .urlCleaner),
+            (\.showHomebrewPanel, .homebrew),
+            (\.showMediaPanel, .media),
+            (\.showClipboardPanel, .clipboard),
+            (\.showRecentCapturesPanel, .screenshot),
+            (\.showWindowLayoutPanel, .windowLayout),
+            (\.showAppUpdatesPanel, .appUpdates),
+            (\.showPortManagerPanel, .portManager)
+        ]
+        return routes.first { self[keyPath: $0.presented] }?.page
     }
 
     /// True while the section is showing one of the tools instead of its own
     /// list. A hosted tool turns the panel into a work surface, so clicks
     /// elsewhere in the app must not dismiss it.
-    private var isHostingUtility: Bool {
-        showUninstaller || showCleanerPanel || showURLCleaner || showHomebrewPanel
-            || showMediaPanel || showClipboardPanel || showRecentCapturesPanel
-            || showWindowLayoutPanel || showAppUpdatesPanel || showPortManagerPanel
+    private var isHostingUtility: Bool { hostedSettingsPage != nil }
+
+    private func closeTool(_ presented: Binding<Bool>) {
+        PanelInteractionState.shared.viewKeepsPopoverOpen = false
+        presented.wrappedValue = false
     }
 
     /// Homebrew browsing behaves like an ordinary popover. Other hosted tools
@@ -1228,9 +1206,10 @@ struct QuickControlsSection: View {
         PanelSection(.controls, title: l10n.s.quickControlsSection, collapsible: collapsible,
                      supportsEditing: true,
                      resetAction: resetPanelDefaults) { editing in
+            let groups = Dictionary(grouping: items(editing: editing), by: ControlCategory.category(for:))
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(ControlCategory.allCases) { category in
-                    categoryView(category, editing: editing)
+                    categoryView(category, categoryItems: groups[category] ?? [], editing: editing)
                 }
             }
             .onAppear {
@@ -1240,8 +1219,7 @@ struct QuickControlsSection: View {
     }
 
     @ViewBuilder
-    private func categoryView(_ category: ControlCategory, editing: Bool) -> some View {
-        let categoryItems = items(editing: editing).filter { ControlCategory.category(for: $0) == category }
+    private func categoryView(_ category: ControlCategory, categoryItems: [ControlPanelItem], editing: Bool) -> some View {
         if !categoryItems.isEmpty {
             VStack(alignment: .leading, spacing: 7) {
                 categoryHeader(category, items: categoryItems, editing: editing)
@@ -2120,56 +2098,59 @@ struct UtilityActionButton: View {
     }
 
     private func rowContent(showChevron: Bool) -> some View {
-        HStack(spacing: PanelRowMetrics.iconSpacing) {
-            if isEditing && showsDragHandle {
-                PanelDragHandle()
+        // A row without a visibility binding keeps its shortcuts even in edit mode.
+        let editorVisibility = isEditing ? visibility : nil
+        let titleColor: Color = isHiddenInEditor ? .secondary : .primary
+
+        @ViewBuilder var label: some View {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                badge.map { PanelBetaBadge(text: $0) }
             }
+            if showsCaption {
+                Text(caption)
+                    .font(.system(size: 10))
+                    .foregroundStyle(captionColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        @ViewBuilder var accessories: some View {
+            if let editorVisibility {
+                if !editorVisibility.wrappedValue { PanelHiddenBadge() }
+                PanelInlineHideButton(isVisible: editorVisibility)
+            } else {
+                Group {
+                    shortcutHint.map { keys in
+                        Text(keys)
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    if showChevron {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                }
+                .foregroundStyle(.tertiary)
+            }
+        }
+
+        return HStack(spacing: PanelRowMetrics.iconSpacing) {
+            if isEditing && showsDragHandle { PanelDragHandle() }
             Image(systemName: systemImage)
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(iconColor)
                 .frame(width: PanelRowMetrics.iconWidth)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isHiddenInEditor ? Color.secondary : Color.primary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let badge {
-                        PanelBetaBadge(text: badge)
-                    }
-                }
-                if showsCaption {
-                    Text(caption)
-                        .font(.system(size: 10))
-                        .foregroundStyle(captionColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            VStack(alignment: .leading, spacing: 1) { label }
             Spacer(minLength: 0)
-            if isEditing, let visibility {
-                if !visibility.wrappedValue {
-                    PanelHiddenBadge()
-                }
-                PanelInlineHideButton(isVisible: visibility)
-            } else {
-                if let shortcutHint {
-                    Text(shortcutHint)
-                        .font(.system(size: 9, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Color.primary.opacity(0.06))
-                        )
-                }
-                if showChevron {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-            }
+            accessories
         }
     }
 
@@ -2235,60 +2216,55 @@ struct PanelToggleRow: View {
 
     private var rowContent: some View {
         HStack(spacing: PanelRowMetrics.iconSpacing) {
-            if isEditing && showsDragHandle {
-                PanelDragHandle()
-            }
+            if isEditing && showsDragHandle { PanelDragHandle() }
             Image(systemName: systemImage)
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(iconColor)
                 .frame(width: PanelRowMetrics.iconWidth)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isHiddenInEditor ? Color.secondary : Color.primary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let badge {
-                        PanelBetaBadge(text: badge)
-                    }
-                }
-                if showsCaption {
-                    Text(caption)
-                        .font(.system(size: 10))
-                        .foregroundStyle(captionColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if isActive, let activeText {
-                    Label(activeText, systemImage: "checkmark.circle.fill")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.green)
-                        .lineLimit(1)
-                }
+                toggleDescription
                 if needsAttention, let permissionAction {
-                    Button {
-                        permissionAction()
-                    } label: {
-                        Label(permissionButtonTitle ?? "", systemImage: "hand.raised.fill")
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    rowButton(permissionButtonTitle ?? "", symbol: "hand.raised.fill", action: permissionAction)
                 }
                 if !isEditing, let accessoryTitle, let accessoryAction {
-                    Button {
-                        accessoryAction()
-                    } label: {
-                        Label(accessoryTitle, systemImage: "arrow.up.forward.square")
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    rowButton(accessoryTitle, symbol: "arrow.up.forward.square", action: accessoryAction)
                 }
             }
             Spacer(minLength: 0)
             trailingControl
         }
+    }
+
+    @ViewBuilder private var toggleDescription: some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isHiddenInEditor ? Color.secondary : Color.primary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            if let badge { PanelBetaBadge(text: badge) }
+        }
+        if showsCaption {
+            Text(caption)
+                .font(.system(size: 10))
+                .foregroundStyle(captionColor)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if isActive, let activeText {
+            Label(activeText, systemImage: "checkmark.circle.fill")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.green)
+                .lineLimit(1)
+        }
+    }
+
+    private func rowButton(_ text: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(text, systemImage: symbol)
+                .font(.system(size: 9.5, weight: .semibold))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
     }
 
     @ViewBuilder
@@ -2499,11 +2475,8 @@ private struct OverlayScrollView<Content: View>: NSViewRepresentable {
         scroll.scrollerStyle = .overlay
         guard let host = context.coordinator.host else { return }
         host.rootView = content
-        installReporter(on: host)               // re-bind to the latest measuredHeight
-        let h = host.fittingSize.height          // catch content changes with no new layout pass
-        if h > 1, abs(h - measuredHeight) > 0.5 {
-            DispatchQueue.main.async { measuredHeight = h }
-        }
+        installReporter(on: host)
+        host.onLayout?()
     }
 
     /// Wire the hosting view to report its natural height into `measuredHeight`
@@ -2893,29 +2866,25 @@ struct KeepAwakeCard: View {
 
     @ViewBuilder
     private var automationSummaryBadges: some View {
-        if !keepAwakeExternalDisplay,
-           !keepAwakeConnectedToPower,
-           !keepAwakeRunningApps,
-           !keepAwakePauseWhenLocked {
+        let icons = automationIcons
+        if icons.isEmpty {
             Text(automationStrings.automationOff)
                 .font(.system(size: 9.5, weight: .medium))
                 .foregroundStyle(.tertiary)
         } else {
             HStack(spacing: 4) {
-                if keepAwakeExternalDisplay {
-                    automationSystemBadge("display")
-                }
-                if keepAwakeConnectedToPower {
-                    automationSystemBadge("powerplug.fill")
-                }
-                if keepAwakeRunningApps {
-                    automationSystemBadge("app.fill")
-                }
-                if keepAwakePauseWhenLocked {
-                    automationSystemBadge("lock.fill")
-                }
+                ForEach(icons, id: \.self) { automationSystemBadge($0) }
             }
         }
+    }
+
+    private var automationIcons: [String] {
+        var icons: [String] = []
+        if keepAwakeExternalDisplay { icons.append("display") }
+        if keepAwakeConnectedToPower { icons.append("powerplug.fill") }
+        if keepAwakeRunningApps { icons.append("app.fill") }
+        if keepAwakePauseWhenLocked { icons.append("lock.fill") }
+        return icons
     }
 
     private func automationSystemBadge(_ icon: String) -> some View {
@@ -2978,55 +2947,65 @@ struct KeepAwakeCard: View {
 
     private var statusLine: some View {
         Group {
-            if awake.isActive {
-                if awake.sessionTrigger == .automation || awake.waitingForPower {
-                    Text(automationStrings.activeStatus(for: awake.activeAutomationConditions,
-                                                        waitingForPower: awake.waitingForPower))
-                } else if let end = awake.endDate {
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        Text("\(l10n.s.keepAwakeEndsIn) \(Self.remainingText(until: end))")
-                    }
-                } else {
-                    Text(l10n.s.keepAwakeUntilDisabled)
+            switch sessionStatus {
+            case .message(let text):
+                Text(text)
+            case .countdown(let end):
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text("\(l10n.s.keepAwakeEndsIn) \(Self.remainingText(until: end))")
                 }
-            } else {
-                Text(l10n.s.keepAwakeNormalRules)
             }
         }
         .font(.system(size: 11))
         .foregroundStyle(.secondary)
     }
 
+    private enum SessionStatus {
+        case message(String)
+        case countdown(Date)
+    }
+
+    private var sessionStatus: SessionStatus {
+        guard awake.isActive else { return .message(l10n.s.keepAwakeNormalRules) }
+        if awake.sessionTrigger == .automation || awake.waitingForPower {
+            return .message(automationStrings.activeStatus(for: awake.activeAutomationConditions,
+                                                           waitingForPower: awake.waitingForPower))
+        }
+        guard let end = awake.endDate else { return .message(l10n.s.keepAwakeUntilDisabled) }
+        return .countdown(end)
+    }
+
     private func durationChip(_ minutes: Int) -> some View {
         let selected = showsSessionPick && awake.sessionMinutes == minutes
+        let end = selected ? awake.endDate : nil
         return Button {
-            if selected {
-                awake.toggle()
-            } else {
+            guard selected else {
                 awake.activate(minutes: minutes)
+                return
             }
+            awake.toggle()
         } label: {
-            // Every timed chip reserves "0:00:00", so ViewThatFits measures the
-            // countdown and neither a start nor an extend can overflow the row.
-            ZStack {
-                Text(DurationPicker.shortTitle(for: minutes, l10n.s, l10n.language))
-                if minutes > 0 {
-                    Text("0:00:00").hidden()
-                }
-            }
-                .opacity(selected && awake.endDate != nil ? 0 : 1)
-                .overlay {
-                    if selected, let end = awake.endDate {
-                        TimelineView(.periodic(from: .now, by: 1)) { _ in
-                            Text(Self.countdownText(until: end))
-                                .fixedSize()
-                        }
-                    }
-                }
+            durationLabel(minutes, countdownTo: end)
         }
         .buttonStyle(KeepAwakeChipStyle(isSelected: selected))
         .accessibilityLabel(DurationPicker.title(for: minutes, l10n.s))
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func durationLabel(_ minutes: Int, countdownTo end: Date?) -> some View {
+        // Keep the same measured width when the countdown replaces the title.
+        ZStack {
+            Text(DurationPicker.shortTitle(for: minutes, l10n.s, l10n.language))
+            if minutes > 0 { Text("0:00:00").hidden() }
+        }
+        .opacity(end == nil ? 1 : 0)
+        .overlay {
+            if let end {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(Self.countdownText(until: end)).fixedSize()
+                }
+            }
+        }
     }
 
     private var untilChip: some View {
@@ -3043,13 +3022,33 @@ struct KeepAwakeCard: View {
     }
 
     /// "58:12" or "1:05:12" for the highlighted chip.
+    private struct Remaining {
+        let hours: Int
+        let minutes: Int
+        let seconds: Int
+
+        init(seconds total: Int) {
+            let (wholeMinutes, tail) = max(0, total).quotientAndRemainder(dividingBy: 60)
+            (hours, minutes) = wholeMinutes.quotientAndRemainder(dividingBy: 60)
+            seconds = tail
+        }
+
+        var clock: String {
+            let start = hours == 0 ? String(minutes) : String(format: "%d:%02d", hours, minutes)
+            return start + String(format: ":%02d", seconds)
+        }
+
+        var description: String {
+            switch (hours, minutes) {
+            case (0, 0): return "\(seconds) s"
+            case (0, _): return String(format: "%d min %02d s", minutes, seconds)
+            default: return String(format: "%d h %02d min", hours, minutes)
+            }
+        }
+    }
+
     static func countdownText(until end: Date) -> String {
-        let total = max(0, Int(end.timeIntervalSinceNow))
-        let hours = total / 3600
-        let minutes = (total % 3600) / 60
-        let seconds = total % 60
-        return hours > 0 ? String(format: "%d:%02d:%02d", hours, minutes, seconds)
-            : String(format: "%d:%02d", minutes, seconds)
+        Remaining(seconds: Int(end.timeIntervalSinceNow)).clock
     }
 
     private func batteryNote(_ percent: Int) -> String {
@@ -3166,13 +3165,7 @@ struct KeepAwakeCard: View {
 
     /// "1 h 05 min" style countdown, shared with the Energy page's status line.
     static func remainingText(until end: Date) -> String {
-        let total = max(0, Int(end.timeIntervalSinceNow))
-        let hours = total / 3600
-        let minutes = (total % 3600) / 60
-        let seconds = total % 60
-        if hours > 0 { return String(format: "%d h %02d min", hours, minutes) }
-        if minutes > 0 { return String(format: "%d min %02d s", minutes, seconds) }
-        return "\(seconds) s"
+        Remaining(seconds: Int(end.timeIntervalSinceNow)).description
     }
 }
 

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Separate Dock press decisions, action dispatch and bounded menu inspection.
+// Modified by YQ Software Solutions on 2026-12-20. Shared minimized-state repairs and rebuilt batch restore focus selection.
 
 import AppKit
 import ApplicationServices
@@ -36,6 +38,59 @@ final class DockClickService {
         let priorRecord: ActionRecord?
     }
 
+    private struct WindowInventory {
+        var unminimized: [AXUIElement] = []
+        var minimized: [AXUIElement] = []
+        var hasFullscreen = false
+
+        var isEmpty: Bool { unminimized.isEmpty && minimized.isEmpty }
+    }
+
+    private struct ClickOptions {
+        let cycle: Bool
+        let minimize: Bool
+        let hide: Bool
+
+        static var current: Self {
+            let defaults = UserDefaults.standard
+            return Self(cycle: defaults.bool(forKey: DefaultsKey.dockClickCycleWindows),
+                        minimize: defaults.bool(forKey: DefaultsKey.dockClickMinimize),
+                        hide: defaults.bool(forKey: DefaultsKey.dockClickHide))
+        }
+
+        // Reads are synchronous inside the event tap. Only request a window
+        // list, z-order or slow retry on paths that actually consume it.
+        func resolve(frontmost: Bool, toggle: DockClickAction?,
+                     readWindows: (Float) -> WindowInventory,
+                     hasVisibleWindows: () -> Bool,
+                     countCandidates: ([AXUIElement]) -> Int,
+                     ownsBatch: ([AXUIElement]) -> Bool) -> (DockClickAction, WindowInventory) {
+            if let toggle { return (toggle, readWindows(0.35)) }
+
+            if hide && !cycle {
+                guard frontmost else { return (.passThrough, WindowInventory()) }
+                if hasVisibleWindows() { return (.hide, WindowInventory()) }
+            }
+
+            var inventory = readWindows(0.35)
+            let needsRetry = inventory.isEmpty && hasVisibleWindows()
+            if needsRetry { inventory = readWindows(0.7) }
+
+            let canCycle = cycle && frontmost && !inventory.hasFullscreen
+            let count = canCycle ? countCandidates(inventory.unminimized) : 0
+            let visible = DockClickSupport.effectiveHasUnminimized(
+                unminimizedCount: inventory.unminimized.count, minimizedCount: inventory.minimized.count,
+                windowServerSeesWindows: needsRetry)
+            let choice = DockClickSupport.action(
+                appIsFrontmost: frontmost, hasUnminimizedWindows: visible,
+                hasMinimizedWindows: !inventory.minimized.isEmpty, hasFullscreenWindows: inventory.hasFullscreen,
+                hasModifiers: false, minimizeEnabled: minimize, hideEnabled: hide,
+                cycleWindowsEnabled: cycle, cycleCandidateCount: count,
+                ownsMinimize: ownsBatch(inventory.minimized))
+            return (choice, inventory)
+        }
+    }
+
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var dockPIDCache: pid_t?
@@ -65,12 +120,9 @@ final class DockClickService {
     }
 
     func syncWithPreferences() {
-        let minimizeEnabled = UserDefaults.standard.bool(forKey: DefaultsKey.dockClickMinimize)
-        let hideEnabled = UserDefaults.standard.bool(forKey: DefaultsKey.dockClickHide)
-        let cycleEnabled = UserDefaults.standard.bool(forKey: DefaultsKey.dockClickCycleWindows)
+        let options = ClickOptions.current
         if SessionActivitySupport.tapShouldRun(
-            featureWanted: AppFeature.dockClick.isAvailable
-                && (minimizeEnabled || hideEnabled || cycleEnabled),
+            featureWanted: AppFeature.dockClick.isAvailable && (options.minimize || options.hide || options.cycle),
             accessibilityGranted: AXIsProcessTrusted(),
             sessionIsActive: SessionActivity.shared.isActive) {
             start()
@@ -142,149 +194,71 @@ final class DockClickService {
         case .leftMouseUp:
             return handleUp(event)
         case .leftMouseDown:
-            break
+            // Never let an up lost to a tap timeout leak into another press.
+            pendingClick = nil
+            let point = event.location
+            let shortcuts: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+            guard event.flags.intersection(shortcuts).isEmpty, let app = clickTarget(at: point) else {
+                return Unmanaged.passUnretained(event)
+            }
+            return preparePress(on: app, at: point) ? nil : Unmanaged.passUnretained(event)
         default:
             return Unmanaged.passUnretained(event)
         }
+    }
 
-        // A fresh press always starts clean; a stale pending click (the tap
-        // missed an up during a timeout) must never block the new one.
-        pendingClick = nil
-
-        // Modifier clicks keep the Dock's native shortcuts (⌘ reveal, ⌥ hide…).
-        guard event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty
-        else { return Unmanaged.passUnretained(event) }
-
-        let point = event.location
-        guard Self.insideDockStrip(point) else {
-            return Unmanaged.passUnretained(event)
+    private func clickTarget(at point: CGPoint) -> NSRunningApplication? {
+        // AX can report parked icons on a display without a Dock. First
+        // confirm ownership of the visible strip, allowing preview cards
+        // and the app's native modifier shortcuts to own their clicks.
+        guard Self.insideDockStrip(point), !DockPreviewService.shared.panelCovers(axPoint: point),
+              AXIsProcessTrusted(), let dockPID = dockProcessID() else { return nil }
+        let ownsPoint = DockClickSupport.dockOwnsPoint(
+            point, windows: WindowServerSupport.onScreenWindows(), dockProcessID: dockPID,
+            dockLayer: Int(CGWindowLevelForKey(.dockWindow)), ownProcessID: getpid()
+        ) {
+            var hit: AXUIElement?
+            var owner: pid_t = 0
+            guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x),
+                                                   Float(point.y), &hit) == .success,
+                  let hit, AXUIElementGetPid(hit, &owner) == .success else { return nil }
+            return owner
         }
+        guard ownsPoint, let app = dockApplication(at: point),
+              app.processIdentifier != getpid(), !DockClickSupport.isOwnBundleIdentifier(app.bundleIdentifier)
+        else { return nil }
+        return app
+    }
 
-        // A Dock Preview panel can dip into the Dock's edge band; those clicks
-        // belong to its cards, not to the icons underneath.
-        guard !DockPreviewService.shared.panelCovers(axPoint: point) else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        // Accessibility gone (e.g. reset): an AX hit-test would hang inside
-        // the tap and freeze clicks, so let the click through untouched.
-        guard AXIsProcessTrusted() else { return Unmanaged.passUnretained(event) }
-
-        // The edge band exists on every display and with auto-hide even while
-        // the Dock is off screen, but the AX item frames below keep reporting
-        // the parked layout and only match along the Dock's long axis — a
-        // click near the edge of a Dock-less display whose long-axis
-        // coordinate lines up with an icon would minimize or restore apps out
-        // of thin air. Only clicks inside the Dock strip that is actually on
-        // screen and reachable by the pointer can mean an icon.
-        guard let dockPID = dockProcessID(),
-              DockClickSupport.dockOwnsPoint(
-                point,
-                windows: WindowServerSupport.onScreenWindows(),
-                dockProcessID: dockPID,
-                dockLayer: Int(CGWindowLevelForKey(.dockWindow)),
-                ownProcessID: getpid(),
-                accessibilityHitProcessID: {
-                    var element: AXUIElement?
-                    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),
-                                                           Float(point.x), Float(point.y),
-                                                           &element) == .success,
-                          let element else { return nil }
-                    var pid: pid_t = 0
-                    guard AXUIElementGetPid(element, &pid) == .success else { return nil }
-                    return pid
-                }) else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        let hit = dockApplication(at: point)
-        guard let app = hit,
-              app.processIdentifier != getpid(),
-              !DockClickSupport.isOwnBundleIdentifier(app.bundleIdentifier)
-        else { return Unmanaged.passUnretained(event) }
-
+    /// True consumes the down. A debounced press consumes it without
+    /// arming any action. Other handled presses wait for a clean release.
+    private func preparePress(on app: NSRunningApplication, at point: CGPoint) -> Bool {
         let pid = app.processIdentifier
         let now = CFAbsoluteTimeGetCurrent()
         lastAction = lastAction.filter { now - $0.value.time < DockClickSupport.toggleIntentWindow }
         let record = lastAction[pid]
         let decision = DockClickSupport.repeatDecision(lastAction: record?.kind,
                                                        elapsed: record.map { now - $0.time })
-        if decision == .swallow { return nil }
-
-        let cycleEnabled = UserDefaults.standard.bool(forKey: DefaultsKey.dockClickCycleWindows)
-        let minimizeEnabled = UserDefaults.standard.bool(forKey: DefaultsKey.dockClickMinimize)
-        let hideEnabled = UserDefaults.standard.bool(forKey: DefaultsKey.dockClickHide)
-        // Launcher-style apps can misreport isActive; the workspace's idea of
-        // the frontmost app is the tiebreaker.
-        let frontmost = !app.isHidden && (app.isActive
-            || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-        )
-        var windows = (unminimized: [AXUIElement](),
-                       minimized: [AXUIElement](),
-                       hasFullscreen: false)
-        var windowServerSeesWindows = false
-        let action: DockClickAction
-        if case .toggle(let toggled) = decision {
-            windows = Self.standardWindows(pid: pid)
-            action = toggled
-        } else if hideEnabled, !cycleEnabled, !frontmost {
-            action = .passThrough
-        } else if hideEnabled, !cycleEnabled, Self.windowServerHasStandardWindows(pid: pid) {
-            // Hiding is an app-level AppKit action. A window on screen settles
-            // it without an AX window walk, keeping this common path out of the
-            // event tap's timeout budget.
-            action = .hide
-        } else {
-            windows = Self.standardWindows(pid: pid)
-            if windows.unminimized.isEmpty, windows.minimized.isEmpty {
-                // The AX list came back empty; the window server is the cheap,
-                // AX-free truth about whether the app really is windowless.
-                // Some compatibility layers regularly fail or time out here
-                // while their windows remain plainly visible (#200).
-                windowServerSeesWindows = Self.windowServerHasStandardWindows(pid: pid)
-                if windowServerSeesWindows {
-                    // One slower retry: a busy JVM often just missed the 0.35 s
-                    // leash. Rare path, so the extra wait never taxes normal apps.
-                    windows = Self.standardWindows(pid: pid, timeout: 0.7)
-                }
-            }
-            // Counted on the Space the user is looking at, the only windows
-            // the raise can reach; the AX list above spans every Space.
-            //
-            // Gated on the full precondition of the ladder's cycling branch,
-            // not just the setting: clicking a background app's icon is the
-            // common Dock click, and the count costs a window-server list plus
-            // an id resolve per window inside the event tap.
-            let cycleCandidateCount = cycleEnabled && frontmost && !windows.hasFullscreen
-                ? Self.cycleCandidates(pid: pid, windows: windows.unminimized).count
-                : 0
-            let hasUnminimized = DockClickSupport.effectiveHasUnminimized(
-                unminimizedCount: windows.unminimized.count,
-                minimizedCount: windows.minimized.count,
-                windowServerSeesWindows: windowServerSeesWindows)
-            action = DockClickSupport.action(appIsFrontmost: frontmost,
-                                             hasUnminimizedWindows: hasUnminimized,
-                                             hasMinimizedWindows: !windows.minimized.isEmpty,
-                                             hasFullscreenWindows: windows.hasFullscreen,
-                                             hasModifiers: false,
-                                             minimizeEnabled: minimizeEnabled,
-                                             hideEnabled: hideEnabled,
-                                             cycleWindowsEnabled: cycleEnabled,
-                                             cycleCandidateCount: cycleCandidateCount,
-                                             ownsMinimize: ownsMinimize(pid: pid,
-                                                                        minimized: windows.minimized))
+        let toggle: DockClickAction?
+        switch decision {
+        case .swallow: return true
+        case .toggle(let opposite): toggle = opposite
+        case .deriveFromState: toggle = nil
         }
 
-        // Handled clicks are swallowed (or the Dock would fight us:
-        // re-activate on minimize, open a brand-new window on restore), but
-        // the action only commits when the button lifts without moving: the
-        // press may still turn out to be the start of an icon drag.
-        guard action != .passThrough else { return Unmanaged.passUnretained(event) }
+        let options = ClickOptions.current
+        let frontmost = !app.isHidden && (app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid)
+        let (action, inventory) = options.resolve(
+            frontmost: frontmost, toggle: toggle,
+            readWindows: { Self.standardWindows(pid: pid, timeout: $0) },
+            hasVisibleWindows: { Self.windowServerHasStandardWindows(pid: pid) },
+            countCandidates: { Self.cycleCandidates(pid: pid, windows: $0).count },
+            ownsBatch: { ownsMinimize(pid: pid, minimized: $0) })
+        guard action != .passThrough else { return false }
         pendingClick = PendingClick(pid: pid, app: app, origin: point, action: action,
-                                    unminimized: windows.unminimized,
-                                    minimized: windows.minimized,
+                                    unminimized: inventory.unminimized, minimized: inventory.minimized,
                                     priorRecord: record)
-        return nil
+        return true
     }
 
     /// Movement while a click is pending: past the slop the press is a Dock
@@ -292,18 +266,22 @@ final class DockClickService {
     /// through) and the Dock takes over; jitter below the slop stays part of
     /// the pending click.
     private func handleDragged(_ event: CGEvent) -> Unmanaged<CGEvent>? {
-        guard let pending = pendingClick else { return Unmanaged.passUnretained(event) }
+        guard let origin = pendingClick?.origin else { return Unmanaged.passUnretained(event) }
         let point = event.location
-        if DockClickSupport.isDragMovement(from: pending.origin, to: point) {
-            pendingClick = nil
-            guard let down = CGEvent(mouseEventSource: CGEventSource(stateID: .hidSystemState),
-                                     mouseType: .leftMouseDown,
-                                     mouseCursorPosition: point,
-                                     mouseButton: .left) else { return nil }
-            down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
-            down.post(tap: .cghidEventTap)
-        }
+        guard DockClickSupport.isDragMovement(from: origin, to: point) else { return nil }
+
+        // Crossing the threshold commits to a drag even if replay fails.
+        pendingClick = nil
+        Self.replayPress(at: point)
         return nil
+    }
+
+    private static func replayPress(at point: CGPoint) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let press = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown,
+                                  mouseCursorPosition: point, mouseButton: .left) else { return }
+        press.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+        press.post(tap: .cghidEventTap)
     }
 
     /// A clean release commits the pending action; the up is swallowed like
@@ -321,73 +299,49 @@ final class DockClickService {
     private func commit(_ pending: PendingClick) {
         let pid = pending.pid
         let now = CFAbsoluteTimeGetCurrent()
+        let targets: [AXUIElement]
         switch pending.action {
-        case .cycleWindows:
-            lastAction[pid] = ActionRecord(kind: .cycleWindows, time: now, targets: [])
-            let unminimized = pending.unminimized
-            DispatchQueue.main.async {
-                DockPreviewService.shared.dockClickWasHandled()
-                Self.cycleWindows(pid: pid, windows: unminimized)
-            }
+        case .passThrough: return
+        case .cycleWindows, .hide:
+            targets = []
         case .minimize:
-            lastAction[pid] = ActionRecord(kind: .minimize, time: now, targets: pending.unminimized)
-            // Captured while the windows are still up: this is the last
-            // moment their stacking exists anywhere.
-            minimizeZOrder[pid] = Self.onScreenWindowIDs(pid: pid)
-            // Entries normally leave when their restore consumes them; this
-            // clears the ones left by apps minimized from the Dock and then
-            // restored some other way. The bound is high enough that the
-            // lookups effectively never run on the tap.
-            if minimizeZOrder.count > 32 {
-                minimizeZOrder = minimizeZOrder.filter {
-                    NSRunningApplication(processIdentifier: $0.key) != nil
-                }
-            }
-            // The menu's Minimize All batches every window into one
-            // simultaneous animation, so it must act alone: an eager
-            // per-window set claims the app's main thread first and the menu
-            // action only lands after that window's genie finishes, which
-            // visibly minimized multi-window apps one window at a time. Apps
-            // whose menu action lies (reports success, windows untouched —
-            // the reason the sets used to fire eagerly) get the per-window
-            // pass a beat later; the settling sweep stays the last resort.
-            let targets = pending.unminimized
-            DispatchQueue.main.async { [weak self] in
-                DockPreviewService.shared.dockClickWasHandled()
-                self?.postMinimizeAll(pid: pid, fallbackWindows: targets, actionTime: now)
-            }
-            scheduleSweep(pid: pid, targets: targets, minimized: true,
-                          delay: DockClickSupport.minimizeSweepDelay)
+            targets = pending.unminimized
         case .restore:
-            // A toggle right after a minimize also re-opens the captured
-            // windows whose AX state hasn't flipped yet, so those go in the
-            // batch too. Their position here carries no meaning: the batch is
-            // a set, and which window ends up on top is decided further down
-            // from the WindowServer stacking captured at minimize time.
-            var targets = pending.minimized
-            if let record = pending.priorRecord, record.kind == .minimize {
-                targets = record.targets + targets
-            }
-            let frontToBack = minimizeZOrder.removeValue(forKey: pid) ?? []
-            lastAction[pid] = ActionRecord(kind: .restore, time: now, targets: targets)
-            // The armed minimize sweep has to die with this click, not when
-            // the background walk finally gets around to arming the restore
-            // sweep — it would otherwise fire mid-walk and re-minimize the
-            // windows this click just brought back.
-            cancelSweep(pid: pid)
-            restoreBackToFront(targets, pid: pid, frontToBack: frontToBack, actionTime: now)
-            DispatchQueue.main.async {
-                DockPreviewService.shared.dockClickWasHandled()
-            }
-        case .hide:
-            lastAction[pid] = ActionRecord(kind: .hide, time: now, targets: [])
-            DispatchQueue.main.async {
-                DockPreviewService.shared.dockClickWasHandled()
-                _ = pending.app.hide()
-            }
-        case .passThrough:
-            break
+            // AX may still list part of the previous batch as visible.
+            let batch = pending.priorRecord
+            let previous = batch?.kind == .minimize ? batch?.targets ?? [] : []
+            targets = previous + pending.minimized
         }
+        lastAction[pid] = ActionRecord(kind: pending.action, time: now, targets: targets)
+
+        // Restore must disarm the opposite sweep immediately, before its
+        // background work starts. Its notification is queued after that work.
+        if pending.action == .restore {
+            let stacking = minimizeZOrder.removeValue(forKey: pid) ?? []
+            cancelSweep(pid: pid)
+            restoreBackToFront(targets, pid: pid, frontToBack: stacking, actionTime: now)
+        } else if pending.action == .minimize {
+            captureStacking(pid: pid)
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            DockPreviewService.shared.dockClickWasHandled()
+            switch pending.action {
+            case .hide: _ = pending.app.hide()
+            case .cycleWindows: Self.cycleWindows(pid: pid, windows: pending.unminimized)
+            case .minimize: self?.postMinimizeAll(pid: pid, fallbackWindows: targets, actionTime: now)
+            case .restore, .passThrough: break
+            }
+        }
+        if pending.action == .minimize {
+            scheduleSweep(pid: pid, targets: targets, minimized: true, delay: DockClickSupport.minimizeSweepDelay)
+        }
+    }
+
+    private func captureStacking(pid: pid_t) {
+        minimizeZOrder[pid] = Self.onScreenWindowIDs(pid: pid)
+        guard minimizeZOrder.count > 32 else { return }
+        minimizeZOrder = minimizeZOrder.filter { NSRunningApplication(processIdentifier: $0.key) != nil }
     }
 
     // MARK: - Settling sweep
@@ -407,37 +361,34 @@ final class DockClickService {
         cancelSweep(pid: pid)
         let work = DispatchWorkItem { [weak self] in
             self?.pendingSweeps.removeValue(forKey: pid)
-            // Read before hopping off the main thread: whether the app kept
-            // the front seat decides if a swept straggler may take focus.
-            let appIsFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-            let value: CFBoolean = minimized ? kCFBooleanTrue : kCFBooleanFalse
+            let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            let focus = frontmost && !minimized ? refocus : nil
             DispatchQueue.global(qos: .userInteractive).async {
-                // != also sweeps windows whose state cannot be read (nil):
-                // setting an already-correct state is a no-op, while skipping
-                // an unreadable one leaves Java app windows behind (#200).
-                var sweptRestoreStraggler = false
-                for window in targets where Self.isMinimized(window) != minimized {
-                    AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, value)
-                    sweptRestoreStraggler = !minimized
-                }
-                // A straggler the sweep re-opened animates in on top of the
-                // window the restore pinned focus to, splitting stacking and
-                // focus again (issue #357) — re-pin, but only while the app is
-                // still frontmost, so a user who moved elsewhere during the
-                // settle delay is never yanked back. `refocus` is nil when the
-                // restore could not name a front window; correcting toward a
-                // guess would be the same mistake, so the stacking is left
-                // alone.
-                guard sweptRestoreStraggler, appIsFrontmost,
-                      let front = refocus, Self.isMinimized(front) == false else { return }
-                let app = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(app, 0.35)
-                AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, front)
-                AXUIElementPerformAction(front, kAXRaiseAction as CFString)
+                guard Self.correctWindowStates(targets, minimized: minimized),
+                      let focus, Self.isMinimized(focus) == false else { return }
+                // A late restore can obscure the known front window.
+                let root = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(root, 0.35)
+                AXUIElementSetAttributeValue(root, kAXFocusedWindowAttribute as CFString, focus)
+                AXUIElementPerformAction(focus, kAXRaiseAction as CFString)
             }
         }
         pendingSweeps[pid] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    // Unreadable states also require a write. Report whether the sweep
+    // attempted any repair so an idle batch never changes focus.
+    @discardableResult
+    private static func correctWindowStates(_ windows: [AXUIElement], minimized: Bool) -> Bool {
+        let value: CFBoolean = minimized ? kCFBooleanTrue : kCFBooleanFalse
+        var attempted = false
+        for window in windows {
+            if isMinimized(window) == minimized { continue }
+            attempted = true
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, value)
+        }
+        return attempted
     }
 
     /// Disarms the app's pending sweep and drops it, so a cancelled work item
@@ -458,123 +409,91 @@ final class DockClickService {
     }
 
     private func postMinimizeAll(pid: pid_t, fallbackWindows: [AXUIElement], actionTime: CFAbsoluteTime) {
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            // Pressing the app's own Minimize All menu item beats synthesizing
-            // ⌥⌘M: it targets the right app even if focus shifts, skips every
-            // event tap in between, and is layout-independent (kVK_ANSI_M is a
-            // physical key — on AZERTY it doesn't type an M at all).
-            switch Self.handleMinimizeMenu(pid: pid) {
-            case .performed:
-                // A short beat later, windows an untruthful or plain-Minimize
-                // action left up get the per-window set after all. The menu
-                // walk above can take longer than the whole toggle gap, so
-                // this has to re-check that the minimize is still the app's
-                // current action: firing it blind would re-minimize a batch a
-                // restore click had already brought back, with nothing left
-                // to undo it.
-                DispatchQueue.main.asyncAfter(deadline: .now() + DockClickSupport.minimizeMenuVerifyDelay) {
-                    guard let self, self.lastAction[pid]?.time == actionTime else { return }
-                    DispatchQueue.global(qos: .userInteractive).async {
-                        for window in fallbackWindows where Self.isMinimized(window) != true {
-                            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString,
-                                                         kCFBooleanTrue)
-                        }
-                    }
-                }
-            case .shortcutUnsafe:
+        let worker = DispatchQueue.global(qos: .userInteractive)
+        worker.async { [weak self] in
+            let outcome = Self.handleMinimizeMenu(pid: pid)
+            guard case .performed = outcome else {
                 Self.setMinimized(true, windows: fallbackWindows)
-            case .unavailable:
-                Self.setMinimized(true, windows: fallbackWindows)
-                DispatchQueue.main.async {
-                    Self.postMinimizeAllShortcut()
+                if case .unavailable = outcome {
+                    DispatchQueue.main.async { Self.postMinimizeAllShortcut() }
                 }
+                return
+            }
+            // An application can accept a menu action but leave some
+            // windows open. A newer click supersedes this verification.
+            let due = DispatchTime.now() + DockClickSupport.minimizeMenuVerifyDelay
+            DispatchQueue.main.asyncAfter(deadline: due) {
+                guard let self, self.lastAction[pid]?.time == actionTime else { return }
+                worker.async { Self.correctWindowStates(fallbackWindows, minimized: true) }
             }
         }
     }
 
-    /// Finds and presses the menu item bound to ⌥⌘M (Minimize All) by scanning
-    /// the app's menu bar two levels deep — the item lives directly in the
-    /// Window menu, so submenus are never entered. Matching by command
-    /// character + modifiers instead of the localized title works in every
-    /// language the target app ships. Apps without a Minimize All (Java and
-    /// Eclipse apps like DBeaver, issue #200) fall back to their plain
-    /// Minimize item (⌘M): one window per click, but the click works. This
-    /// runs off the tap, so it can afford a longer leash than the tap-side
-    /// window enumeration — busy JVMs routinely need it.
-    /// Menu items one Minimize All walk may read. The other menu walks in
-    /// this app stop at 600; an unbounded one here reads every item of every
-    /// menu the app has, at two or three cross-process reads each.
-    private static let minimizeMenuItemBudget = 600
+    /// A partial menu scan cannot rule out a conflicting shortcut. Track
+    /// unsafe fallback separately from the two explicit AX actions.
+    private struct MinimizeMenu {
+        var remaining = 600
+        private var batch: AXUIElement?
+        private var single: AXUIElement?
+        private var unsafe = false
+
+        mutating func inspect(_ item: AXUIElement, key: @autoclosure () -> String?,
+                              flags: @autoclosure () -> Int?, identifier: @autoclosure () -> String?) -> Bool {
+            guard remaining > 0 else {
+                unsafe = true
+                return false
+            }
+            remaining -= 1
+            guard let command = key(), command.uppercased() == "M" else { return true }
+            switch flags() {
+            case 0:
+                if single == nil { single = item }
+            case 2:
+                if DockClickSupport.isVerifiedMinimizeAll(commandCharacter: command, modifiers: 2,
+                                                          identifier: identifier()) {
+                    if batch == nil { batch = item }
+                } else {
+                    unsafe = true
+                }
+            default: break
+            }
+            return true
+        }
+
+        func perform(enabled: (AXUIElement) -> Bool, press: (AXUIElement) -> Bool) -> MinimizeMenuOutcome {
+            if let batch {
+                guard enabled(batch) else { return .shortcutUnsafe }
+                if press(batch) { return .performed }
+            }
+            if let single, enabled(single), press(single) { return .performed }
+            return unsafe ? .shortcutUnsafe : .unavailable
+        }
+    }
 
     private static func handleMinimizeMenu(pid: pid_t) -> MinimizeMenuOutcome {
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 1.0)
-        guard let menuBar = elementAttribute(app, kAXMenuBarAttribute as String),
-              let topLevel = elementArray(menuBar, kAXChildrenAttribute as String)
-        else { return .unavailable }
+        AXUIElementSetMessagingTimeout(app, 1)
+        func children(_ node: AXUIElement) -> [AXUIElement] {
+            DockAccessibility.elements(node, kAXChildrenAttribute as String) ?? []
+        }
+        guard let bar = DockAccessibility.element(app, kAXMenuBarAttribute as String) else { return .unavailable }
 
-        var plainMinimize: AXUIElement?
-        var minimizeAll: AXUIElement?
-        var hasConflictingOptionM = false
-        // Deliberately not stopped once both items are in hand. The blind
-        // ⌥⌘M this outcome may authorise would fire whatever else is bound to
-        // that combination, so `hasConflictingOptionM` is only trustworthy
-        // after the whole menu bar has been read. The cap below bounds the
-        // walk instead, and a walk that hits it reports the conflict it cannot
-        // rule out. The Window menu sits near the end, hence the reversal.
-        var visited = 0
-        var truncated = false
-        outer: for barItem in topLevel.reversed() {
-            guard let menus = elementArray(barItem, kAXChildrenAttribute as String) else { continue }
-            for menu in menus {
-                guard let items = elementArray(menu, kAXChildrenAttribute as String) else { continue }
-                for item in items {
-                    guard visited < Self.minimizeMenuItemBudget else {
-                        truncated = true
-                        break outer
-                    }
-                    visited += 1
-                    let commandCharacter = stringAttribute(item, "AXMenuItemCmdChar")
-                    let modifiers = intAttribute(item, "AXMenuItemCmdModifiers")
-                    let isVerifiedMinimizeAll = DockClickSupport.isVerifiedMinimizeAll(
-                        commandCharacter: commandCharacter,
-                        modifiers: modifiers,
-                        identifier: stringAttribute(item, kAXIdentifierAttribute as String)
-                    )
-                    if isVerifiedMinimizeAll, minimizeAll == nil {
-                        minimizeAll = item
-                    }
-                    // Independent of the capture above: a second verified
-                    // Minimize All used to fall through to this branch and
-                    // report the real item as the conflict.
-                    if !isVerifiedMinimizeAll,
-                       commandCharacter?.uppercased() == "M", modifiers == 2 {
-                        hasConflictingOptionM = true
-                    }
-                    if commandCharacter?.uppercased() == "M",
-                       modifiers == 0, plainMinimize == nil { // ⌘M: plain Minimize
-                        plainMinimize = item
-                    }
+        var scan = MinimizeMenu()
+        // Start at the Window end of the bar. Ignore submenus, and stop
+        // before making any attribute reads beyond the item budget.
+        walk: for entry in children(bar).reversed() {
+            for menu in children(entry) {
+                for item in children(menu) {
+                    guard scan.inspect(item, key: DockAccessibility.text(item, "AXMenuItemCmdChar"),
+                                       flags: DockAccessibility.integer(item, "AXMenuItemCmdModifiers"),
+                                       identifier: DockAccessibility.text(item, kAXIdentifierAttribute as String))
+                    else { break walk }
                 }
             }
         }
-        if let minimizeAll {
-            guard boolAttribute(minimizeAll, kAXEnabledAttribute as String) != false else {
-                return .shortcutUnsafe
-            }
-            if AXUIElementPerformAction(minimizeAll, kAXPressAction as CFString) == .success {
-                return .performed
-            }
-        }
-        if let plainMinimize,
-           boolAttribute(plainMinimize, kAXEnabledAttribute as String) != false {
-            if AXUIElementPerformAction(plainMinimize, kAXPressAction as CFString) == .success {
-                return .performed
-            }
-        }
-        // A truncated walk cannot vouch for the absence of another ⌥⌘M, and
-        // `.unavailable` is what authorises posting one blind.
-        return (hasConflictingOptionM || truncated) ? .shortcutUnsafe : .unavailable
+        return scan.perform(
+            enabled: { DockAccessibility.boolean($0, kAXEnabledAttribute as String) != false },
+            press: { AXUIElementPerformAction($0, kAXPressAction as CFString) == .success })
     }
 
     private static func postMinimizeAllShortcut() {
@@ -646,62 +565,40 @@ final class DockClickService {
                                     frontToBack: [CGWindowID],
                                     actionTime: CFAbsoluteTime) {
         guard !targets.isEmpty else {
-            // An AX-blind app (issue #200) reaches a restore with nothing to
-            // restore: its windows never made it into either list. The click
-            // was swallowed, so the Dock will not act either — bring the app
-            // forward or the icon looks dead.
             Self.activate(pid: pid)
             return
         }
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            let axApp = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(axApp, 0.35)
+            let root = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(root, 0.35)
             let ids = targets.map { AXWindowResolver.windowID(for: $0) }
-            // Without a captured order (the app was minimized by other means)
-            // the app's own main window is the best guess at where the user
-            // left off.
-            let preferredFront = frontToBack.isEmpty
-                ? Self.elementAttribute(axApp, kAXMainWindowAttribute as String)
-                    .flatMap(AXWindowResolver.windowID)
-                : nil
-            let sequence = DockClickSupport.restoreSequence(ids: ids,
-                                                            frontToBack: frontToBack,
-                                                            preferredFront: preferredFront)
-            let ordered = sequence.map { targets[$0] }
-            guard let frontSlot = sequence.last else {
+            var fallback: CGWindowID?
+            if frontToBack.isEmpty, let main = DockAccessibility.element(root, kAXMainWindowAttribute as String) {
+                fallback = AXWindowResolver.windowID(for: main)
+            }
+            let slots = DockClickSupport.restoreSequence(ids: ids, frontToBack: frontToBack, preferredFront: fallback)
+            guard let last = slots.last else {
                 Self.activate(pid: pid)
                 return
             }
-            let front = targets[frontSlot]
-            // Which window belongs on top, when it can be named: the frontmost
-            // captured window still in this batch, else the app's own main
-            // one. With neither — nothing captured and no main window, which
-            // is the normal reading while every window is minimized — the
-            // batch order is a guess, and forcing focus onto a guess is worse
-            // than leaving it to activation, which usually lands on the
-            // window the user left.
-            let knownFront = frontToBack.first { id in ids.contains { $0 == id } } ?? preferredFront
-            let pinnedFront: AXUIElement? = knownFront != nil && ids[frontSlot] == knownFront
-                ? front
-                : nil
-
-            for window in ordered.dropLast() {
-                Self.restore(window)
+            // The restore sequence puts all unknown windows first. Its
+            // last ID therefore suffices to establish whether focus is known.
+            let pinned = ids[last].flatMap { id in
+                (frontToBack.contains(id) || id == fallback) ? targets[last] : nil
             }
+            let ordered = slots.map { targets[$0] }
+            for window in ordered.dropLast() { Self.restore(window) }
             Self.activate(pid: pid)
-            Self.restore(front)
-            if let pinnedFront {
-                AXUIElementSetAttributeValue(axApp, kAXMainWindowAttribute as CFString, pinnedFront)
-                AXUIElementSetAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, pinnedFront)
+            Self.restore(targets[last])
+            if let pinned {
+                for key in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+                    AXUIElementSetAttributeValue(root, key as CFString, pinned)
+                }
             }
-
             DispatchQueue.main.async {
-                // Only the click that started this walk may schedule its
-                // sweep: if another action for the app clicked in meanwhile,
-                // its sweep owns the direction now.
                 guard let self, self.lastAction[pid]?.time == actionTime else { return }
                 self.scheduleSweep(pid: pid, targets: ordered, minimized: false,
-                                   delay: DockClickSupport.restoreSweepDelay, refocus: pinnedFront)
+                                   delay: DockClickSupport.restoreSweepDelay, refocus: pinned)
             }
         }
     }
@@ -819,19 +716,19 @@ final class DockClickService {
         guard let dockPID = dockProcessID() else { return nil }
         let dockElement = AXUIElementCreateApplication(dockPID)
         AXUIElementSetMessagingTimeout(dockElement, 0.35)
-        guard let children = Self.elementArray(dockElement, kAXChildrenAttribute as String) else { return nil }
+        guard let children = DockAccessibility.elements(dockElement, kAXChildrenAttribute as String) else { return nil }
 
-        for child in children where Self.roleString(child) == "AXList" {
-            guard let items = Self.elementArray(child, kAXChildrenAttribute as String),
-                  let listFrame = Self.axFrame(child)
+        for child in children where DockAccessibility.role(child) == "AXList" {
+            guard let items = DockAccessibility.elements(child, kAXChildrenAttribute as String),
+                  let listFrame = DockAccessibility.frame(child)
             else { continue }
             let horizontal = listFrame.width >= listFrame.height
             for (index, item) in items.enumerated() {
-                guard let frame = Self.axFrame(item) else { continue }
+                guard let frame = DockAccessibility.frame(item) else { continue }
                 let hit = horizontal
                     ? (point.x >= frame.minX && point.x <= frame.maxX)
                     : (point.y >= frame.minY && point.y <= frame.maxY)
-                guard hit, let url = Self.urlAttribute(item) else { continue }
+                guard hit, let url = DockAccessibility.url(item) else { continue }
                 // Which tile was hit, not just which bundle it names, decides
                 // the process the click acts on: an app running as several
                 // processes gets a tile each and every one carries the same URL,
@@ -844,107 +741,26 @@ final class DockClickService {
         return nil
     }
 
-    private static func elementArray(_ element: AXUIElement, _ attribute: String) -> [AXUIElement]? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let array = value as? [AXUIElement]
-        else { return nil }
-        return array
-    }
-
-    private static func elementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXUIElementGetTypeID()
-        else { return nil }
-        return (value as! AXUIElement)
-    }
-
-    private static func roleString(_ element: AXUIElement) -> String? {
-        stringAttribute(element, kAXRoleAttribute as String)
-    }
-
-    private static func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success
-        else { return nil }
-        return value as? String
-    }
-
-    private static func intAttribute(_ element: AXUIElement, _ attribute: String) -> Int? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success
-        else { return nil }
-        return (value as? NSNumber)?.intValue
-    }
-
-    private static func boolAttribute(_ element: AXUIElement, _ attribute: String) -> Bool? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success
-        else { return nil }
-        return value as? Bool
-    }
-
-    private static func axFrame(_ element: AXUIElement) -> CGRect? {
-        var positionValue: CFTypeRef?
-        var sizeValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionValue) == .success,
-              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeValue) == .success,
-              let positionValue, let sizeValue,
-              CFGetTypeID(positionValue) == AXValueGetTypeID(),
-              CFGetTypeID(sizeValue) == AXValueGetTypeID()
-        else { return nil }
-        var position = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue((positionValue as! AXValue), .cgPoint, &position),
-              AXValueGetValue((sizeValue as! AXValue), .cgSize, &size),
-              size.width > 0, size.height > 0
-        else { return nil }
-        return CGRect(origin: position, size: size)
-    }
-
     private func dockProcessID() -> pid_t? {
-        if let dockPIDCache,
-           NSRunningApplication(processIdentifier: dockPIDCache)?.isTerminated == false {
-            return dockPIDCache
-        }
-        let pid = NSWorkspace.shared.runningApplications.first {
-            $0.bundleIdentifier == "com.apple.dock"
-        }?.processIdentifier
+        let pid = DockAccessibility.processID(cached: dockPIDCache)
         dockPIDCache = pid
         return pid
-    }
-
-    private static func urlAttribute(_ element: AXUIElement) -> URL? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == CFURLGetTypeID()
-        else { return nil }
-        return (value as! CFURL) as URL
     }
 
     // MARK: - Windows
 
     private static func isMinimized(_ window: AXUIElement) -> Bool? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &value) == .success
-        else { return nil }
-        return value as? Bool
+        DockAccessibility.boolean(window, kAXMinimizedAttribute as String)
     }
 
     /// The pid's normal on-screen windows in the WindowServer's front-to-back
     /// order. AX-free and cheap, and the only place the real stacking can be
     /// read: the AX windows array does not reliably report it.
     private static func onScreenWindowIDs(pid: pid_t) -> [CGWindowID] {
-        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                    kCGNullWindowID) as? [[String: Any]] else { return [] }
-        return info.compactMap { entry -> CGWindowID? in
+        WindowServerSupport.onScreenWindowInfo().compactMap { entry in
             guard entry[kCGWindowOwnerPID as String] as? pid_t == pid,
-                  entry[kCGWindowLayer as String] as? Int == 0,
-                  let number = entry[kCGWindowNumber as String] as? CGWindowID else { return nil }
-            return number
+                  entry[kCGWindowLayer as String] as? Int == 0 else { return nil }
+            return entry[kCGWindowNumber as String] as? CGWindowID
         }
     }
 
@@ -957,49 +773,93 @@ final class DockClickService {
 
     /// The app's standard windows split by minimized state, plus whether any
     /// window is fullscreen (those can't minimize and must veto the action).
-    private static func standardWindows(pid: pid_t, timeout: Float = 0.35)
-        -> (unminimized: [AXUIElement], minimized: [AXUIElement], hasFullscreen: Bool) {
-        let appElement = AXUIElementCreateApplication(pid)
-        // This runs inside the tap callback against the app the user just
-        // clicked — often one that is busy or hung. Without an explicit
-        // timeout every call here would wait out the multi-second AX default
-        // and stall click delivery system-wide.
-        AXUIElementSetMessagingTimeout(appElement, timeout)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement]
-        else { return ([], [], false) }
-        var unminimized: [AXUIElement] = []
-        var minimized: [AXUIElement] = []
-        var hasFullscreen = false
-        for window in windows {
-            AXUIElementSetMessagingTimeout(window, timeout)
-            // Role must be a real window: Finder also lists the desktop here
-            // (an AXScrollArea) and it would otherwise count as a window.
-            guard Self.roleString(window) == (kAXWindowRole as String) else { continue }
-            // An unreadable minimized state (busy JVM, SWT quirks) must not
-            // erase the window from BOTH lists — a frontmost app whose
-            // windows all fail this read would look windowless and the click
-            // would do nothing (issue #200). Unknown reads as "not
-            // minimized": over-including a minimize target is harmless, and
-            // the restore action never fires while one exists.
-            let isWindowMinimized = isMinimized(window) ?? false
-            if isWindowMinimized {
-                // No subrole check: macOS flips a minimized window's subrole
-                // from AXStandardWindow to AXDialog.
-                minimized.append(window)
-                continue
+    private static func standardWindows(pid: pid_t, timeout: Float) -> WindowInventory {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, timeout)
+        var result = WindowInventory()
+        let candidates = DockAccessibility.elements(app, kAXWindowsAttribute as String) ?? []
+        for candidate in candidates {
+            AXUIElementSetMessagingTimeout(candidate, timeout)
+            guard DockAccessibility.role(candidate) == kAXWindowRole as String else { continue }
+            // A minimised window can become a dialog. An unknown state,
+            // common with busy Java apps, still permits a minimise attempt.
+            if isMinimized(candidate) == true {
+                result.minimized.append(candidate)
+            } else if DockAccessibility.boolean(candidate, "AXFullScreen") == true {
+                result.hasFullscreen = true
+            } else {
+                let role = DockAccessibility.text(candidate, kAXSubroleAttribute as String)
+                if role == nil || role == "AXStandardWindow" {
+                    result.unminimized.append(candidate)
+                }
             }
-            if boolAttribute(window, "AXFullScreen") == true {
-                hasFullscreen = true
-                continue
-            }
-            if let subroleString = stringAttribute(window, kAXSubroleAttribute as String),
-               subroleString != "AXStandardWindow" {
-                continue
-            }
-            unminimized.append(window)
         }
-        return (unminimized, minimized, hasFullscreen)
+        return result
+    }
+}
+
+/// Both Dock features read the same AX element types. Timeouts and the
+/// choice of which process to query remain with the caller.
+enum DockAccessibility {
+    static func processID(cached: pid_t?) -> pid_t? {
+        if let pid = cached, NSRunningApplication(processIdentifier: pid)?.isTerminated == false {
+            return pid
+        }
+        return NSWorkspace.shared.runningApplications.first {
+            $0.bundleIdentifier == "com.apple.dock"
+        }?.processIdentifier
+    }
+
+    private static func read(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(node, key as CFString, &value)
+        return status == .success ? value : nil
+    }
+
+    static func elements(_ node: AXUIElement, _ key: String) -> [AXUIElement]? {
+        read(node, key) as? [AXUIElement]
+    }
+
+    static func element(_ node: AXUIElement, _ key: String) -> AXUIElement? {
+        guard let value = read(node, key), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    static func role(_ node: AXUIElement) -> String? {
+        text(node, kAXRoleAttribute as String)
+    }
+
+    static func text(_ node: AXUIElement, _ key: String) -> String? {
+        read(node, key) as? String
+    }
+
+    static func integer(_ node: AXUIElement, _ key: String) -> Int? {
+        (read(node, key) as? NSNumber)?.intValue
+    }
+
+    static func boolean(_ node: AXUIElement, _ key: String) -> Bool? {
+        read(node, key) as? Bool
+    }
+
+    static func url(_ node: AXUIElement) -> URL? {
+        guard let value = read(node, kAXURLAttribute as String), CFGetTypeID(value) == CFURLGetTypeID()
+        else { return nil }
+        return (value as! CFURL) as URL
+    }
+
+    static func frame(_ node: AXUIElement) -> CGRect? {
+        func geometry(_ key: String, type: AXValueType) -> AXValue? {
+            guard let raw = read(node, key), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+            let value = raw as! AXValue
+            return AXValueGetType(value) == type ? value : nil
+        }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard let position = geometry(kAXPositionAttribute as String, type: .cgPoint),
+              AXValueGetValue(position, .cgPoint, &origin),
+              let extent = geometry(kAXSizeAttribute as String, type: .cgSize),
+              AXValueGetValue(extent, .cgSize, &size),
+              size.width > 0, size.height > 0 else { return nil }
+        return CGRect(origin: origin, size: size)
     }
 }

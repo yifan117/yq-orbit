@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Updated 20 December 2026 by YQ Software Solutions. Reworked navigation, page layout and motion sampling.
+// Modified 20 December 2026 by YQ Software Solutions. Revised display selection, menu clearance and quick access.
 
 import AppKit
 import Combine
@@ -489,13 +491,18 @@ enum NotchLayout {
     static func systemRowRanges(count: Int, width: CGFloat) -> [Range<Int>] {
         guard count > 0 else { return [] }
         let columns = railCapacity(width: width, itemWidth: systemCardWidth, spacing: rowSpacing)
-        let rows = (count + columns - 1) / columns
-        let base = count / rows
-        let remainder = count % rows
-        return (0..<rows).map { row in
-            let start = row * base + min(row, remainder)
-            return start..<(start + base + (row < remainder ? 1 : 0))
+        let rows = NotchSectionPaging.rows(count: count, columns: columns)
+        var start = 0
+        var ranges: [Range<Int>] = []
+        ranges.reserveCapacity(rows)
+        // Give the current row its share of the remaining cards, rounding
+        // up so any shorter rows appear at the bottom.
+        for left in (1...rows).reversed() {
+            let end = start + railColumns(count: count - start, rows: left)
+            ranges.append(start..<end)
+            start = end
         }
+        return ranges
     }
 
     // MARK: Rails
@@ -509,12 +516,10 @@ enum NotchLayout {
     }
 
     static func railRows(count: Int, perRow: Int, rowHeight: CGFloat, spacing: CGFloat, height: CGFloat) -> Int {
-        let capacity = max(1, perRow)
-        let needed = max(1, (max(0, count) + capacity - 1) / capacity)
         guard rowHeight > 0 else { return 1 }
-        guard height.isFinite else { return height > 0 ? needed : 1 }
-        let fitting = max(1, Int(((height + spacing) / (rowHeight + spacing)).rounded(.down)))
-        return min(needed, fitting)
+        let needed = NotchSectionPaging.rows(count: count, columns: perRow)
+        if height == .infinity { return needed }
+        return min(needed, railCapacity(width: height, itemWidth: rowHeight, spacing: spacing))
     }
 
     static func railHeight(rows: Int, rowHeight: CGFloat, spacing: CGFloat) -> CGFloat {
@@ -525,7 +530,8 @@ enum NotchLayout {
     /// fit lays the items out in reading order, this many per row, and
     /// centers a short last row; one that scrolls fills its columns instead.
     static func railColumns(count: Int, rows: Int) -> Int {
-        (max(0, count) + max(1, rows) - 1) / max(1, rows)
+        guard count > 0 else { return 0 }
+        return NotchSectionPaging.rows(count: count, columns: rows)
     }
 
     static func railFits(columns: Int, itemWidth: CGFloat, spacing: CGFloat, width: CGFloat) -> Bool {
@@ -568,14 +574,23 @@ enum NotchLayout {
         switch module {
         case .music: return musicContentWidth
         case .timer: return timerContentWidth
-        case .controls:
-            let shortcuts = controls.filter { !$0.isLevel && $0 != .music }.count
-            guard shortcuts <= railCapacity(width: width, itemWidth: shortcutWidth, spacing: shortcutSpacing) else { return nil }
-            let rail = CGFloat(shortcuts) * (shortcutWidth + shortcutSpacing) - (shortcuts > 0 ? shortcutSpacing : 0)
-            let cards = controls.contains(.music) ? musicCardMinimumWidth(height: cardHeight) : 0
-            return max(rail, cards, musicContentWidth)
+        case .controls: break
         default: return nil
         }
+
+        let capacity = railCapacity(width: width, itemWidth: shortcutWidth, spacing: shortcutSpacing)
+        var minimum = musicContentWidth
+        var tiles = 0
+        for control in controls where !control.isLevel {
+            if control == .music {
+                minimum = max(minimum, musicCardMinimumWidth(height: cardHeight))
+                continue
+            }
+            tiles += 1
+            if tiles > capacity { return nil }
+        }
+        let gaps = max(0, tiles - 1)
+        return max(minimum, CGFloat(tiles) * shortcutWidth + CGFloat(gaps) * shortcutSpacing)
     }
 
     /// How many of the home page's levels the island's top row holds, each
@@ -620,28 +635,34 @@ enum NotchLayout {
     static func controls(hasCards: Bool, levelRow: Bool = false, shortcutCount: Int,
                          width: CGFloat, height: CGFloat) -> NotchControlsLayout {
         let levels = levelRow ? levelRowHeight : 0
-        guard hasCards || shortcutCount > 0 else { return NotchControlsLayout(levelRow: levels, cardRow: 0, shortcutRows: 0) }
-        let budget = height - (levels > 0 ? levels + rowSpacing : 0)
-        var rows = 0, rowGap = shortcutSpacing
-        if shortcutCount > 0 {
-            let remaining = hasCards ? budget - minimumCardHeight - rowSpacing : budget
-            rows = railRows(count: shortcutCount,
-                            perRow: railCapacity(width: width, itemWidth: shortcutWidth, spacing: shortcutSpacing),
-                            rowHeight: shortcutHeight, spacing: shortcutSpacing, height: remaining)
-            // A rail that would scroll sideways closes its rows as it closes
-            // its columns, to take the row it is a few points short of; one
-            // that fits keeps its rows and gaps.
-            if railGap(columns: railColumns(count: shortcutCount, rows: rows), itemWidth: shortcutWidth,
-                       spacing: shortcutSpacing, least: shortcutLeastSpacing, width: width) == nil,
-               let gap = railGap(columns: rows + 1, itemWidth: shortcutHeight, spacing: shortcutSpacing,
-                                 least: shortcutLeastRowSpacing, width: remaining) {
-                rows += 1
-                rowGap = gap
-            }
+        let available = levelRow ? height - (levels + rowSpacing) : height
+        let shortcuts = shortcutRail(count: shortcutCount, width: width,
+                                     height: hasCards ? available - minimumCardHeight - rowSpacing : available)
+        var card: CGFloat = 0
+        if hasCards {
+            let reserved = shortcuts.rows == 0 ? 0 : rowSpacing + railHeight(
+                rows: shortcuts.rows, rowHeight: shortcutHeight, spacing: shortcuts.gap)
+            card = min(cardHeight, max(minimumCardHeight, available - reserved))
         }
-        let rail = rows > 0 ? railHeight(rows: rows, rowHeight: shortcutHeight, spacing: rowGap) + rowSpacing : 0
-        let cardRow = hasCards ? min(cardHeight, max(minimumCardHeight, budget - rail)) : 0
-        return NotchControlsLayout(levelRow: levels, cardRow: cardRow, shortcutRows: rows, shortcutRowSpacing: rowGap)
+        return NotchControlsLayout(levelRow: levels, cardRow: card, shortcutRows: shortcuts.rows,
+                                   shortcutRowSpacing: shortcuts.gap)
+    }
+
+    private static func shortcutRail(count: Int, width: CGFloat, height: CGFloat) -> (rows: Int, gap: CGFloat) {
+        guard count > 0 else { return (0, shortcutSpacing) }
+        let columns = railCapacity(width: width, itemWidth: shortcutWidth, spacing: shortcutSpacing)
+        let rows = railRows(count: count, perRow: columns, rowHeight: shortcutHeight,
+                            spacing: shortcutSpacing, height: height)
+        // Only squeeze in another row when the default layout still scrolls
+        // after using up the horizontal gaps.
+        let across = railColumns(count: count, rows: rows)
+        if railGap(columns: across, itemWidth: shortcutWidth,
+                   spacing: shortcutSpacing, least: shortcutLeastSpacing, width: width) == nil,
+           let gap = railGap(columns: rows + 1, itemWidth: shortcutHeight, spacing: shortcutSpacing,
+                             least: shortcutLeastRowSpacing, width: height) {
+            return (rows + 1, gap)
+        }
+        return (rows, shortcutSpacing)
     }
 
     /// The modes and Start are in the island's top row, so setup is the
@@ -1033,14 +1054,18 @@ enum NotchCapsuleLayout {
         image.draw(in: CGRect(origin: .zero, size: image.size))
         NSGraphicsContext.restoreGraphicsState()
         guard let data = rep.bitmapData else { return 0 }
-        // Rows run from the top; a pixel counts once it is about a third inked.
-        var top: Int?, bottom = 0
-        for y in 0..<rep.pixelsHigh {
-            let row = data + y * rep.bytesPerRow
-            if (0..<rep.pixelsWide).contains(where: { row[$0 * 4 + 3] > 80 }) { top = top ?? y; bottom = y + 1 }
+        // Only the outermost inked rows affect centring. Stop each search
+        // at the first qualifying alpha sample, skipping row padding.
+        func containsInk(_ y: Int) -> Bool {
+            let row = data.advanced(by: y * rep.bytesPerRow)
+            for x in 0..<rep.pixelsWide where row[4 * x + 3] > 80 { return true }
+            return false
         }
-        guard let top else { return 0 }
-        return CGFloat(top + bottom) / 2 / scale - image.size.height / 2
+        let rows = 0..<rep.pixelsHigh
+        guard let first = rows.first(where: containsInk),
+              let last = rows.last(where: containsInk) else { return 0 }
+        let middle = CGFloat(first + last + 1) / 2
+        return middle / scale - image.size.height / 2
     }
 
     /// A cover sits in the capsule's round end, concentric with it.
@@ -1358,22 +1383,19 @@ enum NotchControlItem: String, CaseIterable, Identifiable {
     }
 
     func isAvailable(in defaults: UserDefaults = .standard) -> Bool {
-        switch self {
-        case .volume: return AppFeature.mixer.isAvailable(in: defaults)
-        case .mixer: return AppFeature.mixer.isAvailable(in: defaults) && NotchSupport.modules(in: defaults).contains(.mixer)
-        case .brightness: return AppFeature.brightness.isAvailable(in: defaults)
-        case .keyboardLight: return AppFeature.brightness.isAvailable(in: defaults) && Self.keyboardLightIsSupported()
-        case .keepAwake: return AppFeature.keepAwake.isAvailable(in: defaults)
-        case .microphone: return AppFeature.micMute.isAvailable(in: defaults)
-        case .screenshot: return AppFeature.screenshot.isAvailable(in: defaults)
-        case .recording: return AppFeature.screenRecorder.isAvailable(in: defaults)
-        case .speedTest: return AppFeature.monitorNetwork.isAvailable(in: defaults) && NotchSupport.modules(in: defaults).contains(.system)
-        case .commandBar: return AppFeature.commandBar.isAvailable(in: defaults)
-        case .scratchpad: return AppFeature.scratchpad.isAvailable(in: defaults)
-        case .panel: return true
-        case .music: return NotchSupport.modules(in: defaults).contains(.music)
-        case .timer: return NotchSupport.modules(in: defaults).contains(.timer)
-        case .calendar: return NotchSupport.modules(in: defaults).contains(.calendar)
+        switch setupRequirement {
+        case .none:
+            return true
+        case .feature(let feature):
+            guard feature.isAvailable(in: defaults) else { return false }
+            return self != .keyboardLight || Self.keyboardLightIsSupported()
+        case .page(let page, let feature):
+            // Timer and calendar already gate their own pages. Mixer and
+            // network controls require their specific feature as well.
+            if self == .mixer || self == .speedTest {
+                guard feature?.isAvailable(in: defaults) == true else { return false }
+            }
+            return NotchSupport.modules(in: defaults).contains(page)
         }
     }
 }
@@ -1464,18 +1486,17 @@ struct NotchQuickAccessConfiguration: Equatable, Codable {
     }
 
     func sanitized() -> Self {
-        var ids = Set<UUID>()
-        var counts: [NotchQuickAccessSide: Int] = [:]
-        let safe = buttons.prefix(64).compactMap { button -> NotchQuickButton? in
-            guard button.action != nil, ids.insert(button.id).inserted,
-                  counts[button.side, default: 0] < Self.maximumPerSide else { return nil }
-            counts[button.side, default: 0] += 1
-            var result = button
-            result.label = String(button.label.components(separatedBy: .newlines).joined(separator: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
-            return result
+        // Claim each valid ID once, before enforcing the limit on its side.
+        // A later duplicate cannot relocate an overflow button to a free slot.
+        var claimed = Set<UUID>()
+        var result = Self(buttons: [])
+        for var button in buttons.prefix(64) where button.action != nil {
+            guard claimed.insert(button.id).inserted, result.hasRoom(on: button.side) else { continue }
+            let singleLine = button.label.components(separatedBy: .newlines).joined(separator: " ")
+            button.label = String(singleLine.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+            result.buttons.append(button)
         }
-        return Self(buttons: safe)
+        return result
     }
 
     var encoded: Data {
@@ -1491,17 +1512,18 @@ struct NotchQuickAccessConfiguration: Equatable, Codable {
         }
         // These retired keys have no registration defaults, so even an empty
         // saved value is an explicit legacy choice rather than a fresh install.
-        let legacyKeys = [DefaultsKey.notchQuickAccessSide, DefaultsKey.notchQuickAccessSecond, DefaultsKey.notchQuickAccessThird]
-        guard legacyKeys.contains(where: { defaults.object(forKey: $0) != nil }) else { return .initial }
-        let side = NotchQuickAccessSide(rawValue: defaults.string(forKey: DefaultsKey.notchQuickAccessSide) ?? "") ?? .left
-        var actions: [NotchQuickAction] = [.explore]
-        for key in [DefaultsKey.notchQuickAccessSecond, DefaultsKey.notchQuickAccessThird] {
-            let id = defaults.string(forKey: key) ?? (key == DefaultsKey.notchQuickAccessSecond ? NotchQuickAction.settings.id : "")
-            guard let action = NotchQuickAction(id: id),
-                  !actions.contains(action) else { continue }
-            actions.append(action)
+        let placement = DefaultsKey.notchQuickAccessSide
+        let slots = [(DefaultsKey.notchQuickAccessSecond, NotchQuickAction.settings.id),
+                     (DefaultsKey.notchQuickAccessThird, "")]
+        guard defaults.object(forKey: placement) != nil ||
+            slots.contains(where: { defaults.object(forKey: $0.0) != nil }) else { return .initial }
+
+        let side = defaults.string(forKey: placement).flatMap(NotchQuickAccessSide.init(rawValue:))
+        let actions = slots.reduce(into: [NotchQuickAction.explore]) { actions, slot in
+            let raw = defaults.string(forKey: slot.0) ?? slot.1
+            if let choice = NotchQuickAction(id: raw), !actions.contains(choice) { actions.append(choice) }
         }
-        return Self(side: side, actions: actions)
+        return Self(side: side ?? .left, actions: actions)
     }
 
     static func current(in defaults: UserDefaults = .standard) -> Self {
@@ -1526,10 +1548,12 @@ struct NotchQuickAccessConfiguration: Equatable, Codable {
     @discardableResult
     mutating func reorder(_ id: UUID, by offset: Int) -> Bool {
         guard let from = buttons.firstIndex(where: { $0.id == id }) else { return false }
-        let side = buttons[from].side
-        let items = buttons.filter { $0.side == side }
-        guard let index = items.firstIndex(where: { $0.id == id }), items.indices.contains(index + offset),
-              let to = buttons.firstIndex(where: { $0.id == items[index + offset].id }) else { return false }
+        let slots = buttons.indices.filter { buttons[$0].side == buttons[from].side }
+        guard let index = slots.firstIndex(of: from),
+              offset >= -index, offset < slots.count - index else { return false }
+        let destination = slots[index + offset]
+        // Even an unsanitised layout resolves duplicate IDs in document order.
+        guard let to = buttons.firstIndex(where: { $0.id == buttons[destination].id }) else { return false }
         buttons.swapAt(from, to)
         return true
     }
@@ -1594,20 +1618,30 @@ enum NotchQuickAccessLayout {
     }
 
     static func placements(_ configuration: NotchQuickAccessConfiguration, body: CGRect, headerTop: CGFloat) -> [NotchQuickAccessPlacement] {
-        var indices: [NotchQuickAccessSide: Int] = [:]
-        let count = { (side: NotchQuickAccessSide) in configuration.buttons.filter { $0.side == side }.count }
-        // Short pages lift a crowded column to balance its top and bottom
-        // margins, and the other column with it, so the two start level.
-        // Keep the usual header alignment when there is room.
-        let sideSpan = CGFloat(max(count(.left), count(.right)) - 1) * rowSpacing
-        let sideTop = max(body.minY + diameter / 2 + gap, min(headerTop, body.midY - sideSpan / 2))
+        let counts = configuration.buttons.reduce(into: [NotchQuickAccessSide: Int]()) {
+            $0[$1.side, default: 0] += 1
+        }
+        func halfSpan(_ count: Int) -> CGFloat { CGFloat(count - 1) * rowSpacing / 2 }
+        let tallest = max(counts[.left] ?? 0, counts[.right] ?? 0)
+        let aligned = min(headerTop, body.midY - halfSpan(tallest))
+        let columnStart = max(body.minY + diameter / 2 + gap, aligned)
+        let bottomStart = body.midX - halfSpan(counts[.bottom] ?? 0)
+
+        // Preserve the configured order across sides while numbering each
+        // column and the bottom row independently.
+        var next: [NotchQuickAccessSide: Int] = [:]
         return configuration.buttons.map { button in
-            let index = indices[button.side, default: 0]
-            indices[button.side] = index + 1
-            let edge = button.side == .bottom ? body.maxY : button.side == .left ? body.minX : body.maxX
-            let span = CGFloat(count(button.side) - 1) * rowSpacing
-            let top = button.side == .bottom ? body.midX - span / 2 : sideTop
-            return NotchQuickAccessPlacement(button: button, index: index, edge: edge, top: top)
+            let side = button.side
+            let edge: CGFloat
+            switch side {
+            case .left: edge = body.minX
+            case .right: edge = body.maxX
+            case .bottom: edge = body.maxY
+            }
+            let slot = next[side, default: 0]
+            next[side] = slot + 1
+            return NotchQuickAccessPlacement(button: button, index: slot, edge: edge,
+                                             top: side == .bottom ? bottomStart : columnStart)
         }
     }
 
@@ -1720,18 +1754,21 @@ enum NotchSupport {
     }
 
     static func adjacentModule(to selected: NotchModule?, modules: [NotchModule], backwards: Bool) -> NotchModule? {
-        guard !modules.isEmpty else { return nil }
-        guard let selected, let index = modules.firstIndex(of: selected) else { return modules.first }
-        return modules[(index + (backwards ? modules.count - 1 : 1)) % modules.count]
+        neighbour(of: selected, in: modules, backwards: backwards, wrap: true)
     }
 
-    /// The arrow keys step through a searched list without wrapping; the
-    /// first press, or one after the highlighted row left the list, lands on
-    /// the top result.
+    /// Search results stop at the ends. Module navigation wraps around.
     static func steppedItem<ID: Equatable>(from current: ID?, in ids: [ID], backwards: Bool) -> ID? {
-        guard !ids.isEmpty else { return nil }
-        guard let current, let index = ids.firstIndex(of: current) else { return ids.first }
-        return ids[min(max(index + (backwards ? -1 : 1), 0), ids.count - 1)]
+        neighbour(of: current, in: ids, backwards: backwards, wrap: false)
+    }
+
+    private static func neighbour<ID: Equatable>(of current: ID?, in ids: [ID],
+                                                 backwards: Bool, wrap: Bool) -> ID? {
+        guard let current, let position = ids.firstIndex(of: current) else { return ids.first }
+        let candidate = backwards ? position - 1 : position + 1
+        if ids.indices.contains(candidate) { return ids[candidate] }
+        guard wrap else { return ids[position] }
+        return backwards ? ids.last : ids.first
     }
 
     /// Return can paste before an arrow is pressed. A stale highlight falls
@@ -1764,25 +1801,34 @@ enum NotchSupport {
     /// Shift with the arrows or Return stays with the field, which selects with them.
     static func clipboardKey(keyCode: UInt16, characters: String, modifiers: NSEvent.ModifierFlags,
                              composing: Bool) -> NotchClipboardKey? {
-        let shortcutModifiers = modifiers.intersection([.command, .control, .option, .shift])
-        if !composing, shortcutModifiers == .control {
+        let keys = modifiers.intersection([.command, .control, .shift, .option])
+        switch keys {
+        case .control where !composing:
             switch characters.lowercased() {
-            case "n": return .move(backwards: false)
             case "p": return .move(backwards: true)
-            default: break
+            case "n": return .move(backwards: false)
+            default: return nil
             }
+        case [], .shift:
+            if composing { return .reveal }
+        default:
+            return nil
         }
-        guard modifiers.isDisjoint(with: [.command, .control, .option]) else { return nil }
-        guard !composing else { return .reveal }
         switch keyCode {
-        case 125, 126: return modifiers.contains(.shift) ? nil : .move(backwards: keyCode == 126)
-        case 36, 76: return modifiers.contains(.shift) ? nil : .paste
+        case 125, 126, 36, 76:
+            guard keys.isEmpty else { return nil }
+            if keyCode == 36 || keyCode == 76 { return .paste }
+            return .move(backwards: keyCode == 126)
         default: break
         }
         // Function and arrow keys report private-use characters.
-        let typed = !characters.isEmpty && !characters.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && characters.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) && !(0xF700...0xF8FF).contains($0.value) }
-        return typed ? .reveal : nil
+        guard !characters.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        for scalar in characters.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar) || (0xF700...0xF8FF).contains(scalar.value) {
+                return nil
+            }
+        }
+        return .reveal
     }
 
     /// How far an open clipboard entry, drawn over the list from its row's top,
@@ -1820,11 +1866,15 @@ enum NotchSupport {
     /// follows the timer: the person started both and is waiting on them.
     static func compactActivities(timer: Bool, watch: Bool = false, downloads: Bool, agents: Bool,
                                   calendar: Bool, music: Bool, keepAwake: Bool = false) -> [NotchCompactActivity] {
-        let candidates: [(Bool, NotchCompactActivity)] = [
-            (timer, .timer), (watch, .watch), (downloads, .downloads), (agents, .agents),
-            (calendar, .calendar), (music, .music), (keepAwake, .keepAwake)
-        ]
-        return candidates.compactMap { $0.0 ? $0.1 : nil }
+        var ordered: [NotchCompactActivity] = []
+        if timer { ordered.append(.timer) }
+        if watch { ordered.append(.watch) }
+        if downloads { ordered.append(.downloads) }
+        if agents { ordered.append(.agents) }
+        if calendar { ordered.append(.calendar) }
+        if music { ordered.append(.music) }
+        if keepAwake { ordered.append(.keepAwake) }
+        return ordered
     }
 
     /// Supported, explicit pairs for the activity that keeps its reading
@@ -1834,17 +1884,14 @@ enum NotchSupport {
     /// can take the side its title had.
     static func compactCompanions(of primary: NotchCompactActivity, timer: Bool, running: Bool, downloads: Bool,
                                   agents: Bool, calendar: Bool, music: Bool) -> [NotchCompactActivity] {
-        let pairs: [(Bool, NotchCompactActivity)]
-        switch primary {
-        case .timer where timer:
-            pairs = [(downloads, .downloads), (running && agents, .agents), (running && calendar, .calendar),
-                     (running && music, .music)]
-        case .calendar where calendar:
-            pairs = [(downloads, .downloads), (agents, .agents), (music, .music)]
-        default:
-            pairs = []
-        }
-        return pairs.compactMap { $0.0 ? $0.1 : nil }
+        let runningTimer = primary == .timer && timer && running
+        let event = primary == .calendar && calendar
+        guard event || (primary == .timer && timer) else { return [] }
+        // A paused timer still pairs with a download. The other companions
+        // require either a running timer or the calendar as primary.
+        let canShare = event || runningTimer
+        return compactActivities(timer: false, downloads: downloads, agents: canShare && agents,
+                                 calendar: runningTimer && calendar, music: canShare && music)
     }
 
     static func gestureIsOverHeader(expanded: Bool, peeking: Bool, fromTop: CGFloat, safeTop: CGFloat,
@@ -1872,20 +1919,45 @@ enum NotchSupport {
         isEnabled(in: defaults) && defaults.bool(forKey: DefaultsKey.notchShortcutEnabled)
     }
 
+    /// Saved order is a partial preference. Remove hidden entries first,
+    /// then consume each allowed identifier once, appending new cases in
+    /// declaration order. Neither a missing feature nor a typo edits storage.
+    private static func visibleItems<Item: CaseIterable & RawRepresentable & Hashable>(
+        in defaults: UserDefaults, orderKey: String, hiddenKey: String, defaultHidden: String = "",
+        available: (Item) -> Bool
+    ) -> [Item] where Item.RawValue == String {
+        let hidden = defaults.string(forKey: hiddenKey) ?? defaultHidden
+        var remaining = Set(Item.allCases)
+        for name in hidden.split(separator: ",") {
+            if let item = Item(rawValue: String(name)) { remaining.remove(item) }
+        }
+        var result: [Item] = []
+        func append(_ item: Item) {
+            if remaining.remove(item) != nil && available(item) { result.append(item) }
+        }
+        let saved = defaults.string(forKey: orderKey) ?? ""
+        for name in saved.split(separator: ",") {
+            if let item = Item(rawValue: String(name)) { append(item) }
+        }
+        for item in Item.allCases { append(item) }
+        return result
+    }
+
     static func modules(in defaults: UserDefaults = .standard) -> [NotchModule] {
-        let hidden = Set((defaults.string(forKey: DefaultsKey.notchHiddenModules) ?? "")
-            .split(separator: ",").map(String.init))
-        let stored = (defaults.string(forKey: DefaultsKey.notchModuleOrder) ?? "")
-            .split(separator: ",").compactMap { NotchModule(rawValue: String($0)) }
-        var seen = Set<NotchModule>()
-        return (stored + NotchModule.allCases).filter {
-            seen.insert($0).inserted && !hidden.contains($0.rawValue) && $0.isAvailable(in: defaults)
-                && ($0 != .timer || defaults.bool(forKey: DefaultsKey.notchTimerEnabled))
-                && ($0 != .camera || defaults.bool(forKey: DefaultsKey.notchCameraEnabled))
-                && ($0 != .calendar || defaults.bool(forKey: DefaultsKey.notchCalendarEnabled))
-                && ($0 != .notifications || defaults.bool(forKey: DefaultsKey.notchNotificationsEnabled))
-                && ($0 != .agents || defaults.bool(forKey: DefaultsKey.notchAgentsEnabled))
-                && ($0 != .watch || defaults.bool(forKey: DefaultsKey.notchWatchEnabled))
+        visibleItems(in: defaults, orderKey: DefaultsKey.notchModuleOrder,
+                     hiddenKey: DefaultsKey.notchHiddenModules) { module in
+            guard module.isAvailable(in: defaults) else { return false }
+            let key: String
+            switch module {
+            case .timer: key = DefaultsKey.notchTimerEnabled
+            case .camera: key = DefaultsKey.notchCameraEnabled
+            case .calendar: key = DefaultsKey.notchCalendarEnabled
+            case .notifications: key = DefaultsKey.notchNotificationsEnabled
+            case .agents: key = DefaultsKey.notchAgentsEnabled
+            case .watch: key = DefaultsKey.notchWatchEnabled
+            default: return true
+            }
+            return defaults.bool(forKey: key)
         }
     }
 
@@ -2020,26 +2092,21 @@ enum NotchSupport {
     }
 
     static func controls(in defaults: UserDefaults = .standard) -> [NotchControlItem] {
-        let hidden = Set((defaults.string(forKey: DefaultsKey.notchHiddenControls) ?? NotchControlItem.defaultHidden)
-            .split(separator: ",").map(String.init))
-        let stored = (defaults.string(forKey: DefaultsKey.notchControlOrder) ?? "")
-            .split(separator: ",").compactMap { NotchControlItem(rawValue: String($0)) }
-        var seen = Set<NotchControlItem>()
-        return (stored + NotchControlItem.allCases).filter {
-            seen.insert($0).inserted && !hidden.contains($0.rawValue) && $0.isAvailable(in: defaults)
+        visibleItems(in: defaults, orderKey: DefaultsKey.notchControlOrder,
+                     hiddenKey: DefaultsKey.notchHiddenControls, defaultHidden: NotchControlItem.defaultHidden) {
+            $0.isAvailable(in: defaults)
         }
     }
 
-    /// Power draw has a card of its own beside the battery; fans join once
-    /// the monitor reports one.
+    /// Power draw always has its own card when available. The battery
+    /// and fan cards additionally depend on hardware reports.
     static func systemCardCount(hasBattery: Bool, fans: Int = 0, in defaults: UserDefaults = .standard) -> Int {
-        [.monitorCPU, .monitorGPU, .monitorMemory, .monitorDisk].filter {
-            (feature: AppFeature) in feature.isAvailable(in: defaults)
-        }.count + (AppFeature.monitorNetwork.isAvailable(in: defaults) ? 1 : 0)
-            + (hasBattery && AppFeature.monitorPower.isAvailable(in: defaults) ? 1 : 0)
-            + (AppFeature.monitorPower.isAvailable(in: defaults) ? 1 : 0)
-            + (fans > 0 && AppFeature.fanControl.isAvailable(in: defaults) ? 1 : 0)
-            + (AppFeature.connectedDevices.isAvailable(in: defaults) ? 1 : 0)
+        var cards: [AppFeature] = [.monitorCPU, .monitorGPU, .monitorMemory, .monitorDisk, .monitorNetwork]
+        if hasBattery { cards.append(.monitorPower) }
+        cards.append(.monitorPower)
+        if fans > 0 { cards.append(.fanControl) }
+        cards.append(.connectedDevices)
+        return cards.reduce(0) { $0 + ($1.isAvailable(in: defaults) ? 1 : 0) }
     }
 
     /// Direct openings stay open unless pointer-exit closing is explicitly enabled.
@@ -2059,32 +2126,35 @@ enum NotchSupport {
 
     static func routes(_ event: NotchEvent, in defaults: UserDefaults = .standard) -> Bool {
         guard isEnabled(in: defaults), defaults.bool(forKey: event.preferenceKey) else { return false }
+        // Resolve feature gates before reading the module list. A feature
+        // disabled in settings cannot be restored by a saved page choice.
+        let page: NotchModule
         switch event {
+        case .inputSource: return true
         case .timer: return NotchTimerSupport.isEnabled(in: defaults)
         case .watch: return NotchWatchSupport.isEnabled(in: defaults)
         case .accessory: return NotchAccessorySupport.isEnabled(in: defaults)
-        case .download: return AppFeature.notchDownloads.isAvailable(in: defaults)
-            && modules(in: defaults).contains(.downloads)
-        case .agents: return AppFeature.notchAgents.isAvailable(in: defaults)
-            && modules(in: defaults).contains(.agents)
         case .systemNotification: return NotchNotificationSupport.isEnabled(in: defaults)
-        case .keyboardLight: return AppFeature.brightness.isAvailable(in: defaults)
         case .volume: return AppFeature.mixer.isAvailable(in: defaults)
         case .microphone: return AppFeature.micMute.isAvailable(in: defaults)
-        case .brightness:
-            return AppFeature.brightness.isAvailable(in: defaults)
-                && defaults.bool(forKey: DefaultsKey.brightnessControlEnabled)
         case .battery: return AppFeature.monitorPower.isAvailable(in: defaults)
-        case .clipboard:
-            return modules(in: defaults).contains(.clipboard)
-                && defaults.bool(forKey: DefaultsKey.clipboardHistoryEnabled)
+        case .keyboardLight, .brightness:
+            guard AppFeature.brightness.isAvailable(in: defaults) else { return false }
+            return event == .keyboardLight || defaults.bool(forKey: DefaultsKey.brightnessControlEnabled)
+        case .download:
+            guard AppFeature.notchDownloads.isAvailable(in: defaults) else { return false }
+            page = .downloads
+        case .agents:
+            guard AppFeature.notchAgents.isAvailable(in: defaults) else { return false }
+            page = .agents
         case .capture:
-            return AppFeature.screenshot.isAvailable(in: defaults)
-                && modules(in: defaults).contains(.captures)
-        case .track: return modules(in: defaults).contains(.music)
-        // A layout notice needs no feature of its own, only its own toggle.
-        case .inputSource: return true
+            guard AppFeature.screenshot.isAvailable(in: defaults) else { return false }
+            page = .captures
+        case .track: page = .music
+        case .clipboard: page = .clipboard
         }
+        guard modules(in: defaults).contains(page) else { return false }
+        return page != .clipboard || defaults.bool(forKey: DefaultsKey.clipboardHistoryEnabled)
     }
 
     static func routesClipboardWindow(in defaults: UserDefaults = .standard) -> Bool {
@@ -2187,15 +2257,26 @@ enum NotchSupport {
     /// so does the choice of every display for the island that responds.
     static func screenIndex(preference: NotchDisplay, builtIn: [Bool], notched: [Bool], main: Int,
                             pointer: Int? = nil, hasLid: Bool = true) -> Int? {
-        guard !builtIn.isEmpty, builtIn.count == notched.count else { return nil }
-        let fallback = builtIn.indices.contains(main) ? main : 0
+        let displays = builtIn.indices
+        guard let first = displays.first, displays == notched.indices else { return nil }
+        let primary = displays.contains(main) ? main : first
         switch preference {
-        case .main: return fallback
-        case .builtIn: return builtIn.firstIndex(of: true) ?? (hasLid ? nil : fallback)
         case .automatic:
-            return builtIn.indices.first { builtIn[$0] && notched[$0] }
-                ?? notched.firstIndex(of: true) ?? fallback
-        case .pointer, .all: return pointer.flatMap { builtIn.indices.contains($0) ? $0 : nil } ?? fallback
+            // A single pass retains the earliest external camera as a backup.
+            var external: Int?
+            for index in displays where notched[index] {
+                if builtIn[index] { return index }
+                if external == nil { external = index }
+            }
+            return external ?? primary
+        case .pointer, .all:
+            guard let pointer, displays.contains(pointer) else { return primary }
+            return pointer
+        case .builtIn:
+            if let internalPanel = builtIn.firstIndex(of: true) { return internalPanel }
+            return hasLid ? nil : primary
+        case .main:
+            return primary
         }
     }
 
@@ -2233,30 +2314,30 @@ struct NotchMenuBarMeasurements {
     }
 
     mutating func retainDisplays(_ ids: [UInt32]) {
-        readings = readings.filter { ids.contains($0.key) }
+        let connected = Set(ids)
+        for id in readings.keys where !connected.contains(id) { readings.removeValue(forKey: id) }
     }
 
     mutating func height(displayID: UInt32, frame: CGRect, visibleTop: CGFloat,
                          scale: CGFloat, statusBarThickness: CGFloat) -> CGFloat {
-        let range = Self.range
-        let gap = frame.maxY - visibleTop
-        let canRemember = displayID != 0 && scale.isFinite && scale > 0
-        if let previous = readings[displayID], previous.size != frame.size || previous.scale != scale {
-            readings[displayID] = nil
+        // A mode change ends the lifetime of a reading, even if the bar is
+        // hidden for the entire time the display uses that mode.
+        if let cached = readings[displayID], cached.size != frame.size || cached.scale != scale {
+            readings.removeValue(forKey: displayID)
         }
-        if Self.showsBar(frame: frame, visibleTop: visibleTop) {
-            if canRemember { readings[displayID] = Reading(size: frame.size, scale: scale, height: gap) }
-            return gap
+        guard Self.showsBar(frame: frame, visibleTop: visibleTop) else {
+            if let cached = readings[displayID] { return cached.height }
+            return Self.range.contains(statusBarThickness) ? statusBarThickness : 24
         }
-        if canRemember, let previous = readings[displayID] { return previous.height }
-        return statusBarThickness.isFinite && range.contains(statusBarThickness) ? statusBarThickness : 24
+
+        let measured = frame.maxY - visibleTop
+        if displayID != 0 && scale > 0 && scale.isFinite {
+            readings[displayID] = Reading(size: frame.size, scale: scale, height: measured)
+        }
+        return measured
     }
 }
 
-/// Screen coordinates stay in points, including displays to the left or above
-/// the primary display. No model name or pixel density is assumed.
-/// The two sides of a closed notice beside the camera, each as wide as
-/// what it shows.
 struct NotchNoticeWings: Equatable {
     var leading: CGFloat
     var trailing: CGFloat
@@ -2321,43 +2402,42 @@ struct NotchGeometry: Equatable {
         self.customHeight = NotchSize.clamped(customHeight, to: NotchSize.heightRange, fallback: NotchSize.defaultHeight)
         let barHeight = menuBarHeight.isFinite ? min(64, max(16, menuBarHeight)) : 24
         isNotched = safeAreaTop.isFinite && safeAreaTop > 0 && cameraWidth.isFinite && cameraWidth > 0
-        physicalCamera = isNotched ? CGRect(x: physicalCameraX ?? (screen.midX - cameraWidth / 2),
-                                           y: screen.maxY - safeAreaTop, width: cameraWidth, height: safeAreaTop) : nil
-        // Only a physical camera has an outline to match; a simulated one follows the bar.
-        let fit = isNotched ? cameraFit : .zero
-        // A capsule replaces only a simulated cutout. It is as wide as the
-        // cutout of the bar it sits in with its usual margins, so a bar hidden
-        // on one display and shown on another draws the same capsule on both.
-        let gap: CGFloat? = !isNotched && silhouette == .capsule ? NotchLayout.capsuleGap(barHeight: barHeight) : nil
-        floatingGap = gap
-        // A fitted capsule grows from its top edge, keeping its margins.
-        let capsuleFit = gap == nil ? NotchCapsuleFit.zero : capsuleFit
-        floatingDrop = capsuleFit.drop
-        capsuleWidthFit = capsuleFit.width
-        // The bar ends in a hairline, `barEdge` thick, that reads as its edge:
-        // the capsule's margin below is measured from it, as the one above is
-        // from the top of the display, so the capsule shows centred in the
-        // bar. Its width keeps following the whole bar.
-        let edge = barEdge.isFinite ? min(max(0, barEdge), 1) : 0
-        let fullStrip = gap.map { max(barHeight + capsuleFit.height, $0 * 2 + 12) }
-        let stripHeight = gap.map { max(barHeight - edge + capsuleFit.height, $0 * 2 + 12) } ?? barHeight
-        let profileHeight = gap.flatMap { gap in fullStrip.map { $0 - (gap - NotchLayout.capsuleMargin) * 2 } }
-            ?? barHeight
-        // A capsule's camera is only the room it keeps, on whole points.
-        let simulated = 180 * profileHeight / 32
-        // A simulated cutout sits on the menu bar, where its outline already shows.
-        let room = isNotched && outline ? NotchLayout.outlineWidth : 0
-        outlineRoom = room
-        self.cameraWidth = min(isNotched ? max(0, cameraWidth + fit.width + room * 2)
-                               : gap == nil ? simulated : (simulated + capsuleFit.width).rounded(),
-                               screen.width * 0.7)
+        let widthLimit = screen.width * 0.7
         if isNotched {
-            // The menu bar can extend slightly below the camera's safe area.
-            // Optionally cover its full height before applying a manual fit.
-            let baseHeight = hideMenuBarGap ? max(safeAreaTop, barHeight) : safeAreaTop
-            cameraHeight = min(max(0, baseHeight + fit.height + room), 64)
+            // Hit testing uses the housing as measured, before fitting the surface.
+            let left = physicalCameraX ?? (screen.midX - cameraWidth / 2)
+            physicalCamera = CGRect(x: left, y: screen.maxY - safeAreaTop, width: cameraWidth, height: safeAreaTop)
+            floatingGap = nil
+            floatingDrop = 0
+            capsuleWidthFit = 0
+            outlineRoom = outline ? NotchLayout.outlineWidth : 0
+            let base = hideMenuBarGap ? max(barHeight, safeAreaTop) : safeAreaTop
+            cameraHeight = min(max(0, base + cameraFit.height + outlineRoom), 64)
+            self.cameraWidth = min(max(0, cameraWidth + cameraFit.width + 2 * outlineRoom), widthLimit)
         } else {
-            cameraHeight = stripHeight
+            physicalCamera = nil
+            outlineRoom = 0
+            switch silhouette {
+            case .notch:
+                floatingGap = nil
+                floatingDrop = 0
+                capsuleWidthFit = 0
+                cameraHeight = barHeight
+                self.cameraWidth = min(180 * barHeight / 32, widthLimit)
+            case .capsule:
+                let gap = NotchLayout.capsuleGap(barHeight: barHeight)
+                floatingGap = gap
+                floatingDrop = capsuleFit.drop
+                capsuleWidthFit = capsuleFit.width
+                // A hairline reduces the usable height only. Size the width
+                // against the whole bar at its usual margins.
+                let edge = barEdge.isFinite ? min(max(0, barEdge), 1) : 0
+                let minimum = 2 * gap + 12
+                cameraHeight = max(barHeight - edge + capsuleFit.height, minimum)
+                let full = max(barHeight + capsuleFit.height, minimum)
+                let profile = full - (gap - NotchLayout.capsuleMargin) * 2
+                self.cameraWidth = min((180 * profile / 32 + capsuleFit.width).rounded(), widthLimit)
+            }
         }
         self.menuBarHeight = max(cameraHeight, barHeight)
         self.compactSideRoom = compactSideRoom
@@ -2543,31 +2623,35 @@ struct NotchGeometry: Equatable {
         // text must also clear the silhouette's shoulders and bottom corners.
         return max(4, shoulder + bottom + 4 - compactActivityWingWidth)
     }
-    /// Both timer wings take the width the wider side needs, so a short
-    /// reading leaves no band of empty black at the ends. A download beside
-    /// the clock keeps room for its percentage.
+    // Preferred width reserves space for both sides even if the menus
+    // temporarily leave less room. Some activities can use a footer in
+    // that case, others must stay on the camera line.
+    private func fittingWings(_ width: CGFloat, requires clearance: CGFloat,
+                              inlineOnly: Bool = false) -> NotchGeometry {
+        var result = self
+        result.minimumCompactWidth = cameraWidth + width * 2
+        if inlineOnly { result.allowsActivityFooter = false }
+        let available = compactSideRoom ?? 0
+        result.compactSideRoom = available.isFinite && available >= clearance ? min(width, available) : 0
+        return result
+    }
+
+    private func alignedWing(_ request: CGFloat, within range: ClosedRange<CGFloat>) -> CGFloat {
+        guard request.isFinite else { return range.lowerBound }
+        return min(range.upperBound, max(range.lowerBound, request.rounded(.up)))
+    }
+
+    /// A download beside the timer needs extra space for its percentage.
+    /// Timer presentations require the full clearance even for a short clock.
     func compactTimerGeometry(showsDownloads: Bool,
                               wing fitted: CGFloat = NotchTimerSupport.stripWingRange.upperBound) -> NotchGeometry {
-        var compact = self
-        let room = compactSideRoom ?? 0
-        let range = NotchTimerSupport.stripWingRange
-        let wing = showsDownloads ? 80 : min(range.upperBound, max(range.lowerBound, fitted.isFinite ? fitted.rounded(.up) : 0))
-        compact.compactSideRoom = room.isFinite && room >= 64 ? min(wing, room) : 0
-        // A wider simulated camera must not consume the timer's text budget.
-        compact.minimumCompactWidth = cameraWidth + wing * 2
-        // Menu changes, including full-screen transitions, must not push the
-        // timer below the camera. Its expanded view remains available by click.
-        compact.allowsActivityFooter = false
-        return compact
+        let width = showsDownloads ? 80 : alignedWing(fitted, within: NotchTimerSupport.stripWingRange)
+        return fittingWings(width, requires: 64, inlineOnly: true)
     }
     /// A download keeps its arrow and progress beside the camera. Where the
     /// menus leave room, its name can take a wider wing without a fixed band.
     func compactDownloadGeometry(wing: CGFloat = 56) -> NotchGeometry {
-        var compact = self
-        let room = compactSideRoom ?? 0
-        compact.compactSideRoom = room.isFinite && room >= 44 ? min(wing, room) : 0
-        compact.minimumCompactWidth = cameraWidth + wing * 2
-        return compact
+        fittingWings(wing, requires: 44)
     }
     static let calendarWingRange: ClosedRange<CGFloat> = 72...120
     /// Room for a Join pill beside the countdown clock without clipping under
@@ -2581,15 +2665,11 @@ struct NotchGeometry: Equatable {
     /// as a timer's pair does instead of keeping a title's minimum.
     var compactCalendarGeometry: NotchGeometry { compactCalendarGeometry(wing: Self.calendarWingRange.upperBound) }
     func compactCalendarGeometry(wing: CGFloat, paired: Bool = false, showsJoin: Bool = false) -> NotchGeometry {
-        var compact = self
-        let room = compactSideRoom ?? 0
         let range = showsJoin ? Self.calendarWingRangeWithJoin : Self.calendarWingRange
-        let lowest = paired ? NotchTimerSupport.stripWingRange.lowerBound : range.lowerBound
-        let fitted = min(range.upperBound, max(lowest, wing.isFinite ? wing.rounded(.up) : 0))
-        // The narrowest wing still drawn: a readable title, or a whole pair.
-        let readable = min(fitted, range.lowerBound)
-        compact.compactSideRoom = room.isFinite && room >= readable ? min(fitted, room) : 0
-        compact.minimumCompactWidth = cameraWidth + fitted * 2
+        let minimum = paired ? NotchTimerSupport.stripWingRange.lowerBound : range.lowerBound
+        let width = alignedWing(wing, within: minimum...range.upperBound)
+        let readable = min(width, range.lowerBound)
+        var compact = fittingWings(width, requires: readable)
         compact.minimumWing = readable
         // Only a companion or Join needs a full control-height row below the camera.
         if !paired && !showsJoin {
@@ -2601,27 +2681,15 @@ struct NotchGeometry: Equatable {
     /// never below it, like the timer. Both wings take the width the reading
     /// needs, so a short one leaves no band of empty black at the ends.
     func compactAgentGeometry(wing: CGFloat) -> NotchGeometry {
-        var compact = self
-        let room = compactSideRoom ?? 0
-        let fitted = min(NotchAgentSupport.stripWingRange.upperBound,
-                         max(NotchAgentSupport.stripWingRange.lowerBound, wing.isFinite ? wing.rounded(.up) : 0))
-        compact.compactSideRoom = room.isFinite && room >= NotchAgentSupport.stripWingRange.lowerBound ? min(fitted, room) : 0
-        compact.minimumCompactWidth = cameraWidth + fitted * 2
-        compact.allowsActivityFooter = false
-        return compact
+        let range = NotchAgentSupport.stripWingRange
+        return fittingWings(alignedWing(wing, within: range), requires: range.lowerBound, inlineOnly: true)
     }
-    /// A watched area keeps its mark and its reading beside the camera,
-    /// never below it, with wings as wide as the reading needs.
+
     func compactWatchGeometry(wing: CGFloat) -> NotchGeometry {
-        var compact = self
-        let room = compactSideRoom ?? 0
         let range = NotchWatchSupport.stripWingRange
-        let fitted = min(range.upperBound, max(range.lowerBound, wing.isFinite ? wing.rounded(.up) : 0))
-        compact.compactSideRoom = room.isFinite && room >= range.lowerBound ? min(fitted, room) : 0
-        compact.minimumCompactWidth = cameraWidth + fitted * 2
-        compact.allowsActivityFooter = false
-        return compact
+        return fittingWings(alignedWing(wing, within: range), requires: range.lowerBound, inlineOnly: true)
     }
+
     var musicStrip: CGSize {
         let preferred = min(max(layout == .spacious ? 520 : 440, cameraWidth + 88, minimumCompactWidth), screen.width - 24)
         let measuredRoom = compactSideRoom ?? 0
@@ -2785,70 +2853,68 @@ struct NotchGeometry: Equatable {
                       capturePreviewHeight: CGFloat? = nil,
                       timerHasSession: Bool = false, timerMode: NotchTimerMode = .timer,
                       agentsHeight: CGFloat? = nil) -> CGSize {
-        let budget = contentBudget
-        let showsCapturePreview = module == .captures && !detail && capturePreviewHeight != nil
-        let showsFileMedia = module == .files && !detail && fileMediaHeight != nil
-        let contentHeight: CGFloat
-        if detail, !panel, let detailHeight {
-            contentHeight = min(pageBudget, max(0, detailHeight) + 4)
-        } else if detail || panel {
-            contentHeight = pageBudget
-        } else if showsFileMedia {
-            // Measured surfaces keep their own height; the custom limit and
-            // the display bound them below.
-            contentHeight = max(0, fileMediaHeight ?? 0)
-        } else if showsCapturePreview {
-            contentHeight = max(0, capturePreviewHeight ?? 0) + 4
-        } else {
-            switch module {
-            case .controls:
-                // The levels sit in the top row; only playback, the shortcuts
-                // and the levels a camera's row cannot split evenly make the page.
-                // Those keep a row below the camera's that a preset adds to
-                // the island, as it adds the top row, rather than taking it
-                // from the cards and the rail; a custom height holds them all.
-                let levels = max(0, sliderCount)
-                let band = NotchBand(geometry: self, contentWidth: contentWidth)
-                let levelRow = NotchLayout.bandLevelCount(levels, band: band) < levels
-                let room = budget + (levelRow && layout != .custom ? NotchLayout.levelRowHeight + NotchLayout.rowSpacing : 0)
-                let home = NotchLayout.controls(hasCards: controlsHaveMusic, levelRow: levelRow,
-                                                shortcutCount: max(0, shortcutCount), width: contentWidth, height: room)
-                let empty = !controlsHaveMusic && sliderCount <= 0 && shortcutCount <= 0
-                contentHeight = min(room, empty ? NotchLayout.emptyHeight : home.height)
-            case .music:
-                let player = NotchLayout.musicPlayerHeight(band: musicBandHeight, playing: musicHasContent)
-                // Presets grow for the optional row; a custom height keeps
-                // its limit and the page can scroll to the controls.
-                let volume = musicShowsVolume ? NotchLayout.rowSpacing + NotchLayout.levelRowHeight : 0
-                let room = budget + (layout == .custom ? 0 : volume)
-                contentHeight = min(room, player + volume) + max(0, musicExtraHeight)
-            case .system:
-                let cards = max(0, systemCards)
-                contentHeight = min(budget, cards == 0 ? NotchLayout.emptyHeight
-                    : NotchLayout.railHeight(rows: systemRows(cards: cards), rowHeight: NotchLayout.systemCardHeight, spacing: NotchLayout.rowSpacing)
-                        + NotchLayout.systemHoverInset(width: contentWidth) * 2)
-            case .tools:
-                guard let toolCount else { contentHeight = pageBudget; break }
-                contentHeight = min(budget, toolCount == 0 ? NotchLayout.emptyHeight
-                    : NotchLayout.railHeight(rows: toolRows(count: toolCount), rowHeight: NotchLayout.toolHeight, spacing: NotchLayout.toolSpacing))
-            case .timer:
-                contentHeight = min(budget, NotchLayout.timer(mode: timerMode, hasSession: timerHasSession, height: budget))
-            case .agents:
-                // Only the cards a person chose; a short set leaves a short island.
-                contentHeight = min(budget, agentsHeight.map { $0 > 0 ? $0 : NotchLayout.emptyHeight } ?? budget)
-            // Lists and previews fill the chosen content budget.
-            case .mixer, .calendar, .clipboard, .captures, .files, .notifications, .downloads, .camera, .scratchpad, .watch:
-                contentHeight = budget
-            }
+        // Presentation takes precedence over the underlying module. A
+        // hosted panel always gets the full page, even over a detail.
+        if panel { return pageSize(content: pageBudget) }
+        if detail {
+            let height = detailHeight.map { min(pageBudget, max(0, $0) + 4) } ?? pageBudget
+            return pageSize(content: height)
         }
-        var preferredHeight = headerTopInset + headerChromeHeight + contentHeight
-        if layout == .custom { preferredHeight = min(preferredHeight, customHeight) }
-        return CGSize(width: expandedWidth,
-                      height: min(preferredHeight, screen.height - 48 - quickAccessBottomInset))
+
+        let budget = contentBudget
+        switch module {
+        case .controls:
+            return pageSize(content: homeHeight(sliders: sliderCount, shortcuts: shortcutCount,
+                                                music: controlsHaveMusic, budget: budget))
+        case .music:
+            let player = NotchLayout.musicPlayerHeight(band: musicBandHeight, playing: musicHasContent)
+            let volume = musicShowsVolume ? NotchLayout.rowSpacing + NotchLayout.levelRowHeight : 0
+            let limit = layout == .custom ? budget : budget + volume
+            return pageSize(content: min(limit, player + volume) + max(0, musicExtraHeight))
+        case .system:
+            guard systemCards > 0 else { return pageSize(content: min(budget, NotchLayout.emptyHeight)) }
+            let grid = NotchLayout.railHeight(rows: systemRows(cards: systemCards),
+                                              rowHeight: NotchLayout.systemCardHeight, spacing: NotchLayout.rowSpacing)
+            let padding = NotchLayout.systemHoverInset(width: contentWidth) * 2
+            return pageSize(content: min(budget, grid + padding))
+        case .tools:
+            guard let toolCount else { return pageSize(content: pageBudget) }
+            let grid = toolCount == 0 ? NotchLayout.emptyHeight : NotchLayout.railHeight(
+                rows: toolRows(count: toolCount), rowHeight: NotchLayout.toolHeight, spacing: NotchLayout.toolSpacing)
+            return pageSize(content: min(budget, grid))
+        case .timer:
+            let timer = NotchLayout.timer(mode: timerMode, hasSession: timerHasSession, height: budget)
+            return pageSize(content: min(budget, timer))
+        case .agents:
+            let height = agentsHeight.map { $0 > 0 ? $0 : NotchLayout.emptyHeight }
+            return pageSize(content: min(budget, height ?? budget))
+        case .files:
+            return pageSize(content: fileMediaHeight.map { max(0, $0) } ?? budget)
+        case .captures:
+            return pageSize(content: capturePreviewHeight.map { max(0, $0) + 4 } ?? budget)
+        case .mixer, .calendar, .clipboard, .notifications, .downloads, .camera, .scratchpad, .watch:
+            return pageSize(content: budget)
+        }
     }
 
-    /// Leave room for the row indicator without narrowing the tiles below
-    /// their readable width. Keyboard navigation uses these same columns.
+    private func homeHeight(sliders: Int, shortcuts: Int, music: Bool, budget: CGFloat) -> CGFloat {
+        if !music && sliders <= 0 && shortcuts <= 0 { return min(budget, NotchLayout.emptyHeight) }
+        let band = NotchBand(geometry: self, contentWidth: contentWidth)
+        let overflow = NotchLayout.bandLevelCount(sliders, band: band) < sliders
+        var room = budget
+        if overflow && layout != .custom { room += NotchLayout.levelRowHeight + NotchLayout.rowSpacing }
+        let rows = NotchLayout.controls(hasCards: music, levelRow: overflow, shortcutCount: max(0, shortcuts),
+                                        width: contentWidth, height: room)
+        return min(room, rows.height)
+    }
+
+    private func pageSize(content: CGFloat) -> CGSize {
+        let desired = headerTopInset + headerChromeHeight + content
+        let fitted = layout == .custom ? min(desired, customHeight) : desired
+        return CGSize(width: expandedWidth, height: min(fitted, screen.height - 48 - quickAccessBottomInset))
+    }
+
+    /// The row indicator and keyboard navigation share the tile grid.
     var sectionColumns: Int {
         NotchLayout.railCapacity(width: contentWidth - NotchLayout.sectionIndicatorWidth, itemWidth: NotchLayout.sectionTileWidth,
                                  spacing: NotchLayout.sectionSpacing)
@@ -2990,33 +3056,43 @@ enum NotchMotion {
         return CGSize(width: side(from.width, to.width, width: true), height: side(from.height, to.height, width: false))
     }
 
-    /// When every side that moves first comes within 1% of its travel from
-    /// its target: the island has arrived, though it may still swing.
+    // Build the sampling clock once. Searching backwards finds the last
+    // excursion even if the spring crosses its target several times.
+    private static let interval = 1.0 / 240
+    private static let ticks: [TimeInterval] = {
+        var result = [interval]
+        while let last = result.last, last < 2 { result.append(last + interval) }
+        return result
+    }()
+
     static func arrivalTime(from: CGSize, to: CGSize) -> TimeInterval {
-        let sides = [(from.width, to.width, true), (from.height, to.height, false)].filter { $0.0 != $0.1 }
-        let step = 1.0 / 240
-        var time = step
-        while time < 2, !sides.allSatisfy({ spring(from: $0.0, to: $0.1, width: $0.2).progress(at: time) >= 0.99 }) {
-            time += step
+        var moving: [Spring] = []
+        if from.width != to.width { moving.append(spring(from: from.width, to: to.width, width: true)) }
+        if from.height != to.height { moving.append(spring(from: from.height, to: to.height, width: false)) }
+        guard !moving.isEmpty else { return 0 }
+        for time in ticks where moving.allSatisfy({ $0.progress(at: time) >= 0.99 }) {
+            return time
         }
-        return sides.isEmpty ? 0 : time
+        return ticks.last ?? 2
     }
 
-    /// When the size and centre stay within `settledDistance` of their targets for good.
-    static func settlingTime(from: CGSize, to: CGSize, steady: Bool = false, offset startOffset: CGFloat = 0) -> TimeInterval {
-        let step = 1.0 / 240
-        var settled = step
-        var time = step
-        while time < 2 {
-            let size = size(at: time, from: from, to: to, steady: steady)
-            let offset = offset(at: time, from: from, to: to, start: startOffset, steady: steady)
-            if abs(size.width - to.width) > settledDistance || abs(size.height - to.height) > settledDistance
-                || abs(offset) > settledDistance {
-                settled = time + step
+    fileprivate static func settled(at target: CGSize, position: (TimeInterval) -> CGSize,
+                                    displacement: (TimeInterval) -> CGFloat = { _ in 0 }) -> TimeInterval {
+        for time in ticks.reversed() where time < 2 {
+            let sample = position(time)
+            if abs(sample.width - target.width) > settledDistance ||
+                abs(sample.height - target.height) > settledDistance ||
+                abs(displacement(time)) > settledDistance {
+                return time + interval
             }
-            time += step
         }
-        return settled
+        return interval
+    }
+
+    /// A centre can keep moving even when the width and height stay fixed.
+    static func settlingTime(from: CGSize, to: CGSize, steady: Bool = false, offset startOffset: CGFloat = 0) -> TimeInterval {
+        settled(at: to, position: { size(at: $0, from: from, to: to, steady: steady) },
+                displacement: { offset(at: $0, from: from, to: to, start: startOffset, steady: steady) })
     }
 
     /// How far a moving island's centre still sits from its new one. It
@@ -3033,10 +3109,24 @@ enum NotchMotion {
     static func frames(from: CGSize, to: CGSize,
                        steady: Bool = false, offset: CGFloat = 0) -> (sizes: [CGSize], keyTimes: [Double], duration: TimeInterval) {
         let duration = settlingTime(from: from, to: to, steady: steady, offset: offset)
-        let count = max(1, Int((duration * 120).rounded(.up)))
-        let keyTimes = (0...count).map { Double($0) / Double(count) }
-        let sizes = keyTimes.map { $0 == 1 ? to : size(at: duration * $0, from: from, to: to, steady: steady) }
-        return (sizes, keyTimes, duration)
+        return keyframes(duration: duration, target: to) { size(at: $0, from: from, to: to, steady: steady) }
+    }
+
+    fileprivate static func keyframes(duration: TimeInterval, target: CGSize, position: (TimeInterval) -> CGSize)
+        -> (sizes: [CGSize], keyTimes: [Double], duration: TimeInterval) {
+        let intervals = max(1, Int(ceil(duration * 120)))
+        var times: [Double] = []
+        var samples: [CGSize] = []
+        times.reserveCapacity(intervals + 1)
+        samples.reserveCapacity(intervals + 1)
+        for index in 0..<intervals {
+            let fraction = Double(index) / Double(intervals)
+            times.append(fraction)
+            samples.append(position(duration * fraction))
+        }
+        times.append(1)
+        samples.append(target)
+        return (samples, times, duration)
     }
 
     /// Whole, equal margins around `size`, so the island keeps its exact
@@ -3128,22 +3218,10 @@ struct NotchMotionTimeline: Equatable {
     /// Sizes at a steady rate from its latest move until every side stays
     /// within `settledDistance` of its target, ending exactly there.
     func frames() -> (sizes: [CGSize], keyTimes: [Double], duration: TimeInterval) {
-        let target = target
-        let step = 1.0 / 240
-        var duration = step
-        var time = step
-        while time < 2 {
-            let size = size(at: begin + time)
-            if abs(size.width - target.width) > NotchMotion.settledDistance
-                || abs(size.height - target.height) > NotchMotion.settledDistance {
-                duration = time + step
-            }
-            time += step
-        }
-        let count = max(1, Int((duration * 120).rounded(.up)))
-        let keyTimes = (0...count).map { Double($0) / Double(count) }
-        let sizes = keyTimes.map { $0 == 1 ? target : size(at: begin + duration * $0) }
-        return (sizes, keyTimes, duration)
+        let end = target
+        func position(_ elapsed: TimeInterval) -> CGSize { size(at: begin + elapsed) }
+        let duration = NotchMotion.settled(at: end, position: position)
+        return NotchMotion.keyframes(duration: duration, target: end, position: position)
     }
 
     private func value(of legs: [Leg], at time: CFTimeInterval, width: Bool) -> CGFloat {
@@ -3163,6 +3241,45 @@ struct NotchMotionTimeline: Equatable {
         let heading = legs.first { $0.from != $0.to }.map { $0.to - $0.from } ?? 0
         guard heading == 0 || (end > last.to) == (heading > 0) else { return nil }
         return legs + [Leg(begin: time, from: last.to, to: end)]
+    }
+}
+
+/// A resize uses one window reservation. Every sample, including a moving
+/// centre, must fit before layout starts and before CA receives any paths.
+struct NotchResizePlan {
+    struct Sample {
+        let fraction: Double
+        let size: CGSize
+        let displacement: CGFloat
+    }
+
+    let start: CGSize
+    let duration: TimeInterval
+    let samples: [Sample]
+    let reservation: CGSize
+
+    init(drawn: CGSize, target: CGSize, steady: Bool, offset: CGFloat,
+         continuing: NotchMotionTimeline?, existing: CGSize?) {
+        let origin = continuing?.start ?? drawn
+        let track = continuing?.frames() ?? NotchMotion.frames(from: origin, to: target, steady: steady, offset: offset)
+        var bounds = NotchMotion.envelope(from: origin, to: target)
+        var frames: [Sample] = []
+        frames.reserveCapacity(track.sizes.count)
+        for (time, size) in zip(track.keyTimes, track.sizes) {
+            let shift = time == 1 ? 0 : NotchMotion.offset(at: track.duration * time, from: origin,
+                                                          to: target, start: offset, steady: steady)
+            frames.append(Sample(fraction: time, size: size, displacement: shift))
+            bounds.width = max(bounds.width, ceil(size.width + 2 * abs(shift)))
+            bounds.height = max(bounds.height, ceil(size.height))
+        }
+        if let existing {
+            bounds.width = max(bounds.width, existing.width)
+            bounds.height = max(bounds.height, existing.height)
+        }
+        reservation = NotchMotion.reservation(bounds, centring: target)
+        duration = track.duration
+        samples = frames
+        start = origin
     }
 }
 
@@ -3188,39 +3305,71 @@ struct NotchGlassFade: Equatable {
     /// `current` is the openness on screen at `start`: zero while black.
     static func plan(from start: CGFloat, to end: CGFloat, endsInGlass: Bool, current: CGFloat) -> NotchGlassFade {
         guard start.isFinite, end.isFinite else { return .open }
-        let current = min(1, max(0, current.isFinite ? current : 1))
-        let travel = abs(end - start)
-        if endsInGlass {
-            guard end > start, current < 1 else { return .open }
-            if current == 0 {
-                let range = min(stretch, travel)
-                return NotchGlassFade(solidHeight: end - range, range: max(1, range))
-            }
-            let range = travel / (1 - current)
-            return NotchGlassFade(solidHeight: start - current * range, range: max(1, range))
+        guard endsInGlass else { return NotchGlassFade(solidHeight: max(start, end), range: 1) }
+        guard end > start, current.isFinite, current < 1 else { return .open }
+
+        // Anchor a fresh fade at the destination. For a reversal, extrapolate
+        // from the visible fraction so the first new frame has no jump.
+        let span: CGFloat
+        let solid: CGFloat
+        if current > 0 {
+            span = (end - start) / (1 - current)
+            solid = start - current * span
+        } else {
+            span = min(stretch, end - start)
+            solid = end - span
         }
-        return NotchGlassFade(solidHeight: max(start, end), range: 1)
+        return NotchGlassFade(solidHeight: solid, range: max(1, span))
     }
 }
 
 /// Free room on both sides of the camera, in Cocoa screen coordinates.
 /// Unknown/occupied camera space is distinct from a known zero-width wing.
 enum NotchMenuBarLayout {
-    /// A successful AX read can contain menu items from another display.
-    /// Without an item on this display, its menu space remains unknown.
-    /// Only status windows actually centered inside this display's bar are evidence about its icons.
+    private struct Bar {
+        let bounds: CGRect
+
+        init(_ display: CGRect, height: CGFloat) {
+            bounds = CGRect(x: display.minX, y: display.maxY - height, width: display.width, height: height)
+        }
+
+        func owns(_ item: CGRect) -> Bool {
+            !item.isEmpty && bounds.contains(CGPoint(x: item.midX, y: item.midY))
+        }
+
+        func visible(_ item: CGRect, behind camera: CGRect?) -> CGRect? {
+            guard owns(item) else { return nil }
+            let portion = bounds.intersection(item)
+            return portion.isEmpty || camera?.contains(portion) == true ? nil : portion
+        }
+
+        // Bound both wings as each obstacle arrives. Unknown clearance
+        // (overlap) and known zero clearance must stay distinct.
+        func clearance(cameraWidth: CGFloat, menus: [CGRect], icons: [CGRect] = []) -> CGFloat? {
+            let housing = CGRect(x: bounds.midX - cameraWidth / 2, y: bounds.minY,
+                                 width: cameraWidth, height: bounds.height)
+            var room = min(housing.minX - (bounds.minX + 8), (bounds.maxX - 8) - housing.maxX)
+            for group in [menus, icons] {
+                for item in group where item.intersects(bounds) {
+                    guard item.minX.isFinite, item.maxX.isFinite, item.width > 0,
+                          !item.intersects(housing) else { return nil }
+                    if item.maxX <= housing.minX { room = min(room, housing.minX - (item.maxX + 8)) }
+                    if item.minX >= housing.maxX { room = min(room, (item.minX - 8) - housing.maxX) }
+                }
+            }
+            return max(0, room)
+        }
+    }
+
     static func statusFrames(screen: CGRect, barHeight: CGFloat, windows: [CGRect],
                              requiresExtras: Bool, extras: (CGRect) -> [CGRect]?) -> [CGRect]? {
-        let bar = CGRect(x: screen.minX, y: screen.maxY - barHeight, width: screen.width, height: barHeight)
-        func onBar(_ rect: CGRect) -> Bool {
-            !rect.isEmpty && bar.contains(CGPoint(x: rect.midX, y: rect.midY))
-        }
-        let legacy = windows.filter(onBar)
-        if !requiresExtras, !legacy.isEmpty { return legacy }
-        guard let reported = extras(bar) else { return nil }
-        let visible = reported.filter(onBar)
-        guard !visible.isEmpty else { return nil }
-        return visible + legacy
+        let bar = Bar(screen, height: barHeight)
+        let local = windows.filter(bar.owns)
+        guard requiresExtras || local.isEmpty else { return local }
+        // A successful AX read on another display gives no evidence here.
+        guard var items = extras(bar.bounds)?.filter(bar.owns), !items.isEmpty else { return nil }
+        items.append(contentsOf: local)
+        return items
     }
 
     /// A missing or unreadable item can be the one nearest the island.
@@ -3236,24 +3385,17 @@ enum NotchMenuBarLayout {
 
     static func measuredSideRoom(screen: CGRect, cameraWidth: CGFloat, barHeight: CGFloat,
                                  menuItems: [CGRect], statusItems: [CGRect], physicalCamera: CGRect? = nil) -> CGFloat? {
-        let bar = CGRect(x: screen.minX, y: screen.maxY - barHeight, width: screen.width, height: barHeight)
-        guard menuItems.contains(where: { !$0.intersection(bar).isEmpty }) else { return nil }
-        let visibleStatus = statusItems.compactMap {
-            visibleStatusItem($0, screen: screen, barHeight: barHeight, physicalCamera: physicalCamera)
-        }
-        return sideRoom(screen: screen, cameraWidth: cameraWidth, barHeight: barHeight,
-                        occupied: menuItems + visibleStatus)
+        let bar = Bar(screen, height: barHeight)
+        guard menuItems.contains(where: { !$0.intersection(bar.bounds).isEmpty }) else { return nil }
+        let icons = statusItems.compactMap { bar.visible($0, behind: physicalCamera) }
+        return bar.clearance(cameraWidth: cameraWidth, menus: menuItems, icons: icons)
     }
 
     /// Clip an item's hit area to this display's bar. The hardware cutout
     /// can obscure a whole slot, even when a manager still reports its frame.
     static func visibleStatusItem(_ frame: CGRect, screen: CGRect, barHeight: CGFloat,
                                   physicalCamera: CGRect?) -> CGRect? {
-        let bar = CGRect(x: screen.minX, y: screen.maxY - barHeight, width: screen.width, height: barHeight)
-        guard bar.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
-        let visible = frame.intersection(bar)
-        guard !visible.isEmpty, physicalCamera?.contains(visible) != true else { return nil }
-        return visible
+        Bar(screen, height: barHeight).visible(frame, behind: physicalCamera)
     }
 
     /// A status item window that can take a click. A menu bar manager parks
@@ -3296,13 +3438,12 @@ enum NotchMenuBarLayout {
     private static func exposedReach(of overlap: CGRect, beside cutout: CGRect) -> CGFloat {
         guard !cutout.contains(overlap) else { return 0 }
         guard overlap.intersects(cutout) else { return min(overlap.width, overlap.height) }
-        let strips = [
-            CGRect(x: overlap.minX, y: overlap.minY, width: max(0, cutout.minX - overlap.minX), height: overlap.height),
-            CGRect(x: cutout.maxX, y: overlap.minY, width: max(0, overlap.maxX - cutout.maxX), height: overlap.height),
-            CGRect(x: overlap.minX, y: overlap.minY, width: overlap.width, height: max(0, cutout.minY - overlap.minY)),
-            CGRect(x: overlap.minX, y: cutout.maxY, width: overlap.width, height: max(0, overlap.maxY - cutout.maxY)),
-        ]
-        return strips.map { min($0.width, $0.height) }.max() ?? 0
+        // A square can sit in any of the four margins outside the
+        // cutout. Compare opposite margins before limiting by the
+        // perpendicular extent of the overlap.
+        let horizontal = max(cutout.minX - overlap.minX, overlap.maxX - cutout.maxX)
+        let vertical = max(cutout.minY - overlap.minY, overlap.maxY - cutout.maxY)
+        return max(0, min(horizontal, overlap.height), min(vertical, overlap.width))
     }
 
     /// How far past an item the pointer goes before the island returns, so
@@ -3321,33 +3462,22 @@ enum NotchMenuBarLayout {
     /// `covering` comes from `coveringStatusItems` for the same `footprint`.
     static func yieldsToStatusItem(pointer: CGPoint, footprint: CGRect, covering: [CGRect], cutout: CGRect? = nil,
                                    yielding: Bool, pressed: Bool = false, screenTop: CGFloat) -> Bool {
-        if yielding, pressed, !covering.isEmpty { return true }
-        // A pointer above the screen's top is on the display over this one,
-        // not on this menu bar.
+        guard !covering.isEmpty else { return false }
+        if pressed && yielding { return true }
         guard pointer.x.isFinite, pointer.y.isFinite, pointer.y <= screenTop else { return false }
-        // The top screen row lies on the bar's half-open upper edge.
-        let point = CGPoint(x: pointer.x, y: min(pointer.y, screenTop - 0.5))
-        if yielding {
-            return covering.contains { $0.insetBy(dx: -statusItemReach, dy: -statusItemReach).contains(point) }
+        // Include the last pixel row without accepting a point on the display above.
+        let hit = CGPoint(x: pointer.x, y: min(screenTop - 0.5, pointer.y))
+        if !yielding && cutout?.contains(hit) == true { return false }
+        return covering.contains { item in
+            let region = yielding ? item.insetBy(dx: -statusItemReach, dy: -statusItemReach)
+                                  : item.intersection(footprint)
+            return region.contains(hit)
         }
-        guard cutout?.contains(point) != true else { return false }
-        return covering.contains { $0.intersection(footprint).contains(point) }
     }
 
     static func sideRoom(screen: CGRect, cameraWidth: CGFloat, barHeight: CGFloat,
                          occupied: [CGRect]) -> CGFloat? {
-        let bar = CGRect(x: screen.minX, y: screen.maxY - barHeight, width: screen.width, height: barHeight)
-        let camera = CGRect(x: screen.midX - cameraWidth / 2, y: bar.minY,
-                            width: cameraWidth, height: barHeight)
-        var left = screen.minX + 8
-        var right = screen.maxX - 8
-        for rect in occupied where rect.intersects(bar) {
-            guard rect.minX.isFinite, rect.maxX.isFinite, rect.width > 0 else { return nil }
-            if rect.intersects(camera) { return nil }
-            if rect.maxX <= camera.minX { left = max(left, rect.maxX + 8) }
-            if rect.minX >= camera.maxX { right = min(right, rect.minX - 8) }
-        }
-        return max(0, min(camera.minX - left, right - camera.maxX))
+        Bar(screen, height: barHeight).clearance(cameraWidth: cameraWidth, menus: occupied)
     }
 }
 

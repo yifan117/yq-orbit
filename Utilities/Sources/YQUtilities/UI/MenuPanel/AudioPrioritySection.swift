@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share drag placement with the panel editor.
 
 import AppKit
 import SwiftUI
@@ -289,14 +290,9 @@ private struct PriorityDeviceDropDelegate: DropDelegate {
     @Binding var draggingUID: String?
 
     func dropEntered(info: DropInfo) {
-        guard let draggingUID,
-              draggingUID != targetUID,
-              let from = priorityUIDs.firstIndex(of: draggingUID),
-              let to = priorityUIDs.firstIndex(of: targetUID) else { return }
-
-        var reordered = priorityUIDs
-        reordered.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
-        onMove(reordered)
+        if let next = PanelLayout.moving(draggingUID, onto: targetUID, in: priorityUIDs) {
+            onMove(next)
+        }
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {

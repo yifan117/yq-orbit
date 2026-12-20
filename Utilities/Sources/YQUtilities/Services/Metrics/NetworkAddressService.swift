@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: isolate numeric address resolution from interface enumeration.
 
 import Combine
 import Darwin
@@ -31,22 +32,29 @@ final class NetworkAddressService: ObservableObject {
         var first: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&first) == 0 else { return [] }
         defer { freeifaddrs(first) }
-        var addresses = Set<String>()
-        var current = first
-        while let entry = current?.pointee {
-            defer { current = entry.ifa_next }
-            guard let address = entry.ifa_addr else { continue }
+        // Consume the linked list while its storage belongs to this call.
+        guard let first else { return [] }
+        let interfaces = sequence(first: first) { $0.pointee.ifa_next }
+        var unique = Set<String>()
+        for pointer in interfaces {
+            let entry = pointer.pointee
+            guard entry.ifa_addr != nil else { continue }
             let name = String(cString: entry.ifa_name)
-            guard includesLocalAddress(name: name, flags: entry.ifa_flags,
-                                       family: Int32(address.pointee.sa_family)) else { continue }
-            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count),
-                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
-            let ip = String(cString: host)
-            // The system knows en0 as "Wi-Fi"; the BSD name means nothing on screen.
-            addresses.insert(names[name].map { "\(ip) (\($0))" } ?? ip)
+            guard let ip = numericHost(for: entry, name: name) else { continue }
+            unique.insert(names[name].map { "\(ip) (\($0))" } ?? ip)
         }
-        return addresses.sorted()
+        return unique.sorted()
+    }
+
+    private static func numericHost(for entry: ifaddrs, name: String) -> String? {
+        guard let address = entry.ifa_addr else { return nil }
+        let socket = address.pointee
+        guard includesLocalAddress(name: name, flags: entry.ifa_flags,
+                                   family: Int32(socket.sa_family)) else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let result = getnameinfo(address, socklen_t(socket.sa_len), &buffer, socklen_t(buffer.count),
+                                 nil, 0, NI_NUMERICHOST)
+        return result == 0 ? String(cString: buffer) : nil
     }
 
     /// The system's own name per interface ("Wi-Fi", "Ethernet"), keyed by BSD

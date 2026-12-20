@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separated metadata probing and AppKit fallback.
+// Modified by YQ Software Solutions on 2026-12-20. Resolve pasteboard candidates before falling back to a rendered image.
 
 import AppKit
 import ImageIO
@@ -30,26 +32,33 @@ struct ScreenshotImageImport {
     }
 
     private init?(source: CGImageSource) {
-        let index = CGImageSourceGetPrimaryImageIndex(source)
-        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as NSDictionary?,
-              let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
-              let height = properties[kCGImagePropertyPixelHeight] as? NSNumber,
-              width.doubleValue > 0, height.doubleValue > 0 else { return nil }
+        let primary = CGImageSourceGetPrimaryImageIndex(source)
+        guard let info = CGImageSourceCopyPropertiesAtIndex(source, primary, nil) as NSDictionary?
+        else { return nil }
+        func number(_ key: CFString) -> Double? { (info[key] as? NSNumber)?.doubleValue }
+        guard let w = number(kCGImagePropertyPixelWidth), w > 0,
+              let h = number(kCGImagePropertyPixelHeight), h > 0 else { return nil }
+
         self.source = source
-        sourceIndex = index
-        let type = CGImageSourceGetType(source) as String?
-        sourceFormat = CGImageSourceGetCount(source) == 1
-            ? [MediaImageFormat.jpeg, .png, .heic].first(where: { $0.contentType.identifier == type }) ?? .png : .png
-        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-        let rotated = (5...8).contains(orientation)
-        pixelSize = CGSize(width: rotated ? height.doubleValue : width.doubleValue,
-                           height: rotated ? width.doubleValue : height.doubleValue)
-        let dpiX = (properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue ?? 72
-        let dpiY = (properties[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue ?? 72
-        scale = ScreenshotSupport.clipboardImageScale(
-            pixelSize: CGSize(width: width.doubleValue, height: height.doubleValue),
-            pointSize: CGSize(width: width.doubleValue * 72 / dpiX,
-                              height: height.doubleValue * 72 / dpiY))
+        sourceIndex = primary
+        sourceFormat = Self.format(of: source)
+        let pixels = CGSize(width: w, height: h)
+        let orientation = (info[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        pixelSize = (5...8).contains(orientation) ? CGSize(width: h, height: w) : pixels
+        // Density tags describe the encoded axes, before orientation.
+        let points = CGSize(width: w * 72 / (number(kCGImagePropertyDPIWidth) ?? 72),
+                            height: h * 72 / (number(kCGImagePropertyDPIHeight) ?? 72))
+        scale = ScreenshotSupport.clipboardImageScale(pixelSize: pixels, pointSize: points)
+    }
+
+    private static func format(of source: CGImageSource) -> MediaImageFormat {
+        guard CGImageSourceGetCount(source) == 1,
+              let identifier = CGImageSourceGetType(source) as String? else { return .png }
+        switch identifier {
+        case UTType.jpeg.identifier: return .jpeg
+        case UTType.heic.identifier: return .heic
+        default: return .png
+        }
     }
 
     init?(url: URL) {
@@ -57,25 +66,24 @@ struct ScreenshotImageImport {
     }
 
     init?(file: NSURL) {
-        if let source = CGImageSourceCreateWithURL(file as CFURL,
-            [kCGImageSourceShouldCache: false] as CFDictionary),
-           let input = Self(source: source) {
-            self = input
-        } else {
-            let image: NSImage?
-            if file.isFileReferenceURL() {
-                // Avoid copying the entire file just to find out whether AppKit can read it.
-                let reader: AnyClass = NSImageRep.self
-                guard let reps = reader.representationsForFile?(file), let first = reps.first else { return nil }
-                let result = NSImage(size: first.size)
-                result.addRepresentations(reps)
-                image = result
-            } else {
-                image = NSImage(contentsOf: file as URL)
-            }
-            guard let data = image?.tiffRepresentation else { return nil }
-            self.init(data: data)
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        if let source = CGImageSourceCreateWithURL(file as CFURL, options),
+           let metadata = Self(source: source) {
+            self = metadata
+            return
         }
+        guard let tiff = Self.fallbackImage(file)?.tiffRepresentation else { return nil }
+        self.init(data: tiff)
+    }
+
+    private static func fallbackImage(_ file: NSURL) -> NSImage? {
+        guard file.isFileReferenceURL() else { return NSImage(contentsOf: file as URL) }
+        // Preserve file references when asking the native reader for representations.
+        let reader: AnyClass = NSImageRep.self
+        guard let reps = reader.representationsForFile?(file), let size = reps.first?.size else { return nil }
+        let image = NSImage(size: size)
+        image.addRepresentations(reps)
+        return image
     }
 
     init?(data: Data) {
@@ -85,23 +93,20 @@ struct ScreenshotImageImport {
     }
 
     init?(pasteboard: NSPasteboard) {
-        if let url = Self.fileURL(from: pasteboard), let input = Self(url: url) {
-            self = input
-            return
-        }
-        // AppKit may synthesize TIFF by decoding the full JPEG or HEIC.
-        // Read encoded formats first so the size choice precedes that work.
-        let types: [NSPasteboard.PasteboardType] = [
-            .png, .init(UTType.jpeg.identifier), .init(UTType.heic.identifier), .tiff
-        ]
-        for type in types {
-            if let data = pasteboard.data(forType: type), let input = Self(data: data) {
-                self = input
-                return
+        // Probe a file first and defer costly synthesized representations
+        // until every available encoded format has failed.
+        func encodedInput() -> Self? {
+            if let file = Self.fileURL(from: pasteboard), let input = Self(url: file) { return input }
+            for type in [UTType.png, .jpeg, .heic, .tiff] {
+                let key = NSPasteboard.PasteboardType(type.identifier)
+                guard let bytes = pasteboard.data(forType: key) else { continue }
+                if let input = Self(data: bytes) { return input }
             }
+            return nil
         }
-        guard let data = NSImage(pasteboard: pasteboard)?.tiffRepresentation else { return nil }
-        self.init(data: data)
+        guard let input = encodedInput() ?? NSImage(pasteboard: pasteboard)?.tiffRepresentation
+            .flatMap({ Self(data: $0) }) else { return nil }
+        self = input
     }
 
     static func fileURL(from pasteboard: NSPasteboard) -> URL? {

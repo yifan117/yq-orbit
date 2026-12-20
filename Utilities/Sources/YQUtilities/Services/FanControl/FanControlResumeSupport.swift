@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Helper reply and release decisions.
 
 import Foundation
 
@@ -9,25 +11,34 @@ import Foundation
 extension FanControlConfiguration {
     private struct ConfirmedRelease: Codable {
         let releasedConfiguration: FanControlConfiguration
+
+        init?(_ candidate: FanControlConfiguration) {
+            guard candidate.mode != .system, FanControlPolicy.validConfiguration(candidate) else { return nil }
+            releasedConfiguration = candidate
+        }
+
+        // Preserve the existing envelope and reject invalid settings at the
+        // decoding boundary, including legacy payloads without the envelope.
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let candidate = try container.decode(FanControlConfiguration.self, forKey: .releasedConfiguration)
+            guard let release = Self(candidate) else {
+                throw DecodingError.dataCorruptedError(forKey: .releasedConfiguration, in: container,
+                                                       debugDescription: "Invalid fan resume configuration")
+            }
+            self = release
+        }
     }
 
-    /// The control kept for a restart or wake. Only a valid manual speed or
-    /// curve qualifies: System control has nothing to bring back.
     static func encodeResume(_ configuration: FanControlConfiguration) -> String? {
-        guard configuration.mode != .system,
-              FanControlPolicy.validConfiguration(configuration) else { return nil }
+        guard let release = ConfirmedRelease(configuration) else { return nil }
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(ConfirmedRelease(releasedConfiguration: configuration)) else { return nil }
-        return String(data: data, encoding: .utf8)
+        encoder.outputFormatting = .sortedKeys
+        return (try? encoder.encode(release)).map { String(decoding: $0, as: UTF8.self) }
     }
 
     static func decodeResume(_ value: String) -> FanControlConfiguration? {
-        guard let data = value.data(using: .utf8),
-              let configuration = try? JSONDecoder().decode(ConfirmedRelease.self, from: data).releasedConfiguration,
-              configuration.mode != .system,
-              FanControlPolicy.validConfiguration(configuration) else { return nil }
-        return configuration
+        try? JSONDecoder().decode(ConfirmedRelease.self, from: Data(value.utf8)).releasedConfiguration
     }
 }
 
@@ -60,6 +71,43 @@ enum FanControlRequest {
 }
 
 enum FanControlResumePolicy {
+    enum Release {
+        case wait, disconnect, automatic, owned, status
+    }
+
+    // A manual return to System may request a global restore. An implicit
+    // handoff can release only the session accepted on this connection.
+    static func release(request: FanControlRequest?, busy: Bool, supersede: Bool,
+                        explicit: Bool, ownership: Bool?, connected: Bool) -> Release {
+        if request == .restore || (busy && !supersede) { return .wait }
+        if request == .apply { return .disconnect }
+        if explicit { return .automatic }
+        switch ownership {
+        case false: return .disconnect
+        case true: return connected ? .owned : .status
+        case nil: return .status
+        }
+    }
+
+    enum ApplyOutcome {
+        case accepted(owned: Bool)
+        case contested
+        case refused(observe: Bool)
+    }
+
+    static func outcome(of response: FanControlResponse, active: Bool, resuming: Bool) -> ApplyOutcome {
+        if response.succeeded && response.snapshot.isCooling {
+            return .accepted(owned: response.supportsOwnedRestore == true)
+        }
+        if response.error == .alreadyControlled { return .contested }
+        let uncertain = active || response.localStopReason != nil || (resuming && response.retryableApply != true)
+        return .refused(observe: uncertain && response.error == .controlFailed && !response.snapshot.isCooling)
+    }
+
+    static func canRetry(_ response: FanControlResponse) -> Bool {
+        response.retryableApply == true && response.error == .controlFailed && response.localStopReason == nil
+    }
+
     /// Right after a wake the SMC can refuse a curve for a moment, before the
     /// fans and temperature sensors answer again. A refused resume is tried
     /// again on this schedule, about two minutes in all, before the card

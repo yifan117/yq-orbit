@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Rework session transitions, power sampling, assertion ownership and lid recovery.
 
 import AppKit
 import Combine
@@ -46,13 +47,11 @@ final class KeepAwakeManager: ObservableObject {
             guard !isTerminating else { return }
             if clamshellPreferred {
                 if !sessionPausedForScreenLock { applyClamshellPreference() }
-            } else if clamshellNeedsRestore {
-                clamshellSetupInProgress = false
-                clamshellSetupID = nil
-                disableClamshell(synchronous: false)
             } else {
+                let restore = clamshellNeedsRestore
                 clamshellSetupInProgress = false
                 clamshellSetupID = nil
+                if restore { disableClamshell(synchronous: false) }
             }
         }
     }
@@ -140,14 +139,18 @@ final class KeepAwakeManager: ObservableObject {
 
     /// Refreshes (in the background) whether the closed-lid sudoers rule is installed.
     func refreshPasswordlessStatus() {
-        guard !isTerminating, !clamshellRestorePending else { return }
-        let generation = clamshellOperationGeneration
+        // Consult the same eligibility rule before probing and before
+        // publishing. Only the sudoers read belongs on the utility queue.
+        func eligibleGeneration() -> Int? {
+            isTerminating || clamshellRestorePending ? nil : clamshellOperationGeneration
+        }
+        guard let requested = eligibleGeneration() else { return }
         DispatchQueue.global(qos: .utility).async {
-            let configured = Sudoers.isConfigured()
+            let installed = Sudoers.isConfigured()
             DispatchQueue.main.async {
-                guard !self.isTerminating, !self.clamshellRestorePending,
-                      self.clamshellOperationGeneration == generation else { return }
-                self.passwordlessClamshell = configured
+                if eligibleGeneration() == requested {
+                    self.passwordlessClamshell = installed
+                }
             }
         }
     }
@@ -169,21 +172,17 @@ final class KeepAwakeManager: ObservableObject {
         let generation = clamshellOperationGeneration
         let checksSleep = UserDefaults.standard.bool(forKey: DefaultsKey.sleepDisabledFlag)
         DispatchQueue.global(qos: .utility).async {
-            // A session can start while the removal waits for its password and
-            // turn sleep off again through the rule. Only a reading that answered
-            // "on" lets the recovery marker go.
-            var sleepRestored = true
-            if checksSleep {
-                let report = Shell.run("/usr/bin/pmset", ["-g"])
-                sleepRestored = report.status == 0
-                    && !SudoersSupport.sleepDisabled(inPmsetOutput: report.output)
+            func confirmedSleep() -> Bool {
+                guard checksSleep else { return false }
+                let status = Shell.run("/usr/bin/pmset", ["-g"])
+                guard status.status == 0 else { return false }
+                return !SudoersSupport.sleepDisabled(inPmsetOutput: status.output)
             }
+            let clearMarker = confirmedSleep()
             let configured = !restorePending && Sudoers.isConfigured()
             DispatchQueue.main.async {
                 guard !self.isTerminating, self.clamshellOperationGeneration == generation else { return }
-                if checksSleep, sleepRestored {
-                    UserDefaults.standard.set(false, forKey: DefaultsKey.sleepDisabledFlag)
-                }
+                if clearMarker { UserDefaults.standard.set(false, forKey: DefaultsKey.sleepDisabledFlag) }
                 // A prior restore can still finish with an authorized off. Its
                 // reply rearms this session in order after that operation.
                 guard !restorePending, !self.clamshellRestorePending else { return }
@@ -289,22 +288,20 @@ final class KeepAwakeManager: ObservableObject {
         else { return }
         sessionTrigger = trigger
         sessionMinutes = minutes
-        let tracksPower = end == nil && trigger != .automation && currentEnabledAutomationConditions().contains(.power)
-        let initialBattery = trigger == .automation ? battery : batterySnapshot(powerEnabled: tracksPower)
-        if trigger != .automation {
-            // The first evaluation may already be on battery. Record the
-            // connection now so that unplugging still gets the configured delay.
-            lastExternalPowerConnected = tracksPower && initialBattery?.isOnExternalPower == true
+        let initialBattery: BatteryInfo?
+        switch trigger {
+        case .automation:
+            initialBattery = battery
+        case .launch, .manual:
+            let monitor = end == nil && currentEnabledAutomationConditions().contains(.power)
+            initialBattery = batterySnapshot(powerEnabled: monitor)
+            lastExternalPowerConnected = monitor && initialBattery?.isOnExternalPower == true
             activeAutomationConditions = lastExternalPowerConnected ? [.power] : []
         }
         sessionSawPower = activeAutomationConditions.contains(.power)
         isActive = true
-        if let end {
-            endDate = end
-            scheduleEnd(at: end)
-        } else {
-            endDate = nil
-        }
+        endDate = end
+        if let end { scheduleEnd(at: end) }
         if trigger == .manual {
             saveManualSession()
         } else {
@@ -343,20 +340,23 @@ final class KeepAwakeManager: ObservableObject {
     /// restarted or crashed. A timed one resumes with the time it has left;
     /// one whose end passed while the app was closed stays ended.
     private func restoreSessionIfNeeded() -> Bool {
-        let defaults = UserDefaults.standard
-        guard let saved = defaults.object(forKey: DefaultsKey.keepAwakeSessionEnd) else { return false }
-        guard let record = saved as? [String: Any], let stored = record["end"] as? Double,
-              stored == 0 || (stored > Date.timeIntervalSinceReferenceDate
-                               && stored <= Date.distantFuture.timeIntervalSinceReferenceDate) else {
-            defaults.removeObject(forKey: DefaultsKey.keepAwakeSessionEnd)
-            return false
+        let store = UserDefaults.standard
+        let key = DefaultsKey.keepAwakeSessionEnd
+        guard let value = store.object(forKey: key) else { return false }
+        if let fields = value as? [String: Any], let seconds = fields["end"] as? Double {
+            if seconds == 0 {
+                activate(end: nil, trigger: .manual, minutes: 0)
+                return true
+            }
+            if seconds > Date.timeIntervalSinceReferenceDate,
+               seconds <= Date.distantFuture.timeIntervalSinceReferenceDate {
+                activate(end: Date(timeIntervalSinceReferenceDate: seconds),
+                         trigger: .manual, minutes: fields["minutes"] as? Int)
+                return true
+            }
         }
-        let end = stored == 0 ? nil : Date(timeIntervalSinceReferenceDate: stored)
-        let minutes = end == nil ? 0 : record["minutes"] as? Int
-        activate(end: end, trigger: .manual, minutes: minutes)
-        // Battery protection can end this session immediately. It still consumed
-        // the launch request, so start-at-launch must not try again.
-        return true
+        store.removeObject(forKey: key)
+        return false
     }
 
     func extend(minutes: Int) {
@@ -398,13 +398,17 @@ final class KeepAwakeManager: ObservableObject {
         stopMouseJiggleTimer()
         // An enable can still be on the serialized native queue even though
         // its main-thread reply has not marked the session active yet.
-        if clamshellNeedsRestore {
+        switch (reason, clamshellNeedsRestore) {
+        case (_, true):
             disableClamshell(synchronous: reason == .quit)
-        } else if reason == .quit, lidSleepAttemptsRemaining > 0 {
+        case (.quit, false) where lidSleepAttemptsRemaining > 0:
             sleepIfLidAlreadyClosed(attemptsLeft: lidSleepAttemptsRemaining, synchronous: true)
+        default: break
         }
-        if hadSession, reason != .quit, reason != .manual {
-            onSessionEnded?(reason)
+        guard hadSession else { return }
+        switch reason {
+        case .timer, .battery: onSessionEnded?(reason)
+        case .manual, .quit: break
         }
     }
 
@@ -416,17 +420,10 @@ final class KeepAwakeManager: ObservableObject {
             UserDefaults.standard.stringArray(forKey: DefaultsKey.keepAwakeRunningAppBundleIDs) ?? [])
         if runningAppBundleIDs != selectedApps { runningAppBundleIDs = selectedApps }
         syncScreenLockMonitoring()
-        let observeScreens = available
-            && UserDefaults.standard.bool(forKey: DefaultsKey.keepAwakeExternalDisplay)
-        let observePower = available
-            && UserDefaults.standard.bool(forKey: DefaultsKey.keepAwakeConnectedToPower)
-        let observeRunningApps = available
-            && UserDefaults.standard.bool(forKey: DefaultsKey.keepAwakeRunningApps)
-            && !runningAppBundleIDs.isEmpty
-
-        setScreenMonitoringEnabled(observeScreens)
-        setPowerMonitoringEnabled(observePower)
-        setRunningAppsMonitoringEnabled(observeRunningApps)
+        let rules: Set<KeepAwakeAutomationCondition> = available ? currentEnabledAutomationConditions() : []
+        setScreenMonitoringEnabled(rules.contains(.externalDisplay))
+        setPowerMonitoringEnabled(rules.contains(.power))
+        setRunningAppsMonitoringEnabled(rules.contains(.runningApps))
         evaluateAutomation()
     }
 
@@ -435,29 +432,22 @@ final class KeepAwakeManager: ObservableObject {
             && UserDefaults.standard.bool(forKey: DefaultsKey.keepAwakePauseWhenLocked)
         let center = DistributedNotificationCenter.default()
 
+        guard enabled == screenLockObservers.isEmpty else { return }
         if enabled {
-            guard screenLockObservers.isEmpty else { return }
-            screenLockObservers = [
-                center.addObserver(forName: Self.screenLockNotification,
-                                   object: nil, queue: .main) { [weak self] _ in
-                    self?.screenLockStateDidChange(locked: true)
-                },
-                center.addObserver(forName: Self.screenUnlockNotification,
-                                   object: nil, queue: .main) { [weak self] _ in
-                    self?.screenLockStateDidChange(locked: false)
-                },
-            ]
+            let events = [(Self.screenLockNotification, true), (Self.screenUnlockNotification, false)]
+            screenLockObservers = events.map { name, locked in
+                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    self?.screenLockStateDidChange(locked: locked)
+                }
+            }
             screenLocked = KeepAwakeAutomationSupport.isScreenLocked(
-                sessionDictionary: CGSessionCopyCurrentDictionary() as? [String: Any]
-            )
-            syncSessionWithScreenLock()
+                sessionDictionary: CGSessionCopyCurrentDictionary() as? [String: Any])
         } else {
-            guard !screenLockObservers.isEmpty else { return }
             for observer in screenLockObservers { center.removeObserver(observer) }
             screenLockObservers.removeAll()
             screenLocked = false
-            syncSessionWithScreenLock()
         }
+        syncSessionWithScreenLock()
     }
 
     private func screenLockStateDidChange(locked: Bool) {
@@ -497,26 +487,29 @@ final class KeepAwakeManager: ObservableObject {
     }
 
     private func setPowerMonitoringEnabled(_ enabled: Bool) {
-        if enabled {
-            guard powerSourceRunLoopSource == nil else { return }
-            let context = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-            powerSourceRunLoopSource = IOPSNotificationCreateRunLoopSource({ context in
-                guard let context else { return }
-                let manager = Unmanaged<KeepAwakeManager>.fromOpaque(context).takeUnretainedValue()
-                // This source runs on the main run loop. Read the source now so
-                // a brief reconnect between two drops starts a fresh deadline.
-                if manager.powerDisconnectDelay > 0 {
-                    manager.evaluateAutomation()
-                } else {
-                    manager.scheduleAutomationEvaluation(after: 0.1)
-                }
-            }, context)?.takeRetainedValue()
-            if let powerSourceRunLoopSource {
-                CFRunLoopAddSource(CFRunLoopGetMain(), powerSourceRunLoopSource, .commonModes)
+        func powerChanged(_ context: UnsafeMutableRawPointer?) {
+            guard let context else { return }
+            let owner = Unmanaged<KeepAwakeManager>.fromOpaque(context).takeUnretainedValue()
+            // With a grace period, even a brief reconnect resets the deadline.
+            guard owner.powerDisconnectDelay > 0 else {
+                owner.scheduleAutomationEvaluation(after: 0.1)
+                return
             }
-        } else if let powerSourceRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), powerSourceRunLoopSource, .commonModes)
-            self.powerSourceRunLoopSource = nil
+            owner.evaluateAutomation()
+        }
+
+        switch (enabled, powerSourceRunLoopSource) {
+        case (true, nil):
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            guard let source = IOPSNotificationCreateRunLoopSource(powerChanged, context)?.takeRetainedValue()
+            else { return }
+            powerSourceRunLoopSource = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        case (false, let source?):
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            powerSourceRunLoopSource = nil
+        default:
+            break
         }
     }
 
@@ -593,61 +586,54 @@ final class KeepAwakeManager: ObservableObject {
         }
 
         let available = AppFeature.keepAwake.isAvailable
-        let automaticSessionActive = isActive && sessionTrigger == .automation
-        if !powerEnabled, sessionSawPower {
+        // Only a running session can borrow the power match during grace.
+        // Manual timers never follow the unplug edge.
+        let automatic = isActive && sessionTrigger == .automation
+        if powerEnabled {
+            if isActive && matches.contains(.power) { sessionSawPower = true }
+        } else if sessionSawPower {
             sessionSawPower = false
             if powerDisconnectEvaluation != nil { clearPowerDisconnectGrace() }
             activeAutomationConditions.remove(.power)
-        } else if isActive, matches.contains(.power) {
-            sessionSawPower = true
         }
-        // An open-ended session that is not automatic (a manual one, or the
-        // one restored on relaunch) follows the Power rule too, grace included.
-        let followsPowerRule = KeepAwakeAutomationSupport.powerRuleFollowsSession(
-            sessionActive: isActive,
-            automatic: automaticSessionActive,
-            openEnded: endDate == nil,
-            sawPower: sessionSawPower,
-            powerRuleEnabled: powerEnabled)
-        let effectiveMatches = available && (automaticSessionActive || followsPowerRule)
-            ? activeAutomationMatches(matches, enabled: enabled) : matches
-        // Such a session ends only when the power itself is gone, so another
-        // enabled condition that is missing (All mode) cannot end it on AC.
-        let sessionEndsWithRules = automaticSessionActive
-            || (followsPowerRule && !effectiveMatches.contains(.power))
-        if paused {
+
+        let tracksDisconnect = KeepAwakeAutomationSupport.powerRuleFollowsSession(
+            sessionActive: isActive, automatic: automatic, openEnded: endDate == nil,
+            sawPower: sessionSawPower, powerRuleEnabled: powerEnabled)
+        var effective = matches
+        if available && (automatic || tracksDisconnect) {
+            effective = activeAutomationMatches(matches, enabled: enabled)
+        }
+
+        // Record the transition even while locked, but postpone its effects.
+        guard !paused else {
             waitingForPower = false
             return
         }
-        if resuming || powerDisconnectEvaluation != nil, batteryProtectionPercent(for: battery) != nil {
+        let pending = powerDisconnectEvaluation != nil
+        if (resuming || pending) && batteryProtectionPercent(for: battery) != nil {
             deactivate(reason: .battery)
             return
         }
-        let action = KeepAwakeAutomationSupport.action(
-            featureAvailable: available,
-            matchingConditions: effectiveMatches,
-            enabledConditions: enabled,
-            requireAll: requireAll,
-            sessionActive: isActive,
-            automaticSessionActive: sessionEndsWithRules
-        )
-        switch action {
-        case .none:
-            // Another Any match can keep the session alive without the delay.
-            waitingForPower = powerDisconnectEvaluation != nil && !satisfied
-            if resuming {
-                startBatteryWatch(battery: battery)
-                guard isActive, applyAssertions(automationMatched: satisfied) else { return }
-                syncMouseJiggleTimer()
-                if clamshellPreferred { applyClamshellPreference() }
-            }
+        let canEnd = automatic || (tracksDisconnect && !effective.contains(.power))
+        switch KeepAwakeAutomationSupport.action(
+            featureAvailable: available, matchingConditions: effective,
+            enabledConditions: enabled, requireAll: requireAll,
+            sessionActive: isActive, automaticSessionActive: canEnd) {
         case .activate:
-            let initialBattery = powerEnabled ? battery : batterySnapshot()
-            guard batteryProtectionPercent(for: initialBattery) == nil else { return }
+            let sample = powerEnabled ? battery : batterySnapshot()
+            guard batteryProtectionPercent(for: sample) == nil else { return }
             activeAutomationConditions = matches
-            activate(end: nil, trigger: .automation, battery: initialBattery)
+            activate(end: nil, trigger: .automation, battery: sample)
         case .deactivate:
             deactivate(reason: .manual)
+        case .none:
+            waitingForPower = pending && !satisfied
+            guard resuming else { return }
+            startBatteryWatch(battery: battery)
+            guard isActive && applyAssertions(automationMatched: satisfied) else { return }
+            syncMouseJiggleTimer()
+            if clamshellPreferred { applyClamshellPreference() }
         }
     }
 
@@ -667,19 +653,20 @@ final class KeepAwakeManager: ObservableObject {
             delaySeconds: powerDisconnectDelay
         )
         activeAutomationConditions = matches
+        guard let deadline else {
+            powerDisconnectEvaluation?.task.cancel()
+            powerDisconnectEvaluation = nil
+            return matches
+        }
         if powerDisconnectEvaluation?.deadline != deadline {
             powerDisconnectEvaluation?.task.cancel()
-            powerDisconnectEvaluation = deadline.map { deadline in
-                let task = Task { @MainActor [weak self] in
-                    try? await Task.sleep(until: deadline, clock: .continuous)
-                    guard !Task.isCancelled else { return }
-                    self?.evaluateAutomation()
-                }
-                return (deadline, task)
+            let evaluation = Task { @MainActor [weak self] in
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                if !Task.isCancelled { self?.evaluateAutomation() }
             }
+            powerDisconnectEvaluation = (deadline, evaluation)
         }
-        // Only Power gets a grace period. All still needs every other condition.
-        return deadline == nil ? matches : matches.union([.power])
+        return matches.union([.power])
     }
 
     private func clearPowerDisconnectGrace() {
@@ -719,48 +706,29 @@ final class KeepAwakeManager: ObservableObject {
     private func currentMatchingAutomationConditions(enabled: Set<KeepAwakeAutomationCondition>,
                                                      battery: BatteryInfo?)
         -> Set<KeepAwakeAutomationCondition> {
-        let powerEnabled = enabled.contains(.power)
-        // A missing source or state is not an unplug or a reconnect. Keep the
-        // last confirmed state only for a running session or a suppressed rule.
-        if !powerEnabled || battery?.isOnBattery == true {
-            lastExternalPowerConnected = false
-        } else if battery?.isOnExternalPower == true {
-            lastExternalPowerConnected = true
-        } else if !automationSuppressedUntilConditionsClear && (!isActive || endDate != nil) {
-            lastExternalPowerConnected = false
+        var result: Set<KeepAwakeAutomationCondition> = []
+        // Missing samples may maintain an indefinite session or suppression,
+        // but cannot start a new session or extend a timed one.
+        let keepLast = automationSuppressedUntilConditionsClear || (isActive && endDate == nil)
+        switch (enabled.contains(.power), battery?.isOnBattery, battery?.isOnExternalPower) {
+        case (false, _, _), (_, true, _): lastExternalPowerConnected = false
+        case (_, _, true): lastExternalPowerConnected = true
+        default: if !keepLast { lastExternalPowerConnected = false }
         }
+        if lastExternalPowerConnected { result.insert(.power) }
 
-        let externalDisplayEnabled = enabled.contains(.externalDisplay)
-        let externalDisplayConnected: Bool
-        if externalDisplayEnabled {
-            if let current = Self.hasExternalDisplay() {
-                lastExternalDisplayConnected = current
-            }
-            externalDisplayConnected = lastExternalDisplayConnected ?? false
-        } else {
-            externalDisplayConnected = false
+        if enabled.contains(.externalDisplay) {
+            lastExternalDisplayConnected = Self.hasExternalDisplay() ?? lastExternalDisplayConnected
+            if lastExternalDisplayConnected == true { result.insert(.externalDisplay) }
         }
-
-        let runningAppsEnabled = enabled.contains(.runningApps)
-        let selectedAppsRunning: Bool
-        if runningAppsEnabled, !runningAppBundleIDs.isEmpty {
+        if enabled.contains(.runningApps), !runningAppBundleIDs.isEmpty {
             let running = NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)
-            selectedAppsRunning = KeepAwakeAutomationSupport.selectedAppsAreRunning(
-                selectedBundleIDs: runningAppBundleIDs,
-                runningBundleIDs: running
-            )
-        } else {
-            selectedAppsRunning = false
+            if KeepAwakeAutomationSupport.selectedAppsAreRunning(
+                selectedBundleIDs: runningAppBundleIDs, runningBundleIDs: running) {
+                result.insert(.runningApps)
+            }
         }
-
-        return KeepAwakeAutomationSupport.matchingConditions(
-            externalDisplayEnabled: externalDisplayEnabled,
-            externalDisplayConnected: externalDisplayConnected,
-            powerEnabled: powerEnabled,
-            connectedToPower: lastExternalPowerConnected,
-            runningAppsEnabled: runningAppsEnabled,
-            selectedAppsRunning: selectedAppsRunning
-        )
+        return result
     }
 
     private static func hasExternalDisplay() -> Bool? {
@@ -775,22 +743,29 @@ final class KeepAwakeManager: ObservableObject {
     }
 
     private func continueAutomaticallyAfterTimerIfNeeded() -> Bool {
-        guard sessionTrigger == .manual || sessionTrigger == .launch,
-              AppFeature.keepAwake.isAvailable,
-              !automationSuppressedUntilConditionsClear else { return false }
-        // The same full match the automation itself would need to start a
-        // session: under All, a timed session must not be handed over on one
-        // condition the automation would never have acted on (issue #1587).
-        let enabled = currentEnabledAutomationConditions()
-        let battery = batterySnapshot(powerEnabled: enabled.contains(.power))
-        guard batteryProtectionPercent(for: battery) == nil else { return false }
+        // Carry the same power sample through protection, matching and activation.
+        func candidate() -> (Set<KeepAwakeAutomationCondition>, BatteryInfo?)? {
+            switch sessionTrigger {
+            case .manual, .launch: break
+            default: return nil
+            }
+            guard AppFeature.keepAwake.isAvailable, !automationSuppressedUntilConditionsClear else { return nil }
+            let rules = currentEnabledAutomationConditions()
+            let sample = batterySnapshot(powerEnabled: rules.contains(.power))
+            guard batteryProtectionPercent(for: sample) == nil else { return nil }
+            return (rules, sample)
+        }
+
+        guard let (enabled, battery) = candidate() else { return false }
         let matches = currentMatchingAutomationConditions(enabled: enabled, battery: battery)
+        // Apply the full match mode even on handoff (issue #1587).
         guard KeepAwakeAutomationSupport.conditionsSatisfied(
                 matching: matches,
                 enabled: enabled,
                 requireAll: automationRequiresAllConditions()) else { return false }
+
         activeAutomationConditions = matches
-        // The timer has expired even if the automatic session cannot take over.
+        // Activation owns teardown on assertion failure. The timer must not end it twice.
         activate(end: nil, trigger: .automation, assertionFailureReason: .timer, battery: battery)
         return true
     }
@@ -810,37 +785,36 @@ final class KeepAwakeManager: ObservableObject {
     // MARK: - IOKit assertions
 
     private func applyAssertions(orEndWith reason: EndReason = .manual, automationMatched: Bool? = nil) -> Bool {
-        if !hasSystemAssertion {
-            var id = IOPMAssertionID(0)
-            let ok = IOPMAssertionCreateWithName("PreventUserIdleSystemSleep" as CFString,
-                                                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                                 "Orbit Utilities: keep the Mac awake" as CFString,
-                                                 &id)
-            if ok == kIOReturnSuccess {
-                systemAssertion = id
-                hasSystemAssertion = true
+        func acquire(display: Bool) -> IOPMAssertionID? {
+            let kind = display ? "PreventUserIdleDisplaySleep" : "PreventUserIdleSystemSleep"
+            let label = display ? "Orbit Utilities: keep the display on" : "Orbit Utilities: keep the Mac awake"
+            var token = IOPMAssertionID(0)
+            let status = IOPMAssertionCreateWithName(kind as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                                     label as CFString, &token)
+            if status == kIOReturnSuccess { return token }
+            if display {
+                Self.log.error("Could not keep the display awake (IOKit status \(status)).")
             } else {
-                Self.log.error("Could not keep the Mac awake (IOKit status \(ok)).")
+                Self.log.error("Could not keep the Mac awake (IOKit status \(status)).")
             }
+            return nil
         }
-        let allowDisplaySleep = UserDefaults.standard.bool(
-            forKey: DefaultsKey.keepAwakeAllowDisplaySleep
-        )
-        if allowDisplaySleep, hasDisplayAssertion {
+
+        if !hasSystemAssertion, let token = acquire(display: false) {
+            systemAssertion = token
+            hasSystemAssertion = true
+        }
+        let allowDisplaySleep = UserDefaults.standard.bool(forKey: DefaultsKey.keepAwakeAllowDisplaySleep)
+        switch (allowDisplaySleep, hasDisplayAssertion) {
+        case (true, true):
             IOPMAssertionRelease(displayAssertion)
             hasDisplayAssertion = false
-        } else if hasSystemAssertion, !allowDisplaySleep, !hasDisplayAssertion {
-            var id = IOPMAssertionID(0)
-            let ok = IOPMAssertionCreateWithName("PreventUserIdleDisplaySleep" as CFString,
-                                                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                                 "Orbit Utilities: keep the display on" as CFString,
-                                                 &id)
-            if ok == kIOReturnSuccess {
-                displayAssertion = id
+        case (false, false) where hasSystemAssertion:
+            if let token = acquire(display: true) {
+                displayAssertion = token
                 hasDisplayAssertion = true
-            } else {
-                Self.log.error("Could not keep the display awake (IOKit status \(ok)).")
             }
+        default: break
         }
         guard hasSystemAssertion, allowDisplaySleep || hasDisplayAssertion else {
             // Ending the session writes preferences and schedules another automation evaluation.
@@ -892,20 +866,16 @@ final class KeepAwakeManager: ObservableObject {
         clamshellSetupInProgress = true
         clamshellSetupFailed = false
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            let configured = Sudoers.isConfigured()
-            DispatchQueue.main.async {
-                guard !self.isTerminating, self.clamshellSetupID == requestID else { return }
-                if configured {
-                    self.finishClamshellSetup(ok: true, requestID: requestID)
-                } else {
-                    Sudoers.install { ok in
-                        DispatchQueue.main.async {
-                            self.finishClamshellSetup(ok: ok, requestID: requestID)
-                        }
-                    }
-                }
+        func proceed(_ ready: Bool) {
+            guard !self.isTerminating, self.clamshellSetupID == requestID else { return }
+            if ready { return self.finishClamshellSetup(ok: true, requestID: requestID) }
+            Sudoers.install { installed in
+                DispatchQueue.main.async { self.finishClamshellSetup(ok: installed, requestID: requestID) }
             }
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ready = Sudoers.isConfigured()
+            DispatchQueue.main.async { proceed(ready) }
         }
     }
 
@@ -948,23 +918,19 @@ final class KeepAwakeManager: ObservableObject {
             DispatchQueue.main.async {
                 guard !self.isTerminating, self.clamshellOperationGeneration == generation else { return }
                 self.clamshellEnablePending = false
-                guard ok else {
-                    // Repair the passwordless path once per deliberate attempt.
-                    self.passwordlessClamshell = false
-                    guard self.isActive, self.clamshellPreferred, !self.sessionPausedForScreenLock else { return }
-                    if self.clamshellSetupRetried {
+                self.passwordlessClamshell = ok
+                let wanted = self.isActive && self.clamshellPreferred && !self.sessionPausedForScreenLock
+                switch (ok, wanted) {
+                case (true, true): self.clamshellActive = true
+                case (true, false): self.disableClamshell(synchronous: false)
+                case (false, false): break
+                case (false, true):
+                    guard !self.clamshellSetupRetried else {
                         self.markClamshellSetupFailed()
-                    } else {
-                        self.clamshellSetupRetried = true
-                        self.prepareClamshellPreference()
+                        return
                     }
-                    return
-                }
-                self.passwordlessClamshell = true
-                if self.isActive, self.clamshellPreferred, !self.sessionPausedForScreenLock {
-                    self.clamshellActive = true
-                } else {
-                    self.disableClamshell(synchronous: false)
+                    self.clamshellSetupRetried = true
+                    self.prepareClamshellPreference()
                 }
             }
         }
@@ -984,32 +950,25 @@ final class KeepAwakeManager: ObservableObject {
         clamshellEnablePending = false
         clamshellRestorePending = true
         if synchronous {
-            // This drains earlier native writes, including a pending enable.
-            // Complete here: no main-queue callback survives process teardown.
-            let ok = Sudoers.pmsetDisableSleep(false)
-            finishClamshellRestore(ok: ok, usedPasswordless: true,
-                                  generation: generation, synchronous: true)
-        } else {
-            Sudoers.pmsetDisableSleep(false) { ok in
-                DispatchQueue.main.async {
-                    guard !self.isTerminating, self.clamshellOperationGeneration == generation else { return }
-                    if ok {
-                        self.finishClamshellRestore(ok: true, usedPasswordless: true,
-                                                   generation: generation, synchronous: false)
-                    } else {
-                        // Never wait for a prompt on Sudoers' native queue:
-                        // quit drains that queue while running on the main thread.
-                        Sudoers.restoreSleepWithAuthorization(
-                            prompt: L10n.shared.s.adminPromptClamshellOff,
-                            shouldProceed: { !self.isTerminating && self.clamshellOperationGeneration == generation }
-                        ) { restored in
-                            DispatchQueue.main.async {
-                                guard !self.isTerminating else { return }
-                                self.finishClamshellRestore(ok: restored, usedPasswordless: false,
-                                                           generation: generation, synchronous: false)
-                            }
-                        }
-                    }
+            finishClamshellRestore(ok: Sudoers.pmsetDisableSleep(false), usedPasswordless: true,
+                                   generation: generation, synchronous: true)
+            return
+        }
+
+        let current = { !self.isTerminating && self.clamshellOperationGeneration == generation }
+        let complete: (Bool, Bool) -> Void = { restored, passwordless in
+            guard current() else { return }
+            self.finishClamshellRestore(ok: restored, usedPasswordless: passwordless,
+                                        generation: generation, synchronous: false)
+        }
+        Sudoers.pmsetDisableSleep(false) { restored in
+            DispatchQueue.main.async {
+                guard current() else { return }
+                if restored { return complete(true, true) }
+                Sudoers.restoreSleepWithAuthorization(
+                    prompt: L10n.shared.s.adminPromptClamshellOff, shouldProceed: current
+                ) { result in
+                    DispatchQueue.main.async { complete(result, false) }
                 }
             }
         }
@@ -1017,14 +976,21 @@ final class KeepAwakeManager: ObservableObject {
 
     private func finishClamshellRestore(ok: Bool, usedPasswordless: Bool,
                                         generation: Int, synchronous: Bool) {
-        guard clamshellOperationGeneration == generation else { return }
-        clamshellRestorePending = false
-        if !usedPasswordless { passwordlessClamshell = false }
-        // Keep the recovery marker on failure; never request sleep while the
-        // system-wide override may still be set.
-        guard ok else { return }
-        UserDefaults.standard.set(false, forKey: DefaultsKey.sleepDisabledFlag)
-        if !isTerminating, isActive, clamshellPreferred, !sessionPausedForScreenLock {
+        // A failed attempt finishes the operation but leaves recovery armed.
+        // A stale reply must not even finish a newer operation.
+        func recordRestore() -> Bool {
+            guard generation == clamshellOperationGeneration else { return false }
+            clamshellRestorePending = false
+            if !usedPasswordless { passwordlessClamshell = false }
+            guard ok else { return false }
+            UserDefaults.standard.set(false, forKey: DefaultsKey.sleepDisabledFlag)
+            return true
+        }
+
+        // Read the current session only after the override has been cleared.
+        guard recordRestore() else { return }
+        let resume = !isTerminating && isActive && clamshellPreferred && !sessionPausedForScreenLock
+        if resume {
             enableClamshell()
         } else {
             sleepIfLidAlreadyClosed(synchronous: synchronous)
@@ -1049,43 +1015,44 @@ final class KeepAwakeManager: ObservableObject {
         let result = IOPMSleepSystem(rootDomain)
         IOServiceClose(rootDomain)
         guard result != kIOReturnSuccess, attemptsLeft > 1 else { return }
+        let remaining = attemptsLeft - 1
+        let retry = { [weak self] in
+            guard let self, synchronous || !self.isTerminating else { return }
+            self.sleepIfLidAlreadyClosed(attemptsLeft: remaining, synchronous: synchronous, generation: generation)
+        }
         if synchronous {
-            // The existing bounded retry must finish before quit returns.
-            // Re-read the lid and external protections after every refusal.
             Thread.sleep(forTimeInterval: 0.5)
-            sleepIfLidAlreadyClosed(attemptsLeft: attemptsLeft - 1, synchronous: true,
-                                    generation: generation)
+            retry()
         } else {
-            lidSleepAttemptsRemaining = attemptsLeft - 1
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self, !self.isTerminating else { return }
-                self.sleepIfLidAlreadyClosed(attemptsLeft: attemptsLeft - 1, generation: generation)
-            }
+            lidSleepAttemptsRemaining = remaining
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: retry)
         }
     }
 
     private static func lidSleepIsAllowed() -> Bool {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault,
-                                                  IOServiceMatching("IOPMrootDomain"))
-        guard service != 0 else { return false }
-        defer { IOObjectRelease(service) }
-        let allowsSleep = IORegistryEntryCreateCFProperty(
-            service, kAppleClamshellCausesSleepKey as CFString,
-            kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool
-        guard allowsSleep == true else { return false }
+        // Consume the returned reference even if IOKit reports a failed copy.
+        func liveAssertions() -> [AnyHashable: [[String: Any]]]? {
+            var snapshot: Unmanaged<CFDictionary>?
+            let status = IOPMCopyAssertionsByProcess(&snapshot)
+            let dictionary = snapshot?.takeRetainedValue()
+            guard status == kIOReturnSuccess else { return nil }
+            return dictionary as? [AnyHashable: [[String: Any]]]
+        }
 
-        // The kernel does not republish its lid policy for every assertion
-        // change. Read live protections as well, especially display hot-plug.
-        var snapshot: Unmanaged<CFDictionary>?
-        let result = IOPMCopyAssertionsByProcess(&snapshot)
-        let values = snapshot?.takeRetainedValue()
-        guard result == kIOReturnSuccess,
-              let assertions = values as? [AnyHashable: [[String: Any]]]
-        else { return false }
+        let domain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard domain != 0 else { return false }
+        defer { IOObjectRelease(domain) }
+
+        // Hot-plug assertions can change without a new published lid policy.
+        let policy = IORegistryEntryCreateCFProperty(
+            domain, kAppleClamshellCausesSleepKey as CFString, kCFAllocatorDefault, 0)
+        guard let allowed = policy?.takeRetainedValue() as? Bool, allowed,
+              let processes = liveAssertions() else { return false }
+        let display = hasExternalDisplay()
+        let onAC = SystemInfo.batterySnapshot().map { !$0.isOnBattery }
         return KeepAwakeAutomationSupport.lidSleepIsAllowed(
-            systemAllowsSleep: allowsSleep, externalDisplayConnected: hasExternalDisplay(),
-            connectedToPower: SystemInfo.batterySnapshot().map { !$0.isOnBattery },
-            assertions: assertions.values.flatMap { $0 })
+            systemAllowsSleep: allowed, externalDisplayConnected: display,
+            connectedToPower: onAC, assertions: Array(processes.values.joined()))
     }
 
     /// If the app died unexpectedly while sleep was disabled, restores normal
@@ -1115,22 +1082,16 @@ final class KeepAwakeManager: ObservableObject {
         }
         DispatchQueue.global(qos: .utility).async {
             let report = Shell.run("/usr/bin/pmset", ["-g"])
-            let stillDisabled = SudoersSupport.sleepDisabled(inPmsetOutput: report.output)
-            // An unreadable report is not evidence that a persisted override
-            // has disappeared. Keep its recovery marker unless an off succeeds.
-            if report.status == 0, !stillDisabled {
-                DispatchQueue.main.async { finish(true) }
-            } else if Sudoers.pmsetDisableSleep(false) {
-                DispatchQueue.main.async { finish(true) }
-            } else {
-                DispatchQueue.main.async {
-                    guard !self.isTerminating, self.clamshellOperationGeneration == generation else { return }
-                    Sudoers.restoreSleepWithAuthorization(
-                        prompt: L10n.shared.s.adminPromptRecover,
-                        shouldProceed: { !self.isTerminating && self.clamshellOperationGeneration == generation }
-                    ) { ok in
-                        DispatchQueue.main.async { finish(ok) }
-                    }
+            let alreadyRestored = report.status == 0 && !SudoersSupport.sleepDisabled(inPmsetOutput: report.output)
+            let restored = alreadyRestored || Sudoers.pmsetDisableSleep(false)
+            DispatchQueue.main.async {
+                if restored { return finish(true) }
+                let current = { !self.isTerminating && self.clamshellOperationGeneration == generation }
+                guard current() else { return }
+                Sudoers.restoreSleepWithAuthorization(
+                    prompt: L10n.shared.s.adminPromptRecover, shouldProceed: current
+                ) { ok in
+                    DispatchQueue.main.async { finish(ok) }
                 }
             }
         }
@@ -1170,16 +1131,21 @@ final class KeepAwakeManager: ObservableObject {
     /// display restoration outlives whatever asked for it.
     private func syncLidDimmingObserver() {
         let armed = clamshellActive && dimScreenOnLidClose
-        if !armed { applyDimmingAction(LidDimmingSupport.restoring(saved: savedDisplayBrightness)) }
-        guard armed || savedDisplayBrightness != nil else {
+        if !armed {
+            applyDimmingAction(LidDimmingSupport.restoring(saved: savedDisplayBrightness))
+        }
+        switch (armed || savedDisplayBrightness != nil, lidDimmingNotificationPort) {
+        case (false, let existing):
             if lidDimmingNotification != 0 { IOObjectRelease(lidDimmingNotification) }
             lidDimmingNotification = 0
-            if let lidDimmingNotificationPort { IONotificationPortDestroy(lidDimmingNotificationPort) }
+            if let existing { IONotificationPortDestroy(existing) }
             lidDimmingNotificationPort = nil
             lidClosedForDimming = nil
             return
+        case (true, .some): return
+        case (true, nil): break
         }
-        guard lidDimmingNotificationPort == nil else { return }
+
         let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         guard root != 0 else { return }
         defer { IOObjectRelease(root) }
@@ -1211,16 +1177,17 @@ final class KeepAwakeManager: ObservableObject {
     /// callback already queued when the feature was torn down: it lands here
     /// as a no-op instead of acting on a mode that already ended.
     private func lidStateMayHaveChangedForDimming() {
-        guard (clamshellActive && dimScreenOnLidClose) || savedDisplayBrightness != nil else { return }
+        let canDim = clamshellActive && dimScreenOnLidClose
+        guard canDim || savedDisplayBrightness != nil else { return }
         let closed = BrightnessService.lidClosed() ?? false
-        guard closed != lidClosedForDimming else { return }
+        if lidClosedForDimming == closed { return }
         lidClosedForDimming = closed
-        if closed {
-            if clamshellActive, dimScreenOnLidClose {
-                applyDimmingAction(LidDimmingSupport.lidClosed(currentBrightness: LidDisplayDimmer.currentBrightness()))
-            }
-        } else {
+        switch (closed, canDim) {
+        case (false, _):
             applyDimmingAction(LidDimmingSupport.restoring(saved: savedDisplayBrightness))
+        case (true, true):
+            applyDimmingAction(LidDimmingSupport.lidClosed(currentBrightness: LidDisplayDimmer.currentBrightness()))
+        case (true, false): break
         }
     }
 
@@ -1344,27 +1311,28 @@ final class KeepAwakeManager: ObservableObject {
     }
 
     private func jiggleMousePointer() {
-        guard isActive,
-              UserDefaults.standard.bool(forKey: DefaultsKey.keepAwakeMouseJiggleEnabled),
-              let original = Self.currentMouseLocation(),
-              let target = Self.mouseJiggleTarget(from: original)
-        else {
-            syncMouseJiggleTimer()
-            return
+        func move() -> (origin: CGPoint, target: CGPoint)? {
+            guard isActive, UserDefaults.standard.bool(forKey: DefaultsKey.keepAwakeMouseJiggleEnabled),
+                  let origin = Self.currentMouseLocation(),
+                  let target = Self.mouseJiggleTarget(from: origin) else {
+                syncMouseJiggleTimer()
+                return nil
+            }
+            return Self.postMouseMove(to: target) ? (origin, target) : nil
         }
 
-        guard Self.postMouseMove(to: target) else { return }
-
+        // A failed post leaves the previous return work intact.
+        guard let trip = move() else { return }
         pendingMouseReturn?.cancel()
-        let returnMove = DispatchWorkItem { [weak self] in
+        let restore = DispatchWorkItem { [weak self] in
             self?.pendingMouseReturn = nil
-            guard let current = Self.currentMouseLocation() else { return }
-            guard abs(current.x - target.x) <= 2,
-                  abs(current.y - target.y) <= 2 else { return }
-            _ = Self.postMouseMove(to: original)
+            guard let position = Self.currentMouseLocation() else { return }
+            let dx = abs(position.x - trip.target.x)
+            let dy = abs(position.y - trip.target.y)
+            if dx <= 2 && dy <= 2 { _ = Self.postMouseMove(to: trip.origin) }
         }
-        pendingMouseReturn = returnMove
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: returnMove)
+        pendingMouseReturn = restore
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: restore)
     }
 
     private static func currentMouseLocation() -> CGPoint? {
@@ -1377,19 +1345,12 @@ final class KeepAwakeManager: ObservableObject {
         let x = min(max(original.x, safeFrame.minX), safeFrame.maxX)
         let y = min(max(original.y, safeFrame.minY), safeFrame.maxY)
 
-        if x + 1 <= safeFrame.maxX {
-            return CGPoint(x: x + 1, y: y)
+        let candidates = [CGPoint(x: x + 1, y: y), CGPoint(x: x - 1, y: y),
+                          CGPoint(x: x, y: y + 1), CGPoint(x: x, y: y - 1)]
+        return candidates.first {
+            (safeFrame.minX...safeFrame.maxX).contains($0.x)
+                && (safeFrame.minY...safeFrame.maxY).contains($0.y)
         }
-        if x - 1 >= safeFrame.minX {
-            return CGPoint(x: x - 1, y: y)
-        }
-        if y + 1 <= safeFrame.maxY {
-            return CGPoint(x: x, y: y + 1)
-        }
-        if y - 1 >= safeFrame.minY {
-            return CGPoint(x: x, y: y - 1)
-        }
-        return nil
     }
 
     private static func displayBounds(containing point: CGPoint) -> CGRect? {

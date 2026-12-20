@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -163,30 +164,7 @@ struct CutPasteSettings: View {
     }
 
     private func saveRenameShortcut(_ shortcut: GlobalShortcut) {
-        if let conflict = GlobalShortcutRole.conflict(for: shortcut, excluding: .finderRename) {
-            renameError = String(format: l10n.s.shortcutConflictFormat, conflict.title(l10n.s))
-            return
-        }
-        if let conflict = WindowLayoutService.shared.shortcutConflictTitle(shortcut) {
-            renameError = String(format: l10n.s.shortcutConflictFormat, conflict)
-            return
-        }
-        // The offer is the last word on a combination: every other check has
-        // already passed, so accepting it writes exactly what a save writes.
-        switch SystemShortcutTakeoverSupport.recorderDecision(
-            shortcut: shortcut,
-            conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(shortcut, for: .finderRename),
-            takenOver: SystemShortcutTakeover.isTakenOver(DefaultsKey.finderRenameShortcut),
-            current: GlobalShortcut(storageValue: renameShortcutRaw)) {
-        case .offer:
-            pendingRenameTakeOver = shortcut
-            renameError = nil
-            return
-        case .save(let clearTakeOver):
-            renameShortcutRaw = shortcut.storageValue
-            renameError = nil
-            if clearTakeOver { SystemShortcutTakeover.setTakeOver(DefaultsKey.finderRenameShortcut, false) }
-        }
-        FinderRenameService.shared.syncWithPreferences()
+        SettingsShortcutEditor.record(shortcut, for: .rename, strings: l10n.s,
+                                      value: $renameShortcutRaw, error: $renameError, offer: $pendingRenameTakeOver)
     }
 }

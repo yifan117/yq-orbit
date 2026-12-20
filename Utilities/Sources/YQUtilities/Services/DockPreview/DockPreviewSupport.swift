@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Unify panel geometry and validate app identifiers in one pass.
+// Modified by YQ Software Solutions on 2026-12-20. Rebuilt permission gating and card navigation.
 
 import AppKit
 import CoreGraphics
@@ -9,21 +11,22 @@ enum DockPreviewFrameSupport {
     /// Accept only the two ways a work-area reduction constrains a window:
     /// clipping its bounds, or moving it inward while preserving its size.
     static func wasConstrained(_ current: CGRect, original: CGRect, visibleFrame: CGRect) -> Bool {
-        guard !original.isEmpty, !visibleFrame.isEmpty,
-              !visibleFrame.contains(original), !current.isEmpty else { return false }
-        let size = CGSize(width: min(original.width, visibleFrame.width),
-                          height: min(original.height, visibleFrame.height))
-        let moved = CGRect(x: min(max(original.minX, visibleFrame.minX), visibleFrame.maxX - size.width),
-                           y: min(max(original.minY, visibleFrame.minY), visibleFrame.maxY - size.height),
-                           width: size.width, height: size.height)
-        return [original.intersection(visibleFrame), moved].contains { expected in
-            guard !expected.isEmpty, current != original else { return false }
-            let matchesX = abs(current.minX - expected.minX) <= 2
-            let matchesY = abs(current.minY - expected.minY) <= 2
-            let matchesWidth = abs(current.width - expected.width) <= 2
-            let matchesHeight = abs(current.height - expected.height) <= 2
-            return matchesX && matchesY && matchesWidth && matchesHeight
+        guard !visibleFrame.isEmpty, !original.isEmpty, !current.isEmpty,
+              current != original, !visibleFrame.contains(original) else { return false }
+
+        // WindowServer can round either coordinate and either extent separately.
+        func matches(_ candidate: CGRect) -> Bool {
+            !candidate.isEmpty
+                && abs(candidate.width - current.width) <= 2
+                && abs(candidate.height - current.height) <= 2
+                && abs(candidate.minX - current.minX) <= 2
+                && abs(candidate.minY - current.minY) <= 2
         }
+        if matches(visibleFrame.intersection(original)) { return true }
+        let fitted = CGRect(x: original.minX, y: original.minY,
+                            width: min(original.width, visibleFrame.width),
+                            height: min(original.height, visibleFrame.height))
+        return matches(DockPreviewSupport.constrain(fitted, to: visibleFrame, padding: 0))
     }
 }
 
@@ -49,10 +52,18 @@ struct DockPreviewAppFilter: Equatable {
     /// This picker accepts apps only. Other exception lists can also contain
     /// executable paths, which the shared list UI would resolve on this Mac.
     static func sanitizedSelection(_ apps: [String]) -> [String] {
-        Defaults.sanitizedBundleIdentifierList(apps).filter { id in
-            id.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { part in
-                !part.isEmpty && part.unicodeScalars.allSatisfy(identifierCharacters.contains)
+        Defaults.sanitizedBundleIdentifierList(apps).filter { identifier in
+            var needsCharacter = true
+            for scalar in identifier.unicodeScalars {
+                if scalar == "." {
+                    guard !needsCharacter else { return false }
+                    needsCharacter = true
+                } else {
+                    guard identifierCharacters.contains(scalar) else { return false }
+                    needsCharacter = false
+                }
             }
+            return !needsCharacter
         }
     }
 
@@ -400,19 +411,15 @@ enum DockPreviewSupport {
                              hasAccessibility: Bool,
                              hasScreenRecording: Bool,
                              preferences: DockPreviewPreferences?) -> DockPreviewAvailability {
-        guard enabled else {
-            return DockPreviewAvailability(canRun: false, blockedReason: nil)
+        let reason: DockPreviewBlockedReason?
+        switch (enabled, hasAccessibility, hasScreenRecording, preferences) {
+        case (false, _, _, _): reason = nil
+        case (_, false, _, _): reason = .missingAccessibility
+        case (_, _, false, _): reason = .missingScreenRecording
+        case (_, _, _, nil): reason = .dockUnavailable
+        default: reason = nil
         }
-        guard hasAccessibility else {
-            return DockPreviewAvailability(canRun: false, blockedReason: .missingAccessibility)
-        }
-        guard hasScreenRecording else {
-            return DockPreviewAvailability(canRun: false, blockedReason: .missingScreenRecording)
-        }
-        guard preferences != nil else {
-            return DockPreviewAvailability(canRun: false, blockedReason: .dockUnavailable)
-        }
-        return DockPreviewAvailability(canRun: true, blockedReason: nil)
+        return DockPreviewAvailability(canRun: enabled && reason == nil, blockedReason: reason)
     }
 
     static func panelFrame(anchor: CGRect,
@@ -421,40 +428,38 @@ enum DockPreviewSupport {
                            orientation: DockPreviewOrientation,
                            gap: CGFloat = panelGap,
                            padding: CGFloat = edgePadding) -> CGRect {
-        let width = min(panelSize.width, max(1, screenVisibleFrame.width - padding * 2))
-        let height = min(panelSize.height, max(1, screenVisibleFrame.height - padding * 2))
-
-        func clamped(_ value: CGFloat, lower: CGFloat, upper: CGFloat) -> CGFloat {
-            min(max(value, lower), max(lower, upper))
-        }
-
-        let x: CGFloat
-        let y: CGFloat
+        let width = min(panelSize.width, max(1, screenVisibleFrame.width - 2 * padding))
+        let height = min(panelSize.height, max(1, screenVisibleFrame.height - 2 * padding))
+        var origin = CGPoint(x: anchor.midX - width / 2, y: anchor.midY - height / 2)
         switch orientation {
-        case .bottom:
-            x = clamped(anchor.midX - width / 2,
-                        lower: screenVisibleFrame.minX + padding,
-                        upper: screenVisibleFrame.maxX - width - padding)
-            y = clamped(anchor.maxY + gap,
-                        lower: screenVisibleFrame.minY + padding,
-                        upper: screenVisibleFrame.maxY - height - padding)
-        case .left:
-            x = clamped(anchor.maxX + gap,
-                        lower: screenVisibleFrame.minX + padding,
-                        upper: screenVisibleFrame.maxX - width - padding)
-            y = clamped(anchor.midY - height / 2,
-                        lower: screenVisibleFrame.minY + padding,
-                        upper: screenVisibleFrame.maxY - height - padding)
-        case .right:
-            x = clamped(anchor.minX - width - gap,
-                        lower: screenVisibleFrame.minX + padding,
-                        upper: screenVisibleFrame.maxX - width - padding)
-            y = clamped(anchor.midY - height / 2,
-                        lower: screenVisibleFrame.minY + padding,
-                        upper: screenVisibleFrame.maxY - height - padding)
+        case .bottom: origin.y = anchor.maxY + gap
+        case .left: origin.x = anchor.maxX + gap
+        case .right: origin.x = anchor.minX - width - gap
         }
+        return constrain(CGRect(origin: origin, size: CGSize(width: width, height: height)),
+                         to: screenVisibleFrame, padding: padding)
+    }
 
-        return CGRect(x: x, y: y, width: width, height: height)
+    // Resizing an existing panel only changes its position here. If the
+    // surface is too large, preserve access to the leading and bottom edges.
+    static func constrain(_ frame: CGRect, to screen: CGRect, padding: CGFloat = edgePadding) -> CGRect {
+        func fit(_ origin: CGFloat, length: CGFloat, from start: CGFloat, to end: CGFloat) -> CGFloat {
+            let first = start + padding
+            let last = max(first, end - length - padding)
+            return min(max(origin, first), last)
+        }
+        let x = fit(frame.origin.x, length: frame.size.width, from: screen.minX, to: screen.maxX)
+        let y = fit(frame.origin.y, length: frame.size.height, from: screen.minY, to: screen.maxY)
+        return CGRect(x: x, y: y, width: frame.size.width, height: frame.size.height)
+    }
+
+    static func hoverFrame(icon: CGRect, count: Int, screen: CGRect,
+                           preferences: DockPreviewPreferences) -> CGRect {
+        let size = panelSize(itemCount: count, screenVisibleFrame: screen, isPinned: false,
+                             orientation: preferences.orientation)
+        return panelFrame(anchor: icon, panelSize: size, screenVisibleFrame: screen,
+                          orientation: preferences.orientation,
+                          gap: preferences.autohide ? autohidePanelGap : panelGap)
     }
 
     /// Whether the panel draws a header row. A hovered panel has no use for
@@ -497,7 +502,28 @@ enum DockPreviewSupport {
         !isPinned && (orientation == .left || orientation == .right)
     }
 
-    /// How many cards the panel can show before it has to scroll.
+    /// Solve once along the scroll axis. Both the scroll view and its panel
+    /// need the same count, including on screens too small for a single card.
+    private struct Strip {
+        let count: Int
+        let size: CGSize
+
+        init(items: Int, screen: CGRect, vertical: Bool, card: CGSize,
+             padding: CGFloat, spacing: CGFloat, header: CGFloat) {
+            let extent = vertical ? screen.height : screen.width
+            let length = vertical ? card.height : card.width
+            let insets = 2 * padding
+            let limit = max(length + insets, min(extent * 0.9, extent - 2 * edgePadding))
+            let slots = Int((limit - insets + spacing) / (length + spacing))
+            count = max(1, min(items, slots))
+
+            let occupied = length * CGFloat(count) + spacing * CGFloat(count - 1) + insets
+            let span = min(limit, occupied)
+            size = CGSize(width: vertical ? card.width + insets : span,
+                          height: (vertical ? span : card.height + insets) + header)
+        }
+    }
+
     static func visibleCardCount(itemCount: Int,
                                  screenVisibleFrame: CGRect,
                                  orientation: DockPreviewOrientation,
@@ -506,13 +532,11 @@ enum DockPreviewSupport {
                                  cardWidth: CGFloat = cardWidth,
                                  cardHeight: CGFloat = cardHeight,
                                  spacing: CGFloat = cardSpacing) -> Int {
-        let vertical = stacksVertically(orientation: orientation, isPinned: isPinned)
-        let cardExtent = vertical ? cardHeight : cardWidth
-        let screenExtent = vertical ? screenVisibleFrame.height : screenVisibleFrame.width
-        let maxExtent = max(cardExtent + padding * 2,
-                            min(screenExtent * 0.9, screenExtent - edgePadding * 2))
-        let available = max(1, Int((maxExtent - padding * 2 + spacing) / (cardExtent + spacing)))
-        return min(max(1, itemCount), available)
+        Strip(items: itemCount, screen: screenVisibleFrame,
+              vertical: stacksVertically(orientation: orientation, isPinned: isPinned),
+              card: CGSize(width: cardWidth, height: cardHeight),
+              padding: padding, spacing: spacing,
+              header: showsPanelHeader(isPinned: isPinned) ? panelHeaderHeight : 0).count
     }
 
     static func panelSize(itemCount: Int,
@@ -523,30 +547,11 @@ enum DockPreviewSupport {
                           cardWidth: CGFloat = cardWidth,
                           cardHeight: CGFloat = cardHeight,
                           spacing: CGFloat = cardSpacing) -> CGSize {
-        let count = max(1, itemCount)
-        let vertical = stacksVertically(orientation: orientation, isPinned: isPinned)
-        let visibleCards = visibleCardCount(itemCount: count,
-                                            screenVisibleFrame: screenVisibleFrame,
-                                            orientation: orientation,
-                                            isPinned: isPinned,
-                                            padding: padding,
-                                            cardWidth: cardWidth,
-                                            cardHeight: cardHeight,
-                                            spacing: spacing)
-        let run = CGFloat(visibleCards) * (vertical ? cardHeight : cardWidth)
-            + CGFloat(max(0, visibleCards - 1)) * spacing + padding * 2
-        let header = showsPanelHeader(isPinned: isPinned) ? panelHeaderHeight : 0
-        if vertical {
-            let maxHeight = max(cardHeight + padding * 2,
-                                min(screenVisibleFrame.height * 0.9,
-                                    screenVisibleFrame.height - edgePadding * 2))
-            return CGSize(width: cardWidth + padding * 2,
-                          height: min(run + header, maxHeight + header))
-        }
-        let maxWidth = max(cardWidth + padding * 2,
-                           min(screenVisibleFrame.width * 0.9,
-                               screenVisibleFrame.width - edgePadding * 2))
-        return CGSize(width: min(run, maxWidth), height: cardHeight + padding * 2 + header)
+        Strip(items: itemCount, screen: screenVisibleFrame,
+              vertical: stacksVertically(orientation: orientation, isPinned: isPinned),
+              card: CGSize(width: cardWidth, height: cardHeight),
+              padding: padding, spacing: spacing,
+              header: showsPanelHeader(isPinned: isPinned) ? panelHeaderHeight : 0).size
     }
 
     static func windowPositionText(selectedWindowID: CGWindowID?, windowIDs: [CGWindowID]) -> String? {
@@ -561,18 +566,12 @@ enum DockPreviewSupport {
     static func adjacentWindowID(selectedWindowID: CGWindowID?,
                                  windowIDs: [CGWindowID],
                                  offset: Int) -> CGWindowID? {
-        guard !windowIDs.isEmpty else { return nil }
-        guard windowIDs.count > 1 else { return windowIDs.first }
-
-        let currentIndex: Int
-        if let selectedWindowID,
-           let index = windowIDs.firstIndex(of: selectedWindowID) {
-            currentIndex = index
-        } else {
-            currentIndex = offset < 0 ? 0 : -1
-        }
-        let nextIndex = (currentIndex + offset + windowIDs.count) % windowIDs.count
-        return windowIDs[nextIndex]
+        let count = windowIDs.count
+        guard count > 1 else { return windowIDs.first }
+        let slot = selectedWindowID.flatMap { windowIDs.firstIndex(of: $0) }
+        let start = slot ?? (offset < 0 ? 0 : count - 1)
+        let next = (start + offset % count) % count
+        return windowIDs[next < 0 ? next + count : next]
     }
 
     static func mouseDownDecision(isVisible: Bool,
@@ -598,29 +597,19 @@ enum DockPreviewSupport {
         let icon = iconFrame.insetBy(dx: -margin, dy: -margin)
         let panel = panelFrame.insetBy(dx: -margin, dy: -margin)
 
+        // Span only the gap along the direction of travel. The panel may
+        // overlap the icon on a constrained display, reversing the endpoints.
         let bridge: CGRect
-        switch orientation {
-        case .bottom:
-            let lowerY = min(iconFrame.maxY, panelFrame.minY)
-            let upperY = max(iconFrame.maxY, panelFrame.minY)
-            bridge = CGRect(x: iconFrame.minX - margin,
-                            y: lowerY,
-                            width: iconFrame.width + margin * 2,
-                            height: max(0, upperY - lowerY))
-        case .left:
-            let lowerX = min(iconFrame.maxX, panelFrame.minX)
-            let upperX = max(iconFrame.maxX, panelFrame.minX)
-            bridge = CGRect(x: lowerX,
-                            y: iconFrame.minY - margin,
-                            width: max(0, upperX - lowerX),
-                            height: iconFrame.height + margin * 2)
-        case .right:
-            let lowerX = min(panelFrame.maxX, iconFrame.minX)
-            let upperX = max(panelFrame.maxX, iconFrame.minX)
-            bridge = CGRect(x: lowerX,
-                            y: iconFrame.minY - margin,
-                            width: max(0, upperX - lowerX),
-                            height: iconFrame.height + margin * 2)
+        if orientation == .bottom {
+            let start = iconFrame.maxY
+            let end = panelFrame.minY
+            bridge = CGRect(x: iconFrame.minX - margin, y: min(start, end),
+                            width: iconFrame.width + 2 * margin, height: abs(end - start))
+        } else {
+            let start = orientation == .left ? iconFrame.maxX : iconFrame.minX
+            let end = orientation == .left ? panelFrame.minX : panelFrame.maxX
+            bridge = CGRect(x: min(start, end), y: iconFrame.minY - margin,
+                            width: abs(end - start), height: iconFrame.height + 2 * margin)
         }
 
         return HoverCorridor(rects: [icon, panel, bridge])

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: resample eye outlines by edge and unify the frame clock across visits.
+// Modified by YQ Software Solutions on 2026-12-20. Rebuild outline sampling and share motion segments.
 
 import CoreGraphics
 import Foundation
@@ -487,21 +489,14 @@ enum NotchMascotGeometry {
     }
 
     private static func roundedRect(_ rect: CGRect, radius: CGFloat) -> [CGPoint] {
-        let corners: [(CGPoint, CGFloat)] = [
-            (CGPoint(x: rect.maxX - radius, y: rect.minY + radius), -.pi / 2),
-            (CGPoint(x: rect.maxX - radius, y: rect.maxY - radius), 0),
-            (CGPoint(x: rect.minX + radius, y: rect.maxY - radius), .pi / 2),
-            (CGPoint(x: rect.minX + radius, y: rect.minY + radius), .pi),
-        ]
-        var points: [CGPoint] = []
-        let steps = dense / 4
-        for (center, start) in corners {
-            for step in 0...steps {
-                let angle = start + CGFloat(step) / CGFloat(steps) * .pi / 2
-                points.append(CGPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle)))
-            }
+        let samples = dense / 4
+        return (0..<(4 * (samples + 1))).map { index in
+            let (corner, step) = index.quotientAndRemainder(dividingBy: samples + 1)
+            let x = corner < 2 ? rect.maxX - radius : rect.minX + radius
+            let y = corner == 0 || corner == 3 ? rect.minY + radius : rect.maxY - radius
+            let angle = CGFloat(corner - 1) * .pi / 2 + CGFloat(step) / CGFloat(samples) * .pi / 2
+            return CGPoint(x: x + radius * cos(angle), y: y + radius * sin(angle))
         }
-        return points
     }
 
     private static func ellipse(radii: CGSize, center: CGPoint) -> [CGPoint] {
@@ -519,29 +514,27 @@ enum NotchMascotGeometry {
         let apex = top + thickness / 2
         let center = CGPoint(x: 0, y: apex + radius)
         let reach = asin(min(1, half / radius))
-        func onArc(_ angle: CGFloat, _ radius: CGFloat) -> CGPoint {
-            CGPoint(x: center.x + radius * sin(angle), y: center.y - radius * cos(angle))
+        func point(_ origin: CGPoint, _ distance: CGFloat, _ angle: CGFloat) -> CGPoint {
+            CGPoint(x: origin.x + distance * sin(angle), y: origin.y - distance * cos(angle))
         }
+        // Trace each edge followed by its round cap. Cap endpoints
+        // are already supplied by the two edges.
+        var contour: [CGPoint] = []
         let steps = dense / 3
-        var points: [CGPoint] = []
-        for step in 0...steps {
-            points.append(onArc(-reach + CGFloat(step) / CGFloat(steps) * reach * 2, radius + thickness / 2))
+        for direction: CGFloat in [1, -1] {
+            let end = direction * reach
+            let distance = radius + direction * thickness / 2
+            for i in 0...steps {
+                let angle = -end + CGFloat(i) / CGFloat(steps) * end * 2
+                contour.append(point(center, distance, angle))
+            }
+            let pivot = point(center, radius, end)
+            let offset = direction > 0 ? end : end + .pi
+            for i in 1..<12 {
+                contour.append(point(pivot, thickness / 2, offset + CGFloat(i) / 12 * .pi))
+            }
         }
-        // The right end's round cap, from the outer arc to the inner one.
-        let rightEnd = onArc(reach, radius)
-        for step in 1..<12 {
-            let angle = reach + CGFloat(step) / 12 * .pi
-            points.append(CGPoint(x: rightEnd.x + thickness / 2 * sin(angle), y: rightEnd.y - thickness / 2 * cos(angle)))
-        }
-        for step in 0...steps {
-            points.append(onArc(reach - CGFloat(step) / CGFloat(steps) * reach * 2, radius - thickness / 2))
-        }
-        let leftEnd = onArc(-reach, radius)
-        for step in 1..<12 {
-            let angle = -reach + .pi + CGFloat(step) / 12 * .pi
-            points.append(CGPoint(x: leftEnd.x + thickness / 2 * sin(angle), y: leftEnd.y - thickness / 2 * cos(angle)))
-        }
-        return points
+        return contour
     }
 
     private static func heart(width: CGFloat, height: CGFloat, center: CGPoint) -> [CGPoint] {
@@ -582,18 +575,22 @@ enum NotchMascotGeometry {
             // Positive below the line, with y growing downward.
             (to.x - from.x) * (point.y - from.y) - (to.y - from.y) * (point.x - from.x)
         }
-        var clipped: [CGPoint] = []
-        for index in points.indices {
-            let current = points[index], next = points[(index + 1) % points.count]
-            let a = side(current), b = side(next)
-            if a >= 0 { clipped.append(current) }
-            if (a >= 0) != (b >= 0) {
-                let share = a / (a - b)
-                clipped.append(CGPoint(x: current.x + (next.x - current.x) * share,
-                                       y: current.y + (next.y - current.y) * share))
+        guard let first = points.first else { return [] }
+        var result: [CGPoint] = []
+        var previous = first
+        var distance = side(first)
+        for vertex in points.dropFirst() + [first] {
+            let next = side(vertex)
+            if distance >= 0 { result.append(previous) }
+            if (distance < 0) != (next < 0) {
+                let fraction = distance / (distance - next)
+                result.append(CGPoint(x: previous.x + (vertex.x - previous.x) * fraction,
+                                      y: previous.y + (vertex.y - previous.y) * fraction))
             }
+            previous = vertex
+            distance = next
         }
-        return clipped.count >= 3 ? clipped : points
+        return result.count < 3 ? points : result
     }
 
     // MARK: Resampling
@@ -603,46 +600,51 @@ enum NotchMascotGeometry {
     /// has its points in the same places, which is what lets one become another.
     static func resample(_ outline: [CGPoint], count: Int) -> [CGPoint] {
         guard outline.count >= 3, count >= 3 else { return outline }
-        var points = outline
-        // Clockwise on screen, with y growing downward, is a positive area.
-        var area: CGFloat = 0
-        for index in points.indices {
-            let a = points[index], b = points[(index + 1) % points.count]
-            area += a.x * b.y - b.x * a.y
+        // Orient first so ties at a shared vertex have a stable order.
+        let edges = zip(outline, outline.dropFirst() + [outline[0]])
+        let area = edges.reduce(CGFloat.zero) { sum, pair in
+            let (p, q) = pair
+            return sum + (p.x * q.y - q.x * p.y)
         }
-        if area < 0 { points.reverse() }
-        // The start: the highest place where the outline crosses x = 0.
-        var start: (index: Int, point: CGPoint)?
-        for index in points.indices {
-            let a = points[index], b = points[(index + 1) % points.count]
-            guard (a.x <= 0 && b.x > 0) || (a.x >= 0 && b.x < 0) || a.x == 0 else { continue }
-            let share = b.x == a.x ? 0 : -a.x / (b.x - a.x)
-            let crossing = CGPoint(x: 0, y: a.y + (b.y - a.y) * share)
-            if start == nil || crossing.y < start!.point.y { start = (index, crossing) }
+        let ring = area < 0 ? Array(outline.reversed()) : outline
+        var cut: (next: Int, y: CGFloat)?
+        for i in ring.indices {
+            let p = ring[i], q = ring[(i + 1) % ring.count]
+            guard p.x == 0 || (p.x < 0 && q.x > 0) || (p.x > 0 && q.x < 0) else { continue }
+            let t = p.x == q.x ? 0 : -p.x / (q.x - p.x)
+            let y = p.y + (q.y - p.y) * t
+            if let cut, cut.y <= y { continue }
+            cut = (i + 1, y)
         }
-        guard let start else { return Array(points.prefix(count)) }
-        var walk = [start.point]
-        for offset in 1...points.count {
-            walk.append(points[(start.index + offset) % points.count])
+        guard let cut else { return Array(ring.prefix(count)) }
+        let origin = CGPoint(x: 0, y: cut.y)
+        let vertices = ring[cut.next...] + ring[..<cut.next] + [origin]
+
+        // Two passes over the same edges. Emit all samples belonging to
+        // each edge before advancing, without a table of cumulative lengths.
+        var previous = origin
+        var perimeter: CGFloat = 0
+        for point in vertices {
+            perimeter += hypot(point.x - previous.x, point.y - previous.y)
+            previous = point
         }
-        walk.append(start.point)
-        var lengths: [CGFloat] = [0]
-        for index in 1..<walk.count {
-            lengths.append(lengths[index - 1] + hypot(walk[index].x - walk[index - 1].x, walk[index].y - walk[index - 1].y))
+        guard perimeter > 0 else { return Array(repeating: origin, count: count) }
+        var samples: [CGPoint] = []
+        samples.reserveCapacity(count)
+        var distance: CGFloat = 0
+        for point in vertices {
+            let dx = point.x - previous.x, dy = point.y - previous.y
+            let end = distance + hypot(dx, dy)
+            while samples.count < count {
+                let offset = perimeter * CGFloat(samples.count) / CGFloat(count)
+                guard offset <= end || end == perimeter else { break }
+                let t = end > distance ? (offset - distance) / (end - distance) : 0
+                samples.append(CGPoint(x: previous.x + dx * t, y: previous.y + dy * t))
+            }
+            distance = end
+            previous = point
         }
-        let total = lengths.last ?? 0
-        guard total > 0 else { return Array(repeating: start.point, count: count) }
-        var result: [CGPoint] = []
-        var segment = 1
-        for step in 0..<count {
-            let target = total * CGFloat(step) / CGFloat(count)
-            while segment < lengths.count - 1, lengths[segment] < target { segment += 1 }
-            let span = lengths[segment] - lengths[segment - 1]
-            let share = span > 0 ? (target - lengths[segment - 1]) / span : 0
-            let a = walk[segment - 1], b = walk[segment]
-            result.append(CGPoint(x: a.x + (b.x - a.x) * share, y: a.y + (b.y - a.y) * share))
-        }
-        return result
+        return samples
     }
 
     /// A closed curve through every point, one cubic per point.
@@ -874,32 +876,27 @@ enum NotchMascotMotion {
     /// A stroll of `kind`. Resting right of the camera, it walks the left
     /// side's stroll seen in a mirror.
     static func path(for kind: NotchMascotVisit.Kind, on track: NotchMascotTrack) -> NotchMascotPath {
-        // A countdown is watched from the camera's left, over the timer's
-        // mark, whichever side it rests on: the reading is on the right.
+        let left = track.leftSide
+        var path: NotchMascotPath
         switch kind {
-        case .countdown(let total): return countdown(on: track.leftSide, total: total)
-        case .retreat: return retreat(on: track.leftSide)
-        default: break
+        // Timer visits always use the icon wing, independent of preference.
+        case .countdown(let seconds): return countdown(on: left, total: seconds)
+        case .retreat: return retreat(on: left)
+        case .lap: path = lap(on: left)
+        case .pass: path = pass(on: left)
+        case .home: path = home(on: left)
+        case .arrive: path = arrive(on: left)
+        case .farewell: path = farewell(on: left)
+        case .cross: path = cross(on: left)
+        case .cameo(let reaction): path = cameo(on: left, hold: cameoHold(reaction))
+        case .linger(let reaction): path = linger(on: left, hold: cameoHold(reaction))
         }
-        guard track.mirrored else {
-            switch kind {
-            case .lap: return lap(on: track)
-            case .pass: return pass(on: track)
-            case .home: return home(on: track)
-            case .cameo(let reaction): return cameo(on: track, hold: cameoHold(reaction))
-            case .linger(let reaction): return linger(on: track, hold: cameoHold(reaction))
-            case .farewell: return farewell(on: track)
-            case .cross: return cross(on: track)
-            case .arrive: return arrive(on: track)
-            case .countdown, .retreat: return NotchMascotPath()
+        if track.mirrored {
+            for index in path.x.indices {
+                path.x[index] = track.width - path.x[index]
+                path.gaze[index] = -path.gaze[index]
             }
         }
-        var left = track
-        left.mirrored = false
-        left.rest = track.width - track.rest
-        var path = self.path(for: kind, on: left)
-        path.x = path.x.map { track.width - $0 }
-        path.gaze = path.gaze.map { -$0 }
         return path
     }
 
@@ -910,24 +907,27 @@ enum NotchMascotMotion {
         case jump(to: CGFloat)
     }
 
+    private static func outbound(_ track: NotchMascotTrack, passing: Bool) -> [Step] {
+        guard let gap = track.hidden else {
+            return [.hop(to: track.farSpot, 0.60, height: track.hop(0.3)), .stay(passing ? 0.80 : 0.58)]
+        }
+        let farEdge = gap.upperBound - track.size / 2 - 2 * track.scale
+        let lift = track.hop(0.24)
+        var route: [Step] = [
+            .hop(to: track.behindCamera(gap, margin: 2), 0.34, height: lift),
+            .walk(to: farEdge, 0.50),
+            .hop(to: track.farSpot, 0.34, height: lift)
+        ]
+        if passing { route.append(.stay(0.22)) }
+        return route
+    }
     /// From its resting place behind the camera to the other side, a hello,
     /// out at the far end and back in at the near one to rest again.
     static func lap(on track: NotchMascotTrack) -> NotchMascotPath {
-        let size = track.size
-        let offstageRight = track.width + size
-        let offstageLeft = -size
-        var steps: [Step] = [.stay(0.18)]
-        if let hidden = track.hidden {
-            steps += [.hop(to: track.behindCamera(hidden, margin: 2), 0.34, height: track.hop(0.24)),
-                      .walk(to: hidden.upperBound - size / 2 - 2 * track.scale, 0.50),
-                      .hop(to: track.farSpot, 0.34, height: track.hop(0.24))]
-        } else {
-            steps += [.hop(to: track.farSpot, 0.60, height: track.hop(0.3)), .stay(0.58)]
-        }
-        steps += [.stay(0.94, bounces: 2),
-                  .walk(to: offstageRight, 0.40),
-                  .jump(to: offstageLeft),
-                  .hop(to: track.rest, 0.52, height: track.hop(0.26))]
+        let steps: [Step] = [.stay(0.18)] + outbound(track, passing: false) + [
+            .stay(0.94, bounces: 2), .walk(to: track.width + track.size, 0.40),
+            .jump(to: -track.size), .hop(to: track.rest, 0.52, height: track.hop(0.26))
+        ]
         var path = sample(steps, start: track.rest, track: track, duration: lapDuration)
         let greetStart: TimeInterval = track.hidden == nil ? 0.78 : 1.30
         path.greeting = greetStart...(greetStart + 1.0)
@@ -938,14 +938,7 @@ enum NotchMascotMotion {
     static func pass(on track: NotchMascotTrack) -> NotchMascotPath {
         let size = track.size
         var steps: [Step] = [.stay(0.20), .hop(to: track.rest, 0.42, height: track.hop(0.26)), .stay(0.88, bounces: 2)]
-        if let hidden = track.hidden {
-            steps += [.hop(to: track.behindCamera(hidden, margin: 2), 0.34, height: track.hop(0.24)),
-                      .walk(to: hidden.upperBound - size / 2 - 2 * track.scale, 0.50),
-                      .hop(to: track.farSpot, 0.34, height: track.hop(0.24)),
-                      .stay(0.22)]
-        } else {
-            steps += [.hop(to: track.farSpot, 0.60, height: track.hop(0.3)), .stay(0.80)]
-        }
+        steps += outbound(track, passing: true)
         steps += [.walk(to: track.width + size, 0.40)]
         var path = sample(steps, start: -size, track: track, duration: passDuration)
         path.greeting = 0.55...1.55
@@ -957,15 +950,12 @@ enum NotchMascotMotion {
     /// it left the bar with until it lands. A capsule has no camera, so it
     /// lands where it rests.
     static func home(on track: NotchMascotTrack) -> NotchMascotPath {
-        guard let hidden = track.hidden else {
-            var path = sample([.stay(0.08), .hop(to: track.rest, 0.36, height: track.hop(0.2))],
-                              start: track.rest, track: track, duration: homeDuration)
-            path.greeting = 0...0.4
-            return path
-        }
-        var path = sample([.stay(0.06), .hop(to: track.rest, 0.42, height: track.hop(0.2))],
-                          start: track.behindCamera(hidden, margin: 2), track: track, duration: homeDuration)
-        path.greeting = 0...0.44
+        let origin = track.hidden.map { track.behindCamera($0, margin: 2) }
+        let floating = origin == nil
+        let hop = Step.hop(to: track.rest, floating ? 0.36 : 0.42, height: track.hop(0.2))
+        var path = sample([.stay(floating ? 0.08 : 0.06), hop],
+                          start: origin ?? track.rest, track: track, duration: homeDuration)
+        path.greeting = 0...(floating ? 0.4 : 0.44)
         return path
     }
 
@@ -973,30 +963,21 @@ enum NotchMascotMotion {
     /// its reaction, and back behind the camera. A capsule has no camera, so
     /// it comes in at the near end and leaves at the far one.
     static func cameo(on track: NotchMascotTrack, hold: TimeInterval) -> NotchMascotPath {
-        let size = track.size
-        let duration = cameoArrival + hold + cameoExit
-        guard let hidden = track.hidden else {
-            return sample([.stay(0.06), .hop(to: track.rest, cameoArrival - 0.06, height: track.hop(0.3)), .stay(hold),
-                           .walk(to: track.width + size, cameoExit)],
-                          start: -size, track: track, duration: duration)
-        }
-        // Just out of sight, so it shows the moment it moves and is gone as it lands.
-        let behind = track.behindCamera(hidden, margin: 1)
-        return sample([.stay(0.06), .hop(to: track.rest, cameoArrival - 0.06, height: track.hop(0.2)), .stay(hold),
-                       .hop(to: behind, cameoExit, height: track.hop(0.16))],
-                      start: behind, track: track, duration: duration)
+        let origin = track.hidden.map { track.behindCamera($0, margin: 1) }
+        let arrival = Step.hop(to: track.rest, cameoArrival - 0.06, height: track.hop(origin == nil ? 0.3 : 0.2))
+        return sample([.stay(0.06), arrival, .stay(hold), departure(track)],
+                      start: origin ?? -track.size, track: track, duration: cameoArrival + hold + cameoExit)
+    }
+
+    private static func departure(_ track: NotchMascotTrack) -> Step {
+        guard let gap = track.hidden else { return .walk(to: track.width + track.size, cameoExit) }
+        return .hop(to: track.behindCamera(gap, margin: 1), cameoExit, height: track.hop(0.16))
     }
 
     /// Where it rests, `hold` for its reaction, and then behind the camera
     /// as a cameo leaves, or out at a capsule's far end.
     static func linger(on track: NotchMascotTrack, hold: TimeInterval) -> NotchMascotPath {
-        let duration = hold + cameoExit
-        guard let hidden = track.hidden else {
-            return sample([.stay(hold), .walk(to: track.width + track.size, cameoExit)],
-                          start: track.rest, track: track, duration: duration)
-        }
-        return sample([.stay(hold), .hop(to: track.behindCamera(hidden, margin: 1), cameoExit, height: track.hop(0.16))],
-                      start: track.rest, track: track, duration: duration)
+        sample([.stay(hold), departure(track)], start: track.rest, track: track, duration: hold + cameoExit)
     }
 
     /// The last `total` seconds of a countdown: out from behind the camera
@@ -1012,16 +993,15 @@ enum NotchMascotMotion {
         var steps: [Step] = [.stay(0.06), .hop(to: track.rest, cameoArrival - 0.06, height: track.hop(0.2))]
         var time = cameoArrival
         // The reading changes on every whole second left; it hops just as it does.
-        let ticks = stride(from: total.rounded(.up) - 1, through: 1, by: -1)
-            .map { total - $0 }
-            .filter { $0 - 0.15 > time + 0.1 }
-        for tick in ticks {
+        for left in stride(from: total.rounded(.up) - 1, through: 1, by: -1) {
+            let tick = total - left
+            guard tick - 0.15 > cameoArrival + 0.1 else { continue }
             steps.append(.stay(tick - 0.15 - time))
             steps.append(.hop(to: track.rest, 0.3, height: track.hop(0.1)))
             time = tick + 0.15
         }
         steps.append(.stay(max(0, total + countdownLinger - time)))
-        steps.append(.hop(to: behind, cameoExit, height: track.hop(0.16)))
+        steps.append(departure(track))
         var path = sample(steps, start: behind, track: track, duration: duration)
         // Its eyes stay on the reading while it watches.
         path.gaze = zip(path.keyTimes, path.gaze).map { keyTime, gaze in
@@ -1062,99 +1042,89 @@ enum NotchMascotMotion {
     /// camera, out of sight before the wings fold. A capsule has no camera,
     /// so it walks out past the far end.
     static func farewell(on track: NotchMascotTrack) -> NotchMascotPath {
-        let size = track.size
-        guard let hidden = track.hidden else {
-            var path = sample([.stay(0.06), .hop(to: track.rest, 0.3, height: track.hop(0.22)), .stay(0.02),
-                               .walk(to: track.width + size, 0.4)],
-                              start: track.rest, track: track, duration: farewellDuration)
-            path.greeting = 0...0.44
-            return path
-        }
-        var path = sample([.stay(0.06), .hop(to: track.rest, 0.3, height: track.hop(0.22)), .stay(0.08),
-                           .hop(to: track.behindCamera(hidden, margin: 1), cameoExit, height: track.hop(0.16))],
-                          start: track.rest, track: track, duration: farewellDuration)
-        path.greeting = 0...0.48
+        let floating = track.hidden == nil
+        let exit: Step = floating ? .walk(to: track.width + track.size, 0.4) : departure(track)
+        let steps: [Step] = [.stay(0.06), .hop(to: track.rest, 0.3, height: track.hop(0.22)),
+                             .stay(floating ? 0.02 : 0.08), exit]
+        var path = sample(steps, start: track.rest, track: track, duration: farewellDuration)
+        path.greeting = 0...(floating ? 0.44 : 0.48)
         return path
     }
 
     /// Back behind the camera from where it watched a countdown.
     static func retreat(on track: NotchMascotTrack) -> NotchMascotPath {
-        guard let hidden = track.hidden else {
-            return sample([.stay(cameoExit)], start: -track.size, track: track, duration: cameoExit)
-        }
-        return sample([.hop(to: track.behindCamera(hidden, margin: 1), cameoExit, height: track.hop(0.16))],
-                      start: track.rest, track: track, duration: cameoExit)
+        let floating = track.hidden == nil
+        return sample([floating ? .stay(cameoExit) : departure(track)],
+                      start: floating ? -track.size : track.rest, track: track, duration: cameoExit)
     }
 
     private static func sample(_ steps: [Step], start: CGFloat, track: NotchMascotTrack,
                                duration: TimeInterval) -> NotchMascotPath {
-        let rate: Double = 60
-        var path = NotchMascotPath()
-        var time: TimeInterval = 0
+        var path = NotchMascotPath(duration: duration)
+        var elapsed: TimeInterval = 0
+        var landed: TimeInterval?
         var position = start
-        // A landing's squash eases out over the start of the next step.
-        var landing: (squash: CGFloat, time: TimeInterval) = (0, 0)
-        func add(_ x: CGFloat, lift: CGFloat, squash: CGFloat, gaze: CGFloat) {
-            let recovery = landing.squash * CGFloat(max(0, 1 - (time - landing.time) / 0.14))
-            path.keyTimes.append(min(1, time / duration))
+
+        func record(_ x: CGFloat, lift: CGFloat = 0, gaze: CGFloat = 0, squash: CGFloat = 0) {
+            let rebound = landed.map { 0.14 * max(0, 1 - (elapsed - $0) / 0.14) } ?? 0
             path.x.append(x)
             path.lift.append(lift)
-            path.squash.append(squash != 0 ? squash : recovery)
             path.gaze.append(gaze)
+            path.squash.append(squash == 0 ? CGFloat(rebound) : squash)
+            path.keyTimes.append(min(1, elapsed / duration))
         }
-        add(position, lift: 0, squash: 0, gaze: 0)
-        for step in steps {
-            switch step {
-            case .jump(let target):
-                // Off stage at both ends, and in no time: two frames at the
-                // same moment, so no frame ever draws it on the way across.
-                position = target
-                add(position, lift: 0, squash: 0, gaze: 0.05)
-            case .stay(let length, let bounces):
-                let frames = max(1, Int((length * rate).rounded()))
-                for frame in 1...frames {
-                    let share = CGFloat(frame) / CGFloat(frames)
-                    time += length / Double(frames)
-                    let wave = bounces > 0 ? abs(sin(share * .pi * CGFloat(bounces))) : 0
-                    add(position, lift: wave * track.hop(0.16), squash: 0, gaze: 0)
-                }
-            case .hop(let target, let length, let height):
-                let from = position
-                let frames = max(2, Int((length * rate).rounded()))
-                let direction: CGFloat = target >= from ? 1 : -1
-                for frame in 1...frames {
-                    let share = CGFloat(frame) / CGFloat(frames)
-                    time += length / Double(frames)
-                    // Eased along the ground, a parabola above it.
-                    let eased = share * share * (3 - 2 * share)
-                    let squash: CGFloat = share < 0.2 ? -0.12 * (1 - share / 0.2) : share > 0.88 ? 0.14 * (share - 0.88) / 0.12 : 0
-                    add(from + (target - from) * eased, lift: height * 4 * share * (1 - share),
-                        squash: squash, gaze: 0.05 * direction)
-                }
-                position = target
-                landing = (0.14, time)
-            case .walk(let target, let length):
-                let from = position
-                let frames = max(2, Int((length * rate).rounded()))
-                let direction: CGFloat = target >= from ? 1 : -1
-                for frame in 1...frames {
-                    let share = CGFloat(frame) / CGFloat(frames)
-                    time += length / Double(frames)
-                    // Little steps: a small bob on each.
-                    let bob = abs(sin(share * .pi * 3)) * track.hop(0.06)
-                    add(from + (target - from) * share, lift: bob, squash: 0, gaze: 0.05 * direction)
-                }
-                position = target
+
+        // All timed movements share the same 60 Hz clock. Divide the
+        // whole step evenly, including its endpoint but not its start.
+        func advance(_ seconds: Double, minimum: Int, draw: (CGFloat) -> Void) {
+            let frames = max(minimum, Int((seconds * 60).rounded()))
+            let interval = seconds / Double(frames)
+            for frame in 1...frames {
+                elapsed += interval
+                draw(CGFloat(frame) / CGFloat(frames))
             }
         }
-        // The last step lands, and it stays for whatever time is left.
-        if time < duration {
-            time = duration
-            add(position, lift: 0, squash: 0, gaze: 0)
-        } else if let last = path.keyTimes.indices.last {
-            path.keyTimes[last] = 1
+
+        record(start)
+        for step in steps {
+            switch step {
+            case .jump(let x):
+                // Two offstage positions at one timestamp skip the crossing.
+                position = x
+                record(x, gaze: 0.05)
+            case let .stay(seconds, bounces):
+                let amplitude = track.hop(0.16)
+                advance(seconds, minimum: 1) { t in
+                    let wave = bounces > 0 ? abs(sin(t * .pi * CGFloat(bounces))) : 0
+                    record(position, lift: wave * amplitude)
+                }
+            case let .walk(x, seconds):
+                let distance = x - position
+                let amplitude = track.hop(0.06)
+                advance(seconds, minimum: 2) { t in
+                    record(position + distance * t, lift: abs(sin(t * .pi * 3)) * amplitude,
+                           gaze: x >= position ? 0.05 : -0.05)
+                }
+                position = x
+            case let .hop(x, seconds, height):
+                let distance = x - position
+                advance(seconds, minimum: 2) { t in
+                    let ground = t * t * (3 - 2 * t)
+                    var compression: CGFloat = 0
+                    if t < 0.2 { compression = -0.12 * (1 - t / 0.2) }
+                    if t > 0.88 { compression = 0.14 * (t - 0.88) / 0.12 }
+                    record(position + distance * ground, lift: height * 4 * t * (1 - t),
+                           gaze: x >= position ? 0.05 : -0.05, squash: compression)
+                }
+                position = x
+                landed = elapsed
+            }
         }
-        path.duration = duration
+        if elapsed < duration {
+            elapsed = duration
+            record(position)
+        }
+        path.keyTimes[path.keyTimes.count - 1] = 1
         return path
     }
 }
@@ -1357,15 +1327,15 @@ enum NotchMascotSupport {
     /// leave none and the activity hangs below the camera instead.
     static func track(overActivity strip: NotchGeometry, size: CGSize,
                       side: NotchMascotSide = .left) -> NotchMascotTrack? {
-        if strip.floats {
-            return track(stripWidth: size.width, stripHeight: strip.stripHeight, wing: 0, cameraWidth: 0,
-                         floats: true, bodyHeight: strip.stripBodyHeight)
+        let floating = strip.floats
+        let wing = floating ? 0 : strip.compactActivityWingWidth
+        if !floating {
+            let minimum = self.size(stripHeight: strip.stripHeight, floats: false) + wingRoom
+            guard !strip.compactActivityUsesFooter, wing >= minimum else { return nil }
         }
-        guard !strip.compactActivityUsesFooter else { return nil }
-        let wing = strip.compactActivityWingWidth
-        guard wing >= self.size(stripHeight: strip.stripHeight, floats: false) + wingRoom else { return nil }
-        return track(stripWidth: strip.compactActivitySize.width, stripHeight: strip.stripHeight, wing: wing,
-                     cameraWidth: strip.compactActivityCameraGap, floats: false, bodyHeight: strip.stripBodyHeight,
-                     side: side)
+        return track(stripWidth: floating ? size.width : strip.compactActivitySize.width,
+                     stripHeight: strip.stripHeight, wing: wing,
+                     cameraWidth: floating ? 0 : strip.compactActivityCameraGap,
+                     floats: floating, bodyHeight: strip.stripBodyHeight, side: side)
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Grouped Carbon registration and shortcut ownership.
 
 import Carbon.HIToolbox
 import Foundation
@@ -12,13 +13,15 @@ final class QuickToolHotkey {
     private static var sharedHandler: EventHandlerRef?
 
     private let hotKeyID: UInt32
-    private var hotKeyRef: EventHotKeyRef?
-    private var registeredShortcut: GlobalShortcut?
-    /// The key the registered combination is stored under, so the take-over
-    /// hears about this hotkey coming and going.
-    private var claimedKey: String?
+    private struct Registration {
+        let reference: EventHotKeyRef
+        let shortcut: GlobalShortcut
+        let key: String
+    }
+
+    private var registration: Registration?
     var onPress: (() -> Void)?
-    var isRegistered: Bool { hotKeyRef != nil }
+    var isRegistered: Bool { registration != nil }
 
     init(id: UInt32) {
         hotKeyID = id
@@ -32,38 +35,27 @@ final class QuickToolHotkey {
             unregister()
             return true
         }
-        if hotKeyRef != nil, registeredShortcut == shortcut {
-            return true
-        }
+        if registration?.shortcut == shortcut { return true }
         unregister()
         Self.installSharedHandlerIfNeeded()
         Self.instances[hotKeyID] = self
-        let id = EventHotKeyID(signature: 0x5655_5154, id: hotKeyID) // 'VUQT'
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(shortcut.carbonKeyCode,
-                                         shortcut.carbonModifiers,
-                                         id, GetEventDispatcherTarget(), 0, &ref)
-        guard status == noErr, let ref else {
-            registeredShortcut = nil
-            return false
-        }
-        hotKeyRef = ref
-        registeredShortcut = shortcut
-        claimedKey = storageKey
+        let event = EventHotKeyID(signature: 0x5655_5154, id: hotKeyID)
+        var handle: EventHotKeyRef?
+        guard RegisterEventHotKey(shortcut.carbonKeyCode, shortcut.carbonModifiers, event,
+                                  GetEventDispatcherTarget(), 0, &handle) == noErr,
+              let handle else { return false }
+
+        registration = Registration(reference: handle, shortcut: shortcut, key: storageKey)
         SystemShortcutTakeover.claim(storageKey, shortcut: shortcut)
         return true
     }
 
     func unregister() {
-        if let hotKeyRef {
-            UnregisterEventHotKey(hotKeyRef)
+        if let current = registration {
+            UnregisterEventHotKey(current.reference)
+            SystemShortcutTakeover.release(current.key)
+            registration = nil
         }
-        if let claimedKey {
-            SystemShortcutTakeover.release(claimedKey)
-        }
-        claimedKey = nil
-        hotKeyRef = nil
-        registeredShortcut = nil
         Self.instances.removeValue(forKey: hotKeyID)
     }
 
@@ -76,20 +68,23 @@ final class QuickToolHotkey {
 
     private static func installSharedHandlerIfNeeded() {
         guard sharedHandler == nil else { return }
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                 eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetEventDispatcherTarget(), { _, event, _ -> OSStatus in
-            var id = EventHotKeyID()
-            if let event {
-                GetEventParameter(event, EventParamName(kEventParamDirectObject),
-                                  EventParamType(typeEventHotKeyID), nil,
-                                  MemoryLayout<EventHotKeyID>.size, nil, &id)
+        var press = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                  eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetEventDispatcherTarget(), { _, event, _ in
+            guard let event, let owner = QuickToolHotkey.owner(of: event) else {
+                return OSStatus(eventNotHandledErr)
             }
-            guard id.signature == 0x5655_5154,
-                  let instance = QuickToolHotkey.instances[id.id]
-            else { return OSStatus(eventNotHandledErr) }
-            DispatchQueue.main.async { instance.onPress?() }
+            DispatchQueue.main.async { owner.onPress?() }
             return noErr
-        }, 1, &spec, nil, &sharedHandler)
+        }, 1, &press, nil, &sharedHandler)
+    }
+
+    private static func owner(of event: EventRef) -> QuickToolHotkey? {
+        var key = EventHotKeyID()
+        let status = GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                       EventParamType(typeEventHotKeyID), nil,
+                                       MemoryLayout<EventHotKeyID>.size, nil, &key)
+        guard status == noErr, key.signature == 0x5655_5154 else { return nil }
+        return instances[key.id]
     }
 }

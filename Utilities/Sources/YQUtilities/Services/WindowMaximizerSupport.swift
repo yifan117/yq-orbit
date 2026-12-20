@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import CoreGraphics
 import Foundation
@@ -8,8 +9,13 @@ enum WindowMaximizerSupport {
     /// An app on the exception list keeps the green button's own behavior, so
     /// a game, an emulator or a player can still enter macOS full screen.
     static func excludes(bundleIdentifier: String?, excludedBundleIdentifiers: [String]) -> Bool {
-        guard let bundleIdentifier else { return false }
-        return Defaults.sanitizedBundleIdentifierList(excludedBundleIdentifiers).contains(bundleIdentifier)
+        guard let id = bundleIdentifier, !id.isEmpty else { return false }
+        // Membership needs neither a deduplicated list nor a scan past the
+        // first match. Follow Defaults for saved IDs and preserve path spaces.
+        return excludedBundleIdentifiers.contains { saved in
+            if MouseAppExceptionSupport.isExecutablePathIdentity(saved) { return saved == id }
+            return saved.trimmingCharacters(in: .whitespacesAndNewlines) == id
+        }
     }
 
     /// Some apps keep a window edge out from under a Dock at the side of the

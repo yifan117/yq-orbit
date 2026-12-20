@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import SwiftUI
 import AppKit
@@ -138,29 +139,10 @@ private struct DockPreviewPanelContent: View {
                                 }
                             )
                             .id(window.id)
-                            .gesture(
-                                DragGesture(minimumDistance: DockPreviewSupport.dragLiftDistance,
-                                            coordinateSpace: .global)
-                                    .onChanged { _ in
-                                        if draggingWindowID == nil {
-                                            draggingWindowID = window.windowID
-                                            onBeginDrag(window)
-                                        }
-                                        guard draggingWindowID == window.windowID else { return }
-                                        onUpdateDrag()
-                                    }
-                                    .onEnded { _ in
-                                        guard draggingWindowID == window.windowID else { return }
-                                        draggingWindowID = nil
-                                        onEndDrag(window)
-                                    }
-                            )
-                            .onHover { hovering in
-                                if hovering {
-                                    onPreview(window)
-                                } else {
-                                    onEndPreview(window)
-                                }
+                            .gesture(liftGesture(for: window))
+                            .onHover { inside in
+                                let preview = inside ? onPreview : onEndPreview
+                                preview(window)
                             }
                         }
                     }
@@ -186,6 +168,28 @@ private struct DockPreviewPanelContent: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(minimalPreviews ? Color.clear : Color.white.opacity(0.12), lineWidth: 1)
         )
+    }
+
+    private func liftGesture(for window: SwitcherItem) -> some Gesture {
+        let id = window.windowID
+        return DragGesture(minimumDistance: DockPreviewSupport.dragLiftDistance, coordinateSpace: .global)
+            .onChanged { _ in
+                switch draggingWindowID {
+                case nil:
+                    draggingWindowID = id
+                    onBeginDrag(window)
+                case let active? where active != id:
+                    return
+                default:
+                    break
+                }
+                if draggingWindowID == id { onUpdateDrag() }
+            }
+            .onEnded { _ in
+                guard draggingWindowID == id else { return }
+                draggingWindowID = nil
+                onEndDrag(window)
+            }
     }
 
     private var stacksVertically: Bool {

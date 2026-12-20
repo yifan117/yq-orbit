@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 
 import AppKit
 
@@ -228,14 +229,18 @@ enum CommandBarCatalog {
     /// states, and keep one localized row with its original identity and rank.
     static func includingEnglishNames(_ entries: [CommandBarEntry],
                                       english: [CommandBarEntry]) -> [CommandBarEntry] {
-        let englishByID = Dictionary(english.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return entries.map { entry in
-            guard let name = englishByID[entry.id] else { return entry }
-            var entry = entry
-            entry.englishTitle = name.title
-            entry.keywords = [entry.keywords, name.title, name.keywords].joined(separator: " ")
-            return entry
+        // Store only the English search fields. Rows may own expensive action closures.
+        var labels: [String: (title: String, keywords: String)] = [:]
+        for row in english where labels[row.id] == nil {
+            labels[row.id] = (row.title, row.keywords)
         }
+        var result = entries
+        for index in result.indices {
+            guard let label = labels[result[index].id] else { continue }
+            result[index].englishTitle = label.title
+            result[index].keywords += " " + label.title + " " + label.keywords
+        }
+        return result
     }
 
     /// The human name of the area a feature lives in, the same words the hub
@@ -262,65 +267,45 @@ enum CommandBarCatalog {
                               language: AppLanguage,
                               bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
         let hub = FeatureStrings.hub(language)
-        func entry(for feature: AppFeature,
-                   key: String,
-                   name: String,
-                   id: String) -> CommandBarEntry {
-            let isOn = UserDefaults.standard.bool(forKey: key)
-            let needsAccessibility = feature.permissions.contains(.accessibility)
-                && !Permissions.shared.accessibility
-            return CommandBarEntry(
-                id: id,
-                title: String(format: isOn ? bar.turnOffFormat : bar.turnOnFormat, name),
-                subtitle: groupTitle(feature.group, hub: hub),
-                keywords: name,
-                icon: .symbol(feature.symbolName),
-                isActive: isOn,
-                trouble: needsAccessibility ? .needsPermission : nil,
-                run: { _ in
-                    UserDefaults.standard.set(!isOn, forKey: key)
+        var rows: [CommandBarEntry] = []
+        func add(_ feature: AppFeature, key: String, name: String, id: String) {
+            let enabled = UserDefaults.standard.bool(forKey: key)
+            let format = enabled ? bar.turnOffFormat : bar.turnOnFormat
+            let missing = feature.permissions.contains(.accessibility) && !Permissions.shared.accessibility
+            let row = CommandBarEntry(id: id, title: String(format: format, name),
+                subtitle: groupTitle(feature.group, hub: hub), keywords: name, icon: .symbol(feature.symbolName),
+                isActive: enabled, trouble: missing ? .needsPermission : nil) { _ in
+                    UserDefaults.standard.set(!enabled, forKey: key)
                     FeatureRuntime.shared.sync([feature])
                     QuickToolHUD.show(icon: feature.symbolName, message: name)
-                })
+                }
+            rows.append(row)
         }
 
-        return AppFeature.allCases.flatMap { feature -> [CommandBarEntry] in
-            guard feature.isAvailable else { return [] }
+        for feature in AppFeature.allCases where feature.isAvailable {
             if feature == .scrollInverter {
-                return [
-                    entry(for: feature,
-                          key: DefaultsKey.scrollInverterEnabled,
-                          name: s.invertVerticalScroll,
-                          id: "toggle.scrollInverter.vertical"),
-                    entry(for: feature,
-                          key: DefaultsKey.scrollInverterHorizontalEnabled,
-                          name: s.invertHorizontalScroll,
-                          id: "toggle.scrollInverter.horizontal"),
-                ]
+                add(feature, key: DefaultsKey.scrollInverterEnabled, name: s.invertVerticalScroll,
+                    id: "toggle.scrollInverter.vertical")
+                add(feature, key: DefaultsKey.scrollInverterHorizontalEnabled, name: s.invertHorizontalScroll,
+                    id: "toggle.scrollInverter.horizontal")
+                continue
             }
             if feature == .mouseButtonShortcuts {
                 let buttons = FeatureStrings.mouseButtons(language)
-                return [
-                    entry(for: feature,
-                          key: DefaultsKey.mouseButtonShortcutsEnabled,
-                          name: feature.hubTitle(s, hub: hub, language: language),
-                          id: "toggle.mouseButtonShortcuts"),
-                    entry(for: feature,
-                          key: DefaultsKey.mouseSpacesGestureEnabled,
-                          name: buttons.spacesEnableLabel,
-                          id: "toggle.mouseButtonShortcuts.spacesGesture"),
-                ]
+                add(feature, key: DefaultsKey.mouseButtonShortcutsEnabled,
+                    name: feature.hubTitle(s, hub: hub, language: language), id: "toggle.mouseButtonShortcuts")
+                add(feature, key: DefaultsKey.mouseSpacesGestureEnabled, name: buttons.spacesEnableLabel,
+                    id: "toggle.mouseButtonShortcuts.spacesGesture")
+                continue
             }
-            // Two keys means two different switches; which one a single row
-            // would flip is a guess, and a guess here changes the person's Mac.
-            guard feature.enabledKeys.count == 1,
-                  let key = feature.enabledKeys.first else { return [] }
-            let name = feature.hubTitle(s, hub: hub, language: language)
-            return [entry(for: feature,
-                          key: key,
-                          name: name,
-                          id: "toggle.\(feature.rawValue)")]
+            // Only a single preference can be inferred for a generic switch.
+            let keys = feature.enabledKeys
+            if keys.count == 1, let key = keys.first {
+                add(feature, key: key, name: feature.hubTitle(s, hub: hub, language: language),
+                    id: "toggle.\(feature.rawValue)")
+            }
         }
+        return rows
     }
 
     // MARK: - App actions
@@ -352,39 +337,34 @@ enum CommandBarCatalog {
             Permissions.shared.accessibility ? nil : .needsPermission
         }
 
-        // Screen tools first: the beat lets the bar leave before capture.
+        // Delay screen capture until the panel has closed and flag missing permissions.
+        func capture(_ id: String, title: String, subtitle: String, icon: String,
+                     role: GlobalShortcutRole, keywords: String = "", needsAX: Bool = false,
+                     perform: @escaping () -> Void) {
+            let allowed = Permissions.shared.screenRecording && (!needsAX || Permissions.shared.accessibility)
+            entries.append(CommandBarEntry(id: id, title: title, subtitle: subtitle,
+                keywords: keywords, icon: .symbol(icon), shortcut: roleShortcut(role),
+                trouble: allowed ? nil : .needsPermission, run: { _ in afterBeat { perform() } }))
+        }
         if AppFeature.screenshot.isAvailable {
-            let screenshot = FeatureStrings.screenshot(language)
-            let autoScroll = UserDefaults.standard.bool(forKey: DefaultsKey.screenshotScrollingAutoScroll)
-            entries.append(CommandBarEntry(
-                id: "action.screenshot",
-                title: screenshot.pageTitle,
-                subtitle: area(.screenshot, under: screenshot.pageTitle),
-                icon: .symbol("camera.viewfinder"),
-                shortcut: roleShortcut(.screenshot),
-                trouble: Permissions.shared.screenRecording ? nil : .needsPermission,
-                run: { _ in afterBeat { ScreenshotService.shared.capture() } }))
-            entries.append(CommandBarEntry(
-                id: "action.scrollingScreenshot",
-                title: screenshot.scrollingCaptureTitle,
-                subtitle: area(.screenshot, under: screenshot.pageTitle),
-                icon: .symbol("rectangle.stack"),
-                shortcut: roleShortcut(.screenshotScrolling),
-                trouble: Permissions.shared.screenRecording && (!autoScroll || Permissions.shared.accessibility)
-                    ? nil : .needsPermission,
-                run: { _ in afterBeat { ScreenshotService.shared.captureScrolling() } }))
+            let labels = FeatureStrings.screenshot(language)
+            let automatic = UserDefaults.standard.bool(forKey: DefaultsKey.screenshotScrollingAutoScroll)
+            let group = area(.screenshot, under: labels.pageTitle)
+            capture("action.screenshot", title: labels.pageTitle, subtitle: group,
+                    icon: "camera.viewfinder", role: .screenshot) { ScreenshotService.shared.capture() }
+            capture("action.scrollingScreenshot", title: labels.scrollingCaptureTitle, subtitle: group,
+                    icon: "rectangle.stack", role: .screenshotScrolling, needsAX: automatic) {
+                ScreenshotService.shared.captureScrolling()
+            }
         }
         if AppFeature.screenRecorder.isAvailable {
-            let recorder = FeatureStrings.recorder(language)
-            let running = ScreenRecorderService.shared.isRecording
-            entries.append(CommandBarEntry(
-                id: "action.screenRecorder",
-                title: running ? recorder.stopButton : recorder.pageTitle,
-                subtitle: area(.screenRecorder, under: recorder.pageTitle),
-                icon: .symbol(running ? "stop.circle" : "record.circle"),
-                shortcut: roleShortcut(.screenRecorder),
-                trouble: Permissions.shared.screenRecording ? nil : .needsPermission,
-                run: { _ in afterBeat { ScreenRecorderService.shared.toggle() } }))
+            let labels = FeatureStrings.recorder(language)
+            let active = ScreenRecorderService.shared.isRecording
+            capture("action.screenRecorder", title: active ? labels.stopButton : labels.pageTitle,
+                    subtitle: area(.screenRecorder, under: labels.pageTitle),
+                    icon: active ? "stop.circle" : "record.circle", role: .screenRecorder) {
+                ScreenRecorderService.shared.toggle()
+            }
         }
         if AppFeature.screenshot.isAvailable || AppFeature.screenRecorder.isAvailable {
             let recent = FeatureStrings.recentCaptures(language)
@@ -400,23 +380,12 @@ enum CommandBarCatalog {
                 } }))
         }
         if AppFeature.screenOCR.isAvailable {
-            entries.append(CommandBarEntry(
-                id: "action.screenOCR",
-                title: s.ocrName,
-                subtitle: area(.screenOCR, under: s.ocrName),
-                keywords: "OCR recognize text copy text text recognition",
-                icon: .symbol("text.viewfinder"),
-                shortcut: roleShortcut(.screenOCR),
-                trouble: Permissions.shared.screenRecording ? nil : .needsPermission,
-                run: { _ in afterBeat { ScreenTextService.shared.capture() } }))
-            entries.append(CommandBarEntry(
-                id: "action.screenQR",
-                title: s.qrScanName,
-                subtitle: area(.screenOCR, under: s.qrScanName),
-                icon: .symbol("qrcode"),
-                shortcut: roleShortcut(.screenQR),
-                trouble: Permissions.shared.screenRecording ? nil : .needsPermission,
-                run: { _ in afterBeat { ScreenTextService.shared.captureQR() } }))
+            capture("action.screenOCR", title: s.ocrName, subtitle: area(.screenOCR, under: s.ocrName),
+                    icon: "text.viewfinder", role: .screenOCR, keywords: "OCR recognize text copy text text recognition") {
+                ScreenTextService.shared.capture()
+            }
+            capture("action.screenQR", title: s.qrScanName, subtitle: area(.screenOCR, under: s.qrScanName),
+                    icon: "qrcode", role: .screenQR) { ScreenTextService.shared.captureQR() }
         }
         if AppFeature.colorPicker.isAvailable {
             entries.append(CommandBarEntry(
@@ -620,75 +589,50 @@ enum CommandBarCatalog {
                 }))
         }
 
-        if AppFeature.soundOutputSwitcher.isAvailable, AppFeature.mixer.isAvailable {
-            let devices = AppVolumeMixer.shared.outputDevices.filter(\.canBeDefaultOutput)
-            for device in devices {
-                entries.append(CommandBarEntry(
-                    id: "action.soundOutput.\(device.uid)",
-                    title: device.name,
-                    subtitle: device.isDefault ? bar.soundOutputCurrent : bar.soundOutputSubtitle,
-                    keywords: bar.soundOutputSubtitle,
-                    icon: .symbol(device.isHeadphones ? "headphones" : "hifispeaker"),
-                    isActive: device.isDefault,
-                    run: { _ in AppVolumeMixer.shared.setUniversalOutputDeviceUID(device.uid) }))
+        if AppFeature.soundOutputSwitcher.isAvailable && AppFeature.mixer.isAvailable {
+            for device in AppVolumeMixer.shared.outputDevices where device.canBeDefaultOutput {
+                let uid = device.uid
+                let detail = device.isDefault ? bar.soundOutputCurrent : bar.soundOutputSubtitle
+                entries.append(CommandBarEntry(id: "action.soundOutput.\(uid)", title: device.name,
+                    subtitle: detail, keywords: bar.soundOutputSubtitle,
+                    icon: .symbol(device.isHeadphones ? "headphones" : "hifispeaker"), isActive: device.isDefault,
+                    run: { _ in AppVolumeMixer.shared.setUniversalOutputDeviceUID(uid) }))
             }
         }
 
         if AppFeature.quickToggles.isAvailable {
-            let toggles = QuickTogglesService.shared
-            let togglesText = FeatureStrings.quickToggles(language)
-            let togglesArea = area(.quickToggles)
-            let isDark = toggles.systemAppearanceIsDark ?? false
-            entries.append(CommandBarEntry(
-                id: "action.darkMode",
-                title: isDark ? togglesText.darkModeToLight : togglesText.darkModeToDark,
-                subtitle: togglesArea,
-                icon: .symbol(isDark ? "sun.max.fill" : "moon.fill"),
-                run: { _ in QuickTogglesService.shared.toggleDarkMode() }))
-            entries.append(CommandBarEntry(
-                id: "action.lockScreen",
-                title: togglesText.lockScreenTitle,
-                subtitle: togglesArea,
-                icon: .symbol("lock.fill"),
-                run: { _ in afterBeat { QuickTogglesService.shared.lockScreen() } }))
-            entries.append(CommandBarEntry(
-                id: "action.displayOff",
-                title: togglesText.displayOffTitle,
-                subtitle: togglesArea,
-                icon: .symbol("display"),
-                run: { _ in afterBeat { QuickTogglesService.shared.turnDisplayOff() } }))
-            entries.append(CommandBarEntry(
-                id: "action.screenSaver",
-                title: togglesText.screenSaverTitle,
-                subtitle: togglesArea,
-                icon: .symbol("sparkles.tv"),
-                run: { _ in afterBeat { QuickTogglesService.shared.startScreenSaver() } }))
-            entries.append(CommandBarEntry(
-                id: "action.ejectDisks",
-                title: togglesText.ejectTitle,
-                subtitle: togglesArea,
-                icon: .symbol("eject.fill"),
-                run: { _ in QuickTogglesService.shared.ejectAllDisks() }))
-            entries.append(CommandBarEntry(
-                id: "action.hiddenFiles",
-                title: toggles.hiddenFilesShown ? togglesText.hiddenFilesHide : togglesText.hiddenFilesShow,
-                subtitle: togglesArea,
-                icon: .symbol(toggles.hiddenFilesShown ? "eye.slash" : "eye"),
-                run: { _ in QuickTogglesService.shared.toggleHiddenFiles() }))
-            entries.append(CommandBarEntry(
-                id: "action.desktopIcons",
-                title: toggles.desktopIconsShown ? togglesText.desktopIconsHide : togglesText.desktopIconsShow,
-                subtitle: togglesArea,
-                icon: .symbol("desktopcomputer"),
-                run: { _ in QuickTogglesService.shared.toggleDesktopIcons() }))
-            entries.append(CommandBarEntry(
-                id: "action.emptyTrash",
-                title: togglesText.emptyTrashTitle,
-                subtitle: togglesArea,
-                icon: .symbol("trash"),
-                trouble: automationDenied ? .needsPermission : nil,
-                confirmationPrompt: togglesText.emptyTrashConfirmTitle,
-                run: { _ in QuickTogglesService.shared.emptyTrashConfirmed() }))
+            let service = QuickTogglesService.shared
+            let text = FeatureStrings.quickToggles(language)
+            let section = area(.quickToggles)
+            func toggle(_ id: String, _ title: String, _ icon: String, delayed: Bool = false,
+                        confirm: String? = nil, permission: Bool = false, perform: @escaping () -> Void) {
+                let row = CommandBarEntry(id: id, title: title, subtitle: section, icon: .symbol(icon),
+                                           trouble: permission ? .needsPermission : nil,
+                                           confirmationPrompt: confirm) { _ in
+                    if delayed { afterBeat { perform() } } else { perform() }
+                }
+                entries.append(row)
+            }
+            let dark = service.systemAppearanceIsDark ?? false
+            toggle("action.darkMode", dark ? text.darkModeToLight : text.darkModeToDark,
+                   dark ? "sun.max.fill" : "moon.fill") { QuickTogglesService.shared.toggleDarkMode() }
+            toggle("action.lockScreen", text.lockScreenTitle, "lock.fill", delayed: true) {
+                QuickTogglesService.shared.lockScreen()
+            }
+            toggle("action.displayOff", text.displayOffTitle, "display", delayed: true) {
+                QuickTogglesService.shared.turnDisplayOff()
+            }
+            toggle("action.screenSaver", text.screenSaverTitle, "sparkles.tv", delayed: true) {
+                QuickTogglesService.shared.startScreenSaver()
+            }
+            toggle("action.ejectDisks", text.ejectTitle, "eject.fill") { QuickTogglesService.shared.ejectAllDisks() }
+            let showing = service.hiddenFilesShown
+            toggle("action.hiddenFiles", showing ? text.hiddenFilesHide : text.hiddenFilesShow,
+                   showing ? "eye.slash" : "eye") { QuickTogglesService.shared.toggleHiddenFiles() }
+            toggle("action.desktopIcons", service.desktopIconsShown ? text.desktopIconsHide : text.desktopIconsShow,
+                   "desktopcomputer") { QuickTogglesService.shared.toggleDesktopIcons() }
+            toggle("action.emptyTrash", text.emptyTrashTitle, "trash", confirm: text.emptyTrashConfirmTitle,
+                   permission: automationDenied) { QuickTogglesService.shared.emptyTrashConfirmed() }
         }
 
         if AppFeature.quitApps.isAvailable {
@@ -724,27 +668,16 @@ enum CommandBarCatalog {
             let layoutText = FeatureStrings.windowLayout(language)
             let layoutArea = area(.windowLayout)
             let axTrouble = accessibilityTrouble()
-            for action in WindowLayoutAction.allCases {
-                // The two ways of taking the whole screen answer to each
-                // other's names: someone typing "full screen" means either.
-                var keywords = layoutText.title
-                if action == .maximize { keywords += " " + layoutText.fullScreen }
-                if action == .fullScreen { keywords += " " + layoutText.maximize }
-                entries.append(CommandBarEntry(
-                    id: "action.layout.\(action.rawValue)",
-                    title: action.title(layoutText),
-                    subtitle: layoutArea,
-                    keywords: keywords,
-                    icon: .symbol(action.symbolName),
-                    shortcut: action.savedShortcut,
-                    trouble: axTrouble,
-                    run: { _ in
+            let alternate: [WindowLayoutAction: String] = [.maximize: layoutText.fullScreen, .fullScreen: layoutText.maximize]
+            entries += WindowLayoutAction.allCases.map { action in
+                let extra = alternate[action].map { " " + $0 } ?? ""
+                return CommandBarEntry(id: "action.layout.\(action.rawValue)", title: action.title(layoutText),
+                    subtitle: layoutArea, keywords: layoutText.title + extra, icon: .symbol(action.symbolName),
+                    shortcut: action.savedShortcut, trouble: axTrouble) { _ in
                         afterBeat {
-                            if case .failure = WindowLayoutService.shared.apply(action) {
-                                NSSound.beep()
-                            }
+                            if case .failure = WindowLayoutService.shared.apply(action) { NSSound.beep() }
                         }
-                    }))
+                    }
             }
         }
 
@@ -854,22 +787,19 @@ enum CommandBarCatalog {
             run: { _ in FeatureRuntime.shared.relaunchApp() }))
         // What people try on day one: put the Mac to sleep, restart it, turn
         // Wi-Fi off. Everything but sleep confirms on the row first.
-        for action in CommandBarExtras.PowerAction.allCases {
-            let title: String
-            let confirmation: String?
+        func powerLabels(_ action: CommandBarExtras.PowerAction) -> (title: String, prompt: String?) {
             switch action {
-            case .sleep: title = bar.powerSleep; confirmation = nil
-            case .restart: title = bar.powerRestart; confirmation = bar.powerRestartConfirm
-            case .shutDown: title = bar.powerShutDown; confirmation = bar.powerShutDownConfirm
-            case .logOut: title = bar.powerLogOut; confirmation = bar.powerLogOutConfirm
+            case .sleep: return (bar.powerSleep, nil)
+            case .restart: return (bar.powerRestart, bar.powerRestartConfirm)
+            case .shutDown: return (bar.powerShutDown, bar.powerShutDownConfirm)
+            case .logOut: return (bar.powerLogOut, bar.powerLogOutConfirm)
             }
-            entries.append(CommandBarEntry(
-                id: "action.power.\(action.rawValue)",
-                title: title,
-                subtitle: s.tabGeneral,
-                icon: .symbol(action.symbolName),
-                confirmationPrompt: confirmation,
-                run: { _ in CommandBarExtras.run(action) }))
+        }
+        entries += CommandBarExtras.PowerAction.allCases.map { action in
+            let labels = powerLabels(action)
+            return CommandBarEntry(id: "action.power.\(action.rawValue)", title: labels.title,
+                subtitle: s.tabGeneral, icon: .symbol(action.symbolName), confirmationPrompt: labels.prompt,
+                run: { _ in CommandBarExtras.run(action) })
         }
 
         if let wifiOn = CommandBarExtras.cachedWiFiPower {
@@ -914,36 +844,44 @@ enum CommandBarCatalog {
     private static func settingsEntries(_ items: [SettingsSearchItem], language: AppLanguage,
                                         settingsTitle: String, actions: inout [CommandBarEntry],
                                         isAvailable: @escaping (AppFeature) -> Bool = { $0.isAvailable }) -> [CommandBarEntry] {
-        var rows = items.filter { item in
-            guard FeatureVisibilitySupport.isPageVisible(item.destination.page, isAvailable: isAvailable)
-            else { return false }
-            if case .page = item.id { return true }
-            return item.feature.map(isAvailable) ?? true
-        }
+        var primary: [SettingsSearchItem] = []
+        var locations: [SettingsSearchItem] = []
         var labels: [SettingsSearchItem.ID: [String]] = [:]
-        for item in rows {
-            for group in item.terms where group.isVisible(isAvailable) && !group.titles.isEmpty {
+        for item in items {
+            guard FeatureVisibilitySupport.isPageVisible(item.destination.page, isAvailable: isAvailable) else { continue }
+            switch item.id {
+            case .page: break
+            default: if let feature = item.feature, !isAvailable(feature) { continue }
+            }
+            primary.append(item)
+            for group in item.terms where group.isVisible(isAvailable) {
+                let titles = group.titles
+                guard !titles.isEmpty else { continue }
                 let target = group.item(on: item)
-                if case .notch(let location) = target.id, labels[target.id] == nil {
-                    rows.append(SettingsSearchItem(id: target.id, destination: target.destination,
-                                                   title: location.title(language), icon: target.icon))
+                if labels[target.id] == nil, case .notch(let location) = target.id {
+                    locations.append(SettingsSearchItem(id: target.id, destination: target.destination,
+                                                        title: location.title(language), icon: target.icon))
                 }
-                labels[target.id, default: []].append(contentsOf: group.titles)
+                labels[target.id, default: []] += titles
             }
         }
+        let rows = primary + locations
 
         // These actions only navigate. Checking for app updates also starts a scan,
         // so its preferences get their own navigation row.
         let navigationActions: [SettingsPage: String] = [
             .general: "action.openSettings", .cleaner: "action.cleaner", .uninstaller: "action.uninstaller",
         ]
+        var navigation: [SettingsPage: Int] = [:]
+        for (page, actionID) in navigationActions {
+            navigation[page] = actions.firstIndex { $0.id == actionID }
+        }
         return rows.compactMap { item in
             let keywords = SettingsSearchSupport.commandKeywords([item.title] + (labels[item.id] ?? []))
             let id: String
             switch item.id {
             case .page(let page):
-                if let actionID = navigationActions[page],
-                   let index = actions.firstIndex(where: { $0.id == actionID }) {
+                if let index = navigation[page] {
                     actions[index].keywords += " " + keywords
                     return nil
                 }
@@ -1121,36 +1059,37 @@ enum CommandBarCatalog {
     /// unsaved work still gets to ask; the bar confirms first all the same.
     static func quitEntries(_ apps: [NSRunningApplication],
                             bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
-        // Two copies of one app run under one bundle id, and two rows sharing
-        // an id is undefined behaviour in a SwiftUI list. The first one wins.
-        var seen = Set<String>()
-        return apps.compactMap { app in
+        var identities = Set<String>()
+        var rows = [CommandBarEntry]()
+        for app in apps {
             guard let name = app.localizedName, !name.isEmpty,
-                  app.bundleIdentifier != Bundle.main.bundleIdentifier else { return nil }
+                  app.bundleIdentifier != Bundle.main.bundleIdentifier else { continue }
             let pid = app.processIdentifier
-            guard seen.insert(app.bundleIdentifier ?? String(pid)).inserted else { return nil }
-            return CommandBarEntry(
-                id: "quit.\(app.bundleIdentifier ?? String(pid))",
+            let identity = app.bundleIdentifier ?? String(pid)
+            guard identities.insert(identity).inserted else { continue }
+
+            rows.append(CommandBarEntry(
+                id: "quit.\(identity)",
                 title: String(format: bar.quitFormat, name),
                 subtitle: bar.kindApp,
                 keywords: String(format: FeatureStrings.commandBar(.enUS).quitFormat, name),
                 icon: app.bundleURL.map { .appIcon(path: $0.path) } ?? .symbol("xmark.circle"),
                 confirmationPrompt: String(format: bar.quitConfirmFormat, name),
                 countsUsage: app.bundleIdentifier != nil,
-                run: { _ in
-                    guard let running = NSRunningApplication(processIdentifier: pid),
-                          !running.isTerminated else {
-                        NSSound.beep()
-                        return
-                    }
-                    // An app with unsaved work answers a quit with a dialog.
-                    // Bringing it forward first means that dialog is seen
-                    // instead of waiting invisibly behind everything.
-                    running.activate()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                        running.terminate()
-                    }
-                })
+                run: { _ in requestQuit(pid) }))
+        }
+        return rows
+    }
+
+    private static func requestQuit(_ pid: pid_t) {
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+            NSSound.beep()
+            return
+        }
+        // Let the app surface any unsaved-work dialog in front of the bar.
+        app.activate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            app.terminate()
         }
     }
 
@@ -1185,20 +1124,23 @@ enum CommandBarCatalog {
                                  uninstallable: Set<String>,
                                  bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
         guard AppFeature.uninstaller.isAvailable,
-              UserDefaults.standard.bool(forKey: DefaultsKey.uninstallerCommandBarEnabled)
-        else { return [] }
+              UserDefaults.standard.bool(forKey: DefaultsKey.uninstallerCommandBarEnabled),
+              !uninstallable.isEmpty else { return [] }
+
         let ownBundleID = Bundle.main.bundleIdentifier
-        return apps.filter {
-            !$0.isSystem && $0.bundleID != ownBundleID && uninstallable.contains($0.id)
-        }.map { app in
-            CommandBarEntry(
-                id: "uninstall.\(app.id)",
-                stableKey: app.bundleID.map { "uninstall.bundle.\($0)" } ?? "uninstall.\(app.id)",
+        return apps.compactMap { app in
+            guard !app.isSystem, app.bundleID != ownBundleID,
+                  uninstallable.contains(app.id) else { return nil }
+            let rowID = "uninstall.\(app.id)"
+            let path = app.url.path
+            return CommandBarEntry(
+                id: rowID,
+                stableKey: app.bundleID.map { "uninstall.bundle.\($0)" } ?? rowID,
                 title: app.name,
                 subtitle: bar.kindApp,
                 keywords: app.alternateNames.joined(separator: " "),
-                icon: .appIcon(path: app.url.path),
-                revealPath: app.url.path,
+                icon: .appIcon(path: path),
+                revealPath: path,
                 uninstallAppURL: app.url,
                 run: { _ in })
         }
@@ -1210,24 +1152,31 @@ enum CommandBarCatalog {
     static func uninstallSelectionEntries(urls: [URL], automationDenied: Bool) -> [CommandBarEntry] {
         guard AppFeature.uninstaller.isAvailable,
               UserDefaults.standard.bool(forKey: DefaultsKey.uninstallerCommandBarEnabled),
-              urls.count == 1, let url = urls.first,
-              url.pathExtension.lowercased() == "app",
-              InstalledApps.isInApplicationsFolder(url),
-              UninstallerSupport.selection(for: url) != nil
-        else { return [] }
-        let bar = FeatureStrings.commandBar(L10n.shared.language)
-        var name = FileManager.default.displayName(atPath: url.path)
-        if name.hasSuffix(".app") { name.removeLast(4) }
-        return [CommandBarEntry(
+              urls.count == 1, let app = urls.first else { return [] }
+
+        // Leave the uninstaller's full inspection until Finder's cheaper checks pass.
+        guard app.pathExtension.lowercased() == "app", InstalledApps.isInApplicationsFolder(app),
+              UninstallerSupport.selection(for: app) != nil else { return [] }
+
+        let path = app.path
+        let displayName = FileManager.default.displayName(atPath: path)
+        let suffix = ".app"
+        let name = displayName.hasSuffix(suffix) ? String(displayName.dropLast(suffix.count)) : displayName
+        func title(_ strings: CommandBarFeatureStrings) -> String {
+            String(format: strings.uninstallAppFormat, name)
+        }
+        let strings = L10n.shared
+        let row = CommandBarEntry(
             id: "selection.uninstall",
-            title: String(format: bar.uninstallAppFormat, name),
-            subtitle: L10n.shared.s.uninstallerName,
-            keywords: String(format: FeatureStrings.commandBar(.enUS).uninstallAppFormat, name),
-            icon: .appIcon(path: url.path),
+            title: title(FeatureStrings.commandBar(strings.language)),
+            subtitle: strings.s.uninstallerName,
+            keywords: title(FeatureStrings.commandBar(.enUS)),
+            icon: .appIcon(path: path),
             trouble: automationDenied ? .needsPermission : nil,
-            revealPath: url.path,
-            uninstallAppURL: url,
-            run: { _ in })]
+            revealPath: path,
+            uninstallAppURL: app,
+            run: { _ in })
+        return [row]
     }
 
     /// One row per open window, so a person with six windows of the same app
@@ -1273,12 +1222,20 @@ enum CommandBarCatalog {
     /// and no permission: nothing here polls or stays alive.
     static func systemAnswerEntries(_ s: Strings,
                                     bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
-        var entries: [CommandBarEntry] = []
+        func answer(_ id: String, title: String, detail: String, symbol: String,
+                    value: String, copy: String) -> CommandBarEntry {
+            CommandBarEntry(id: "answer." + id, title: title, subtitle: detail,
+                            icon: .symbol(symbol), answerValue: value, countsUsage: false,
+                            run: { _ in copyAnswer(copy) })
+        }
 
+        func percentage(_ part: UInt64, of total: UInt64) -> String {
+            let rounded = (Double(part) / Double(total) * 100).rounded()
+            return "\(Int(rounded))%"
+        }
+
+        var entries: [CommandBarEntry] = []
         if let battery = cachedBattery {
-            let value = "\(battery.percent)%"
-            // The row said "Plugged" beside a battery drawn without its bolt;
-            // text and icon now answer from the same reading.
             let state = BatteryPowerSupport.state(isCharging: battery.isCharging,
                                                   externalConnected: battery.isOnExternalPower,
                                                   hasBattery: true)
@@ -1288,50 +1245,31 @@ enum CommandBarCatalog {
             case .externalPower: detail = bar.answerBatteryPlugged
             case .onBattery, .unavailable: detail = bar.answerBatteryLabel
             }
-            entries.append(CommandBarEntry(
-                id: "answer.battery",
-                title: bar.answerBatteryLabel,
-                subtitle: detail,
-                icon: .symbol(state == .onBattery ? "battery.75" : "battery.100.bolt"),
-                answerValue: value,
-                countsUsage: false,
-                run: { _ in copyAnswer(value) }))
+            let value = "\(battery.percent)%"
+            entries.append(answer("battery", title: bar.answerBatteryLabel, detail: detail,
+                                  symbol: state == .onBattery ? "battery.75" : "battery.100.bolt",
+                                  value: value, copy: value))
         }
 
-        if AppFeature.monitorMemory.isAvailable,
-           let memory = cachedMemory, memory.total > 0 {
+        if AppFeature.monitorMemory.isAvailable, let memory = cachedMemory, memory.total > 0 {
             let metric = Defaults.sanitizedMonitorMemoryMetric(
                 UserDefaults.standard.string(forKey: DefaultsKey.monitorMemoryMetric) ?? "")
-            let selected = MetricFormat.selectedMemory(used: memory.used,
-                                                       app: memory.appUsed,
-                                                       metric: metric)
+            let selected = MetricFormat.selectedMemory(used: memory.used, app: memory.appUsed, metric: metric)
             let used = MetricFormat.bytes(min(selected, memory.total))
             let total = MetricFormat.bytes(memory.total)
-            let percent = Int((Double(selected) / Double(memory.total) * 100).rounded())
-            entries.append(CommandBarEntry(
-                id: "answer.memory",
-                title: metric == "app" ? s.memoryMetricApp : bar.answerMemoryLabel,
-                subtitle: String(format: bar.answerMemoryFormat, used, total),
-                icon: .symbol("memorychip"),
-                answerValue: "\(percent)%",
-                countsUsage: false,
-                run: { _ in copyAnswer("\(used) / \(total)") }))
+            entries.append(answer("memory", title: metric == "app" ? s.memoryMetricApp : bar.answerMemoryLabel,
+                                  detail: String(format: bar.answerMemoryFormat, used, total),
+                                  symbol: "memorychip", value: percentage(selected, of: memory.total),
+                                  copy: "\(used) / \(total)"))
         }
 
         if let storage = cachedBootVolumeSpace {
             let free = MetricFormat.diskBytes(storage.free)
             let total = MetricFormat.diskBytes(storage.total)
-            // The chip carries the headline, the caption the detail: repeating
-            // the same number twice on one row reads as a mistake.
-            let freePercent = Int((Double(storage.free) / Double(storage.total) * 100).rounded())
-            entries.append(CommandBarEntry(
-                id: "answer.storage",
-                title: bar.answerStorageLabel,
-                subtitle: String(format: bar.answerStorageFormat, free, total),
-                icon: .symbol("internaldrive"),
-                answerValue: "\(freePercent)%",
-                countsUsage: false,
-                run: { _ in copyAnswer(free) }))
+            entries.append(answer("storage", title: bar.answerStorageLabel,
+                                  detail: String(format: bar.answerStorageFormat, free, total),
+                                  symbol: "internaldrive", value: percentage(storage.free, of: storage.total),
+                                  copy: free))
         }
         return entries
     }
@@ -1383,16 +1321,17 @@ enum CommandBarCatalog {
                               compressed: UInt64, cached: UInt64, swapUsed: UInt64?)?
 
     static func readBootVolumeSpace() -> (free: UInt64, total: UInt64)? {
-        let url = URL(fileURLWithPath: "/")
-        guard let values = try? url.resourceValues(forKeys: [
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeAvailableCapacityKey,
-            .volumeTotalCapacityKey,
-        ]) else { return nil }
-        let free = values.volumeAvailableCapacityForImportantUsage.map { UInt64(max(0, $0)) }
-            ?? values.volumeAvailableCapacity.map { UInt64(max(0, $0)) }
-        guard let free, let total = values.volumeTotalCapacity, total > 0 else { return nil }
-        return (free, UInt64(total))
+        let keys: Set<URLResourceKey> = [
+            .volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey
+        ]
+        guard let volume = try? URL(fileURLWithPath: "/").resourceValues(forKeys: keys),
+              let capacity = volume.volumeTotalCapacity, capacity > 0 else { return nil }
+
+        // A reported zero (or a negative estimate) still outranks the fallback.
+        let available = volume.volumeAvailableCapacityForImportantUsage
+            ?? volume.volumeAvailableCapacity.map { Int64($0) }
+        guard let available else { return nil }
+        return (free: UInt64(clamping: available), total: UInt64(capacity))
     }
 
     /// The HUD travels with the write rather than racing it: it says the value
@@ -1456,28 +1395,27 @@ enum CommandBarCatalog {
     static func linkEntries(_ links: [CommandBarLink],
                             bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
         links.map { link in
-            CommandBarEntry(
+            let takesArgument = link.takesArgument
+            let hint: String
+            let perform: (CommandBarLink) -> Void
+            switch link.kind {
+            case .script:
+                hint = link.runsWithoutArgument ? bar.scriptBareSearchHint : bar.scriptSearchHint
+                perform = runScript
+            case .link, .place:
+                hint = takesArgument ? bar.linkSearchHint : bar.kindLink
+                perform = open
+            }
+            return CommandBarEntry(
                 id: "link.\(link.id.uuidString)",
                 title: link.name,
-                subtitle: link.kind == .script
-                    ? (link.runsWithoutArgument ? bar.scriptBareSearchHint : bar.scriptSearchHint)
-                    : (link.takesArgument ? bar.linkSearchHint : bar.kindLink),
+                subtitle: hint,
                 keywords: bar.kindLink,
                 icon: .symbol(link.kind.symbolName),
-                // A saved search, or a script, may still need to be told what
-                // to look for, and it cannot ask from behind a closed panel.
-                keepsBarOpen: link.takesArgument,
-                // Only a search or a script reads the words that follow its
-                // name; a plain site or folder opens the same either way.
-                takesArgument: link.takesArgument,
+                keepsBarOpen: takesArgument,
+                takesArgument: takesArgument,
                 revealPath: CommandBarLinks.revealPath(for: link),
-                run: { _ in
-                    if link.kind == .script {
-                        runScript(link)
-                    } else {
-                        open(link)
-                    }
-                })
+                run: { _ in perform(link) })
         }
     }
 
@@ -1559,36 +1497,36 @@ enum CommandBarCatalog {
         let service = CommandBarService.shared
         let typed = service.queryWhenRun.trimmingCharacters(in: .whitespaces)
         let argument = CommandBarLinks.trailingArgument(query: typed, name: link.name) ?? ""
-        // A script that needs something to work on asks for it rather than
-        // running on nothing; one marked as needing nothing just runs.
-        if argument.isEmpty, !link.runsWithoutArgument {
+        guard !argument.isEmpty || link.runsWithoutArgument else {
             service.prefill(link.name + " ")
             return
         }
-        if let cached = service.scriptRunner.cachedResult(linkID: link.id, argument: argument) {
-            copyAnswer(cached.text)
+
+        func deliver(_ answer: CommandBarScriptRunner.Result) {
+            copyAnswer(answer.text)
             service.hide()
-            return
         }
-        let savedLinks = CommandBarLinks.decode(
-            UserDefaults.standard.data(forKey: DefaultsKey.commandBarLinks))
+
+        let runner = service.scriptRunner
+        if let cached = runner.cachedResult(linkID: link.id, argument: argument) {
+            return deliver(cached)
+        }
+
+        // An inline answer owns its next Return. Only install a completion
+        // when this row won't be replaced by an answer.
+        let savedLinks = CommandBarLinks.decode(UserDefaults.standard.data(forKey: DefaultsKey.commandBarLinks))
         guard service.activeCategory != nil
                 || !CommandBarLinks.queryShowsAnswer(for: link, argument: argument,
                                                      query: typed, in: savedLinks) else {
-            service.scriptRunner.runNow(link: link, argument: argument)
+            runner.runNow(link: link, argument: argument)
             return
         }
-        let queryWhenActivated = service.query
-        let categoryWhenActivated = service.activeCategory
-        service.scriptRunner.runNow(link: link, argument: argument) { result in
-            // Opening a category or a row's actions, or being asked for a
-            // name or a value, can leave the field as it was, so the field
-            // alone cannot tell that the bar has moved on.
+        runner.runNow(link: link, argument: argument) {
+            [queryWhenActivated = service.query, categoryWhenActivated = service.activeCategory] result in
             guard case .search = service.mode,
                   service.activeCategory == categoryWhenActivated,
                   service.query == queryWhenActivated else { return }
-            copyAnswer(result.text)
-            service.hide()
+            deliver(result)
         }
     }
 
@@ -1628,97 +1566,64 @@ enum CommandBarCatalog {
                                  useInSearch: @escaping (String) -> Void) -> [CommandBarEntry] {
         guard !text.isEmpty else { return [] }
         let english = FeatureStrings.commandBar(.enUS)
-        let kind = bar.kindSelection
-        var entries: [CommandBarEntry] = []
+        var rows = [
+            CommandBarEntry(id: "selection.copy", title: bar.selectionCopy, subtitle: bar.kindSelection,
+                            keywords: english.selectionCopy, icon: .symbol("doc.on.doc"),
+                            run: { _ in copyAnswer(text) }),
+            CommandBarEntry(id: "selection.search", title: bar.selectionSearch, subtitle: bar.kindSelection,
+                            keywords: english.selectionSearch, icon: .symbol("magnifyingglass"),
+                            countsUsage: false, keepsBarOpen: true, run: { _ in useInSearch(text) })
+        ]
 
-        entries.append(CommandBarEntry(
-            id: "selection.copy",
-            title: bar.selectionCopy,
-            subtitle: kind,
-            keywords: english.selectionCopy,
-            icon: .symbol("doc.on.doc"),
-            run: { _ in copyAnswer(text) }))
-
-        entries.append(CommandBarEntry(
-            id: "selection.search",
-            title: bar.selectionSearch,
-            subtitle: kind,
-            keywords: english.selectionSearch,
-            icon: .symbol("magnifyingglass"),
-            // The bar stays open for this one: the whole point is to convert,
-            // add up or look the selection up without retyping it.
-            countsUsage: false,
-            keepsBarOpen: true,
-            run: { _ in useInSearch(text) }))
-
-        if AppFeature.urlCleaner.isAvailable,
-           let cleaned = URLCleanerService.shared.clean(text), cleaned.url != text {
-            entries.append(CommandBarEntry(
-                id: "selection.cleanLink",
-                title: bar.actionCleanURL,
-                subtitle: kind,
-                keywords: [L10n.shared.s.urlCleanerName, Strings.enUS.urlCleanerName,
-                           english.actionCleanURL].joined(separator: " "),
-                icon: .symbol("link"),
-                run: { _ in
-                    URLCleanerService.shared.copy(cleaned.url)
-                    QuickToolHUD.show(icon: "link", message: cleaned.removed.isEmpty
-                        ? L10n.shared.s.urlCleanerCleaned
-                        : String(format: L10n.shared.s.urlCleanerRemovedFormat,
-                                 cleaned.removed.joined(separator: ", ")))
-                }))
+        func addTool(_ id: String, title: KeyPath<CommandBarFeatureStrings, String>,
+                     name: KeyPath<Strings, String>, icon: String, perform: @escaping () -> Void) {
+            let terms = [L10n.shared.s[keyPath: name], Strings.enUS[keyPath: name], english[keyPath: title]]
+            rows.append(CommandBarEntry(id: id, title: bar[keyPath: title], subtitle: bar.kindSelection,
+                                        keywords: terms.joined(separator: " "), icon: .symbol(icon),
+                                        run: { _ in perform() }))
         }
 
-        // Retyping a whole document would be slower than doing it by hand, and
-        // the case rows only earn their place when the case would change.
-        let replacement = selected ?? text
-        if typesOver, replacement.count <= 5_000 {
-            let cases: [(String, String, String, String, (String) -> String)] = [
-                ("selection.upper", bar.selectionUpper, english.selectionUpper, "textformat.size.larger",
-                 { $0.localizedUppercase }),
-                ("selection.lower", bar.selectionLower, english.selectionLower, "textformat.size.smaller",
-                 { $0.localizedLowercase }),
-                ("selection.titleCase", bar.selectionTitleCase, english.selectionTitleCase, "textformat",
-                 { $0.localizedCapitalized }),
-            ]
-            for (id, title, englishTitle, symbol, transform) in cases
-            where CommandBarText.changesCase(text, to: transform) {
-                entries.append(CommandBarEntry(
-                    id: id,
-                    title: title,
-                    subtitle: kind,
-                    keywords: englishTitle,
-                    icon: .symbol(symbol),
-                    trouble: Permissions.shared.accessibility ? nil : .needsPermission,
-                    run: { _ in typeAtCursor(transform(replacement)) }))
+        if AppFeature.urlCleaner.isAvailable,
+           let result = URLCleanerService.shared.clean(text), result.url != text {
+            addTool("selection.cleanLink", title: \.actionCleanURL, name: \.urlCleanerName, icon: "link") {
+                URLCleanerService.shared.copy(result.url)
+                let strings = L10n.shared.s
+                let message = result.removed.isEmpty ? strings.urlCleanerCleaned
+                    : String(format: strings.urlCleanerRemovedFormat, result.removed.joined(separator: ", "))
+                QuickToolHUD.show(icon: "link", message: message)
             }
         }
 
-        if AppFeature.shelf.isAvailable,
-           UserDefaults.standard.bool(forKey: DefaultsKey.shelfEnabled) {
-            entries.append(CommandBarEntry(
-                id: "selection.shelf",
-                title: bar.selectionShelf,
-                subtitle: kind,
-                keywords: [L10n.shared.s.shelfName, Strings.enUS.shelfName,
-                           english.selectionShelf].joined(separator: " "),
-                icon: .symbol("tray.full"),
-                run: { _ in keepOnShelf(text) }))
+        let original = selected ?? text
+        // Stop at the first character beyond the typing limit, even for a whole document.
+        if typesOver, original.index(original.startIndex, offsetBy: 5_001, limitedBy: original.endIndex) == nil {
+            func addCase(_ id: String, title: KeyPath<CommandBarFeatureStrings, String>,
+                         icon: String, convert: @escaping (String) -> String) {
+                guard CommandBarText.changesCase(text, to: convert) else { return }
+                rows.append(CommandBarEntry(
+                    id: id, title: bar[keyPath: title], subtitle: bar.kindSelection,
+                    keywords: english[keyPath: title], icon: .symbol(icon),
+                    trouble: Permissions.shared.accessibility ? nil : .needsPermission,
+                    run: { _ in typeAtCursor(convert(original)) }))
+            }
+            addCase("selection.upper", title: \.selectionUpper, icon: "textformat.size.larger") { $0.localizedUppercase }
+            addCase("selection.lower", title: \.selectionLower, icon: "textformat.size.smaller") { $0.localizedLowercase }
+            addCase("selection.titleCase", title: \.selectionTitleCase, icon: "textformat") { $0.localizedCapitalized }
         }
 
-        let words = CommandBarText.wordCount(text)
-        let characters = CommandBarText.characterCount(text)
-        let count = String(format: bar.selectionCountFormat, words, characters)
-        entries.append(CommandBarEntry(
-            id: "selection.count",
-            title: bar.selectionCount,
-            subtitle: count,
-            keywords: english.selectionCount,
-            icon: .symbol("number"),
-            answerValue: "\(characters)",
-            countsUsage: false,
-            run: { _ in copyAnswer(count) }))
-        return entries
+        if AppFeature.shelf.isAvailable, UserDefaults.standard.bool(forKey: DefaultsKey.shelfEnabled) {
+            addTool("selection.shelf", title: \.selectionShelf, name: \.shelfName, icon: "tray.full") {
+                keepOnShelf(text)
+            }
+        }
+
+        let length = CommandBarText.characterCount(text)
+        let summary = String(format: bar.selectionCountFormat, CommandBarText.wordCount(text), length)
+        rows.append(CommandBarEntry(id: "selection.count", title: bar.selectionCount, subtitle: summary,
+                                    keywords: english.selectionCount, icon: .symbol("number"),
+                                    answerValue: String(length), countsUsage: false,
+                                    run: { _ in copyAnswer(summary) }))
+        return rows
     }
 
     /// Puts the selection on the shelf without disturbing what the person has
@@ -1740,55 +1645,34 @@ enum CommandBarCatalog {
     /// Enter copies it.
     static func answerEntry(for query: String, bar: CommandBarFeatureStrings, enabled: Bool = true) -> CommandBarEntry? {
         guard enabled else { return nil }
+
+        func answer(_ id: String, _ text: String, icon: CommandBarEntry.Icon,
+                    subtitle: String? = nil, expression: String? = nil) -> CommandBarEntry {
+            CommandBarEntry(id: id, title: text, subtitle: subtitle ?? bar.copyHint, icon: icon,
+                            isAnswer: true, reusableExpression: expression, countsUsage: false,
+                            run: { _ in copyAnswer(text) })
+        }
+
         if let result = CommandBarCalculator.evaluate(query) {
-            var expression = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            if expression.hasSuffix("=") { expression.removeLast() }
-            let completed = result.closingBrackets.isEmpty ? ""
-                : expression.trimmingCharacters(in: .whitespaces) + result.closingBrackets + " · "
-            return CommandBarEntry(
-                id: "math.result",
-                title: result.formatted,
-                subtitle: completed + bar.copyHint,
-                icon: .symbol("equal.square"),
-                isAnswer: true,
-                reusableExpression: result.reusableExpression,
-                countsUsage: false,
-                run: { _ in copyAnswer(result.formatted) })
+            var hint = bar.copyHint
+            if !result.closingBrackets.isEmpty {
+                var input = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                if input.hasSuffix("=") { input.removeLast() }
+                hint = input.trimmingCharacters(in: .whitespaces) + result.closingBrackets + " · " + hint
+            }
+            return answer("math.result", result.formatted, icon: .symbol("equal.square"),
+                          subtitle: hint, expression: result.reusableExpression)
         }
         if let converted = CommandBarColors.convert(query) {
-            return CommandBarEntry(
-                id: "color.result",
-                title: converted.formatted,
-                subtitle: bar.copyHint,
-                icon: .color(converted.color),
-                isAnswer: true,
-                countsUsage: false,
-                run: { _ in copyAnswer(converted.formatted) })
+            return answer("color.result", converted.formatted, icon: .color(converted.color))
         }
         if let color = ColorValue(text: query) {
-            let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            return CommandBarEntry(
-                id: "color.preview",
-                title: value,
-                subtitle: bar.copyHint,
-                icon: .color(color),
-                isAnswer: true,
-                countsUsage: false,
-                run: { _ in copyAnswer(value) })
+            return answer("color.preview", query.trimmingCharacters(in: .whitespacesAndNewlines),
+                          icon: .color(color))
         }
-        // Dates last: a sum and a conversion are stricter, and "3" alone must
-        // never become a date.
-        if let dated = CommandBarDates.evaluate(query) {
-            return CommandBarEntry(
-                id: "date.result",
-                title: dated.formatted,
-                subtitle: dated.detail,
-                icon: .symbol("calendar"),
-                isAnswer: true,
-                countsUsage: false,
-                run: { _ in copyAnswer(dated.formatted) })
-        }
-        return nil
+        // The date parser runs only after the stricter forms have declined.
+        guard let date = CommandBarDates.evaluate(query) else { return nil }
+        return answer("date.result", date.formatted, icon: .symbol("calendar"), subtitle: date.detail)
     }
 
     /// A row that opens what was typed as a web address, offered only when the
@@ -1816,12 +1700,7 @@ enum CommandBarCatalog {
                                  limit: Int = 4,
                                  onDeferredResults: @escaping () -> Void,
                                  paste: @escaping (ClipboardHistoryEntry) -> Void) -> [CommandBarEntry] {
-        guard AppFeature.clipboardHistory.isAvailable,
-              !query.isEmpty else { return [] }
-        let history = ClipboardHistoryService.shared
-        guard CommandBarClipboardAccess.canUseHistory(
-            captureEnabled: UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryEnabled),
-            hasSavedItems: !history.entries.isEmpty) else { return [] }
+        guard !query.isEmpty, let history = availableClipboard() else { return [] }
         let imageLabel = FeatureStrings.clipboard(L10n.shared.language).imageEntryLabel
         return history.filteredEntries(matching: query, surface: .commandBar, onDeferredResults: onDeferredResults)
             .prefix(limit)
@@ -1867,17 +1746,20 @@ enum CommandBarCatalog {
                                        bar: CommandBarFeatureStrings,
                                        paste: @escaping (ClipboardHistoryEntry) -> Void)
         -> [CommandBarEntry] {
-        guard AppFeature.clipboardHistory.isAvailable else { return [] }
-        let history = ClipboardHistoryService.shared
-        guard CommandBarClipboardAccess.canUseHistory(
-            captureEnabled: UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryEnabled),
-            hasSavedItems: !history.entries.isEmpty) else { return [] }
+        guard let history = availableClipboard() else { return [] }
         let imageLabel = FeatureStrings.clipboard(L10n.shared.language).imageEntryLabel
         return history.entries.prefix(limit).map { entry in
             clipboardRow(entry, imageLabel: imageLabel, bar: bar, paste: paste)
         }
     }
 
+    private static func availableClipboard() -> ClipboardHistoryService? {
+        guard AppFeature.clipboardHistory.isAvailable else { return nil }
+        let service = ClipboardHistoryService.shared
+        let enabled = UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryEnabled)
+        let allowed = CommandBarClipboardAccess.canUseHistory(captureEnabled: enabled, hasSavedItems: !service.entries.isEmpty)
+        return allowed ? service : nil
+    }
     // MARK: - Shared helpers
 
     /// The pause every surface gives a non-activating panel to leave the
@@ -1906,26 +1788,24 @@ enum CommandBarCatalog {
             NSPasteboard.general.string(forType: .string)
         }, then: { raw in
             let s = L10n.shared.s
-            guard let raw,
-                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                QuickToolHUD.show(icon: "link", message: s.urlCleanerNoURL)
-                return
-            }
-            let cleaned = URLCleanerService.shared.clean(raw)
-            switch URLCleaning.outcome(for: cleaned, input: raw) {
+            let input = raw ?? ""
+            let empty = input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let cleaned = empty ? nil : URLCleanerService.shared.clean(input)
+            let message: String
+            switch URLCleaning.outcome(for: cleaned, input: input) {
             case .notAURL:
                 QuickToolHUD.show(icon: "link", message: s.urlCleanerNoURL)
+                return
             case .unchanged:
                 QuickToolHUD.show(icon: "checkmark.circle", message: s.urlCleanerNoChange)
+                return
             case .rewritten:
-                cleaned.map { URLCleanerService.shared.copy($0.url) }
-                QuickToolHUD.show(icon: "link", message: s.urlCleanerCleaned)
+                message = s.urlCleanerCleaned
             case .removed(let names):
-                cleaned.map { URLCleanerService.shared.copy($0.url) }
-                QuickToolHUD.show(icon: "link",
-                                  message: String(format: s.urlCleanerRemovedFormat,
-                                                  names.joined(separator: ", ")))
+                message = String(format: s.urlCleanerRemovedFormat, names.joined(separator: ", "))
             }
+            if let cleaned { URLCleanerService.shared.copy(cleaned.url) }
+            QuickToolHUD.show(icon: "link", message: message)
         })
     }
 
@@ -1934,22 +1814,25 @@ enum CommandBarCatalog {
     /// one refresh when the panel or Settings never opened this session, and
     /// the retry looks for that same display wherever the pointer went since.
     private static func applyBrightness(percent: Int, display: CGDirectDisplayID? = nil) {
+        func pointedDisplay() -> CGDirectDisplayID? {
+            let point = NSEvent.mouseLocation
+            guard let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) })
+            else { return nil }
+            let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            return number?.uint32Value
+        }
+
         let service = BrightnessService.shared
-        let value = Double(percent) / 100
-        let pointer = NSEvent.mouseLocation
-        let target = display ?? NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) }
-            .flatMap { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }
-        if let id = target, service.displays.contains(where: { $0.id == id }) {
-            service.setBrightness(value, for: id, showOSD: true)
+        guard let target = display ?? pointedDisplay() else { return NSSound.beep() }
+        guard service.displays.contains(where: { $0.id == target }) else {
+            // An explicit target is already the retry. Never follow a moved pointer.
+            guard display == nil else { return NSSound.beep() }
+            service.refresh()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                applyBrightness(percent: percent, display: target)
+            }
             return
         }
-        guard display == nil, let target else {
-            NSSound.beep()
-            return
-        }
-        service.refresh()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-            applyBrightness(percent: percent, display: target)
-        }
+        service.setBrightness(Double(percent) / 100, for: target, showOSD: true)
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Share island visibility and permission demand checks.
 
 import Foundation
 
@@ -54,15 +55,15 @@ enum PermissionPollingSupport {
                          screenRecordingIsNeeded: Bool,
                          accessibilityIsGranted: Bool,
                          screenRecordingIsGranted: Bool) -> TimeInterval? {
-        guard visibleSurfaceCount > 0 || accessibilityIsNeeded || screenRecordingIsNeeded else {
-            return nil
+        if visibleSurfaceCount > 0 { return 2.5 }
+        let requests = [(accessibilityIsNeeded, accessibilityIsGranted),
+                        (screenRecordingIsNeeded, screenRecordingIsGranted)]
+        var interval: TimeInterval?
+        for (needed, granted) in requests where needed {
+            if !granted { return 2.5 }
+            interval = 60
         }
-        if visibleSurfaceCount > 0
-            || (accessibilityIsNeeded && !accessibilityIsGranted)
-            || (screenRecordingIsNeeded && !screenRecordingIsGranted) {
-            return 2.5
-        }
-        return 60
+        return interval
     }
 }
 
@@ -468,10 +469,10 @@ extension AppFeature {
                                 boolFor: (String) -> Bool,
                                 isSaved: (String) -> Bool) -> [AppFeature] {
         offeredWhenNeverSwitchedOn.filter { feature in
-            isAvailable(feature)
-                && !feature.enabledKeys.isEmpty
-                && !feature.enabledKeys.contains(where: boolFor)
-                && !feature.enabledKeys.contains { isSaved($0) && !savedOnEveryMac.contains($0) }
+            guard isAvailable(feature) else { return false }
+            let keys = feature.enabledKeys
+            guard !keys.isEmpty, !keys.contains(where: boolFor) else { return false }
+            return keys.allSatisfy { !isSaved($0) || savedOnEveryMac.contains($0) }
         }
     }
 
@@ -526,28 +527,26 @@ extension AppFeature {
                                boolFor: (String) -> Bool,
                                stringFor: (String) -> String?,
                                dataFor: (String) -> Data? = { _ in nil }) -> [AppFeature] {
-        allCases.filter { feature in
-            guard feature.permissions.contains(permission), isAvailable(feature) else { return false }
-            let keys = feature.enabledKeys
-            guard keys.isEmpty || keys.contains(where: boolFor) else { return false }
+        func visible(_ module: Substring) -> Bool {
+            let hidden = stringFor(DefaultsKey.notchHiddenModules) ?? ""
+            return !hidden.split(separator: ",").contains(module)
+        }
+
+        func usesIsland(_ module: Substring) -> Bool {
+            guard isAvailable(.notch), boolFor(DefaultsKey.notchEnabled) else { return false }
+            if module == "downloads", dataFor(DefaultsKey.notchDownloadsFolderBookmark) == nil { return false }
+            return visible(module)
+        }
+
+        func requiresAccess(_ feature: Self) -> Bool {
             switch (feature, permission) {
-            case (.notch, .automationPlayback):
-                return !(stringFor(DefaultsKey.notchHiddenModules) ?? "").split(separator: ",").contains("music")
-            case (.switcher, .screenRecording):
-                return !boolFor(DefaultsKey.switcherSimpleMode)
-            case (.notchWatch, .screenRecording):
-                return isAvailable(.notch) && boolFor(DefaultsKey.notchEnabled)
-                    && !(stringFor(DefaultsKey.notchHiddenModules) ?? "").split(separator: ",").contains("watch")
-            case (.notchNotifications, .accessibility):
-                return isAvailable(.notch) && boolFor(DefaultsKey.notchEnabled)
-                    && !(stringFor(DefaultsKey.notchHiddenModules) ?? "").split(separator: ",").contains("notifications")
-            case (.notchDownloads, .filesAndFolders):
-                return isAvailable(.notch) && boolFor(DefaultsKey.notchEnabled)
-                    && dataFor(DefaultsKey.notchDownloadsFolderBookmark) != nil
-                    && !(stringFor(DefaultsKey.notchHiddenModules) ?? "").split(separator: ",").contains("downloads")
-            case (.notchCalendar, .calendar):
-                return isAvailable(.notch) && boolFor(DefaultsKey.notchEnabled)
-                    && !(stringFor(DefaultsKey.notchHiddenModules) ?? "").split(separator: ",").contains("calendar")
+            case (.notch, .automationPlayback): return visible("music")
+            case (.switcher, .screenRecording): return !boolFor(DefaultsKey.switcherSimpleMode)
+            case (.notchWatch, .screenRecording): return usesIsland("watch")
+            case (.notchNotifications, .accessibility): return usesIsland("notifications")
+            case (.notchDownloads, .filesAndFolders): return usesIsland("downloads")
+            case (.notchCalendar, .calendar): return usesIsland("calendar")
+            case (.notchLiveEqualizer, .audioCapture): return usesIsland("music")
             case (.notch, .accessibility):
                 return (boolFor(DefaultsKey.notchVolume) && isAvailable(.mixer))
                     || (boolFor(DefaultsKey.notchKeyboardLight) && isAvailable(.brightness))
@@ -567,16 +566,10 @@ extension AppFeature {
             case (.mixer, .accessibility):
                 return boolFor(DefaultsKey.preciseVolumeRollerEnabled)
             case (.brightness, .accessibility):
-                return boolFor(DefaultsKey.brightnessKeysEnabled)
-                    || boolFor(DefaultsKey.brightnessOSDEnabled)
-                    || (boolFor(DefaultsKey.displayVolumeEnabled) && boolFor(DefaultsKey.displayVolumeKeysEnabled))
-                    || BrightnessSupport.KeyStep.sanitized(stringFor(DefaultsKey.brightnessKeyStep)) != .standard
-            case (.monitorCPU, .notifications):
-                return boolFor(DefaultsKey.monitorAlertCPU) || boolFor(DefaultsKey.monitorAlertCPUTemperature)
-            case (.monitorMemory, .notifications):
-                return boolFor(DefaultsKey.monitorAlertMemory)
-            case (.monitorDisk, .notifications):
-                return boolFor(DefaultsKey.monitorAlertDisk)
+                return brightnessUsesKeyboard(boolFor: boolFor, stringFor: stringFor)
+            case (.monitorCPU, .notifications), (.monitorMemory, .notifications),
+                 (.monitorDisk, .notifications):
+                return monitorAlertPairs.contains { $0.feature == feature && boolFor($0.key) }
             case (.monitorPower, .notifications):
                 return boolFor(DefaultsKey.monitorAlertBattery)
                     || boolFor(DefaultsKey.monitorAlertBatteryTemperature)
@@ -594,9 +587,6 @@ extension AppFeature {
                         || boolFor(DefaultsKey.whatsAppOrganizerEnabled))
                     && boolFor(DefaultsKey.whatsAppDownloadsNotify)
                 return cleanerNotifies || whatsAppNotifies
-            case (.notchLiveEqualizer, .audioCapture):
-                return isAvailable(.notch) && boolFor(DefaultsKey.notchEnabled)
-                    && !(stringFor(DefaultsKey.notchHiddenModules) ?? "").split(separator: ",").contains("music")
             case (.screenRecorder, .audioCapture):
                 return boolFor(DefaultsKey.recorderSystemAudio)
             case (.screenRecorder, .microphone):
@@ -605,6 +595,22 @@ extension AppFeature {
                 return true
             }
         }
+
+        return allCases.filter { feature in
+            guard feature.permissions.contains(permission), isAvailable(feature) else { return false }
+            let keys = feature.enabledKeys
+            return (keys.isEmpty || keys.contains(where: boolFor)) && requiresAccess(feature)
+        }
+    }
+
+    static func brightnessUsesKeyboard(boolFor: (String) -> Bool, stringFor: (String) -> String?) -> Bool {
+        if [DefaultsKey.brightnessKeysEnabled, DefaultsKey.brightnessOSDEnabled].contains(where: boolFor) {
+            return true
+        }
+        if boolFor(DefaultsKey.displayVolumeEnabled), boolFor(DefaultsKey.displayVolumeKeysEnabled) {
+            return true
+        }
+        return BrightnessSupport.KeyStep.sanitized(stringFor(DefaultsKey.brightnessKeyStep)) != .standard
     }
 
     /// Monitor alert keys and the metric feature each one belongs to. An

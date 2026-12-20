@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -134,13 +135,10 @@ struct AutoQuitSettings: View {
     }
 
     private var sortedExceptions: [String] {
-        AutoQuitSupport.visibleExceptions(service.exceptions) {
+        let visible = AutoQuitSupport.visibleExceptions(service.exceptions) {
             InstalledApps.url(for: $0) != nil
         }
-        .sorted {
-            InstalledApps.name(for: $0).localizedCaseInsensitiveCompare(InstalledApps.name(for: $1))
-                == .orderedAscending
-        }
+        return SettingsAppOrder.byName(visible)
     }
 
     private var appPickerSheet: some View {
@@ -157,10 +155,7 @@ struct AutoQuitSettings: View {
     }
 
     private var sortedDockApps: [String] {
-        service.dockApps.sorted {
-            InstalledApps.name(for: $0).localizedCaseInsensitiveCompare(InstalledApps.name(for: $1))
-                == .orderedAscending
-        }
+        SettingsAppOrder.byName(service.dockApps)
     }
 
     private var dockAppPickerSheet: some View {

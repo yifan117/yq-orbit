@@ -455,6 +455,7 @@ if (( TEST )); then
         Sources/YQUtilities/Core/SymbolicHotKeys.swift
         Sources/YQUtilities/Services/SystemShortcutTakeoverSupport.swift
         Sources/YQUtilities/Core/Localization.swift
+        Sources/YQUtilities/Core/OrbitLanguageCatalog.swift
         Sources/YQUtilities/Core/Localizations/Strings+*.swift
         Sources/YQUtilities/Core/FeatureStrings.swift
         Sources/YQUtilities/Core/KillProcessStrings.swift
@@ -465,10 +466,11 @@ if (( TEST )); then
         Sources/YQUtilities/Core/ReleaseDigest.swift
         Sources/YQUtilities/Core/ReleaseChangeAliases.swift
         Sources/YQUtilities/Core/WhatsNewStrings.swift
-        Sources/YQUtilities/Core/URLCleaning.swift
+        Sources/YQUtilities/OrbitCore/LinkFilter.swift
         Sources/YQUtilities/Services/URLCleanerLinkMetadata.swift
         Sources/YQUtilities/Services/GeneralPasteboardAccess.swift
         Sources/YQUtilities/Services/Clipboard/ClipboardHistoryWrite.swift
+        Sources/YQUtilities/Services/Clipboard/HistoryDestination.swift
         Sources/YQUtilities/Services/Audio/AirPlayRouteManager.swift
         Sources/YQUtilities/Services/Audio/MixerRoutingSupport.swift
         Sources/YQUtilities/Services/Audio/SoundSourceHandoff.swift
@@ -491,18 +493,17 @@ if (( TEST )); then
         Sources/YQUtilities/Services/AppUpdates/AppUpdateFeedSupport.swift
         Sources/YQUtilities/Core/AppUpdateStrings.swift
         Sources/YQUtilities/Core/DiskImageInstallerStrings.swift
-        Sources/YQUtilities/Services/DiskImageInstaller/DiskImageInstallerSupport.swift
+        Sources/YQUtilities/OrbitCore/VolumeInstallPolicy.swift
         Sources/YQUtilities/UI/NonModalAlert.swift
         Sources/YQUtilities/Services/Clipboard/ClipboardHistorySupport.swift
         Sources/YQUtilities/Services/ThumbnailCache.swift
         Sources/YQUtilities/Core/ColorValue.swift
-        Sources/YQUtilities/Services/Clipboard/ClipboardAutoClearSupport.swift
+        Sources/YQUtilities/OrbitCore/ClipboardExpiry.swift
         Sources/YQUtilities/Services/AutoQuit/AutoQuitSupport.swift
         Sources/YQUtilities/Core/AutoQuitDockAppsStrings.swift
         Sources/YQUtilities/Services/Shelf/ShelfSupport.swift
         Sources/YQUtilities/Services/Shelf/ShelfFilePromiseTransfer.swift
         Sources/YQUtilities/Core/ShelfPromiseDeliveryStrings.swift
-        Sources/YQUtilities/Services/Finder/FinderRenameSupport.swift
         Sources/YQUtilities/Services/Update/UpdateInstallerSupport.swift
         Sources/YQUtilities/Services/Update/UpdateServiceSupport.swift
         Sources/YQUtilities/Services/InstalledApps.swift
@@ -518,10 +519,9 @@ if (( TEST )); then
         Sources/YQUtilities/App/ReopenRequestSupport.swift
         Sources/YQUtilities/App/StatusItemAnchorSupport.swift
         Sources/YQUtilities/Services/DockClick/DockClickSupport.swift
-        Sources/YQUtilities/Services/Finder/CutPasteProgressSupport.swift
-        Sources/YQUtilities/Services/Finder/CutPastePrivilegeSupport.swift
-        Sources/YQUtilities/Services/Finder/FinderCutPasteKeySupport.swift
-        Sources/YQUtilities/Services/Finder/FinderPasteImageSupport.swift
+        Sources/YQUtilities/Services/Finder/FinderTransfer.swift
+        Sources/YQUtilities/Services/Finder/FinderCommands.swift
+        Sources/YQUtilities/Services/Finder/FinderImagePaste.swift
         Sources/YQUtilities/Services/MiddleClick/MiddleClickSupport.swift
         Sources/YQUtilities/Services/MouseNavigation/MouseNavigationSupport.swift
         Sources/YQUtilities/Services/MouseNavigation/MouseNavigationKeys.swift

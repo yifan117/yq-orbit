@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Rework catalog resolution, pagination and wallpaper store traversal.
 
 import Foundation
 
@@ -89,66 +90,45 @@ enum WallpaperSupport {
         at root: URL = appleDesktopPicturesURL,
         fileManager: FileManager = .default
     ) -> [Entry] {
-        guard let names = try? fileManager.contentsOfDirectory(atPath: root.path) else {
-            return []
+        let children = (try? fileManager.contentsOfDirectory(atPath: root.path)) ?? []
+        var assets = Set<String>()
+        let catalog: [Entry] = children.compactMap { name in
+            guard name.first != ".",
+                  let entry = resolveAppleStill(at: root.appendingPathComponent(name),
+                                                root: root, fileManager: fileManager),
+                  assets.insert(entry.imageURL.standardizedFileURL.path).inserted else { return nil }
+            return entry
         }
-        var entries: [Entry] = []
-        var seen = Set<String>()
-        for name in names where !name.hasPrefix(".") {
-            let url = root.appendingPathComponent(name)
-            guard let resolved = resolveAppleStill(at: url, root: root, fileManager: fileManager)
-            else { continue }
-            let key = resolved.imageURL.standardizedFileURL.path
-            guard seen.insert(key).inserted else { continue }
-            entries.append(resolved)
-        }
-        return entries.sorted {
-            $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
-        }
+        return catalog.sorted(by: precedes)
+    }
+
+    private static func precedes(_ lhs: Entry, _ rhs: Entry) -> Bool {
+        lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
     }
 
     static func resolveAppleStill(at url: URL,
                                   root: URL = appleDesktopPicturesURL,
                                   fileManager: FileManager = .default) -> Entry? {
-        if isStillImageURL(url), fileManager.fileExists(atPath: url.path) {
-            return Entry(id: url.standardizedFileURL.path,
-                         imageURL: url,
-                         previewURL: url,
-                         title: title(for: url),
-                         source: .apple)
+        let name = title(for: url)
+        let packaged = url.pathExtension.lowercased() == "madesktop"
+        guard packaged || isStillImageURL(url) else { return nil }
+        let asset = packaged
+            ? root.appendingPathComponent(".wallpapers", isDirectory: true)
+                .appendingPathComponent(name, isDirectory: true).appendingPathComponent(name + ".heic")
+            : url
+        // A thumbnail by itself cannot be applied as a full-size still.
+        guard fileManager.fileExists(atPath: asset.path) else { return nil }
+        var preview = asset
+        if packaged {
+            let preferred = madesktopThumbnailPath(at: url).map { URL(fileURLWithPath: $0) }
+            let fallback = root.appendingPathComponent(".thumbnails", isDirectory: true)
+                .appendingPathComponent(name + ".heic")
+            preview = [preferred, fallback].compactMap { $0 }.first {
+                fileManager.fileExists(atPath: $0.path)
+            } ?? asset
         }
-        guard url.pathExtension.lowercased() == "madesktop" else { return nil }
-        let stem = url.deletingPathExtension().lastPathComponent
-        let wallpaperAsset = root
-            .appendingPathComponent(".wallpapers", isDirectory: true)
-            .appendingPathComponent(stem, isDirectory: true)
-            .appendingPathComponent("\(stem).heic")
-        let thumbnail = root
-            .appendingPathComponent(".thumbnails", isDirectory: true)
-            .appendingPathComponent("\(stem).heic")
-        let plistThumbnail = madesktopThumbnailPath(at: url).map { URL(fileURLWithPath: $0) }
-
-        let imageURL: URL?
-        // full-size still only; .thumbnails / thumbnailPath are preview-sized
-        if fileManager.fileExists(atPath: wallpaperAsset.path) {
-            imageURL = wallpaperAsset
-        } else {
-            imageURL = nil
-        }
-        guard let imageURL else { return nil }
-        let previewURL: URL
-        if let plistThumbnail, fileManager.fileExists(atPath: plistThumbnail.path) {
-            previewURL = plistThumbnail
-        } else if fileManager.fileExists(atPath: thumbnail.path) {
-            previewURL = thumbnail
-        } else {
-            previewURL = imageURL
-        }
-        return Entry(id: url.standardizedFileURL.path,
-                     imageURL: imageURL,
-                     previewURL: previewURL,
-                     title: stem,
-                     source: .apple)
+        return Entry(id: url.standardizedFileURL.path, imageURL: asset,
+                     previewURL: preview, title: name, source: .apple)
     }
 
     static func madesktopThumbnailPath(at url: URL) -> String? {
@@ -174,51 +154,39 @@ enum WallpaperSupport {
             includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles]
         ) else { return [] }
-        var urls: [URL] = []
-        for case let url as URL in enumerator {
+        var images = [URL]()
+        while let next = enumerator.nextObject() {
+            guard let child = next as? URL else { continue }
             guard shouldContinue() else { return [] }
-            let values = try? url.resourceValues(forKeys: keys)
-            // don't walk into .app / Photos Library / other bundles
-            // The enumerator never follows links; skipDescendants on one would
-            // instead cut short the directory it sits in.
-            if values?.isSymbolicLink == true { continue }
-            if values?.isPackage == true {
-                enumerator.skipDescendants()
-                continue
+            // The enumerator doesn't descend into symlinks. Calling
+            // skipDescendants on one can skip its remaining siblings.
+            guard let metadata = try? child.resourceValues(forKeys: keys),
+                  metadata.isSymbolicLink != true else { continue }
+            switch (metadata.isPackage, metadata.isRegularFile) {
+            case (true, _): enumerator.skipDescendants()
+            case (_, true) where isStillImageURL(child): images.append(child)
+            default: break
             }
-            guard isStillImageURL(url), values?.isRegularFile == true else { continue }
-            urls.append(url)
         }
-        return urls.sorted {
-            $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent)
-                == .orderedAscending
+        return images.sorted { lhs, rhs in
+            lhs.lastPathComponent.localizedCaseInsensitiveCompare(rhs.lastPathComponent) == .orderedAscending
         }
     }
 
     static func ownEntries(from urls: [URL]) -> [Entry] {
-        var entries: [Entry] = []
-        var seen = Set<String>()
-        for url in urls {
-            let key = url.standardizedFileURL.path
-            guard seen.insert(key).inserted else { continue }
-            entries.append(Entry(id: key,
-                                 imageURL: url,
-                                 previewURL: url,
-                                 title: title(for: url),
-                                 source: .own))
+        var visited = Set<String>()
+        return urls.compactMap { url in
+            let identity = url.standardizedFileURL.path
+            guard visited.insert(identity).inserted else { return nil }
+            return Entry(id: identity, imageURL: url, previewURL: url,
+                         title: title(for: url), source: .own)
         }
-        return entries
     }
 
     static func merge(apple: [Entry], own: [Entry]) -> [Entry] {
-        var seen = Set(apple.map(\.id))
-        var merged = apple
-        for entry in own where seen.insert(entry.id).inserted {
-            merged.append(entry)
-        }
-        return merged.sorted {
-            $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
-        }
+        var occupied = Set(apple.map(\.id))
+        let additional = own.filter { occupied.insert($0.id).inserted }
+        return (apple + additional).sorted(by: precedes)
     }
 
     static func filtered(_ entries: [Entry], by filter: Filter) -> [Entry] {
@@ -232,24 +200,19 @@ enum WallpaperSupport {
     static let pageSize = 24
 
     static func pageCount(itemCount: Int, pageSize: Int = pageSize) -> Int {
-        guard pageSize > 0, itemCount > 0 else { return itemCount == 0 ? 0 : 1 }
-        return (itemCount + pageSize - 1) / pageSize
+        if itemCount == 0 { return 0 }
+        guard itemCount > 0, pageSize > 0 else { return 1 }
+        return 1 + (itemCount - 1) / pageSize
     }
 
-    // 1-based, clamped
     static func clampedPage(_ page: Int, itemCount: Int, pageSize: Int = pageSize) -> Int {
-        let pages = pageCount(itemCount: itemCount, pageSize: pageSize)
-        guard pages > 0 else { return 1 }
-        return min(max(page, 1), pages)
+        max(1, min(page, pageCount(itemCount: itemCount, pageSize: pageSize)))
     }
 
     static func pageSlice<T>(_ items: [T], page: Int, pageSize: Int = pageSize) -> [T] {
-        let safe = clampedPage(page, itemCount: items.count, pageSize: pageSize)
-        guard !items.isEmpty, pageSize > 0 else { return [] }
-        let start = (safe - 1) * pageSize
-        guard start < items.count else { return [] }
-        let end = min(start + pageSize, items.count)
-        return Array(items[start..<end])
+        guard pageSize > 0 else { return [] }
+        let index = clampedPage(page, itemCount: items.count, pageSize: pageSize) - 1
+        return Array(items.dropFirst(index * pageSize).prefix(pageSize))
     }
 
     static func targetScreenIDs(allDisplays: Bool,
@@ -323,48 +286,33 @@ enum WallpaperSupport {
         guard patchWallpaperSlot(&allSpaces, slot: slot) else { return false }
         root["AllSpacesAndDisplays"] = allSpaces
 
-        if let displaysValue = root["Displays"] {
-            guard var displays = displaysValue as? [String: Any] else { return false }
-            for key in displays.keys {
-                guard var entry = displays[key] as? [String: Any] else { return false }
-                guard patchWallpaperSlot(&entry, slot: slot) else { return false }
-                displays[key] = entry
-            }
-            root["Displays"] = displays
+        // Commit each top-level section only after all of its children validate.
+        typealias Node = [String: Any]
+        func update(_ node: inout Node, key: String, using patch: (inout Node) -> Bool) -> Bool {
+            guard let value = node[key] else { return true }
+            guard var child = value as? Node, patch(&child) else { return false }
+            node[key] = child
+            return true
         }
-
-        if let spacesValue = root["Spaces"] {
-            guard var spaces = spacesValue as? [String: Any] else { return false }
-            for spaceKey in spaces.keys {
-                guard var space = spaces[spaceKey] as? [String: Any] else { return false }
-                if let defaultValue = space["Default"] {
-                    guard var defaultEntry = defaultValue as? [String: Any] else { return false }
-                    guard patchWallpaperSlot(&defaultEntry, slot: slot) else { return false }
-                    space["Default"] = defaultEntry
+        func install(_ node: inout Node) -> Bool { patchWallpaperSlot(&node, slot: slot) }
+        func displays(_ node: inout Node) -> Bool {
+            update(&node, key: "Displays") { group in
+                for id in group.keys {
+                    guard update(&group, key: id, using: install) else { return false }
                 }
-                if let spaceDisplaysValue = space["Displays"] {
-                    guard var spaceDisplays = spaceDisplaysValue as? [String: Any] else { return false }
-                    for displayKey in spaceDisplays.keys {
-                        guard var entry = spaceDisplays[displayKey] as? [String: Any] else {
-                            return false
-                        }
-                        guard patchWallpaperSlot(&entry, slot: slot) else { return false }
-                        spaceDisplays[displayKey] = entry
-                    }
-                    space["Displays"] = spaceDisplays
-                }
-                spaces[spaceKey] = space
+                return true
             }
-            root["Spaces"] = spaces
         }
-
-        if let systemDefaultValue = root["SystemDefault"] {
-            guard var systemDefault = systemDefaultValue as? [String: Any] else { return false }
-            guard patchWallpaperSlot(&systemDefault, slot: slot) else { return false }
-            root["SystemDefault"] = systemDefault
+        func space(_ node: inout Node) -> Bool {
+            update(&node, key: "Default", using: install) && displays(&node)
         }
-
-        return true
+        guard displays(&root), update(&root, key: "Spaces", using: { group in
+            for id in group.keys {
+                guard update(&group, key: id, using: space) else { return false }
+            }
+            return true
+        }) else { return false }
+        return update(&root, key: "SystemDefault", using: install)
     }
 
     // System Settings stills (Sonoma+) write Type=linked + Linked on
@@ -378,29 +326,18 @@ enum WallpaperSupport {
     @discardableResult
     static func patchWallpaperSlot(_ container: inout [String: Any],
                                    slot: [String: Any]) -> Bool {
-        let type = container["Type"] as? String
-
-        if type == "linked" {
-            guard container["Linked"] == nil || container["Linked"] is [String: Any] else {
-                return false
-            }
+        switch container["Type"] as? String {
+        case "linked":
+            if let existing = container["Linked"], !(existing is [String: Any]) { return false }
+            container["Desktop"] = nil
             container["Linked"] = slot
-            container.removeValue(forKey: "Desktop")
             return true
+        case "individual": break
+        case let kind:
+            let canCreate = kind != nil && !(container["Linked"] is [String: Any])
+            guard canCreate || container["Desktop"] is [String: Any] else { return false }
         }
-
-        if type == "individual" || container["Desktop"] is [String: Any] {
-            container["Desktop"] = slot
-            return true
-        }
-
-        // idle (and similar) without a slot yet — Desktop path, refuse if Linked is present
-        if type != nil {
-            if container["Linked"] is [String: Any] { return false }
-            container["Desktop"] = slot
-            return true
-        }
-
-        return false
+        container["Desktop"] = slot
+        return true
     }
 }

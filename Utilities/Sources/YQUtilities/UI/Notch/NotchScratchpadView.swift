@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: separate position validation from editor focus and viewport restoration.
 
 import AppKit
 import SwiftUI
@@ -96,8 +97,23 @@ struct NotchScratchpadView: View {
         }
 
         static func matches(_ lhs: String, _ rhs: String) -> Bool {
-            var lhs = lhs, rhs = rhs
-            return lhs.withUTF8 { a in rhs.withUTF8 { b in a.elementsEqual(b) } }
+            lhs.utf8.elementsEqual(rhs.utf8)
+        }
+
+        func applies(to entry: ScratchpadPad, displayed: String) -> Bool {
+            guard modifiedAt == entry.modifiedAt, !entry.text.isEmpty,
+                  textHash == Self.hash(entry.text), Self.matches(displayed, entry.text) else { return false }
+            return Range(selection, in: displayed) != nil
+        }
+
+        func resume(in view: NSTextView) {
+            view.setSelectedRange(selection)
+            guard (0...view.string.utf16.count).contains(topCharacter) else { return }
+            if view.visibleRect.width == viewport.width && view.font?.pointSize == fontSize {
+                restoreViewport(in: view)
+            } else {
+                view.scrollRangeToVisible(NSRange(location: topCharacter, length: 0))
+            }
         }
     }
     private static var positions: [UUID: ReadingPosition] = [:]
@@ -307,32 +323,36 @@ struct NotchScratchpadView: View {
     /// can do, each with the confirmation or dialog it always had.
     private func padItems(listsPads: Bool) -> [NotchMenuItem] {
         let current = selectedPad
-        var items: [NotchMenuItem] = []
-        if listsPads, !pad.pads.isEmpty {
-            items = pad.pads.map { entry in
-                NotchMenuItem(title: entry.name, checked: entry.id == pad.selectedPadID) { pad.selectPad(entry.id) }
+        let choices = listsPads ? pad.pads.map { entry in
+            NotchMenuItem(title: entry.name, checked: entry.id == pad.selectedPadID) {
+                pad.selectPad(entry.id)
             }
-            items.append(.separator)
-        }
-        items += [
-            NotchMenuItem(title: newPadTitle, enabled: pad.canCreatePad) { pad.createPad(defaultName: text.pageTitle) },
+        } : []
+        let management = [
+            NotchMenuItem(title: newPadTitle, enabled: pad.canCreatePad) {
+                pad.createPad(defaultName: text.pageTitle)
+            },
             NotchMenuItem(title: text.renamePad, enabled: current != nil) {
                 if let current { presentRename(current) }
             },
             NotchMenuItem(title: text.closePad, enabled: current != nil && pad.canClosePad) {
                 if let current { requestClose(current) }
-            },
-            .separator,
-            NotchMenuItem(title: text.exportAction, enabled: !pad.text.isEmpty) {
-                guard let window = service.presentationWindow else { return }
-                pad.exportText(suggestedName: ScratchpadSupport.exportFileName(title: pad.selectedPadName, date: Date()),
-                               from: window)
-            },
-            NotchMenuItem(title: text.clearAction, enabled: !pad.text.isEmpty) { pad.clear(through: editor.view) },
-            .separator,
-            NotchMenuItem(title: text.openButton) { service.perform { pad.show(allowsIsland: false) } }
+            }
         ]
-        return items
+        let hasText = !pad.text.isEmpty
+        let content = [
+            NotchMenuItem(title: text.exportAction, enabled: hasText) {
+                guard let window = service.presentationWindow else { return }
+                let name = ScratchpadSupport.exportFileName(title: pad.selectedPadName, date: Date())
+                pad.exportText(suggestedName: name, from: window)
+            },
+            NotchMenuItem(title: text.clearAction, enabled: hasText) { pad.clear(through: editor.view) }
+        ]
+        let open = NotchMenuItem(title: text.openButton) {
+            service.perform { pad.show(allowsIsland: false) }
+        }
+        let sections = [choices, management, content, [open]].filter { !$0.isEmpty }
+        return Array(sections.joined(separator: [.separator]))
     }
 
     /// The chosen tab opens the pad's menu, as the pad's name does beside the
@@ -407,43 +427,38 @@ struct NotchScratchpadView: View {
 
     private func scheduleOpen(_ view: NSTextView) {
         guard !pad.isPreviewing else { return }
-        let id = pad.selectedPadID
-        let selection = view.selectedRange()
-        let loaded = view.string == pad.text
+        let expected = pad.selectedPadID
+        let originalSelection = view.selectedRange()
+        let selectionToKeep = view.string == pad.text ? originalSelection : nil
         DispatchQueue.main.async { [weak view] in
-            guard editor.isVisible, let view, editor.view === view, let window = view.window,
-                  !pad.isPreviewing, let entry = selectedPad, entry.id == id else { return }
-            // Even when a search, selection or composition wins the race,
-            // subsequent saves must belong to the newly displayed pad.
-            let needsPosition = editor.padID != id
-            editor.padID = id
-            guard !view.hasMarkedText(), view.string == entry.text,
-                  !loaded || view.selectedRange() == selection,
-                  view.enclosingScrollView?.isFindBarVisible != true,
-                  (window.firstResponder as? NSTextView)?.isFieldEditor != true else { return }
-            if window.firstResponder !== view { focusEditor() }
-            if needsPosition { restorePosition(in: view, for: entry) }
+            guard let view, editor.isVisible, editor.view === view, view.window != nil,
+                  !pad.isPreviewing, let entry = selectedPad, entry.id == expected else { return }
+            let switched = editor.padID != expected
+            // Register the new owner even when composition or search prevents restoration.
+            editor.padID = expected
+            resumeEditor(view, entry: entry, selection: selectionToKeep, switched: switched)
         }
     }
 
+    private func resumeEditor(_ view: NSTextView, entry: ScratchpadPad, selection: NSRange?, switched: Bool) {
+        guard let window = view.window, !view.hasMarkedText(), view.string == entry.text else { return }
+        if let selection, selection != view.selectedRange() { return }
+        if view.enclosingScrollView?.isFindBarVisible == true { return }
+        if let other = window.firstResponder as? NSTextView, other.isFieldEditor { return }
+        if window.firstResponder !== view { focusEditor() }
+        if switched { restorePosition(in: view, for: entry) }
+    }
+
     private func restorePosition(in view: NSTextView, for entry: ScratchpadPad) {
-        if let position = Self.positions.removeValue(forKey: entry.id),
-           position.modifiedAt == entry.modifiedAt, !entry.text.isEmpty,
-           position.textHash == ReadingPosition.hash(entry.text),
-           ReadingPosition.matches(view.string, entry.text),
-           Range(position.selection, in: view.string) != nil {
-            view.setSelectedRange(position.selection)
-            guard (0...view.string.utf16.count).contains(position.topCharacter) else { return }
-            if view.visibleRect.width != position.viewport.width || view.font?.pointSize != position.fontSize {
-                view.scrollRangeToVisible(NSRange(location: position.topCharacter, length: 0))
-            } else {
-                position.restoreViewport(in: view)
-            }
-        } else if view.window?.isKeyWindow == true {
-            let end = NSRange(location: view.string.utf16.count, length: 0)
-            view.setSelectedRange(end)
-            view.scrollRangeToVisible(end)
+        let saved = Self.positions.removeValue(forKey: entry.id)
+        guard let saved, saved.applies(to: entry, displayed: view.string) else {
+            guard view.window?.isKeyWindow == true else { return }
+            let caret = NSRange(location: view.string.utf16.count, length: 0)
+            view.setSelectedRange(caret)
+            view.scrollRangeToVisible(caret)
+            return
         }
+        saved.resume(in: view)
     }
 
     private func focusEditor() {

@@ -1,5 +1,18 @@
 # Orbit Utilities
 
+## [0.2.13-beta.23]
+
+### Added
+
+- Open Discover to find six built-in tools and add shortcuts to My tools with Enable.
+- Install Orbit Storage or Orbit Markup as separate apps from Discover. Expand any tool to view its source on GitHub.
+
+### Fixed
+
+- Large window gaps no longer push a tile outside its assigned area.
+- Finder cancels queued file creation if you disable the tool during its final settings check.
+- Orbit recognises renamed downloads even when the watched folder path has no trailing slash.
+
 ## [0.2.12-beta.22] - 2026-12-19
 
 ### Changed

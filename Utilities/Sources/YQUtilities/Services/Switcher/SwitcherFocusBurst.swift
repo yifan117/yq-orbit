@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Rework focus arbitration.
 
 import CoreGraphics
 import Foundation
@@ -29,24 +30,25 @@ struct SwitcherFocusBurst {
 
     /// The application whose windows this burst belongs to, if any.
     private(set) var pid: pid_t?
-    private var candidates: [CGWindowID] = []
+    // Arrival order breaks ties only when no candidate has a stack position.
+    private var arrivals: [CGWindowID] = []
+    private var pending = Set<CGWindowID>()
     /// The focus observation on record when the first window was announced.
     private var baseline: UUID?
 
-    var isEmpty: Bool { candidates.isEmpty }
+    var isEmpty: Bool { pending.isEmpty }
 
     /// Adds a window announced for `pid`. A different application starts a new
     /// burst, because one activation only ever names one application's windows.
     /// `observation` is the history's latest focus observation for `pid`; it is
     /// only read for the announcement that starts a burst.
     mutating func add(_ windowID: CGWindowID, pid: pid_t, observation: @autoclosure () -> UUID? = nil) {
-        if self.pid != pid {
+        if self.pid != pid || isEmpty {
+            reset()
             self.pid = pid
-            candidates = []
+            baseline = observation()
         }
-        if candidates.isEmpty { baseline = observation() }
-        guard !candidates.contains(windowID) else { return }
-        candidates.append(windowID)
+        if pending.insert(windowID).inserted { arrivals.append(windowID) }
     }
 
     /// Drops an announced window that no longer exists. A focused window can
@@ -54,7 +56,8 @@ struct SwitcherFocusBurst {
     /// handler has already removed it would put a destroyed ID back into the
     /// use history.
     mutating func discard(_ windowID: CGWindowID) {
-        candidates.removeAll { $0 == windowID }
+        guard pending.remove(windowID) != nil else { return }
+        arrivals.removeAll { $0 == windowID }
     }
 
     /// The window the burst left in focus, or nil when none of the announced
@@ -76,28 +79,26 @@ struct SwitcherFocusBurst {
     /// `frontToBack` is only asked when the order can change the answer, so an
     /// ordinary focus change costs no window server query.
     mutating func resolve(known: Known? = nil, frontToBack: () -> [CGWindowID]) -> CGWindowID? {
-        var eligible = candidates
-        let baseline = self.baseline
+        let burst = self
         reset()
-        guard !eligible.isEmpty else { return nil }
+        guard !burst.isEmpty else { return nil }
         if let known {
-            if eligible.contains(known.windowID) { return known.windowID }
-            if known.observation != baseline { return nil }
-        } else if eligible.count < 2 {
-            return eligible.first
+            if burst.pending.contains(known.windowID) { return known.windowID }
+            guard known.observation == burst.baseline else { return nil }
+        } else if burst.pending.count == 1 {
+            return burst.arrivals.first
         }
-        let order = frontToBack()
-        if let known, let position = order.firstIndex(of: known.windowID) {
-            eligible.removeAll { order[position...].contains($0) }
-        }
-        return order.first { eligible.contains($0) } ?? eligible.first
+
+        let stack = frontToBack()
+        let cutoff = known.flatMap { stack.firstIndex(of: $0.windowID) } ?? stack.endIndex
+        let choices = burst.pending.subtracting(stack[cutoff...])
+        return stack[..<cutoff].first(where: choices.contains)
+            ?? burst.arrivals.first(where: choices.contains)
     }
 
     /// Drops the burst without recording anything.
     mutating func reset() {
-        pid = nil
-        candidates = []
-        baseline = nil
+        self = Self()
     }
 }
 

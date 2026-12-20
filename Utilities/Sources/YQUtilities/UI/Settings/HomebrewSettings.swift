@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -287,10 +288,10 @@ struct HomebrewSettings: View {
 
     @ViewBuilder
     private var installedPackagesSection: some View {
-        let folded = HomebrewDependencyGraph.display(filteredInstalled,
-                                                      installed: homebrew.installed,
+        let displayed = filteredInstalled
+        let folded = HomebrewDependencyGraph.display(displayed, installed: homebrew.installed,
                                                       groupDependencies: homebrewGroupDependencies)
-        packageSection(l10n.s.homebrewInstalled, count: filteredInstalled.count) {
+        packageSection(l10n.s.homebrewInstalled, count: displayed.count) {
             if homebrew.isLoadingInstalled {
                 loadingRow(l10n.s.homebrewLoading)
             } else if folded.rows.isEmpty && folded.orphans.isEmpty {
@@ -509,23 +510,13 @@ struct HomebrewSettings: View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if homebrew.isLoadingDetails {
-                        ProgressView(l10n.s.homebrewLoading)
-                    }
+                    if homebrew.isLoadingDetails { ProgressView(l10n.s.homebrewLoading) }
                     if let package = homebrew.selectedPackage {
                         packageDetail(package)
                     } else {
                         emptyDetail
                     }
-                    if let tap = homebrew.untrustedTap {
-                        HomebrewTrustCard(tap: tap)
-                    }
-                    if let error = homebrew.errorMessage, !error.isEmpty {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    detailNotices
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -534,8 +525,54 @@ struct HomebrewSettings: View {
         }
     }
 
+    /// A tap can still require approval after a package operation fails.
+    @ViewBuilder
+    private var detailNotices: some View {
+        if let tap = homebrew.untrustedTap {
+            HomebrewTrustCard(tap: tap)
+        }
+        if let message = homebrew.errorMessage, !message.isEmpty {
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private func packageDetail(_ package: HomebrewPackage) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let s = l10n.s
+        let installedText = package.update?.installedText
+        let version = installedText.flatMap { $0.isEmpty ? nil : $0 } ?? package.versionText ?? "-"
+
+        func propose(_ action: HomebrewOperation.Action) {
+            pendingAction = HomebrewPendingAction(action: action, package: package)
+        }
+
+        @ViewBuilder
+        func actions() -> some View {
+            if let status = activeStatus(for: package) {
+                Label(activeActionTitle(for: status), systemImage: "hourglass")
+                    .foregroundStyle(.secondary)
+            } else {
+                let installed = package.isInstalled
+                if !installed || package.hasUpdateAvailable {
+                    Button {
+                        propose(installed ? .upgrade : .install)
+                    } label: {
+                        Label(installed ? s.homebrewUpgrade : s.homebrewInstall,
+                              systemImage: installed ? "arrow.up.circle" : "arrow.down.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                if installed {
+                    Button(role: .destructive) { propose(.uninstall) } label: {
+                        Label(s.homebrewUninstall, systemImage: "trash")
+                    }
+                }
+            }
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(package.displayName)
                     .font(.system(size: 18, weight: .semibold))
@@ -546,60 +583,27 @@ struct HomebrewSettings: View {
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
-
-            if let desc = package.desc, !desc.isEmpty {
-                Text(desc)
+            if let description = package.desc, !description.isEmpty {
+                Text(description)
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
             VStack(alignment: .leading, spacing: 6) {
-                detailRow(l10n.s.homebrewVersion,
-                          package.update?.installedText.isEmpty == false
-                            ? package.update?.installedText ?? "-"
-                            : package.versionText ?? "-")
-                if let update = package.update {
-                    detailRow(l10n.s.homebrewLatestVersion, update.currentVersion)
+                detailRow(s.homebrewVersion, version)
+                if let latest = package.update?.currentVersion {
+                    detailRow(s.homebrewLatestVersion, latest)
                 }
-                detailRow(l10n.s.homebrewDescription, packageKindLabel(package.kind))
+                detailRow(s.homebrewDescription, packageKindLabel(package.kind))
                 if let popularity = package.popularity {
-                    detailRow(l10n.s.homebrewPopularity, popularityDescription(popularity))
+                    detailRow(s.homebrewPopularity, popularityDescription(popularity))
                 }
-                if let homepage = package.homepage,
-                   let url = URL(string: homepage) {
-                    Link(l10n.s.homebrewHomepage, destination: url)
+                if let url = package.homepage.flatMap({ URL(string: $0) }) {
+                    Link(s.homebrewHomepage, destination: url)
                 }
             }
             .font(.caption)
-
-            HStack(spacing: 8) {
-                if let status = activeStatus(for: package) {
-                    Label(activeActionTitle(for: status), systemImage: "hourglass")
-                        .foregroundStyle(.secondary)
-                } else if package.isInstalled {
-                    if package.update != nil {
-                        Button {
-                            pendingAction = HomebrewPendingAction(action: .upgrade, package: package)
-                        } label: {
-                            Label(l10n.s.homebrewUpgrade, systemImage: "arrow.up.circle")
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    Button(role: .destructive) {
-                        pendingAction = HomebrewPendingAction(action: .uninstall, package: package)
-                    } label: {
-                        Label(l10n.s.homebrewUninstall, systemImage: "trash")
-                    }
-                } else {
-                    Button {
-                        pendingAction = HomebrewPendingAction(action: .install, package: package)
-                    } label: {
-                        Label(l10n.s.homebrewInstall, systemImage: "arrow.down.circle")
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-            .disabled(homebrew.isBusy)
+            HStack(spacing: 8) { actions() }
+                .disabled(homebrew.isBusy)
         }
     }
 
@@ -708,16 +712,15 @@ struct HomebrewSettings: View {
     }
 
     private var filteredInstalled: [HomebrewPackage] {
-        let packages: [HomebrewPackage]
+        let kind: HomebrewPackageKind?
         switch installedFilter {
-        case .all:
-            packages = homebrew.installed
-        case .formula:
-            packages = homebrew.installed.filter { $0.kind == .formula }
-        case .cask:
-            packages = homebrew.installed.filter { $0.kind == .cask }
+        case .all: kind = nil
+        case .formula: kind = .formula
+        case .cask: kind = .cask
         }
-        return HomebrewPackageOrdering.updatesFirst(packages)
+        let installed = homebrew.installed
+        let matches = kind.map { wanted in installed.filter { $0.kind == wanted } }
+        return HomebrewPackageOrdering.updatesFirst(matches ?? installed)
     }
 
     private var installedCaskCount: Int {
@@ -748,27 +751,17 @@ struct HomebrewSettings: View {
     }
 
     private func confirmationBody(for action: HomebrewPendingAction) -> String {
-        if action.action == .updateHomebrew {
-            return l10n.s.homebrewConfirmUpdateHomebrewBody
+        func message(_ format: String) -> String {
+            action.package.map { String(format: format, $0.displayName) } ?? ""
         }
-        if action.action == .upgradeAll {
-            return l10n.s.homebrewConfirmUpgradeAllBody
-        }
-        guard let package = action.package else { return "" }
-        let format: String
+        let strings = l10n.s
         switch action.action {
-        case .install:
-            format = l10n.s.homebrewConfirmInstallBodyFormat
-        case .uninstall:
-            format = l10n.s.homebrewConfirmUninstallBodyFormat
-        case .upgrade:
-            format = l10n.s.homebrewConfirmUpgradeBodyFormat
-        case .upgradeAll:
-            return l10n.s.homebrewConfirmUpgradeAllBody
-        case .updateHomebrew:
-            return l10n.s.homebrewConfirmUpdateHomebrewBody
+        case .install: return message(strings.homebrewConfirmInstallBodyFormat)
+        case .uninstall: return message(strings.homebrewConfirmUninstallBodyFormat)
+        case .upgrade: return message(strings.homebrewConfirmUpgradeBodyFormat)
+        case .upgradeAll: return strings.homebrewConfirmUpgradeAllBody
+        case .updateHomebrew: return strings.homebrewConfirmUpdateHomebrewBody
         }
-        return String(format: format, package.displayName)
     }
 
     private func actionTitle(for action: HomebrewPendingAction) -> String {
@@ -783,17 +776,13 @@ struct HomebrewSettings: View {
 
     private func run(_ action: HomebrewPendingAction) {
         pendingAction = nil
-        switch action.action {
-        case .install:
-            if let package = action.package { homebrew.install(package) }
-        case .uninstall:
-            if let package = action.package { homebrew.uninstall(package) }
-        case .upgrade:
-            if let package = action.package { homebrew.upgrade(package) }
-        case .upgradeAll:
-            homebrew.upgradeAll()
-        case .updateHomebrew:
-            homebrew.updateHomebrew()
+        switch (action.action, action.package) {
+        case (.updateHomebrew, _): homebrew.updateHomebrew()
+        case (.upgradeAll, _): homebrew.upgradeAll()
+        case (.install, let item?): homebrew.install(item)
+        case (.uninstall, let item?): homebrew.uninstall(item)
+        case (.upgrade, let item?): homebrew.upgrade(item)
+        case (_, nil): break
         }
     }
 
@@ -809,11 +798,10 @@ struct HomebrewSettings: View {
 
     private func clearSelectionIfHidden() {
         pendingAction = nil
-        guard let selected = homebrew.selectedPackage else { return }
-        let isVisible = (homebrew.searchResults + filteredInstalled).contains { $0.id == selected.id }
-        if !isVisible {
-            homebrew.clearSelection()
-        }
+        guard let id = homebrew.selectedPackage?.id,
+              !homebrew.searchResults.contains(where: { $0.id == id }),
+              !filteredInstalled.contains(where: { $0.id == id }) else { return }
+        homebrew.clearSelection()
     }
 
     private func activeStatus(for package: HomebrewPackage) -> HomebrewOperationStatus? {

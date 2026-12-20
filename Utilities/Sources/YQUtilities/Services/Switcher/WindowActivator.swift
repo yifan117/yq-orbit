@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Separate selection, focus retries and pending close decisions.
 
 import AppKit
 import ApplicationServices
@@ -179,25 +180,8 @@ enum WindowActivator {
             targetsSpecificWindow: item.windowID != nil
         )
         guard let windowID = item.windowID else {
-            let retryState = retry && sourceWasFullscreen
-                ? SwitcherAppActivationRetryState(targetPID: item.pid)
-                : nil
-            activateApp(app, plan: activationPlan)
-            if let bundleURL = app.bundleURL {
-                let configuration = NSWorkspace.OpenConfiguration()
-                configuration.activates = false
-                configuration.addsToRecentItems = false
-                configuration.promptsUserIfNeeded = false
-                NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration)
-            }
-            if let retryState {
-                scheduleAppActivationRetries(targetPID: item.pid,
-                                             sourcePID: retrySourcePID,
-                                             plan: activationPlan,
-                                             state: retryState,
-                                             generation: generation,
-                                             delays: Self.fullscreenFocusRetryDelays)
-            }
+            openWindowlessApp(app, pid: item.pid, plan: activationPlan, source: retrySourcePID,
+                              retries: retry && sourceWasFullscreen, generation: generation)
             return
         }
         // The list's own answer is a hint, not evidence. The state is read
@@ -238,24 +222,18 @@ enum WindowActivator {
         // Keep the baseline before prepare/front. A current all-ID query can
         // validate the earlier complete owner map without copying every
         // window's properties again. Any new ID or missing target falls back.
-        let initialSnapshotTaken = retry || sourceWasFullscreen || item.isFullscreen
-        var knownWindowIDs: Set<CGWindowID> = []
-        var usedValidatedSnapshot = false
-        if initialSnapshotTaken, !targetStartedMinimized,
-           !sourceWasFullscreen, !item.isFullscreen,
-           let windowServerSnapshot {
-            let currentIDs = SpaceWindowBridge.allWindowIDs()
-            if let currentIDs,
-               let validated = windowServerSnapshot.activationWindowIDs(
-                   ownerPID: windowOwnerPID, targetWindowID: windowID,
-                   currentWindowIDs: currentIDs) {
-                knownWindowIDs = validated
-                usedValidatedSnapshot = true
+        let fullscreen = sourceWasFullscreen || item.isFullscreen
+        func baseline() -> Set<CGWindowID> {
+            guard retry || fullscreen else { return [] }
+            if !fullscreen, !targetStartedMinimized, let windowServerSnapshot,
+               let live = SpaceWindowBridge.allWindowIDs(),
+               let ids = windowServerSnapshot.activationWindowIDs(
+                   ownerPID: windowOwnerPID, targetWindowID: windowID, currentWindowIDs: live) {
+                return ids
             }
+            return windowIDs(ownerPID: windowOwnerPID, options: .optionAll)
         }
-        if initialSnapshotTaken, !usedValidatedSnapshot {
-            knownWindowIDs = windowIDs(ownerPID: windowOwnerPID, options: .optionAll)
-        }
+        let knownWindowIDs = baseline()
         watchTargetMinimizeIfNeeded(windowID: windowID,
                                     targetPID: item.pid,
                                     targetWindowOwnerPID: windowOwnerPID,
@@ -277,90 +255,35 @@ enum WindowActivator {
                                        target: targetWindow)
         }
         let writeGuard = SwitcherActivationWriteGuard()
-        if sourceWasFullscreen || item.isFullscreen {
-            let retryState = SwitcherWindowFocusRetryState(
-                targetWindowID: windowID,
-                targetStartedMinimized: targetStartedMinimized,
-                targetWasObservedRestored: liveMinimizedState == false,
-                knownWindowIDs: knownWindowIDs
-            )
-            scheduleInitialMinimizedStateObservation(
-                retryState,
-                windowID: windowID,
-                pid: windowOwnerPID,
-                generation: generation)
-            activateApp(app,
-                        plan: activationPlan,
-                        windowID: windowID,
-                        windowOwnerPID: windowOwnerPID,
-                        generation: generation,
-                        writeGuard: writeGuard)
-            let retryDelays = retry
-                ? Self.fullscreenFocusRetryDelays
-                : [Self.fullscreenFocusRetryDelays[0]]
-            scheduleFocusRetries(windowID: windowID,
-                                 targetPID: item.pid,
-                                 targetWindowOwnerPID: windowOwnerPID,
-                                 sourcePID: sourcePID,
-                                 retrySourcePID: retrySourcePID,
-                                 sourceWindowID: sourceWindowID,
-                                 sourceWindowOwnerPID: sourceWindowOwnerPID,
-                                 state: retryState,
-                                 stagingState: stagingState,
-                                 activationPlan: activationPlan,
-                                 generation: generation,
-                                 writeGuard: writeGuard,
-                                 delays: retryDelays,
-                                 stopsWhenTargetFocused: false)
-            return
+        func observeTarget() -> SwitcherWindowFocusRetryState {
+            let state = SwitcherWindowFocusRetryState(
+                targetWindowID: windowID, targetStartedMinimized: targetStartedMinimized,
+                targetWasObservedRestored: liveMinimizedState == false, knownWindowIDs: knownWindowIDs)
+            scheduleInitialMinimizedStateObservation(state, windowID: windowID,
+                                                     pid: windowOwnerPID, generation: generation)
+            return state
         }
 
-        activateApp(app,
-                    plan: activationPlan,
-                    windowID: windowID,
-                    windowOwnerPID: windowOwnerPID,
-                    generation: generation,
-                    writeGuard: writeGuard)
-        // The first staging of an activation has nothing to skip yet, and no
-        // foreground observation: the source app is the one in front.
-        scheduleSourceStaging(targetWindowID: windowID,
-                              targetPID: item.pid,
-                              targetWindowOwnerPID: windowOwnerPID,
-                              sourcePID: sourcePID,
-                              sourceWindowID: sourceWindowID,
-                              sourceWindowOwnerPID: sourceWindowOwnerPID,
-                              activationPlan: activationPlan,
-                              generation: generation,
-                              writeGuard: writeGuard,
-                              stagingState: stagingState,
-                              observedFrontmostPID: nil)
-
-        guard retry else { return }
-        let retryState = SwitcherWindowFocusRetryState(
-            targetWindowID: windowID,
-            targetStartedMinimized: targetStartedMinimized,
-            targetWasObservedRestored: liveMinimizedState == false,
-            knownWindowIDs: knownWindowIDs
-        )
-        scheduleInitialMinimizedStateObservation(
-            retryState,
-            windowID: windowID,
-            pid: windowOwnerPID,
-            generation: generation)
-        scheduleFocusRetries(windowID: windowID,
-                              targetPID: item.pid,
-                              targetWindowOwnerPID: windowOwnerPID,
-                              sourcePID: sourcePID,
-                              retrySourcePID: retrySourcePID,
-                              sourceWindowID: sourceWindowID,
-                              sourceWindowOwnerPID: sourceWindowOwnerPID,
-                              state: retryState,
-                              stagingState: stagingState,
-                              activationPlan: activationPlan,
-                              generation: generation,
-                              writeGuard: writeGuard,
-                              delays: [focusRetryDelay],
-                              stopsWhenTargetFocused: true)
+        // Fullscreen transitions need an observation before fronting and at
+        // least one delayed pass. Ordinary switches stage the source first.
+        let earlyObservation = fullscreen ? observeTarget() : nil
+        activateApp(app, plan: activationPlan, windowID: windowID, windowOwnerPID: windowOwnerPID,
+                    generation: generation, writeGuard: writeGuard)
+        if !fullscreen {
+            scheduleSourceStaging(
+                targetWindowID: windowID, targetPID: item.pid, targetWindowOwnerPID: windowOwnerPID,
+                sourcePID: sourcePID, sourceWindowID: sourceWindowID, sourceWindowOwnerPID: sourceWindowOwnerPID,
+                activationPlan: activationPlan, generation: generation, writeGuard: writeGuard,
+                stagingState: stagingState, observedFrontmostPID: nil)
+            guard retry else { return }
+        }
+        let delays = fullscreen ? (retry ? fullscreenFocusRetryDelays : [fullscreenFocusRetryDelays[0]])
+                                : [focusRetryDelay]
+        FocusPasses(windowID: windowID, targetPID: item.pid, owner: windowOwnerPID,
+                    sourcePID: sourcePID, retrySourcePID: retrySourcePID, sourceWindowID: sourceWindowID,
+                    sourceWindowOwnerPID: sourceWindowOwnerPID, state: earlyObservation ?? observeTarget(),
+                    stagingState: stagingState, plan: activationPlan, generation: generation,
+                    writeGuard: writeGuard, delays: delays, stopOnFocus: !fullscreen).schedule(0)
     }
 
     static func activate(pid: pid_t,
@@ -411,23 +334,22 @@ enum WindowActivator {
         guard AXIsProcessTrusted() else {
             return FocusedWindowReading(windowID: nil, axError: nil, outcome: .notReadUntrusted)
         }
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.35)
-        var value: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value)
-        guard result == .success else {
-            return FocusedWindowReading(windowID: nil, axError: result, outcome: .readFailed)
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.35)
+        var response: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &response)
+
+        // Only successful reads can supply a window, even if AX left a value on failure.
+        func classify() -> (CGWindowID?, FocusedWindowOutcome) {
+            guard status == .success else { return (nil, .readFailed) }
+            guard let response, CFGetTypeID(response) == AXUIElementGetTypeID() else {
+                return (nil, .noFocusedWindow)
+            }
+            let id = AXWindowResolver.windowID(for: response as! AXUIElement)
+            return (id, id == nil ? .noWindowID : .focusedWindow)
         }
-        guard let value,
-              CFGetTypeID(value) == AXUIElementGetTypeID()
-        else {
-            return FocusedWindowReading(windowID: nil, axError: result, outcome: .noFocusedWindow)
-        }
-        let window = value as! AXUIElement
-        guard let windowID = AXWindowResolver.windowID(for: window) else {
-            return FocusedWindowReading(windowID: nil, axError: result, outcome: .noWindowID)
-        }
-        return FocusedWindowReading(windowID: windowID, axError: result, outcome: .focusedWindow)
+        let (id, outcome) = classify()
+        return FocusedWindowReading(windowID: id, axError: status, outcome: outcome)
     }
 
     /// A window can still be under the pointer and even be reported as
@@ -436,26 +358,25 @@ enum WindowActivator {
     static func readFocusWindows(for ownerPID: pid_t,
                                  completion: @escaping (CGWindowID?, Set<CGWindowID>) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            guard ownerPID > 0, ownerPID != ProcessInfo.processInfo.processIdentifier,
-                  AXIsProcessTrusted() else {
-                DispatchQueue.main.async { completion(nil, []) }
-                return
+            func sample() -> (CGWindowID?, Set<CGWindowID>) {
+                guard ownerPID > 0, ownerPID != ProcessInfo.processInfo.processIdentifier, AXIsProcessTrusted()
+                else { return (nil, []) }
+                let app = AXUIElementCreateApplication(ownerPID)
+                var value: CFTypeRef?
+                guard AXUIElementSetMessagingTimeout(app, 0.25) == .success,
+                      AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+                      let windows = value as? [AXUIElement] else { return (nil, []) }
+                let listed = Set(windows.compactMap(AXWindowResolver.windowID(for:)))
+                let reading = focusedWindowReading(for: ownerPID)
+                // A lost-focus record can leave no key window. An unreadable
+                // focus must never authorise a transfer.
+                switch reading.outcome {
+                case .focusedWindow, .noFocusedWindow: return (reading.windowID, listed)
+                default: return (reading.windowID, reading.axError == .noValue ? listed : [])
+                }
             }
-            let app = AXUIElementCreateApplication(ownerPID)
-            var value: CFTypeRef?
-            guard AXUIElementSetMessagingTimeout(app, 0.25) == .success,
-                  AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
-                  let windows = value as? [AXUIElement] else {
-                DispatchQueue.main.async { completion(nil, []) }
-                return
-            }
-            let listed = Set(windows.compactMap { AXWindowResolver.windowID(for: $0) })
-            let focus = focusedWindowReading(for: ownerPID)
-            // The lost-focus record can leave the app with no key window.
-            // An unreadable focus is not evidence of that transition.
-            let known = focus.outcome == .focusedWindow || focus.outcome == .noFocusedWindow
-                || focus.axError == .noValue
-            DispatchQueue.main.async { completion(focus.windowID, known ? listed : []) }
+            let (focus, ids) = sample()
+            DispatchQueue.main.async { completion(focus, ids) }
         }
     }
 
@@ -468,33 +389,38 @@ enum WindowActivator {
     static func restoreFrameAfterDockHold(_ item: SwitcherItem, original: CGRect,
                                          heldVisibleFrame: CGRect) {
         guard Permissions.shared.accessibility, let windowID = item.windowID else { return }
-        let app = AXUIElementCreateApplication(item.windowOwnerPID)
-        AXUIElementSetMessagingTimeout(app, 0.35)
-        guard let window = axElement(windowID: windowID, in: app, pid: item.windowOwnerPID),
+        let owner = item.windowOwnerPID
+        let application = AXUIElementCreateApplication(owner)
+        AXUIElementSetMessagingTimeout(application, 0.35)
+        guard let window = axElement(windowID: windowID, in: application, pid: owner),
               !boolAttribute(window, "AXFullScreen", default: true),
               minimizedState(of: window) == false else { return }
-        var positionValue: CFTypeRef?
-        var sizeValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &positionValue) == .success,
-              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeValue) == .success,
-              let positionValue, CFGetTypeID(positionValue) == AXValueGetTypeID(),
-              let sizeValue, CFGetTypeID(sizeValue) == AXValueGetTypeID() else { return }
-        var origin = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(positionValue as! AXValue, .cgPoint, &origin),
-              AXValueGetValue(sizeValue as! AXValue, .cgSize, &size),
-              DockPreviewFrameSupport.wasConstrained(CGRect(origin: origin, size: size),
-                                                     original: original, visibleFrame: heldVisibleFrame)
+
+        func geometry(_ key: CFString) -> AXValue? {
+            var raw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(window, key, &raw) == .success,
+                  let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+            return (raw as! AXValue)
+        }
+
+        let position = kAXPositionAttribute as CFString
+        let size = kAXSizeAttribute as CFString
+        var current = CGRect.zero
+        guard let point = geometry(position), let extent = geometry(size),
+              AXValueGetValue(point, .cgPoint, &current.origin),
+              AXValueGetValue(extent, .cgSize, &current.size),
+              DockPreviewFrameSupport.wasConstrained(current, original: original, visibleFrame: heldVisibleFrame)
         else { return }
-        origin = original.origin
-        size = original.size
-        guard let position = AXValueCreate(.cgPoint, &origin),
-              let dimensions = AXValueCreate(.cgSize, &size) else { return }
+
+        var destination = original
+        guard let origin = AXValueCreate(.cgPoint, &destination.origin),
+              let dimensions = AXValueCreate(.cgSize, &destination.size) else { return }
         let suspension = EnhancedUserInterfaceSuspension.suspend(forAppOf: window)
         defer { suspension?.resume() }
-        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
-        AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, dimensions)
-        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
+        // Resizing can shift the origin. Reassert it even if a write failed.
+        for (key, value) in [(position, origin), (size, dimensions), (position, origin)] {
+            AXUIElementSetAttributeValue(window, key, value)
+        }
     }
 
     /// The Accessibility element of one window of an app, resolved for the
@@ -619,38 +545,33 @@ enum WindowActivator {
     @discardableResult
     static func setWindowMinimized(_ minimized: Bool, windowID: CGWindowID, pid: pid_t) -> Bool {
         if pid == ProcessInfo.processInfo.processIdentifier {
-            guard let window = NSApp.windows.first(where: { $0.windowNumber == Int(windowID) }) else { return false }
-            if minimized {
-                window.miniaturize(nil)
-            } else {
-                window.deminiaturize(nil)
-            }
+            guard let local = NSApp.windows.first(where: { $0.windowNumber == Int(windowID) }) else { return false }
+            if minimized { local.miniaturize(nil) } else { local.deminiaturize(nil) }
             return true
         }
 
         guard Permissions.shared.accessibility else { return false }
-        let axApp = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(axApp, 0.35)
-        guard let axWindow = axElement(windowID: windowID, in: axApp, pid: pid) else { return false }
-        if minimizedState(of: axWindow) == minimized { return true }
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.35)
+        guard let target = axElement(windowID: windowID, in: application, pid: pid) else { return false }
 
-        let setResult = AXUIElementSetAttributeValue(axWindow,
-                                                     kAXMinimizedAttribute as CFString,
-                                                     minimized ? kCFBooleanTrue : kCFBooleanFalse)
-        if setResult == .success, minimizedState(of: axWindow) == minimized {
+        func pressMinimize() -> Bool {
+            guard let button = elementAttribute(target, kAXMinimizeButtonAttribute as String),
+                  boolAttribute(button, kAXEnabledAttribute as String, default: true) else { return false }
+            return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+        }
+
+        guard minimizedState(of: target) != minimized else { return true }
+        let value: CFBoolean = minimized ? kCFBooleanTrue : kCFBooleanFalse
+        switch AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, value) {
+        case .success:
+            // An accepted write counts even when the animation delays readback.
+            let confirmed = minimizedState(of: target) == minimized
+            if !confirmed && minimized { _ = pressMinimize() }
             return true
+        default:
+            return minimized && pressMinimize()
         }
-
-        guard minimized else {
-            return setResult == .success
-        }
-        guard let minimizeButton = elementAttribute(axWindow, kAXMinimizeButtonAttribute as String),
-              boolAttribute(minimizeButton, kAXEnabledAttribute as String, default: true)
-        else {
-            return setResult == .success
-        }
-        return AXUIElementPerformAction(minimizeButton, kAXPressAction as CFString) == .success
-            || setResult == .success
     }
 
     /// True means the close request was delivered or its response timed out;
@@ -659,30 +580,33 @@ enum WindowActivator {
                             appPID: pid_t,
                             windowOwnerPID: pid_t,
                             authorize: () -> Bool) -> Bool {
+        // Resolve an actionable control before claiming the event. Resolution
+        // may run a nested event loop, so both paths authorise at dispatch.
+        let perform: () -> Bool
         if appPID == ProcessInfo.processInfo.processIdentifier {
-            guard let window = NSApp.windows.first(where: { $0.windowNumber == Int(windowID) }),
-                  authorize() else { return false }
-            window.close()
-            return true
+            guard let local = NSApp.windows.first(where: { $0.windowNumber == Int(windowID) }) else { return false }
+            perform = {
+                local.close()
+                return true
+            }
+        } else {
+            guard Permissions.shared.accessibility else { return false }
+            let owner = AXUIElementCreateApplication(windowOwnerPID)
+            AXUIElementSetMessagingTimeout(owner, 0.35)
+            guard let target = closableElement(windowID: windowID, in: owner, pid: windowOwnerPID),
+                  let button = elementAttribute(target, kAXCloseButtonAttribute as String) else { return false }
+            AXUIElementSetMessagingTimeout(button, 0.35)
+            guard boolAttribute(button, kAXEnabledAttribute as String, default: true) else { return false }
+            perform = {
+                AutoQuitService.shared.recordProgrammaticCloseRequest(pid: appPID)
+                switch AXUIElementPerformAction(button, kAXPressAction as CFString) {
+                // A modal save prompt can outlive the AX deadline. Do not retry.
+                case .success, .cannotComplete: return true
+                default: return false
+                }
+            }
         }
-
-        guard Permissions.shared.accessibility else { return false }
-        let axApp = AXUIElementCreateApplication(windowOwnerPID)
-        AXUIElementSetMessagingTimeout(axApp, 0.35)
-        guard let axWindow = closableElement(windowID: windowID, in: axApp, pid: windowOwnerPID),
-              let closeButton = elementAttribute(axWindow, kAXCloseButtonAttribute as String)
-        else { return false }
-        // AX timeouts belong to each object, not its children.
-        AXUIElementSetMessagingTimeout(closeButton, 0.35)
-        guard boolAttribute(closeButton, kAXEnabledAttribute as String, default: true),
-              authorize() else { return false }
-
-        AutoQuitService.shared.recordProgrammaticCloseRequest(pid: appPID)
-        let result = AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
-        // A save dialog may keep an action callback inside a modal loop until
-        // it times out. The request can already have arrived; never press again
-        // or leave fullscreen merely because its answer was cannotComplete.
-        return result == .success || result == .cannotComplete
+        return authorize() && perform()
     }
 
     /// Reuse the shared resolver for published and hidden-Space windows,
@@ -716,24 +640,21 @@ enum WindowActivator {
                                                 completion: @escaping (Bool) -> Void) {
         guard let windowID = item.windowID else { completion(false); return }
         var requestGeneration = windowCloseGeneration
-        var decision: Bool?
+        enum ClaimState { case unclaimed, claimed, denied }
+        var ownership = ClaimState.unclaimed
         func current() -> Bool {
-            decision != false && isCurrent?() != false && windowCloseGeneration == requestGeneration
+            ownership != .denied && isCurrent?() != false && requestGeneration == windowCloseGeneration
         }
-        // Resolve first. Even cancellation of a previous request can change
-        // focus or start a newer close, so claim the event before cancelling.
         func authorize() -> Bool {
-            guard current() else {
-                decision = false
-                return false
-            }
-            if decision == true { return true }
-            decision = claim()
-            guard decision == true else { return false }
+            guard current() else { ownership = .denied; return false }
+            if ownership == .claimed { return true }
+            guard claim() else { ownership = .denied; return false }
+            ownership = .claimed
             windowCloseGeneration &+= 1
             requestGeneration = windowCloseGeneration
-            guard let pending = pendingWindowClose else { return true }
-            pending.cancel()
+            // Cancelling the older request may synchronously start another.
+            guard let old = pendingWindowClose else { return true }
+            old.cancel()
             return current() && pendingWindowClose == nil
         }
         // Non-switcher callers already own their event.
@@ -747,19 +668,26 @@ enum WindowActivator {
         let foregroundWindowID = observesCloseResult ? foregroundPID.flatMap { focusedWindowID(for: $0) } : nil
         let requested = closeWindow(windowID: windowID, appPID: item.pid, windowOwnerPID: item.windowOwnerPID,
                                     authorize: authorize)
-        if requested && !observesCloseResult {
-            completion(true)
+        if requested && !observesCloseResult { completion(true); return }
+        guard current() else { completion(requested); return }
+
+        enum NextStep { case observe, exitFullscreen, reveal }
+        let next: NextStep
+        if requested {
+            next = .observe
+        } else if leaveFullscreenToClose(windowID: windowID, pid: item.windowOwnerPID, authorize: authorize) {
+            next = .exitFullscreen
+        } else if observesCloseResult {
+            next = .reveal
+        } else {
+            completion(false)
             return
         }
-        guard current() else { completion(requested); return }
-        let leavesFullscreen = !requested && leaveFullscreenToClose(windowID: windowID, pid: item.windowOwnerPID,
-                                                                   authorize: authorize)
-        let needsReveal = !requested && !leavesFullscreen
-        guard (!needsReveal || observesCloseResult), authorize() else { completion(requested); return }
+        guard authorize() else { completion(requested); return }
         let pending = SwitcherPendingWindowClose(item: item,
-                                                 restoresHiddenApp: needsReveal && appNeedsReveal,
-                                                 usesSpaceHop: needsReveal && windowNeedsSpaceHop,
-                                                 leavesFullscreen: leavesFullscreen,
+                                                 restoresHiddenApp: next == .reveal && appNeedsReveal,
+                                                 usesSpaceHop: next == .reveal && windowNeedsSpaceHop,
+                                                 leavesFullscreen: next == .exitFullscreen,
                                                  observesCloseResult: observesCloseResult,
                                                  closeWasRequested: requested,
                                                  generation: generation,
@@ -789,10 +717,14 @@ enum WindowActivator {
                                                 verifyPublished: Bool = false) -> Bool? {
         let raw = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]]
         if let raw, !raw.isEmpty {
-            let matches = raw.filter { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID }
-            return !matches.isEmpty && matches.allSatisfy {
-                ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == ownerPID
+            var found = false
+            for record in raw where (record[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID {
+                guard (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == ownerPID else {
+                    return false
+                }
+                found = true
             }
+            return found
         }
         // The enumerator also lists AX-only windows. Only a published, exact
         // window can authorize a request without a WindowServer record.
@@ -832,67 +764,48 @@ enum WindowActivator {
         func scheduleFocusWindow(windowID: CGWindowID,
                                  ownerPID: pid_t,
                                  fallsBackToCooperativeActivation: Bool) {
+            func recoverOnMain() {
+                guard isCurrent(), isActivationTargetFrontmost(app, windowOwnerPID: ownerPID) else { return }
+                activateAppCooperatively(app, allWindows: false)
+            }
+
             activationAXQueue.async {
                 guard isCurrent() else { return }
-                let focused = focusWindow(windowID: windowID,
-                                          pid: ownerPID,
-                                          makeAppFrontmost: false,
-                                          generation: generation,
-                                          writeGuard: writeGuard)
-                guard !focused, fallsBackToCooperativeActivation, isCurrent() else { return }
-                activationMainQueue.async {
-                    guard isCurrent(),
-                          isActivationTargetFrontmost(app, windowOwnerPID: ownerPID) else { return }
-                    activateAppCooperatively(app,
-                                              allWindows: false)
-                }
+                if focusWindow(windowID: windowID, pid: ownerPID, makeAppFrontmost: false,
+                               generation: generation, writeGuard: writeGuard) { return }
+                // Only a private activation that succeeded can still need this fallback.
+                guard fallsBackToCooperativeActivation, isCurrent() else { return }
+                activationMainQueue.async { recoverOnMain() }
             }
         }
 
-        if case .exactWindow(let exactWindowID) = SwitcherSupport.appActivationRoute(plan: plan,
-                                                                                     windowID: windowID) {
-            guard isCurrent() else { return }
-            let ownerPID = windowOwnerPID ?? app.processIdentifier
-            if ownerPID != app.processIdentifier {
-                activateAppCooperatively(app,
-                                         allWindows: false)
-                guard isCurrent() else { return }
+        guard case let .exactWindow(id) = SwitcherSupport.appActivationRoute(plan: plan, windowID: windowID)
+        else {
+            activateAppCooperatively(app, allWindows: plan.activateAllWindows)
+            if let windowID {
+                scheduleFocusWindow(windowID: windowID, ownerPID: windowOwnerPID ?? app.processIdentifier,
+                                    fallsBackToCooperativeActivation: false)
             }
-            let fronted = SpaceWindowBridge.frontWindow(exactWindowID, ownerPID: ownerPID)
-            // Calls without a cancellation generation retain their legacy synchronous behavior.
-            if generation == nil {
-                if fronted,
-                   focusWindow(windowID: exactWindowID,
-                               pid: ownerPID,
-                               makeAppFrontmost: false) {
-                    return
-                }
-                activateAppCooperatively(app,
-                                         allWindows: false)
-                if let windowID {
-                    focusWindow(windowID: windowID,
-                                pid: windowOwnerPID ?? app.processIdentifier,
-                                makeAppFrontmost: false)
-                }
-                return
-            }
-            guard isCurrent() else { return }
-            if !fronted {
-                activateAppCooperatively(app,
-                                         allWindows: false)
-            }
-            scheduleFocusWindow(windowID: exactWindowID,
-                                ownerPID: ownerPID,
-                                fallsBackToCooperativeActivation: fronted)
             return
         }
 
-        activateAppCooperatively(app,
-                                 allWindows: plan.activateAllWindows)
-        if let windowID {
-            scheduleFocusWindow(windowID: windowID,
-                                ownerPID: windowOwnerPID ?? app.processIdentifier,
-                                fallsBackToCooperativeActivation: false)
+        guard isCurrent() else { return }
+        let owner = windowOwnerPID ?? app.processIdentifier
+        if owner != app.processIdentifier {
+            activateAppCooperatively(app, allWindows: false)
+            guard isCurrent() else { return }
+        }
+        let delivered = SpaceWindowBridge.frontWindow(id, ownerPID: owner)
+        if generation != nil {
+            guard isCurrent() else { return }
+            if !delivered { activateAppCooperatively(app, allWindows: false) }
+            scheduleFocusWindow(windowID: id, ownerPID: owner, fallsBackToCooperativeActivation: delivered)
+        } else if !delivered || !focusWindow(windowID: id, pid: owner, makeAppFrontmost: false) {
+            // Unguarded callers require synchronous fallback before returning.
+            activateAppCooperatively(app, allWindows: false)
+            if let windowID {
+                focusWindow(windowID: windowID, pid: windowOwnerPID ?? app.processIdentifier, makeAppFrontmost: false)
+            }
         }
     }
 
@@ -1067,194 +980,106 @@ enum WindowActivator {
         return focusedWindowWasConsumed
     }
 
-    private static func scheduleFocusRetries(windowID: CGWindowID,
-                                             targetPID: pid_t,
-                                             targetWindowOwnerPID: pid_t,
-                                             sourcePID: pid_t?,
-                                             retrySourcePID: pid_t?,
-                                             sourceWindowID: CGWindowID?,
-                                             sourceWindowOwnerPID: pid_t?,
-                                             state: SwitcherWindowFocusRetryState,
-                                             stagingState: SwitcherSourceStagingState,
-                                             activationPlan: SwitcherActivationPlan,
-                                             generation: UInt64,
-                                             writeGuard: SwitcherActivationWriteGuard,
-                                             delays: [TimeInterval],
-                                             stopsWhenTargetFocused: Bool = false,
-                                             scheduledAt: DispatchTime = .now(),
-                                             delayIndex: Int = 0) {
-        guard delays.indices.contains(delayIndex) else { return }
-        let delay = delays[delayIndex]
-        // Every delay remains anchored to this chain's original schedule time.
-        let deadline = scheduledAt + delay
-        DispatchQueue.main.asyncAfter(deadline: deadline) {
-            // Retry state belongs to main. Stale passes never enter the AX queue.
-            guard writeGuard.isActive, state.isActive else {
-                return
+    /// One immutable itinerary per selection. Only main decides to advance
+    /// to the next deadline. AX reads and writes each use their own serial queue.
+    private struct FocusPasses {
+        let windowID: CGWindowID
+        let targetPID: pid_t
+        let owner: pid_t
+        let sourcePID: pid_t?
+        let retrySourcePID: pid_t?
+        let sourceWindowID: CGWindowID?
+        let sourceWindowOwnerPID: pid_t?
+        let state: SwitcherWindowFocusRetryState
+        let stagingState: SwitcherSourceStagingState
+        let plan: SwitcherActivationPlan
+        let generation: UInt64
+        let writeGuard: SwitcherActivationWriteGuard
+        let delays: [TimeInterval]
+        let stopOnFocus: Bool
+        private let origin = DispatchTime.now()
+
+        private var current: Bool { isCurrentActivation(generation) && writeGuard.isActive }
+        private var foreground: pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+
+        func schedule(_ index: Int) {
+            guard delays.indices.contains(index) else { return }
+            DispatchQueue.main.asyncAfter(deadline: origin + delays[index]) {
+                guard current, state.isActive else { return }
+                runObservation {
+                    guard current else { return }
+                    let snapshot = readFocusRetryReadings(windowID: windowID, targetWindowOwnerPID: owner)
+                    DispatchQueue.main.async { inspect(snapshot, index: index) }
+                }
             }
-            guard isCurrentActivation(generation) else {
+        }
+
+        private func inspect(_ snapshot: FocusRetryReadings, index: Int) {
+            guard current, state.isActive else { return }
+            let before = foreground
+            guard needsFocusedWindowRead(targetPID: targetPID, sourcePID: retrySourcePID,
+                                         targetWindowOwnerPID: owner, frontmostPID: before,
+                                         readings: snapshot, state: state, stopsWhenTargetFocused: stopOnFocus)
+            else {
+                prepare(snapshot, index: index, before: before, after: nil)
                 return
             }
             runObservation {
-                // The baseline this pass compares against was read on this
-                // lane before the pass was queued, so the lane's order is the
-                // join: the baseline has answered by the time this pass
-                // looks at the owner's windows.
-                guard isCurrentActivation(generation), writeGuard.isActive else {
-                    return
-                }
-                let readings = readFocusRetryReadings(
-                    windowID: windowID,
-                    targetWindowOwnerPID: targetWindowOwnerPID)
+                guard current else { return }
+                let focused = focusedWindowReading(for: owner).windowID
+                var ids = snapshot.targetWindowIDs
+                if let focused { ids.insert(focused) }
+                let answer = FocusRetryReadings(minimizedState: snapshot.minimizedState,
+                                                targetWindowIDs: ids, focusedWindowID: focused)
                 DispatchQueue.main.async {
-                    guard writeGuard.isActive, state.isActive else {
-                        return
-                    }
-                    guard isCurrentActivation(generation) else {
-                        return
-                    }
-                    let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                    let needsFocusedWindow = needsFocusedWindowRead(
-                        targetPID: targetPID,
-                        sourcePID: retrySourcePID,
-                        targetWindowOwnerPID: targetWindowOwnerPID,
-                        frontmostPID: frontmostPID,
-                        readings: readings,
-                        state: state,
-                        stopsWhenTargetFocused: stopsWhenTargetFocused
-                    )
-                    let continueWithReadings: (FocusRetryReadings, pid_t?, (() -> pid_t?)?) -> Void = {
-                        finalReadings, initialFrontmostPID, postQueryFrontmostPID in
-                        let shouldContinue = shouldContinueFocusRetry(
-                            windowID: windowID,
-                            targetPID: targetPID,
-                            targetWindowOwnerPID: targetWindowOwnerPID,
-                            sourcePID: retrySourcePID,
-                            state: state,
-                            readings: finalReadings,
-                            frontmostPID: initialFrontmostPID,
-                            frontmostAfterFocusQueryPID: postQueryFrontmostPID,
-                            stopsWhenTargetFocused: stopsWhenTargetFocused)
-                        guard shouldContinue else {
-                            writeGuard.invalidate()
-                            return
-                        }
-                        guard writeGuard.isActive,
-                              let app = NSRunningApplication(processIdentifier: targetPID),
-                              !app.isTerminated else { return }
-                        activationAXQueue.async {
-                            guard isCurrentActivation(generation), writeGuard.isActive else { return }
-                            prepareWindowForActivation(windowID: windowID,
-                                                       pid: targetWindowOwnerPID,
-                                                       generation: generation,
-                                                       writeGuard: writeGuard)
-                            guard isCurrentActivation(generation), writeGuard.isActive else { return }
-                            DispatchQueue.main.async {
-                                guard isCurrentActivation(generation), writeGuard.isActive else { return }
-                                // One foreground sample decides this round and
-                                // the source staging below, so the two cannot
-                                // disagree about who is in front.
-                                let observedFrontmostPID =
-                                    NSWorkspace.shared.frontmostApplication?.processIdentifier
-                                let shouldStillContinue = shouldContinueFocusRetry(
-                                    windowID: windowID,
-                                    targetPID: targetPID,
-                                    targetWindowOwnerPID: targetWindowOwnerPID,
-                                    sourcePID: retrySourcePID,
-                                    state: state,
-                                    readings: finalReadings,
-                                    frontmostPID: observedFrontmostPID,
-                                    stopsWhenTargetFocused: stopsWhenTargetFocused
-                                )
-                                guard shouldStillContinue else {
-                                    writeGuard.invalidate()
-                                    return
-                                }
-                                guard let app = NSRunningApplication(processIdentifier: targetPID),
-                                      !app.isTerminated else { return }
-                                activateApp(app,
-                                            plan: activationPlan,
-                                            windowID: windowID,
-                                            windowOwnerPID: targetWindowOwnerPID,
-                                            generation: generation,
-                                            writeGuard: writeGuard)
-                                // The source window is only in front again when
-                                // the user went back to it. The target's own
-                                // activation in this round brought the target
-                                // forward, so the source is behind it unless
-                                // the observation above said otherwise.
-                                scheduleSourceStaging(
-                                    targetWindowID: windowID,
-                                    targetPID: targetPID,
-                                    targetWindowOwnerPID: targetWindowOwnerPID,
-                                    sourcePID: sourcePID,
-                                    sourceWindowID: sourceWindowID,
-                                    sourceWindowOwnerPID: sourceWindowOwnerPID,
-                                    activationPlan: activationPlan,
-                                    generation: generation,
-                                    writeGuard: writeGuard,
-                                    stagingState: stagingState,
-                                    observedFrontmostPID: observedFrontmostPID
-                                )
-                                scheduleFocusRetries(
-                                    windowID: windowID,
-                                    targetPID: targetPID,
-                                    targetWindowOwnerPID: targetWindowOwnerPID,
-                                    sourcePID: sourcePID,
-                                    retrySourcePID: retrySourcePID,
-                                    sourceWindowID: sourceWindowID,
-                                    sourceWindowOwnerPID: sourceWindowOwnerPID,
-                                    state: state,
-                                    stagingState: stagingState,
-                                    activationPlan: activationPlan,
-                                    generation: generation,
-                                    writeGuard: writeGuard,
-                                    delays: delays,
-                                    stopsWhenTargetFocused: stopsWhenTargetFocused,
-                                    scheduledAt: scheduledAt,
-                                    delayIndex: delayIndex + 1
-                                )
-                            }
-                        }
-                    }
-                    guard needsFocusedWindow else {
-                        continueWithReadings(readings, frontmostPID, nil)
-                        return
-                    }
-                    runObservation {
-                        guard isCurrentActivation(generation), writeGuard.isActive else {
-                            return
-                        }
-                        let focusedWindowID = readFocusRetryFocusedWindowID(
-                            ownerPID: targetWindowOwnerPID,
-                            targetWindowID: windowID,
-                            generation: generation
-                        )
-                        let finalReadings = FocusRetryReadings(
-                            minimizedState: readings.minimizedState,
-                            targetWindowIDs: focusedWindowID.map {
-                                readings.targetWindowIDs.union([$0])
-                            } ?? readings.targetWindowIDs,
-                            focusedWindowID: focusedWindowID
-                        )
-                        DispatchQueue.main.async {
-                            guard isCurrentActivation(generation) else {
-                                return
-                            }
-                            guard writeGuard.isActive, state.isActive else {
-                                return
-                            }
-                            let postQueryFrontmostPID =
-                                NSWorkspace.shared.frontmostApplication?.processIdentifier
-                            continueWithReadings(
-                                finalReadings,
-                                frontmostPID,
-                                { postQueryFrontmostPID }
-                            )
-                        }
-                    }
+                    guard current, state.isActive else { return }
+                    // A missing foreground after the read is still an observation.
+                    let after = foreground
+                    prepare(answer, index: index, before: before, after: { after })
                 }
             }
+        }
+
+        private func liveTarget(_ snapshot: FocusRetryReadings, front: pid_t?,
+                                after: (() -> pid_t?)? = nil) -> NSRunningApplication? {
+            guard shouldContinueFocusRetry(
+                windowID: windowID, targetPID: targetPID, targetWindowOwnerPID: owner,
+                sourcePID: retrySourcePID, state: state, readings: snapshot, frontmostPID: front,
+                frontmostAfterFocusQueryPID: after, stopsWhenTargetFocused: stopOnFocus)
+            else {
+                writeGuard.invalidate()
+                return nil
+            }
+            guard writeGuard.isActive, let app = NSRunningApplication(processIdentifier: targetPID),
+                  !app.isTerminated else { return nil }
+            return app
+        }
+
+        private func prepare(_ snapshot: FocusRetryReadings, index: Int, before: pid_t?, after: (() -> pid_t?)?) {
+            guard liveTarget(snapshot, front: before, after: after) != nil else { return }
+            activationAXQueue.async {
+                guard current else { return }
+                prepareWindowForActivation(windowID: windowID, pid: owner,
+                                           generation: generation, writeGuard: writeGuard)
+                guard current else { return }
+                DispatchQueue.main.async { commit(snapshot, index: index) }
+            }
+        }
+
+        private func commit(_ snapshot: FocusRetryReadings, index: Int) {
+            guard current else { return }
+            // Check who is in front again after the AX writes and use the
+            // very same sample when deciding whether to restage the source.
+            let front = foreground
+            guard let app = liveTarget(snapshot, front: front) else { return }
+            activateApp(app, plan: plan, windowID: windowID, windowOwnerPID: owner,
+                        generation: generation, writeGuard: writeGuard)
+            scheduleSourceStaging(
+                targetWindowID: windowID, targetPID: targetPID, targetWindowOwnerPID: owner,
+                sourcePID: sourcePID, sourceWindowID: sourceWindowID, sourceWindowOwnerPID: sourceWindowOwnerPID,
+                activationPlan: plan, generation: generation, writeGuard: writeGuard,
+                stagingState: stagingState, observedFrontmostPID: front)
+            schedule(index + 1)
         }
     }
 
@@ -1264,42 +1089,41 @@ enum WindowActivator {
                                                      state: SwitcherAppActivationRetryState,
                                                      generation: UInt64,
                                                      delays: [TimeInterval]) {
-        guard !delays.isEmpty else {
-            state.invalidate()
-            return
+        func attempt() -> Bool {
+            guard state.isActive, isCurrentActivation(generation) else { return false }
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            state.observe(frontmostPID: front)
+            guard SwitcherSupport.shouldContinueAppActivationRetry(
+                targetPID: targetPID, sourcePID: sourcePID, frontmostPID: front,
+                targetWasObservedFrontmost: state.targetWasObservedFrontmost),
+                let app = NSRunningApplication(processIdentifier: targetPID), !app.isTerminated
+            else { return false }
+            activateApp(app, plan: plan)
+            return true
         }
-        for (index, delay) in delays.enumerated() {
-            let deadline = DispatchTime.now() + delay
-            DispatchQueue.main.asyncAfter(deadline: deadline) {
-                guard state.isActive else {
-                    state.invalidate()
-                    return
-                }
-                guard isCurrentActivation(generation) else {
-                    state.invalidate()
-                    return
-                }
-                let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                state.observe(frontmostPID: frontmostPID)
-                guard SwitcherSupport.shouldContinueAppActivationRetry(
-                    targetPID: targetPID,
-                    sourcePID: sourcePID,
-                    frontmostPID: frontmostPID,
-                    targetWasObservedFrontmost: state.targetWasObservedFrontmost
-                ) else {
-                    state.invalidate()
-                    return
-                }
-                guard let app = NSRunningApplication(processIdentifier: targetPID),
-                      !app.isTerminated else {
-                    state.invalidate()
-                    return
-                }
-                activateApp(app, plan: plan)
-                if index == delays.count - 1 {
-                    state.invalidate()
-                }
+        guard let last = delays.indices.last else { state.invalidate(); return }
+        for index in delays.indices {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delays[index]) {
+                if !attempt() || index == last { state.invalidate() }
             }
+        }
+    }
+
+    private static func openWindowlessApp(_ app: NSRunningApplication, pid: pid_t, plan: SwitcherActivationPlan,
+                                          source: pid_t?, retries: Bool, generation: UInt64) {
+        // Observe before activation so even a synchronous change is recorded.
+        let observer = retries ? SwitcherAppActivationRetryState(targetPID: pid) : nil
+        activateApp(app, plan: plan)
+        if let url = app.bundleURL {
+            let options = NSWorkspace.OpenConfiguration()
+            options.activates = false
+            options.addsToRecentItems = false
+            options.promptsUserIfNeeded = false
+            NSWorkspace.shared.openApplication(at: url, configuration: options)
+        }
+        if let observer {
+            scheduleAppActivationRetries(targetPID: pid, sourcePID: source, plan: plan,
+                                         state: observer, generation: generation, delays: fullscreenFocusRetryDelays)
         }
     }
 
@@ -1438,36 +1262,25 @@ enum WindowActivator {
     fileprivate static func restoreSourceAfterTargetMinimizeIntent(_ restore: SwitcherWindowMinimizeRestore,
                                                                    keepPending: Bool = false,
                                                                    allowSystemPromotion: Bool = false) {
-        guard pendingMinimizeRestore === restore,
-              isCurrentActivation(restore.generation) else { return }
-        let reportedFrontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let frontmostPID = reportedFrontmostPID == restore.targetWindowOwnerPID
-            ? restore.targetPID
-            : reportedFrontmostPID
-        guard SwitcherSupport.shouldRestoreSourceAfterTargetMinimizeIntent(
-                targetPID: restore.targetPID,
-                sourcePID: restore.sourcePID,
-                frontmostPID: frontmostPID,
-                focusedWindowID: { () -> CGWindowID? in
-                    let reading = focusedWindowReading(for: restore.targetWindowOwnerPID)
-                    return reading.windowID
-                }(),
-                targetWindowID: restore.windowID,
-                targetIsMinimized: windowIsMinimized(windowID: restore.windowID,
-                                                     pid: restore.targetWindowOwnerPID),
-                frontmostMatchesTargetBundle: restore.matchesTargetBundle(frontmostPID),
-                frontmostCanBeSystemPromotion: allowSystemPromotion) else { return }
-        guard activateSource(pid: restore.sourcePID,
-                             windowID: restore.sourceWindowID,
-                             windowOwnerPID: restore.sourceWindowOwnerPID,
-                             generation: restore.generation) else {
-            cancelPendingMinimizeRestore()
-            return
-        }
+        guard restore === pendingMinimizeRestore, isCurrentActivation(restore.generation) else { return }
 
-        if !keepPending {
-            cancelPendingMinimizeRestore()
-        }
+        let owner = restore.targetWindowOwnerPID
+        let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let front = foreground == owner ? restore.targetPID : foreground
+        // Leave both AX probes lazy. The policy can reject a different
+        // foreground app without querying either window.
+        let shouldReturn = SwitcherSupport.shouldRestoreSourceAfterTargetMinimizeIntent(
+            targetPID: restore.targetPID, sourcePID: restore.sourcePID, frontmostPID: front,
+            focusedWindowID: focusedWindowID(for: owner), targetWindowID: restore.windowID,
+            targetIsMinimized: windowIsMinimized(windowID: restore.windowID, pid: owner),
+            frontmostMatchesTargetBundle: restore.matchesTargetBundle(front),
+            frontmostCanBeSystemPromotion: allowSystemPromotion)
+        guard shouldReturn else { return }
+
+        let activated = activateSource(pid: restore.sourcePID, windowID: restore.sourceWindowID,
+                                       windowOwnerPID: restore.sourceWindowOwnerPID,
+                                       generation: restore.generation)
+        if !activated || !keepPending { cancelPendingMinimizeRestore() }
     }
 
     @discardableResult
@@ -1475,24 +1288,24 @@ enum WindowActivator {
                                        windowID: CGWindowID?,
                                        windowOwnerPID: pid_t?,
                                        generation: UInt64? = nil) -> Bool {
-        guard generation.map({ isCurrentActivation($0) }) ?? true,
-              let sourceApp = NSRunningApplication(processIdentifier: pid),
-              !sourceApp.isTerminated else { return false }
-
-        if sourceApp.isHidden { sourceApp.unhide() }
-        if let windowID {
-            prepareWindowForActivation(windowID: windowID,
-                                       pid: windowOwnerPID ?? pid,
-                                       generation: generation)
+        func stillCurrent() -> Bool {
+            guard let generation else { return true }
+            return isCurrentActivation(generation)
         }
-        guard generation.map({ isCurrentActivation($0) }) ?? true else { return false }
-        // A missing source window (including a fullscreen source) is still a
-        // return gesture, not a request to raise every window of that app.
-        activateApp(sourceApp,
-                    plan: SwitcherSupport.activationPlan(targetsSpecificWindow: true),
-                    windowID: windowID,
-                    windowOwnerPID: windowOwnerPID ?? pid,
-                    generation: generation)
+
+        guard stillCurrent(), let source = NSRunningApplication(processIdentifier: pid),
+              !source.isTerminated else { return false }
+        let owner = windowOwnerPID ?? pid
+        if source.isHidden { source.unhide() }
+        if let windowID {
+            prepareWindowForActivation(windowID: windowID, pid: owner, generation: generation)
+        }
+
+        // Unhiding and AX preparation may have yielded to another gesture.
+        // Keep a missing window scoped to a single-window return as well.
+        guard stillCurrent() else { return false }
+        let plan = SwitcherSupport.activationPlan(targetsSpecificWindow: true)
+        activateApp(source, plan: plan, windowID: windowID, windowOwnerPID: owner, generation: generation)
         return true
     }
 
@@ -1513,51 +1326,30 @@ enum WindowActivator {
         // is used as it is; a step that runs on its own resolves its own.
         // Asking the target object here keeps the resolution behind the
         // guards: a preparation that returns early never asks the app.
-        let axWindow: AXUIElement
-        if let providedWindow = target?.element() {
-            guard isCurrent() else { return false }
-            axWindow = providedWindow
-        } else {
-            // A preparation is an explicit window action, so the resolver may
-            // look past the published list for a window the app does not
-            // describe there.
-            guard isCurrent(),
-                  let resolved = axElement(windowID: windowID,
-                                          in: axApp,
-                                          pid: pid),
-                  isCurrent() else {
-                return false
-            }
-            axWindow = resolved
+        func resolve() -> AXUIElement? {
+            if let cached = target?.element() { return cached }
+            guard isCurrent() else { return nil }
+            return axElement(windowID: windowID, in: axApp, pid: pid)
         }
-
+        guard let window = resolve(), isCurrent() else { return false }
         var minimized: CFTypeRef?
-        let minimizedResult = AXUIElementCopyAttributeValue(
-            axWindow, kAXMinimizedAttribute as CFString, &minimized)
-        guard isCurrent() else { return false }
-        if minimizedResult == .success, (minimized as? Bool) == true {
-            AXUIElementSetAttributeValue(axWindow,
-                                         kAXMinimizedAttribute as CFString,
-                                         kCFBooleanFalse)
-            guard isCurrent() else { return false }
+        let status = AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized)
+        var writes: [(AXUIElement, CFString, CFTypeRef)] = []
+        if status == .success, minimized as? Bool == true {
+            writes.append((window, kAXMinimizedAttribute as CFString, kCFBooleanFalse))
         }
-        AXUIElementSetAttributeValue(axApp,
-                                     kAXMainWindowAttribute as CFString,
-                                     axWindow)
+        for key in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            writes.append((axApp, key as CFString, window))
+        }
+        for key in [kAXMainAttribute, kAXFocusedAttribute] {
+            writes.append((window, key as CFString, kCFBooleanTrue))
+        }
+        for (element, key, value) in writes {
+            guard isCurrent() else { return false }
+            AXUIElementSetAttributeValue(element, key, value)
+        }
         guard isCurrent() else { return false }
-        AXUIElementSetAttributeValue(axApp,
-                                     kAXFocusedWindowAttribute as CFString,
-                                     axWindow)
-        guard isCurrent() else { return false }
-        AXUIElementSetAttributeValue(axWindow,
-                                     kAXMainAttribute as CFString,
-                                     kCFBooleanTrue)
-        guard isCurrent() else { return false }
-        AXUIElementSetAttributeValue(axWindow,
-                                     kAXFocusedAttribute as CFString,
-                                     kCFBooleanTrue)
-        guard isCurrent() else { return false }
-        AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         return true
     }
 
@@ -1590,25 +1382,9 @@ enum WindowActivator {
         let targetApp = AXUIElementCreateApplication(targetWindowOwnerPID)
         AXUIElementSetMessagingTimeout(sourceApp, 0.35)
         AXUIElementSetMessagingTimeout(targetApp, 0.35)
-        guard isCurrent() else {
-            return .unresolved
-        }
-        let sourceWindow = axElement(windowID: sourceWindowID,
-                                     in: sourceApp)
-        guard isCurrent() else {
-            return .unresolved
-        }
-        guard let sourceWindow else {
-            return .unresolved
-        }
-        let targetWindow = axElement(windowID: targetWindowID,
-                                     in: targetApp)
-        guard isCurrent() else {
-            return .unresolved
-        }
-        guard let targetWindow else {
-            return .unresolved
-        }
+        guard isCurrent(), let sourceWindow = axElement(windowID: sourceWindowID, in: sourceApp),
+              isCurrent(), let targetWindow = axElement(windowID: targetWindowID, in: targetApp),
+              isCurrent() else { return .unresolved }
 
         var sourceMinimized: CFTypeRef?
         let minimizedResult = AXUIElementCopyAttributeValue(
@@ -1634,49 +1410,25 @@ enum WindowActivator {
            isCurrent() {
             return minimizedResult == .success ? .staged : .unresolved
         }
-        let sourceReady = targetIsFrontmost
-            || AXUIElementPerformAction(sourceWindow, kAXRaiseAction as CFString) == .success
-        guard isCurrent() else {
-            return .unresolved
+        var confirmed = minimizedResult == .success
+        if !targetIsFrontmost, AXUIElementPerformAction(sourceWindow, kAXRaiseAction as CFString) != .success {
+            confirmed = false
         }
-        let targetRaiseResult = AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
-        guard isCurrent() else {
-            return .unresolved
+        guard isCurrent() else { return .unresolved }
+        if AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString) != .success { confirmed = false }
+        // Refused writes leave staging unconfirmed but do not prevent the
+        // remaining writes. Cancellation, in contrast, stops immediately.
+        let writes: [(AXUIElement, CFString, CFTypeRef)] = [
+            (targetApp, kAXMainWindowAttribute as CFString, targetWindow),
+            (targetApp, kAXFocusedWindowAttribute as CFString, targetWindow),
+            (targetWindow, kAXMainAttribute as CFString, kCFBooleanTrue),
+            (targetWindow, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        ]
+        for (element, attribute, value) in writes {
+            guard isCurrent() else { return .unresolved }
+            if AXUIElementSetAttributeValue(element, attribute, value) != .success { confirmed = false }
         }
-        let mainWindowResult = AXUIElementSetAttributeValue(targetApp,
-                                                             kAXMainWindowAttribute as CFString,
-                                                             targetWindow)
-        guard isCurrent() else {
-            return .unresolved
-        }
-        let focusedWindowResult = AXUIElementSetAttributeValue(targetApp,
-                                                                kAXFocusedWindowAttribute as CFString,
-                                                                targetWindow)
-        guard isCurrent() else {
-            return .unresolved
-        }
-        let windowMainResult = AXUIElementSetAttributeValue(targetWindow,
-                                                             kAXMainAttribute as CFString,
-                                                             kCFBooleanTrue)
-        guard isCurrent() else {
-            return .unresolved
-        }
-        let windowFocusedResult = AXUIElementSetAttributeValue(targetWindow,
-                                                                kAXFocusedAttribute as CFString,
-                                                                kCFBooleanTrue)
-        guard isCurrent() else {
-            return .unresolved
-        }
-        // Only confirmed source placement and target operations finish staging.
-        // Otherwise the next retry pass stages it again.
-        let staged = minimizedResult == .success
-            && sourceReady
-            && targetRaiseResult == .success
-            && mainWindowResult == .success
-            && focusedWindowResult == .success
-            && windowMainResult == .success
-            && windowFocusedResult == .success
-        return staged ? .staged : .unresolved
+        return isCurrent() && confirmed ? .staged : .unresolved
     }
 
     private static func windowIsVisiblyFocused(windowID: CGWindowID,
@@ -1708,25 +1460,21 @@ enum WindowActivator {
                 && (writeGuard?.isActive ?? true)
         }
         guard isCurrent() else { return false }
-        guard generation != nil else {
-            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-            return false
+        func restore() -> Bool {
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success
         }
-        var observer: AXObserver?
-        let created = AXObserverCreate(pid, { _, _, _, context in
+        guard generation != nil else { _ = restore(); return false }
+
+        var result: AXObserver?
+        let status = AXObserverCreate(pid, { _, _, _, context in
             context?.assumingMemoryBound(to: Bool.self).pointee = true
-        }, &observer)
-        guard created == .success, let observer else {
-            guard isCurrent() else { return false }
-            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-            return false
-        }
+        }, &result)
         var completed = false
         return withUnsafeMutablePointer(to: &completed) { completion in
             let notification = kAXWindowDeminiaturizedNotification as CFString
-            guard AXObserverAddNotification(observer, window, notification, completion) == .success else {
-                guard isCurrent() else { return false }
-                AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            guard status == .success, let observer = result,
+                  AXObserverAddNotification(observer, window, notification, completion) == .success else {
+                if isCurrent() { _ = restore() }
                 return false
             }
             let runLoop = CFRunLoopGetCurrent()
@@ -1736,9 +1484,7 @@ enum WindowActivator {
                 CFRunLoopRemoveSource(runLoop, source, .defaultMode)
                 AXObserverRemoveNotification(observer, window, notification)
             }
-            guard isCurrent() else { return false }
-            guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString,
-                                               kCFBooleanFalse) == .success else { return false }
+            guard isCurrent(), restore() else { return false }
             let deadline = DispatchTime.now() + 0.5
             while !completion.pointee,
                   isCurrent(),
@@ -1794,23 +1540,15 @@ enum WindowActivator {
                                          kCFBooleanTrue)
             guard isCurrent() else { return false }
         }
-        AXUIElementSetAttributeValue(axApp,
-                                     kAXMainWindowAttribute as CFString,
-                                     axWindow)
-        guard isCurrent() else { return false }
-        AXUIElementSetAttributeValue(axApp,
-                                     kAXFocusedWindowAttribute as CFString,
-                                     axWindow)
-        guard isCurrent() else { return false }
+        for attribute in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            AXUIElementSetAttributeValue(axApp, attribute as CFString, axWindow)
+            guard isCurrent() else { return false }
+        }
         let raised = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
-        guard isCurrent() else { return false }
-        AXUIElementSetAttributeValue(axWindow,
-                                     kAXMainAttribute as CFString,
-                                     kCFBooleanTrue)
-        guard isCurrent() else { return false }
-        AXUIElementSetAttributeValue(axWindow,
-                                     kAXFocusedAttribute as CFString,
-                                     kCFBooleanTrue)
+        for attribute in [kAXMainAttribute, kAXFocusedAttribute] {
+            guard isCurrent() else { return false }
+            AXUIElementSetAttributeValue(axWindow, attribute as CFString, kCFBooleanTrue)
+        }
         return isCurrent() && raised == .success
     }
 
@@ -1852,37 +1590,30 @@ enum WindowActivator {
                                    sourcePID: pid_t?,
                                    state: SwitcherWindowFocusRetryState,
                                    writeGuard: SwitcherActivationWriteGuard) {
-        // The generation here is looked up by app, not handed over by the
-        // hop: it is a fallback, and it is never the session's own number.
+        // A hop follows the app's current activation, independent of the session counter.
         let generation = activationGeneration(for: appPID)
-        guard isCurrentActivation(generation), writeGuard.isActive,
-              let app = NSRunningApplication(processIdentifier: appPID),
-              !app.isTerminated else {
-            return
-        }
-        // Travelling fronts whatever tops each desktop on the way, so this
-        // pass judges the app's own focus rather than who is in front.
-        guard shouldContinueFocusRetry(windowID: windowID,
-                                       targetPID: appPID,
-                                       targetWindowOwnerPID: windowOwnerPID,
-                                       sourcePID: sourcePID,
-                                       state: state,
-                                       ignoresForeground: true,
-                                       generation: generation) else {
+        func mayWrite() -> Bool { isCurrentActivation(generation) && writeGuard.isActive }
+
+        guard mayWrite(), let app = NSRunningApplication(processIdentifier: appPID),
+              !app.isTerminated else { return }
+
+        // Intermediate desktops can change the foreground during travel. Only
+        // a rejected focus retry ends the entire sequence of delayed writes.
+        let retry = shouldContinueFocusRetry(
+            windowID: windowID, targetPID: appPID, targetWindowOwnerPID: windowOwnerPID,
+            sourcePID: sourcePID, state: state, ignoresForeground: true, generation: generation
+        )
+        guard retry else {
             writeGuard.invalidate()
             return
         }
-        prepareWindowForActivation(windowID: windowID,
-                                   pid: windowOwnerPID,
-                                   generation: generation,
-                                   writeGuard: writeGuard)
-        guard isCurrentActivation(generation), writeGuard.isActive else { return }
-        activateApp(app,
-                    plan: SwitcherSupport.activationPlan(targetsSpecificWindow: true),
-                    windowID: windowID,
-                    windowOwnerPID: windowOwnerPID,
-                    generation: generation,
-                    writeGuard: writeGuard)
+
+        prepareWindowForActivation(windowID: windowID, pid: windowOwnerPID,
+                                   generation: generation, writeGuard: writeGuard)
+        guard mayWrite() else { return }
+        let plan = SwitcherSupport.activationPlan(targetsSpecificWindow: true)
+        activateApp(app, plan: plan, windowID: windowID, windowOwnerPID: windowOwnerPID,
+                    generation: generation, writeGuard: writeGuard)
     }
 
     /// Finds the Accessibility element of one window of an app.
@@ -1983,26 +1714,21 @@ fileprivate final class SwitcherPendingWindowClose {
         self.observedExpectedActivation = !usesSpaceHop
     }
 
+    private func activated(_ pid: pid_t) {
+        if pid == item.pid {
+            if observedExpectedActivation { appWasReactivated = true }
+            observedExpectedActivation = true
+        } else if pid != foregroundPID && pid != ProcessInfo.processInfo.processIdentifier {
+            focusWasSuperseded = true
+        }
+    }
+
     func start() {
         let observer = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] notification in
-            guard let self,
-                  let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
-                    as? NSRunningApplication else { return }
-            let pid = app.processIdentifier
-            if pid != self.foregroundPID, pid != self.item.pid,
-               pid != ProcessInfo.processInfo.processIdentifier {
-                self.focusWasSuperseded = true
-            }
-            guard pid == self.item.pid else { return }
-            if self.observedExpectedActivation {
-                self.appWasReactivated = true
-            } else {
-                self.observedExpectedActivation = true
-            }
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if let app { self?.activated(app.processIdentifier) }
         }
         // A nested close may have finished this request before registration returned.
         guard !completed else {
@@ -2035,19 +1761,21 @@ fileprivate final class SwitcherPendingWindowClose {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
             self.activationObserver = nil
         }
-        if restoresHiddenApp, !closeWasRequested || windowWasClosed,
-           let revealGeneration,
-           SwitcherSupport.shouldRestoreHiddenApp(
-               revealGeneration: revealGeneration,
-               currentGeneration: WindowActivator.activationGeneration(for: item.pid),
-               appWasReactivated: appWasReactivated
-           ),
-           let app = revealedApp, app.processIdentifier == item.pid, !app.isTerminated,
-           app.isEqual(NSRunningApplication(processIdentifier: item.pid)),
-           usesSpaceHop || !app.isActive {
-            app.hide()
-        }
+        restoreHiddenAppIfNeeded()
         completion(success)
+    }
+
+    private func restoreHiddenAppIfNeeded() {
+        // Keep an unanswered close visible in case a save prompt needs input.
+        guard restoresHiddenApp, !closeWasRequested || windowWasClosed, let revealGeneration else { return }
+        let current = WindowActivator.activationGeneration(for: item.pid)
+        guard SwitcherSupport.shouldRestoreHiddenApp(revealGeneration: revealGeneration,
+                                                     currentGeneration: current,
+                                                     appWasReactivated: appWasReactivated) else { return }
+        guard let app = revealedApp, app.processIdentifier == item.pid, !app.isTerminated,
+              app.isEqual(NSRunningApplication(processIdentifier: item.pid)),
+              usesSpaceHop || !app.isActive else { return }
+        app.hide()
     }
 
     private func canClose() -> Bool {
@@ -2061,46 +1789,45 @@ fileprivate final class SwitcherPendingWindowClose {
 
     private func poll() {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.pollInterval) { [weak self] in
-            guard let self, !self.completed, let windowID = self.item.windowID else { return }
-            if self.closeWasRequested {
-                if WindowActivator.windowExistsForClose(windowID: windowID, ownerPID: self.item.windowOwnerPID) == false {
-                    self.windowWasClosed = true
-                    WindowActivator.finishPendingWindowClose(self, success: true)
-                } else if let deadline = self.closeResultDeadline, DispatchTime.now() < deadline {
-                    self.poll()
-                } else {
-                    let canReveal = self.canRevealRemainingWindow()
-                    let finished = WindowActivator.finishPendingWindowClose(self, success: true)
-                    // Finish first: cancelling the old hop must not cancel the
-                    // new hop, and completion may supersede this request.
-                    if canReveal, finished, self.canRevealRemainingWindow() {
-                        WindowActivator.activate(self.item, retry: false)
-                    }
-                }
-                return
-            }
-            guard self.canClose() else {
-                WindowActivator.finishPendingWindowClose(self, success: false)
-                return
-            }
-            // A window leaving fullscreen closes wherever it lands, once its
-            // close button is enabled again.
-            if self.leavesFullscreen || !SpaceWindowBridge.isParkedOnHiddenSpace(windowID),
-               WindowActivator.closeWindow(windowID: windowID,
-                                           appPID: self.item.pid,
-                                           windowOwnerPID: self.item.windowOwnerPID,
-                                           authorize: self.canClose) {
-                self.closeWasRequested = true
-                if self.observesCloseResult {
-                    self.closeResultDeadline = .now() + Self.closeResultGrace
-                    self.poll()
-                } else {
-                    WindowActivator.finishPendingWindowClose(self, success: true)
-                }
-            } else {
-                self.poll()
-            }
+            self?.advance()
         }
+    }
+
+    private func advance() {
+        guard !completed, let id = item.windowID else { return }
+        if closeWasRequested {
+            inspectResult(id)
+            return
+        }
+        guard canClose() else { cancel(); return }
+        // A fullscreen exit may land on another Space. All other requests
+        // wait for the exact window to reach a visible desktop.
+        guard leavesFullscreen || !SpaceWindowBridge.isParkedOnHiddenSpace(id),
+              WindowActivator.closeWindow(windowID: id, appPID: item.pid,
+                                          windowOwnerPID: item.windowOwnerPID, authorize: canClose)
+        else { poll(); return }
+        closeWasRequested = true
+        guard observesCloseResult else {
+            WindowActivator.finishPendingWindowClose(self, success: true)
+            return
+        }
+        closeResultDeadline = .now() + Self.closeResultGrace
+        poll()
+    }
+
+    private func inspectResult(_ id: CGWindowID) {
+        if WindowActivator.windowExistsForClose(windowID: id, ownerPID: item.windowOwnerPID) == false {
+            windowWasClosed = true
+            WindowActivator.finishPendingWindowClose(self, success: true)
+            return
+        }
+        if let until = closeResultDeadline, DispatchTime.now() < until { poll(); return }
+
+        // Completing may synchronously replace the selection. Recheck
+        // before revealing a remaining window (for instance a save sheet).
+        let reveal = canRevealRemainingWindow()
+        let finished = WindowActivator.finishPendingWindowClose(self, success: true)
+        if reveal && finished && canRevealRemainingWindow() { WindowActivator.activate(item, retry: false) }
     }
 
     private func canRevealRemainingWindow() -> Bool {
@@ -2191,25 +1918,10 @@ fileprivate final class SwitcherWindowMinimizeRestore {
         // The element of this activation's target window is used when the
         // activation already resolved it; the lookup below stays the
         // fallback for the steps that run on their own.
-        let windowElement: AXUIElement
-        if let provided = axWindow {
-            windowElement = provided
-        } else {
-            guard let resolved = WindowActivator.axElementForMinimizeRestore(windowID: windowID,
-                                                                            in: axApp) else {
-                return nil
-            }
-            windowElement = resolved
-        }
-
         var observerRef: AXObserver?
-        let observerCreateResult = AXObserverCreate(targetWindowOwnerPID,
-                                                    switcherWindowMinimizeRestoreCallback,
-                                                    &observerRef)
-        guard observerCreateResult == .success,
-              let observer = observerRef else {
-            return nil
-        }
+        guard let windowElement = axWindow ?? WindowActivator.axElementForMinimizeRestore(windowID: windowID, in: axApp),
+              AXObserverCreate(targetWindowOwnerPID, switcherWindowMinimizeRestoreCallback, &observerRef) == .success,
+              let observer = observerRef else { return nil }
 
         self.windowID = windowID
         self.targetPID = targetPID
@@ -2223,34 +1935,20 @@ fileprivate final class SwitcherWindowMinimizeRestore {
         self.sourceBundleIdentifier = NSRunningApplication(processIdentifier: sourcePID)?.bundleIdentifier
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        let miniaturizedAddResult = AXObserverAddNotification(observer,
-                                                              windowElement,
-                                                              kAXWindowMiniaturizedNotification as CFString,
-                                                              refcon)
-        guard miniaturizedAddResult == .success else {
+        guard AXObserverAddNotification(observer, windowElement, kAXWindowMiniaturizedNotification as CFString,
+                                        refcon) == .success else {
             self.observer = nil
             return nil
         }
 
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-        let focusedAddResult = AXObserverAddNotification(observer,
-                                                         axApp,
-                                                         kAXFocusedWindowChangedNotification as CFString,
-                                                         refcon)
-        _ = focusedAddResult
-        let mainAddResult = AXObserverAddNotification(observer,
-                                                      axApp,
-                                                      kAXMainWindowChangedNotification as CFString,
-                                                      refcon)
-        _ = mainAddResult
-        let minimizeButton = WindowActivator.elementAttribute(windowElement,
-                                                              kAXMinimizeButtonAttribute as String)
-        if let minimizeButton {
-            let minimizeButtonAddResult = AXObserverAddNotification(observer,
-                                                                    minimizeButton,
-                                                                    switcherAXPressedNotification as CFString,
-                                                                    refcon)
-            _ = minimizeButtonAddResult
+        // The window notification is required. These extra intent signals
+        // are optional and an app can refuse each independently.
+        for name in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification] {
+            AXObserverAddNotification(observer, axApp, name as CFString, refcon)
+        }
+        if let button = WindowActivator.elementAttribute(windowElement, kAXMinimizeButtonAttribute as String) {
+            AXObserverAddNotification(observer, button, switcherAXPressedNotification as CFString, refcon)
         }
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -2262,34 +1960,27 @@ fileprivate final class SwitcherWindowMinimizeRestore {
     }
 
     func invalidate() {
-        let shouldScheduleTeardown = lifecycleLock.withLock {
-            guard active else { return false }
+        let wasActive = lifecycleLock.withLock {
+            let previous = active
             active = false
-            return true
+            return previous
         }
-        guard shouldScheduleTeardown else { return }
+        guard wasActive else { return }
+        DispatchQueue.main.async { self.detachObservers() }
+    }
 
-        // AX callbacks belong to the main runloop. Detach the source on that
-        // runloop first, then release the observer in the same turn while this
-        // block still owns self. The callback refcon is unretained. Full
-        // destruction does not send AXObserverRemoveNotification: the target
-        // process drops the client when the observer port dies. A later path
-        // that keeps the observer and drops only some notifications must still
-        // remove those notifications; this activation has no such path.
-        DispatchQueue.main.async { [self] in
-            if let workspaceObserver {
-                NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
-            }
+    private func detachObservers() {
+        if let token = workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
             workspaceObserver = nil
-
-            guard let source = self.observer.map(AXObserverGetRunLoopSource) else {
-                return
-            }
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            withExtendedLifetime(self) {
-                self.observer = nil
-            }
         }
+
+        // The AX refcon borrows self. Detach on the callback run loop before
+        // dropping the port, with self retained through the last release.
+        // Only a partial unsubscribe would require removing individual notifications.
+        guard let source = observer.map(AXObserverGetRunLoopSource) else { return }
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        withExtendedLifetime(self) { self.observer = nil }
     }
 
     private var isActive: Bool {
@@ -2298,16 +1989,17 @@ fileprivate final class SwitcherWindowMinimizeRestore {
 
     func handle(notification: String) {
         guard isActive else { return }
-        if notification == (kAXWindowMiniaturizedNotification as String) {
+        switch notification {
+        case kAXWindowMiniaturizedNotification:
             minimizeIntentObserved = true
             scheduleMinimizeCompletionRestore()
-        } else if notification == switcherAXPressedNotification {
+        case switcherAXPressedNotification:
             minimizeIntentObserved = true
             scheduleMinimizeIntentRestore()
-        } else if notification == (kAXFocusedWindowChangedNotification as String)
-                    || notification == (kAXMainWindowChangedNotification as String) {
-            guard minimizeIntentObserved else { return }
-            WindowActivator.restoreSourceAfterTargetMinimizeIntent(self)
+        case kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification:
+            if minimizeIntentObserved { WindowActivator.restoreSourceAfterTargetMinimizeIntent(self) }
+        default:
+            break
         }
     }
 
@@ -2384,23 +2076,22 @@ fileprivate final class SwitcherWindowMinimizeRestore {
             return
         }
         if minimizeIntentObserved {
-            WindowActivator.restoreSourceAfterTargetMinimizeIntent(self,
-                                                                   keepPending: true,
+            WindowActivator.restoreSourceAfterTargetMinimizeIntent(self, keepPending: true,
                                                                    allowSystemPromotion: true)
             return
         }
-        let activatedMatchesTargetBundle = app.processIdentifier == targetWindowOwnerPID
-            || matchesTargetBundle(app)
-        guard !SwitcherSupport.shouldKeepMinimizeRestoreObserver(targetPID: targetPID,
-                                                                 sourcePID: sourcePID,
-                                                                 activatedPID: app.processIdentifier,
-                                                                 activatedMatchesTargetBundle: activatedMatchesTargetBundle) else {
-            if activatedMatchesTargetBundle {
-                restoreAfterTargetBundleActivation()
-            }
-            return
+
+        let pid = app.processIdentifier
+        let belongsToTarget = pid == targetWindowOwnerPID || matchesTargetBundle(app)
+        let keep = SwitcherSupport.shouldKeepMinimizeRestoreObserver(
+            targetPID: targetPID, sourcePID: sourcePID, activatedPID: pid,
+            activatedMatchesTargetBundle: belongsToTarget
+        )
+        if !keep {
+            WindowActivator.cancelPendingMinimizeRestore()
+        } else if belongsToTarget {
+            restoreAfterTargetBundleActivation()
         }
-        WindowActivator.cancelPendingMinimizeRestore()
     }
 
 }

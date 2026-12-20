@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: derive resting and moving layer poses from the same elapsed time.
 
 import AppKit
 import QuartzCore
@@ -99,25 +100,28 @@ final class NotchAgentAnimationView: NSView {
                                             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
                                             isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
               let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        context.imageInterpolation = .high
-        let factor = CGFloat(pixels) / max(1, max(image.size.width, image.size.height))
-        let width = image.size.width * factor
-        let height = image.size.height * factor
-        let rect = CGRect(x: (CGFloat(pixels) - width) / 2, y: (CGFloat(pixels) - height) / 2,
-                          width: width, height: height)
-        image.draw(in: rect)
-        if let tint {
-            tint.setFill()
-            rect.fill(using: .sourceAtop)
-        }
-        NSGraphicsContext.restoreGraphicsState()
+        draw(image, into: context, side: CGFloat(pixels))
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         artwork.contents = bitmap.cgImage
         artwork.contentsScale = scale
         CATransaction.commit()
+    }
+
+    private func draw(_ image: NSImage, into context: NSGraphicsContext, side: CGFloat) {
+        let natural = image.size
+        let ratio = side / max(1, natural.width, natural.height)
+        let fitted = CGSize(width: natural.width * ratio, height: natural.height * ratio)
+        let area = CGRect(x: (side - fitted.width) / 2, y: (side - fitted.height) / 2,
+                          width: fitted.width, height: fitted.height)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = context
+        context.imageInterpolation = .high
+        image.draw(in: area)
+        guard let tint else { return }
+        tint.setFill()
+        area.fill(using: .sourceAtop)
     }
 
     override func viewDidHide() { super.viewDidHide(); updateLayers() }
@@ -127,46 +131,51 @@ final class NotchAgentAnimationView: NSView {
     var isMoving: Bool { clock.isRunning }
 
     private func updateLayers() {
-        let moving = animates && !isHiddenOrHasHiddenAncestor
-            && window?.isVisible == true && window?.occlusionState.contains(.visible) == true
-        // Snapshot, time and geometry updates keep the motion's phase.
-        if moving, !clock.isRunning { motionStart = CACurrentMediaTime() }
+        let visible = window?.isVisible == true && window?.occlusionState.contains(.visible) == true
+        let running = animates && visible && !isHiddenOrHasHiddenAncestor
+        if running && !clock.isRunning { motionStart = CACurrentMediaTime() }
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        artwork.isHidden = isPulse
-        dot.isHidden = !isPulse
-        ring.isHidden = !isPulse || !moving
-        // Bounds and position rather than frames: the moving layer is scaled.
-        let box = CGRect(x: 0, y: 0, width: size, height: size)
-        for layer in [artwork, dot, ring] {
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let box = CGRect(origin: .zero, size: CGSize(width: size, height: size))
+        for (layer, shown) in [(artwork, !isPulse), (dot, isPulse), (ring, isPulse && running)] {
+            layer.isHidden = !shown
             layer.bounds = box
-            layer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            layer.position = center
         }
-        for shape in [dot, ring] where shape.path?.boundingBox != box {
-            shape.path = CGPath(ellipseIn: box, transform: nil)
+        // Dot and ring share a single immutable outline, including on resize.
+        if dot.path?.boundingBox != box || ring.path?.boundingBox != box {
+            let outline = CGPath(ellipseIn: box, transform: nil)
+            dot.path = outline
+            ring.path = outline
         }
-        show(at: moving ? CACurrentMediaTime() : nil)
+        show(at: running ? CACurrentMediaTime() : nil)
         CATransaction.commit()
-        if moving { clock.start(in: self) } else { clock.stop() }
+        if running { clock.start(in: self) } else { clock.stop() }
     }
 
     /// The glyph grows and brightens and settles back, and the pulse's ring
     /// spreads from the dot as it fades, in the rhythm of the animations they
     /// replace. With no time, both rest.
     private func show(at time: CFTimeInterval?) {
-        var glyph = (scale: 1.0, opacity: 1.0)
-        var spreading = (scale: 1.0, opacity: 0.0)
-        if let time, isPulse {
-            let spread = NotchDecorativeClock.pulse(time - motionStart, period: 1.6)
-            spreading = (1 + 0.9 * spread, 0.6 * (1 - spread))
-        } else if let time {
-            let breath = NotchDecorativeClock.swing((time - motionStart) / 1.2)
-            glyph = (0.84 + 0.16 * breath, 0.7 + 0.3 * breath)
+        func pose(_ layer: CALayer, scale: Double = 1, opacity: Double) {
+            layer.transform = CATransform3DMakeScale(scale, scale, 1)
+            layer.opacity = Float(opacity)
         }
-        artwork.transform = CATransform3DMakeScale(glyph.scale, glyph.scale, 1)
-        artwork.opacity = Float(glyph.opacity)
-        ring.transform = CATransform3DMakeScale(spreading.scale, spreading.scale, 1)
-        ring.opacity = Float(spreading.opacity)
+        switch (time, isPulse) {
+        case (.some(let instant), true):
+            let phase = NotchDecorativeClock.pulse(instant - motionStart, period: 1.6)
+            pose(artwork, opacity: 1)
+            pose(ring, scale: 1 + 0.9 * phase, opacity: 0.6 * (1 - phase))
+        case (.some(let instant), false):
+            let phase = NotchDecorativeClock.swing((instant - motionStart) / 1.2)
+            pose(artwork, scale: 0.84 + 0.16 * phase, opacity: 0.7 + 0.3 * phase)
+            pose(ring, opacity: 0)
+        case (.none, _):
+            pose(artwork, opacity: 1)
+            pose(ring, opacity: 0)
+        }
     }
 
     func step(at time: CFTimeInterval) {

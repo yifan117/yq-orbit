@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 
@@ -117,47 +118,51 @@ enum SettingsDirectory {
                 guard !items.isEmpty else { return nil }
                 return SettingsSidebarSection(id: index, title: section.title, items: items)
             }
-        guard let essentials = grouped.first(where: { $0.id == 0 }) else { return grouped }
+        let sectionsByID = Dictionary(uniqueKeysWithValues: grouped.map { ($0.id, $0.items) })
+        guard let essentials = sectionsByID[0] else { return grouped }
         let categories = FeatureStrings.settingsCategories(language)
-        // Monitor keeps its tool rows, such as Fan Control, beside it.
-        let core = essentials.items.filter { item in
+        var core: [SettingsSidebarItem] = []
+        var sound: [SettingsSidebarItem] = []
+        var energy: [SettingsSidebarItem] = []
+        for item in essentials {
             switch item.id {
-            case .page(.general), .page(.features),
-                 .setting(.panelConfiguration): return true
-            default: return item.destination.page == .monitor
+            case .page(.general), .page(.features), .setting(.panelConfiguration):
+                core.append(item)
+            default:
+                if item.destination.page == .monitor { core.append(item) }
+            }
+            switch item.destination.page {
+            case .general:
+                if let anchor = item.destination.sectionAnchor, anchor != .panelConfiguration {
+                    sound.append(item)
+                }
+            case .energy: energy.append(item)
+            default: break
             }
         }
-        let islandPages: Set<SettingsSidebarItem.ID> = [.page(.notch)]
-        let island = grouped.first(where: { $0.id == 4 })?.items.filter {
-            islandPages.contains($0.id)
-        } ?? []
-        let sound: [SettingsSidebarItem] = essentials.items.filter { item in
-            item.destination.page == .general
-                && item.destination.sectionAnchor != nil
-                && item.destination.sectionAnchor != .panelConfiguration
-        }
-        let energy: [SettingsSidebarItem] = essentials.items.filter {
-            $0.destination.page == .energy
-        }
-        func rows(_ id: Int) -> [SettingsSidebarItem] {
-            grouped.first(where: { $0.id == id })?.items ?? []
-        }
+
+        let utilities = sectionsByID[4] ?? []
+        let island = utilities.filter { $0.id == .page(.notch) }
+        // Insert the island after the original first three rows before
+        // promoting Features. Monitor tools retain their relative positions.
+        core.insert(contentsOf: island, at: min(3, core.count))
+        let first = core.filter { $0.id == .page(.features) }
+        let rest = core.filter { $0.id != .page(.features) }
         let byGroup = SettingsSidebarSupport.featureGroupRows(
-            windowsControls: rows(1), utilities: rows(4).filter {
-                !islandPages.contains($0.id) && $0.id != .page(.notchMascot)
+            windowsControls: sectionsByID[1] ?? [], utilities: utilities.filter {
+                $0.id != .page(.notch) && $0.id != .page(.notchMascot)
             })
         let featured = [
-            SettingsSidebarSection(id: 0, title: categories.essentials,
-                                   items: core.filter { $0.id == .page(.features) } + core.prefix(3).filter { $0.id != .page(.features) } + island + Array(core.dropFirst(3)).filter { $0.id != .page(.features) }),
+            SettingsSidebarSection(id: 0, title: categories.essentials, items: first + rest),
             SettingsSidebarSection(id: 4, title: categories.utilities, items: byGroup.utilities),
             SettingsSidebarSection(id: 6, title: hub.groupSound, items: sound + byGroup.sound),
             SettingsSidebarSection(id: 7, title: hub.groupEnergyDisplay, items: energy),
             SettingsSidebarSection(id: 1, title: hub.groupWindowsDock, items: byGroup.windowsDock),
             SettingsSidebarSection(id: 8, title: hub.groupMouseKeyboard, items: byGroup.mouseKeyboard),
-            SettingsSidebarSection(id: 2, title: categories.files, items: rows(2) + byGroup.files),
+            SettingsSidebarSection(id: 2, title: categories.files, items: (sectionsByID[2] ?? []) + byGroup.files),
         ]
         let remaining = grouped.filter { ![0, 1, 2, 4].contains($0.id) }
-        return [featured[0]] + featured.dropFirst().filter { !$0.items.isEmpty } + remaining
+        return featured.filter { $0.id == 0 || !$0.items.isEmpty } + remaining
     }
 
     static func sidebarItems(_ s: Strings,

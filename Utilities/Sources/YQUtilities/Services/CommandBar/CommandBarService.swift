@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
 
 import AppKit
 import Carbon.HIToolbox
@@ -389,31 +390,29 @@ final class CommandBarService: ObservableObject {
     /// the reason a sync gives up the key outlives that sync's own toggle
     /// change, which arrives as a second sync a moment later.
     func syncEmojiShortcut() {
+        let defaults = UserDefaults.standard
+        let key = DefaultsKey.commandBarEmojiShortcut
+        let toggle = DefaultsKey.commandBarEmojiShortcutEnabled
         let available = AppFeature.commandBar.isAvailable
-        let shortcut = GlobalShortcut.saved(for: DefaultsKey.commandBarEmojiShortcut,
-                                            fallback: .commandBarEmojiDefault)
-        let wanted = UserDefaults.standard.bool(forKey: DefaultsKey.commandBarEmojiShortcutEnabled)
-        let sourceEnabled = CommandBarPreferences.isEnabled(
-            .emoji,
-            disabledRaw: UserDefaults.standard.string(forKey: DefaultsKey.commandBarDisabledSources) ?? "")
-        var mayArm = false
-        if available, sourceEnabled, wanted {
-            mayArm = SystemShortcutTakeoverSupport.emojiShortcutMayArm(
-                conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(
-                    shortcut, for: .commandBarEmoji),
-                takenOver: SystemShortcutTakeover.isTakenOver(DefaultsKey.commandBarEmojiShortcut, for: shortcut))
-        }
+        let shortcut = GlobalShortcut.saved(for: key, fallback: .commandBarEmojiDefault)
+        let wanted = defaults.bool(forKey: toggle)
+        let disabled = defaults.string(forKey: DefaultsKey.commandBarDisabledSources) ?? ""
+        let sourceEnabled = CommandBarPreferences.isEnabled(.emoji, disabledRaw: disabled)
+
+        // Inspect system bindings only for an actual request to register.
+        let mayArm = available && sourceEnabled && wanted &&
+            SystemShortcutTakeoverSupport.emojiShortcutMayArm(
+                conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(shortcut, for: .commandBarEmoji),
+                takenOver: SystemShortcutTakeover.isTakenOver(key, for: shortcut))
         let resolution = emojiShortcutState.resolve(wanted: wanted, sourceEnabled: sourceEnabled,
                                                     available: available, mayArm: mayArm)
         emojiShortcutSwitchedOff = emojiShortcutState.switchedOff
-        if resolution == .switchedOffForTakeOver {
-            UserDefaults.standard.set(false, forKey: DefaultsKey.commandBarEmojiShortcutEnabled)
-        }
-        // Synced on both turns of the toggle: the unregister on the way off is
-        // what hands ⌃⌘Space back to the system picker.
-        let registered = emojiHotkey.sync(enabled: resolution == .armed, shortcut: shortcut,
-                                          storageKey: DefaultsKey.commandBarEmojiShortcut)
-        emojiShortcutRegistrationFailed = resolution == .armed && !registered
+        if resolution == .switchedOffForTakeOver { defaults.set(false, forKey: toggle) }
+
+        // Off still needs a sync to release the system picker.
+        let enable = resolution == .armed
+        let registered = emojiHotkey.sync(enabled: enable, shortcut: shortcut, storageKey: key)
+        emojiShortcutRegistrationFailed = enable && !registered
     }
 
     /// The person changed the key or acknowledged the reason Settings showed:
@@ -429,20 +428,22 @@ final class CommandBarService: ObservableObject {
 
     private func show(promptingFor stableKey: String?) {
         guard AppFeature.commandBar.isAvailable else { return }
-        // A shortcut that opens the bar or the grid over an uninstall review
-        // would strand the selected app and its checklist in the shared
-        // uninstaller, the way hide() once skipped the same exit. Leaving the
-        // review first is the one cleanup every opening owes it.
-        exitUninstallReviewIfNeeded()
-        let panel = ensurePanel()
-        // The window that shows the bar takes the keyboard before anything is
-        // prepared, so keys typed right after the shortcut wait in this app
-        // for the field instead of reaching the app in front.
-        let reopening = isVisible
-        if !reopening { claimKeyboard(with: panel) }
+
+        // Claiming the keyboard can change isVisible. Carry the original
+        // opening mode with the panel through setup and into the animation.
+        func acquirePanel() -> (panel: NSPanel, reopening: Bool) {
+            exitUninstallReviewIfNeeded()
+            let panel = ensurePanel()
+            if isVisible { return (panel, true) }
+            claimKeyboard(with: panel)
+            return (panel, false)
+        }
+
+        let target = acquirePanel()
         if AppFeature.textSnippets.isAvailable {
             TextSnippetService.shared.setCommandBarVisible(true)
         }
+
         let id = beginPresentation()
         if let stableKey { deferredRowShortcut.schedule(stableKey, for: id) }
         reloadPreferenceCaches()
@@ -450,16 +451,15 @@ final class CommandBarService: ObservableObject {
         query = ""
         refreshResults()
         adoptASCIIInputSource()
-        present(panel, reopening: reopening)
-        // Ordering the prepared panel is the keystroke path. Home is filled on
-        // the next main-loop turn, when a close or newer opening can supersede it.
+        present(target.panel, reopening: target.reopening)
+
+        // Only the opening that still owns the field may populate Home or run a prompt.
         DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  self.presentationLifecycle.completeHomeHydration(
-                    id, isVisible: self.isVisible) else { return }
-            self.prepareHomeForCurrentPresentation()
-            self.refreshResults()
-            self.runDeferredRowShortcutIfReady(for: id)
+            guard let bar = self, bar.presentationLifecycle.completeHomeHydration(id, isVisible: bar.isVisible)
+            else { return }
+            bar.prepareHomeForCurrentPresentation()
+            bar.refreshResults()
+            bar.runDeferredRowShortcutIfReady(for: id)
         }
     }
 
@@ -512,17 +512,14 @@ final class CommandBarService: ObservableObject {
     }
 
     private func startBackgroundLoads(for id: UUID) {
-        refreshAutomationStatus(for: id)
-        refreshStorageAnswer(for: id)
-        refreshWiFiState(for: id)
-        refreshSystemAnswers(for: id)
-        loadAppsIfNeeded(for: id)
-        loadMacSettingsIfNeeded(for: id)
-        loadWindowsIfNeeded(for: id)
-        loadMenusIfNeeded(for: id)
-        loadSelection(for: id)
-        loadKillProcessEntries(for: id)
-        loadUninstallSelectionEntries(for: id)
+        // Every scan belongs to the same opening, even if a loader changes the presentation.
+        let loaders: [(UUID) -> Void] = [
+            refreshAutomationStatus, refreshStorageAnswer, refreshWiFiState, refreshSystemAnswers,
+            loadAppsIfNeeded, loadMacSettingsIfNeeded, loadWindowsIfNeeded, loadMenusIfNeeded,
+            loadSelection, loadKillProcessEntries,
+            { self.loadUninstallSelectionEntries(for: $0) }
+        ]
+        for load in loaders { load(id) }
     }
 
     /// Decides where the bar shows and gives that window the keyboard,
@@ -554,48 +551,46 @@ final class CommandBarService: ObservableObject {
     }
 
     private func present(_ panel: NSPanel, reopening: Bool) {
-        if presentation == .island, let host = islandHost {
+        switch (presentation, islandHost, dropSource) {
+        case (.island, let host?, _):
             installMonitors(for: host)
-            // SwiftUI draws the bar into the island on its next pass, and
-            // its field takes the keyboard when it appears.
             focusField(in: host)
-            return
-        }
-        if presentation == .droplet, let island = dropSource {
+
+        case (.droplet, _, let island?):
             installMonitors(for: panel)
-            guard !reopening else { focusField(in: panel); return }
-            hang(panel, below: island)
+            // Accept typing during the fall. Reopening keeps the existing flight.
+            if !reopening { hang(panel, below: island) }
             focusField(in: panel)
-            // Still unseen: what is typed while the drop falls lands in the field.
+            guard !reopening else { return }
+
             CommandBarDroplet.shared.drop(from: island, into: panel.frame, look: NotchMascotSupport.look()) {
                 [weak self, weak panel] fade in
-                guard let self, let panel, self.presentation == .droplet, panel.isVisible else { return }
-                // Landed, the bar takes the drop's place as is. Typed into
-                // before that, it shows at once over the drop and fades in
-                // through Core Animation, which a busy main thread cannot hold
-                // back the way it holds a window's own alpha steps.
+                guard let panel, panel.isVisible, let self, self.presentation == .droplet else { return }
                 panel.alphaValue = 1
-                // Seen now, it takes the keyboard again as the window bar does
-                // once it shows, in case anything took it while the drop fell.
                 panel.makeKey()
                 self.focusField(in: panel)
-                guard fade > 0, let layer = panel.contentView?.layer else { return }
-                let appear = CABasicAnimation(keyPath: "opacity")
-                appear.fromValue = 0
-                appear.toValue = 1
-                appear.duration = fade
-                appear.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                layer.add(appear, forKey: "appear")
+
+                // A hurried landing animates the content after the window is already key.
+                if fade > 0, let layer = panel.contentView?.layer {
+                    let appear = CABasicAnimation(keyPath: "opacity")
+                    appear.duration = fade
+                    appear.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    appear.fromValue = 0
+                    appear.toValue = 1
+                    layer.add(appear, forKey: "appear")
+                }
             }
-            return
+
+        default:
+            // Missing island geometry or a released host falls back to a normal window.
+            presentation = .window
+            position(panel)
+            installMonitors(for: panel)
+            panel.alphaValue = 1
+            panel.orderFrontRegardless()
+            panel.makeKey()
+            focusField(in: panel)
         }
-        presentation = .window
-        position(panel)
-        installMonitors(for: panel)
-        panel.alphaValue = 1
-        panel.orderFrontRegardless()
-        panel.makeKey()
-        focusField(in: panel)
     }
 
     /// Below the island, centred on it, where the drop lands.
@@ -724,16 +719,11 @@ final class CommandBarService: ObservableObject {
             selectionEntries = []
             selectionPreview = ""
             selectedText = ""
-            indexEntries()
         }
-        if !killProcessEntries.isEmpty {
-            killProcessEntries = []
-            indexEntries()
-        }
-        if !uninstallSelectionEntries.isEmpty {
-            uninstallSelectionEntries = []
-            indexEntries()
-        }
+        // These rows are session scoped. The entire index is discarded below,
+        // so rebuilding it once for each provider would immediately waste it.
+        if !killProcessEntries.isEmpty { killProcessEntries = [] }
+        if !uninstallSelectionEntries.isEmpty { uninstallSelectionEntries = [] }
         // What was typed is remembered for the next opening, where the first
         // keystroke replaces it. It never reaches disk: the promise is that
         // nothing typed here is saved, and memory is not saving.
@@ -846,20 +836,25 @@ final class CommandBarService: ObservableObject {
     @discardableResult
     func setRowShortcut(_ shortcut: GlobalShortcut?, for entry: CommandBarEntry) -> String? {
         guard AppFeature.commandBar.isAvailable else { return nil }
-        let takeOverKey = CommandBarRowShortcuts.takeOverKey(for: entry.stableKey)
-        guard let shortcut else {
-            SystemShortcutTakeover.setTakeOver(takeOverKey, false)
-            storeRowShortcut(nil, forKey: entry.stableKey)
-            return nil
+        let clearTakeOver: Bool
+        if let shortcut {
+            if let issue = rowShortcutIssue(shortcut, for: entry) { return issue }
+            switch rowTakeOverDecision(shortcut, for: entry) {
+            case .offer:
+                return String(format: L10n.shared.s.shortcutConflictFormat, "macOS")
+            case .save(let clear):
+                clearTakeOver = clear
+            }
+        } else {
+            clearTakeOver = true
         }
-        if let message = rowShortcutIssue(shortcut, for: entry) { return message }
-        switch rowTakeOverDecision(shortcut, for: entry) {
-        case .offer:
-            return String(format: L10n.shared.s.shortcutConflictFormat, "macOS")
-        case .save(let clearTakeOver):
-            if clearTakeOver { SystemShortcutTakeover.setTakeOver(takeOverKey, false) }
+
+        // Registration reads takeover state, so release it before saving.
+        let key = entry.stableKey
+        if clearTakeOver {
+            SystemShortcutTakeover.setTakeOver(CommandBarRowShortcuts.takeOverKey(for: key), false)
         }
-        storeRowShortcut(shortcut, forKey: entry.stableKey)
+        storeRowShortcut(shortcut, forKey: key)
         return nil
     }
 
@@ -926,23 +921,18 @@ final class CommandBarService: ObservableObject {
     /// One Carbon key per binding, and not one more. Ids start well past the
     /// quick tools so the two can never collide.
     private func syncRowHotkeys() {
-        let wanted = AppFeature.commandBar.isAvailable ? rowShortcuts : [:]
-        for hotkey in rowHotkeys.values { hotkey.unregister() }
-        rowHotkeys = [:]
-        var index: UInt32 = 0
-        var refused: Set<String> = []
-        for (key, shortcut) in wanted.sorted(by: { $0.key < $1.key })
-        where CommandBarRowShortcuts.isUsable(shortcut) {
-            let hotkey = QuickToolHotkey(id: 200 + index)
-            hotkey.onPress = { [weak self] in self?.runRow(withStableKey: key) }
-            // A combination another app already holds is refused by the system.
-            // Saying so beats a row that shows a key it will never answer to.
-            if !hotkey.sync(enabled: true, shortcut: shortcut,
-                            storageKey: CommandBarRowShortcuts.takeOverKey(for: key)) {
-                refused.insert(key)
-            }
-            rowHotkeys[key] = hotkey
-            index += 1
+        let bindings = AppFeature.commandBar.isAvailable ? rowShortcuts : [:]
+        rowHotkeys.values.forEach { $0.unregister() }
+        rowHotkeys.removeAll(keepingCapacity: true)
+        var refused = Set<String>()
+        let usable = bindings.filter { CommandBarRowShortcuts.isUsable($0.value) }
+        for (offset, key) in usable.keys.sorted().enumerated() {
+            guard let shortcut = usable[key] else { continue }
+            let registration = QuickToolHotkey(id: 200 + UInt32(offset))
+            registration.onPress = { [weak self] in self?.runRow(withStableKey: key) }
+            let storage = CommandBarRowShortcuts.takeOverKey(for: key)
+            if !registration.sync(enabled: true, shortcut: shortcut, storageKey: storage) { refused.insert(key) }
+            rowHotkeys[key] = registration
         }
         if refused != refusedRowShortcutKeys { refusedRowShortcutKeys = refused }
         // A shortcut can be pressed before the first panel and its field finish
@@ -980,47 +970,40 @@ final class CommandBarService: ObservableObject {
     /// closures are rebuilt from current state before the shortcut uses them.
     private func runRow(withStableKey key: String, refreshAppsIfMissing: Bool = true) {
         pendingAppShortcut.cancel()
-        guard AppFeature.commandBar.isAvailable, rowShortcuts[key] != nil else { return }
+        guard AppFeature.commandBar.isAvailable else { return }
+        let bindings = rowShortcuts
+        guard bindings[key] != nil else { return }
+
         guard let entry = freshFullEntry(forStableKey: key) else {
-            // An app shortcut also works before the bar has ever opened this
-            // session. Scan on demand, then retry once without presenting it.
-            if refreshAppsIfMissing, CommandBarPreferences.source(ofRowID: key) == .apps {
-                pendingAppShortcut.schedule(key, in: rowShortcuts)
+            switch CommandBarPreferences.source(ofRowID: key) {
+            case .apps where refreshAppsIfMissing:
+                // Keep the original binding for the single retry after enumeration.
+                pendingAppShortcut.schedule(key, in: bindings)
                 loadAppsIfNeeded(for: presentationID)
-                return
-            }
-            if CommandBarPreferences.source(ofRowID: key) == .macSettings {
+            case .macSettings:
                 show(promptingFor: key)
-                return
+            default:
+                NSSound.beep()
             }
-            NSSound.beep()
             return
         }
-        // A script marked to run directly does its work at once, with no
-        // argument and nothing on screen. Direct execution bypasses result
-        // filtering. Do nothing when the row is hidden or Links is disabled.
-        if let link = CommandBarLinks.directRunScript(forStableKey: key, in: CommandBarLinks.decode(
-            UserDefaults.standard.data(forKey: DefaultsKey.commandBarLinks))) {
-            guard !hiddenCache.contains(key), isEnabled(.links) else { return }
-            CommandBarCatalog.runScriptDirectly(link)
+
+        // Direct scripts bypass filtering, so apply both visibility rules here.
+        let links = CommandBarLinks.decode(UserDefaults.standard.data(forKey: DefaultsKey.commandBarLinks))
+        if let script = CommandBarLinks.directRunScript(forStableKey: key, in: links) {
+            if !hiddenCache.contains(key), isEnabled(.links) {
+                CommandBarCatalog.runScriptDirectly(script)
+            }
             return
         }
-        // A row that would confirm, ask for input, or keep the field visible
-        // needs a real presentation just as it does when chosen from the bar.
-        // Emptying the Trash on one keypress with nothing asked is not a
-        // shortcut, it is an accident with a name.
-        guard !entry.needsPrompt, !entry.keepsBarOpen else {
+
+        if entry.needsPrompt || entry.keepsBarOpen {
             show(promptingFor: key)
             return
         }
-        // An app already in front hides on its own combination, so one key
-        // brings it forward and puts it away. With the bar open, the key
-        // opens the app instead: the panel never takes focus, so the app
-        // underneath is still active. The result of hide() is not a verdict:
-        // macOS can return false while the app goes on to hide, and opening
-        // it on that answer would bring it straight back. Launcher-style apps
-        // can misreport isActive, so the workspace's frontmost app is the
-        // tiebreaker, as for the Dock.
+
+        // The nonactivating panel leaves the previous app in front. Only a
+        // shortcut pressed outside the bar should toggle that app away.
         if !isVisible, let app = installedApp(for: entry), let running = runningApplication(for: app),
            CommandBarRowShortcuts.hidesAppInFront(
                isFrontmost: running.isActive
@@ -1028,6 +1011,7 @@ final class CommandBarService: ObservableObject {
                isHidden: running.isHidden,
                ownsFrontWindow: WindowServerSupport.frontWindowOwner(
                    in: WindowServerSupport.onScreenWindowInfo()) == running.processIdentifier) {
+            // A false result can still mean a hide is underway.
             running.hide()
             return
         }
@@ -1126,44 +1110,33 @@ final class CommandBarService: ObservableObject {
     /// are built synchronously, so they answer with the same filter the
     /// content path applies, hidden rows included.
     private func categoryHasContent(_ source: CommandBarSource) -> Bool {
-        let bar = FeatureStrings.commandBar(L10n.shared.language)
+        func hasVisibleRow(in rows: [CommandBarEntry], matching accepts: (CommandBarEntry) -> Bool) -> Bool {
+            let hidden = hiddenCache
+            return rows.contains { accepts($0) && !hidden.contains($0.stableKey) }
+        }
+
         switch source {
         case .apps, .macSettings:
-            // Every Mac has applications and Settings panes; the scan only
-            // decides when.
             return true
         case .windows:
             return (AppFeature.switcher.isAvailable || AppFeature.windowLayout.isAvailable)
                 && Permissions.shared.accessibility
         case .menus:
             return Permissions.shared.accessibility
-                && NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                    != Bundle.main.bundleIdentifier
-        case .clipboard:
-            return !categoryContent(source, bar: bar, limit: 1).isEmpty
-        case .emoji:
-            let hidden = hiddenCache
-            return emojiEntries.contains { !hidden.contains($0.stableKey) }
-        case .actions:
-            // The same rule the content path applies: a chip that answered
-            // with a narrower filter than the list behind it would hide a
-            // category the list still has rows for.
-            let hidden = hiddenCache
-            return catalog.contains {
-                CommandBarPreferences.isActionRow($0.id, disabled: disabledCache)
-                    && !hidden.contains($0.stableKey)
-            }
-        case .settingsPages, .snippets, .folders, .links:
-            // Asked once per chip on every pass with an empty field, so it
-            // stops at the first row that qualifies instead of copying the
-            // catalog once per source.
-            let hidden = hiddenCache
-            return catalog.contains {
-                CommandBarPreferences.source(ofRowID: $0.id) == source
-                    && !hidden.contains($0.stableKey)
-            }
+                && NSWorkspace.shared.frontmostApplication?.bundleIdentifier != Bundle.main.bundleIdentifier
         case .killProcess:
             return AppFeature.killProcess.isAvailable
+        case .clipboard:
+            let bar = FeatureStrings.commandBar(L10n.shared.language)
+            return !categoryContent(source, bar: bar, limit: 1).isEmpty
+        case .emoji:
+            return hasVisibleRow(in: emojiEntries) { _ in true }
+        case .actions:
+            return hasVisibleRow(in: catalog) {
+                CommandBarPreferences.isActionRow($0.id, disabled: disabledCache)
+            }
+        case .settingsPages, .snippets, .folders, .links:
+            return hasVisibleRow(in: catalog) { CommandBarPreferences.source(ofRowID: $0.id) == source }
         case .quitApps, .uninstallApps, .answers, .calculator, .selection, .files:
             return false
         }
@@ -1282,35 +1255,40 @@ final class CommandBarService: ObservableObject {
     }
 
     private func reloadFileSearchCaches() {
-        // A cached answer belongs to the scopes and ignores that produced it.
-        // Changing either invalidates pending and completed searches together.
-        let scopesRaw = UserDefaults.standard.string(forKey: DefaultsKey.commandBarFileScopes) ?? ""
-        let ignoresRaw = UserDefaults.standard.string(forKey: DefaultsKey.commandBarFileIgnores) ?? ""
+        let defaults = UserDefaults.standard
+        let scopes = defaults.string(forKey: DefaultsKey.commandBarFileScopes) ?? ""
+        let ignores = defaults.string(forKey: DefaultsKey.commandBarFileIgnores) ?? ""
         let enabled = isEnabled(.files)
-        let signature = "\(enabled)\0\(scopesRaw)\0\(ignoresRaw)"
-        guard signature != fileSearchPreferenceSignature else { return }
+        let signature = "\(enabled)\0\(scopes)\0\(ignores)"
+        guard fileSearchPreferenceSignature != signature else { return }
+
+        // Even disabling search must invalidate a load already in flight.
         fileSearchPreferenceSignature = signature
         fileScopeLoadGeneration &+= 1
-        let loadGeneration = fileScopeLoadGeneration
+        let generation = fileScopeLoadGeneration
         fileSearch.reset()
         fileScopeCache = []
-        fileIgnoreCache = enabled
-            ? CommandBarFileSearchSupport.shippedIgnores
-                + CommandBarFileSearchSupport.decodeList(ignoresRaw)
-            : []
-        let saved = CommandBarFileSearchSupport.decodeList(scopesRaw)
-        guard enabled, !saved.isEmpty else { return }
+        guard enabled else {
+            fileIgnoreCache = []
+            return
+        }
+        fileIgnoreCache = CommandBarFileSearchSupport.shippedIgnores
+            + CommandBarFileSearchSupport.decodeList(ignores)
+        let saved = CommandBarFileSearchSupport.decodeList(scopes)
+        guard !saved.isEmpty else { return }
+        loadFileScopes(saved, generation: generation)
+    }
+
+    private func loadFileScopes(_ saved: [String], generation: Int) {
         let home = NSHomeDirectory()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let children = (try? FileManager.default.contentsOfDirectory(atPath: home)) ?? []
-            let scopes = CommandBarFileSearchSupport.resolvedScopes(
-                saved,
-                homeDirectory: home,
-                homeChildren: children,
+            let resolved = CommandBarFileSearchSupport.resolvedScopes(
+                saved, homeDirectory: home, homeChildren: children,
                 isSearchableDirectory: CommandBarFileSearch.isSearchableDirectory)
             DispatchQueue.main.async {
-                guard let self, self.fileScopeLoadGeneration == loadGeneration else { return }
-                self.fileScopeCache = scopes
+                guard let self, self.fileScopeLoadGeneration == generation else { return }
+                self.fileScopeCache = resolved
                 if self.isVisible { self.refreshResults() }
             }
         }
@@ -1429,17 +1407,19 @@ final class CommandBarService: ObservableObject {
     /// of each other right after the bar opens, and each used to rebuild the
     /// whole catalog and rank it again on its own. One rebuild covers them all.
     private func scheduleAnswerRefresh(for id: UUID) {
-        // The latest opening wins: a reopen inside the window must not be
-        // dropped because a rebuild was already queued for the one before.
-        let alreadyQueued = pendingAnswerRefresh != nil
+        // Keep the first deadline but replace its owner on a quick reopen.
+        let needsTimer = pendingAnswerRefresh == nil
         pendingAnswerRefresh = id
-        guard !alreadyQueued else { return }
+        guard needsTimer else { return }
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            guard let self, let id = self.pendingAnswerRefresh else { return }
-            self.pendingAnswerRefresh = nil
-            guard self.presentationLifecycle.acceptsSharedCacheCompletion(
-                startedBy: id, currentID: self.presentationID,
-                isVisible: self.isVisible) else { return }
+            guard let self else { return }
+            // Drain before rebuilding so a synchronous update can queue the next pass.
+            var owner: UUID?
+            swap(&owner, &self.pendingAnswerRefresh)
+            guard let owner, self.presentationLifecycle.acceptsSharedCacheCompletion(
+                startedBy: owner, currentID: self.presentationID, isVisible: self.isVisible
+            ) else { return }
             self.rebuildCatalog()
             self.refreshResults()
         }
@@ -1454,33 +1434,31 @@ final class CommandBarService: ObservableObject {
     private var micMuteChanges: AnyCancellable?
 
     private func rebuildCatalog(index: Bool = true) {
-        if isVisible && AppFeature.micMute.isAvailable {
-            if micMuteChanges == nil {
-                let mic = MicMuteService.shared
-                micMuteChanges = mic.$isMuted.combineLatest(mic.$warning)
-                    .dropFirst()
-                    .sink { [weak self] _ in
-                        guard let self else { return }
-                        self.scheduleAnswerRefresh(for: self.presentationID)
-                    }
-            }
-        } else {
+        // Reuse a live subscription. Each event belongs to the presentation
+        // visible when it arrives, which can differ from the one that subscribed.
+        if !isVisible || !AppFeature.micMute.isAvailable {
             micMuteChanges = nil
+        } else if micMuteChanges == nil {
+            let mic = MicMuteService.shared
+            micMuteChanges = mic.$isMuted.combineLatest(mic.$warning)
+                .dropFirst()
+                .sink { [weak self] _ in
+                    guard let self else { return }
+                    self.scheduleAnswerRefresh(for: self.presentationID)
+                }
         }
+
         catalog = CommandBarCatalog.build(automationDenied: finderAutomationDenied)
-        // The emoji rows are most of the pool and depend on nothing the
-        // catalog's other rebuild triggers touch, so they are kept until one
-        // of their own inputs moves. Assigning them again would also drop
-        // their folded copy and refold every one.
-        let emojiInputs = EmojiInputs(
+        let inputs = EmojiInputs(
             language: L10n.shared.language,
             skinTone: UserDefaults.standard.string(forKey: DefaultsKey.commandBarEmojiSkinTone) ?? "",
             accessibility: Permissions.shared.accessibility)
-        if emojiEntries.isEmpty || emojiInputs != builtEmojiInputs {
-            emojiEntries = CommandBarCatalog.emojiEntries(bar: FeatureStrings.commandBar(L10n.shared.language))
-            builtEmojiInputs = emojiInputs
+        // Reassigning the emoji pool also discards its folded search index.
+        if builtEmojiInputs != inputs || emojiEntries.isEmpty {
+            emojiEntries = CommandBarCatalog.emojiEntries(bar: FeatureStrings.commandBar(inputs.language))
+            builtEmojiInputs = inputs
         }
-        builtLanguage = L10n.shared.language
+        builtLanguage = inputs.language
         if index { indexEntries() }
     }
 
@@ -1538,42 +1516,37 @@ final class CommandBarService: ObservableObject {
     }
 
     private func indexEntries() {
-        // Folding a thousand titles on every keystroke is the one thing that
-        // could make typing feel heavy. It happens here instead, once per list
-        // per rebuild: a list nobody assigned again keeps the copy it has.
-        let names = aliasCache
-        if foldedSections[.emoji] == nil {
-            let base = emojiBaseFold ?? emojiEntries.map(Self.baseFold)
-            emojiBaseFold = base
-            foldedSections[.emoji] = zip(emojiEntries, base).map { entry, folded in
-                let alias = names[entry.stableKey]
-                    .map { " " + CommandBarSearch.normalized($0) } ?? ""
-                return (folded.title, folded.keywords + alias)
-            }
-        }
-        for section in PoolSection.allCases where foldedSections[section] == nil {
-            foldedSections[section] = entries(in: section).map { entry in
-                // A name the person gave is searchable text like any other, so
-                // the row surfaces even when its real title shares nothing with it.
-                let alias = names[entry.stableKey]
-                    .map { " " + CommandBarSearch.normalized($0) } ?? ""
-                return (CommandBarSearch.normalized(entry.matchTitle ?? entry.title),
-                        CommandBarSearch.normalized(entry.keywords) + alias)
-            }
-        }
-        // The three maps are built from nothing every time, so a row that left
-        // its list - the menus of the app that was in front a moment ago -
-        // cannot stay pressable.
-        entriesByID = [:]
-        normalizedByID = [:]
-        entriesByStableKey = [:]
+        // Keep the allocation across incremental loads, but never retain a departed row.
+        entriesByID.removeAll(keepingCapacity: true)
+        entriesByStableKey.removeAll(keepingCapacity: true)
+        normalizedByID.removeAll(keepingCapacity: true)
         for section in PoolSection.allCases {
-            for (entry, folded) in zip(entries(in: section), foldedSections[section] ?? []) {
-                entriesByID[entry.id] = entry
-                entriesByStableKey[entry.stableKey] = entry
-                normalizedByID[entry.id] = folded
+            let batch = entries(in: section)
+            let text = indexText(for: section, rows: batch)
+            for (row, tokens) in zip(batch, text) {
+                entriesByStableKey[row.stableKey] = row
+                entriesByID[row.id] = row
+                normalizedByID[row.id] = tokens
             }
         }
+    }
+
+    private func indexText(for section: PoolSection, rows: [CommandBarEntry])
+        -> [(title: String, keywords: String)] {
+        if let cached = foldedSections[section] { return cached }
+        if section == .emoji, emojiBaseFold == nil {
+            emojiBaseFold = rows.map(Self.baseFold)
+        }
+        let reusable = section == .emoji ? emojiBaseFold : nil
+        let text = rows.enumerated().map { offset, row in
+            var tokens = reusable?[offset] ?? Self.baseFold(row)
+            if let alias = aliasCache[row.stableKey] {
+                tokens.keywords += " " + CommandBarSearch.normalized(alias)
+            }
+            return tokens
+        }
+        foldedSections[section] = text
+        return text
     }
 
     /// The rows that depend on what is running right now. Cheap enough to
@@ -1582,17 +1555,20 @@ final class CommandBarService: ObservableObject {
         let bar = FeatureStrings.commandBar(L10n.shared.language)
         let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
         quitEntries = CommandBarCatalog.quitEntries(running, bar: bar)
+
         if apps {
-            let bundleIDs = Set(running.compactMap(\.bundleIdentifier))
-            let paths = Set(running.compactMap { $0.bundleURL?.standardizedFileURL.path })
-            appEntries = CommandBarCatalog.appEntries(cachedApps,
-                                                      runningBundleIDs: bundleIDs,
-                                                      runningPaths: paths,
-                                                      bar: bar)
+            // Collect both kinds of identity in one pass, including apps missing either one.
+            var bundles = Set<String>()
+            var paths = Set<String>()
+            for app in running {
+                if let id = app.bundleIdentifier { bundles.insert(id) }
+                if let url = app.bundleURL { paths.insert(url.standardizedFileURL.path) }
+            }
+            appEntries = CommandBarCatalog.appEntries(cachedApps, runningBundleIDs: bundles,
+                                                      runningPaths: paths, bar: bar)
         }
-        uninstallEntries = CommandBarCatalog.uninstallEntries(cachedApps,
-                                                              uninstallable: uninstallableAppIDs,
-                                                              bar: bar)
+        uninstallEntries = CommandBarCatalog.uninstallEntries(
+            cachedApps, uninstallable: uninstallableAppIDs, bar: bar)
         if index { indexEntries() }
     }
 
@@ -1616,92 +1592,59 @@ final class CommandBarService: ObservableObject {
             rebuildCatalog(index: false)
             rebuildRunningEntries()
         }
-        switch mode {
-        case .search:
-            let trimmed = query.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                let showsBrowse = CommandBarHome.showsBrowseList(
-                    compact: compactMode,
-                    hasCategory: activeCategory != nil,
-                    isPeeking: isPeekingHome)
-                if showsBrowse {
-                    categoryChips = Self.chipOrder.filter {
-                        !disabledCache.contains($0) && categoryHasContent($0)
-                    }
-                } else {
-                    // Skipped, not just hidden: this is the walk of the whole
-                    // catalog compact mode exists to avoid.
-                    categoryChips = []
-                }
-                if let category = activeCategory {
-                    let bar = FeatureStrings.commandBar(L10n.shared.language)
-                    let content = CommandBarService.uniqued(categoryContent(category, bar: bar))
-                    let byID = Dictionary(content.map { ($0.id, $0) },
-                                          uniquingKeysWith: { first, _ in first })
-                    let usage = CommandBarUsage.decode(
-                        UserDefaults.standard.string(forKey: DefaultsKey.commandBarUsage))
-                    let durableUsage = usage.filter { byID[$0.key]?.countsUsage == true }
-                    rows = CommandBarUsage.categoryIDs(usage: durableUsage,
-                                                       available: content.map(\.id))
-                        .compactMap { byID[$0] }
-                    sectionTitles = rows.isEmpty
-                        ? [:]
-                        : [0: categoryHeading(category, count: rows.count)]
-                } else if showsBrowse {
-                    let suggestions = suggestionRows()
-                    rows = suggestions.rows
-                    sectionTitles = suggestions.titles
-                } else {
-                    rows = []
-                    sectionTitles = [:]
-                }
-                isShowingSuggestions = !rows.isEmpty
+        if mode == .search {
+            let text = query.trimmingCharacters(in: .whitespaces)
+            if text.isEmpty {
+                browse()
             } else {
-                // Two rows with one id is undefined behaviour in a SwiftUI
-                // list: the wrong one gets the click and the selection jumps.
-                // The providers are careful, but the list is stitched from six
-                // of them plus whatever the person saved, so the last word is
-                // here. Only on the typed list: the headings of the browse list
-                // are keyed by position, and dropping a row under them would
-                // shift every heading below it.
-                rows = CommandBarService.uniqued(searchRows(for: trimmed))
-                // A typed query is one ranked list, so it carries no headings
-                // of its own. Inside a category it carries exactly one, because
-                // a filtered search that looks unfiltered turns "nothing here"
-                // into a lie about the whole bar.
-                sectionTitles = activeCategory.map { [0: categoryHeading($0, count: rows.count)] }
-                    ?? [:]
-                isShowingSuggestions = false
+                rows = Self.uniqued(searchRows(for: text))
+                sectionTitles = activeCategory.map { [0: categoryHeading($0, count: rows.count)] } ?? [:]
             }
-            // Typing always lands on the best match; a background load never
-            // moves the selection at all.
-            //
-            // Those are two different refreshes and they were treated as one:
-            // keeping the selection by id across a KEYSTROKE meant the row
-            // picked at "f" stayed picked all the way through "fire", so the
-            // list showed the flame on top and Return opened the browser.
-            let queryChanged = trimmed != lastRankedQuery
-            lastRankedQuery = trimmed
-            if queryChanged {
-                selectedIndex = 0
-            } else if let keepID = selectedID,
-                      let index = rows.firstIndex(where: { $0.id == keepID }) {
-                selectedIndex = index
-            } else {
-                selectedIndex = 0
-            }
+            isShowingSuggestions = text.isEmpty && !rows.isEmpty
+
+            // A background refresh follows the selected ID. Editing starts at the best match.
+            let previous = lastRankedQuery == text ? selectedID : nil
+            lastRankedQuery = text
+            selectedIndex = previous.flatMap { id in rows.firstIndex { $0.id == id } } ?? 0
             selectedID = rows.indices.contains(selectedIndex) ? rows[selectedIndex].id : nil
             setCompactHome(CommandBarHome.isCollapsed(compact: compactMode,
                                                       query: query,
                                                       hasCategory: activeCategory != nil,
                                                       isPeeking: isPeekingHome))
-        case .argument, .confirm, .uninstallReview, .uninstallHomebrewConfirm, .actions, .naming,
-             .capturingShortcut:
+        } else {
             setCompactHome(false)
         }
         let awaiting = fileSearch.isAwaiting || scriptRunner.isAwaiting
         if awaitsAnswers != awaiting { awaitsAnswers = awaiting }
         refreshPanelLayout()
+    }
+
+    private func browse() {
+        let expanded = CommandBarHome.showsBrowseList(compact: compactMode,
+                                                      hasCategory: activeCategory != nil,
+                                                      isPeeking: isPeekingHome)
+        categoryChips = expanded ? Self.chipOrder.filter {
+            !disabledCache.contains($0) && categoryHasContent($0)
+        } : []
+        guard let category = activeCategory else {
+            let content = expanded ? suggestionRows() : (rows: [], titles: [:])
+            rows = content.rows
+            sectionTitles = content.titles
+            return
+        }
+
+        let bar = FeatureStrings.commandBar(L10n.shared.language)
+        let content = Self.uniqued(categoryContent(category, bar: bar))
+        let history = CommandBarUsage.decode(UserDefaults.standard.string(forKey: DefaultsKey.commandBarUsage))
+        var durable: [String: CommandBarUse] = [:]
+        var byID: [String: CommandBarEntry] = [:]
+        for row in content {
+            byID[row.id] = row
+            if row.countsUsage { durable[row.id] = history[row.id] }
+        }
+        let order = CommandBarUsage.categoryIDs(usage: durable, available: content.map(\.id))
+        rows = order.compactMap { byID[$0] }
+        sectionTitles = rows.isEmpty ? [:] : [0: categoryHeading(category, count: rows.count)]
     }
 
     /// Only publishes on a real change: this is asked on every keystroke, and
@@ -1731,88 +1674,63 @@ final class CommandBarService: ObservableObject {
 
     private func suggestionRows() -> (rows: [CommandBarEntry], titles: [Int: String]) {
         let bar = FeatureStrings.commandBar(L10n.shared.language)
-        let hidden = hiddenCache
-        func allowed(_ entry: CommandBarEntry) -> Bool {
-            isEnabled(CommandBarPreferences.source(ofRowID: entry.id))
+        var output: [CommandBarEntry] = []
+        var headings: [Int: String] = [:]
+        func append(_ title: String, _ section: [CommandBarEntry]) {
+            guard !section.isEmpty else { return }
+            headings[output.count] = title
+            output += section
         }
-        var rows: [CommandBarEntry] = []
-        var titles: [Int: String] = [:]
+        let preview = selectionPreview.isEmpty ? "" : " · " + selectionPreview
+        append(bar.selectedTitle + preview, selectionEntries)
 
-        // What is selected leads the empty bar: it is the thing the person is
-        // already looking at, and the heading shows it so there is no doubt
-        // about what the rows underneath would act on.
-        if !selectionEntries.isEmpty {
-            titles[0] = selectionPreview.isEmpty
-                ? bar.selectedTitle
-                : bar.selectedTitle + " · " + selectionPreview
-            rows.append(contentsOf: selectionEntries)
+        func available(_ row: CommandBarEntry) -> Bool {
+            !hiddenCache.contains(row.stableKey) && isEnabled(CommandBarPreferences.source(ofRowID: row.id))
         }
+        let builtIns = catalog.filter(available)
+        var firstByKey: [String: CommandBarEntry] = [:]
+        var ids: [String] = []
+        func offer(_ row: CommandBarEntry) {
+            ids.append(row.id)
+            if firstByKey[row.stableKey] == nil { firstByKey[row.stableKey] = row }
+        }
+        builtIns.forEach(offer)
+        for section in [appEntries, macSettingsEntries, windowEntries] {
+            for row in section where available(row) { offer(row) }
+        }
+        let keys = CommandBarPreferences.leadingPins(pinOrderCache, available: Set(firstByKey.keys))
+        let pins = keys.compactMap { firstByKey[$0] }
+        append(bar.pinnedTitle, pins)
+        let reserved = Set(pins.map(\.id))
+        ids.removeAll { reserved.contains($0) }
+        let picks = CommandBarUsage.suggestionIDs(usage: usageCache, available: ids,
+                                                  curated: CommandBarCatalog.curatedSuggestionIDs,
+                                                  limit: max(0, 7 - pins.count))
+        append(bar.suggestionsLabel, picks.compactMap { entriesByID[$0] })
 
-        let offerable = (catalog + appEntries + macSettingsEntries + windowEntries).filter {
-            !hidden.contains($0.stableKey) && allowed($0)
-        }
-        // On the empty bar there is no ranking to respect, so what the person
-        // pinned leads, in the order they pinned it.
-        let byKey = Dictionary(offerable.map { ($0.stableKey, $0) },
-                               uniquingKeysWith: { first, _ in first })
-        let pinnedRows = CommandBarPreferences.leadingPins(pinOrderCache, available: Set(byKey.keys))
-            .compactMap { byKey[$0] }
-        if !pinnedRows.isEmpty {
-            titles[rows.count] = bar.pinnedTitle
-            rows.append(contentsOf: pinnedRows)
-        }
-
-        let usage = usageCache
-        let pinnedIDs = Set(pinnedRows.map(\.id))
-        let ids = CommandBarUsage.suggestionIDs(usage: usage,
-                                                available: offerable.map(\.id).filter { !pinnedIDs.contains($0) },
-                                                curated: CommandBarCatalog.curatedSuggestionIDs,
-                                                limit: max(0, 7 - pinnedRows.count))
-        let suggestions = ids.compactMap { entriesByID[$0] }
-        if !suggestions.isEmpty {
-            titles[rows.count] = bar.suggestionsLabel
-            rows.append(contentsOf: suggestions)
-        }
-
-        // And then everything else, grouped by where it lives. Seven guesses
-        // never say how big the app is; this is where someone opening the bar
-        // for the first time finds out, by scrolling, with every row runnable.
-        // Apps and windows stay out: hundreds of them would bury the commands
-        // and they are what search is for.
-        var shown = Set(rows.map(\.id))
-        var order: [String] = []
-        var groups: [String: [CommandBarEntry]] = [:]
-        for entry in catalog where !shown.contains(entry.id) && !hidden.contains(entry.stableKey) {
-            guard allowed(entry) else { continue }
-            shown.insert(entry.id)
-            let group = browseGroup(for: entry, bar: bar)
-            if groups[group] == nil { order.append(group) }
-            // The heading already says it; the row saying it again is noise.
-            groups[group, default: []].append(entry.subtitle == group
-                                              ? entry.withSubtitle("") : entry)
-        }
-        for group in order {
-            guard let members = groups[group], !members.isEmpty else { continue }
-            titles[rows.count] = group
-            // Snippets and saved places are made by the person and have no
-            // natural end; fifty of one kind would bury every other group
-            // below it. Browsing shows a taste of each, and search finds
-            // the rest.
-            rows.append(contentsOf: members.prefix(Self.browseGroupLimit))
-        }
-
-        // What was copied comes last, behind a scroll: it belongs in the bar,
-        // but not on screen over whatever the person is doing every time it
-        // opens.
-        if isEnabled(.clipboard) {
-            let copied = CommandBarCatalog.clipboardBrowseEntries(limit: 6, bar: bar, paste: pasteClipboardEntry)
-                .filter { !hidden.contains($0.stableKey) && shown.insert($0.id).inserted }
-            if !copied.isEmpty {
-                titles[rows.count] = bar.kindClipboard
-                rows.append(contentsOf: copied)
+        // Keep first-seen section order and reserve even the IDs beyond each preview.
+        var seen = Set(output.map(\.id))
+        var sections: [(title: String, members: [CommandBarEntry])] = []
+        var slot: [String: Int] = [:]
+        for row in builtIns where seen.insert(row.id).inserted {
+            let title = browseGroup(for: row, bar: bar)
+            let index = slot[title] ?? sections.count
+            if index == sections.count {
+                slot[title] = index
+                sections.append((title, []))
+            }
+            if sections[index].members.count < Self.browseGroupLimit {
+                sections[index].members.append(row.subtitle == title ? row.withSubtitle("") : row)
             }
         }
-        return (rows, titles)
+        for section in sections { append(section.title, section.members) }
+        if isEnabled(.clipboard) {
+            let recent = CommandBarCatalog.clipboardBrowseEntries(limit: 6, bar: bar, paste: pasteClipboardEntry)
+            append(bar.kindClipboard, recent.filter {
+                !hiddenCache.contains($0.stableKey) && seen.insert($0.id).inserted
+            })
+        }
+        return (output, headings)
     }
 
     /// The heading a row browses under. Most rows already carry the name of
@@ -1897,274 +1815,158 @@ final class CommandBarService: ObservableObject {
             paste: pasteClipboardEntry)
     }
 
+    private func scopedRows(_ category: CommandBarSource, query text: String,
+                            emojiPrefix: Bool, bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
+        scriptRunner.cancelPending()
+        fileSearch.cancelPending()
+        if emojiPrefix && !isEnabled(.emoji) { return [] }
+        let limit = 40
+        let pool = category == .clipboard
+            ? clipboardRows(matching: text, bar: bar, limit: limit).filter { !hiddenCache.contains($0.stableKey) }
+            : categoryContent(category, bar: bar)
+        if emojiPrefix && text.isEmpty { return Array(pool.prefix(limit)) }
+
+        let now = Date().timeIntervalSince1970
+        let learn = emojiPrefix || pool.contains(where: \.countsUsage)
+        let habits = learn ? CommandBarQueryHabits.prepare(text, key: habitKey, cache: &preparedHabitQuery) : nil
+        let matches = pool.indices.map { index -> CommandBarCandidate in
+            let row = pool[index]
+            let tokens = normalizedByID[row.id]
+            let title = emojiPrefix
+                ? (tokens?.title ?? CommandBarSearch.normalized(row.title))
+                : rankingTitle(for: row, folded: tokens, query: text)
+            var priority = 0
+            if let habits, emojiPrefix || row.countsUsage {
+                priority = CommandBarQueryHabits.boost(for: row.id, preparedQuery: habits,
+                                                       store: queryHabitStore.store, now: now)
+            }
+            return CommandBarCandidate(index: index, normalizedTitle: title,
+                normalizedKeywords: tokens?.keywords ?? CommandBarSearch.normalized(row.keywords),
+                priority: priority)
+        }
+        return CommandBarSearch.rankedIndexes(candidates: matches, matching: text).prefix(limit).map { pool[$0] }
+    }
+
+    private func scriptRows(for text: String, bar: CommandBarFeatureStrings)
+        -> (answer: CommandBarEntry?, excluded: Set<String>) {
+        // Never schedule disabled or hidden scripts. A hidden winner still shadows shorter names.
+        guard isEnabled(.links) else {
+            scriptRunner.cancelPending()
+            return (nil, [])
+        }
+        let links = CommandBarLinks.decode(UserDefaults.standard.data(forKey: DefaultsKey.commandBarLinks))
+        let matches = CommandBarLinks.scriptMatches(in: links, query: text)
+        guard let best = matches.winner else {
+            scriptRunner.cancelPending()
+            return (nil, [])
+        }
+        let key = "link.\(best.link.id.uuidString)"
+        var excluded = Set(matches.links.map { "link.\($0.id.uuidString)" })
+        if hiddenCache.contains(key) {
+            scriptRunner.cancelPending()
+        } else if let output = scriptRunner.cachedResult(linkID: best.link.id, argument: best.argument) {
+            scriptRunner.cancelPending()
+            return (CommandBarCatalog.scriptAnswerEntry(link: best.link, result: output, bar: bar), excluded)
+        } else {
+            scriptRunner.schedule(link: best.link, argument: best.argument)
+        }
+        excluded.remove(key)
+        return (nil, excluded)
+    }
+
+    private func fileResults(for text: String, bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
+        guard isEnabled(.files), !fileScopeCache.isEmpty else {
+            fileSearch.cancelPending()
+            return []
+        }
+        guard let paths = fileSearch.cachedPaths(for: text) else {
+            fileSearch.schedule(query: text, scopes: fileScopeCache, patterns: fileIgnoreCache)
+            return []
+        }
+        fileSearch.cancelPending()
+        return CommandBarCatalog.fileEntries(paths, bar: bar)
+    }
+
     private func searchRows(for trimmed: String) -> [CommandBarEntry] {
         let bar = FeatureStrings.commandBar(L10n.shared.language)
-        // Inside a category, typing filters that category and nothing else:
-        // no answer row, no caps per kind, just the ranking over one list.
-        if let category = activeCategory {
-            scriptRunner.cancelPending()
-            // A search inside one category is not a search for files, so any
-            // pending one goes: it would land on a list that has no room for
-            // it and refresh the bar for nothing.
-            fileSearch.cancelPending()
-            let hidden = hiddenCache
-            let pool = category == .clipboard
-                ? clipboardRows(matching: trimmed, bar: bar, limit: 40)
-                // A row the person hid stays hidden here too; the browse path
-                // filters it and searching inside the category must agree.
-                .filter { !hidden.contains($0.stableKey) }
-                : categoryContent(category, bar: bar)
-            let now = Date().timeIntervalSince1970
-            let habitQuery = pool.contains(where: \.countsUsage)
-                ? CommandBarQueryHabits.prepare(trimmed, key: habitKey, cache: &preparedHabitQuery)
-                : nil
-            let candidates = pool.enumerated().map { index, entry in
-                let folded = normalizedByID[entry.id]
-                let habitBoost = entry.countsUsage ? habitQuery.map {
-                    CommandBarQueryHabits.boost(for: entry.id,
-                                                preparedQuery: $0,
-                                                store: queryHabitStore.store,
-                                                now: now)
-                } ?? 0 : 0
-                return CommandBarCandidate(index: index,
-                                           normalizedTitle: rankingTitle(for: entry, folded: folded,
-                                                                         query: trimmed),
-                                           normalizedKeywords: folded?.keywords
-                                               ?? CommandBarSearch.normalized(entry.keywords),
-                                           priority: habitBoost)
-            }
-            let ranked = CommandBarSearch.rankedIndexes(candidates: candidates, matching: trimmed)
-            return ranked.prefix(40).map { pool[$0] }
+        if let activeCategory {
+            return scopedRows(activeCategory, query: trimmed, emojiPrefix: false, bar: bar)
+        }
+        if let emoji = CommandBarSearch.emojiQuery(from: trimmed) {
+            return scopedRows(.emoji, query: emoji, emojiPrefix: true, bar: bar)
         }
 
-        // Emoji are a catalog of more than a thousand rows, so they only join
-        // a search when the leading colon explicitly asks for them. Selecting
-        // the Emoji category takes the path above and remains colon-free.
-        if let emojiQuery = CommandBarSearch.emojiQuery(from: trimmed) {
-            scriptRunner.cancelPending()
-            fileSearch.cancelPending()
-            guard isEnabled(.emoji) else { return [] }
-            let pool = categoryContent(.emoji, bar: bar)
-            guard !emojiQuery.isEmpty else { return Array(pool.prefix(40)) }
-            let habitQuery = CommandBarQueryHabits.prepare(
-                emojiQuery, key: habitKey, cache: &preparedHabitQuery)
-            let now = Date().timeIntervalSince1970
-            let candidates = pool.enumerated().map { index, entry in
-                let folded = normalizedByID[entry.id]
-                let habitPriority = CommandBarQueryHabits.boost(
-                    for: entry.id,
-                    preparedQuery: habitQuery,
-                    store: queryHabitStore.store,
-                    now: now)
-                return CommandBarCandidate(index: index,
-                                           normalizedTitle: folded?.title
-                                               ?? CommandBarSearch.normalized(entry.title),
-                                           normalizedKeywords: folded?.keywords
-                                               ?? CommandBarSearch.normalized(entry.keywords),
-                                           priority: habitPriority)
-            }
-            let ranked = CommandBarSearch.rankedIndexes(candidates: candidates,
-                                                         matching: emojiQuery)
-            return ranked.prefix(40).map { pool[$0] }
-        }
-
-        // A sum is answered, not searched: the result leads and the rest of
-        // the list carries on underneath. Its row carries no id prefix of its
-        // own, so the switch has to be read here or it would do nothing.
         let answer = CommandBarCatalog.answerEntry(for: trimmed, bar: bar, enabled: isEnabled(.calculator))
-        // A web address typed into the bar is opened, not searched: the row
-        // leads so Return opens it at once, the way a sum's answer does.
-        let openURL = CommandBarCatalog.openURLEntry(for: trimmed, bar: bar)
-
-        // A saved script answers the same way a sum does, once it has run:
-        // the row leads, and Return copies what it printed. Same as any
-        // other saved link, it stays quiet while the Links source is off or
-        // that one link is hidden - a switched-off source must not still
-        // spawn a process behind it.
-        let savedLinks = CommandBarLinks.decode(
-            UserDefaults.standard.data(forKey: DefaultsKey.commandBarLinks))
-        let scriptMatch = isEnabled(.links)
-            ? CommandBarLinks.matchingScriptLink(in: savedLinks, query: trimmed)
-            : nil
-        var scriptAnswer: CommandBarEntry?
-        if let scriptMatch, !hiddenCache.contains("link.\(scriptMatch.link.id.uuidString)") {
-            if let result = scriptRunner.cachedResult(linkID: scriptMatch.link.id,
-                                                       argument: scriptMatch.argument) {
-                scriptRunner.cancelPending()
-                scriptAnswer = CommandBarCatalog.scriptAnswerEntry(link: scriptMatch.link,
-                                                                   result: result, bar: bar)
-            } else {
-                scriptRunner.schedule(link: scriptMatch.link, argument: scriptMatch.argument)
-            }
-        } else {
-            scriptRunner.cancelPending()
-        }
-
-        // Files, once the person has named a folder to look in. Asked for
-        // rather than waited on: the answer lands a moment later and refreshes
-        // the list, the way a saved script's answer does.
-        var fileRows: [CommandBarEntry] = []
-        if isEnabled(.files), !fileScopeCache.isEmpty {
-            if let paths = fileSearch.cachedPaths(for: trimmed) {
-                fileSearch.cancelPending()
-                fileRows = CommandBarCatalog.fileEntries(paths, bar: bar)
-            } else {
-                fileSearch.schedule(query: trimmed,
-                                    scopes: fileScopeCache,
-                                    patterns: fileIgnoreCache)
-            }
-        } else {
-            fileSearch.cancelPending()
-        }
-
-        // "brilho 40" is a command with a value; "code 1234" is a search for
-        // something copied. The number is only taken off when a command that
-        // actually takes one answers to what is left.
+        let url = CommandBarCatalog.openURLEntry(for: trimmed, bar: bar)
+        let scripts = scriptRows(for: trimmed, bar: bar)
+        let files = fileResults(for: trimmed, bar: bar)
         let split = CommandBarSearch.splitTrailingNumber(trimmed)
-        let effectiveQuery = split.number != nil && numericCommandMatches(split.text)
-            ? split.text
-            : trimmed
-
-        let usage = usageCache
+        let text = split.number != nil && numericCommandMatches(split.text) ? split.text : trimmed
         let now = Date().timeIntervalSince1970
-
-        // The clipboard is searched with everything that was typed: digits
-        // are part of what people look for.
         let clipboard = clipboardRows(matching: trimmed, bar: bar)
+        let folded = CommandBarSearch.normalized(text)
+        let habits = CommandBarQueryHabits.prepare(text, key: habitKey, cache: &preparedHabitQuery)
 
-        let names = aliasCache
-        let pinnedKeys = pinCache
-        let hidden = hiddenCache
-
-        // What is selected comes first, so a tie goes to the thing the person
-        // is already looking at.
-        var pool = selectionEntries + uninstallSelectionEntries + catalog + appEntries
-            + macSettingsEntries + windowEntries
-        // Two script names can overlap ("run" and "run report"). Only the
-        // longest matching one is eligible; otherwise the shorter row can win
-        // a ranking tie and Return runs a different file from the answer shown.
-        if let scriptMatch {
-            let winnerID = "link.\(scriptMatch.link.id.uuidString)"
-            let matchingScriptIDs = Set(
-                CommandBarLinks.matchingScriptLinks(in: savedLinks, query: trimmed)
-                    .map { "link.\($0.id.uuidString)" })
-            pool.removeAll {
-                matchingScriptIDs.contains($0.id) && (scriptAnswer != nil || $0.id != winnerID)
+        // Emit each candidate next to its row, keeping provider order for ties.
+        var pool: [CommandBarEntry] = []
+        var matches: [CommandBarCandidate] = []
+        func include(_ batch: [CommandBarEntry], excluding: Set<String> = []) {
+            for row in batch where !excluding.contains(row.id) && !hiddenCache.contains(row.stableKey) {
+                let source = CommandBarPreferences.source(ofRowID: row.id)
+                guard isEnabled(source) else { continue }
+                let alias = aliasCache[row.stableKey].flatMap {
+                    CommandBarPreferences.aliasHit($0, normalizedQuery: folded)?.rawValue
+                } ?? 0
+                var priority = alias
+                var bonus = alias + CommandBarPreferences.rankBias(for: source)
+                if row.isActive { bonus += 20 }
+                if pinCache.contains(row.stableKey) { bonus += CommandBarPreferences.pinTieBreak }
+                if row.countsUsage {
+                    let learned = CommandBarQueryHabits.boost(for: row.id, preparedQuery: habits,
+                                                             store: queryHabitStore.store, now: now)
+                    priority = max(alias, learned)
+                    bonus += CommandBarUsage.boost(for: usageCache[row.id], now: now)
+                    bonus += queryMemory.boost(normalizedQuery: folded, id: row.id)
+                }
+                let tokens = normalizedByID[row.id]
+                matches.append(CommandBarCandidate(index: pool.count,
+                    normalizedTitle: rankingTitle(for: row, folded: tokens, query: text),
+                    normalizedKeywords: tokens?.keywords ?? CommandBarSearch.normalized(row.keywords),
+                    priority: priority, boost: bonus))
+                pool.append(row)
             }
         }
-        // Quitting an app is a rare, heavy verb: its rows only join the list
-        // when the person actually asked to quit something, so they never
-        // double the length of an ordinary app search.
-        if CommandBarSearch.matchesVerb(trimmed, in: [bar.quitFormat,
-                                                      FeatureStrings.commandBar(.enUS).quitFormat]) {
-            pool.append(contentsOf: quitEntries)
+        for batch in [selectionEntries, uninstallSelectionEntries, catalog, appEntries, macSettingsEntries, windowEntries] {
+            include(batch, excluding: scripts.excluded)
         }
-        // Menu commands are a deep list; below two letters it would bury
-        // everything the bar itself can do. Running processes are excluded
-        // from ordinary typed search entirely - they only surface once you've
-        // explicitly entered the Kill Process category (see categoryContent).
-        if effectiveQuery.count >= 2 {
-            pool.append(contentsOf: menuEntries)
-        }
-        pool.append(contentsOf: clipboard)
-        pool.append(contentsOf: fileRows)
+        let verbs = [bar.quitFormat, FeatureStrings.commandBar(.enUS).quitFormat]
+        if CommandBarSearch.matchesVerb(trimmed, in: verbs) { include(quitEntries) }
+        if text.count >= 2 { include(menuEntries) }
+        include(clipboard)
+        include(files)
 
-        // The kind of each surviving row, worked out once: the ranking below
-        // needs the same answer and working it out twice would double a walk
-        // of the whole pool.
-        var sources: [CommandBarSource] = []
-        var kept: [CommandBarEntry] = []
-        kept.reserveCapacity(pool.count)
-        sources.reserveCapacity(pool.count)
-        for entry in pool where !hidden.contains(entry.stableKey) {
-            let source = CommandBarPreferences.source(ofRowID: entry.id)
-            guard isEnabled(source) else { continue }
-            kept.append(entry)
-            sources.append(source)
-        }
-        pool = kept
-
-        // Folded once for the whole pass. Every named row and every row this
-        // session remembers asks the same question of the same few letters,
-        // and folding is four allocations a time.
-        let foldedQuery = CommandBarSearch.normalized(effectiveQuery)
-        let habitQuery = CommandBarQueryHabits.prepare(
-            effectiveQuery, key: habitKey, cache: &preparedHabitQuery)
-        let candidates = pool.enumerated().map { index, entry in
-            let folded = normalizedByID[entry.id]
-            // A name the person gave outranks every title in the catalog:
-            // that is the whole point of giving it.
-            let aliasBoost = names[entry.stableKey]
-                .flatMap { CommandBarPreferences.aliasHit($0, normalizedQuery: foldedQuery)?.rawValue } ?? 0
-            let habitPriority = entry.countsUsage
-                ? CommandBarQueryHabits.boost(for: entry.id,
-                                              preparedQuery: habitQuery,
-                                              store: queryHabitStore.store,
-                                              now: now)
-                : 0
-            return CommandBarCandidate(index: index,
-                                normalizedTitle: rankingTitle(for: entry, folded: folded,
-                                                              query: effectiveQuery),
-                                normalizedKeywords: folded?.keywords
-                                    ?? CommandBarSearch.normalized(entry.keywords),
-                                priority: max(aliasBoost, habitPriority),
-                                // A running app is likelier to be the one
-                                // wanted, but never enough to beat a better
-                                // name match.
-                                boost: (entry.countsUsage
-                                        ? CommandBarUsage.boost(for: usage[entry.id], now: now)
-                                        : 0)
-                                    + (entry.isActive ? 20 : 0)
-                                    + aliasBoost
-                                    // What this session already answered with
-                                    // for exactly these letters.
-                                    + (entry.countsUsage
-                                        ? queryMemory.boost(normalizedQuery: foldedQuery, id: entry.id)
-                                        : 0)
-                                    // What the Mac itself holds leads what is
-                                    // borrowed from the app in front.
-                                    + CommandBarPreferences.rankBias(for: sources[index])
-                                    // A pin breaks a tie between two equally
-                                    // good matches; it never jumps over a
-                                    // better one, or the list would go stale.
-                                    + (pinnedKeys.contains(entry.stableKey)
-                                        ? CommandBarPreferences.pinTieBreak : 0))
-        }
-        let ranked = CommandBarSearch.featureOrdered(
-            CommandBarSearch.rankedIndexes(candidates: candidates, matching: effectiveQuery),
-            id: { pool[$0].id }, priority: { candidates[$0].priority })
-
-        // A fact about the Mac only shows when it was asked for by name:
-        // "st" must not answer "Storage" over what the person meant.
-        let firstToken = foldedQuery.split(separator: " ").first.map(String.init) ?? ""
-
-        // A color typed on its own is placed once the rest of the list is
-        // known; a conversion asked for with "to" leads like any answer.
-        let colorPreview = answer?.id == "color.preview" ? answer : nil
-        var counts: [String: Int] = [:]
-        var result: [CommandBarEntry] = []
-        if let answer, colorPreview == nil { result.append(answer) }
-        if let openURL { result.append(openURL) }
-        if let scriptAnswer { result.append(scriptAnswer) }
+        let order = CommandBarSearch.rankedIndexes(candidates: matches, matching: text)
+        let ranked = CommandBarSearch.featureOrdered(order, id: { pool[$0].id }, priority: { matches[$0].priority })
+        let preview = answer?.id == "color.preview" ? answer : nil
+        var results = [preview == nil ? answer : nil, url, scripts.answer].compactMap { $0 }
+        let head = folded.split(separator: " ").first.map(String.init) ?? ""
+        var remaining = Self.kindLimits.map(\.limit)
         for index in ranked {
-            let entry = pool[index]
-            if entry.id.hasPrefix("answer."), !entry.matchesAnswerName(firstToken) {
-                continue
+            guard results.count < 12 else { break }
+            let row = pool[index]
+            if row.id.hasPrefix("answer.") && !row.matchesAnswerName(head) { continue }
+            if let slot = Self.kindLimits.firstIndex(where: { row.id.hasPrefix($0.prefix) }) {
+                guard remaining[slot] > 0 else { continue }
+                remaining[slot] -= 1
             }
-            if let kind = Self.kindLimits.first(where: { entry.id.hasPrefix($0.prefix) }) {
-                let used = counts[kind.prefix, default: 0]
-                guard used < kind.limit else { continue }
-                counts[kind.prefix] = used + 1
-            }
-            result.append(entry)
-            if result.count >= 12 { break }
+            results.append(row)
         }
-        if let colorPreview {
-            result.insert(colorPreview, at: CommandBarSearch.colorPreviewIndex(
-                rowTitles: result.map(\.title), query: trimmed))
-            if result.count > 12 { result.removeLast() }
+        if let preview {
+            let index = CommandBarSearch.colorPreviewIndex(rowTitles: results.map(\.title), query: trimmed)
+            results.insert(preview, at: index)
+            if results.count > 12 { results.removeLast() }
         }
-        return result
+        return results
     }
 
     // MARK: - Selection
@@ -2210,20 +2012,25 @@ final class CommandBarService: ObservableObject {
     /// Tab reuses a calculator answer or completes the selected search result.
     func completeSelection() {
         guard case .search = mode, let entry = selectedEntry else { return }
-        if let completion = entry.reusableExpression {
-            if let editor = panel?.firstResponder as? NSTextView, editor.string == query {
-                // Native replacement keeps undo and puts the caret after the reused value.
-                editor.insertText(completion, replacementRange: NSRange(location: 0, length: (query as NSString).length))
+        let original = query
+        let replacement: String
+        switch entry.reusableExpression {
+        case let expression?:
+            replacement = expression
+            if let editor = panel?.firstResponder as? NSTextView, editor.string == original {
+                // Use the field editor for undo. AppKit ranges count UTF-16 code units.
+                let range = NSRange(location: 0, length: original.utf16.count)
+                editor.insertText(expression, replacementRange: range)
             }
-            query = completion
-            return
+        case nil:
+            guard !entry.isAnswer else { return }
+            replacement = CommandBarCompletion.completedQuery(
+                current: original, title: entry.title, matchTitle: entry.matchTitle)
+            queryBeforeCompletion = queryBeforeCompletion ?? original
+            completedQuery = replacement
         }
-        guard !entry.isAnswer else { return }
-        if queryBeforeCompletion == nil { queryBeforeCompletion = query }
-        let completion = CommandBarCompletion.completedQuery(
-            current: query, title: entry.title, matchTitle: entry.matchTitle)
-        completedQuery = completion
-        query = completion
+        // The query observer must see the completion state already in place.
+        query = replacement
     }
 
     func select(_ index: Int) {
@@ -2318,138 +2125,112 @@ final class CommandBarService: ObservableObject {
     }
 
     private func actions(for entry: CommandBarEntry) -> [RowAction] {
-        let bar = FeatureStrings.commandBar(L10n.shared.language)
-        var actions: [RowAction] = []
+        let language = L10n.shared.language
+        let bar = FeatureStrings.commandBar(language)
+        var menu: [RowAction] = []
+
+        // Keep every action weakly bound to this presentation's service.
+        func offer(_ id: String, _ label: String, _ symbol: String, destructive: Bool = false,
+                   perform: @escaping (CommandBarService) -> Void) {
+            menu.append(RowAction(id: id, title: label, symbolName: symbol, isDestructive: destructive) {
+                [weak self] in
+                if let self { perform(self) }
+            })
+        }
         if let app = installedApp(for: entry) {
             if let running = runningApplication(for: app) {
-                actions.append(RowAction(id: "quitApp",
-                                         title: String(format: bar.quitFormat, app.name),
-                                         symbolName: "xmark.circle") { [weak self] in
-                    self?.quit(running)
-                })
-                actions.append(RowAction(id: "restartApp",
-                                         title: String(format: bar.restartAppFormat, app.name),
-                                         symbolName: "arrow.clockwise") { [weak self] in
-                    self?.restart(running, at: app.url)
-                })
-                actions.append(RowAction(id: "forceQuitApp",
-                                         title: String(format: bar.forceQuitAppFormat, app.name),
-                                         symbolName: "exclamationmark.octagon",
-                                         isDestructive: true) { [weak self] in
-                    self?.confirmForceQuit(running, name: app.name)
-                })
+                offer("quitApp", String(format: bar.quitFormat, app.name), "xmark.circle") { $0.quit(running) }
+                offer("restartApp", String(format: bar.restartAppFormat, app.name), "arrow.clockwise") {
+                    $0.restart(running, at: app.url)
+                }
+                offer("forceQuitApp", String(format: bar.forceQuitAppFormat, app.name),
+                      "exclamationmark.octagon", destructive: true) {
+                    $0.confirmForceQuit(running, name: app.name)
+                }
             }
             if AppFeature.uninstaller.isAvailable, UninstallerSupport.selection(for: app.url) != nil {
-                actions.append(RowAction(id: "uninstallApp",
-                                         title: String(format: bar.uninstallAppFormat, app.name),
-                                         symbolName: "trash") { [weak self] in
-                    self?.openUninstaller(for: app.url)
-                })
+                offer("uninstallApp", String(format: bar.uninstallAppFormat, app.name), "trash") {
+                    $0.openUninstaller(for: app.url)
+                }
             }
         }
         if entry.canRevealInFinder {
-            actions.append(RowAction(id: "reveal",
-                                     title: bar.actionRevealInFinder,
-                                     symbolName: "folder") { [weak self] in
-                self?.revealInFinder(entry)
-            })
+            offer("reveal", bar.actionRevealInFinder, "folder") { $0.revealInFinder(entry) }
         }
         if let process = killProcessEntry(for: entry), !process.isProtected {
-            let killStrings = FeatureStrings.killProcess(L10n.shared.language)
-            actions.append(RowAction(id: "forceKillProcess",
-                                     title: killStrings.forceKillButton,
-                                     symbolName: "exclamationmark.octagon",
-                                     isDestructive: true) { [weak self] in
-                self?.confirmForceKillProcess(process)
-            })
-            actions.append(RowAction(id: "killAllProcess",
-                                     title: String(format: killStrings.killAllFormat, process.name),
-                                     symbolName: "xmark.octagon",
-                                     isDestructive: true) { [weak self] in
-                self?.confirmKillAllProcesses(process)
-            })
-            actions.append(RowAction(id: "killProcessTree",
-                                     title: killStrings.killTreeButton,
-                                     symbolName: "xmark.octagon",
-                                     isDestructive: true) { [weak self] in
-                self?.confirmKillProcessTree(process)
-            })
+            let text = FeatureStrings.killProcess(language)
+            offer("forceKillProcess", text.forceKillButton, "exclamationmark.octagon", destructive: true) {
+                $0.confirmForceKillProcess(process)
+            }
+            offer("killAllProcess", String(format: text.killAllFormat, process.name), "xmark.octagon", destructive: true) {
+                $0.confirmKillAllProcesses(process)
+            }
+            offer("killProcessTree", text.killTreeButton, "xmark.octagon", destructive: true) {
+                $0.confirmKillProcessTree(process)
+            }
             if KillProcessService.shared.canRestart(process) {
-                actions.append(RowAction(id: "restartProcess",
-                                         title: killStrings.restartButton,
-                                         symbolName: "arrow.clockwise") { [weak self] in
+                menu.append(RowAction(id: "restartProcess", title: text.restartButton, symbolName: "arrow.clockwise") {
+                    [weak self] in
                     self?.hide()
                     KillProcessService.shared.restart(process)
                 })
             }
         }
-        actions.append(contentsOf: skinToneActions(for: entry))
+        menu += skinToneActions(for: entry)
         if CommandBarPreferences.acceptsPin(rowID: entry.id) {
-            actions.append(RowAction(id: "pin",
-                                     title: isPinned(entry) ? bar.actionUnpin : bar.actionPin,
-                                     symbolName: isPinned(entry) ? "pin.slash" : "pin") { [weak self] in
-                self?.togglePin(entry)
-                self?.leaveActions()
-            })
-        }
-        if CommandBarPreferences.acceptsAlias(rowID: entry.id) {
-            let named = alias(for: entry) != nil
-            actions.append(RowAction(id: "name",
-                                     title: named ? bar.actionRename : bar.actionName,
-                                     symbolName: "character.cursor.ibeam") { [weak self] in
-                self?.beginNaming(entry)
-            })
-        }
-        if CommandBarPreferences.acceptsAlias(rowID: entry.id) {
-            let bound = rowShortcut(for: entry) != nil
-            actions.append(RowAction(id: "shortcut",
-                                     title: bound ? bar.actionShortcutChange : bar.actionShortcut,
-                                     symbolName: "keyboard") { [weak self] in
-                self?.beginCapturingShortcut(entry)
-            })
-            if bound {
-                actions.append(RowAction(id: "shortcutClear",
-                                         title: bar.actionShortcutRemove,
-                                         symbolName: "keyboard.badge.ellipsis") { [weak self] in
-                    self?.setRowShortcut(nil, for: entry)
-                    self?.leaveActions()
-                })
+            let pinned = isPinned(entry)
+            offer("pin", pinned ? bar.actionUnpin : bar.actionPin, pinned ? "pin.slash" : "pin") {
+                $0.togglePin(entry)
+                $0.leaveActions()
             }
         }
-        actions.append(RowAction(id: "hide", title: bar.actionHide, symbolName: "eye.slash") { [weak self] in
-            self?.toggleHidden(entry)
-            self?.leaveActions()
-        })
-        if entry.countsUsage {
-            actions.append(RowAction(id: "forget",
-                                     title: bar.actionForget,
-                                     symbolName: "arrow.counterclockwise") { [weak self] in
-                self?.resetRanking(entry)
-                self?.leaveActions()
-            })
+        if CommandBarPreferences.acceptsAlias(rowID: entry.id) {
+            let title = alias(for: entry) == nil ? bar.actionName : bar.actionRename
+            offer("name", title, "character.cursor.ibeam") { $0.beginNaming(entry) }
+            let bound = rowShortcut(for: entry) != nil
+            offer("shortcut", bound ? bar.actionShortcutChange : bar.actionShortcut, "keyboard") {
+                $0.beginCapturingShortcut(entry)
+            }
+            if bound {
+                offer("shortcutClear", bar.actionShortcutRemove, "keyboard.badge.ellipsis") {
+                    $0.setRowShortcut(nil, for: entry)
+                    $0.leaveActions()
+                }
+            }
         }
-        return actions
+        offer("hide", bar.actionHide, "eye.slash") {
+            $0.toggleHidden(entry)
+            $0.leaveActions()
+        }
+        if entry.countsUsage {
+            offer("forget", bar.actionForget, "arrow.counterclockwise") {
+                $0.resetRanking(entry)
+                $0.leaveActions()
+            }
+        }
+        return menu
     }
 
     /// The other tones of the selected emoji, for the person whose default is
     /// not the one this message wants. Usage still belongs to the same emoji;
     /// the chosen tone applies only to this insertion, not the preference.
     private func skinToneActions(for entry: CommandBarEntry) -> [RowAction] {
-        // The id carries the emoji itself, untoned, so the base needs no lookup.
         guard let base = CommandBarPreferences.emojiIdentity(fromRowID: entry.id),
               CommandBarEmoji.acceptsSkinTone(base) else { return [] }
-        let current = CommandBarPreferences.skinTone(
-            from: UserDefaults.standard.string(forKey: DefaultsKey.commandBarEmojiSkinTone) ?? "")
-        return CommandBarEmoji.SkinTone.allCases.filter { $0 != current }.map { tone in
-            let character = CommandBarEmoji.applying(tone, to: base)
-            return RowAction(id: "emojiSkinTone.\(tone.rawValue)",
-                             title: character,
-                             symbolName: "hand.raised") { [weak self] in
+        let saved = UserDefaults.standard.string(forKey: DefaultsKey.commandBarEmojiSkinTone)
+        let current = CommandBarPreferences.skinTone(from: saved ?? "")
+
+        return CommandBarEmoji.SkinTone.allCases.compactMap { tone in
+            guard tone != current else { return nil }
+            let glyph = CommandBarEmoji.applying(tone, to: base)
+            let insert = { [weak self] in
                 guard let self else { return }
                 self.recordUsage(of: entry)
                 self.hide()
-                CommandBarCatalog.typeAtCursor(character)
+                CommandBarCatalog.typeAtCursor(glyph)
             }
+            return RowAction(id: "emojiSkinTone.\(tone.rawValue)", title: glyph,
+                             symbolName: "hand.raised", run: insert)
         }
     }
 
@@ -2481,20 +2262,22 @@ final class CommandBarService: ObservableObject {
     }
 
     private func runningApplication(for app: InstalledApps.InstalledApp) -> NSRunningApplication? {
-        let running = NSWorkspace.shared.runningApplications.filter {
-            $0.activationPolicy == .regular && !$0.isTerminated
-        }
+        let running = NSWorkspace.shared.runningApplications
         let path = app.url.resolvingSymlinksInPath().standardizedFileURL.path
-        if let exact = running.first(where: {
-            $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == path
-        }) {
-            return exact
+        var fallback: NSRunningApplication?
+        for candidate in running where candidate.activationPolicy == .regular && !candidate.isTerminated {
+            if candidate.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == path {
+                return candidate
+            }
+            if fallback == nil, let id = app.bundleID, candidate.bundleIdentifier == id {
+                fallback = candidate
+            }
         }
-        guard let bundleID = app.bundleID,
-              cachedApps.lazy.filter({ $0.bundleID == bundleID }).prefix(2).count == 1 else {
-            return nil
-        }
-        return running.first { $0.bundleIdentifier == bundleID }
+
+        // A bundle match is safe only when it names a single installation.
+        guard let fallback, let id = app.bundleID else { return nil }
+        let installations = cachedApps.lazy.filter { $0.bundleID == id }
+        return installations.prefix(2).count == 1 ? fallback : nil
     }
 
     private func quit(_ app: NSRunningApplication) {
@@ -2516,28 +2299,30 @@ final class CommandBarService: ObservableObject {
         let pid = app.processIdentifier
         restartPID = pid
         restartURL = url
-        let center = NSWorkspace.shared.notificationCenter
-        restartObserver = center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification,
-                                             object: nil,
-                                             queue: .main) { [weak self] note in
-            guard let terminated = note.userInfo?[NSWorkspace.applicationUserInfoKey]
-                    as? NSRunningApplication,
-                  terminated.processIdentifier == self?.restartPID else { return }
-            self?.completeRestart()
-        }
+
+        observeRestartTermination()
         app.activate()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard self?.restartPID == pid,
-                  let running = NSRunningApplication(processIdentifier: pid),
-                  !running.isTerminated, running.terminate() else {
-                self?.cancelPendingRestart()
-                NSSound.beep()
-                return
-            }
+            if self?.restartPID == pid, let target = NSRunningApplication(processIdentifier: pid),
+               !target.isTerminated, target.terminate() { return }
+            self?.cancelPendingRestart()
+            NSSound.beep()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
-            guard self?.restartPID == pid else { return }
-            self?.cancelPendingRestart()
+            if self?.restartPID == pid { self?.cancelPendingRestart() }
+        }
+    }
+
+    private func observeRestartTermination() {
+        // Install the observer before activation. Only a termination notification
+        // can commit the relaunch, even when the app takes time to close.
+        restartObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self, let expected = self.restartPID,
+                  let exited = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  exited.processIdentifier == expected else { return }
+            self.completeRestart()
         }
     }
 
@@ -2692,60 +2477,47 @@ final class CommandBarService: ObservableObject {
     /// A removed path loses its own state; the bundle-wide choices stay until
     /// the last copy the bar can list is gone.
     func removeApplicationState(bundleIDs: Set<String>, urls: [URL], remainingBundleIDs: Set<String>) {
-        let paths = Set(urls.map { $0.resolvingSymlinksInPath().standardizedFileURL.path }
-                        + urls.map(\.path))
-        let targetKeys = CommandBarRowShortcuts.applicationStableKeys(
+        var paths = Set<String>()
+        var removed = Set<URL>()
+        for url in urls {
+            paths.insert(url.path)
+            paths.insert(url.resolvingSymlinksInPath().standardizedFileURL.path)
+            removed.insert(url.standardizedFileURL)
+        }
+        let keys = CommandBarRowShortcuts.applicationStableKeys(
             bundleIDs: bundleIDs.subtracting(remainingBundleIDs), paths: paths)
-        guard !targetKeys.isEmpty else { return }
+        guard !keys.isEmpty else { return }
 
-        let currentShortcuts = rowShortcuts
-        let nextShortcuts = CommandBarRowShortcuts.removing(keys: targetKeys, in: currentShortcuts)
-        if nextShortcuts.count != currentShortcuts.count {
-            UserDefaults.standard.set(CommandBarRowShortcuts.encode(nextShortcuts),
-                                      forKey: DefaultsKey.commandBarRowShortcuts)
-            for key in currentShortcuts.keys where targetKeys.contains(key) {
+        // Only removals are possible. Leave unrelated preference bytes untouched.
+        func persist<C: Collection>(_ original: C, _ filtered: C, key: String, encode: (C) -> String?) {
+            if original.count != filtered.count { UserDefaults.standard.set(encode(filtered), forKey: key) }
+        }
+        let bindings = rowShortcuts
+        let keep = CommandBarRowShortcuts.removing(keys: keys, in: bindings)
+        if keep.count != bindings.count {
+            persist(bindings, keep, key: DefaultsKey.commandBarRowShortcuts, encode: CommandBarRowShortcuts.encode)
+            for key in bindings.keys where keys.contains(key) {
                 SystemShortcutTakeover.setTakeOver(CommandBarRowShortcuts.takeOverKey(for: key), false)
             }
             syncRowHotkeys()
         }
+        let aliases = storedAliases
+        persist(aliases, CommandBarPreferences.removingAliases(for: keys, in: aliases),
+                key: DefaultsKey.commandBarAliases, encode: CommandBarPreferences.encodeAliases)
+        let pins = storedPins
+        persist(pins, CommandBarPreferences.removingPins(for: keys, in: pins),
+                key: DefaultsKey.commandBarPins, encode: CommandBarPreferences.encodePins)
+        let hidden = storedHiddenKeys
+        persist(hidden, hidden.subtracting(keys), key: DefaultsKey.commandBarHidden,
+                encode: CommandBarPreferences.encodeHidden)
+        let usage = CommandBarUsage.decode(UserDefaults.standard.string(forKey: DefaultsKey.commandBarUsage))
+        let obsolete = keys.union(paths.map { "app." + $0 })
+        persist(usage, usage.filter { !obsolete.contains($0.key) },
+                key: DefaultsKey.commandBarUsage, encode: CommandBarUsage.encode)
 
-        let currentAliases = storedAliases
-        let nextAliases = CommandBarPreferences.removingAliases(for: targetKeys, in: currentAliases)
-        if nextAliases.count != currentAliases.count {
-            UserDefaults.standard.set(CommandBarPreferences.encodeAliases(nextAliases),
-                                      forKey: DefaultsKey.commandBarAliases)
-        }
-
-        let currentPins = storedPins
-        let nextPins = CommandBarPreferences.removingPins(for: targetKeys, in: currentPins)
-        if nextPins.count != currentPins.count {
-            UserDefaults.standard.set(CommandBarPreferences.encodePins(nextPins),
-                                      forKey: DefaultsKey.commandBarPins)
-        }
-
-        let currentHidden = storedHiddenKeys
-        let nextHidden = CommandBarPreferences.removingHidden(for: targetKeys, in: currentHidden)
-        if nextHidden.count != currentHidden.count {
-            UserDefaults.standard.set(CommandBarPreferences.encodeHidden(nextHidden),
-                                      forKey: DefaultsKey.commandBarHidden)
-        }
-
-        var usage = CommandBarUsage.decode(
-            UserDefaults.standard.string(forKey: DefaultsKey.commandBarUsage))
-        let oldUsageCount = usage.count
-        for key in targetKeys { usage.removeValue(forKey: key) }
-        for path in paths { usage.removeValue(forKey: "app.\(path)") }
-        if usage.count != oldUsageCount {
-            UserDefaults.standard.set(CommandBarUsage.encode(usage),
-                                      forKey: DefaultsKey.commandBarUsage)
-        }
-
-        cachedApps.removeAll { app in
-            urls.contains(where: { $0.standardizedFileURL == app.url.standardizedFileURL })
-        }
-        uninstallSelectionEntries.removeAll { entry in
-            guard let entryURL = entry.uninstallAppURL else { return false }
-            return urls.contains(where: { $0.standardizedFileURL == entryURL.standardizedFileURL })
+        cachedApps.removeAll { removed.contains($0.url.standardizedFileURL) }
+        uninstallSelectionEntries.removeAll { row in
+            row.uninstallAppURL.map { removed.contains($0.standardizedFileURL) } ?? false
         }
         rebuildRunningEntries()
         refreshAfterPreferenceChange()
@@ -2799,32 +2571,28 @@ final class CommandBarService: ObservableObject {
     /// and the local monitor fallback.
     private func handleCaptureKey(keyCode: Int64, modifiers: GlobalShortcutModifiers) {
         guard case .capturingShortcut(let entryID) = mode else { return }
+        let proposed: GlobalShortcut?
         switch Int(keyCode) {
         case kVK_Escape:
             stepBack()
+            return
         case kVK_Delete, kVK_ForwardDelete:
-            if let entry = entry(withID: entryID) {
-                setRowShortcut(nil, for: entry)
-            }
-            stepBack()
+            proposed = nil
         default:
             let shortcut = GlobalShortcut(keyCode: keyCode, modifiers: modifiers)
-            // A bare letter would take that letter away from every app
-            // on the Mac, so the bar waits for a real combination.
             guard CommandBarRowShortcuts.isUsable(shortcut) else {
                 NSSound.beep()
                 return
             }
-            guard let entry = entry(withID: entryID) else {
-                stepBack()
-                return
-            }
-            if let message = setRowShortcut(shortcut, for: entry) {
-                aliasWarning = message
-                return
-            }
-            stepBack()
+            proposed = shortcut
         }
+
+        if let entry = entry(withID: entryID),
+           let issue = setRowShortcut(proposed, for: entry) {
+            aliasWarning = issue
+            return
+        }
+        stepBack()
     }
 
     private func beginNaming(_ entry: CommandBarEntry) {
@@ -2875,26 +2643,20 @@ final class CommandBarService: ObservableObject {
 
     func runSelected() {
         switch mode {
+        case .search:
+            if let entry = selectedEntry {
+                run(entry)
+            } else if !query.isEmpty {
+                query = ""
+            }
         case .actions:
             runSelectedAction()
-            return
         case .naming:
             commitName()
-            return
         case .capturingShortcut:
-            // Return is a combination like any other while listening.
             return
         case .confirm(let id):
-            guard let entry = entry(withID: id) else { return }
-            finish(entry, value: nil)
-        case .uninstallReview(let id):
-            switch AppUninstaller.shared.phase {
-            case .results: confirmUninstallReview(entryID: id)
-            case .done: finishUninstallReview()
-            case .empty, .scanning, .removing: break
-            }
-        case .uninstallHomebrewConfirm(let id):
-            confirmUninstallHomebrewRemoval(entryID: id)
+            if let entry = entry(withID: id) { finish(entry, value: nil) }
         case .argument(let id):
             guard let entry = entry(withID: id), let range = entry.numericRange,
                   let value = CommandBarSearch.argumentValue(query, in: range) else {
@@ -2902,13 +2664,18 @@ final class CommandBarService: ObservableObject {
                 return
             }
             finish(entry, value: value)
-        case .search:
-            guard let entry = selectedEntry else {
-                // The no-results state promises a way out; Return takes it.
-                if !query.isEmpty { query = "" }
-                return
-            }
-            run(entry)
+        case .uninstallReview(let id):
+            submitUninstallReview(entryID: id)
+        case .uninstallHomebrewConfirm(let id):
+            confirmUninstallHomebrewRemoval(entryID: id)
+        }
+    }
+
+    private func submitUninstallReview(entryID: String) {
+        switch AppUninstaller.shared.phase {
+        case .results: confirmUninstallReview(entryID: entryID)
+        case .done: finishUninstallReview()
+        case .empty, .scanning, .removing: return
         }
     }
 
@@ -2953,67 +2720,63 @@ final class CommandBarService: ObservableObject {
             beginUninstallReview(appURL: url, entryID: entry.id)
             return
         }
+        let prompt: Mode
         if entry.confirmationPrompt != nil {
-            savedQuery = query
-            mode = .confirm(entryID: entry.id)
-            refreshPanelLayout()
-            return
-        }
-        if let range = entry.numericRange {
-            if let typedNumber {
-                finish(entry, value: min(max(typedNumber, range.lowerBound), range.upperBound))
-            } else if entry.numericIsOptional {
-                finish(entry, value: nil)
-            } else {
-                savedQuery = query
-                mode = .argument(entryID: entry.id)
-                query = ""
-                refreshPanelLayout()
+            prompt = .confirm(entryID: entry.id)
+        } else if let limits = entry.numericRange {
+            if let value = typedNumber {
+                finish(entry, value: min(limits.upperBound, max(limits.lowerBound, value)))
+                return
             }
+            if entry.numericIsOptional {
+                finish(entry, value: nil)
+                return
+            }
+            prompt = .argument(entryID: entry.id)
+        } else {
+            finish(entry, value: nil)
             return
         }
-        finish(entry, value: nil)
+        savedQuery = query
+        mode = prompt
+        if case .argument = prompt { query = "" }
+        refreshPanelLayout()
     }
 
     /// Esc in argument or confirm mode returns to the search as it was; in
     /// plain search it closes the bar.
     func stepBack() {
-        switch mode {
-        case .actions:
-            leaveActions()
-        case .naming(let entryID):
-            aliasWarning = nil
-            if let entry = entry(withID: entryID) {
-                mode = .actions(entryID: entry.id)
-                query = ""
-                refreshPanelLayout()
-            } else {
-                leaveActions()
-            }
-        case .capturingShortcut(let entryID):
-            endCapturingShortcut()
-            if let entry = entry(withID: entryID) {
-                mode = .actions(entryID: entry.id)
-                refreshPanelLayout()
-            } else {
-                leaveActions()
-            }
-        case .argument, .confirm:
+        func restoreSearch() {
             mode = .search
             query = savedQuery
             refreshResults()
-        case .uninstallReview:
-            if case .done = AppUninstaller.shared.phase {
-                finishUninstallReview()
+        }
+        switch mode {
+        case .actions:
+            leaveActions()
+        case .naming(let key), .capturingShortcut(let key):
+            let editingName: Bool
+            if case .naming = mode {
+                editingName = true
+                aliasWarning = nil
             } else {
-                let uninstaller = AppUninstaller.shared
-                if !uninstaller.isRemoving {
-                    uninstaller.reset()
-                }
-                mode = .search
-                query = savedQuery
-                refreshResults()
+                editingName = false
+                endCapturingShortcut()
             }
+            guard let current = entry(withID: key) else { leaveActions(); return }
+            mode = .actions(entryID: current.id)
+            if editingName { query = "" }
+            refreshPanelLayout()
+        case .argument, .confirm:
+            restoreSearch()
+        case .uninstallReview:
+            let review = AppUninstaller.shared
+            if case .done = review.phase {
+                finishUninstallReview()
+                return
+            }
+            if !review.isRemoving { review.reset() }
+            restoreSearch()
         case .uninstallHomebrewConfirm(let id):
             // Cancelling the Homebrew confirmation returns to the checklist
             // it came from, not all the way home.
@@ -3039,43 +2802,36 @@ final class CommandBarService: ObservableObject {
 
     /// Normal insertion and one-off variants share the same learning history.
     private func recordUsage(of entry: CommandBarEntry) {
+        guard entry.countsUsage else { return }
         let now = Date().timeIntervalSince1970
-        let typedQuery: String
+        let field: String
         switch mode {
         case .argument, .actions:
-            typedQuery = CommandBarCompletion.queryForLearning(
-                current: savedQuery, beforeCompletion: queryBeforeCompletion)
+            field = savedQuery
         default:
-            typedQuery = CommandBarCompletion.queryForLearning(
-                current: query, beforeCompletion: queryBeforeCompletion)
+            field = query
         }
-        let trimmedQuery = typedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let learningQuery = CommandBarSearch.emojiQuery(from: trimmedQuery) ?? trimmedQuery
-        if entry.countsUsage, isVisible {
-            // Only what is on screen teaches anything: a row run from its own
-            // combination was never typed for.
+        let typed = CommandBarCompletion.queryForLearning(current: field, beforeCompletion: queryBeforeCompletion)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let term = CommandBarSearch.emojiQuery(from: typed) ?? typed
+        if isVisible {
             queryMemoryStep &+= 1
-            queryMemory.record(query: learningQuery, id: entry.id, step: queryMemoryStep)
+            queryMemory.record(query: term, id: entry.id, step: queryMemoryStep)
         }
-        if entry.countsUsage {
-            let stored = UserDefaults.standard.string(forKey: DefaultsKey.commandBarUsage)
-            let next = CommandBarUsage.recording(CommandBarUsage.decode(stored),
-                                                 id: entry.id,
-                                                 now: now)
-            UserDefaults.standard.set(CommandBarUsage.encode(next), forKey: DefaultsKey.commandBarUsage)
-            usageCache = next
-        }
-        if entry.countsUsage, isVisible, !learningQuery.isEmpty {
-            let prepared = CommandBarQueryHabits.prepare(
-                learningQuery, key: habitKey, cache: &preparedHabitQuery)
-            if !prepared.isEmpty {
-                queryHabitStore.record(preparedQuery: prepared,
-                                       resultID: entry.id,
-                                       now: now)
-                UserDefaults.standard.set(CommandBarQueryHabits.encode(queryHabitStore.store),
-                                          forKey: DefaultsKey.commandBarQueryHabits)
-            }
-        }
+
+        // Direct shortcuts contribute to usage even with the bar closed.
+        let key = DefaultsKey.commandBarUsage
+        let previous = CommandBarUsage.decode(UserDefaults.standard.string(forKey: key))
+        let updated = CommandBarUsage.recording(previous, id: entry.id, now: now)
+        UserDefaults.standard.set(CommandBarUsage.encode(updated), forKey: key)
+        usageCache = updated
+
+        guard isVisible, !term.isEmpty else { return }
+        let prepared = CommandBarQueryHabits.prepare(term, key: habitKey, cache: &preparedHabitQuery)
+        guard !prepared.isEmpty else { return }
+        queryHabitStore.record(preparedQuery: prepared, resultID: entry.id, now: now)
+        UserDefaults.standard.set(CommandBarQueryHabits.encode(queryHabitStore.store),
+                                  forKey: DefaultsKey.commandBarQueryHabits)
     }
 
     private func finish(_ entry: CommandBarEntry, value: Int?) {
@@ -3106,21 +2862,25 @@ final class CommandBarService: ObservableObject {
         pendingPaste?.cancel()
         pasteTarget = nil
         savedHistoryCount = nil
-        guard AppFeature.clipboardHistory.isAvailable, isEnabled(.clipboard),
-              let app = NSWorkspace.shared.frontmostApplication,
-              !app.isTerminated, app.processIdentifier > 0,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
-        pasteTarget = (app, app.processIdentifier)
 
-        // Saved rows remain usable with capture off. In that case no poll
-        // supplies a baseline. Never obtain it behind a queued pick.
+        guard let destination = frontmostPasteTarget() else { return }
+        pasteTarget = destination
+
+        // Active capture owns the baseline. Only saved rows need a separate read.
         let history = ClipboardHistoryService.shared
-        if !history.isRunning, !history.entries.isEmpty {
-            history.readPasteboardChangeCount { [weak self] count in
-                guard let self, self.presentationID == id, self.isVisible else { return }
-                self.savedHistoryCount = count
-            }
+        guard !history.isRunning, !history.entries.isEmpty else { return }
+        history.readPasteboardChangeCount { [weak self] count in
+            guard let self, self.presentationID == id, self.isVisible else { return }
+            self.savedHistoryCount = count
         }
+    }
+
+    private func frontmostPasteTarget() -> (app: NSRunningApplication, pid: pid_t)? {
+        guard AppFeature.clipboardHistory.isAvailable, isEnabled(.clipboard),
+              let app = NSWorkspace.shared.frontmostApplication, !app.isTerminated else { return nil }
+        let pid = app.processIdentifier
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        return (app, pid)
     }
 
     private var pasteClipboardEntry: (ClipboardHistoryEntry) -> Void {
@@ -3131,56 +2891,66 @@ final class CommandBarService: ObservableObject {
 
     private func paste(_ entry: ClipboardHistoryEntry, from id: UUID) {
         guard presentationID == id, isVisible else { return }
-        let target = pasteTarget
+
+        // Closing the panel clears both the saved baseline and the destination.
+        let destination = pasteTarget
         let history = ClipboardHistoryService.shared
         let capturing = history.isRunning
-        let filterSensitive = UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryFilterSensitiveText)
-        let expected = capturing ? history.observedChangeCount : savedHistoryCount
+        let filterKey = DefaultsKey.clipboardHistoryFilterSensitiveText
+        let filtering = UserDefaults.standard.bool(forKey: filterKey)
+        let baseline = capturing ? history.observedChangeCount : savedHistoryCount
         farewell = .happy
         hide()
         if NotchSupport.isEnabled() { NotchService.shared.reactMascot(.celebrate, after: 0.3) }
-        guard let target, let expected, NSWorkspace.shared.frontmostApplication == target.app,
+
+        guard let target = destination, let baseline,
+              NSWorkspace.shared.frontmostApplication == target.app,
               !target.app.isTerminated, target.app.processIdentifier == target.pid else {
-            NSSound.beep()
-            return
+            return NSSound.beep()
         }
-        // Without Accessibility the synthetic paste is dropped by the system.
-        // Asking first matters: writing the item to the clipboard and then
-        // failing would throw away what the person had copied, for nothing.
+        // Never overwrite the clipboard if macOS would discard the shortcut.
         guard AXIsProcessTrusted() else {
-            if promptedForAccessibility {
-                NSSound.beep()
-            } else {
-                promptedForAccessibility = true
-                Permissions.shared.requestAccessibility()
-            }
+            guard !promptedForAccessibility else { return NSSound.beep() }
+            promptedForAccessibility = true
+            Permissions.shared.requestAccessibility()
             return
         }
+
+        func historyAllowsPaste() -> Bool {
+            guard AppFeature.commandBar.isAvailable, AppFeature.clipboardHistory.isAvailable else { return false }
+            let defaults = UserDefaults.standard
+            let disabled = defaults.string(forKey: DefaultsKey.commandBarDisabledSources) ?? ""
+            return !CommandBarPreferences.disabledSources(from: disabled).contains(.clipboard)
+                && defaults.bool(forKey: DefaultsKey.clipboardHistoryEnabled) == capturing
+                && defaults.bool(forKey: filterKey) == filtering
+                && history.isRunning == capturing && history.canPasteFromCommandBar
+        }
+
         let request = ClipboardHistoryPasteRequest()
         pendingPaste = request
+        // Repeat these checks at each asynchronous boundary, including shortcut delivery.
         let isCurrent = { [weak self] in
             guard let self, request.isValid, self.pendingPaste === request,
-                  self.presentationID == id, !self.isVisible,
-                  AppFeature.commandBar.isAvailable, AppFeature.clipboardHistory.isAvailable,
-                  !CommandBarPreferences.disabledSources(from: UserDefaults.standard.string(
-                      forKey: DefaultsKey.commandBarDisabledSources) ?? "").contains(.clipboard),
-                  UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryEnabled) == capturing,
-                  UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryFilterSensitiveText) == filterSensitive,
-                  history.isRunning == capturing, history.canPasteFromCommandBar,
-                  AXIsProcessTrusted(), !target.app.isTerminated, target.app.processIdentifier == target.pid,
-                  NSWorkspace.shared.frontmostApplication == target.app
-            else { return false }
+                  self.presentationID == id, !self.isVisible else { return false }
+            guard historyAllowsPaste(), AXIsProcessTrusted(), !target.app.isTerminated,
+                  target.app.processIdentifier == target.pid,
+                  NSWorkspace.shared.frontmostApplication == target.app else { return false }
             return history.containsCommandBarEntry(entry)
         }
-        guard isCurrent() else { NSSound.beep(); return }
-        history.copyForCommandBar(entry, expected: expected, request: request, isCurrent: isCurrent) { count in
-            guard let count else { NSSound.beep(); return }
-            guard ClipboardHistoryPasteTarget.acceptsSyntheticPaste(bundleID: target.app.bundleIdentifier) else { return }
+
+        func didCopy(_ changeCount: Int?) {
+            guard let changeCount else { return NSSound.beep() }
+            let bundle = target.app.bundleIdentifier
+            guard ClipboardHistoryPasteTarget.acceptsSyntheticPaste(bundleID: bundle) else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                Self.postPasteWhenModifiersReleased(to: target.pid, changeCount: count, request: request,
-                                                   isCurrent: isCurrent, attempt: 0)
+                Self.postPasteWhenModifiersReleased(to: target.pid, changeCount: changeCount,
+                                                    request: request, isCurrent: isCurrent, attempt: 0)
             }
         }
+
+        guard isCurrent() else { return NSSound.beep() }
+        history.copyForCommandBar(entry, expected: baseline, request: request,
+                                  isCurrent: isCurrent, completion: didCopy)
     }
 
     private static func postPasteWhenModifiersReleased(to pid: pid_t, changeCount: Int,
@@ -3218,39 +2988,39 @@ final class CommandBarService: ObservableObject {
     private func loadAppsIfNeeded(for id: UUID) {
         guard AppFeature.commandBar.isAvailable, !appsLoading else { return }
         appsLoading = true
-        let listsUninstallable = AppFeature.uninstaller.isAvailable
+        let checkUninstall = AppFeature.uninstaller.isAvailable
             && UserDefaults.standard.bool(forKey: DefaultsKey.uninstallerCommandBarEnabled)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let apps = SpotlightNames.enriching(InstalledApps.installedApplications(
-                includeSystemApplications: true,
-                includeBundledApplications: true,
-                spotlightPaths: Self.spotlightApplicationPaths()))
-            // The uninstall browse offers only what the uninstaller will
-            // take, and its check reads the disk for every app.
-            let uninstallable = listsUninstallable
-                ? UninstallerSupport.acceptedApplicationIDs(apps) : []
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.appsLoading = false
-                guard AppFeature.commandBar.isAvailable else { return }
-                // Each open rescans the disk, and the answer is nearly always
-                // the list the bar is already showing. Rebuilding and ranking
-                // it again lands half a second in, mid-typing, for nothing.
-                let unchanged = apps == self.cachedApps
-                    && uninstallable == self.uninstallableAppIDs
-                self.cachedApps = apps
-                self.uninstallableAppIDs = uninstallable
-                if !unchanged { self.rebuildRunningEntries() }
-                if let key = self.pendingAppShortcut.take(in: self.rowShortcuts,
-                                                          isAvailable: AppFeature.commandBar.isAvailable) {
-                    self.runRow(withStableKey: key, refreshAppsIfMissing: false)
-                }
-                guard !unchanged,
-                      self.presentationLifecycle.acceptsSharedCacheCompletion(
-                    startedBy: id, currentID: self.presentationID,
-                    isVisible: self.isVisible) else { return }
+
+        // App data belongs to the service. Only the final redraw belongs to Home.
+        let publish: ([InstalledApps.InstalledApp], Set<String>) -> Void = { [weak self] apps, accepted in
+            guard let self else { return }
+            self.appsLoading = false
+            guard AppFeature.commandBar.isAvailable else { return }
+
+            let changed = self.cachedApps != apps || self.uninstallableAppIDs != accepted
+            self.cachedApps = apps
+            self.uninstallableAppIDs = accepted
+            if changed { self.rebuildRunningEntries() }
+
+            // Even an unchanged scan must resolve a waiting key. Running it
+            // can close the panel, so evaluate visibility afterwards.
+            if let key = self.pendingAppShortcut.take(in: self.rowShortcuts,
+                                                       isAvailable: AppFeature.commandBar.isAvailable) {
+                self.runRow(withStableKey: key, refreshAppsIfMissing: false)
+            }
+            if changed, self.presentationLifecycle.acceptsSharedCacheCompletion(
+                startedBy: id, currentID: self.presentationID, isVisible: self.isVisible) {
                 self.refreshResults()
             }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let installed = InstalledApps.installedApplications(
+                includeSystemApplications: true, includeBundledApplications: true,
+                spotlightPaths: Self.spotlightApplicationPaths())
+            let apps = SpotlightNames.enriching(installed)
+            let accepted = checkUninstall ? UninstallerSupport.acceptedApplicationIDs(apps) : []
+            DispatchQueue.main.async { publish(apps, accepted) }
         }
     }
 
@@ -3259,27 +3029,32 @@ final class CommandBarService: ObservableObject {
     /// switch is honoured here rather than only in the ranking, so a source
     /// nobody wants costs no scan at all.
     private func loadMacSettingsIfNeeded(for id: UUID) {
-        let pendingShortcut = deferredRowShortcut.key(for: id)
-            .map { CommandBarPreferences.source(ofRowID: $0) == .macSettings } == true
-        guard (isEnabled(.macSettings) || pendingShortcut), !macSettingsLoading,
-              macSettingsLanguage != L10n.shared.language
-        else { return }
-        macSettingsLoading = true
+        guard !macSettingsLoading else { return }
+        if !isEnabled(.macSettings) {
+            guard let key = deferredRowShortcut.key(for: id),
+                  CommandBarPreferences.source(ofRowID: key) == .macSettings else { return }
+        }
         let language = L10n.shared.language
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        guard macSettingsLanguage != language else { return }
+        macSettingsLoading = true
+
+        let publish: ([CommandBarSystemSettings.Pane]) -> Void = { [weak self] panes in
+            guard let self else { return }
+            self.macSettingsLoading = false
+            self.macSettingsLanguage = language
+            let strings = FeatureStrings.commandBar(language)
+            self.macSettingsEntries = CommandBarCatalog.macSettingsEntries(panes, bar: strings)
+            self.indexEntries()
+
+            // A later Home can use these panes, but cannot inherit this shortcut.
+            guard self.presentationLifecycle.acceptsSharedCacheCompletion(
+                startedBy: id, currentID: self.presentationID, isVisible: self.isVisible),
+                !self.runDeferredRowShortcutIfReady(for: id) else { return }
+            self.refreshResults()
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
             let panes = CommandBarSystemSettings.panes(language: language)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.macSettingsLoading = false
-                self.macSettingsLanguage = language
-                self.macSettingsEntries = CommandBarCatalog.macSettingsEntries(
-                    panes, bar: FeatureStrings.commandBar(language))
-                self.indexEntries()
-                guard self.presentationLifecycle.acceptsSharedCacheCompletion(
-                    startedBy: id, currentID: self.presentationID,
-                    isVisible: self.isVisible) else { return }
-                if !self.runDeferredRowShortcutIfReady(for: id) { self.refreshResults() }
-            }
+            DispatchQueue.main.async { publish(panes) }
         }
     }
 
@@ -3308,35 +3083,34 @@ final class CommandBarService: ObservableObject {
         return result.output.split(separator: "\n").map(String.init)
     }
 
-    /// Open windows, listed away from the main thread because the walk asks
-    /// Accessibility. Titles only exist with Screen Recording granted, so
-    /// without it there is nothing to show and the rows stay out rather than
-    /// filling the list with repeated app names.
-    /// The menu bar of the app that was in front when the bar opened, walked
-    /// away from the main thread and kept per app for a few seconds. Nothing
-    /// is read while the bar is closed, and nothing is read for our own app.
+    /// Discard stale per-presentation results and retry only for a currently visible home.
+    private func acceptsLoad(_ id: UUID, stillRelevant: @autoclosure () -> Bool = true,
+                             retry: (UUID) -> Void) -> Bool {
+        if presentationLifecycle.acceptsHomeUpdates(id, isVisible: isVisible), stillRelevant() { return true }
+        let latest = presentationID
+        if presentationLifecycle.acceptsHomeUpdates(latest, isVisible: isVisible) { retry(latest) }
+        return false
+    }
+
+    /// Reuse menus briefly while the same app stays in front.
     private func loadMenusIfNeeded(for id: UUID) {
-        guard Permissions.shared.accessibility,
-              let front = NSWorkspace.shared.frontmostApplication,
-              front.bundleIdentifier != Bundle.main.bundleIdentifier,
-              front.activationPolicy == .regular else {
-            if !menuEntries.isEmpty {
-                menuEntries = []
-                menuOwnerPID = nil
-                indexEntries()
-            }
+        func clearMenus(resetOwner: Bool) {
+            guard !menuEntries.isEmpty else { return }
+            menuEntries.removeAll()
+            if resetOwner { menuOwnerPID = nil }
+            indexEntries()
+        }
+        guard Permissions.shared.accessibility, let front = NSWorkspace.shared.frontmostApplication,
+              front.bundleIdentifier != Bundle.main.bundleIdentifier, front.activationPolicy == .regular else {
+            clearMenus(resetOwner: true)
             return
         }
         let pid = front.processIdentifier
         let name = front.localizedName ?? ""
-        if menuOwnerPID == pid, let loadedAt = menusLoadedAt,
-           Date().timeIntervalSince(loadedAt) < 8 { return }
-        // Menu rows belong to the app they were read from. The moment another
-        // app is in front they go, instead of staying runnable until the new
-        // walk lands: pressing one would act on an app nobody is looking at.
-        if menuOwnerPID != pid, !menuEntries.isEmpty {
-            menuEntries = []
-            indexEntries()
+        if pid != menuOwnerPID {
+            clearMenus(resetOwner: false)
+        } else if let last = menusLoadedAt, Date().timeIntervalSince(last) < 8 {
+            return
         }
         guard !menusLoading else { return }
         menusLoading = true
@@ -3347,17 +3121,9 @@ final class CommandBarService: ObservableObject {
                 self.menusLoading = false
                 // A walk that finished after the person moved on is worth
                 // nothing; the current presentation asks again.
-                guard self.presentationLifecycle.acceptsHomeUpdates(
-                    id, isVisible: self.isVisible),
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-                else {
-                    let current = self.presentationID
-                    if self.presentationLifecycle.acceptsHomeUpdates(
-                        current, isVisible: self.isVisible) {
-                        self.loadMenusIfNeeded(for: current)
-                    }
-                    return
-                }
+                guard self.acceptsLoad(id,
+                    stillRelevant: NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                    retry: self.loadMenusIfNeeded(for:)) else { return }
                 self.menuOwnerPID = pid
                 self.menusLoadedAt = Date()
                 let bar = FeatureStrings.commandBar(L10n.shared.language)
@@ -3380,15 +3146,7 @@ final class CommandBarService: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.selectionLoading = false
-                guard self.presentationLifecycle.acceptsHomeUpdates(
-                    id, isVisible: self.isVisible) else {
-                    let current = self.presentationID
-                    if self.presentationLifecycle.acceptsHomeUpdates(
-                        current, isVisible: self.isVisible) {
-                        self.loadSelection(for: current)
-                    }
-                    return
-                }
+                guard self.acceptsLoad(id, retry: self.loadSelection(for:)) else { return }
                 let bar = FeatureStrings.commandBar(L10n.shared.language)
                 self.selectedText = text
                 self.selectionEntries = CommandBarCatalog.selectionEntries(text, exactly: exact,
@@ -3411,25 +3169,26 @@ final class CommandBarService: ObservableObject {
     /// while the bar is open, same lifetime and guard shape as
     /// `loadSelection(for:)`.
     private func loadKillProcessEntries(for id: UUID) {
-        guard AppFeature.killProcess.isAvailable,
+        guard !killProcessEntriesLoading, AppFeature.killProcess.isAvailable,
               UserDefaults.standard.bool(forKey: DefaultsKey.killProcessCommandBarEnabled) else { return }
-        guard !killProcessEntriesLoading else { return }
+
+        let processes = KillProcessService.shared
         killProcessEntriesLoading = true
-        KillProcessService.shared.refresh { [weak self] in
+        processes.refresh { [weak self] in
             guard let self else { return }
+            // A cache hit can complete synchronously, including on a retry.
             self.killProcessEntriesLoading = false
-            guard self.presentationLifecycle.acceptsHomeUpdates(id, isVisible: self.isVisible) else {
-                let current = self.presentationID
-                if self.presentationLifecycle.acceptsHomeUpdates(current, isVisible: self.isVisible) {
-                    self.loadKillProcessEntries(for: current)
-                }
-                return
+            let lifecycle = self.presentationLifecycle
+            let visible = self.isVisible
+            if lifecycle.acceptsHomeUpdates(id, isVisible: visible) {
+                let strings = FeatureStrings.killProcess(L10n.shared.language)
+                self.killProcessEntries = CommandBarCatalog.killProcessEntries(
+                    processes.sortedEntries, killStrings: strings)
+                self.indexEntries()
+                self.refreshResults()
+            } else if lifecycle.acceptsHomeUpdates(self.presentationID, isVisible: visible) {
+                self.loadKillProcessEntries(for: self.presentationID)
             }
-            let killStrings = FeatureStrings.killProcess(L10n.shared.language)
-            self.killProcessEntries = CommandBarCatalog.killProcessEntries(
-                KillProcessService.shared.sortedEntries, killStrings: killStrings)
-            self.indexEntries()
-            self.refreshResults()
         }
     }
 
@@ -3454,34 +3213,30 @@ final class CommandBarService: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.uninstallSelectionLoading = false
-                guard self.presentationLifecycle.acceptsHomeUpdates(
-                    id, isVisible: self.isVisible) else {
-                    let current = self.presentationID
-                    if self.presentationLifecycle.acceptsHomeUpdates(
-                        current, isVisible: self.isVisible) {
-                        self.loadUninstallSelectionEntries(for: current)
-                    }
-                    return
-                }
+                guard self.acceptsLoad(id, retry: { self.loadUninstallSelectionEntries(for: $0) }) else { return }
                 self.uninstallSelectionEntries = CommandBarCatalog.uninstallSelectionEntries(
                     urls: urls, automationDenied: self.finderAutomationDenied)
                 self.indexEntries()
                 self.refreshResults()
-                if let requestID, self.uninstallFinderRequestID == requestID {
+                if let requestID, requestID == self.uninstallFinderRequestID {
                     self.uninstallFinderRequestID = nil
-                    guard case .search = self.mode else { return }
-                    if let entry = self.uninstallSelectionEntries.first {
-                        self.run(entry)
-                    } else {
-                        self.uninstallWarning = L10n.shared.s.uninstallerSelectionUnavailable
-                        self.refreshPanelLayout()
-                    }
+                    guard self.mode == .search else { return }
+                    self.showFinderSelection()
                 }
-                if let pending = self.uninstallFinderRequestID {
-                    self.loadUninstallSelectionEntries(for: id, requestID: pending)
+                if let queued = self.uninstallFinderRequestID {
+                    self.loadUninstallSelectionEntries(for: id, requestID: queued)
                 }
             }
         }
+    }
+
+    private func showFinderSelection() {
+        guard let candidate = uninstallSelectionEntries.first else {
+            uninstallWarning = L10n.shared.s.uninstallerSelectionUnavailable
+            refreshPanelLayout()
+            return
+        }
+        run(candidate)
     }
 
     private func loadWindowsIfNeeded(for id: UUID) {
@@ -3514,15 +3269,7 @@ final class CommandBarService: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.windowsLoading = false
-                guard self.presentationLifecycle.acceptsHomeUpdates(
-                    id, isVisible: self.isVisible) else {
-                    let current = self.presentationID
-                    if self.presentationLifecycle.acceptsHomeUpdates(
-                        current, isVisible: self.isVisible) {
-                        self.loadWindowsIfNeeded(for: current)
-                    }
-                    return
-                }
+                guard self.acceptsLoad(id, retry: self.loadWindowsIfNeeded(for:)) else { return }
                 self.windowsLoadedAt = Date()
                 let bar = FeatureStrings.commandBar(L10n.shared.language)
                 self.windowEntries = CommandBarCatalog.windowEntries(windows, bar: bar)
@@ -3546,11 +3293,7 @@ final class CommandBarService: ObservableObject {
                 let changed = CommandBarCatalog.cachedBootVolumeSpace?.free != space?.free
                 CommandBarCatalog.cachedBootVolumeSpace = space
                 guard changed else { return }
-                if self.presentationLifecycle.acceptsSharedCacheCompletion(
-                    startedBy: id, currentID: self.presentationID,
-                    isVisible: self.isVisible) {
-                    self.scheduleAnswerRefresh(for: id)
-                }
+                self.refreshSharedAnswer(for: id)
             }
         }
     }
@@ -3576,11 +3319,7 @@ final class CommandBarService: ObservableObject {
                 CommandBarCatalog.cachedBattery = battery
                 CommandBarCatalog.cachedMemory = memory
                 guard changed else { return }
-                if self.presentationLifecycle.acceptsSharedCacheCompletion(
-                    startedBy: id, currentID: self.presentationID,
-                    isVisible: self.isVisible) {
-                    self.scheduleAnswerRefresh(for: id)
-                }
+                self.refreshSharedAnswer(for: id)
             }
         }
     }
@@ -3594,11 +3333,7 @@ final class CommandBarService: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, CommandBarExtras.cachedWiFiPower != state else { return }
                 CommandBarExtras.cachedWiFiPower = state
-                if self.presentationLifecycle.acceptsSharedCacheCompletion(
-                    startedBy: id, currentID: self.presentationID,
-                    isVisible: self.isVisible) {
-                    self.scheduleAnswerRefresh(for: id)
-                }
+                self.refreshSharedAnswer(for: id)
             }
         }
     }
@@ -3612,13 +3347,15 @@ final class CommandBarService: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.finderAutomationDenied != denied else { return }
                 self.finderAutomationDenied = denied
-                if self.presentationLifecycle.acceptsSharedCacheCompletion(
-                    startedBy: id, currentID: self.presentationID,
-                    isVisible: self.isVisible) {
-                    self.scheduleAnswerRefresh(for: id)
-                }
+                self.refreshSharedAnswer(for: id)
             }
         }
+    }
+
+    private func refreshSharedAnswer(for id: UUID) {
+        guard presentationLifecycle.acceptsSharedCacheCompletion(
+            startedBy: id, currentID: presentationID, isVisible: isVisible) else { return }
+        scheduleAnswerRefresh(for: id)
     }
 
     // MARK: - Panel
@@ -3740,36 +3477,16 @@ final class CommandBarService: ObservableObject {
             // make the field unusable in five of the languages the app
             // speaks, so composition always wins.
             if self.fieldIsComposing(in: panel) { return event }
-
-            // Without the recording tap the monitors keep a captured key's
-            // repeats and release with the recording after it ends. A fresh
-            // press is never swallowed for a release the monitor did not see.
-            // The tap-based drain does the same inside the tap.
-            if !self.recordingTapAvailable {
-                var capturing = false
-                if case .capturingShortcut = self.mode { capturing = true }
-                switch self.fallbackRouter.routeDown(
-                    keyCode: Int64(event.keyCode),
-                    captureIsActive: capturing,
-                    isRepeat: event.isARepeat) {
-                case .swallow:
-                    return nil
-                case .record:
-                    break
-                }
-            }
-
-            // Listening for a combination: every key belongs to the person,
-            // except the two that mean "never mind" and "take it off". The
-            // recording tap is the primary path; this is the fallback when
-            // that tap cannot exist.
-            if case .capturingShortcut = self.mode {
-                self.handleCaptureKey(
-                    keyCode: Int64(event.keyCode),
-                    modifiers: GlobalShortcutModifiers(eventFlags: event.modifierFlags))
+            let code = Int(event.keyCode)
+            let capturing: Bool
+            if case .capturingShortcut = self.mode { capturing = true } else { capturing = false }
+            if !self.recordingTapAvailable,
+               self.fallbackRouter.routeDown(keyCode: Int64(code), captureIsActive: capturing,
+                                             isRepeat: event.isARepeat) == .swallow { return nil }
+            if capturing {
+                self.handleCaptureKey(keyCode: Int64(code), modifiers: GlobalShortcutModifiers(eventFlags: event.modifierFlags))
                 return nil
             }
-
             let navigationModifiers = event.modifierFlags
                 .intersection([.command, .option, .shift, .control])
             if event.modifierFlags.contains(.command) {
@@ -3803,40 +3520,41 @@ final class CommandBarService: ObservableObject {
                         self.togglePin(entry)
                     }
                     return nil
-                case "a" where navigationModifiers == [.command]:
-                    return NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: panel) ? nil : event
-                case "c" where navigationModifiers == [.command]:
-                    return NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: panel) ? nil : event
-                case "x" where navigationModifiers == [.command]:
-                    return NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: panel) ? nil : event
-                case "v" where navigationModifiers == [.command]:
-                    return NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: panel) ? nil : event
                 default:
-                    break
+                    let edit: Selector?
+                    switch key {
+                    case "a": edit = #selector(NSText.selectAll(_:))
+                    case "c": edit = #selector(NSText.copy(_:))
+                    case "x": edit = #selector(NSText.cut(_:))
+                    case "v": edit = #selector(NSText.paste(_:))
+                    default: edit = nil
+                    }
+                    if navigationModifiers == [.command], let edit {
+                        return NSApp.sendAction(edit, to: nil, from: panel) ? nil : event
+                    }
                 }
-            }
-            // ⌘Return shows the selected row where it lives. Guarded by the
-            // row's own rule, so a row with nowhere to go hands the keys back
-            // and Return goes on meaning what it always did.
-            if event.modifierFlags.contains(.command),
-               Int(event.keyCode) == kVK_Return || Int(event.keyCode) == kVK_ANSI_KeypadEnter {
-                if case .search = self.mode, let entry = self.selectedEntry,
-                   entry.canRevealInFinder {
-                    self.revealInFinder(entry)
+                if code == kVK_Return || code == kVK_ANSI_KeypadEnter,
+                   self.mode == .search, let row = self.selectedEntry, row.canRevealInFinder {
+                    self.revealInFinder(row)
                     return nil
                 }
             }
-            if self.mode.consumesRepeatedReturn(Int(event.keyCode), isRepeat: event.isARepeat) {
+
+            if self.mode.consumesRepeatedReturn(code, isRepeat: event.isARepeat) { return nil }
+            if self.mode.isUninstallFlow {
+                let focused = panel.firstResponder is NSTextView
+                return self.handleUninstallKey(code, searchFieldFocused: focused) ? nil : event
+            }
+            func horizontal(_ offset: Int) -> NSEvent? {
+                guard CommandBarEmojiGridNavigation.consumesHorizontalArrow(
+                    gridIsNavigable: self.isEmojiGridNavigable, modifiersPresent: !navigationModifiers.isEmpty,
+                    queryIsEmpty: self.query.isEmpty) else {
+                    return self.moveCategory(offset) ? nil : event
+                }
+                self.moveSelectionInGrid(offset, 0, columns: self.emojiGridColumns)
                 return nil
             }
-            // In a checklist, native controls own Tab, Space and arrows.
-            // Only Return in the search field means the flow's primary action.
-            if self.mode.isUninstallFlow {
-                return self.handleUninstallKey(Int(event.keyCode),
-                                               searchFieldFocused: panel.firstResponder is NSTextView)
-                    ? nil : event
-            }
-            switch Int(event.keyCode) {
+            switch code {
             case kVK_Escape:
                 self.stepBack()
                 return nil
@@ -3852,27 +3570,9 @@ final class CommandBarService: ObservableObject {
                 self.stepSelection(1)
                 return nil
             case kVK_LeftArrow:
-                // Bare arrows walk tiles. Modified arrows keep their field
-                // meaning when text is present; with an empty field they also
-                // walk the grid, including while its shortcut modifiers remain held.
-                if CommandBarEmojiGridNavigation.consumesHorizontalArrow(
-                    gridIsNavigable: self.isEmojiGridNavigable,
-                    modifiersPresent: !navigationModifiers.isEmpty,
-                    queryIsEmpty: self.query.isEmpty) {
-                    self.moveSelectionInGrid(-1, 0, columns: self.emojiGridColumns)
-                    return nil
-                }
-                // Handed back untouched when there is no grid to walk.
-                return self.moveCategory(-1) ? nil : event
+                return horizontal(-1)
             case kVK_RightArrow:
-                if CommandBarEmojiGridNavigation.consumesHorizontalArrow(
-                    gridIsNavigable: self.isEmojiGridNavigable,
-                    modifiersPresent: !navigationModifiers.isEmpty,
-                    queryIsEmpty: self.query.isEmpty) {
-                    self.moveSelectionInGrid(1, 0, columns: self.emojiGridColumns)
-                    return nil
-                }
-                return self.moveCategory(1) ? nil : event
+                return horizontal(1)
             case kVK_Tab:
                 self.completeSelection()
                 return nil
@@ -3920,12 +3620,8 @@ final class CommandBarService: ObservableObject {
         // key's release ends its hold. With the tap the drain is the tap's
         // own; the monitors then only watch, and this stays a no-op.
         keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self, weak panel] event in
-            guard let self, let panel, event.window === panel else { return event }
-            if !self.recordingTapAvailable,
-               self.fallbackRouter.swallowsUp(Int64(event.keyCode)) {
-                return nil
-            }
-            return event
+            guard let self, let panel, panel === event.window, !self.recordingTapAvailable else { return event }
+            return self.fallbackRouter.swallowsUp(Int64(event.keyCode)) ? nil : event
         }
         flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             guard let self else { return event }
@@ -3965,31 +3661,18 @@ final class CommandBarService: ObservableObject {
     }
 
     private func removeMonitors() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
-        if let keyUpMonitor {
-            NSEvent.removeMonitor(keyUpMonitor)
-            self.keyUpMonitor = nil
-        }
-        if let localClickMonitor {
-            NSEvent.removeMonitor(localClickMonitor)
-            self.localClickMonitor = nil
-        }
-        if let outsideClickMonitor {
-            NSEvent.removeMonitor(outsideClickMonitor)
-            self.outsideClickMonitor = nil
-        }
-        if let flagsMonitor {
-            NSEvent.removeMonitor(flagsMonitor)
-            self.flagsMonitor = nil
+        let monitors: [ReferenceWritableKeyPath<CommandBarService, Any?>] = [
+            \.keyMonitor, \.keyUpMonitor, \.localClickMonitor, \.outsideClickMonitor, \.flagsMonitor
+        ]
+        for slot in monitors {
+            guard let token = self[keyPath: slot] else { continue }
+            NSEvent.removeMonitor(token)
+            self[keyPath: slot] = nil
         }
         commandIsHeld = false
-        if let activationObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
-            self.activationObserver = nil
-        }
+        guard let observer = activationObserver else { return }
+        NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        activationObserver = nil
     }
 
     /// True while an input method is still composing in the field. The panel

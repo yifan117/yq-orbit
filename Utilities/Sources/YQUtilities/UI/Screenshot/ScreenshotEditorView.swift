@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Reworked canvas drawing, drag completion, crop loupe positioning, style selection and link presentation.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -83,9 +84,10 @@ struct ScreenshotEditorView: View {
         .onAppear { keyboard.start() }
         .onDisappear { keyboard.stop() }
         .sheet(item: $sharedRecord) { record in
-            ScreenshotEditorSharedLinkView(record: record,
-                                           strings: strings,
-                                           close: { sharedRecord = nil })
+            EditorSharedLinkView(url: record.url, expiresAt: record.expiresAt, strings: strings,
+                                 copy: { ScreenshotShareService.shared.copy(record.url) },
+                                 remove: { try await ScreenshotShareService.shared.delete(record) },
+                                 close: { sharedRecord = nil })
         }
     }
 
@@ -175,30 +177,24 @@ struct ScreenshotEditorView: View {
     private static let canvasMargin: CGFloat = 14
 
     private func zoomFactor(available: CGSize) -> CGFloat {
-        if let expansionDragZoom { return expansionDragZoom }
-        let zoom: CGFloat
-        if let override = model.zoomOverride {
-            zoom = override
-        } else {
-            let margin: CGFloat = model.tool == .expandCanvas ? 64 : Self.canvasMargin
-            let width = max(available.width - margin * 2, 80)
-            let height = max(available.height - margin * 2, 80)
-            let fit = min(width / max(contentPixelSize.width, 1),
-                          height / max(contentPixelSize.height, 1))
-            // Small captures grow to a practical editing size. This affects
-            // only the canvas; exported pixels stay untouched.
-            zoom = min(fit, 1)
+        if let frozen = expansionDragZoom { return frozen }
+        func fitted() -> CGFloat {
+            let border = 2 * (model.tool == .expandCanvas ? 64 : Self.canvasMargin)
+            let content = contentPixelSize
+            func ratio(_ space: CGFloat, _ pixels: CGFloat) -> CGFloat {
+                max(space - border, 80) / max(pixels, 1)
+            }
+            return min(1, ratio(available.width, content.width), ratio(available.height, content.height))
         }
-        // Pinch and scroll zoom start from what is actually on screen.
-        model.currentDisplayZoom = zoom
-        return zoom
+        let displayed = model.zoomOverride ?? fitted()
+        model.currentDisplayZoom = displayed
+        return displayed
     }
 
     private func canvasInsets(available: CGSize, canvas: CGSize) -> EdgeInsets {
-        EdgeInsets(top: max((available.height - canvas.height) / 2, Self.canvasMargin),
-                   leading: max((available.width - canvas.width) / 2, Self.canvasMargin),
-                   bottom: max((available.height - canvas.height) / 2, Self.canvasMargin),
-                   trailing: max((available.width - canvas.width) / 2, Self.canvasMargin))
+        let vertical = max((available.height - canvas.height) / 2, Self.canvasMargin)
+        let horizontal = max((available.width - canvas.width) / 2, Self.canvasMargin)
+        return EdgeInsets(top: vertical, leading: horizontal, bottom: vertical, trailing: horizontal)
     }
 
     private func canvas(zoom: CGFloat, canvasSize: CGSize, available: CGSize) -> some View {
@@ -311,39 +307,20 @@ struct ScreenshotEditorView: View {
                                width: model.imageSize.width * zoom,
                                height: model.imageSize.height * zoom)
 
-        var cardPath: CGPath?
-        if model.showsBackdrop {
-            // The capture sits on the fill like a card: soft shadow and the
-            // user's corner rounding, exactly what the exporter composes.
-            let corner = model.cardCornerPixels * zoom
-            let path = CGPath(roundedRect: imageRect,
-                              cornerWidth: corner, cornerHeight: corner, transform: nil)
-            cardPath = path
-            let outlineCorner = model.cardOutlineCornerPixels * zoom
-            let outline = CGPath(roundedRect: imageRect,
-                                 cornerWidth: outlineCorner, cornerHeight: outlineCorner, transform: nil)
+        func inImageSpace(_ draw: () -> Void) {
             cg.saveGState()
-            cg.setShadow(offset: CGSize(width: 0, height: -5), blur: 18,
-                         color: CGColor(gray: 0, alpha: 0.38))
-            cg.addRect(CGRect(origin: .zero, size: size))
-            cg.addPath(outline)
-            cg.clip(using: .evenOdd)
-            cg.addPath(outline)
-            cg.setFillColor(CGColor(gray: 1, alpha: 1))
-            cg.fillPath()
-            cg.restoreGState()
-        }
-
-        func enterImageSpace() {
+            defer { cg.restoreGState() }
             cg.scaleBy(x: zoom, y: zoom)
             cg.translateBy(x: model.backdropPaddingPixels, y: model.backdropPaddingPixels)
             if model.showsBackdrop {
-                // The exporter composes annotations before the backdrop, so they
-                // never spill onto the margin; the live canvas must agree.
                 cg.clip(to: CGRect(origin: .zero, size: model.imageSize))
             }
+            draw()
         }
 
+        if model.showsBackdrop {
+            drawCardShadow(cg, card: imageRect, canvas: size, radius: model.cardOutlineCornerPixels * zoom)
+        }
         // The checkerboard shows where the picture is transparent. With a
         // backdrop on, the export shows the backdrop there, and so does this.
         let showsChecker = !model.showsBackdrop
@@ -364,41 +341,51 @@ struct ScreenshotEditorView: View {
             $0.tool == .pixelate || (showsChecker && $0.tool == .spotlight)
         }
         if isolatesContent { cg.beginTransparencyLayer(auxiliaryInfo: nil) }
-        if let cardPath {
-            cg.saveGState()
-            cg.addPath(cardPath)
-            cg.clip()
-            drawImageUpright(cg, in: imageRect, canvasHeight: size.height)
-            cg.restoreGState()
-        } else {
-            drawImageUpright(cg, in: imageRect, canvasHeight: size.height)
-        }
         cg.saveGState()
-        enterImageSpace()
-        ScreenshotRenderer.drawAnnotations(model.annotations,
-                                           in: cg,
-                                           blurSources: model.blurSources,
-                                           imageSize: model.imageSize,
-                                           scale: model.scale,
-                                           annotationShadowsEnabled: model.annotationShadowsEnabled,
-                                           skippingText: model.editingTextID,
-                                           spotlightDimStrength: model.spotlightDimStrength)
+        if model.showsBackdrop {
+            let corner = model.cardCornerPixels * zoom
+            cg.addPath(CGPath(roundedRect: imageRect, cornerWidth: corner, cornerHeight: corner, transform: nil))
+            cg.clip()
+        }
+        // Flip only the base bitmap. Annotations use top-down coordinates.
+        cg.translateBy(x: 0, y: size.height)
+        cg.scaleBy(x: 1, y: -1)
+        let top = size.height - imageRect.maxY
+        cg.draw(model.baseImage, in: CGRect(origin: CGPoint(x: imageRect.minX, y: top), size: imageRect.size))
         cg.restoreGState()
+
+        inImageSpace {
+            ScreenshotRenderer.drawAnnotations(model.annotations, in: cg, blurSources: model.blurSources,
+                                               imageSize: model.imageSize, scale: model.scale,
+                                               annotationShadowsEnabled: model.annotationShadowsEnabled,
+                                               skippingText: model.editingTextID,
+                                               spotlightDimStrength: model.spotlightDimStrength)
+        }
         if isolatesContent { cg.endTransparencyLayer() }
 
+        inImageSpace {
+            ScreenshotRenderer.drawWatermark(model.watermarkStyle, image: model.watermarkImage,
+                                             in: cg, imageSize: model.imageSize, scale: model.scale,
+                                             shadowsEnabled: model.annotationShadowsEnabled,
+                                             cornerRadius: model.cardCornerPixels)
+            drawTextSelection(cg)
+            drawSelectionChrome(cg)
+            drawCropChrome(cg, canvasSize: size, zoom: zoom)
+        }
+    }
+
+    private func drawCardShadow(_ cg: CGContext, card: CGRect, canvas: CGSize, radius: CGFloat) {
+        let outline = CGPath(roundedRect: card, cornerWidth: radius, cornerHeight: radius, transform: nil)
         cg.saveGState()
-        enterImageSpace()
-        ScreenshotRenderer.drawWatermark(model.watermarkStyle,
-                                         image: model.watermarkImage,
-                                         in: cg,
-                                         imageSize: model.imageSize,
-                                         scale: model.scale,
-                                         shadowsEnabled: model.annotationShadowsEnabled,
-                                         cornerRadius: model.cardCornerPixels)
-        drawTextSelection(cg)
-        drawSelectionChrome(cg)
-        drawCropChrome(cg, canvasSize: size, zoom: zoom)
-        cg.restoreGState()
+        defer { cg.restoreGState() }
+        // Leave the card interior untouched, including transparent pixels.
+        cg.addRect(CGRect(origin: .zero, size: canvas))
+        cg.addPath(outline)
+        cg.clip(using: .evenOdd)
+        cg.setShadow(offset: CGSize(width: 0, height: -5), blur: 18, color: CGColor(gray: 0, alpha: 0.38))
+        cg.setFillColor(CGColor(gray: 1, alpha: 1))
+        cg.addPath(outline)
+        cg.fillPath()
     }
 
     /// Highlight for recognized words selected on the canvas.
@@ -416,58 +403,46 @@ struct ScreenshotEditorView: View {
         }
     }
 
-    private func drawImageUpright(_ cg: CGContext, in rect: CGRect, canvasHeight: CGFloat) {
-        cg.saveGState()
-        cg.translateBy(x: 0, y: canvasHeight)
-        cg.scaleBy(x: 1, y: -1)
-        let flipped = CGRect(x: rect.minX,
-                             y: canvasHeight - rect.maxY,
-                             width: rect.width,
-                             height: rect.height)
-        cg.draw(model.baseImage, in: flipped)
-        cg.restoreGState()
-    }
-
     // MARK: - Gestures
 
     private func canvasGesture(zoom: CGFloat, available: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
+                let first = !dragInFlight
                 let point = imagePoint(from: value.location, zoom: zoom)
-                if !dragInFlight {
+                if first {
                     if model.tool == .expandCanvas { expansionDragZoom = zoom }
                     dragInFlight = true
                     drag.begin(at: value.startLocation)
                     dragCanvasArea = available
                     commitEditingTextIfNeeded()
                     model.beginDrag(at: imagePoint(from: value.startLocation, zoom: zoom))
-                    if value.location != value.startLocation {
-                        model.continueDrag(to: point)
-                    }
-                } else {
+                }
+                if !first || value.startLocation != value.location {
                     model.continueDrag(to: point)
                 }
                 drag.update(to: value.location)
             }
-            .onEnded { value in
-                defer { expansionDragZoom = nil }
-                dragInFlight = false
-                dragCanvasArea = nil
-                let point = imagePoint(from: value.location, zoom: zoom)
-                drag.update(to: value.location)
-                if model.tool == .expandCanvas { model.continueDrag(to: point) }
-                let isTap = drag.isTap(for: model.tool)
-                if isTap, model.tool == .text || model.tool == .sticker || model.tool == .counter,
-                   !CGRect(origin: .zero, size: model.imageSize).contains(point) {
-                    return
-                }
-                model.endDrag(at: point, isTap: isTap)
-                if model.editingTextID != nil {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        textFieldFocused = true
-                    }
-                }
-            }
+            .onEnded { finishCanvasDrag($0.location, zoom: zoom) }
+    }
+
+    private func finishCanvasDrag(_ location: CGPoint, zoom: CGFloat) {
+        defer { expansionDragZoom = nil }
+        dragInFlight = false
+        dragCanvasArea = nil
+        let point = imagePoint(from: location, zoom: zoom)
+        drag.update(to: location)
+        if model.tool == .expandCanvas { model.continueDrag(to: point) }
+        let tap = drag.isTap(for: model.tool)
+        switch model.tool {
+        case .text, .sticker, .counter:
+            if tap && !CGRect(origin: .zero, size: model.imageSize).contains(point) { return }
+        default:
+            break
+        }
+        model.endDrag(at: point, isTap: tap)
+        guard model.editingTextID != nil else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { textFieldFocused = true }
     }
 
     private func imagePoint(from viewPoint: CGPoint, zoom: CGFloat) -> CGPoint {
@@ -476,20 +451,17 @@ struct ScreenshotEditorView: View {
     }
 
     private func updateHoverCursor(at point: CGPoint) {
-        // The same rule a press follows: a spotlight region offers only its
-        // handles and edge while its tool is active, and expanding the canvas
-        // never moves a mark.
-        if model.tool != .select, model.tool != .expandCanvas,
-           model.selectedAnnotationOwns(point, includingInterior: model.tool != .spotlight) {
-            NSCursor.openHand.set()
-        } else if model.tool != .select {
-            NSCursor.crosshair.set()
-        } else if model.wordIndex(at: point) != nil {
-            // Recognized text under the cursor reads as text.
-            NSCursor.iBeam.set()
-        } else {
-            NSCursor.arrow.set()
+        let cursor: NSCursor
+        switch model.tool {
+        case .select:
+            cursor = model.wordIndex(at: point) == nil ? .arrow : .iBeam
+        case .expandCanvas:
+            cursor = .crosshair
+        default:
+            let movable = model.selectedAnnotationOwns(point, includingInterior: model.tool != .spotlight)
+            cursor = movable ? .openHand : .crosshair
         }
+        cursor.set()
     }
 
     // MARK: - Crop loupe
@@ -549,27 +521,18 @@ struct ScreenshotEditorView: View {
     private func cropLoupePosition(for point: CGPoint,
                                    zoom: CGFloat,
                                    canvasSize: CGSize) -> CGPoint {
-        let size = Self.cropLoupeSize
-        let half = size / 2
-        let gap: CGFloat = 14
-        let pad = model.backdropPaddingPixels
-        let anchor = CGPoint(x: (point.x + pad) * zoom,
-                             y: (point.y + pad) * zoom)
-        var x = anchor.x + half + gap
-        var y = anchor.y - half - gap
-        if x + half > canvasSize.width { x = anchor.x - half - gap }
-        if y - half < 0 { y = anchor.y + half + gap }
-        if canvasSize.width >= size {
-            x = min(max(x, half), canvasSize.width - half)
-        } else {
-            x = canvasSize.width / 2
+        let diameter = Self.cropLoupeSize
+        let radius = diameter / 2
+        func center(_ pixel: CGFloat, extent: CGFloat, preferAfter: Bool) -> CGFloat {
+            guard extent >= diameter else { return extent / 2 }
+            let anchor = (pixel + model.backdropPaddingPixels) * zoom
+            let after = anchor + radius + 14
+            let before = anchor - radius - 14
+            let useAfter = preferAfter ? after + radius <= extent : before - radius < 0
+            return min(max(useAfter ? after : before, radius), extent - radius)
         }
-        if canvasSize.height >= size {
-            y = min(max(y, half), canvasSize.height - half)
-        } else {
-            y = canvasSize.height / 2
-        }
-        return CGPoint(x: x, y: y)
+        return CGPoint(x: center(point.x, extent: canvasSize.width, preferAfter: true),
+                       y: center(point.y, extent: canvasSize.height, preferAfter: false))
     }
 
     // MARK: - Selection and crop chrome
@@ -582,14 +545,8 @@ struct ScreenshotEditorView: View {
         cg.setStrokeColor(CGColor(srgbRed: 0.04, green: 0.52, blue: 1, alpha: 0.9))
         cg.setLineWidth(1.5 * scale)
         cg.setLineDash(phase: 0, lengths: [4 * scale, 3 * scale])
-        if selected.points.count >= 2, selected.tool != .freehand {
-            for point in selected.points.prefix(2) {
-                cg.setFillColor(CGColor(gray: 1, alpha: 1))
-                let handle = CGRect(x: point.x - 4 * scale, y: point.y - 4 * scale,
-                                    width: 8 * scale, height: 8 * scale)
-                cg.fillEllipse(in: handle)
-                cg.strokeEllipse(in: handle)
-            }
+        if selected.tool != .freehand && selected.points.count >= 2 {
+            drawGrips(selected.points.prefix(2), radius: 4 * scale, in: cg, outlined: true)
             return
         }
         let box = selected.tool == .counter
@@ -597,15 +554,18 @@ struct ScreenshotEditorView: View {
             : selected.rect.insetBy(dx: -3 * scale, dy: -3 * scale)
         cg.stroke(box)
         cg.setLineDash(phase: 0, lengths: [])
-        if selected.tool.resizesWithHandles {
-            for handle in ScreenshotSupport.Handle.allCases {
-                let position = handle.position(in: selected.rect)
-                let dot = CGRect(x: position.x - 3.5 * scale, y: position.y - 3.5 * scale,
-                                 width: 7 * scale, height: 7 * scale)
-                cg.setFillColor(CGColor(gray: 1, alpha: 1))
-                cg.fillEllipse(in: dot)
-                cg.strokeEllipse(in: dot)
-            }
+        guard selected.tool.resizesWithHandles else { return }
+        let centers = ScreenshotSupport.Handle.allCases.map { $0.position(in: selected.rect) }
+        drawGrips(centers, radius: 3.5 * scale, in: cg, outlined: true)
+    }
+
+    private func drawGrips(_ centers: some Sequence<CGPoint>, radius: CGFloat,
+                           in cg: CGContext, outlined: Bool) {
+        cg.setFillColor(CGColor(gray: 1, alpha: 1))
+        for center in centers {
+            let circle = CGRect(origin: center, size: .zero).insetBy(dx: -radius, dy: -radius)
+            cg.fillEllipse(in: circle)
+            if outlined { cg.strokeEllipse(in: circle) }
         }
     }
 
@@ -630,16 +590,8 @@ struct ScreenshotEditorView: View {
         cg.setStrokeColor(CGColor(gray: 1, alpha: 0.95))
         cg.setLineWidth(1.5 * scale)
         cg.stroke(draft)
-        for handle in ScreenshotSupport.Handle.allCases {
-            let position = handle.position(in: draft)
-            let radius = 4 * scale
-            // A crop grip belongs to the edge itself. Do not push full-image
-            // grips inward just to keep the entire circle visible.
-            let dot = CGRect(x: position.x - radius, y: position.y - radius,
-                             width: 8 * scale, height: 8 * scale)
-            cg.setFillColor(CGColor(gray: 1, alpha: 1))
-            cg.fillEllipse(in: dot)
-        }
+        let centers = ScreenshotSupport.Handle.allCases.map { $0.position(in: draft) }
+        drawGrips(centers, radius: 4 * scale, in: cg, outlined: false)
     }
 
     // MARK: - Inline text editing
@@ -993,60 +945,39 @@ struct ScreenshotEditorView: View {
     // MARK: - Bottom row
 
     private var showsColorControls: Bool {
+        if model.tool == .select {
+            guard let id = model.selectedID,
+                  let tool = model.annotations.first(where: { $0.id == id })?.tool else { return false }
+            switch tool {
+            case .sticker, .image, .pixelate, .spotlight: return false
+            default: return true
+            }
+        }
         switch model.tool {
-        case .arrow, .line, .rect, .ellipse, .freehand, .highlight, .text, .counter, .redact:
-            return true
-        case .select:
-            guard let selectedID = model.selectedID,
-                  let selected = model.annotations.first(where: { $0.id == selectedID })
-            else { return false }
-            return selected.tool != .sticker
-                && selected.tool != .image
-                && selected.tool != .pixelate
-                && selected.tool != .spotlight
-        case .sticker, .pixelate, .crop, .spotlight, .image, .expandCanvas:
-            return false
+        case .arrow, .line, .rect, .ellipse, .freehand, .highlight, .text, .counter, .redact: return true
+        case .select, .sticker, .pixelate, .crop, .spotlight, .image, .expandCanvas: return false
         }
     }
 
-    /// A picked region keeps the dim control, so its strength changes
-    /// without going back to the tool.
     private var showsSpotlightControls: Bool {
-        if model.tool == .spotlight { return true }
-        guard model.tool == .select,
-              let selectedID = model.selectedID,
-              let selected = model.annotations.first(where: { $0.id == selectedID })
-        else { return false }
-        return selected.tool == .spotlight
+        switch model.tool {
+        case .spotlight: return true
+        case .select:
+            guard let id = model.selectedID else { return false }
+            return model.annotations.first { $0.id == id }?.tool == .spotlight
+        default: return false
+        }
     }
 
-    private var showsBlurControls: Bool {
-        if model.tool == .pixelate { return true }
-        guard model.tool == .select,
-              let selectedID = model.selectedID,
-              let selected = model.annotations.first(where: { $0.id == selectedID })
-        else { return false }
-        return selected.tool == .pixelate
+    private var styleTool: ScreenshotSupport.Tool? {
+        guard model.tool == .select else { return model.tool }
+        guard let id = model.selectedID else { return nil }
+        return model.annotations.first { $0.id == id }?.tool
     }
 
-    /// Text takes a point size where shapes take a thickness.
-    private var showsTextSizeControls: Bool {
-        if model.tool == .text { return true }
-        guard model.tool == .select,
-              let selectedID = model.selectedID,
-              let selected = model.annotations.first(where: { $0.id == selectedID })
-        else { return false }
-        return selected.tool == .text
-    }
-
-    private var showsArrowStyleControls: Bool {
-        if model.tool == .arrow { return true }
-        guard model.tool == .select,
-              let selectedID = model.selectedID,
-              let selected = model.annotations.first(where: { $0.id == selectedID })
-        else { return false }
-        return selected.tool == .arrow
-    }
+    private var showsBlurControls: Bool { styleTool == .pixelate }
+    private var showsTextSizeControls: Bool { styleTool == .text }
+    private var showsArrowStyleControls: Bool { styleTool == .arrow }
 
     /// Depth only means something when there is another shape to pass. The
     /// buttons stay while there is, dimmed until a shape is picked, so picking
@@ -1079,14 +1010,7 @@ struct ScreenshotEditorView: View {
         .accessibilityLabel(label)
     }
 
-    private var showsStickerControls: Bool {
-        if model.tool == .sticker { return true }
-        guard model.tool == .select,
-              let selectedID = model.selectedID,
-              let selected = model.annotations.first(where: { $0.id == selectedID })
-        else { return false }
-        return selected.tool == .sticker
-    }
+    private var showsStickerControls: Bool { styleTool == .sticker }
 
     private var bottomRow: some View {
         ViewThatFits(in: .horizontal) {
@@ -1748,9 +1672,12 @@ struct ScreenshotEditorView: View {
     }
 }
 
-private struct ScreenshotEditorSharedLinkView: View {
-    let record: ScreenshotShareRecord
+struct EditorSharedLinkView: View {
+    let url: URL
+    let expiresAt: Date
     let strings: ScreenshotFeatureStrings
+    let copy: @MainActor () -> Bool
+    let remove: @MainActor () async throws -> Void
     let close: () -> Void
     @State private var deleting = false
     @State private var showingDeleteError = false
@@ -1766,14 +1693,14 @@ private struct ScreenshotEditorSharedLinkView: View {
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                Text(record.url.absoluteString)
+                Text(url.absoluteString)
                     .font(.system(.body, design: .rounded))
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
                 HStack(spacing: 4) {
                     Text(strings.expiresLabel)
-                    Text(record.expiresAt, style: .relative)
+                    Text(expiresAt, style: .relative)
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1790,7 +1717,7 @@ private struct ScreenshotEditorSharedLinkView: View {
             HStack {
                 Spacer()
                 Button {
-                    if ScreenshotShareService.shared.copy(record.url) {
+                    if copy() {
                         QuickToolHUD.show(icon: "link", message: strings.sharedHUD)
                     } else {
                         NSSound.beep()
@@ -1823,7 +1750,7 @@ private struct ScreenshotEditorSharedLinkView: View {
         deleting = true
         Task { @MainActor in
             do {
-                try await ScreenshotShareService.shared.delete(record)
+                try await remove()
                 QuickToolHUD.show(icon: "link", message: strings.linkDeletedHUD)
                 close()
             } catch {

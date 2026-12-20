@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share row configuration and schedule screen actions after dismissal.
 
 import AppKit
 import SwiftUI
@@ -167,147 +168,79 @@ struct QuickTogglesList: View {
 
     @ViewBuilder
     private func itemView(_ item: QuickToggleAction) -> some View {
-        let strings = FeatureStrings.quickToggles(l10n.language)
-        switch item {
-        case .darkMode:
-            UtilityActionButton(title: colorScheme == .dark ? strings.darkModeToLight : strings.darkModeToDark,
-                                caption: caption(for: item, idle: strings.darkModeCaption),
-                                systemImage: colorScheme == .dark ? "sun.max.fill" : "moon.fill",
-                                isEditing: editing,
-                                showsDragHandle: true,
-                                visibility: visibilityBinding(item),
-                                captionStaysVisible: reportsState(item),
-                                action: {
-                                    QuickTogglesService.shared.toggleDarkMode()
-                                })
-        case .keyboardLight:
-            let brightnessStrings = FeatureStrings.brightness(l10n.language)
-            PanelToggleRow(title: brightnessStrings.keyboardLight,
-                           caption: brightnessStrings.keyboardLightCaption,
+        if item == .keyboardLight {
+            let labels = FeatureStrings.brightness(l10n.language)
+            PanelToggleRow(title: labels.keyboardLight, caption: labels.keyboardLightCaption,
                            systemImage: "keyboard",
-                           isOn: Binding(
-                               get: { brightness.keyboardLightEnabled ?? false },
-                               set: { brightness.setKeyboardLightEnabled($0) }
-                           ),
-                           isEditing: editing,
-                           showsDragHandle: true,
-                           visibility: visibilityBinding(item))
-        case .micMute:
-            UtilityActionButton(title: micMute.isMuted ? l10n.s.micUnmuteName : l10n.s.micMuteName,
-                                caption: micMute.warning?.message ?? l10n.s.micMuteCaption,
-                                systemImage: micMute.controlSymbol,
-                                isEditing: editing,
-                                showsDragHandle: true,
-                                visibility: $showMicMute,
-                                needsAttention: micMute.warning != nil,
-                                shortcutHint: shortcutHint(.micMute),
-                                action: {
-                                    MicMuteService.shared.toggle()
-                                })
-        case .emptyTrash:
-            UtilityActionButton(title: strings.emptyTrashTitle,
-                                caption: caption(for: item, idle: strings.emptyTrashCaption),
-                                systemImage: "trash",
-                                isEditing: editing,
-                                showsDragHandle: true,
-                                visibility: visibilityBinding(item),
-                                needsAttention: needsPermission(item),
-                                captionStaysVisible: reportsState(item),
-                                permissionButtonTitle: permissionButtonTitle(item),
-                                permissionAction: permissionAction(item),
-                                action: {
-                                    // The confirmation alert opens centered and
-                                    // key; the panel stays put behind it.
-                                    QuickTogglesService.shared.emptyTrash()
-                                })
-        case .quitAllApps:
-            UtilityActionButton(title: strings.quitAllTitle,
-                                caption: caption(for: item, idle: l10n.s.quitAppsCaption),
-                                systemImage: "xmark.app",
-                                isEditing: editing,
-                                showsDragHandle: true,
-                                visibility: visibilityBinding(item),
-                                shortcutHint: shortcutHint(.quitAll),
-                                action: {
-                                    QuickTogglesService.shared.showQuitApps()
-                                })
-        case .ejectDisks:
-            // Anything but the plain description is news: nothing to eject,
-            // ejecting now, or a failure.
-            let eject = ejectCaption(strings)
-            UtilityActionButton(title: strings.ejectTitle,
-                                caption: eject,
-                                systemImage: "eject.fill",
-                                isEditing: editing,
-                                showsDragHandle: true,
-                                visibility: visibilityBinding(item),
-                                captionStaysVisible: eject != strings.ejectCaption,
-                                action: {
-                                    QuickTogglesService.shared.ejectAllDisks()
-                                })
-        case .hiddenFiles:
-            UtilityActionButton(title: toggles.hiddenFilesShown ? strings.hiddenFilesHide : strings.hiddenFilesShow,
-                                caption: caption(for: item, idle: strings.finderRestartCaption),
-                                systemImage: toggles.hiddenFilesShown ? "eye.slash" : "eye",
-                                isEditing: editing,
-                                showsDragHandle: true,
-                                visibility: visibilityBinding(item),
-                                captionStaysVisible: true,
-                                action: {
-                                    QuickTogglesService.shared.toggleHiddenFiles()
-                                })
-        case .desktopIcons:
-            UtilityActionButton(title: toggles.desktopIconsShown ? strings.desktopIconsHide : strings.desktopIconsShow,
-                                caption: caption(for: item, idle: strings.finderRestartCaption),
-                                systemImage: "desktopcomputer",
-                                isEditing: editing,
-                                showsDragHandle: true,
-                                visibility: visibilityBinding(item),
-                                captionStaysVisible: true,
-                                action: {
-                                    QuickTogglesService.shared.toggleDesktopIcons()
-                                })
-        case .lockScreen:
-            UtilityActionButton(title: strings.lockScreenTitle,
-                                caption: strings.lockScreenCaption,
-                                systemImage: "lock.fill",
-                                isEditing: editing,
-                                showsDragHandle: true,
-                                visibility: visibilityBinding(item),
-                                action: {
-                                    dismissSurface()
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                        QuickTogglesService.shared.lockScreen()
-                                    }
-                                })
-        case .displayOff:
-            UtilityActionButton(title: strings.displayOffTitle,
-                                caption: caption(for: item, idle: strings.displayOffCaption),
-                                systemImage: "display",
-                                isEditing: editing,
-                                showsDragHandle: true,
-                                visibility: visibilityBinding(item),
-                                captionStaysVisible: reportsState(item),
-                                action: {
-                                    dismissSurface()
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                        QuickTogglesService.shared.turnDisplayOff()
-                                    }
-                                })
-        case .screenSaver:
-            UtilityActionButton(title: strings.screenSaverTitle,
-                                caption: strings.screenSaverCaption,
-                                systemImage: "sparkles.tv",
-                                isEditing: editing,
-                                showsDragHandle: true,
-                                visibility: visibilityBinding(item),
-                                action: {
-                                    dismissSurface()
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                        QuickTogglesService.shared.startScreenSaver()
-                                    }
-                                })
+                           isOn: Binding(get: { brightness.keyboardLightEnabled ?? false },
+                                         set: { brightness.setKeyboardLightEnabled($0) }),
+                           isEditing: editing, showsDragHandle: true, visibility: visibilityBinding(item))
+        } else if let button = actionButton(item) {
+            button
         }
+    }
+
+    private func actionButton(_ item: QuickToggleAction) -> UtilityActionButton? {
+        let strings = FeatureStrings.quickToggles(l10n.language)
+        func button(_ title: String, _ detail: String, _ icon: String, attention: Bool = false,
+                    persistent: Bool = false, shortcut: GlobalShortcutRole? = nil,
+                    action: @escaping () -> Void) -> UtilityActionButton {
+            UtilityActionButton(title: title, caption: detail, systemImage: icon,
+                                isEditing: editing, showsDragHandle: true, visibility: visibilityBinding(item),
+                                needsAttention: attention, captionStaysVisible: persistent,
+                                permissionButtonTitle: item == .emptyTrash ? permissionButtonTitle(item) : nil,
+                                permissionAction: item == .emptyTrash ? permissionAction(item) : nil,
+                                shortcutHint: shortcut.flatMap(shortcutHint), action: action)
+        }
+        switch item {
+        case .keyboardLight: return nil
+        case .darkMode:
+            let dark = colorScheme == .dark
+            return button(dark ? strings.darkModeToLight : strings.darkModeToDark,
+                          caption(for: item, idle: strings.darkModeCaption), dark ? "sun.max.fill" : "moon.fill",
+                          persistent: reportsState(item)) { QuickTogglesService.shared.toggleDarkMode() }
+        case .micMute:
+            return button(micMute.isMuted ? l10n.s.micUnmuteName : l10n.s.micMuteName,
+                          micMute.warning?.message ?? l10n.s.micMuteCaption, micMute.controlSymbol,
+                          attention: micMute.warning != nil, shortcut: .micMute) { MicMuteService.shared.toggle() }
+        case .emptyTrash:
+            return button(strings.emptyTrashTitle, caption(for: item, idle: strings.emptyTrashCaption), "trash",
+                          attention: needsPermission(item), persistent: reportsState(item)) {
+                QuickTogglesService.shared.emptyTrash()
+            }
+        case .quitAllApps:
+            return button(strings.quitAllTitle, caption(for: item, idle: l10n.s.quitAppsCaption),
+                          "xmark.app", shortcut: .quitAll) { QuickTogglesService.shared.showQuitApps() }
+        case .ejectDisks:
+            let status = ejectCaption(strings)
+            return button(strings.ejectTitle, status, "eject.fill",
+                          persistent: status != strings.ejectCaption) { QuickTogglesService.shared.ejectAllDisks() }
+        case .hiddenFiles:
+            let shown = toggles.hiddenFilesShown
+            return button(shown ? strings.hiddenFilesHide : strings.hiddenFilesShow,
+                          caption(for: item, idle: strings.finderRestartCaption), shown ? "eye.slash" : "eye",
+                          persistent: true) { QuickTogglesService.shared.toggleHiddenFiles() }
+        case .desktopIcons:
+            return button(toggles.desktopIconsShown ? strings.desktopIconsHide : strings.desktopIconsShow,
+                          caption(for: item, idle: strings.finderRestartCaption), "desktopcomputer",
+                          persistent: true) { QuickTogglesService.shared.toggleDesktopIcons() }
+        case .lockScreen:
+            return button(strings.lockScreenTitle, strings.lockScreenCaption, "lock.fill") {
+                afterDismissal { $0.lockScreen() }
+            }
+        case .displayOff:
+            return button(strings.displayOffTitle, caption(for: item, idle: strings.displayOffCaption),
+                          "display", persistent: reportsState(item)) { afterDismissal { $0.turnDisplayOff() } }
+        case .screenSaver:
+            return button(strings.screenSaverTitle, strings.screenSaverCaption, "sparkles.tv") {
+                afterDismissal { $0.startScreenSaver() }
+            }
+        }
+    }
+
+    private func afterDismissal(_ perform: @escaping (QuickTogglesService) -> Void) {
+        dismissSurface()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { perform(.shared) }
     }
 
     // MARK: - Row state

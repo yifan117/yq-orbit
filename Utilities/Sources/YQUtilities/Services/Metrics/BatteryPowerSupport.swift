@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 to share power classification and map symbol thresholds.
 
 import Foundation
 
@@ -18,32 +19,24 @@ enum BatteryPowerSupport {
         case unavailable
     }
 
-    /// A charge in progress is named first because it already implies external
-    /// power. The menu bar glyph has always drawn the bolt for a charge, so
-    /// reading the adapter first would let the two describe one reading
-    /// differently if a source ever reported a charge without the adapter.
+    // A charging report can arrive before the adapter and battery flags.
     static func state(isCharging: Bool, externalConnected: Bool, hasBattery: Bool) -> State {
-        if isCharging { return .charging }
-        if externalConnected { return .externalPower }
-        return hasBattery ? .onBattery : .unavailable
+        switch (isCharging, externalConnected, hasBattery) {
+        case (true, _, _): return .charging
+        case (false, true, _): return .externalPower
+        case (false, false, true): return .onBattery
+        case (false, false, false): return .unavailable
+        }
     }
 
-    /// The bolt belongs to external power, not to a charge in progress. A Mac
-    /// held at a charge limit, and a Mac sitting at full on its adapter, both
-    /// report `isCharging` false while still running off the adapter, so a
-    /// plain battery there is indistinguishable from an unplugged one.
-    ///
-    /// A charge in progress keeps the bolt on its own, so an adapter the system
-    /// has not reported yet still reads as external power rather than dropping
-    /// back to a level.
+    private static let levels: [(minimum: Int, symbol: String)] = [
+        (10, "battery.25"), (35, "battery.50"), (60, "battery.75"), (85, "battery.100")
+    ]
+
     static func menuBarSymbol(percent: Int, isCharging: Bool, externalConnected: Bool) -> String {
-        if isCharging || externalConnected { return "battery.100.bolt" }
-        switch percent {
-        case 85...: return "battery.100"
-        case 60..<85: return "battery.75"
-        case 35..<60: return "battery.50"
-        case 10..<35: return "battery.25"
-        default: return "battery.0"
-        }
+        let source = state(isCharging: isCharging, externalConnected: externalConnected, hasBattery: true)
+        // The bolt stays visible when charging stops at a limit or at full capacity.
+        guard source == .onBattery else { return "battery.100.bolt" }
+        return levels.last { percent >= $0.minimum }?.symbol ?? "battery.0"
     }
 }

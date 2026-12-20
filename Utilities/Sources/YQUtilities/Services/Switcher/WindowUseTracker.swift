@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Separate watcher registration from focus acquisition.
 
 import AppKit
 import ApplicationServices
@@ -119,11 +120,13 @@ final class WindowUseTracker {
     /// Resolve that use at its original position, behind any newer activations.
     func confirmSwitchSource(_ window: CGWindowID, replacing previous: CGWindowID, for request: WindowFocusHistory.Request) {
         stateLock.withLock {
-            guard recording, window != previous, let anchor = windowHistory.firstIndex(of: previous),
-                  focusHistory.focus(window, for: request) else { return }
-            if let position = windowHistory.firstIndex(of: window) {
-                guard position > anchor else { return }
-                windowHistory.remove(at: position)
+            guard recording, window != previous, let anchor = windowHistory.firstIndex(of: previous) else { return }
+            // Resolve the request even if this window has already been used again.
+            guard focusHistory.focus(window, for: request),
+                  !windowHistory[..<anchor].contains(window) else { return }
+
+            if let older = windowHistory[anchor...].firstIndex(of: window) {
+                windowHistory.remove(at: older)
             }
             windowHistory.insert(window, at: anchor)
             if windowHistory.count > WindowUseOrder.limit { windowHistory.removeLast() }
@@ -296,42 +299,46 @@ final class WindowUseTracker {
 
     private func runWatcher() {
         autoreleasepool {
-            let runLoop = CFRunLoopGetCurrent()
-            lifecycleLock.withLock { watcherRunLoop = runLoop }
+            let loop: CFRunLoop = CFRunLoopGetCurrent()
+            lifecycleLock.withLock { watcherRunLoop = loop }
+            defer { finishWatcher(on: loop) }
 
-            // A source that is never signalled, so the run loop stays alive
-            // between front-application changes without a timer waking the
-            // machine up for nothing.
+            // An inert source lets the watcher sleep between changes.
             var context = CFRunLoopSourceContext()
             context.perform = { _ in }
             if let source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context) {
-                CFRunLoopAddSource(runLoop, source, .defaultMode)
+                CFRunLoopAddSource(loop, source, .defaultMode)
                 keepAliveSource = source
             }
 
             seedFromWindowServer()
-            retargetObserver(request: stateLock.withLock { focusHistory.current })
-
+            let request = stateLock.withLock { focusHistory.current }
+            retargetObserver(request: request)
             while !lifecycleLock.withLock({ shouldStopWatcher }) {
                 CFRunLoopRun()
             }
-
-            cancelRetry(reason: "watcher_shutdown")
-            detachObserver(reason: "watcher_shutdown")
-            if let source = keepAliveSource {
-                CFRunLoopRemoveSource(runLoop, source, .defaultMode)
-                keepAliveSource = nil
-            }
-
-            let restart = lifecycleLock.withLock { () -> Bool in
-                watcherRunLoop = nil
-                watcherThread = nil
-                shouldStopWatcher = false
-                defer { pendingStartAfterStop = false }
-                return pendingStartAfterStop
-            }
-            if restart { startWatcher() }
         }
+    }
+
+    private func finishWatcher(on loop: CFRunLoop) {
+        let reason = "watcher_shutdown"
+        cancelRetry(reason: reason)
+        detachObserver(reason: reason)
+        if let source = keepAliveSource {
+            CFRunLoopRemoveSource(loop, source, .defaultMode)
+            keepAliveSource = nil
+        }
+
+        // Consume the queued start together with the old thread slot.
+        let restart = lifecycleLock.withLock {
+            let requested = pendingStartAfterStop
+            pendingStartAfterStop = false
+            shouldStopWatcher = false
+            watcherRunLoop = nil
+            watcherThread = nil
+            return requested
+        }
+        if restart { startWatcher() }
     }
 
     /// First history of the session: the window server's front-to-back order is
@@ -354,54 +361,37 @@ final class WindowUseTracker {
     /// can be told apart into a late dispatch, a slow teardown of the old
     /// observer and a slow registration of the new one.
     private func retargetObserver(request: WindowFocusHistory.Request?, attempt: Int = 0) {
-        // The same two guards as before, in the same order and with the same
-        // number of lock round trips: the second one is not read at all when
-        // the watcher is already stopping.
-        let watcherStopping = lifecycleLock.withLock { shouldStopWatcher }
-        let requestIsCurrent: Bool = watcherStopping ? false : stateLock.withLock { recording && focusHistory.current == request }
-        guard !watcherStopping, requestIsCurrent else {
-            return
-        }
-        cancelRetry(reason: "retarget")
-        detachObserver(reason: "retarget")
-        guard let request else {
-            return
-        }
-        let trusted = AXIsProcessTrusted()
-        guard trusted else {
-            return
-        }
-        let pid = request.focusPID
+        guard !lifecycleLock.withLock({ shouldStopWatcher }),
+              stateLock.withLock({ recording && focusHistory.current == request }) else { return }
+        cancelRetry()
+        detachObserver()
+        guard let request, AXIsProcessTrusted() else { return }
 
-        var created: AXObserver?
-        let application = AXUIElementCreateApplication(pid)
-        // Without this, an unresponsive application holds the install for its
-        // full default timeout, on this thread, once per switch.
-        AXUIElementSetMessagingTimeout(application, Self.messagingTimeout)
-        var needsRetry = false
-        let createResult = AXObserverCreate(pid, Self.focusCallback, &created)
-        if createResult == .success, let created {
-            let refcon = Unmanaged.passUnretained(self).toOpaque()
-            for notification in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification] {
-                let result = AXObserverAddNotification(created, application, notification as CFString, refcon)
-                if result != .success && result != .notificationUnsupported {
-                    needsRetry = true
-                }
+        // Capture the initial focus after registration, even on partial
+        // failure. A retry must not lose a usable focus reading.
+        let registered = installObserver(for: request.focusPID)
+        let focused = readFocusedWindow(for: request)
+        if !registered || !focused { scheduleRetry(request, attempt: attempt) }
+    }
+
+    private func installObserver(for pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, Self.messagingTimeout)
+        var candidate: AXObserver?
+        guard AXObserverCreate(pid, Self.focusCallback, &candidate) == .success, let candidate else { return false }
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        var complete = true
+        for name in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification] {
+            switch AXObserverAddNotification(candidate, app, name as CFString, context) {
+            case .success, .notificationUnsupported: break
+            default: complete = false
             }
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(created), .defaultMode)
-            observer = created
-            observedPID = pid
-        } else {
-            needsRetry = true
         }
-
-        // Activation itself posts no focus change, so the window the app came
-        // back to has to be asked for once. Any change that races this arrives
-        // through the observer, which is already installed.
-        let foundFocus = readFocusedWindow(for: request)
-        if needsRetry || !foundFocus {
-            scheduleRetry(request, attempt: attempt)
-        }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(candidate), .defaultMode)
+        observer = candidate
+        observedPID = pid
+        return complete
     }
 
     private func cancelRetry(reason: String = "retarget") {
@@ -451,17 +441,9 @@ final class WindowUseTracker {
     private static let focusCallback: AXObserverCallback = { observer, _, notification, refcon in
         guard let refcon else { return }
         let tracker = Unmanaged<WindowUseTracker>.fromOpaque(refcon).takeUnretainedValue()
-        // The same guards as before, in the same order: the history is not
-        // read at all unless the observer that fired is the live one.
-        let active = tracker.observer
-        let observerMatches = active.map { CFEqual($0, observer) } ?? false
-        let current = (active != nil && observerMatches)
-            ? tracker.stateLock.withLock({ tracker.focusHistory.current })
-            : nil
-        let pidMatches = current.map { $0.focusPID == tracker.observedPID } ?? false
-        guard let request = current, pidMatches else {
-            return
-        }
+        guard let live = tracker.observer, CFEqual(live, observer),
+              let request = tracker.stateLock.withLock({ tracker.focusHistory.current }),
+              request.focusPID == tracker.observedPID else { return }
         // Main-window notifications may name a window that does not have focus.
         // Read actual focus and reject replies from an older activation.
         _ = tracker.readFocusedWindow(for: request)

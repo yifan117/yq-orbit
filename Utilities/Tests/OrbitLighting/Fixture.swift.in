@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+
+import CoreGraphics
+import Foundation
+
+// ASSERTIONS
+
+enum DefaultsKey {
+    static let brightnessControlEnabled = "controls"
+    static let brightnessExtendedDimmingPaths = "extended"
+    static let brightnessForcedSoftwarePaths = "forced"
+    static let brightnessDDCWriteOnlyPaths = "writeOnly"
+    static let displayVolumeKeysEnabled = "keys"
+    static let displayAudioSilentPaths = "silent"
+    static let ddcVolumeStep = "step"
+    static let ddcVolumeMinimum = "minimum"
+    static let ddcVolumeMaximum = "maximum"
+}
+
+enum MixerOutputAdjustmentContract {
+    // QUEUE
+    enum DispatchQueue { static var main = Queue() }
+}
+
+final class RefreshFixture {
+    let stateLock = NSLock()
+    var running = true
+    var displayPowerIsSuspended = false
+    var rebuildGeneration = 0
+    var rebuildingTopology: BrightnessSupport.DisplayTopology?
+    var builtInScreenName: String?
+    var displays = [1, 2]
+    var ddcRetry: DispatchWorkItem?
+    let workQueue = MixerOutputAdjustmentContract.Queue()
+    static var names: [UInt32: String] = [1: "Panel", 2: "Dock"]
+    static func localizedScreenNames() -> [UInt32: String] { names }
+    static func currentTopology() -> BrightnessSupport.DisplayTopology {
+        .init(online: [1, 2], active: [1, 2])
+    }
+    func CGDisplayIsBuiltin(_ id: UInt32) -> UInt32 { id == 1 ? 1 : 0 }
+    var scans: [(Int, [Int], [UInt32: String])] = []
+    func rebuild(generation: Int, previousDisplays: [Int], screenNames: [UInt32: String]) {
+        scans.append((generation, previousDisplays, screenNames))
+    }
+    // REFRESH
+}
+
+extension RefreshFixture {
+    static func check(_ suite: TestSuite) {
+        let service = RefreshFixture()
+        let retry = DispatchWorkItem {}
+        service.ddcRetry = retry
+        service.displayPowerIsSuspended = true
+        service.refresh(force: true)
+        suite.expect(!retry.isCancelled && service.rebuildGeneration == 0, "suspended refresh preserves retries")
+        service.displayPowerIsSuspended = false
+        service.refresh()
+        service.refresh()
+        suite.expect(retry.isCancelled && service.workQueue.jobs.count == 1, "duplicate topology shares one scan")
+        names = [2: "Renamed"]
+        service.displays = [2]
+        service.refresh(force: true)
+        names = [:]
+        service.workQueue.runOne()
+        service.workQueue.runOne()
+        suite.expect(service.scans[0] == (1, [1, 2], [1: "Panel", 2: "Dock"])
+                     && service.scans[1] == (2, [2], [1: "Panel", 2: "Renamed"]),
+                     "each forced rebuild retains its rows and the mirrored panel name")
+    }
+}
+
+final class Pair {
+    final class SMCClient {
+        typealias Key = String
+        enum Failure: Error { case rejected }
+        var rejected = Set<String>()
+        var writes: [String] = []
+        func writeBytes(_ bytes: [UInt8], to key: String) throws {
+            writes.append("\(key):\(bytes)")
+            if rejected.contains(key) { throw Failure.rejected }
+        }
+        func writeValue(_ rpm: Double, to key: String) throws {
+            writes.append("\(key):\(rpm)")
+            if rejected.contains(key) { throw Failure.rejected }
+        }
+    }
+    let client = SMCClient()
+    // FAN
+
+    func check(_ suite: TestSuite) {
+        let fan = Fan(index: 0, actual: "a", minimum: "lo", maximum: "hi", target: "rpm", mode: "mode",
+                      minimumRPM: 1000, maximumRPM: 5000)
+        for value in [Double.nan, .infinity, -.infinity] {
+            suite.expect(!writeManualPair(for: fan, target: value) && client.writes.isEmpty,
+                         "nonfinite targets cannot change mode")
+        }
+        for rejected: Set<String> in [[], ["mode"], ["rpm"], ["mode", "rpm"]] {
+            client.writes = []
+            client.rejected = rejected
+            let wrote = writeManualPair(for: fan, target: 2500)
+            suite.expect(client.writes == ["mode:[1]", "rpm:2500.0"] && wrote == !rejected.contains("rpm"),
+                         "mode and target stay adjacent and only target failure rejects the pair")
+        }
+    }
+}
+
+final class Transport {
+    typealias DispatchQueue = MixerOutputAdjustmentContract.DispatchQueue
+    typealias FanControlResponse = UInt8
+    protocol FanControlXPCProtocol {}
+    enum FanControlIPC { static func decode(_ data: Data) -> UInt8? { data.first } }
+    enum FanControlIdentifiers { static let helperID = "fixture", helperCodeRequirement = "trusted" }
+    struct NSXPCInterface { let with: FanControlXPCProtocol.Protocol }
+    final class NSXPCConnection: FanControlXPCProtocol {
+        enum Options { case privileged }
+        let name: String
+        var remoteObjectInterface: NSXPCInterface?
+        var requirement: String?
+        var interruptionHandler: (() -> Void)?
+        var invalidationHandler: (() -> Void)?
+        var failure: ((Int) -> Void)?
+        var ready = false
+        var invalidations = 0
+        var available = true
+        init(machServiceName: String, options: Options) { name = machServiceName }
+        func setCodeSigningRequirement(_ value: String) { requirement = value }
+        func activate() {
+            ready = name == "fixture" && remoteObjectInterface != nil && requirement == "trusted"
+                && interruptionHandler != nil && invalidationHandler != nil
+        }
+        func invalidate() { invalidations += 1; invalidationHandler?() }
+        func remoteObjectProxyWithErrorHandler(_ handler: @escaping (Int) -> Void) -> Any? {
+            failure = handler
+            return available ? self : nil
+        }
+    }
+    var connection: NSXPCConnection?
+    func connectionLost(_ link: NSXPCConnection) {
+        if connection === link { connection = nil }
+    }
+    // REQUESTS
+
+    func check(_ suite: TestSuite) {
+        let queue = DispatchQueue.main
+        func drain() { while !queue.jobs.isEmpty { queue.runOne() } }
+        var results: [UInt8?] = []
+        var reply: ((Data) -> Void)?
+        func request() {
+            send({ _, callback in reply = callback }) { results.append($0) }
+        }
+        request()
+        let first = connection!
+        suite.expect(first.ready, "interface, signing requirement and both handlers precede activation")
+        first.failure?(0)
+        reply?(Data([7]))
+        reply?(Data([8]))
+        suite.expect(results.isEmpty && first.invalidations == 0, "transport callbacks wait for main")
+        drain()
+        suite.expect(results == [7] && first.invalidations == 1 && connection == nil,
+                     "a queued reply precedes deferred failure and completes once")
+        request()
+        let second = connection!
+        first.interruptionHandler?()
+        first.failure?(0)
+        drain()
+        suite.expect(connection === second && second !== first && first.invalidations == 1,
+                     "stale events cannot retire the replacement")
+        second.failure?(0)
+        drain()
+        reply?(Data([9]))
+        drain()
+        suite.expect(results == [7, nil] && connection == nil, "a late reply cannot reverse an error")
+        request()
+        let third = connection!
+        reply?(Data())
+        drain()
+        third.available = false
+        reply = nil
+        request()
+        suite.expect(connection === third && reply == nil, "an unavailable proxy never starts the operation")
+        third.interruptionHandler?()
+        drain()
+        suite.expect(results == [7, nil, nil, nil] && third.invalidations == 1 && connection == nil,
+                     "malformed and unavailable replies fail once and interruption closes the link")
+        first.failure = nil
+        second.failure = nil
+        third.failure = nil
+    }
+}
+
+let suite = TestSuite()
+RefreshFixture.check(suite)
+Pair().check(suite)
+let transport = Transport()
+transport.check(suite)
+OrbitLightingRegressionTests.run(suite)
+DisplayRestorationTests.run(suite)
+SoftwareDimmingRouteTests.run { condition, message in suite.expect(condition, message) }
+suite.finish()

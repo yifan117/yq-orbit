@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Isolate fallback measurement and read routing records with bounded offsets.
 
 import Darwin
 import Foundation
@@ -38,48 +39,44 @@ final class NetworkSampler {
     }
 
     func sample(now: TimeInterval) -> NetworkReading {
-        guard let counters = counterReader() else {
-            return NetworkReading(downBytesPerSec: nil, upBytesPerSec: nil,
-                                  totalDown: totalDown, totalUp: totalUp)
-        }
-        defer { previous = (counters, now) }
-
-        guard let prev = previous, now > prev.time, now - prev.time <= Self.maxGap,
-              prev.counters.interfaces == counters.interfaces else {
+        var result = NetworkReading(downBytesPerSec: nil, upBytesPerSec: nil, totalDown: totalDown, totalUp: totalUp)
+        guard let next = counterReader() else { return result }
+        let baseline = previous
+        previous = (next, now)
+        guard let baseline, baseline.counters.interfaces == next.interfaces,
+              now > baseline.time, now - baseline.time <= Self.maxGap else {
+            processDeltaTracker.reset()
             counterFallback.reset()
-            processDeltaTracker.reset()
-            return NetworkReading(downBytesPerSec: nil, upBytesPerSec: nil,
-                                  totalDown: totalDown, totalUp: totalUp)
+            return result
         }
 
-        let elapsed = now - prev.time
-        let interfaceSpeed = MetricFormat.netSpeed(previous: prev.counters,
-                                                   current: counters,
-                                                   elapsed: elapsed)
-        let fallback = counterFallback.observe(previous: prev.counters, current: counters)
-        var processDown: Double?
-        if fallback.sampleProcesses,
-           let samples = processReader() {
-            let hadBaseline = processDeltaTracker.hasBaseline(now: now)
-            let rates = processDeltaTracker.rates(from: samples, now: now)
-            if fallback.useProcessDownload, hadBaseline {
-                processDown = rates.reduce(0) { $0 + $1.bytesIn }
-            }
-        } else if !fallback.useProcessDownload {
-            processDeltaTracker.reset()
+        let start = baseline.counters
+        let seconds = now - baseline.time
+        let speed = MetricFormat.netSpeed(previous: start, current: next, elapsed: seconds)
+        result.downBytesPerSec = speed.down
+        result.upBytesPerSec = speed.up
+        if let measured = processDownload(from: start, to: next, at: now) {
+            result.downBytesPerSec = measured
+            accumulate(rate: measured, elapsed: seconds, into: &result.totalDown)
+        } else {
+            result.totalDown += next.received - min(start.received, next.received)
         }
+        result.totalUp += next.sent - min(start.sent, next.sent)
+        totalDown = result.totalDown
+        totalUp = result.totalUp
+        return result
+    }
 
-        if let processDown {
-            accumulate(rate: processDown, elapsed: elapsed, into: &totalDown)
-        } else if counters.received >= prev.counters.received {
-            totalDown += counters.received - prev.counters.received
+    private func processDownload(from start: NetworkCounters, to end: NetworkCounters, at now: TimeInterval) -> Double? {
+        let action = counterFallback.observe(previous: start, current: end)
+        guard action.sampleProcesses, let rows = processReader() else {
+            if !action.useProcessDownload { processDeltaTracker.reset() }
+            return nil
         }
-        if counters.sent >= prev.counters.sent {
-            totalUp += counters.sent - prev.counters.sent
-        }
-        return NetworkReading(downBytesPerSec: processDown ?? interfaceSpeed.down,
-                              upBytesPerSec: interfaceSpeed.up,
-                              totalDown: totalDown, totalUp: totalUp)
+        let usable = processDeltaTracker.hasBaseline(now: now) && action.useProcessDownload
+        // Feed even the tentative sample so the next interval has a baseline.
+        let deltas = processDeltaTracker.rates(from: rows, now: now)
+        return usable ? deltas.reduce(0) { $0 + $1.bytesIn } : nil
     }
 
     private func accumulate(rate: Double, elapsed: TimeInterval, into total: inout UInt64) {
@@ -110,27 +107,20 @@ final class NetworkSampler {
         }
 
         var perInterface: [String: (received: UInt64, sent: UInt64)] = [:]
-        buffer.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var offset = 0
-            let headerSize = MemoryLayout<if_msghdr>.size
-            while offset + headerSize <= length {
-                let header = base.advanced(by: offset)
-                    .assumingMemoryBound(to: if_msghdr.self).pointee
-                let messageLength = Int(header.ifm_msglen)
-                guard messageLength > 0, offset + messageLength <= length else { break }
-
-                if Int32(header.ifm_type) == RTM_IFINFO2,
-                   offset + MemoryLayout<if_msghdr2>.size <= length {
-                    let info = base.advanced(by: offset)
-                        .assumingMemoryBound(to: if_msghdr2.self).pointee
-                    var nameBuffer = [CChar](repeating: 0, count: Int(IFNAMSIZ))
-                    if if_indextoname(UInt32(info.ifm_index), &nameBuffer) != nil {
-                        let name = String(cString: nameBuffer)
-                        perInterface[name] = (info.ifm_data.ifi_ibytes, info.ifm_data.ifi_obytes)
-                    }
-                }
-                offset += messageLength
+        buffer.withUnsafeBytes { bytes in
+            var cursor = 0
+            var name = [CChar](repeating: 0, count: Int(IFNAMSIZ))
+            while length - cursor >= MemoryLayout<if_msghdr>.size {
+                let header = bytes.loadUnaligned(fromByteOffset: cursor, as: if_msghdr.self)
+                let size = Int(header.ifm_msglen)
+                guard size > 0, size <= length - cursor else { break }
+                defer { cursor += size }
+                guard Int32(header.ifm_type) == RTM_IFINFO2,
+                      length - cursor >= MemoryLayout<if_msghdr2>.size else { continue }
+                let message = bytes.loadUnaligned(fromByteOffset: cursor, as: if_msghdr2.self)
+                guard if_indextoname(UInt32(message.ifm_index), &name) != nil else { continue }
+                let counters = message.ifm_data
+                perInterface[String(cString: name)] = (counters.ifi_ibytes, counters.ifi_obytes)
             }
         }
         var result = NetworkCounters()

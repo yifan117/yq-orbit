@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Consolidated feature language selection.
 
 import Foundation
 
@@ -10,118 +11,23 @@ enum FeatureStrings {
     }
 
     static func settingsCategories(_ language: AppLanguage) -> SettingsCategoryStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        SettingsCategoryStrings.translation(for: language)
     }
 
     static func clipboard(_ language: AppLanguage) -> ClipboardFeatureStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        ClipboardFeatureStrings.translation(for: language)
     }
 
     static func windowLayout(_ language: AppLanguage) -> WindowLayoutFeatureStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        WindowLayoutFeatureStrings.translation(for: language)
     }
 
     static func monitorAlerts(_ language: AppLanguage) -> MonitorAlertFeatureStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        MonitorAlertFeatureStrings.translation(for: language)
     }
 
     static func mixer(_ language: AppLanguage) -> MixerFeatureStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        MixerFeatureStrings.translation(for: language)
     }
 
     static func whatsAppDownloads(_ language: AppLanguage) -> WhatsAppDownloadStrings {
@@ -129,7 +35,7 @@ enum FeatureStrings {
     }
 }
 
-struct MixerFeatureStrings {
+struct MixerFeatureStrings: OrbitLanguageCatalog {
     let hideInactiveApps: String
     let pin: String
     let unpin: String
@@ -382,7 +288,7 @@ extension MonitorAlertFeatureStrings {
     )
 }
 
-struct SettingsCategoryStrings {
+struct SettingsCategoryStrings: OrbitLanguageCatalog {
     let essentials: String
     let windowsControls: String
     let files: String
@@ -535,7 +441,7 @@ struct SettingsCategoryStrings {
     )
 }
 
-struct ClipboardFeatureStrings {
+struct ClipboardFeatureStrings: OrbitLanguageCatalog {
     let title: String
     let enable: String
     let caption: String
@@ -1793,7 +1699,7 @@ struct ClipboardFeatureStrings {
     )
 }
 
-struct WindowLayoutFeatureStrings {
+struct WindowLayoutFeatureStrings: OrbitLanguageCatalog {
     let title: String
     let caption: String
     let showInPanel: String
@@ -3375,7 +3281,7 @@ struct WindowLayoutFeatureStrings {
     )
 }
 
-struct MonitorAlertFeatureStrings {
+struct MonitorAlertFeatureStrings: OrbitLanguageCatalog {
     let section: String
     let caption: String
     let notificationsDenied: String

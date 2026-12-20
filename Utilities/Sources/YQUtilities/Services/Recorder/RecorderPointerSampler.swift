@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Share stream geometry and isolate generation-checked cursor updates.
 
 import AppKit
 import QuartzCore
@@ -109,27 +110,9 @@ final class RecorderPointerSampler {
         let interval = 1.0 / Self.sampleRate
         while lock.withLock({ running && self.generation == generation }) {
             let now = CACurrentMediaTime()
-            if let time = pauseClock.eventTime(now),
-               let point = normalizedPointerLocation() {
-                // Two nanoseconds to ask whether the pointer changed, twenty
-                // two microseconds to read the new one. So the question rides
-                // every sample and the answer is fetched only on a change.
-                lock.withLock {
-                    guard running, self.generation == generation else { return }
-                    let seed = cursors.currentSeed()
-                    if seed != lastSeed {
-                        lastSeed = seed
-                        let identity = cursors.captureCurrentShape()
-                        if identity != 0 { currentIdentity = identity }
-                    }
-                    let sample = RecorderMotion.Sample(
-                        time: time,
-                        point: point,
-                        isPointerVisible: cursors.isPointerVisible()
-                    )
-                    samples.append(sample)
-                    identities.append(currentIdentity)
-                }
+            if let time = pauseClock.eventTime(now), let location = CGEvent(source: nil)?.location,
+               let point = region.pointerPosition(location, displayOrigin: displayBounds.origin) {
+                append(time: time, point: point, generation: generation)
             }
             let elapsed = CACurrentMediaTime() - now
             if elapsed < interval {
@@ -138,22 +121,19 @@ final class RecorderPointerSampler {
         }
     }
 
-    /// The pointer inside the recorded area, 0...1 with a top-left origin.
-    /// `CGEvent(source: nil)?.location` is already in the window server's
-    /// top-left global space, which is the same space the recorded rectangle
-    /// is expressed in, so there is no flipping to get wrong.
-    private func normalizedPointerLocation() -> CGPoint? {
-        guard let location = CGEvent(source: nil)?.location,
-              location.x.isFinite, location.y.isFinite
-        else { return nil }
-        let scale = region.scale > 0 ? region.scale : 1
-        let originX = displayBounds.origin.x + region.pixelRect.origin.x / scale
-        let originY = displayBounds.origin.y + region.pixelRect.origin.y / scale
-        let width = region.pixelRect.width / scale
-        let height = region.pixelRect.height / scale
-        guard width > 0, height > 0 else { return nil }
-        return CGPoint(x: (location.x - originX) / width,
-                       y: (location.y - originY) / height)
+    private func append(time: Double, point: CGPoint, generation: Int) {
+        lock.withLock {
+            guard running, generation == self.generation else { return }
+            let seed = cursors.currentSeed()
+            if lastSeed != seed {
+                lastSeed = seed
+                let shape = cursors.captureCurrentShape()
+                if shape != 0 { currentIdentity = shape }
+            }
+            // Keep the last known shape if the system did not supply a new one.
+            samples.append(.init(time: time, point: point, isPointerVisible: cursors.isPointerVisible()))
+            identities.append(currentIdentity)
+        }
     }
 
     private func record(_ event: NSEvent, generation: Int) {

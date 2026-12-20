@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Route button sequences at press time and search menus with bounded sibling cursors.
 
 import AppKit
 import ApplicationServices
@@ -84,9 +85,8 @@ final class MouseNavigationService: ObservableObject {
             stop()
         }
         webURLHandlers = Self.registeredWebURLHandlers()
-        let mask = CGEventMask(1 << CGEventType.otherMouseDown.rawValue)
-            | CGEventMask(1 << CGEventType.otherMouseUp.rawValue)
-            | CGEventMask(1 << CGEventType.otherMouseDragged.rawValue)
+        let events: [CGEventType] = [.otherMouseDown, .otherMouseUp, .otherMouseDragged]
+        let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         let tap = EventTap(
             location: .cghidEventTap,
             mask: mask,
@@ -179,15 +179,11 @@ final class MouseNavigationService: ObservableObject {
         ]
         webHandlerObservers = names.map { name in
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
-                if notification.name == NSWorkspace.didActivateApplicationNotification {
-                    self?.watchFrontApp()
-                }
-                let activatedPID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey]
-                    as? NSRunningApplication)?.processIdentifier
+                let activation = notification.name == NSWorkspace.didActivateApplicationNotification
+                if activation { self?.watchFrontApp() }
+                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 guard MouseNavigationSupport.shouldRefreshWebHandlers(
-                    isApplicationActivation: notification.name
-                        == NSWorkspace.didActivateApplicationNotification,
-                    activatedPID: activatedPID,
+                    isApplicationActivation: activation, activatedPID: app?.processIdentifier,
                     ownPID: ProcessInfo.processInfo.processIdentifier
                 ) else { return }
                 self?.scheduleWebHandlerRefresh()
@@ -200,34 +196,55 @@ final class MouseNavigationService: ObservableObject {
         let generation = webHandlerRefreshGeneration
         webHandlerRefreshWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.eventTap?.isInstalled == true,
-                  self.webHandlerRefreshGeneration == generation else { return }
+            guard let self, self.canRefreshWebHandlers(generation) else { return }
             self.webHandlerRefreshWork = nil
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                let handlers = MouseNavigationService.registeredWebURLHandlers()
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.eventTap?.isInstalled == true,
-                          self.webHandlerRefreshGeneration == generation else { return }
-                    self.webURLHandlers = handlers
-                }
-            }
+            self.lookupWebHandlers(generation)
         }
         webHandlerRefreshWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
+    private func canRefreshWebHandlers(_ generation: Int) -> Bool {
+        eventTap?.isInstalled == true && webHandlerRefreshGeneration == generation
+    }
+
+    private func lookupWebHandlers(_ generation: Int) {
+        // A newer notification can arrive while Launch Services is busy.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let handlers = MouseNavigationService.registeredWebURLHandlers()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.canRefreshWebHandlers(generation) else { return }
+                self.webURLHandlers = handlers
+            }
+        }
+    }
+
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         let buttonNumber = event.getIntegerValueField(.mouseEventButtonNumber)
-        guard type == .otherMouseDown || type == .otherMouseUp || type == .otherMouseDragged,
-              let direction = MouseNavigationSupport.direction(forButtonNumber: buttonNumber) else {
-            return Unmanaged.passUnretained(event)
+        let passthrough = Unmanaged.passUnretained(event)
+        guard let direction = MouseNavigationSupport.direction(forButtonNumber: buttonNumber) else {
+            return passthrough
         }
-
-        if type != .otherMouseDown {
-            return gestures.consumes(buttonNumber, released: type == .otherMouseUp)
-                ? nil : Unmanaged.passUnretained(event)
+        switch type {
+        case .otherMouseDragged, .otherMouseUp:
+            return gestures.consumes(buttonNumber, released: type == .otherMouseUp) ? nil : passthrough
+        case .otherMouseDown:
+            guard let (press, tap) = capture(event, button: buttonNumber) else {
+                gestures.begin(buttonNumber, route: .native)
+                return passthrough
+            }
+            gestures.begin(buttonNumber, route: press.route)
+            panelMonitor.verify(press.appPID) { [weak self, weak tap] focus in
+                guard let self, let tap, self.eventTap === tap, tap.isActive else { return }
+                self.perform(direction, press: press, focus: focus)
+            }
+            return nil
+        default:
+            return passthrough
         }
+    }
 
+    private func capture(_ event: CGEvent, button buttonNumber: Int64) -> (SwallowedPress, EventTap)? {
         // Claims, exceptions and the receiver belong to Down. A later change
         // cannot release half of a swallowed gesture into a different app.
         guard !RadialMenuSupport.claimsMouseButton(buttonNumber),
@@ -236,16 +253,14 @@ final class MouseNavigationService: ObservableObject {
               let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               !MouseNavigationSupport.passThroughBundleIDs.contains(app.bundleIdentifier ?? "") else {
-            gestures.begin(buttonNumber, route: .native)
-            return Unmanaged.passUnretained(event)
+            return nil
         }
         let native = MouseNavigationSupport.shouldPassThrough(bundleIdentifier: app.bundleIdentifier,
                                                               webURLHandlers: webURLHandlers)
         let panel = panelMonitor.panel
         if native && panel == nil {
             panelMonitor.retryIfNeeded(app.processIdentifier)
-            gestures.begin(buttonNumber, route: .native)
-            return Unmanaged.passUnretained(event)
+            return nil
         }
         let receiver = FocusFollowsMouseService.receivingWindow(at: event.location)
         let excluded = MouseAppExceptions.shared.excludesActionTarget(.navigation, at: event.location)
@@ -255,18 +270,9 @@ final class MouseNavigationService: ObservableObject {
             owner: receiver.flatMap(WindowServerSupport.ownerProcessID(ofWindowID:)))
         guard route != .native, let down = event.copy(), let tap = eventTap, tap.isActive else {
             if !excluded { panelMonitor.retryIfNeeded(app.processIdentifier) }
-            gestures.begin(buttonNumber, route: .native)
-            return Unmanaged.passUnretained(event)
+            return nil
         }
-        gestures.begin(buttonNumber, route: route)
-        let press = SwallowedPress(down: down, appPID: app.processIdentifier, windowID: receiver, route: route)
-        // Never turn a browser click into a replay. Only a panel identified
-        // at Down can receive a shortcut, after a fresh read off the tap.
-        panelMonitor.verify(press.appPID) { [weak self, weak tap] focus in
-            guard let self, let tap, self.eventTap === tap, tap.isActive else { return }
-            self.perform(direction, press: press, focus: focus)
-        }
-        return nil
+        return (SwallowedPress(down: down, appPID: app.processIdentifier, windowID: receiver, route: route), tap)
     }
 
     private static func registeredWebURLHandlers() -> Set<String> {
@@ -333,50 +339,52 @@ final class MouseNavigationService: ObservableObject {
         guard press.isCurrent, let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier == press.appPID,
               !MouseAppExceptions.shared.excludesActionTarget(.navigation, at: press.down.location) else { return }
-        if case .panel = press.route {
+        switch press.route {
+        case .native:
+            return
+        case .panel:
             guard let pointer = CGEvent(source: nil)?.location,
                   let receiver = FocusFollowsMouseService.receivingWindow(at: pointer),
                   receiver == press.windowID,
                   press.route.stillTargets(focus?.panel, frontPID: app.processIdentifier, receiver: receiver,
                                            owner: WindowServerSupport.ownerProcessID(ofWindowID: receiver)),
-                  !MouseAppExceptions.shared.excludesActionTarget(.navigation, at: pointer)
-            else { return }
+                  !MouseAppExceptions.shared.excludesActionTarget(.navigation, at: pointer) else { return }
             postCommand(MouseNavigationKeys.shortcut(for: direction), for: press)
-            return
-        }
-        // A dialog that appeared after a menu press must not inherit it.
-        guard focus?.panel == nil else { return }
-        switch pressMenuItem(shortcuts: MouseNavigationKeys.candidates(for: direction), in: app, press: press) {
-        case .pressed:
-            return
-        case .pressFailed(let shortcut):
-            guard let focus, let windowID = press.windowID, focus.windowID == windowID else { return }
-            panelMonitor.verify(press.appPID) { [weak self, weak eventTap] current in
-                guard let self, let eventTap, eventTap === self.eventTap, eventTap.isActive,
-                      press.isCurrent, let current, current.panel == nil, current.windowID == windowID,
-                      CFEqual(focus.element, current.element),
-                      let pointer = CGEvent(source: nil)?.location,
-                      FocusFollowsMouseService.receivingWindow(at: pointer) == windowID,
-                      WindowServerSupport.ownerProcessID(ofWindowID: windowID) == press.appPID,
-                      !MouseAppExceptions.shared.excludesActionTarget(.navigation, at: pointer) else { return }
-                self.postCommand(shortcut, for: press)
+        case .menu:
+            // A dialog that appeared after a menu press must not inherit it.
+            guard focus?.panel == nil else { return }
+            let shortcuts = MouseNavigationKeys.candidates(for: direction)
+            switch pressMenuItem(shortcuts: shortcuts, in: app, press: press) {
+            case .pressed: break
+            case .pressFailed(let shortcut):
+                guard let focus, let id = press.windowID, focus.windowID == id else { return }
+                retry(shortcut, press: press, windowID: id, focused: focus.element)
+            case .missed(let miss):
+                // Use the same pointer sample to authorise and return the click.
+                guard let pointer = CGEvent(source: nil)?.location else { return }
+                let stillInFront = press.isCurrent
+                let owner = press.windowID.flatMap(WindowServerSupport.ownerProcessID(ofWindowID:))
+                if MouseNavigationSupport.returnsClick(
+                    miss: miss, appStillInFront: stillInFront, pressedOverApp: owner == press.appPID,
+                    pointerOverApp: Self.receivingProcess(at: pointer) == press.appPID
+                ) {
+                    handBack(press, at: pointer)
+                }
             }
-        case .missed(let miss):
-            // No verified Back or Forward in this app. Posting the shortcut
-            // blindly is not an option: the same keys deeper in other menus are
-            // editing commands (shift code left, rearrange layers) and a stray
-            // side click must never touch the document.
-            // One reading of the pointer serves both the check and the click, so
-            // the click lands where the check looked.
+        }
+    }
+
+    private func retry(_ shortcut: MouseNavigationKeys.Shortcut, press: SwallowedPress,
+                       windowID: CGWindowID, focused: AXUIElement) {
+        panelMonitor.verify(press.appPID) { [weak self, weak eventTap] current in
+            guard let self, let eventTap, self.eventTap === eventTap, eventTap.isActive,
+                  press.isCurrent, let current, current.panel == nil,
+                  current.windowID == windowID, CFEqual(focused, current.element) else { return }
             guard let pointer = CGEvent(source: nil)?.location,
-                  MouseNavigationSupport.returnsClick(
-                      miss: miss,
-                      appStillInFront: press.isCurrent,
-                      pressedOverApp: press.windowID.flatMap(WindowServerSupport.ownerProcessID(ofWindowID:))
-                          == app.processIdentifier,
-                      pointerOverApp: Self.receivingProcess(at: pointer) == app.processIdentifier)
-            else { return }
-            handBack(press, at: pointer)
+                  FocusFollowsMouseService.receivingWindow(at: pointer) == windowID,
+                  WindowServerSupport.ownerProcessID(ofWindowID: windowID) == press.appPID,
+                  !MouseAppExceptions.shared.excludesActionTarget(.navigation, at: pointer) else { return }
+            self.postCommand(shortcut, for: press)
         }
     }
 
@@ -387,65 +395,64 @@ final class MouseNavigationService: ObservableObject {
     /// refuses AXPress.
     private func pressMenuItem(shortcuts: [MouseNavigationKeys.Shortcut],
                                in app: NSRunningApplication, press: SwallowedPress) -> MenuPressOutcome {
-        let application = AXUIElementCreateApplication(app.processIdentifier)
-        // A busy target must not hold YQUtilities's main thread for AX's
-        // multi-second default timeout. Child menu elements get the same
-        // bound as they are traversed below.
-        AXUIElementSetMessagingTimeout(application, 0.35)
-        var search = MenuSearch(shortcuts: shortcuts)
-        if let menuBar: AXUIElement = attribute(kAXMenuBarAttribute, from: application, search: &search) {
-            findMenuItems(in: menuBar, depth: 0, search: &search)
+        let search = searchMenu(of: app, for: shortcuts)
+        guard let target = MouseNavigationSupport.itemToPress(
+            enabled: search.enabledMatches, disabled: search.disabledMatches, searchedInFull: search.answeredInFull
+        ) else {
+            let sawDisabled = search.disabledMatches.contains { !$0.isEmpty }
+            return .missed(MouseNavigationSupport.miss(sawDisabledItem: sawDisabled,
+                                                       answeredInFull: search.answeredInFull))
         }
-        guard let target = MouseNavigationSupport.itemToPress(enabled: search.enabledMatches,
-                                                              disabled: search.disabledMatches,
-                                                              searchedInFull: search.answeredInFull) else {
-            return .missed(MouseNavigationSupport.miss(
-                sawDisabledItem: search.disabledMatches.contains { !$0.isEmpty },
-                answeredInFull: search.answeredInFull))
-        }
+        // A menu read can outlive the press, even with bounded AX timeouts.
         guard press.isCurrent else { return .missed(.unanswered) }
-        guard AXUIElementPerformAction(target.item, kAXPressAction as CFString) == .success else {
-            // Only an item that read enabled falls back to its shortcut. One
-            // that read disabled may really be off.
-            return target.readEnabled ? .pressFailed(shortcuts[target.shortcut]) : .missed(.disabled)
+        if AXUIElementPerformAction(target.item, kAXPressAction as CFString) == .success { return .pressed }
+        guard target.readEnabled else { return .missed(.disabled) }
+        return .pressFailed(shortcuts[target.shortcut])
+    }
+
+    private func searchMenu(of app: NSRunningApplication, for shortcuts: [MouseNavigationKeys.Shortcut]) -> MenuSearch {
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.35)
+        var search = MenuSearch(shortcuts: shortcuts)
+        if let bar: AXUIElement = attribute(kAXMenuBarAttribute, from: root, search: &search) {
+            findMenuItems(in: bar, depth: 0, search: &search)
         }
-        return .pressed
+        return search
     }
 
     private func findMenuItems(in element: AXUIElement, depth: Int, search: inout MenuSearch) {
-        // Depth 3 is a direct item of a top level menu (bar, bar item, menu,
-        // item). Back and Forward always live there (Go, History); the same
-        // key equivalents inside submenus belong to editing commands and are
-        // deliberately out of reach. This also keeps the traversal short.
-        guard depth <= 3, !search.isSettled else { return }
-        guard search.visited < 600 else {
-            search.answeredInFull = false
-            return
-        }
-        search.visited += 1
-        AXUIElementSetMessagingTimeout(element, 0.35)
-
-        let command: String? = attribute(kAXMenuItemCmdCharAttribute, from: element, search: &search)
-        let modifiers: NSNumber? = attribute(kAXMenuItemCmdModifiersAttribute, from: element, search: &search)
-        let enabled: NSNumber? = attribute(kAXEnabledAttribute, from: element, search: &search)
-        for (index, shortcut) in search.shortcuts.enumerated()
-        where MouseNavigationSupport.matchesCommand(menuCharacter: command,
-                                                    menuModifiers: modifiers?.uint32Value,
-                                                    character: shortcut.character,
-                                                    modifiers: shortcut.menuModifiers) {
-            if enabled?.boolValue != false {
-                if search.enabledMatches[index] == nil { search.enabledMatches[index] = element }
-            } else {
-                search.disabledMatches[index].append(element)
+        // A stack of sibling slices gives pre-order traversal with at most
+        // four frames. Do not inspect submenus or fetch leaf children.
+        guard depth <= 3 else { return }
+        var stack: [ArraySlice<AXUIElement>] = [[element]]
+        while !search.isSettled, var siblings = stack.popLast() {
+            guard let item = siblings.popFirst() else { continue }
+            guard search.visited < 600 else {
+                search.answeredInFull = false
+                return
             }
-        }
-
-        // Items at the depth cap cannot host a match below them; skipping
-        // the children copy saves one AX round trip per menu item.
-        guard depth < 3 else { return }
-        let children: [AXUIElement] = attribute(kAXChildrenAttribute, from: element, search: &search) ?? []
-        for child in children {
-            findMenuItems(in: child, depth: depth + 1, search: &search)
+            stack.append(siblings)
+            search.visited += 1
+            AXUIElementSetMessagingTimeout(item, 0.35)
+            let command: String? = attribute(kAXMenuItemCmdCharAttribute, from: item, search: &search)
+            let modifiers: NSNumber? = attribute(kAXMenuItemCmdModifiersAttribute, from: item, search: &search)
+            let enabled: NSNumber? = attribute(kAXEnabledAttribute, from: item, search: &search)
+            for index in search.shortcuts.indices {
+                let shortcut = search.shortcuts[index]
+                guard MouseNavigationSupport.matchesCommand(
+                    menuCharacter: command, menuModifiers: modifiers?.uint32Value,
+                    character: shortcut.character, modifiers: shortcut.menuModifiers
+                ) else { continue }
+                if enabled?.boolValue == false {
+                    search.disabledMatches[index].append(item)
+                } else if search.enabledMatches[index] == nil {
+                    search.enabledMatches[index] = item
+                }
+            }
+            if depth + stack.count <= 3,
+               let children: [AXUIElement] = attribute(kAXChildrenAttribute, from: item, search: &search) {
+                stack.append(children[...])
+            }
         }
     }
 
@@ -490,25 +497,21 @@ final class MouseNavigationService: ObservableObject {
     }
 
     private func postCommand(_ shortcut: MouseNavigationKeys.Shortcut, for press: SwallowedPress) {
-        // The key that carries the command is the one this keyboard would use,
-        // which is not the bracket key on keyboards that cannot type brackets
-        // without Option.
         guard let stroke = MouseNavigationKeys.commandStroke(for: shortcut) else { return }
         let source = CGEventSource(stateID: .hidSystemState)
-        guard let down = CGEvent(keyboardEventSource: source,
-                                 virtualKey: stroke.keyCode,
-                                 keyDown: true),
-              let up = CGEvent(keyboardEventSource: source,
-                               virtualKey: stroke.keyCode,
-                               keyDown: false) else { return }
-        // No keyboardSetUnicodeString: a forced character string on a
-        // shortcut event breaks menu key equivalent dispatch in the target
-        // app, so the command would arrive and still do nothing. The virtual
-        // key plus the modifier flags are all a shortcut needs.
         let flags: CGEventFlags = stroke.needsShift ? [.maskCommand, .maskShift] : .maskCommand
-        down.flags = flags
-        up.flags = flags
-        guard press.isCurrent else { return }
+
+        // Menu equivalents need virtual keys. A Unicode override bypasses
+        // dispatch in the receiving app.
+        func keyEvent(down: Bool) -> CGEvent? {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: stroke.keyCode, keyDown: down)
+            event?.flags = flags
+            return event
+        }
+
+        // Construct both halves before the last target check. Once Down
+        // leaves, Up must reach that same process even if focus changes.
+        guard let down = keyEvent(down: true), let up = keyEvent(down: false), press.isCurrent else { return }
         down.postToPid(press.appPID)
         up.postToPid(press.appPID)
     }

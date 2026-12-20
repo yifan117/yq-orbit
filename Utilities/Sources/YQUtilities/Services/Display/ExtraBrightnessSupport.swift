@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Overlay geometry decisions.
 
 import AppKit
 import CoreGraphics
@@ -14,9 +16,11 @@ import Foundation
 /// panel reserves for HDR. Blacks stay black and contrast is preserved, since
 /// multiplication only scales.
 enum ExtraBrightnessSupport {
+    private static let captureLayer = 1498
+
     static func isNativeCaptureWindow(_ owner: @autoclosure () -> String?, _ layer: Int) -> Bool {
         // The native picker and recording indicator share a WindowServer layer.
-        guard layer == 1498 else { return false }
+        guard layer == captureLayer else { return false }
         let owner = owner()
         return owner == "screencapture" || owner == "screencaptureui"
     }
@@ -24,12 +28,18 @@ enum ExtraBrightnessSupport {
     static func nativeCaptureWindowNumbers() -> Set<Int> {
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                        kCGNullWindowID) as? [[String: Any]] else { return [] }
-        return Set(windows.compactMap { window in
-            guard let layer = window[kCGWindowLayer as String] as? Int,
-                  let pid = window[kCGWindowOwnerPID as String] as? pid_t, pid > 0,
-                  isNativeCaptureWindow(processName(pid), layer) else { return nil }
-            return window[kCGWindowNumber as String] as? Int
-        })
+        var matches = Set<Int>()
+        var owners = [pid_t: Bool]()
+        for window in windows {
+            guard let id = window[kCGWindowNumber as String] as? Int,
+                  let layer = window[kCGWindowLayer as String] as? Int, layer == captureLayer,
+                  let pid = window[kCGWindowOwnerPID as String] as? pid_t, pid > 0 else { continue }
+            // One picker can create windows on multiple displays.
+            let native = owners[pid] ?? isNativeCaptureWindow(processName(pid), layer)
+            owners[pid] = native
+            if native { matches.insert(id) }
+        }
+        return matches
     }
 
     @MainActor
@@ -145,13 +155,33 @@ enum ExtraBrightnessSupport {
     /// engage anything and would only clip the brightest tones.
     static func renderFactor(level: Double, currentEDR: Double, potentialEDR: Double,
                              reference: (referenceEDR: Double, bonus: Double)) -> Double {
-        guard potentialEDR > headroomThreshold else { return 1.0 }
-        guard currentEDR > headroomThreshold else {
-            return min(engagementFactor,
-                       boostFactor(level: level, maxEDR: reference.referenceEDR, reference: reference))
+        guard potentialEDR > headroomThreshold else { return 1 }
+        let active = currentEDR > headroomThreshold
+        let grant = active ? currentEDR : reference.referenceEDR
+        let desired = boostFactor(level: level, maxEDR: grant, reference: reference)
+        return active ? min(desired, grant) : min(engagementFactor, desired)
+    }
+
+    /// Display-local history survives a Space change. A slider update counts
+    /// as a reading but bypasses both the dropout hold and the ramp.
+    struct BoostHistory {
+        private(set) var factor = 1.0
+        private var missing = 0
+
+        mutating func update(level: Double, current: Double, potential: Double,
+                             reference: (referenceEDR: Double, bonus: Double), immediate: Bool) {
+            let engaged = current > headroomThreshold
+            missing = engaged ? 0 : missing + 1
+            let requested = renderFactor(level: level, currentEDR: current,
+                                         potentialEDR: potential, reference: reference)
+            if immediate {
+                factor = requested
+                return
+            }
+            let target = gracedTarget(instantaneous: requested, previous: factor,
+                                      engaged: engaged, disengagedTicks: missing)
+            factor = rampedFactor(previous: factor, target: target)
         }
-        return min(boostFactor(level: level, maxEDR: currentEDR, reference: reference),
-                   max(currentEDR, 1.0))
     }
 
     // MARK: - Smoothing between poll ticks
@@ -208,6 +238,19 @@ enum ExtraBrightnessSupport {
     }
 
     // MARK: - Overlay geometry
+
+    enum GeometryChange: Equatable {
+        case unchanged
+        case replace
+        case resize([CGRect])
+    }
+
+    static func geometryChange(sameDisplay: Bool, existing: [CGRect], screen: CGRect) -> GeometryChange {
+        guard sameDisplay, !existing.isEmpty else { return .replace }
+        let required = overlayFrames(for: screen)
+        return required == existing ? .unchanged : .resize(required)
+    }
+
 
     /// The multiply overlay is two windows, the lower and upper half of the
     /// screen, never one over the whole display. AppKit tells the window

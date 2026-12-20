@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: traverse banner stacks iteratively and reconcile targets per snapshot.
+// Modified by YQ Software Solutions on 2026-12-20. Group native windows and traverse alert content.
 
 import Foundation
 
@@ -114,71 +116,78 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
     func read() -> Snapshot? {
         guard let focused = centerIsFocused(), !focused else { return nil }
         guard let windows = fetch({ try access.windows() }), windows.count <= 32 else { return nil }
-        var roots: [(root: Access.Element, window: Access.Element, transient: Bool)] = []
-        for window in windows {
-            var found: [(root: Access.Element, transient: Bool)] = []
-            findBanners(window, depth: 0, into: &found)
-            roots += found.map { ($0.root, window, $0.transient) }
-        }
+        let candidates = windows.flatMap(banners)
         guard usable else { return nil }
-        var items: [NotchSystemNotification] = []
-        var nextTargets = targets
-        var currentIDs = Set<UUID>()
-        var identityCounts: [String: Int] = [:]
-        var untaken: [Access.Element] = []
-        for candidate in roots {
-            let root = candidate.root
-            guard let content = content(root) else {
-                if !candidate.transient, !untaken.contains(where: { access.same($0, candidate.window) }) {
-                    untaken.append(candidate.window)
+
+        // Keep the last good snapshot intact until every candidate has
+        // been read. New targets follow retained ones in encounter order.
+        var live: [Target] = []
+        var ids = Set<UUID>()
+        var unique = Set<String>()
+        var duplicates = Set<String>()
+        var protected: [Access.Element] = []
+        for candidate in candidates {
+            guard let message = content(candidate.root) else {
+                if !candidate.transient && !protected.contains(where: { access.same($0, candidate.window) }) {
+                    protected.append(candidate.window)
                 }
                 continue
             }
-            let identity = NotchNotificationSupport.nativeIdentity(string(root, "AXIdentifier"))
-            if let identity { identityCounts[identity, default: 0] += 1 }
-            let old = nextTargets.first {
-                $0.nativeIdentity == identity && $0.item.content == content
-                    && (identity != nil || access.same($0.root, root))
+            let key = NotchNotificationSupport.nativeIdentity(string(candidate.root, "AXIdentifier"))
+            if let key, !unique.insert(key).inserted { duplicates.insert(key) }
+            func matches(_ target: Target) -> Bool {
+                target.nativeIdentity == key && target.item.content == message
+                    && (key != nil || access.same(target.root, candidate.root))
             }
-            let id = old?.item.id ?? UUID()
-            guard currentIDs.insert(id).inserted else { continue }
-            let rootActions = actions(root)
-            let item = NotchSystemNotification(id: id, content: content, received: old?.item.received ?? receivedDate(),
-                canOpen: rootActions.contains("AXPress"))
-            nextTargets.removeAll { $0.item.id == id }
-            nextTargets.append(Target(root: root, window: candidate.window, transient: candidate.transient,
-                                      nativeIdentity: identity, item: item))
-            items.append(item)
+            if live.contains(where: matches) { continue }
+            let previous = targets.first(where: matches)?.item
+            let id = previous?.id ?? UUID()
+            ids.insert(id)
+            let actionable = actions(candidate.root).contains("AXPress")
+            let item = NotchSystemNotification(id: id, content: message, received: previous?.received ?? receivedDate(),
+                                               canOpen: actionable)
+            live.append(Target(root: candidate.root, window: candidate.window, transient: candidate.transient,
+                               nativeIdentity: key, item: item))
         }
         guard usable else { return nil }
-        ambiguousIdentities = Set(identityCounts.filter { $0.value > 1 }.map(\.key))
-        items = items.map { item in
-            guard let target = nextTargets.first(where: { $0.item.id == item.id }),
-                  let identity = target.nativeIdentity, ambiguousIdentities.contains(identity) else { return item }
-            var ambiguous = item; ambiguous.canOpen = false
-            return ambiguous
-        }
-        targets = Array(nextTargets.suffix(100))
-        liveIDs = currentIDs
-        untakenWindows = untaken
-        return Snapshot(items: items)
+        let retained = targets.filter { !ids.contains($0.item.id) }
+        targets = Array((retained + live).suffix(100))
+        liveIDs = ids
+        ambiguousIdentities = duplicates
+        untakenWindows = protected
+        return Snapshot(items: live.map { target in
+            var item = target.item
+            if let key = target.nativeIdentity, duplicates.contains(key) { item.canOpen = false }
+            return item
+        })
     }
 
     func open(_ id: UUID) -> ActionResult {
         beginRead()
-        guard var target = validatedTarget(id) else { return .unavailable }
-        if hiddenWindows.contains(where: { access.same($0.window, target.window) }) {
-            // Notification Center can accept an off-screen press without opening
-            // the conversation. Restoring the window may rebuild or expire the card.
-            guard actions(target.root).contains("AXPress"), usable, show(target.window),
-                  read() != nil else { return .unavailable }
-            beginRead()
-            guard let restored = validatedTarget(id), access.same(restored.window, target.window),
-                  placement(of: restored.window) == .onScreen else { return .unavailable }
-            target = restored
+        guard let original = validatedTarget(id) else { return .unavailable }
+        let destination: Target
+        if hiddenWindows.contains(where: { access.same($0.window, original.window) }) {
+            guard let visible = restoreForPress(original, id: id) else { return .unavailable }
+            destination = visible
+        } else {
+            destination = original
         }
-        guard actions(target.root).contains("AXPress"), usable else { return .unavailable }
-        return access.press(target.root) ? .handedOff : .uncertain
+        guard canPress(destination) else { return .unavailable }
+        return access.press(destination.root) ? .handedOff : .uncertain
+    }
+
+    private func canPress(_ target: Target) -> Bool {
+        actions(target.root).contains("AXPress") && usable
+    }
+
+    // An off-screen press can silently fail. Moving the window can also replace
+    // the card, so refresh the snapshot and resolve the same request again.
+    private func restoreForPress(_ original: Target, id: UUID) -> Target? {
+        guard canPress(original), show(original.window), read() != nil else { return nil }
+        beginRead()
+        guard let restored = validatedTarget(id), access.same(restored.window, original.window),
+              placement(of: restored.window) == .onScreen else { return nil }
+        return restored
     }
 
     func closeNative(_ id: UUID) -> Bool {
@@ -209,27 +218,26 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
         guard allowsNativeClose() else { showNative(); return [] }
         // The open center keeps its banners in the same window as its list.
         guard centerIsFocused() == false else { return [] }
-        var groups: [(window: Access.Element, targets: [Target])] = []
-        for target in targets where liveIDs.contains(target.item.id) {
-            if let index = groups.firstIndex(where: { access.same($0.window, target.window) }) {
-                groups[index].targets.append(target)
-            } else {
-                groups.append((target.window, [target]))
-            }
-        }
+        let handled = shown.union(holding)
+        let groups = liveWindows()
         var failed = Set<UUID>()
-        var kept: [Access.Element] = []
+        var kept = [Access.Element]()
         for group in groups {
-            guard !untakenWindows.contains(where: { access.same($0, group.window) }),
-                  group.targets.allSatisfy({ $0.transient && (shown.contains($0.item.id) || holding.contains($0.item.id)) }) else {
-                show(group.window); continue
+            let window = group.window
+            let canMove = !untakenWindows.contains { access.same($0, window) }
+                && group.alerts.allSatisfy { $0.transient && handled.contains($0.item.id) }
+            if !canMove {
+                show(window)
+                continue
             }
-            // Every message in the window must still be the one the island took.
-            guard group.targets.allSatisfy({ validatedTarget($0.item.id) != nil }), usable else { continue }
-            switch hide(group.window) {
-            case true?: kept.append(group.window)
-            case false?: failed.formUnion(group.targets.map(\.item.id).filter { shown.contains($0) })
-            case nil: break
+            // Check identity on every banner immediately before moving it.
+            let ids = group.alerts.map { $0.item.id }
+            guard ids.allSatisfy({ validatedTarget($0) != nil }), usable,
+                  let hidden = hide(window) else { continue }
+            if hidden {
+                kept.append(window)
+            } else {
+                failed.formUnion(shown.intersection(ids))
             }
         }
         // A window moved on arrival whose banner the island did not take
@@ -250,6 +258,18 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
                 && [.onScreen, .gone].contains(placement(of: record.window))
         }
         return failed
+    }
+    // AX elements use the adapter's equality and cannot serve as dictionary
+    // keys. Preserve first appearance order for moves and restoration.
+    private func liveWindows() -> [(window: Access.Element, alerts: [Target])] {
+        var groups: [(window: Access.Element, alerts: [Target])] = []
+        for target in targets where liveIDs.contains(target.item.id) {
+            let match = groups.firstIndex { access.same($0.window, target.window) }
+            let index = match ?? groups.count
+            if match == nil { groups.append((target.window, [])) }
+            groups[index].alerts.append(target)
+        }
+        return groups
     }
 
     /// Moves a window the center just made off screen at once, so a banner
@@ -281,33 +301,37 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
     /// False when the window cannot be moved. A pass that ran out of time
     /// tries again on the next one instead of closing the banner.
     private func hide(_ window: Access.Element) -> Bool? {
-        guard !hiddenWindows.contains(where: { $0.restoring && access.same($0.window, window) }) else { return nil }
+        // Each window owns one origin. A pending return must finish before
+        // we can replace that origin with a new one from Notification Center.
+        let previous = hiddenWindows.firstIndex { access.same($0.window, window) }
+        if let previous, hiddenWindows[previous].restoring { return nil }
+
         let screens = displays()
-        guard !screens.isEmpty, let read = fetch({ try access.frame(window) }), usable else { return nil }
-        guard let frame = read else { return false }
-        // Already out of sight.
-        guard isVisible(frame, on: screens) else { return true }
+        guard !screens.isEmpty, let reading = fetch({ try access.frame(window) }), usable else { return nil }
+        guard let frame = reading else { return false }
+        if !isVisible(frame, on: screens) { return true }
+
         let bounds = screens.reduce(CGRect.null) { $0.union($1) }
-        let away = CGPoint(x: bounds.minX - frame.width - 1_000, y: bounds.minY - frame.height - 1_000)
-        guard access.move(window, to: away) else { return false }
-        // The move already happened. Keep its origin before any fallible
-        // confirmation, so an unsuccessful rollback cannot lose the window.
-        hiddenWindows.removeAll { access.same($0.window, window) }
+        let destination = CGPoint(x: bounds.minX - frame.width - 1_000, y: bounds.minY - frame.height - 1_000)
+        guard access.move(window, to: destination) else { return false }
+
+        if let previous { hiddenWindows.remove(at: previous) }
+        let index = hiddenWindows.endIndex
         hiddenWindows.append((window, frame.origin, restoring: true))
-        // A window that ignores the move, or lands on a display anyway, goes
-        // back to where it was, and its banners are closed instead.
-        let moved = fetch({ try access.frame(window) }) ?? nil
-        guard let moved, !isVisible(moved, on: screens) else {
+
+        // Both a missing frame and an interrupted read leave the result
+        // unknown. Only a confirmed visible landing permits closing instead.
+        let hidden = fetch { try access.frame(window) }?.map { !isVisible($0, on: screens) }
+        if hidden == true {
+            hiddenWindows[index].restoring = false
+        } else {
             _ = access.move(window, to: frame.origin)
-            if [.onScreen, .gone].contains(placement(of: window)) {
-                hiddenWindows.removeAll { access.same($0.window, window) }
+            switch placement(of: window) {
+            case .onScreen, .gone: hiddenWindows.remove(at: index)
+            case .offScreen, .unknown: break // Retry outside the read budget.
             }
-            // A failed confirmation cannot authorize closing a banner. Its
-            // pending restoration is retried outside the traversal budget.
-            return moved == nil ? nil : false
         }
-        hiddenWindows[hiddenWindows.count - 1].restoring = false
-        return true
+        return hidden
     }
 
     /// Only windows this reader moved come back, and only while the center
@@ -317,15 +341,19 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
     private func show(_ window: Access.Element) -> Bool {
         guard let index = hiddenWindows.firstIndex(where: { access.same($0.window, window) }) else { return true }
         hiddenWindows[index].restoring = true
-        switch placement(of: window) {
-        case .unknown: return false
-        case .offScreen:
-            guard access.move(window, to: hiddenWindows[index].origin),
-                  [.onScreen, .gone].contains(placement(of: window)) else { return false }
-        case .onScreen, .gone: break
+
+        var location = placement(of: window)
+        if location == .offScreen {
+            guard access.move(window, to: hiddenWindows[index].origin) else { return false }
+            location = placement(of: window)
         }
-        hiddenWindows.remove(at: index)
-        return true
+        // A successful move request alone cannot retire the saved origin.
+        switch location {
+        case .offScreen, .unknown: return false
+        case .gone, .onScreen:
+            hiddenWindows.remove(at: index)
+            return true
+        }
     }
 
     private enum Placement { case onScreen, offScreen, gone, unknown }
@@ -354,11 +382,12 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
 
     private func fetch<Value>(_ body: () throws -> Value) -> Value? {
         guard usable else { return nil }
-        do {
-            let value = try body()
-            guard usable else { return nil }
-            return value
-        } catch {
+        switch Result(catching: body) {
+        case .success(let value):
+            // AX can return a valid missing attribute. Preserve that inner nil
+            // while rejecting even a successful reply past the read deadline.
+            return usable ? .some(value) : nil
+        case .failure:
             incomplete = true
             return nil
         }
@@ -372,54 +401,62 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
         return target
     }
 
-    private func findBanners(_ node: Access.Element, depth: Int, into roots: inout [(root: Access.Element, transient: Bool)]) {
-        guard visit(depth: depth) else { return }
-        let subrole = string(node, "AXSubrole") ?? ""
-        if NotchNotificationSupport.bannerRoles.contains(subrole) {
-            roots.append((node, subrole == "AXNotificationCenterBanner")); return
-        }
-        if NotchNotificationSupport.stackRoles.contains(subrole) {
-            findStackCards(node, depth: depth, transient: subrole == "AXNotificationCenterBannerStack", into: &roots)
-            return
-        }
-        for child in children(node) { findBanners(child, depth: depth + 1, into: &roots) }
+    private struct Candidate {
+        let root: Access.Element
+        let window: Access.Element
+        let transient: Bool
     }
 
-    private func findStackCards(_ node: Access.Element, depth: Int, transient: Bool, into roots: inout [(root: Access.Element, transient: Bool)]) {
-        guard usable else { return }
-        if let card = content(node), !card.body.isEmpty || !card.app.isEmpty {
-            // Modern stacks can be a structural wrapper around one complete
-            // card. Descend only when the entire message is preserved; selecting
-            // a title-only subgroup would lose its sender/body boundary.
-            let completeChildren = children(node).filter { content($0) == card }
-            if completeChildren.isEmpty { roots.append((node, transient)) }
-            else {
-                for child in completeChildren {
-                    guard visit(depth: depth + 1) else { return }
-                    findStackCards(child, depth: depth + 1, transient: transient, into: &roots)
+    /// A nil stack flag means we are still looking for a banner or stack.
+    /// Once inside a stack, its transience applies to all descendant cards.
+    private func banners(in window: Access.Element) -> [Candidate] {
+        var result: [Candidate] = []
+        var pending: [(node: Access.Element, depth: Int, stack: Bool?)] = [(window, 0, nil)]
+        while let (node, depth, stack) = pending.popLast(), visit(depth: depth) {
+            var mode = stack
+            if mode == nil {
+                let role = string(node, "AXSubrole") ?? ""
+                if NotchNotificationSupport.bannerRoles.contains(role) {
+                    result.append(Candidate(root: node, window: window, transient: role == "AXNotificationCenterBanner"))
+                    continue
+                }
+                if NotchNotificationSupport.stackRoles.contains(role) {
+                    mode = role == "AXNotificationCenterBannerStack"
                 }
             }
-            return
+            let descendants: [Access.Element]
+            if let mode, let card = content(node), !card.body.isEmpty || !card.app.isEmpty {
+                // A wrapper may have a pressable child. Keep the wrapper
+                // when descending would lose even one field of the message.
+                descendants = children(node).filter { content($0) == card }
+                if descendants.isEmpty {
+                    result.append(Candidate(root: node, window: window, transient: mode))
+                }
+            } else {
+                descendants = children(node)
+            }
+            for child in descendants.reversed() { pending.append((child, depth + 1, mode)) }
         }
-        for child in children(node) {
-            guard visit(depth: depth + 1) else { return }
-            findStackCards(child, depth: depth + 1, transient: transient, into: &roots)
-        }
+        return result
     }
 
     private func content(_ root: Access.Element) -> NotchNotificationContent? {
         var texts: [NotchNotificationSupport.Text] = []
         var imageLabels: [String] = []
         walk(root, depth: 0) { node, role in
-            if role == "AXImage", let label = string(node, "AXDescription"),
-               !label.isEmpty, label.utf8.count <= 256 {
+            switch role {
+            case "AXImage":
+                guard let label = string(node, "AXDescription"), (1...256).contains(label.utf8.count) else { return }
                 imageLabels.append(label)
+            case "AXStaticText":
+                let field = string(node, "AXIdentifier") ?? ""
+                switch field {
+                case "", "header", "title", "subtitle", "body":
+                    if let text = string(node, "AXValue") { texts.append(.init(identifier: field, value: text)) }
+                default: break
+                }
+            default: break
             }
-            guard role == "AXStaticText" else { return }
-            let identifier = string(node, "AXIdentifier") ?? ""
-            guard ["", "header", "title", "subtitle", "body"].contains(identifier),
-                  let text = string(node, "AXValue") else { return }
-            texts.append(.init(identifier: identifier, value: text))
         }
         guard usable, let content = NotchNotificationSupport.content(from: texts) else { return nil }
         guard content.app.isEmpty else { return content }
@@ -444,9 +481,12 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
     }
 
     private func walk(_ node: Access.Element, depth: Int, visit action: (Access.Element, String) -> Void) {
-        guard visit(depth: depth) else { return }
-        action(node, string(node, "AXRole") ?? "")
-        for child in children(node) { walk(child, depth: depth + 1, visit: action) }
+        var pending = [(node, depth)]
+        while let (element, level) = pending.popLast() {
+            guard visit(depth: level) else { continue }
+            action(element, string(element, "AXRole") ?? "")
+            for child in children(element).reversed() { pending.append((child, level + 1)) }
+        }
     }
 
     private func children(_ node: Access.Element) -> [Access.Element] {

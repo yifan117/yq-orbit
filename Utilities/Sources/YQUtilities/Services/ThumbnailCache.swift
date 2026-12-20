@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Track recency with linked keys and separate decode ownership from completion.
 
 import AppKit
 import Foundation
@@ -104,7 +105,8 @@ final class ThumbnailCache<Key: Hashable, Value: AnyObject>: @unchecked Sendable
     private struct Entry {
         let value: Value
         let cost: Int
-        var stamp: UInt64
+        var older: Key?
+        var newer: Key?
     }
 
     private struct PendingDecode {
@@ -117,7 +119,8 @@ final class ThumbnailCache<Key: Hashable, Value: AnyObject>: @unchecked Sendable
     private let lock = NSLock()
     private var entries: [Key: Entry] = [:]
     private var storedCost = 0
-    private var clock: UInt64 = 0
+    private var oldest: Key?
+    private var newest: Key?
     /// The decode currently running for a key, with the requests waiting for
     /// it. One image is read once even when several rows ask for it at once.
     private var pendingDecodes: [Key: PendingDecode] = [:]
@@ -166,11 +169,8 @@ final class ThumbnailCache<Key: Hashable, Value: AnyObject>: @unchecked Sendable
     func trim(toFraction fraction: Double) {
         let target = Int(Double(byteBudget) * min(max(fraction, 0), 1))
         lock.withLock {
-            while storedCost > target, !entries.isEmpty {
-                guard let victim = entries.min(by: { $0.value.stamp < $1.value.stamp })?.key,
-                      let removed = entries.removeValue(forKey: victim)
-                else { break }
-                storedCost -= removed.cost
+            while storedCost > target, let victim = oldest {
+                discardLocked(victim)
             }
         }
     }
@@ -193,13 +193,36 @@ final class ThumbnailCache<Key: Hashable, Value: AnyObject>: @unchecked Sendable
         lock.withLock { lookupLocked(key) }
     }
 
-    /// Must be called with `lock` held: the entry's recency is bumped and the
-    /// stamp is written back.
+    // Neighbours are dictionary keys, so eviction never scans the cache
+    // and clearing the dictionary does not leave a chain of retained images.
+    private func unlinkLocked(_ entry: Entry) {
+        if let older = entry.older { entries[older]?.newer = entry.newer }
+        else { oldest = entry.newer }
+        if let newer = entry.newer { entries[newer]?.older = entry.older }
+        else { newest = entry.older }
+    }
+
+    private func appendLocked(_ key: Key, value: Value, cost: Int) {
+        if let newest { entries[newest]?.newer = key }
+        else { oldest = key }
+        entries[key] = Entry(value: value, cost: cost, older: newest, newer: nil)
+        newest = key
+    }
+
+    @discardableResult
+    private func discardLocked(_ key: Key) -> Value? {
+        guard let entry = entries.removeValue(forKey: key) else { return nil }
+        unlinkLocked(entry)
+        storedCost -= entry.cost
+        return entry.value
+    }
+
     private func lookupLocked(_ key: Key) -> Value? {
-        guard var entry = entries[key] else { return nil }
-        clock += 1
-        entry.stamp = clock
-        entries[key] = entry
+        guard let entry = entries[key] else { return nil }
+        if entry.newer != nil {
+            unlinkLocked(entry)
+            appendLocked(key, value: entry.value, cost: entry.cost)
+        }
         return entry.value
     }
 
@@ -210,9 +233,8 @@ final class ThumbnailCache<Key: Hashable, Value: AnyObject>: @unchecked Sendable
     func insert(_ value: Value, cost: Int, for key: Key) {
         let cost = max(0, cost)
         lock.withLock {
-            if let previous = entries.removeValue(forKey: key) { storedCost -= previous.cost }
-            clock += 1
-            entries[key] = Entry(value: value, cost: cost, stamp: clock)
+            discardLocked(key)
+            appendLocked(key, value: value, cost: cost)
             storedCost += cost
             guard eviction == .automatic else { return }
             evictIfNeeded()
@@ -221,16 +243,14 @@ final class ThumbnailCache<Key: Hashable, Value: AnyObject>: @unchecked Sendable
 
     @discardableResult
     func removeValue(for key: Key) -> Value? {
-        lock.withLock {
-            guard let removed = entries.removeValue(forKey: key) else { return nil }
-            storedCost -= removed.cost
-            return removed.value
-        }
+        lock.withLock { discardLocked(key) }
     }
 
     func removeAll() {
         lock.withLock {
             entries.removeAll()
+            oldest = nil
+            newest = nil
             storedCost = 0
         }
     }
@@ -247,26 +267,24 @@ final class ThumbnailCache<Key: Hashable, Value: AnyObject>: @unchecked Sendable
         if let cached = value(for: key) { return cached }
         let request = DecodeRequest()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Value?, Never>) in
+            await withCheckedContinuation { continuation in
                 decodeQueue.addOperation {
-                    guard !request.isCancelled else {
-                        continuation.resume(returning: nil)
-                        return
-                    }
+                    if request.isCancelled { return continuation.resume(returning: nil) }
+                    let result: Value?
                     switch self.claimDecode(for: key, waiter: continuation) {
-                    case .cached(let cached):
-                        continuation.resume(returning: cached)
                     case .waiting:
-                        // The request that claimed the decode resumes this one.
-                        break
+                        // The owner is now responsible for this continuation.
+                        return
+                    case .cached(let hit):
+                        result = hit
                     case .decode:
-                        let loaded = load()
-                        if let loaded {
+                        result = load().map { loaded in
                             self.insert(loaded.value, cost: loaded.cost, for: key)
+                            return loaded.value
                         }
-                        self.finishDecode(for: key, with: loaded?.value)
-                        continuation.resume(returning: loaded?.value)
+                        self.finishDecode(for: key, with: result)
                     }
+                    continuation.resume(returning: result)
                 }
             }
         } onCancel: {
@@ -309,13 +327,9 @@ final class ThumbnailCache<Key: Hashable, Value: AnyObject>: @unchecked Sendable
 
     /// Must be called with `lock` held.
     private func evictIfNeeded() {
-        // One entry always stays: an oversized thumbnail is still better than
-        // re-decoding it on every draw.
-        while entries.count > 1, entries.count > countLimit || storedCost > byteBudget {
-            guard let victim = entries.min(by: { $0.value.stamp < $1.value.stamp })?.key,
-                  let removed = entries.removeValue(forKey: victim)
-            else { break }
-            storedCost -= removed.cost
+        while entries.count > 1 && (entries.count > countLimit || storedCost > byteBudget),
+              let victim = oldest {
+            discardLocked(victim)
         }
     }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Filter click-through layers before keyboard hit testing.
 
 import AppKit
 import CoreGraphics
@@ -58,38 +59,20 @@ enum AssistiveKeyboard {
                           windows: () -> [[String: Any]]?) -> Bool {
         guard let pid = keyboardPID(), let windows = windows() else { return false }
 
-        // Front to back: the first window that could have taken the click is
-        // the one that did.
-        for window in windows {
-            guard let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
-                  let x = bounds["X"], let y = bounds["Y"],
-                  let width = bounds["Width"], let height = bounds["Height"],
-                  CGRect(x: x, y: y, width: width, height: height).contains(point)
-            else { continue }
-            // A fully transparent layer cannot have been clicked; the click
-            // went through it to whatever is behind. Worth keeping for foreign
-            // windows, but it is not enough on its own — see below.
-            if let alpha = window[kCGWindowAlpha as String] as? CGFloat, alpha <= 0 { continue }
+        // WindowServer omits ignoresMouseEvents. Skip Orbit overlays (including
+        // full-screen brightness shields) before decoding their rectangles.
+        // An unknown owner still blocks the keyboard if its window covers the click.
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let hit = windows.first { window in
             let owner = window[kCGWindowOwnerPID as String] as? pid_t
-            if owner == pid { return true }
-            // Our own windows never block the answer. Several are click-through
-            // (`ignoresMouseEvents`), and `CGWindowListCopyWindowInfo` cannot
-            // report that; they also leave `alphaValue` alone, so they arrive
-            // here looking like ordinary opaque windows. One of them is
-            // full-screen at shielding level for as long as Extra Brightness is
-            // boosting, which would put it above every point of the display and
-            // make this answer false everywhere — every call site silently back
-            // to the bug it fixes.
-            //
-            // The trade: one of our windows that *does* take clicks, overlapping
-            // the keyboard, now reads as a keystroke. That is a false positive —
-            // a buffer that survives, a panel that stays open — against a false
-            // negative that disables the feature outright. The rarer and milder
-            // of the two.
-            if owner == ProcessInfo.processInfo.processIdentifier { continue }
-            return false
+            if owner == ownPID && owner != pid { return false }
+            if let opacity = window[kCGWindowAlpha as String] as? CGFloat, opacity <= 0 { return false }
+            guard let frame = window[kCGWindowBounds as String] as? [String: CGFloat],
+                  let originX = frame["X"], let originY = frame["Y"],
+                  let width = frame["Width"], let height = frame["Height"] else { return false }
+            return CGRect(x: originX, y: originY, width: width, height: height).contains(point)
         }
-        return false
+        return hit?[kCGWindowOwnerPID as String] as? pid_t == pid
     }
 
     /// True when `point` lands on the Accessibility Keyboard's own panel.

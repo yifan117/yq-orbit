@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified 20 December 2026 by YQ Software Solutions for Orbit Utilities.
 
 import AppKit
 
@@ -46,42 +47,62 @@ enum NotchClipboardCardSize: String, CaseIterable, Identifiable {
     /// Lines the text takes in `width`, measured in the entry's font, so wide
     /// glyphs such as Chinese, Japanese or Korean ones wrap as drawn.
     static func openLines(for text: String, width: CGFloat) -> Int {
-        let measured = (text as NSString).boundingRect(
-            with: NSSize(width: max(1, width), height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: openTextFont]).height
-        let line = NSLayoutManager().defaultLineHeight(for: openTextFont)
-        return min(maximumOpenLines, max(1, Int((measured / line).rounded(.up))))
+        let column = width.isFinite ? max(width, 1) : 1
+        let bounds = (text as NSString).boundingRect(
+            with: NSSize(width: column, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: openTextFont]
+        )
+        let rows = bounds.height / NSLayoutManager().defaultLineHeight(for: openTextFont)
+        guard rows.isFinite else { return maximumOpenLines }
+        return Int(min(CGFloat(maximumOpenLines), max(1, ceil(rows))))
     }
 
-    /// The height of an open text entry, which shows as much of it as fits in a few lines.
     static func openHeight(text: String, width: CGFloat) -> CGFloat {
-        CGFloat(openLines(for: text, width: width)) * openLineHeight + openChrome
+        let rows = openLines(for: text, width: width)
+        return openChrome + openLineHeight * CGFloat(rows)
     }
 
-    private struct MeasuredText: Hashable {
-        let id: UUID
+    // Keep just the last layout per entry. Edits replace the old text and
+    // memory pressure can reclaim measurements without clearing the history.
+    private final class Layout {
         let text: String
         let width: CGFloat
-    }
-    private static var measuredOpenHeights: [MeasuredText: CGFloat] = [:]
+        let height: CGFloat
 
-    /// The same, measured once per entry, text and width, since the page reads
-    /// the height on every layout. The history window can edit an entry's
-    /// text, which keeps its id, so the text is part of what is measured.
+        init(text: String, width: CGFloat, height: CGFloat) {
+            self.text = text
+            self.width = width
+            self.height = height
+        }
+    }
+
+    private static let layouts: NSCache<NSUUID, Layout> = {
+        let cache = NSCache<NSUUID, Layout>()
+        cache.countLimit = 512
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
+
     static func openHeight(text: String, width: CGFloat, id: UUID) -> CGFloat {
-        let key = MeasuredText(id: id, text: text, width: width)
-        if let height = measuredOpenHeights[key] { return height }
-        // Entries come and go over days; a full cache starts again.
-        if measuredOpenHeights.count >= 512 { measuredOpenHeights.removeAll() }
-        let height = openHeight(text: text, width: width)
-        measuredOpenHeights[key] = height
-        return height
+        let key = id as NSUUID
+        if let previous = layouts.object(forKey: key), previous.width == width, previous.text == text {
+            return previous.height
+        }
+        let result = openHeight(text: text, width: width)
+        let cost = text.utf8.count
+        if cost <= layouts.totalCostLimit {
+            layouts.setObject(Layout(text: text, width: width, height: result), forKey: key, cost: cost)
+        } else {
+            layouts.removeObject(forKey: key)
+        }
+        return result
     }
 
-    /// The height of an open image entry: the image at its own proportions, within a range.
     static func openHeight(aspectRatio: CGFloat?, width: CGFloat) -> CGFloat {
-        let natural = max(1, width) / max(0.2, aspectRatio ?? 1.5)
-        return min(maximumOpenImage, max(minimumOpenImage, natural)) + openChrome
+        let ratio = max(0.2, aspectRatio ?? 1.5)
+        let height = max(1, width) / ratio
+        return openChrome + min(maximumOpenImage, max(minimumOpenImage, height))
     }
 
     static func current(in defaults: UserDefaults = .standard) -> NotchClipboardCardSize {
@@ -91,97 +112,99 @@ enum NotchClipboardCardSize: String, CaseIterable, Identifiable {
 
 extension FeatureStrings {
     static func notchClipboardSize(_ language: AppLanguage) -> NotchClipboardSizeStrings {
-        switch language {
-        case .enUS: return NotchClipboardSizeStrings(
-            entrySize: "Entry size",
-            compact: "Compact",
-            comfortable: "Comfortable",
-            hint: "Compact entries show one or two lines and open up when the pointer rests on them.")
-        case .nl: return NotchClipboardSizeStrings(
-            entrySize: "Grootte vermeldingen",
-            compact: "Compact",
-            comfortable: "Ruim",
-            hint: "Compacte vermeldingen tonen één of twee regels en klappen uit als de aanwijzer erop rust.")
-        case .ptBR: return NotchClipboardSizeStrings(
-            entrySize: "Tamanho das entradas",
-            compact: "Compacto",
-            comfortable: "Confortável",
-            hint: "As entradas compactas mostram uma ou duas linhas e se expandem quando o ponteiro fica sobre elas.")
-        case .es: return NotchClipboardSizeStrings(
-            entrySize: "Tamaño de las entradas",
-            compact: "Compacto",
-            comfortable: "Cómodo",
-            hint: "Las entradas compactas muestran una o dos líneas y se amplían cuando el puntero se detiene sobre ellas.")
-        case .ca: return NotchClipboardSizeStrings(
-            entrySize: "Mida de les entrades",
-            compact: "Compacta",
-            comfortable: "Còmoda",
-            hint: "Les entrades compactes mostren una o dues línies i s’amplien quan el punter s’hi atura.")
-        case .sk: return NotchClipboardSizeStrings(
-            entrySize: "Veľkosť položiek",
-            compact: "Kompaktná",
-            comfortable: "Pohodlná",
-            hint: "Kompaktné položky zobrazujú jeden alebo dva riadky a rozbalia sa, keď sa na nich zastaví ukazovateľ.")
-        case .cs: return NotchClipboardSizeStrings(
-            entrySize: "Velikost položek",
-            compact: "Kompaktní",
-            comfortable: "Pohodlná",
-            hint: "Kompaktní položky zobrazují jeden nebo dva řádky a rozbalí se, když se na nich zastaví ukazatel.")
-        case .de: return NotchClipboardSizeStrings(
-            entrySize: "Größe der Einträge",
-            compact: "Kompakt",
-            comfortable: "Großzügig",
-            hint: "Kompakte Einträge zeigen eine oder zwei Zeilen und öffnen sich, wenn der Zeiger darauf verweilt.")
-        case .fr: return NotchClipboardSizeStrings(
-            entrySize: "Taille des entrées",
-            compact: "Compacte",
-            comfortable: "Confortable",
-            hint: "Les entrées compactes montrent une ou deux lignes et s’agrandissent quand le pointeur s’y arrête.")
-        case .it: return NotchClipboardSizeStrings(
-            entrySize: "Dimensione delle voci",
-            compact: "Compatta",
-            comfortable: "Comoda",
-            hint: "Le voci compatte mostrano una o due righe e si espandono quando il puntatore vi si sofferma.")
-        case .ru: return NotchClipboardSizeStrings(
-            entrySize: "Размер записей",
-            compact: "Компактный",
-            comfortable: "Свободный",
-            hint: "Компактные записи показывают одну-две строки и раскрываются, если задержать на них указатель.")
-        case .tr: return NotchClipboardSizeStrings(
-            entrySize: "Girdi boyutu",
-            compact: "Kompakt",
-            comfortable: "Rahat",
-            hint: "Kompakt girdiler bir veya iki satır gösterir ve imleç üzerinde durunca genişler.")
-        case .ja: return NotchClipboardSizeStrings(
-            entrySize: "項目のサイズ",
-            compact: "コンパクト",
-            comfortable: "ゆったり",
-            hint: "コンパクトな項目は1〜2行を表示し、ポインタを重ねたままにすると広がります。")
-        case .ko: return NotchClipboardSizeStrings(
-            entrySize: "항목 크기",
-            compact: "컴팩트",
-            comfortable: "여유",
-            hint: "컴팩트 항목은 한두 줄을 보여 주며 포인터를 잠시 올려 두면 확장됩니다.")
-        case .uk: return NotchClipboardSizeStrings(
-            entrySize: "Розмір записів",
-            compact: "Компактний",
-            comfortable: "Просторий",
-            hint: "Компактні записи показують один-два рядки й розгортаються, якщо затримати на них вказівник.")
-        case .zhHans: return NotchClipboardSizeStrings(
-            entrySize: "条目大小",
-            compact: "紧凑",
-            comfortable: "宽松",
-            hint: "紧凑条目显示一到两行，指针停留时会展开。")
-        case .zhTW: return NotchClipboardSizeStrings(
-            entrySize: "項目大小",
-            compact: "精簡",
-            comfortable: "寬鬆",
-            hint: "精簡項目顯示一到兩行，指標停留時會展開。")
-        case .zhHK: return NotchClipboardSizeStrings(
-            entrySize: "項目大小",
-            compact: "精簡",
-            comfortable: "寬鬆",
-            hint: "精簡項目顯示一到兩行，指標停留時會展開。")
-        }
+        NotchClipboardSizeStrings.translation(for: language)
     }
+}
+
+extension NotchClipboardSizeStrings: OrbitLanguageCatalog {
+    static let enUS = NotchClipboardSizeStrings(
+        entrySize: "Entry size",
+        compact: "Compact",
+        comfortable: "Comfortable",
+        hint: "Compact entries show one or two lines and open up when the pointer rests on them.")
+    static let nl = NotchClipboardSizeStrings(
+        entrySize: "Grootte vermeldingen",
+        compact: "Compact",
+        comfortable: "Ruim",
+        hint: "Compacte vermeldingen tonen één of twee regels en klappen uit als de aanwijzer erop rust.")
+    static let ptBR = NotchClipboardSizeStrings(
+        entrySize: "Tamanho das entradas",
+        compact: "Compacto",
+        comfortable: "Confortável",
+        hint: "As entradas compactas mostram uma ou duas linhas e se expandem quando o ponteiro fica sobre elas.")
+    static let es = NotchClipboardSizeStrings(
+        entrySize: "Tamaño de las entradas",
+        compact: "Compacto",
+        comfortable: "Cómodo",
+        hint: "Las entradas compactas muestran una o dos líneas y se amplían cuando el puntero se detiene sobre ellas.")
+    static let ca = NotchClipboardSizeStrings(
+        entrySize: "Mida de les entrades",
+        compact: "Compacta",
+        comfortable: "Còmoda",
+        hint: "Les entrades compactes mostren una o dues línies i s’amplien quan el punter s’hi atura.")
+    static let sk = NotchClipboardSizeStrings(
+        entrySize: "Veľkosť položiek",
+        compact: "Kompaktná",
+        comfortable: "Pohodlná",
+        hint: "Kompaktné položky zobrazujú jeden alebo dva riadky a rozbalia sa, keď sa na nich zastaví ukazovateľ.")
+    static let cs = NotchClipboardSizeStrings(
+        entrySize: "Velikost položek",
+        compact: "Kompaktní",
+        comfortable: "Pohodlná",
+        hint: "Kompaktní položky zobrazují jeden nebo dva řádky a rozbalí se, když se na nich zastaví ukazatel.")
+    static let de = NotchClipboardSizeStrings(
+        entrySize: "Größe der Einträge",
+        compact: "Kompakt",
+        comfortable: "Großzügig",
+        hint: "Kompakte Einträge zeigen eine oder zwei Zeilen und öffnen sich, wenn der Zeiger darauf verweilt.")
+    static let fr = NotchClipboardSizeStrings(
+        entrySize: "Taille des entrées",
+        compact: "Compacte",
+        comfortable: "Confortable",
+        hint: "Les entrées compactes montrent une ou deux lignes et s’agrandissent quand le pointeur s’y arrête.")
+    static let it = NotchClipboardSizeStrings(
+        entrySize: "Dimensione delle voci",
+        compact: "Compatta",
+        comfortable: "Comoda",
+        hint: "Le voci compatte mostrano una o due righe e si espandono quando il puntatore vi si sofferma.")
+    static let ru = NotchClipboardSizeStrings(
+        entrySize: "Размер записей",
+        compact: "Компактный",
+        comfortable: "Свободный",
+        hint: "Компактные записи показывают одну-две строки и раскрываются, если задержать на них указатель.")
+    static let tr = NotchClipboardSizeStrings(
+        entrySize: "Girdi boyutu",
+        compact: "Kompakt",
+        comfortable: "Rahat",
+        hint: "Kompakt girdiler bir veya iki satır gösterir ve imleç üzerinde durunca genişler.")
+    static let ja = NotchClipboardSizeStrings(
+        entrySize: "項目のサイズ",
+        compact: "コンパクト",
+        comfortable: "ゆったり",
+        hint: "コンパクトな項目は1〜2行を表示し、ポインタを重ねたままにすると広がります。")
+    static let ko = NotchClipboardSizeStrings(
+        entrySize: "항목 크기",
+        compact: "컴팩트",
+        comfortable: "여유",
+        hint: "컴팩트 항목은 한두 줄을 보여 주며 포인터를 잠시 올려 두면 확장됩니다.")
+    static let uk = NotchClipboardSizeStrings(
+        entrySize: "Розмір записів",
+        compact: "Компактний",
+        comfortable: "Просторий",
+        hint: "Компактні записи показують один-два рядки й розгортаються, якщо затримати на них вказівник.")
+    static let zhHans = NotchClipboardSizeStrings(
+        entrySize: "条目大小",
+        compact: "紧凑",
+        comfortable: "宽松",
+        hint: "紧凑条目显示一到两行，指针停留时会展开。")
+    static let zhTW = NotchClipboardSizeStrings(
+        entrySize: "項目大小",
+        compact: "精簡",
+        comfortable: "寬鬆",
+        hint: "精簡項目顯示一到兩行，指標停留時會展開。")
+    static let zhHK = NotchClipboardSizeStrings(
+        entrySize: "項目大小",
+        compact: "精簡",
+        comfortable: "寬鬆",
+        hint: "精簡項目顯示一到兩行，指標停留時會展開。")
 }

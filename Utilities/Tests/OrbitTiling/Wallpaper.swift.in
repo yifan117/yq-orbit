@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// Added by YQ Software Solutions on 2026-12-20.
+
+final class Bookmarks {
+    var ownBookmarks = [Data([1]), Data([2]), Data([1])]
+    var excludedOwnPaths = Set<String>()
+    var steps = [String]()
+    var resolved: URL?
+    func resolveBookmark(_ data: Data) -> URL? { resolved }
+    func persistExclusions() { steps.append("exclusions") }
+    func persistBookmarks() { steps.append("bookmarks") }
+    func rebuildOwnSources() { steps.append("sources") }
+    func refresh(forceAppleRescan: Bool) { steps.append(forceAppleRescan ? "rescan" : "refresh") }
+
+    static func check(_ suite: TestSuite, _ root: URL) {
+        let folder = root.appendingPathComponent("Images", isDirectory: true)
+        let path = folder.path
+        let existing = root.appendingPathComponent("Existing", isDirectory: false)
+        do {
+            try FileManager.default.createDirectory(at: existing, withIntermediateDirectories: false)
+        } catch {
+            suite.expect(false, "create fixture directory: \(error)")
+            return
+        }
+        let folderService = Bookmarks()
+        folderService.resolved = existing
+        folderService.excludedOwnPaths = [existing.path + "/child"]
+        folderService.removeOwnBookmark(Data([1]), knownFolder: nil)
+        suite.expect(folderService.excludedOwnPaths.isEmpty, "on-disk directory wins over URL hint")
+        for (url, known, removed) in [(folder, nil, path + "/one"), (folder, false, path), (nil, true, "")] {
+            let service = Bookmarks()
+            service.resolved = url
+            let initial: Set<String> = [path, path + "/one", path + "2/one"]
+            service.excludedOwnPaths = initial
+            service.removeOwnBookmark(Data([1]), knownFolder: known)
+            suite.expect(service.excludedOwnPaths == initial.subtracting([removed]), "remove only owned exclusions")
+            suite.expect(service.ownBookmarks == [Data([2])] &&
+                service.steps == (url == nil ? [] : ["exclusions"]) + ["bookmarks", "sources", "refresh"],
+                "remove duplicates, persist and refresh even after failed resolution")
+        }
+    }
+}

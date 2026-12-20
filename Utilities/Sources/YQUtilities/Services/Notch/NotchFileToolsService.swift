@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate archive batches from progress reporting.
 
 import AppKit
 import Combine
@@ -44,13 +45,12 @@ final class NotchFileToolsService: ObservableObject {
     }
 
     func mediaDropContent(for pasteboard: NSPasteboard) -> (tool: MediaTool, inputs: [URL])? {
-        guard offersMediaDrop,
-              !pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self], options: nil) else { return nil }
-        let inputs = ShelfService.shared.fileURLs(from: pasteboard)
-        // Mixed payloads stay in the shelf, where every companion is preserved.
-        guard inputs.count >= (pasteboard.pasteboardItems?.count ?? 0) else { return nil }
-        guard let tool = NotchFileToolsSupport.optimizationTool(for: inputs) else { return nil }
-        return (tool, inputs)
+        guard offersMediaDrop else { return nil }
+        // Promises and any companions missing from the URL list belong on the Shelf.
+        if pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self], options: nil) { return nil }
+        let files = ShelfService.shared.fileURLs(from: pasteboard)
+        if let items = pasteboard.pasteboardItems, items.count > files.count { return nil }
+        return NotchFileToolsSupport.optimizationTool(for: files).map { (tool: $0, inputs: files) }
     }
 
     func openMediaDrop(_ pasteboard: NSPasteboard) -> Bool {
@@ -148,31 +148,43 @@ final class NotchFileToolsService: ObservableObject {
         wasCancelled = false
         isRunning = true
         queue.async { [weak self] in
-            var failure: String?
-            let safeDestination = NotchFileToolsSupport.destinationIsOutsideInputs(destination, inputs: inputs)
-            if !safeDestination { failure = CocoaError(.fileWriteInvalidFileName).localizedDescription }
-            for input in inputs where safeDestination {
-                let output = directory
-                    ? MediaSupport.uniqueOutputURL(in: destination, baseName: input.lastPathComponent, fileExtension: "zip")
-                    : destination
-                do {
-                    try job.archive(input, to: output)
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.generation == id else { return }
-                        self.completed += 1
-                        self.outputURLs.append(output)
-                        if AppFeature.shelf.isAvailable { _ = ShelfService.shared.addFiles([output]) }
-                    }
-                } catch is CancellationError { break }
-                catch { failure = error.localizedDescription; break }
+            let error = Self.runArchive(job, inputs: inputs, destination: destination, directory: directory) { output in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == id else { return }
+                    self.completed += 1
+                    self.outputURLs.append(output)
+                    if AppFeature.shelf.isAvailable { _ = ShelfService.shared.addFiles([output]) }
+                }
             }
-            let finalFailure = failure
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == id else { return }
-                self.failure = finalFailure
+                self.failure = error
                 self.operation = nil
                 self.isRunning = false
             }
+        }
+    }
+
+    private static func runArchive(_ operation: NotchArchiveOperation, inputs: [URL], destination: URL,
+                                   directory: Bool, completed: (URL) -> Void) -> String? {
+        guard NotchFileToolsSupport.destinationIsOutsideInputs(destination, inputs: inputs) else {
+            return CocoaError(.fileWriteInvalidFileName).localizedDescription
+        }
+        do {
+            for source in inputs {
+                var output = destination
+                if directory {
+                    output = MediaSupport.uniqueOutputURL(in: destination, baseName: source.lastPathComponent,
+                                                          fileExtension: "zip")
+                }
+                try operation.archive(source, to: output)
+                completed(output)
+            }
+            return nil
+        } catch is CancellationError {
+            return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 }

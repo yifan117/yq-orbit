@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import CoreGraphics
@@ -40,16 +41,13 @@ final class SessionActivity {
              SessionActivitySupport.isOnConsole(CGSessionCopyCurrentDictionary() as? [String: Any])
          }) {
         self.center = center
-        observers = [
-            center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification,
-                               object: nil, queue: .main) { [weak self] _ in
-                self?.update(isActive: false)
-            },
-            center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification,
-                               object: nil, queue: .main) { [weak self] _ in
-                self?.update(isActive: true)
-            },
-        ]
+        let changes = [(NSWorkspace.sessionDidResignActiveNotification, false),
+                       (NSWorkspace.sessionDidBecomeActiveNotification, true)]
+        observers = changes.map { name, state in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.update(isActive: state)
+            }
+        }
         active = initialIsActive()
     }
 
@@ -60,18 +58,17 @@ final class SessionActivity {
     /// Runs `handler` on every change, so a service can hand its tap back and
     /// build it again. Never called for a change that did not happen.
     func onChange(_ handler: @escaping (Bool) -> Void) {
-        handlers.append(handler)
+        lock.withLock { handlers.append(handler) }
     }
 
     /// The handlers hand taps back and build them again, so they run with the
     /// lock released.
     private func update(isActive: Bool) {
-        let changed = lock.withLock { () -> Bool in
-            guard isActive != active else { return false }
+        let callbacks = lock.withLock { () -> [(Bool) -> Void] in
+            guard active != isActive else { return [] }
             active = isActive
-            return true
+            return handlers
         }
-        guard changed else { return }
-        for handler in handlers { handler(isActive) }
+        for callback in callbacks { callback(isActive) }
     }
 }

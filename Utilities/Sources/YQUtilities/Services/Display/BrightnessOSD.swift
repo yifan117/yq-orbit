@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 import SwiftUI
@@ -7,10 +8,7 @@ import SwiftUI
 /// A brief percentage overlay for brightness and monitor speaker presses. The disabled
 /// feature owns no window, observer or timer.
 enum BrightnessOSD {
-    private static var panel: NSPanel?
-    private static var host: NSHostingController<BrightnessOSDView>?
-    private static var dismissWork: DispatchWorkItem?
-    private static var generation = 0
+    private static var presenter: Presenter?
 
     /// Volume presses skip the island's brightness face, which is for brightness only.
     static func show(displayID: CGDirectDisplayID, level: Double,
@@ -33,62 +31,25 @@ enum BrightnessOSD {
             return number == displayID || number == sharedScreenID || number == mirroredID
         }) else { return }
 
-        // One hosting controller for the panel's lifetime: a slider drag
-        // shows dozens of updates a second, and rebuilding the SwiftUI host
-        // for each would burn CPU for no visual difference.
-        let panel = ensurePanel()
-        let host: NSHostingController<BrightnessOSDView>
-        if let existing = Self.host {
-            existing.rootView = BrightnessOSDView(level: level, kind: kind)
-            host = existing
+        let content = BrightnessOSDView(level: level, kind: kind)
+        if let presenter {
+            presenter.host.rootView = content
+            presenter.show(in: screen.frame)
         } else {
-            host = NSHostingController(rootView: BrightnessOSDView(level: level, kind: kind))
-            Self.host = host
-            panel.contentViewController = host
+            let created = Presenter(content)
+            presenter = created
+            created.show(in: screen.frame)
         }
-        host.view.layoutSubtreeIfNeeded()
-        let size = host.view.fittingSize
-        panel.setFrame(NSRect(x: screen.frame.midX - size.width / 2,
-                              y: screen.frame.midY - size.height / 2,
-                              width: size.width, height: size.height),
-                       display: true)
-
-        generation += 1
-        if !panel.isVisible {
-            panel.alphaValue = 0
-            panel.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.10
-                panel.animator().alphaValue = 1
-            }
-        } else {
-            // A dismiss fade may be mid-flight; replacing the animation on
-            // the same key is the only way to stop it from dragging the
-            // fresh show back to zero.
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0
-                panel.animator().alphaValue = 1
-            }
-            panel.orderFrontRegardless()
-        }
-
-        dismissWork?.cancel()
-        let work = DispatchWorkItem { dismiss() }
-        dismissWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
     }
 
-    /// Releases the window entirely; the disabled feature owns no panel.
     static func teardown() {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { teardown() }
             return
         }
-        dismissWork?.cancel()
-        dismissWork = nil
-        panel?.orderOut(nil)
-        panel = nil
-        host = nil
+        presenter?.cancel()
+        presenter?.panel.orderOut(nil)
+        presenter = nil
     }
 
     static func dismiss() {
@@ -96,21 +57,69 @@ enum BrightnessOSD {
             DispatchQueue.main.async { dismiss() }
             return
         }
-        dismissWork?.cancel()
-        dismissWork = nil
-        guard let panel, panel.isVisible else { return }
-        let dismissedGeneration = generation
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.20
-            panel.animator().alphaValue = 0
-        }, completionHandler: {
-            guard generation == dismissedGeneration else { return }
-            panel.orderOut(nil)
-        })
+        presenter?.fade()
     }
 
-    private static func ensurePanel() -> NSPanel {
-        if let panel { return panel }
+    // One host per panel, with a distinct lifetime for each visible update.
+    // A completion from an old fade cannot hide a more recent key press.
+    private final class Presenter {
+        private final class Presentation {}
+        private var current = Presentation()
+        private var timeout: DispatchWorkItem?
+        let panel = BrightnessOSD.makePanel()
+        let host: NSHostingController<BrightnessOSDView>
+
+        init(_ content: BrightnessOSDView) {
+            host = NSHostingController(rootView: content)
+            panel.contentViewController = host
+        }
+
+        func cancel() {
+            timeout?.cancel()
+            timeout = nil
+        }
+
+        func show(in screen: CGRect) {
+            host.view.layoutSubtreeIfNeeded()
+            let size = host.view.fittingSize
+            let origin = CGPoint(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2)
+            panel.setFrame(CGRect(origin: origin, size: size), display: true)
+            cancel()
+            current = Presentation()
+            let showing = panel.isVisible
+            if !showing {
+                panel.alphaValue = 0
+                panel.orderFrontRegardless()
+            }
+            // A zero-duration replacement interrupts an in-progress fade.
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = showing ? 0 : 0.10
+                panel.animator().alphaValue = 1
+            }
+            if showing { panel.orderFrontRegardless() }
+
+            let work = DispatchWorkItem { [weak self, current] in
+                guard self?.current === current else { return }
+                self?.fade()
+            }
+            timeout = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+        }
+
+        func fade() {
+            cancel()
+            guard panel.isVisible else { return }
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.20
+                panel.animator().alphaValue = 0
+            }, completionHandler: { [weak self, current] in
+                guard self?.current === current else { return }
+                self?.panel.orderOut(nil)
+            })
+        }
+    }
+
+    private static func makePanel() -> NSPanel {
         let panel = OverlayPanel(contentRect: .zero,
                                  styleMask: [.borderless, .nonactivatingPanel],
                                  backing: .buffered, defer: false)
@@ -127,7 +136,6 @@ enum BrightnessOSD {
             .canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications,
             .transient, .ignoresCycle,
         ]
-        self.panel = panel
         return panel
     }
 }

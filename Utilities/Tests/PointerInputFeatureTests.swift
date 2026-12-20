@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Follow shared capture rules and tap rearm guards.
 
 import AppKit
 import Carbon.HIToolbox
@@ -2637,35 +2638,30 @@ enum PointerInputFeatureTests {
         }
         suite.expect(spacesPromptIsOwn,
                "the drag capture's waiting prompt never invites the side wheel the drag refuses")
-        var spacesRefusalsAreOwn = false
-        for (index, line) in mouseSettingsLines.enumerated()
-        where isCodeLine(line) && line.contains("private func handleSpacesCapture") {
-            let window = mouseSettingsLines[index...].prefix(16)
-            spacesRefusalsAreOwn = window.contains {
-                isCodeLine($0) && $0.contains("text.spacesCaptureUnsupported")
-            } && window.contains {
-                isCodeLine($0) && $0.contains("text.spacesCaptureExists")
-            } && !window.contains {
-                isCodeLine($0) && ($0.contains("text.captureUnsupported") || $0.contains("text.captureExists"))
-            }
+        // The two capture paths now share a refusal helper. Check its selection
+        // and the call site together, including the early exit before binding.
+        func mouseMethod(_ name: String) -> String {
+            guard let start = mouseSettingsLines.firstIndex(where: {
+                $0.hasPrefix("    private func " + name + "(")
+            }) else { return "" }
+            return mouseSettingsLines[start...].prefix { $0 != "    }" }
+                .filter(isCodeLine).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ")
         }
-        suite.expect(spacesRefusalsAreOwn,
+        let dragHandler = mouseMethod("handleSpacesCapture")
+        let refusalPolicy = mouseMethod("captureRefusal")
+        let refusesBeforeBinding = dragHandler.contains(
+            "if let refusal = captureRefusal(seen, forSpaces: true) { spacesFeedback = refusal return } spacesButton = Int(seen)")
+        suite.expect(refusesBeforeBinding
+                && refusalPolicy.contains("forSpaces ? MouseSpacesGestureSupport.canBind(number)")
+                && refusalPolicy.contains("guard supported else { return forSpaces ? text.spacesCaptureUnsupported :")
+                && refusalPolicy.contains("if forSpaces { return assigned ? text.spacesCaptureExists : nil }")
+                && !dragHandler.contains("text.captureUnsupported") && !dragHandler.contains("text.captureExists"),
                "the drag capture's refusals recommend only what the drag accepts and point at no list")
-        // A button half-way through becoming a shortcut is still spoken for.
-        // startSpacesCapture() calls stopCapture(), which clears `capturing`
-        // and the feedback but leaves `pendingButton` and its row standing, so
-        // without this clause the drag takes a button the shortcut flow is
-        // still holding — and finishing that shortcut then drives the binding
-        // to nil while the drag's row goes on naming the button.
-        var spacesCaptureRefusesPending = false
-        for (index, line) in mouseSettingsLines.enumerated()
-        where isCodeLine(line) && line.contains("private func handleSpacesCapture") {
-            let window = mouseSettingsLines[index...].prefix(16)
-            spacesCaptureRefusesPending = window.contains {
-                isCodeLine($0) && $0.contains("pendingButton == seen")
-            }
-        }
-        suite.expect(spacesCaptureRefusesPending,
+        // Starting a drag clears the shortcut capture but leaves the edit row.
+        // Its pending button must stay reserved until the edit is resolved.
+        suite.expect(refusesBeforeBinding
+                && refusalPolicy.contains("let assigned = mappings[number] != nil || pendingButton == number")
+                && refusalPolicy.contains("if forSpaces { return assigned ? text.spacesCaptureExists : nil }"),
                "the drag capture refuses a button that is mid-way through becoming a shortcut")
 
         // A synthesized press has to carry the same flags a finger produces,
@@ -4239,6 +4235,21 @@ enum PointerInputFeatureTests {
                     depth -= 1
                     if depth == 0 { break }
                 }
+            }
+            // A switch case has no opening brace of its own. The first brace
+            // belongs to the rearm guard, so inspect its condition as well.
+            if code.contains("case .tapDisabledByTimeout, .tapDisabledByUserInput:") {
+                let condition = String(timeoutClause.prefix { $0 != "{" })
+                if tapOwner.hasSuffix("/WindowLayoutService.swift") {
+                    suite.expect(condition.contains("if SessionActivity.shared.isActive, AXIsProcessTrusted(), let pointerTap")
+                            && rearm.contains("CGEvent.tapEnable(tap: pointerTap, enable: true)"),
+                           "\(tapOwner) only re-arms the pointer tap in an active, authorised session")
+                } else {
+                    suite.expect(condition.contains("if !drainingNativeKeys, SessionActivity.shared.isActive, AXIsProcessTrusted(), let tap")
+                            && rearm.contains("CGEvent.tapEnable(tap: tap, enable: true)"),
+                           "\(tapOwner) only re-arms an authorised, active tap outside the key drain")
+                }
+                rearm = condition + rearm
             }
             let usesSwitcherPolicy = tapOwner.hasSuffix("/AppSwitcher.swift") && rearm.contains("if self.tapIsWanted,")
             let sessionCheck = usesSwitcherPolicy

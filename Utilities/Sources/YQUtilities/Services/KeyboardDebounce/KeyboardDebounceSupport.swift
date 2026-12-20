@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Separate held-key and release filtering from key history expiry.
 
 import Foundation
 
@@ -13,23 +14,17 @@ struct KeyboardDebounceConfig: Equatable {
     }
 
     static func decodeKeyWindows(_ raw: String) -> [Int64: Int] {
-        var result: [Int64: Int] = [:]
-        for part in raw.split(separator: ",") {
-            let pieces = part.split(separator: ":", maxSplits: 1).map(String.init)
-            guard pieces.count == 2,
-                  let keyCode = Int64(pieces[0]),
-                  let window = Int(pieces[1]) else { continue }
-            result[keyCode] = Defaults.sanitizedKeyboardDebounceWindow(window)
+        raw.split(separator: ",").reduce(into: [:]) { windows, pair in
+            let fields = pair.split(separator: ":", maxSplits: 1)
+            guard fields.count == 2, let code = Int64(fields[0]), let ms = Int(fields[1]) else { return }
+            windows[code] = Defaults.sanitizedKeyboardDebounceWindow(ms)
         }
-        return result
     }
 
     static func encodeKeyWindows(_ windows: [Int64: Int]) -> String {
-        windows
-            .map { (key: $0.key, value: Defaults.sanitizedKeyboardDebounceWindow($0.value)) }
-            .sorted { $0.key < $1.key }
-            .map { "\($0.key):\($0.value)" }
-            .joined(separator: ",")
+        windows.sorted { $0.key < $1.key }.map { code, ms in
+            "\(code):\(Defaults.sanitizedKeyboardDebounceWindow(ms))"
+        }.joined(separator: ",")
     }
 }
 
@@ -39,21 +34,37 @@ struct KeyboardDebounceState {
         case keyUp
     }
 
-    private struct KeyState {
-        var isDown = false
-        var lastAcceptedPress: UInt64?
-        var lastAcceptedRelease: UInt64?
-        var lastEventTimestamp: UInt64?
+    private struct History {
+        var seen: UInt64
+        var held = false
+        var press: UInt64?
+        var release: UInt64?
+
+        // A repeat can resume a hold even with no recorded press. Preserve
+        // both anchors until a new physical press or release replaces one.
+        mutating func accept(_ event: EventKind, repeating: Bool, window: UInt64,
+                             followsSameKey: Bool) -> Bool {
+            switch event {
+            case .keyUp:
+                if held { release = seen }
+                held = false
+            case .keyDown where repeating:
+                held = true
+            case .keyDown:
+                if held, let press, seen - press < window { return false }
+                if followsSameKey, let release, seen - release < window { return false }
+                press = seen
+                held = true
+            }
+            return true
+        }
     }
 
-    private static let staleStateGapNanoseconds: UInt64 = 5_000_000_000
-
-    private var stateByKey: [Int64: KeyState] = [:]
-    private var lastAcceptedKeyCode: Int64?
+    private var histories: [Int64: History] = [:]
+    private var mostRecentPress: Int64?
 
     mutating func reset() {
-        stateByKey.removeAll()
-        lastAcceptedKeyCode = nil
+        self = Self()
     }
 
     mutating func shouldSuppress(keyCode: Int64,
@@ -74,75 +85,24 @@ struct KeyboardDebounceState {
                                  event: EventKind,
                                  timestampNanoseconds: UInt64,
                                  config: KeyboardDebounceConfig) -> Bool {
-        guard config.enabled else {
-            stateByKey.removeValue(forKey: keyCode)
-            if lastAcceptedKeyCode == keyCode {
-                lastAcceptedKeyCode = nil
+        let now = timestampNanoseconds
+        var history = histories[keyCode] ?? History(seen: now)
+        if !config.enabled || now < history.seen || now - history.seen > 5_000_000_000 {
+            if mostRecentPress == keyCode { mostRecentPress = nil }
+            guard config.enabled else {
+                histories[keyCode] = nil
+                return false
             }
-            return false
+            history = History(seen: now)
         }
-
-        var keyState = sanitizedState(for: keyCode, timestamp: timestampNanoseconds)
-        defer {
-            keyState.lastEventTimestamp = timestampNanoseconds
-            stateByKey[keyCode] = keyState
-        }
-
-        guard event == .keyDown else {
-            if keyState.isDown {
-                keyState.isDown = false
-                keyState.lastAcceptedRelease = timestampNanoseconds
-            }
-            return false
-        }
-
-        guard !isAutoRepeat else {
-            keyState.isDown = true
-            return false
-        }
-
-        let window = UInt64(config.windowMs(for: keyCode)) * 1_000_000
-        guard window > 0 else {
-            keyState.isDown = true
-            keyState.lastAcceptedPress = timestampNanoseconds
-            lastAcceptedKeyCode = keyCode
-            return false
-        }
-
-        if keyState.isDown,
-           let press = keyState.lastAcceptedPress,
-           timestampNanoseconds >= press,
-           timestampNanoseconds - press < window {
-            return true
-        }
-
-        if let release = keyState.lastAcceptedRelease,
-           lastAcceptedKeyCode == keyCode,
-           timestampNanoseconds >= release,
-           timestampNanoseconds - release < window {
-            return true
-        }
-
-        keyState.isDown = true
-        keyState.lastAcceptedPress = timestampNanoseconds
-        lastAcceptedKeyCode = keyCode
-        return false
-    }
-
-    private mutating func sanitizedState(for keyCode: Int64,
-                                         timestamp: UInt64) -> KeyState {
-        var keyState = stateByKey[keyCode] ?? KeyState()
-        guard let previousTimestamp = keyState.lastEventTimestamp else {
-            return keyState
-        }
-        if timestamp < previousTimestamp
-            || timestamp - previousTimestamp > Self.staleStateGapNanoseconds {
-            keyState = KeyState()
-            if lastAcceptedKeyCode == keyCode {
-                lastAcceptedKeyCode = nil
-            }
-        }
-        return keyState
+        history.seen = now
+        let physicalPress = event == .keyDown && !isAutoRepeat
+        let window = physicalPress ? UInt64(config.windowMs(for: keyCode)) * 1_000_000 : 0
+        let accepted = history.accept(event, repeating: isAutoRepeat, window: window,
+                                      followsSameKey: mostRecentPress == keyCode)
+        histories[keyCode] = history
+        if physicalPress && accepted { mostRecentPress = keyCode }
+        return !accepted
     }
 }
 

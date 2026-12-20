@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Parse GIF records in place and track the active frame source.
+// Modified by YQ Software Solutions on 2026-12-20: Parse each encoded GIF chunk directly from ImageIO storage.
 
 import CoreGraphics
 import Foundation
@@ -34,12 +36,27 @@ final class RecorderGIFWriter {
     /// The last frame of the previous chunk. It is written once the next
     /// chunk shows whether it has to clear the canvas behind it.
     private var held: (picture: Picture, image: CGImage)?
-    private var canvas: (width: Int, height: Int)?
+    private struct Canvas: Equatable {
+        let width: Int
+        let height: Int
+
+        init(_ width: Int, _ height: Int) throws {
+            guard (1...65535).contains(width), (1...65535).contains(height) else {
+                throw Failure.invalidFrame
+            }
+            self.width = width
+            self.height = height
+        }
+    }
+
+    private enum Input {
+        case empty, raster(Canvas), indexed(Canvas?), closed
+    }
+
+    private var input: Input = .empty
     private var globalTable: Data?
     private var headerWritten = false
     private var emitted = 0
-    private var closed = false
-    private var usesEncodedFrames = false
 
     init(url: URL, fps: Int, framesPerChunk: Int = RecorderGIFWriter.framesPerChunk) throws {
         guard (1...100).contains(fps), framesPerChunk > 0 else { throw Failure.invalidFrame }
@@ -56,16 +73,11 @@ final class RecorderGIFWriter {
     deinit { try? file.close() }
 
     func append(_ image: CGImage) throws {
-        guard !closed, !usesEncodedFrames else { throw Failure.closed }
-        if let canvas {
-            guard canvas.width == image.width, canvas.height == image.height else {
-                throw Failure.invalidFrame
-            }
-        } else {
-            guard (1...0xFFFF).contains(image.width), (1...0xFFFF).contains(image.height) else {
-                throw Failure.invalidFrame
-            }
-            canvas = (image.width, image.height)
+        switch input {
+        case .closed, .indexed: throw Failure.closed
+        case .empty: input = .raster(try Canvas(image.width, image.height))
+        case .raster(let size):
+            guard image.width == size.width, image.height == size.height else { throw Failure.invalidFrame }
         }
         let bytes = Double(image.bytesPerRow) * Double(image.height)
         if !pending.isEmpty, pendingBytes + bytes > Self.maximumPendingBytes { try flush() }
@@ -75,7 +87,7 @@ final class RecorderGIFWriter {
     }
 
     func finish() throws {
-        guard !closed else { throw Failure.closed }
+        if case .closed = input { throw Failure.closed }
         try flush()
         guard held != nil || emitted > 0 else { throw Failure.empty }
         if let last = held { try emit(last.picture) }
@@ -83,25 +95,31 @@ final class RecorderGIFWriter {
         try file.write(contentsOf: Data([0x3B]))
         try file.synchronize()
         try file.close()
-        closed = true
+        input = .closed
     }
 
     /// Indexed, opaque frames from the fast encoder. Their delta transparency
     /// retains the previous picture; a palette change starts a full picture.
     func appendEncodedFrames(_ chunks: [Chunk]) throws {
-        guard !closed, pending.isEmpty, held == nil else { throw Failure.closed }
-        usesEncodedFrames = true
+        var expected: Canvas?
+        switch input {
+        case .empty: input = .indexed(nil)
+        case .indexed(let size): expected = size
+        case .raster, .closed: throw Failure.closed
+        }
+
         for chunk in chunks {
-            guard (1...65535).contains(chunk.width), (1...65535).contains(chunk.height),
-                  chunk.frames.count == 1, let frame = chunk.frames.first,
-                  frame.disposal == 1 else { throw Failure.invalidFrame }
-            if let canvas {
-                guard chunk.width == canvas.width, chunk.height == canvas.height
-                else { throw Failure.invalidFrame }
+            let size = try Canvas(chunk.width, chunk.height)
+            guard chunk.frames.count == 1, let frame = chunk.frames.first, frame.disposal == 1 else {
+                throw Failure.invalidFrame
+            }
+            if let expected {
+                guard expected == size else { throw Failure.invalidFrame }
             } else {
-                guard frame.covers(width: chunk.width, height: chunk.height)
-                else { throw Failure.invalidFrame }
-                canvas = (chunk.width, chunk.height)
+                // A delta has no reference until a complete picture arrives.
+                guard frame.covers(width: size.width, height: size.height) else { throw Failure.invalidFrame }
+                expected = size
+                input = .indexed(size)
             }
             if !headerWritten { try writeHeader(chunk) }
             try emit(picture(for: frame, in: chunk))
@@ -115,7 +133,7 @@ final class RecorderGIFWriter {
     }
 
     private func flush() throws {
-        guard !pending.isEmpty, let canvas else { return }
+        guard !pending.isEmpty, case .raster(let canvas) = input else { return }
         // ImageIO's autoreleased quantizer and frame data must be released on
         // every chunk, including exports run on a long-lived worker task.
         try autoreleasepool {
@@ -159,26 +177,27 @@ final class RecorderGIFWriter {
     }
 
     private func picture(for frame: Frame, in chunk: Chunk) throws -> Picture {
-        var block = frame.descriptor
-        if let local = frame.localTable {
-            block.append(local)
-        } else if let table = chunk.globalTable {
-            if table != globalTable {
-                let flags = block[block.startIndex + 9]
-                block[block.startIndex + 9] = (flags & 0x60) | 0x80 | (chunk.screen[chunk.screen.startIndex] & 7)
-                block.append(table)
+        var descriptor = frame.descriptor
+        var palette = frame.localTable
+        if palette == nil {
+            guard let inherited = chunk.globalTable else { throw Failure.invalidFrame }
+            if inherited != globalTable {
+                // Promote the chunk table to a local one, preserving the
+                // interlace and sort flags on this particular image.
+                let flags = descriptor.startIndex + 9
+                guard let screen = chunk.screen.first, descriptor.indices.contains(flags) else {
+                    throw Failure.invalidFrame
+                }
+                descriptor[flags] = 0x80 | (descriptor[flags] & 0x60) | (screen & 7)
+                palette = inherited
             }
-        } else {
-            throw Failure.invalidFrame
         }
-        block.append(frame.pixels)
-        return Picture(disposal: frame.disposal, transparency: frame.transparency,
-                       transparentIndex: frame.transparentIndex, block: block)
+        return Picture(disposal: frame.disposal, frame: frame, descriptor: descriptor, palette: palette)
     }
 
     private func clearingPicture(of image: CGImage) throws -> Picture {
         let single = try Self.encode([image])
-        guard let canvas, single.frames.count == 1,
+        guard case .raster(let canvas) = input, single.frames.count == 1,
               single.frames[0].covers(width: canvas.width, height: canvas.height) else {
             throw Failure.invalidFrame
         }
@@ -190,28 +209,41 @@ final class RecorderGIFWriter {
     private func emit(_ picture: Picture) throws {
         // GIF ticks are centiseconds. Quantize the cumulative clock, not
         // each delay, so 12/15 fps do not drift over a long recording.
-        let start = (Double(emitted) * 100 / Double(fps)).rounded()
-        let end = (Double(emitted + 1) * 100 / Double(fps)).rounded()
-        var block = Data([0x21, 0xF9, 4, ((picture.disposal & 7) << 2) | picture.transparency])
-        block.append(contentsOf: Self.word(Int(end - start)))
-        block.append(contentsOf: [picture.transparentIndex, 0])
-        block.append(picture.block)
+        // The delay pattern repeats every second. Work within that second
+        // using integer half-up rounding even for rates that do not divide 100.
+        let phase = emitted % fps
+        let roundedStart = (phase * 100 + fps / 2) / fps
+        let delay = ((phase + 1) * 100 + fps / 2) / fps - roundedStart
+        // Assemble the control record and compressed image in one buffer.
+        let frame = picture.frame
+        let prefixSize = 8 + picture.descriptor.count + (picture.palette?.count ?? 0)
+        var block = Data(capacity: prefixSize + frame.pixels.count)
+        let flags = ((picture.disposal & 7) << 2) | frame.transparency
+        block.append(contentsOf: [0x21, 0xf9, 4, flags])
+        block.append(contentsOf: Self.word(delay))
+        block.append(contentsOf: [frame.transparentIndex, 0])
+        block.append(picture.descriptor)
+        if let palette = picture.palette { block.append(palette) }
+        block.append(frame.pixels)
         try file.write(contentsOf: block)
         emitted += 1
     }
 
     private static func encode(_ images: [CGImage]) throws -> Chunk {
-        let data = NSMutableData()
-        guard let encoder = CGImageDestinationCreateWithData(
-            data as CFMutableData, UTType.gif.identifier as CFString, images.count, nil) else {
-            throw Failure.invalidFrame
+        let storage = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            storage, UTType.gif.identifier as CFString, images.count, nil
+        ) else { throw Failure.invalidFrame }
+        for frame in images {
+            CGImageDestinationAddImage(destination, frame, nil)
         }
-        for image in images { CGImageDestinationAddImage(encoder, image, nil) }
-        guard CGImageDestinationFinalize(encoder) else { throw Failure.invalidFrame }
-        // Bridging NSMutableData to Data would copy the whole chunk once more.
-        return try withExtendedLifetime(data) {
-            try chunk(from: Data(bytesNoCopy: data.mutableBytes, count: data.length,
-                                 deallocator: .none))
+        guard CGImageDestinationFinalize(destination) else { throw Failure.invalidFrame }
+
+        // Read ImageIO's buffer directly. GIFReader copies the fields retained by Chunk.
+        return try withExtendedLifetime(storage) {
+            let bytes = UnsafeRawBufferPointer(start: storage.bytes, count: storage.length)
+            var reader = GIFReader(bytes: bytes)
+            return try reader.read()
         }
     }
 
@@ -222,29 +254,28 @@ final class RecorderGIFWriter {
         case .none, .noneSkipFirst, .noneSkipLast: return false
         default: break
         }
+
+        // Only coverage affects disposal. Draw one byte per pixel and clear
+        // conservatively if Quartz cannot produce a coverage plane.
         let width = image.width, height = image.height
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height,
-                                          bitsPerComponent: 8, bytesPerRow: width * 4,
-                                          space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            else { return false }
-            context.setBlendMode(.copy)
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
+        var coverage = [UInt8](repeating: 0, count: width * height)
+        return coverage.withUnsafeMutableBytes { bytes in
+            guard let mask = CGContext(data: bytes.baseAddress, width: width, height: height,
+                                       bitsPerComponent: 8, bytesPerRow: width,
+                                       space: CGColorSpaceCreateDeviceGray(),
+                                       bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue)
+            else { return true }
+            mask.setBlendMode(.copy)
+            mask.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return bytes.contains { $0 != .max }
         }
-        // Unknown is treated as transparent: clearing is always correct.
-        guard drawn else { return true }
-        return stride(from: 3, to: pixels.count, by: 4).contains { pixels[$0] < 255 }
     }
 
     private struct Picture {
         var disposal: UInt8
-        let transparency: UInt8
-        let transparentIndex: UInt8
-        /// Image descriptor, color table and LZW data, ready to append.
-        let block: Data
+        let frame: Frame
+        let descriptor: Data
+        let palette: Data?
     }
 
     struct Frame {
@@ -280,89 +311,107 @@ final class RecorderGIFWriter {
     /// broken animation. The compressed bytes and interlace flag are kept
     /// verbatim.
     static func chunk(from data: Data) throws -> Chunk {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 13,
-              ["GIF87a", "GIF89a"].contains(String(decoding: bytes[0..<6], as: UTF8.self)) else {
-            throw Failure.invalidFrame
+        try data.withUnsafeBytes { bytes in
+            var reader = GIFReader(bytes: bytes)
+            return try reader.read()
         }
-        func word(at offset: Int) -> Int { Int(bytes[offset]) | Int(bytes[offset + 1]) << 8 }
-        func tableLength(_ flags: UInt8) -> Int {
-            flags & 0x80 == 0 ? 0 : 3 * (1 << (Int(flags & 7) + 1))
-        }
-        func skipBlocks(_ offset: inout Int) throws {
-            while offset < bytes.count {
-                let length = Int(bytes[offset])
-                offset += 1
-                guard length <= bytes.count - offset else { throw Failure.invalidFrame }
-                offset += length
-                if length == 0 { return }
-            }
-            throw Failure.invalidFrame
+    }
+
+    /// Borrow the encoded buffer only during parsing. Copy just the fields
+    /// that escape, including when the encoder owns the underlying memory.
+    private struct GIFReader {
+        let bytes: UnsafeRawBufferPointer
+        var position = 0
+
+        struct Control {
+            var flags: UInt8 = 0
+            var index: UInt8 = 0
         }
 
-        let width = word(at: 6), height = word(at: 8)
-        guard width > 0, height > 0 else { throw Failure.invalidFrame }
-        let globalLength = tableLength(bytes[10])
-        guard globalLength <= bytes.count - 13 else { throw Failure.invalidFrame }
-        let globalTable = globalLength > 0 ? Data(bytes[13..<(13 + globalLength)]) : nil
-        var offset = 13 + globalLength
-        var disposal: UInt8 = 0, transparency: UInt8 = 0, transparentIndex: UInt8 = 0
-        var frames: [Frame] = []
-
-        while offset < bytes.count {
-            switch bytes[offset] {
-            case 0x21:
-                guard offset + 2 < bytes.count else { throw Failure.invalidFrame }
-                let label = bytes[offset + 1]
-                offset += 2
-                if label == 0xF9 {
-                    guard offset + 6 <= bytes.count, bytes[offset] == 4,
-                          bytes[offset + 5] == 0 else { throw Failure.invalidFrame }
-                    disposal = (bytes[offset + 1] >> 2) & 7
-                    transparency = bytes[offset + 1] & 1
-                    transparentIndex = bytes[offset + 4]
-                }
-                try skipBlocks(&offset)
-            case 0x2C:
-                guard offset + 10 <= bytes.count else { throw Failure.invalidFrame }
-                let left = word(at: offset + 1), top = word(at: offset + 3)
-                let frameWidth = word(at: offset + 5), frameHeight = word(at: offset + 7)
-                guard frameWidth > 0, frameHeight > 0,
-                      left + frameWidth <= width, top + frameHeight <= height else {
-                    throw Failure.invalidFrame
-                }
-                let descriptor = Data(bytes[offset..<(offset + 10)])
-                let localLength = tableLength(bytes[offset + 9])
-                offset += 10
-                guard localLength <= bytes.count - offset else { throw Failure.invalidFrame }
-                let localTable = localLength > 0 ? Data(bytes[offset..<(offset + localLength)]) : nil
-                offset += localLength
-                let entries = (localLength > 0 ? localLength : globalLength) / 3
-                guard entries > 0, transparency == 0 || Int(transparentIndex) < entries,
-                      offset < bytes.count, (2...8).contains(bytes[offset]) else {
-                    throw Failure.invalidFrame
-                }
-                let pixelsStart = offset
-                offset += 1 // LZW minimum code size
-                try skipBlocks(&offset)
-                frames.append(Frame(disposal: disposal, transparency: transparency,
-                                    transparentIndex: transparentIndex,
-                                    left: left, top: top, width: frameWidth, height: frameHeight,
-                                    descriptor: descriptor, localTable: localTable,
-                                    pixels: Data(bytes[pixelsStart..<offset])))
-                // A graphic control extension applies to the next image only.
-                disposal = 0
-                transparency = 0
-                transparentIndex = 0
-            case 0x3B:
-                guard offset + 1 == bytes.count, !frames.isEmpty else { throw Failure.invalidFrame }
-                return Chunk(width: width, height: height, screen: Data(bytes[10..<13]),
-                             globalTable: globalTable, frames: frames)
-            default:
+        mutating func read() throws -> Chunk {
+            let signature = try take(6)
+            guard signature == Data("GIF89a".utf8) || signature == Data("GIF87a".utf8) else {
                 throw Failure.invalidFrame
             }
+            let canvas = try Canvas(word(), word())
+            let screen = try take(3)
+            let global = try table(screen[0])
+            var control = Control()
+            var images = [Frame]()
+            while true {
+                switch try byte() {
+                case 0x3b:
+                    guard !images.isEmpty, position == bytes.count else { throw Failure.invalidFrame }
+                    return Chunk(width: canvas.width, height: canvas.height, screen: screen,
+                                 globalTable: global, frames: images)
+                case 0x21:
+                    if try byte() == 0xf9 {
+                        let record = try take(6)
+                        guard record[0] == 4, record[5] == 0 else { throw Failure.invalidFrame }
+                        control = Control(flags: record[1], index: record[4])
+                    } else {
+                        try skipPayload()
+                    }
+                case 0x2c:
+                    images.append(try image(on: canvas, global: global, control: control))
+                    control = Control()
+                default: throw Failure.invalidFrame
+                }
+            }
         }
-        throw Failure.invalidFrame
+
+        mutating func image(on canvas: Canvas, global: Data?, control: Control) throws -> Frame {
+            let start = position - 1
+            let x = try word(), y = try word()
+            let size = try Canvas(word(), word())
+            guard x + size.width <= canvas.width, y + size.height <= canvas.height else {
+                throw Failure.invalidFrame
+            }
+            let packed = try byte()
+            let descriptor = Data(bytes[start..<position])
+            let local = try table(packed)
+            let transparent = control.flags & 1
+            let payload = position
+            guard let colors = local ?? global,
+                  transparent == 0 || Int(control.index) < colors.count / 3,
+                  (2...8).contains(try byte()) else { throw Failure.invalidFrame }
+            try skipPayload()
+            return Frame(disposal: (control.flags >> 2) & 7, transparency: transparent,
+                         transparentIndex: control.index, left: x, top: y,
+                         width: size.width, height: size.height, descriptor: descriptor,
+                         localTable: local, pixels: Data(bytes[payload..<position]))
+        }
+
+        mutating func byte() throws -> UInt8 {
+            guard position < bytes.count else { throw Failure.invalidFrame }
+            defer { position += 1 }
+            return bytes[position]
+        }
+
+        mutating func word() throws -> Int {
+            let low = try byte()
+            return try Int(low) + 256 * Int(byte())
+        }
+
+        mutating func take(_ length: Int) throws -> Data {
+            guard length <= bytes.count - position else { throw Failure.invalidFrame }
+            defer { position += length }
+            return Data(bytes[position..<(position + length)])
+        }
+
+        mutating func table(_ packed: UInt8) throws -> Data? {
+            guard packed & 0x80 != 0 else { return nil }
+            return try take(6 << Int(packed & 7))
+        }
+
+        mutating func skipPayload() throws {
+            while true {
+                let count = try Int(byte())
+                if count == 0 { return }
+                guard count <= bytes.count - position else { throw Failure.invalidFrame }
+                position += count
+            }
+        }
     }
 
     private static func word(_ value: Int) -> [UInt8] {

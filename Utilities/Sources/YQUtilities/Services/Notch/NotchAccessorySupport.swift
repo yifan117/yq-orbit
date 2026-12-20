@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: track known accessories separately from low battery episodes.
+// Modified by YQ Software Solutions on 2026-12-20. Classify peripherals by device type and input capabilities.
 
 import Foundation
 
@@ -12,21 +14,24 @@ enum NotchAccessorySupport {
             && defaults.bool(forKey: DefaultsKey.notchAccessoriesEnabled)
     }
 
+    // Check specific models before the family name they contain.
+    private static let audioSymbols = [
+        (model: "airpods max", symbol: "airpodsmax"),
+        (model: "airpods pro", symbol: "airpodspro"),
+        (model: "airpods", symbol: "airpods")
+    ]
+
     static func symbol(for kind: PeripheralBatteryKind, name: String) -> String {
-        let kind = kind == .device
-            ? PeripheralBatterySupport.kind(product: name, primaryUsagePage: nil, primaryUsage: nil, usagePairs: [])
-            : kind
-        switch kind {
-        case .audio:
-            let model = name.lowercased()
-            if model.contains("airpods max") { return "airpodsmax" }
-            if model.contains("airpods pro") { return "airpodspro" }
-            if model.contains("airpods") { return "airpods" }
-            return "headphones"
+        let category = kind != .device ? kind : PeripheralBatterySupport.kind(
+            product: name, primaryUsagePage: nil, primaryUsage: nil, usagePairs: [])
+        switch category {
         case .keyboard: return "keyboard"
         case .mouse: return "computermouse"
         case .trackpad: return "rectangle.and.hand.point.up.left"
         case .device: return "dot.radiowaves.left.and.right"
+        case .audio:
+            let label = name.lowercased()
+            return audioSymbols.first { label.contains($0.model) }?.symbol ?? "headphones"
         }
     }
 
@@ -45,24 +50,33 @@ enum NotchAccessorySupport {
     static func symbol(name: String, majorClass: UInt32, minorClass: UInt32) -> String {
         let named = PeripheralBatterySupport.kind(product: name, primaryUsagePage: nil, primaryUsage: nil, usagePairs: [])
         guard named == .device else { return symbol(for: named, name: name) }
-        switch (majorClass, minorClass) {
-        case (0x04, 0x04): return "mic"
-        case (0x04, 0x05), (0x04, 0x07), (0x04, 0x0A): return "hifispeaker"
-        case (0x04, 0x08): return "car"
-        case (0x04, 0x0E), (0x04, 0x0F): return "tv"
-        case (0x04, 0x12): return "gamecontroller"
-        case (0x04, 0x01), (0x04, 0x02), (0x04, 0x06): return symbol(for: .audio, name: name)
-        case (0x05, let minor) where [0x01, 0x02].contains(minor & 0x0F): return "gamecontroller"
-        case (0x05, let minor) where minor & 0x0F == 0x03: return "av.remote"
-        case (0x05, let minor) where minor & 0x30 == 0x20:
-            return minor & 0x0F == 0x05 ? symbol(for: .trackpad, name: name) : symbol(for: .mouse, name: name)
-        case (0x05, let minor) where minor & 0x10 != 0: return symbol(for: .keyboard, name: name)
-        case (0x06, let minor) where minor & 0x20 != 0: return "printer"
-        case (0x07, 0x01): return "applewatch"
-        case (0x07, 0x05): return "eyeglasses"
-        case (0x08, _): return "gamecontroller"
-        default: return symbol(for: .device, name: name)
+        if majorClass == 0x05 {
+            // The low nibble identifies the peripheral. The high bits
+            // distinguish a pointing device from a keyboard.
+            let type = minorClass & 0x0F
+            if type == 1 || type == 2 { return "gamecontroller" }
+            if type == 3 { return "av.remote" }
+            if minorClass & 0x30 == 0x20 { return symbol(for: type == 5 ? .trackpad : .mouse, name: name) }
+            if minorClass & 0x10 != 0 { return symbol(for: .keyboard, name: name) }
         }
+        switch majorClass {
+        case 0x04:
+            switch minorClass {
+            case 1, 2, 6: return symbol(for: .audio, name: name)
+            case 4: return "mic"
+            case 5, 7, 10: return "hifispeaker"
+            case 8: return "car"
+            case 14, 15: return "tv"
+            case 18: return "gamecontroller"
+            default: break
+            }
+        case 0x06 where minorClass & 0x20 != 0: return "printer"
+        case 0x07 where minorClass == 1: return "applewatch"
+        case 0x07 where minorClass == 5: return "eyeglasses"
+        case 0x08: return "gamecontroller"
+        default: break
+        }
+        return symbol(for: .device, name: name)
     }
 
     static func identity(_ device: PeripheralBatteryDevice) -> String {
@@ -75,8 +89,11 @@ enum NotchAccessorySupport {
 /// Missing telemetry is not a disconnection or a recharge. A low episode
 /// survives both, until an actual reading reaches the recovery threshold.
 struct NotchAccessoryBatteryState {
-    private var lowEpisodes: [String: Bool] = [:]
-    private var insertionOrder: [String] = []
+    // Keep a bounded FIFO of known devices. Membership in the low set
+    // means a new warning must wait for a measured recovery.
+    private var known = Set<String>()
+    private var low = Set<String>()
+    private var order: [String] = []
     private var lastObservation: [String: TimeInterval] = [:]
 
     func isFresh(_ device: PeripheralBatteryDevice, in sample: PeripheralBatterySample,
@@ -99,21 +116,23 @@ struct NotchAccessoryBatteryState {
         var alerts: [PeripheralBatteryDevice] = []
         for device in devices where (0...100).contains(device.percent) {
             let key = NotchAccessorySupport.identity(device)
-            guard let low = lowEpisodes[key] else {
-                lowEpisodes[key] = device.percent <= NotchAccessorySupport.lowThreshold
-                insertionOrder.append(key)
-                if insertionOrder.count > 128 {
-                    let oldest = insertionOrder.removeFirst()
-                    lowEpisodes.removeValue(forKey: oldest)
-                    lastObservation.removeValue(forKey: oldest)
+            let baseline = known.insert(key).inserted
+            if baseline {
+                order.append(key)
+                if order.count > 128 {
+                    let expired = order.removeFirst()
+                    known.remove(expired)
+                    low.remove(expired)
+                    lastObservation.removeValue(forKey: expired)
                 }
-                continue
             }
-            if device.percent >= NotchAccessorySupport.recoveryThreshold {
-                lowEpisodes[key] = false
-            } else if device.percent <= NotchAccessorySupport.lowThreshold, !low {
-                lowEpisodes[key] = true
-                alerts.append(device)
+            switch device.percent {
+            case ...NotchAccessorySupport.lowThreshold:
+                if low.insert(key).inserted && !baseline { alerts.append(device) }
+            case NotchAccessorySupport.recoveryThreshold...:
+                low.remove(key)
+            default:
+                break
             }
         }
         return PeripheralBatterySupport.sorted(alerts)

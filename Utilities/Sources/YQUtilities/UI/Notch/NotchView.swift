@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share compact activity dispatch with mirrors and apply page minimums in one place.
 
 import AppKit
 import SwiftUI
@@ -232,32 +233,9 @@ struct NotchView: View {
     private var companionSwap: AnyTransition { service.mascotAtRest ? .notchFadeThrough : .opacity }
 
     /// `size` is the capsule's; a hanging strip keeps the camera's geometry.
-    @ViewBuilder private func activityStrip(_ activity: NotchCompactActivity, size: CGSize) -> some View {
-        if floats {
-            switch activity {
-            case .timer: NotchCapsuleTimerStrip(service: service, size: size)
-            case .watch: NotchCapsuleWatchStrip(service: service, size: size)
-            case .downloads: NotchCapsuleDownloadStrip(service: service, size: size)
-            case .agents: NotchCapsuleAgentStrip(service: service, size: size)
-            case .calendar: NotchCapsuleCalendarStrip(service: service, size: size)
-            case .music: NotchCapsuleMusicStrip(service: service, size: size, interactive: true)
-            case .keepAwake: NotchCapsuleKeepAwakeStrip(service: service, size: size)
-            }
-        } else {
-            // Handed down, the wings stay as they were drawn while a strip
-            // whose activity just ended leaves, instead of following the
-            // service to an island with no activity, where they are empty.
-            let geometry = service.compactActivityGeometry
-            switch activity {
-            case .timer: NotchTimerStrip(service: service, displayGeometry: geometry)
-            case .watch: NotchWatchStrip(service: service, displayGeometry: geometry)
-            case .downloads: NotchDownloadStrip(service: service, displayGeometry: geometry)
-            case .agents: NotchAgentStrip(service: service, displayGeometry: geometry)
-            case .calendar: NotchCalendarStrip(service: service, displayGeometry: geometry)
-            case .music: NotchMusicStrip(service: service, displayGeometry: geometry, interactive: true)
-            case .keepAwake: NotchKeepAwakeStrip(service: service, displayGeometry: geometry)
-            }
-        }
+    private func activityStrip(_ activity: NotchCompactActivity, size: CGSize) -> some View {
+        NotchActivitySurface(service: service, activity: activity, size: size, floating: floats,
+                             geometry: floats ? nil : service.compactActivityGeometry, interactive: true)
     }
 
     private var compact: some View { NotchRestingStrip(service: service) }
@@ -291,28 +269,13 @@ struct NotchView: View {
         let topFeedback = readsBelow ? nil : feedback
         let bottomFeedback = readsBelow ? feedback : nil
         let wraps = geometry.pageTop == .wrapsCamera
-        return page
-            .frame(width: contentSize.width, height: contentSize.height, alignment: .top)
-            .clipShape(NotchPageClip(top: geometry.pageTopInset))
-            // With no title on screen, VoiceOver still names the page.
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(pageName)
-            // The island's own actions sit in its secondary-click menu, with
-            // no button of their own in the row; VoiceOver lists them here.
-            .accessibilityAction(named: service.pinned ? text.unpin : text.pin) { service.pinned.toggle() }
-            .accessibilityAction(named: l10n.s.menuSettings) { service.openSettings() }
-            .accessibilityAction(named: text.collapse) { service.collapse() }
-            .padding(.top, geometry.pageTopInset - geometry.headerTopInset)
+
+        return expandedPage(geometry: geometry, size: contentSize)
             .overlayPreferenceValue(NotchBandKey.self, alignment: .top) { items in
                 if geometry.headerRowHeight > 0 {
                     bandRow(items, band: band, wraps: wraps, feedback: topFeedback)
-                } else if let feedback = topFeedback {
-                    // With no row, the reading covers the page's top corner on
-                    // the side a row would give it, for the moment it shows.
-                    NotchExpandedLevelView(notice: feedback)
-                        .padding(.horizontal, 10)
-                        .frame(width: 170, height: 28)
-                        .background(.black, in: Capsule())
+                } else if let topFeedback {
+                    levelCapsule(topFeedback)
                         .frame(maxWidth: .infinity, alignment: wraps ? .trailing : .leading)
                 }
             }
@@ -321,23 +284,37 @@ struct NotchView: View {
             .padding(.top, geometry.headerTopInset)
             .padding(.bottom, NotchLayout.bottomInset)
             .frame(width: expandedSize.width, height: expandedSize.height, alignment: .top)
-            // The island grows by the row while the reading shows there.
             .overlay(alignment: .bottom) {
-                if let feedback = bottomFeedback {
-                    NotchExpandedLevelView(notice: feedback)
-                        .padding(.horizontal, 10)
-                        .frame(width: 170, height: 28)
-                        .background(.black, in: Capsule())
-                        .padding(.bottom, NotchLayout.bottomInset)
+                if let bottomFeedback {
+                    levelCapsule(bottomFeedback).padding(.bottom, NotchLayout.bottomInset)
                 }
             }
             .onChange(of: bottomFeedback != nil, initial: true) { _, shows in service.setLevelRowVisible(shows) }
             .contentShape(Rectangle())
             .contextMenu { NotchIslandContextMenu() }
-            // Opening the island makes its panel key, so Keyboard navigation would ring
-            // the first control. Show the ring once keyboard input begins.
+            // Wait for keyboard input before drawing the first focus ring.
             .focusEffectDisabled(!service.showsKeyboardFocus)
             .onAppear { UpdateService.shared.checkIfStale() }
+    }
+
+    private func expandedPage(geometry: NotchGeometry, size: CGSize) -> some View {
+        page
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .clipShape(NotchPageClip(top: geometry.pageTopInset))
+            // VoiceOver names the page and exposes its secondary-click actions.
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(pageName)
+            .accessibilityAction(named: service.pinned ? text.unpin : text.pin) { service.pinned.toggle() }
+            .accessibilityAction(named: l10n.s.menuSettings) { service.openSettings() }
+            .accessibilityAction(named: text.collapse) { service.collapse() }
+            .padding(.top, geometry.pageTopInset - geometry.headerTopInset)
+    }
+
+    private func levelCapsule(_ notice: NotchNotice) -> some View {
+        NotchExpandedLevelView(notice: notice)
+            .padding(.horizontal, 10)
+            .frame(width: 170, height: 28)
+            .background(.black, in: Capsule())
     }
 
     private var pageName: String {
@@ -368,17 +345,12 @@ struct NotchView: View {
     /// update or the pin ends it, around what the page puts there. A page
     /// that wraps the camera lays out the leading side itself.
     private func bandRow(_ items: NotchBandItems, band: NotchBand, wraps: Bool, feedback: NotchNotice?) -> some View {
-        // Across a full row the home page's levels fill the leading side, so
-        // a reading takes the trailing end and they make room for it.
-        let homeRow = !band.besideCamera && service.selected == .controls && !showsDetail
-            && !service.showingSections && !service.modules.isEmpty
-        let homeReading = homeRow
-            ? NotchLayout.homeReadingWidth(levels: NotchSupport.controls().filter(\.isLevel).count, side: band.leadingRoom) : nil
-        let side: HorizontalEdge = wraps || homeReading != nil ? .trailing : .leading
-        let readingWidth = homeReading ?? (band.besideCamera ? band.side : min(band.side, 220))
-        let makesRoom = homeReading != nil && feedback != nil
-        // A level reading covers its side for the moment it shows; the
-        // controls there stay mounted, so a search keeps its focus.
+        let homeWidth = homeFeedbackWidth(in: band)
+        let side: HorizontalEdge = wraps || homeWidth != nil ? .trailing : .leading
+        let width = homeWidth ?? (band.besideCamera ? band.side : min(band.side, 220))
+        let makesRoom = homeWidth != nil && feedback != nil
+
+        // Keep the covered controls mounted so a search retains focus.
         return NotchBandRow(band: band, covered: feedback == nil ? nil : side) {
             if !wraps {
                 bandLeading(band)
@@ -386,33 +358,40 @@ struct NotchView: View {
             }
         } trailing: {
             if makesRoom {
-                Color.clear.frame(width: readingWidth)
+                Color.clear.frame(width: width)
             } else {
-                // The island's own marks follow the page's controls while they
-                // fit their side, never pushing them under the camera; the menu
-                // offers the same actions either way.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) { items.trailing; trailingSections(band); updateControl(band); pinMark }
-                    HStack(spacing: 6) {
-                        items.trailing; trailingSections(band)
-                        NotchUpdateControl(action: service.showUpdate, compact: true); pinMark
-                    }
-                    HStack(spacing: 6) { items.trailing; trailingSections(band); pinMark }
-                    HStack(spacing: 6) { items.trailing; trailingSections(band) }
-                }
+                trailingControls(items, band: band)
             }
         }
-        // The levels ease aside for the reading and back.
         .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: makesRoom)
         .overlay(alignment: side == .leading ? .leading : .trailing) {
             if let feedback {
-                NotchExpandedLevelView(notice: feedback, showsDetail: readingWidth >= NotchLayout.levelReadingDetailWidth)
-                    .frame(width: readingWidth)
+                NotchExpandedLevelView(notice: feedback, showsDetail: width >= NotchLayout.levelReadingDetailWidth)
+                    .frame(width: width)
             }
         }
-        // Drawn here rather than in the page, the row's controls read the
-        // island's language for their dates and numbers, as the page does.
         .environment(\.locale, l10n.language.formattingLocale())
+    }
+
+    // Only a full row of home levels can yield space at its trailing end.
+    private func homeFeedbackWidth(in band: NotchBand) -> CGFloat? {
+        guard !band.besideCamera, service.selected == .controls, !showsDetail,
+              !service.showingSections, !service.modules.isEmpty else { return nil }
+        let count = NotchSupport.controls().filter(\.isLevel).count
+        return NotchLayout.homeReadingWidth(levels: count, side: band.leadingRoom)
+    }
+
+    private func trailingControls(_ items: NotchBandItems, band: NotchBand) -> some View {
+        // Shrink the update button first, then drop it before losing the pin.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) { items.trailing; trailingSections(band); updateControl(band); pinMark }
+            HStack(spacing: 6) {
+                items.trailing; trailingSections(band)
+                NotchUpdateControl(action: service.showUpdate, compact: true); pinMark
+            }
+            HStack(spacing: 6) { items.trailing; trailingSections(band); pinMark }
+            HStack(spacing: 6) { items.trailing; trailingSections(band) }
+        }
     }
 
     /// A page that lays out its leading side itself ends its row with the
@@ -450,40 +429,37 @@ struct NotchView: View {
     /// Keep each page's minimum usable layout reachable when a custom height
     /// or the display leaves less room. The outer silhouette stays unchanged.
     private var pageSize: CGSize {
-        var size = service.contentSize
+        let size = service.contentSize
         guard !showsDetail else { return size }
+        let minimum: CGFloat
         switch service.selected {
         case .controls:
-            let items = NotchSupport.controls()
-            let shortcuts = items.filter { $0 != .music && !$0.isLevel }
-            let levels = items.filter(\.isLevel).count
+            var levels = 0
+            var shortcuts = 0
+            var musicCard = false
+            for control in NotchSupport.controls() {
+                if control.isLevel { levels += 1 }
+                if control == .music { musicCard = true }
+                else if !control.isLevel { shortcuts += 1 }
+            }
             let band = NotchBand(geometry: service.expandedGeometry, contentWidth: size.width)
-            size.height = max(size.height, NotchLayout.controls(
-                hasCards: items.contains(.music), levelRow: NotchLayout.bandLevelCount(levels, band: band) < levels,
-                shortcutCount: shortcuts.count, width: size.width, height: size.height).height)
+            let below = NotchLayout.bandLevelCount(levels, band: band) < levels
+            minimum = NotchLayout.controls(hasCards: musicCard, levelRow: below, shortcutCount: shortcuts,
+                                           width: size.width, height: size.height).height
         case .timer:
             let session = NotchTimerService.shared.session
-            size.height = max(size.height, NotchLayout.timer(
-                mode: session.hasSession ? session.mode : NotchTimerSupport.savedMode(),
-                hasSession: session.hasSession, height: size.height))
-        case .calendar:
-            size.height = max(size.height, NotchLayout.calendarMonthMinimumHeight)
-        case .clipboard:
-            // A complete card with its action row; the search is in the top row.
-            size.height = max(size.height, NotchLayout.clipboardCardHeight)
-        case .mixer:
-            // Shorten the tracks before pushing mute and level controls offscreen.
-            size.height = max(size.height, NotchLayout.mixerMinimumHeight)
+            let mode = session.hasSession ? session.mode : NotchTimerSupport.savedMode()
+            minimum = NotchLayout.timer(mode: mode, hasSession: session.hasSession, height: size.height)
+        case .calendar: minimum = NotchLayout.calendarMonthMinimumHeight
+        case .clipboard: minimum = NotchLayout.clipboardCardHeight
+        case .mixer: minimum = NotchLayout.mixerMinimumHeight
         case .music:
-            size.height = max(size.height, NotchLayout.musicPlayerHeight(band: service.expandedGeometry.musicBandHeight,
-                                                                         playing: music.playback != nil,
-                                                                         showVolume: service.musicShowsVolume))
-        case .files:
-            // One shelf tile and its vertical insets; the actions are in the top row.
-            size.height = max(size.height, 88 + 8)
-        default: break
+            minimum = NotchLayout.musicPlayerHeight(band: service.expandedGeometry.musicBandHeight,
+                                                    playing: music.playback != nil, showVolume: service.musicShowsVolume)
+        case .files: minimum = 88 + 8
+        default: return size
         }
-        return size
+        return CGSize(width: size.width, height: max(size.height, minimum))
     }
 
     private var contentOverflows: Bool { pageSize.height > service.contentSize.height }
@@ -497,19 +473,15 @@ struct NotchView: View {
 
     private var headerFeedback: NotchNotice? {
         guard let notice = service.notice, notice.level != nil,
-              [.volume, .brightness, .keyboardLight].contains(notice.event) else { return nil }
-        // The home page shows its levels in the top row, or just below it,
-        // where they already move with the key; a reading over one would only
-        // repeat it. A level key's event shares its name with the level it moves.
-        // Brightness moves there only while its slider shows the display the
-        // key moved.
-        if service.selected == .controls, !showsDetail, !service.showingSections, !service.modules.isEmpty,
-           let level = NotchControlItem(rawValue: notice.event.rawValue),
-           NotchSupport.controls().contains(level),
-           level != .brightness || BrightnessService.shared.islandSliderShowsFocusedDisplay {
-            return nil
+              let control = NotchControlItem(rawValue: notice.event.rawValue), control.isLevel else { return nil }
+
+        // Only a visible control showing this very reading can replace header feedback.
+        guard service.selected == .controls, !showsDetail, !service.showingSections,
+              !service.modules.isEmpty, NotchSupport.controls().contains(control) else { return notice }
+        if control == .brightness && !BrightnessService.shared.islandSliderShowsFocusedDisplay {
+            return notice
         }
-        return notice
+        return nil
     }
 
     private var navigationTitle: String {
@@ -540,20 +512,20 @@ struct NotchView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if service.showingAppPanel {
+        // Panel and detail routes stay available even when every module is hidden.
+        switch (service.showingAppPanel, service.selectedMetric, service.modules.isEmpty) {
+        case (true, _, _):
             MenuPanelView(notchSize: pageSize)
-        } else if let metric = service.selectedMetric {
-            if metric == .fan {
-                NotchFanControlView()
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { service.updateFanDetailHeight($0) }
-            } else {
-                MetricDetailView(kind: metric)
-            }
-        } else if service.modules.isEmpty {
+        case (_, .fan?, _):
+            NotchFanControlView()
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { service.updateFanDetailHeight($0) }
+        case (_, let metric?, _):
+            MetricDetailView(kind: metric)
+        case (_, nil, true):
             NotchEmptyView(symbol: "slider.horizontal.3", message: text.empty) {
                 NotchPillButton(title: l10n.s.menuSettings, prominent: true, action: service.openSettings)
             }
-        } else {
+        case (_, nil, false):
             switch service.selected {
             case .timer: NotchTimerView(size: pageSize)
             case .camera:
@@ -569,14 +541,19 @@ struct NotchView: View {
             case .music: NotchMusicView(size: pageSize, extrasHeight: service.geometry.musicExtrasHeight)
             case .clipboard: NotchClipboardView(service: service, size: pageSize)
             case .captures:
-                if let capture = service.captureContent {
-                    // The capture's own toolbar takes a full row, below a camera.
-                    capture.frame(maxWidth: .infinity)
-                        .notchBand(trailing: { service.captureActions?.fixedSize() })
-                } else {
-                    RecentCapturesView(onClose: nil, notchSize: pageSize)
-                        .notchBand(trailing: { NotchClearCapturesButton() })
+                // Bind the page and its top row to the same capture snapshot.
+                let preview = service.captureContent
+                Group {
+                    if let preview {
+                        preview.frame(maxWidth: .infinity)
+                    } else {
+                        RecentCapturesView(onClose: nil, notchSize: pageSize)
+                    }
                 }
+                .notchBand(trailing: {
+                    if preview == nil { NotchClearCapturesButton() }
+                    else { service.captureActions?.fixedSize() }
+                })
             case .files: NotchFilesView(service: service)
             case .system:
                 NotchSystemView(size: pageSize) { service.showMetric($0) }
@@ -587,6 +564,38 @@ struct NotchView: View {
             case .agents: NotchAgentsView(size: pageSize)
             case .watch: NotchWatchView(size: pageSize)
             }
+        }
+    }
+}
+
+/// Both display roles use the same activity. A mirror supplies its own
+/// geometry and leaves playback input to the live island.
+struct NotchActivitySurface: View {
+    let service: NotchService
+    let activity: NotchCompactActivity
+    let size: CGSize
+    let floating: Bool
+    let geometry: NotchGeometry?
+    let interactive: Bool
+
+    var body: some View {
+        switch (activity, floating) {
+        case (.timer, true): NotchCapsuleTimerStrip(service: service, size: size, displayGeometry: geometry)
+        case (.timer, false): NotchTimerStrip(service: service, displayGeometry: geometry)
+        case (.watch, true): NotchCapsuleWatchStrip(service: service, size: size, displayGeometry: geometry)
+        case (.watch, false): NotchWatchStrip(service: service, displayGeometry: geometry)
+        case (.downloads, true): NotchCapsuleDownloadStrip(service: service, size: size, displayGeometry: geometry)
+        case (.downloads, false): NotchDownloadStrip(service: service, displayGeometry: geometry)
+        case (.agents, true): NotchCapsuleAgentStrip(service: service, size: size, displayGeometry: geometry)
+        case (.agents, false): NotchAgentStrip(service: service, displayGeometry: geometry)
+        case (.calendar, true): NotchCapsuleCalendarStrip(service: service, size: size, displayGeometry: geometry)
+        case (.calendar, false): NotchCalendarStrip(service: service, displayGeometry: geometry)
+        case (.music, true):
+            NotchCapsuleMusicStrip(service: service, size: size, displayGeometry: geometry, interactive: interactive)
+        case (.music, false):
+            NotchMusicStrip(service: service, displayGeometry: geometry, interactive: interactive)
+        case (.keepAwake, true): NotchCapsuleKeepAwakeStrip(service: service, size: size, displayGeometry: geometry)
+        case (.keepAwake, false): NotchKeepAwakeStrip(service: service, displayGeometry: geometry)
         }
     }
 }

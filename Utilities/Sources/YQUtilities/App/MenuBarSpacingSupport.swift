@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 
@@ -92,32 +93,26 @@ enum MenuBarUsageBarSupport {
 
     static func currentColorHex(for level: Level,
                                 defaults: UserDefaults = .standard) -> String {
+        let setting: (key: String, fallback: String)
         switch level {
-        case .normal:
-            return sanitizedColorHex(defaults.string(forKey: DefaultsKey.menuBarUsageBarNormalColor),
-                                     fallback: defaultNormalColor)
-        case .elevated:
-            return sanitizedColorHex(defaults.string(forKey: DefaultsKey.menuBarUsageBarElevatedColor),
-                                     fallback: defaultElevatedColor)
-        case .critical:
-            return sanitizedColorHex(defaults.string(forKey: DefaultsKey.menuBarUsageBarCriticalColor),
-                                     fallback: defaultCriticalColor)
+        case .normal: setting = (DefaultsKey.menuBarUsageBarNormalColor, defaultNormalColor)
+        case .elevated: setting = (DefaultsKey.menuBarUsageBarElevatedColor, defaultElevatedColor)
+        case .critical: setting = (DefaultsKey.menuBarUsageBarCriticalColor, defaultCriticalColor)
         }
+        return sanitizedColorHex(defaults.string(forKey: setting.key), fallback: setting.fallback)
     }
 
     static func sanitizedColorHex(_ raw: String?, fallback: String) -> String {
-        let fallback = normalizedColorHex(fallback) ?? defaultNormalColor
-        guard let raw, let normalized = normalizedColorHex(raw) else { return fallback }
-        return normalized
+        raw.flatMap(normalizedColorHex) ?? normalizedColorHex(fallback) ?? defaultNormalColor
     }
 
     static func rgb(for raw: String?, fallback: String) -> RGB {
-        let hex = sanitizedColorHex(raw, fallback: fallback)
-        let digits = String(hex.dropFirst())
-        let value = UInt64(digits, radix: 16) ?? 0
-        return RGB(red: Double((value >> 16) & 0xFF) / 255,
-                   green: Double((value >> 8) & 0xFF) / 255,
-                   blue: Double(value & 0xFF) / 255)
+        let digits = sanitizedColorHex(raw, fallback: fallback).dropFirst()
+        func channel(_ offset: Int) -> Double {
+            let pair = digits.dropFirst(offset).prefix(2)
+            return Double(UInt8(pair, radix: 16) ?? 0) / 255
+        }
+        return RGB(red: channel(0), green: channel(2), blue: channel(4))
     }
 
     static func hex(red: Double, green: Double, blue: Double) -> String {
@@ -128,12 +123,11 @@ enum MenuBarUsageBarSupport {
     }
 
     private static func normalizedColorHex(_ raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let digits = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
-        let allowed = CharacterSet(charactersIn: "0123456789ABCDEF")
-        guard digits.count == 6,
-              digits.unicodeScalars.allSatisfy({ allowed.contains($0) })
-        else { return nil }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let digits = text.dropFirst(text.first == "#" ? 1 : 0)
+        guard digits.utf8.count == 6, digits.utf8.allSatisfy({ byte in
+            (48...57).contains(byte) || (65...70).contains(byte)
+        }) else { return nil }
         return "#" + digits
     }
 
@@ -167,10 +161,7 @@ enum MenuBarSpacingSupport {
     /// block's session high-water mark. Stable by construction; still far
     /// narrower than reserving each metric's absolute maximum.
     static func compactReserve(label: String, value: String) -> String {
-        let digits = value.filter(\.isNumber).count
-        let floor = compactFloor(currentDigits: digits, highWater: digitHighWater[label])
-        digitHighWater[label] = floor
-        return digitMatchedReserve(for: value, minimumDigits: floor)
+        reserveShape(value, minimumDigits: 0, label: label)
     }
 
     static func compactFloor(currentDigits: Int, highWater: Int?) -> Int {
@@ -182,20 +173,31 @@ enum MenuBarSpacingSupport {
     /// met ("4%" with a minimum of 2 gives "88%"). Values without digits are
     /// returned shape-for-shape.
     static func digitMatchedReserve(for value: String, minimumDigits: Int = 0) -> String {
-        var out = ""
-        var digitCount = value.filter(\.isNumber).count
-        var padded = false
+        reserveShape(value, minimumDigits: minimumDigits, label: nil)
+    }
+
+    private static func reserveShape(_ value: String, minimumDigits: Int, label: String?) -> String {
+        var shape = ""
+        var firstDigit: String.Index?
+        var count = 0
         for character in value {
-            if character.isNumber, !padded {
-                while digitCount < minimumDigits {
-                    out.append("8")
-                    digitCount += 1
-                }
-                padded = true
+            if character.isNumber {
+                if count == 0 { firstDigit = shape.endIndex }
+                count += 1
+                shape.append("8")
+            } else {
+                shape.append(character)
             }
-            out.append(character.isNumber ? "8" : character)
         }
-        return out
+        var target = minimumDigits
+        if let label {
+            target = compactFloor(currentDigits: count, highWater: digitHighWater[label])
+            digitHighWater[label] = target
+        }
+        if let firstDigit, target > count {
+            shape.insert(contentsOf: String(repeating: "8", count: target - count), at: firstDigit)
+        }
+        return shape
     }
 
     /// The glue string drawn between two metric blocks.
@@ -211,24 +213,29 @@ enum MenuBarSpacingSupport {
     /// every other attribute still have to match the button's current title.
     static func metricTitleMatches(_ title: NSAttributedString, current: NSAttributedString) -> Bool {
         guard title.length == current.length else { return false }
-        var comparison: NSMutableAttributedString?
-        var index = 0
-        while index < title.length {
-            var range = NSRange()
-            let value = title.attribute(.attachment, at: index, effectiveRange: &range)
-            if let next = value as? NSTextAttachment {
-                var oldRange = NSRange()
-                guard range.length == 1, type(of: next) == NSTextAttachment.self, let image = next.image,
-                      let previous = current.attribute(.attachment, at: index, effectiveRange: &oldRange) as? NSTextAttachment,
-                      oldRange == range, type(of: previous) == NSTextAttachment.self,
-                      previous.image === image, previous.bounds == next.bounds,
-                      previous.lineLayoutPadding == next.lineLayoutPadding else { return false }
-                if comparison == nil { comparison = NSMutableAttributedString(attributedString: title) }
-                comparison?.addAttribute(.attachment, value: previous, range: range)
-            }
-            index = NSMaxRange(range)
+        func wrapper(in text: NSAttributedString, at offset: Int) -> NSTextAttachment? {
+            var run = NSRange()
+            guard let value = text.attribute(.attachment, at: offset, effectiveRange: &run) as? NSTextAttachment,
+                  type(of: value) == NSTextAttachment.self, run.length == 1 else { return nil }
+            return value
         }
-        return (comparison ?? title).isEqual(to: current)
+        var normalized: NSMutableAttributedString?
+        var matches = true
+        title.enumerateAttribute(.attachment, in: NSRange(location: 0, length: title.length),
+                                 options: .longestEffectiveRangeNotRequired) { attribute, range, stop in
+            guard attribute is NSTextAttachment else { return }
+            guard let next = wrapper(in: title, at: range.location),
+                  let previous = wrapper(in: current, at: range.location),
+                  let image = next.image, image === previous.image,
+                  next.bounds == previous.bounds, next.lineLayoutPadding == previous.lineLayoutPadding else {
+                matches = false
+                stop.pointee = true
+                return
+            }
+            if normalized == nil { normalized = NSMutableAttributedString(attributedString: title) }
+            normalized?.addAttribute(.attachment, value: previous, range: range)
+        }
+        return matches && (normalized ?? title).isEqual(to: current)
     }
 
     /// Whether the app glyph may hide so the menu bar shows metrics only

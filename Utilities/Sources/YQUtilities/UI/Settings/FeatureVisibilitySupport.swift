@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Combine
 import Foundation
@@ -191,9 +192,7 @@ final class SettingsRouter: ObservableObject {
             pendingDestinationRequest = nil
             pendingFeatureTarget = nil
             if !isTraversingHistory {
-                history.removeSubrange((historyIndex + 1)..<history.count)
-                history.append(HistoryEntry(destination: destination, sidebarFeature: nil))
-                historyIndex += 1
+                beginVisit(.init(destination: destination, sidebarFeature: nil))
             }
         }
     }
@@ -224,39 +223,35 @@ final class SettingsRouter: ObservableObject {
     /// history entry, for a fallback when the visited tool went away.
     func request(_ destination: FeatureSettingsDestination, targetFeature: AppFeature? = nil,
                  sidebarFeature: AppFeature? = nil, replacingVisit: Bool = false) {
-        // The companion's settings are a tab of the Dynamic Island page.
-        if destination.page == .notchMascot {
-            request(FeatureSettingsDestination(.notch), targetFeature: targetFeature,
-                    sidebarFeature: sidebarFeature, replacingVisit: replacingVisit)
-            notchCompanion = true
-            return
-        }
-        // Any other request, history included, drops a hint nobody took.
+        let companion = destination.page == .notchMascot
+        let landing = companion ? FeatureSettingsDestination(.notch) : destination
         notchCompanion = false
-        let requestID = UUID()
-        let samePage = page == destination.page
-        page = destination.page
-        self.destination = destination
-        self.sidebarFeature = sidebarFeature?.settingsDestination == destination ? sidebarFeature : nil
-        let entry = HistoryEntry(destination: destination, sidebarFeature: self.sidebarFeature)
-        // Section requests refine the current page visit, not a new history
-        // entry. General and Energy show one tool per anchor, so switching
-        // tools there is a visit of its own.
-        if samePage && !isTraversingHistory && !replacingVisit
-            && Self.anchorSelectsTool(on: destination.page)
-            && history[historyIndex].destination != destination {
-            history.removeSubrange((historyIndex + 1)..<history.count)
-            history.append(entry)
-            historyIndex += 1
+        let request = SettingsDestinationRequest(id: UUID(), destination: landing)
+        let refining = page == landing.page
+        page = landing.page
+        self.destination = landing
+        self.sidebarFeature = sidebarFeature.flatMap { $0.settingsDestination == landing ? $0 : nil }
+
+        // A change of page already creates its visit in didSet. On pages
+        // with a tool per anchor, switching tools can also start a visit.
+        let visit = HistoryEntry(destination: landing, sidebarFeature: self.sidebarFeature)
+        let changedTool = refining && Self.anchorSelectsTool(on: landing.page)
+            && landing != history[historyIndex].destination
+        if changedTool && !replacingVisit && !isTraversingHistory {
+            beginVisit(visit)
         } else {
-            history[historyIndex] = entry
+            history[historyIndex] = visit
         }
-        pendingDestinationRequest = SettingsDestinationRequest(id: requestID,
-                                                               destination: destination)
-        pendingFeatureTarget = targetFeature.map {
-            SettingsFeatureTargetRequest(id: requestID, feature: $0)
-        }
-        self.requestID = requestID
+        pendingDestinationRequest = request
+        pendingFeatureTarget = targetFeature.map { .init(id: request.id, feature: $0) }
+        requestID = request.id
+        if companion { notchCompanion = true }
+    }
+
+    private func beginVisit(_ entry: HistoryEntry) {
+        let next = historyIndex + 1
+        history.replaceSubrange(next..., with: CollectionOfOne(entry))
+        historyIndex = next
     }
 
     private static func anchorSelectsTool(on page: SettingsPage) -> Bool {
@@ -290,12 +285,10 @@ final class SettingsRouter: ObservableObject {
     }
 
     private func historyTarget(step: Int, isPageVisible: (SettingsPage) -> Bool) -> Int? {
-        var index = historyIndex + step
-        while history.indices.contains(index) {
-            if isPageVisible(history[index].destination.page) { return index }
-            index += step
+        let boundary = step > 0 ? history.endIndex : -1
+        return stride(from: historyIndex + step, to: boundary, by: step).first {
+            isPageVisible(history[$0].destination.page)
         }
-        return nil
     }
 
     /// Clears only the request a view actually handled. A newer request that

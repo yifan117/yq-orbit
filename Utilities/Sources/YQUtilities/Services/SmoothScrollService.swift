@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Route annotated events through the shared wheel processing rules.
+// Modified by YQ Software Solutions on 2026-12-20. Separate scheduler choice and split frame distances before posting.
 
 import AppKit
 import ApplicationServices
@@ -96,18 +98,37 @@ final class SmoothScrollService: ObservableObject {
 
     private func start() {
         ScrollWheelHIDStage.shared.setWatching(true, for: .smoothScroll)
-        guard tap == nil else {
-            if let tap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: true)
             installScreenObserver()
             installSleepObserver()
             MouseAppExceptions.shared.setSourceTracking(true, for: .smoothScroll)
             isRunning = true
             return
         }
+
         MouseAppExceptions.shared.setSourceTracking(true, for: .smoothScroll)
-        guard let tap = MainHandledTap.create(
+        guard let port = makeScrollTap() else {
+            MouseAppExceptions.shared.setSourceTracking(false, for: .smoothScroll)
+            ScrollWheelHIDStage.shared.setWatching(false, for: .smoothScroll)
+            isRunning = false
+            retryAfterHandoff()
+            return
+        }
+        resetCreationRetry()
+        tap = port
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        runLoopSource = source
+        _ = ScrollInverter.shared
+        MainHandledTap.serve(source)
+        CGEvent.tapEnable(tap: port, enable: true)
+        installScreenObserver()
+        installSleepObserver()
+        isRunning = true
+    }
+
+    private func makeScrollTap() -> CFMachPort? {
+        MainHandledTap.create(
             tap: ScrollWheelSupport.tapLocation,
             place: .headInsertEventTap,
             options: .defaultTap,
@@ -118,42 +139,28 @@ final class SmoothScrollService: ObservableObject {
                 return service.handle(type: type, event: event)
             },
             userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
-            MouseAppExceptions.shared.setSourceTracking(false, for: .smoothScroll)
-            ScrollWheelHIDStage.shared.setWatching(false, for: .smoothScroll)
-            isRunning = false
-            // A create that fails during the session handoff gets one more look once the switch settles.
-            guard !tapCreationRetryUsed else { return }
-            tapCreationRetryUsed = true
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.tapCreationRetryWork = nil
-                self.syncWithPreferences()
-            }
-            tapCreationRetryWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
-            return
-        }
+        )
+    }
 
-        tapCreationRetryUsed = false
+    private func retryAfterHandoff() {
+        guard !tapCreationRetryUsed else { return }
+        tapCreationRetryUsed = true
+        let work = DispatchWorkItem { [weak self] in
+            self?.tapCreationRetryWork = nil
+            self?.syncWithPreferences()
+        }
+        tapCreationRetryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    private func resetCreationRetry() {
         tapCreationRetryWork?.cancel()
         tapCreationRetryWork = nil
-        self.tap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        runLoopSource = source
-        // Its isRunning is read from the tap callback, so it is built off the event path.
-        _ = ScrollInverter.shared
-        MainHandledTap.serve(source)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        installScreenObserver()
-        installSleepObserver()
-        isRunning = true
+        tapCreationRetryUsed = false
     }
 
     private func stop() {
-        tapCreationRetryWork?.cancel()
-        tapCreationRetryWork = nil
-        tapCreationRetryUsed = false
+        resetCreationRetry()
         MouseAppExceptions.shared.setSourceTracking(false, for: .smoothScroll)
         ScrollWheelHIDStage.shared.setWatching(false, for: .smoothScroll)
         removeScreenObserver()
@@ -223,21 +230,8 @@ final class SmoothScrollService: ObservableObject {
         // Touch devices are already smooth; only mouse wheels glide. The
         // classification is shared with the scroll inverter, so mice that
         // report the wheel as continuous events (issue #267) are wheels too.
-        let traits = ScrollWheelEventTraits(
-            isContinuous: event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0,
-            momentumPhase: event.getIntegerValueField(.scrollWheelEventMomentumPhase),
-            scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase),
-            scrollCount: event.getIntegerValueField(.scrollWheelEventScrollCount)
-        )
-        let timestamp = EventTimestamp.nanoseconds(of: event)
-        let secondsSinceGesturePhase = lastGesturePhaseTimestamp.map {
-            Double(timestamp &- $0) / 1_000_000_000.0
-        }
-        if traits.momentumPhase != 0 || traits.scrollPhase != 0 {
-            lastGesturePhaseTimestamp = timestamp
-        }
-        guard ScrollWheelSupport.isMouseWheel(traits,
-                                              secondsSinceLastGesturePhase: secondsSinceGesturePhase)
+        let traits = ScrollWheelEventTraits(event)
+        guard traits.isWheel(at: EventTimestamp.nanoseconds(of: event), lastPhase: &lastGesturePhaseTimestamp)
         else {
             stopGlide()
             return Unmanaged.passUnretained(event)
@@ -299,13 +293,10 @@ final class SmoothScrollService: ObservableObject {
         let speedKey = wheelTapRunning ? speed.matchingModifier(for: event, horizontalModifier: horizontalModifier,
             isExcepted: exceptions.excludesPointerTarget(.scrollSpeed, at: event.location, sourceProcessID: sourceProcessID),
             targetsOwnWindow: ScrollWheelTarget.shared.contains(event.location)) : nil
-        let redirected: Bool
-        if let modifier = horizontalModifier {
-            redirected = ScrollWheelSupport.redirectVerticalScroll(event, modifier: modifier,
+        let redirected = horizontalModifier.map { key in
+            ScrollWheelSupport.redirectVerticalScroll(event, modifier: key,
                 targetsOwnWindow: ScrollWheelTarget.shared.contains(event.location))
-        } else {
-            redirected = false
-        }
+        } ?? false
         // A tick with no glide distance still goes through the raw wheel tap.
         // Keep its speed key on the original; only the replay consumes it.
         var glideFlags = event.flags
@@ -329,76 +320,12 @@ final class SmoothScrollService: ObservableObject {
                     sourceProcessID: sourceProcessID)
             })
         let shiftPressed = glideFlags.contains(.maskShift)
-        let vertical: Double
-        let horizontal: Double
-        let step: Double
-        if traits.isContinuous {
-            // The distance comes from the same fixed-point field the discrete
-            // path reads, which counts lines, so it converts to pixels and
-            // the step scales it from there. No Shift redirect: the system
-            // never translates continuous events, apps react to the replayed
-            // Shift flag.
-            let userStep = Double(SmoothScrollSupport.sanitizedStep(
-                defaults.integer(forKey: DefaultsKey.smoothScrollStep)))
-            let verticalFixedPoint = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
-            let verticalPoint = Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
-            let horizontalFixedPoint = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2)
-            let horizontalPoint = Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2))
-            if let linearLinesPerNotch {
-                vertical = SmoothScrollSupport.linearContinuousDistance(
-                    fixedPointDelta: verticalFixedPoint, pointDelta: verticalPoint,
-                    step: userStep, linesPerNotch: linearLinesPerNotch) * invertVertical
-                horizontal = SmoothScrollSupport.linearContinuousDistance(
-                    fixedPointDelta: horizontalFixedPoint, pointDelta: horizontalPoint,
-                    step: userStep, linesPerNotch: linearLinesPerNotch) * invertHorizontal
-            } else {
-                vertical = SmoothScrollSupport.continuousDistance(
-                    fixedPointDelta: verticalFixedPoint, pointDelta: verticalPoint,
-                    step: userStep) * invertVertical
-                horizontal = SmoothScrollSupport.continuousDistance(
-                    fixedPointDelta: horizontalFixedPoint, pointDelta: horizontalPoint,
-                    step: userStep) * invertHorizontal
-            }
-            // The distance is already in pixels; the budget must not scale it
-            // a second time.
-            step = 1
-        } else {
-            // The fixed-point field carries the fractional ticks that
-            // high-resolution wheels report while the integer field reads 0.
-            let verticalLine = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
-            let verticalFixedPoint = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
-            let verticalPoint = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
-            let horizontalLine = event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
-            let horizontalFixedPoint = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2)
-            let horizontalPoint = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
-            var verticalTicks = SmoothScrollSupport.ticks(line: Double(verticalLine),
-                                                          fixedPoint: verticalFixedPoint)
-            var horizontalTicks = SmoothScrollSupport.ticks(line: Double(horizontalLine),
-                                                            fixedPoint: horizontalFixedPoint)
-            // Linear scrolling counts notches, not the distance macOS scaled
-            // them to, so a slow notch weighs as much as a fast one.
-            if let linearLinesPerNotch {
-                verticalTicks = ScrollWheelSupport.linearLines(
-                    ticks: ScrollWheelSupport.discreteTicks(line: verticalLine,
-                                                            fixedPoint: verticalFixedPoint,
-                                                            point: verticalPoint),
-                    linesPerNotch: linearLinesPerNotch)
-                horizontalTicks = ScrollWheelSupport.linearLines(
-                    ticks: ScrollWheelSupport.discreteTicks(line: horizontalLine,
-                                                            fixedPoint: horizontalFixedPoint,
-                                                            point: horizontalPoint),
-                    linesPerNotch: linearLinesPerNotch)
-            }
-            let axes = SmoothScrollSupport.axes(
-                vertical: verticalTicks,
-                horizontal: horizontalTicks,
-                shiftPressed: shiftPressed
-            )
-            vertical = axes.vertical * invertVertical
-            horizontal = axes.horizontal * invertHorizontal
-            step = Double(SmoothScrollSupport.sanitizedStep(
-                defaults.integer(forKey: DefaultsKey.smoothScrollStep)))
-        }
+        let step = SmoothScrollSupport.sanitizedStep(defaults.integer(forKey: DefaultsKey.smoothScrollStep))
+        let distance = SmoothScrollSupport.distances(for: event, continuous: traits.isContinuous,
+                                                     shift: shiftPressed, lines: linearLinesPerNotch,
+                                                     step: Double(step))
+        let vertical = distance.vertical * invertVertical
+        let horizontal = distance.horizontal * invertHorizontal
         guard vertical != 0 || horizontal != 0 else {
             return Unmanaged.passUnretained(event)
         }
@@ -418,8 +345,8 @@ final class SmoothScrollService: ObservableObject {
             carryHorizontal = 0
         }
         let speedScale = speedKey == nil ? 1.0 : Double(speed.multiplier)
-        let verticalDistance = vertical * step * speedScale
-        let horizontalDistance = horizontal * step * speedScale
+        let verticalDistance = vertical * speedScale
+        let horizontalDistance = horizontal * speedScale
         carryVertical = SmoothScrollSupport.carry(carryVertical, continuing: verticalDistance)
         carryHorizontal = SmoothScrollSupport.carry(carryHorizontal, continuing: horizontalDistance)
         engine.add(vertical: verticalDistance, horizontal: horizontalDistance)
@@ -441,12 +368,12 @@ final class SmoothScrollService: ObservableObject {
 
     private func startGlideIfNeeded() {
         let screen = NSScreen.withMouse
-        var displayID: CGDirectDisplayID?
-        if let candidate = screen?.displayID, candidate != 0 {
-            displayID = candidate
+        let displayID = (screen?.displayID).flatMap { $0 == 0 ? nil : $0 }
+        switch displayID {
+        case .some(let id) where displayLink != nil && schedulerDisplayID == id: return
+        case .none where frameTimer != nil: return
+        default: break
         }
-        if displayLink != nil, displayID == schedulerDisplayID { return }
-        if frameTimer != nil, displayID == nil { return }
 
         stopFrameScheduler()
         if let screen, let displayID {
@@ -502,27 +429,20 @@ final class SmoothScrollService: ObservableObject {
     }
 
     private func emitFrame(at timestamp: TimeInterval, firstElapsed: TimeInterval) {
-        let elapsed: TimeInterval
-        if let lastFrameTimestamp {
-            elapsed = timestamp - lastFrameTimestamp
-        } else {
-            elapsed = firstElapsed
-        }
+        let interval = lastFrameTimestamp.map { timestamp - $0 } ?? firstElapsed
         lastFrameTimestamp = timestamp
-        let frame = engine.advance(elapsed: elapsed, response: currentResponse, coast: currentCoast)
-
-        // The frame that empties the budget is the glide's last, so it spends
-        // the leftovers rather than saving them for a frame that never comes.
-        if frame.vertical != 0 || frame.horizontal != 0 {
-            post(vertical: frame.vertical, horizontal: frame.horizontal, landing: frame.finished)
+        let next = engine.advance(elapsed: interval, response: currentResponse, coast: currentCoast)
+        defer {
+            if next.finished {
+                stopFrameScheduler()
+                targetLatch.reset()
+                targetEvent = nil
+                carryVertical = 0
+                carryHorizontal = 0
+            }
         }
-        if frame.finished {
-            stopFrameScheduler()
-            targetLatch.reset()
-            targetEvent = nil
-            carryVertical = 0
-            carryHorizontal = 0
-        }
+        guard next.horizontal != 0 || next.vertical != 0 else { return }
+        post(vertical: next.vertical, horizontal: next.horizontal, landing: next.finished)
     }
 
     private func installScreenObserver() {
@@ -563,21 +483,21 @@ final class SmoothScrollService: ObservableObject {
     }
 
     private func post(vertical: Double, horizontal: Double, landing: Bool) {
-        let up = landing
-            ? (pixels: SmoothScrollSupport.finalPixels(vertical, carry: carryVertical), carry: 0)
-            : SmoothScrollSupport.wholePixels(vertical, carry: carryVertical)
-        let across = landing
-            ? (pixels: SmoothScrollSupport.finalPixels(horizontal, carry: carryHorizontal), carry: 0)
-            : SmoothScrollSupport.wholePixels(horizontal, carry: carryHorizontal)
-        carryVertical = up.carry
-        carryHorizontal = across.carry
-        guard up.pixels != 0 || across.pixels != 0 else { return }
+        func split(_ distance: Double, _ remainder: Double) -> (Double, Double) {
+            if landing { return (SmoothScrollSupport.finalPixels(distance, carry: remainder), 0) }
+            return SmoothScrollSupport.wholePixels(distance, carry: remainder)
+        }
+        let up: Double
+        let across: Double
+        (up, carryVertical) = split(vertical, carryVertical)
+        (across, carryHorizontal) = split(horizontal, carryHorizontal)
+        guard up != 0 || across != 0 else { return }
         guard let target = targetLatch.target, let event = targetEvent?.copy(),
               let pixels = CGEvent(scrollWheelEvent2Source: nil,
                                   units: .pixel,
                                   wheelCount: 2,
-                                  wheel1: Self.pixelField(up.pixels),
-                                  wheel2: Self.pixelField(across.pixels),
+                                  wheel1: Self.pixelField(up),
+                                  wheel2: Self.pixelField(across),
                                   wheel3: 0) else { return }
         // Keep the original routing metadata, but replace every wheel field
         // with the same continuous pixel event the glide generated before.

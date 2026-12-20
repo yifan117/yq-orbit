@@ -137,7 +137,7 @@ struct HighlightPicker: View {
 
 extension Tool {
   var displayTitle: String { self == .appearance ? "Settings" : rawValue }
-  static let starterTools: [Tool] = [.apps, .clipboard, .notes, .capture, .color, .files, .sound, .stats]
+  static let starterTools: [Tool] = [.utilities, .apps, .clipboard, .notes, .capture, .color, .files, .sound, .stats]
   static var library: [Tool] { allCases.filter { $0 != .appearance && $0 != .suggestions } }
   // Older releases saved the visible title as the favourite and pin identifier.
   static let legacyUtilitiesTitle = "YQ Utilities"

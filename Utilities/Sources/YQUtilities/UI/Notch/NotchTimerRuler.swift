@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: track pointer displacement and wheel continuity separately from discrete steps.
 
 import AppKit
 import SwiftUI
@@ -52,8 +53,11 @@ struct NotchTimerRuler: NSViewRepresentable {
 final class NotchTimerRulerControl: NSSlider {
     var increasedContrast = false
     var durationLocale = Locale.current
-    private var drag: (x: CGFloat, value: Double)?
-    private var didDrag = false
+    private enum Pointer {
+        case pressed(CGFloat, Double)
+        case dragging(CGFloat, Double)
+    }
+    private var drag: Pointer?
     private var showsKeyboardFocus = false
     private var scrollValue: Double?
     override var isFlipped: Bool { true }
@@ -76,40 +80,41 @@ final class NotchTimerRulerControl: NSSlider {
         window?.makeFirstResponder(self)
         showsKeyboardFocus = false
         needsDisplay = true
-        drag = (convert(event.locationInWindow, from: nil).x, doubleValue)
+        drag = .pressed(convert(event.locationInWindow, from: nil).x, doubleValue)
         scrollValue = nil
-        didDrag = false
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard isEnabled, let previous = drag else { return }
+        guard isEnabled, let pointer = drag else { return }
         let x = convert(event.locationInWindow, from: nil).x
-        let value = NotchTimerRulerScale.moving(previous.value, by: Double(x - previous.x))
-        drag = (x, value)
-        didDrag = true
-        select(value)
+        switch pointer {
+        case .pressed(let previous, let origin), .dragging(let previous, let origin):
+            let next = NotchTimerRulerScale.moving(origin, by: Double(x - previous))
+            drag = .dragging(x, next)
+            select(next)
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard isEnabled, drag != nil else { drag = nil; return }
-        if !didDrag {
-            let offset = convert(event.locationInWindow, from: nil).x - selectionX
-            select(NotchTimerRulerScale.moving(doubleValue, by: -Double(offset)))
-        }
-        drag = nil
+        defer { drag = nil }
+        guard isEnabled, case .pressed? = drag else { return }
+        let click = convert(event.locationInWindow, from: nil).x
+        select(NotchTimerRulerScale.moving(doubleValue, by: Double(selectionX - click)))
     }
 
     override func scrollWheel(with event: NSEvent) {
         guard isEnabled, drag == nil else { return }
-        if event.phase.contains(.began) { scrollValue = nil }
-        let delta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
-            ? event.scrollingDeltaX : event.scrollingDeltaY
-        let points = Double(delta) * (event.hasPreciseScrollingDeltas ? 1 : NotchTimerRulerScale.spacing)
-        let value = NotchTimerRulerScale.moving(scrollValue ?? doubleValue, by: points)
-        scrollValue = value
-        select(value)
-        if !event.hasPreciseScrollingDeltas || event.phase.contains(.ended) || event.phase.contains(.cancelled)
-            || event.momentumPhase.contains(.ended) { scrollValue = nil }
+        let precise = event.hasPreciseScrollingDeltas
+        let terminal = !event.phase.intersection([.ended, .cancelled]).isEmpty
+            || event.momentumPhase.contains(.ended)
+        defer { if terminal || !precise { scrollValue = nil } }
+        let x = event.scrollingDeltaX
+        let y = event.scrollingDeltaY
+        let displacement = Double(abs(x) > abs(y) ? x : y)
+        let start = event.phase.contains(.began) ? doubleValue : (scrollValue ?? doubleValue)
+        let next = NotchTimerRulerScale.moving(start, by: precise ? displacement : displacement * NotchTimerRulerScale.spacing)
+        scrollValue = next
+        select(next)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -134,17 +139,13 @@ final class NotchTimerRulerControl: NSSlider {
         select(number.doubleValue)
     }
 
-    override func accessibilityPerformIncrement() -> Bool {
-        guard isEnabled else { return false }
-        scrollValue = nil
-        select(doubleValue + 1)
-        return true
-    }
+    override func accessibilityPerformIncrement() -> Bool { step(1) }
+    override func accessibilityPerformDecrement() -> Bool { step(-1) }
 
-    override func accessibilityPerformDecrement() -> Bool {
+    private func step(_ amount: Double) -> Bool {
         guard isEnabled else { return false }
         scrollValue = nil
-        select(doubleValue - 1)
+        select(doubleValue + amount)
         return true
     }
 

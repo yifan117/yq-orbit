@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Validate redaction spans independently and share clip boundaries.
 
 import CoreGraphics
 import Foundation
@@ -45,16 +46,19 @@ struct RecorderBlurRegion: Codable, Equatable, Identifiable, RecorderTimelineBlo
     /// Blurs saved before the strength existed open at the strength they
     /// were drawn with.
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(UUID.self, forKey: .id)
-        start = try container.decode(Double.self, forKey: .start)
-        end = try container.decode(Double.self, forKey: .end)
-        x = try container.decode(Double.self, forKey: .x)
-        y = try container.decode(Double.self, forKey: .y)
-        width = try container.decode(Double.self, forKey: .width)
-        height = try container.decode(Double.self, forKey: .height)
-        strength = try container.decodeIfPresent(Int.self, forKey: .strength)
-            ?? ScreenshotSupport.BlurStrength.defaultLevel
+        // Decode the stored coordinates verbatim. CGRect accessors can turn a
+        // malformed negative extent into a positive one before sanitization.
+        struct StoredRegion: Decodable {
+            let id: UUID
+            let start, end: Double
+            let x, y, width, height: Double
+            let strength: Int?
+        }
+        let stored = try StoredRegion(from: decoder)
+        id = stored.id
+        (start, end) = (stored.start, stored.end)
+        (x, y, width, height) = (stored.x, stored.y, stored.width, stored.height)
+        strength = stored.strength ?? ScreenshotSupport.BlurStrength.defaultLevel
     }
 
     var duration: Double { max(0, end - start) }
@@ -88,33 +92,24 @@ struct RecorderBlurRegion: Codable, Equatable, Identifiable, RecorderTimelineBlo
     /// The drawn area, clamped inside the picture and never so thin that it
     /// vanishes; nil when it is not an area at all.
     static func normalizedRect(from first: CGPoint, to second: CGPoint) -> CGRect? {
-        func clamped(_ value: CGFloat) -> CGFloat { min(1, max(0, value)) }
-        let minX = clamped(min(first.x, second.x))
-        let maxX = clamped(max(first.x, second.x))
-        let minY = clamped(min(first.y, second.y))
-        let maxY = clamped(max(first.y, second.y))
-        let rect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-        guard rect.width >= minimumSide, rect.height >= minimumSide else { return nil }
-        return rect
+        func span(_ a: CGFloat, _ b: CGFloat) -> (origin: CGFloat, length: CGFloat)? {
+            let origin = min(1, max(0, min(a, b)))
+            let length = min(1, max(0, max(a, b))) - origin
+            return length >= minimumSide ? (origin, length) : nil
+        }
+        guard let horizontal = span(first.x, second.x), let vertical = span(first.y, second.y) else {
+            return nil
+        }
+        return CGRect(x: horizontal.origin, y: vertical.origin, width: horizontal.length, height: vertical.length)
     }
 
     func sanitized(duration recordingDuration: Double) -> RecorderBlurRegion? {
-        guard recordingDuration > 0, start.isFinite, end.isFinite,
-              x.isFinite, y.isFinite, width.isFinite, height.isFinite
+        guard let interval = clippedOverlay(to: recordingDuration),
+              x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+              let area = Self.normalizedRect(from: rect.origin, to: CGPoint(x: rect.maxX, y: rect.maxY))
         else { return nil }
-        var copy = self
-        copy.start = max(0, min(start, recordingDuration))
-        copy.end = max(0, min(end, recordingDuration))
-        guard copy.duration >= 0.2 else { return nil }
-        guard let rect = Self.normalizedRect(from: rect.origin,
-                                             to: CGPoint(x: rect.maxX, y: rect.maxY))
-        else { return nil }
-        copy.x = Double(rect.origin.x)
-        copy.y = Double(rect.origin.y)
-        copy.width = Double(rect.width)
-        copy.height = Double(rect.height)
-        copy.strength = ScreenshotSupport.BlurStrength.sanitized(strength)
-        return copy
+        return Self(id: id, start: interval.start, end: interval.end, rect: area,
+                    strength: ScreenshotSupport.BlurStrength.sanitized(strength))
     }
 
     static func normalized(_ regions: [RecorderBlurRegion],

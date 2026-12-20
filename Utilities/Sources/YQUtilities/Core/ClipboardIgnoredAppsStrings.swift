@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified 20 December 2026 by YQ Software Solutions for Orbit Utilities.
 
 import Foundation
 
@@ -12,30 +13,11 @@ struct ClipboardIgnoredAppsStrings {
 
 extension FeatureStrings {
     static func clipboardIgnoredApps(_ language: AppLanguage) -> ClipboardIgnoredAppsStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        ClipboardIgnoredAppsStrings.translation(for: language)
     }
 }
 
-extension ClipboardIgnoredAppsStrings {
+extension ClipboardIgnoredAppsStrings: OrbitLanguageCatalog {
     static let enUS = ClipboardIgnoredAppsStrings(
         listTitle: "Apps to skip",
         addButton: "Add an app…",

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate player timing validation and artwork transitions.
+// Modified by YQ Software Solutions on 2026-12-20. Evaluate playback gaps and track changes.
 
 import Foundation
 
@@ -71,24 +73,24 @@ struct NotchPlayback: Equatable {
         guard let track = RadialNowPlayingSupport.snapshot(
                 info: info, isPlaying: true,
                 appBundleIdentifier: reply.displayID, appPID: reply.pid) else { return nil }
-        func seconds(_ key: String) -> Double {
-            guard let value = (reply.info[key] as? NSNumber)?.doubleValue,
-                  value.isFinite, value >= 0 else { return 0 }
-            return min(value, 7 * 24 * 60 * 60)
+        func reading(_ key: String) -> Double? {
+            guard let number = info[key] as? NSNumber, number.doubleValue.isFinite else { return nil }
+            return number.doubleValue
         }
-        let rawRate = (reply.info[RadialNowPlayingSupport.playbackRateKey] as? NSNumber)?.doubleValue
-        let rate: Double
-        if let rawRate, rawRate.isFinite { rate = min(16, max(0, rawRate)) }
-        else { rate = 1 }
+        func seconds(_ key: String) -> Double? {
+            guard let value = reading(key), value >= 0 else { return nil }
+            return min(604_800, value)
+        }
+        let elapsed = seconds("kMRMediaRemoteNowPlayingInfoElapsedTime")
+        let rate = min(16, max(0, reading(RadialNowPlayingSupport.playbackRateKey) ?? 1))
         return NotchPlayback(track: track,
                              isPlaying: RadialNowPlayingSupport.playbackIsActive(
                                 remoteIsPlaying: reply.isPlaying, info: reply.info),
-                             elapsed: seconds("kMRMediaRemoteNowPlayingInfoElapsedTime"),
-                             duration: seconds("kMRMediaRemoteNowPlayingInfoDuration"),
+                             elapsed: elapsed ?? 0,
+                             duration: seconds("kMRMediaRemoteNowPlayingInfoDuration") ?? 0,
                              rate: rate, sampledAt: now,
                              canSeek: reply.info["canSeek"] as? Bool == true,
-                             hasPosition: (reply.info["kMRMediaRemoteNowPlayingInfoElapsedTime"] as? NSNumber)
-                                .map { $0.doubleValue.isFinite && $0.doubleValue >= 0 } == true,
+                             hasPosition: elapsed != nil,
                              itemIdentifier: reply.info["itemIdentifier"] as? String,
                              commandContext: commandContext?.pid == track.appPID ? commandContext : nil,
                              canSendCommandsDirectly: canSendCommandsDirectly,
@@ -123,33 +125,42 @@ struct NotchArtworkCache<Artwork> {
         }
     }
 
-    private var identity: Identity?
-    private var artworkData: Data?
-    private var inheritedUntil: Date?
-    private(set) var artwork: Artwork?
+    private struct Cover {
+        let owner: Identity
+        let bytes: Data?
+        let image: Artwork
+        var provisional: Date?
+    }
+    private var cover: Cover?
+    var artwork: Artwork? { cover?.image }
     private(set) var expiresAt: Date?
 
     mutating func update(_ incoming: Artwork?, for playback: NotchPlayback?, now: Date = Date()) {
         guard let playback else { self = Self(); return }
         let next = Identity(playback)
-        if identity?.pid != next.pid || identity?.bundle != next.bundle { self = Self() }
-        if identity != next || inheritedUntil.map({ now >= $0 }) == true { inheritedUntil = nil }
-        if let incoming {
-            if artworkData == nil || playback.track.artworkData != artworkData {
-                inheritedUntil = nil
-            } else if identity != next {
-                inheritedUntil = now.addingTimeInterval(Self.transitionDuration)
-            }
-            artwork = incoming
-            identity = next
-            artworkData = playback.track.artworkData
-            expiresAt = nil
-        } else if identity == next, inheritedUntil == nil {
-            expiresAt = nil
-        } else if artwork != nil {
-            if expiresAt == nil { expiresAt = inheritedUntil ?? now.addingTimeInterval(Self.transitionDuration) }
-            expire(at: now)
+        if let owner = cover?.owner, owner.pid != next.pid || owner.bundle != next.bundle {
+            self = Self()
         }
+        let changed = cover?.owner != next
+        let deadline = now.addingTimeInterval(Self.transitionDuration)
+        if changed || cover?.provisional.map({ $0 <= now }) == true { cover?.provisional = nil }
+
+        guard let incoming else {
+            guard cover != nil else { return }
+            if changed || cover?.provisional != nil {
+                expiresAt = expiresAt ?? cover?.provisional ?? deadline
+                expire(at: now)
+            } else {
+                expiresAt = nil
+            }
+            return
+        }
+
+        let bytes = playback.track.artworkData
+        let reused = bytes != nil && bytes == cover?.bytes
+        let grace = changed ? deadline : cover?.provisional
+        cover = Cover(owner: next, bytes: bytes, image: incoming, provisional: reused ? grace : nil)
+        expiresAt = nil
     }
 
     mutating func expire(at now: Date = Date()) {
@@ -183,10 +194,9 @@ struct NotchTrackChange {
     /// only sets where each player is.
     mutating func isNewSong(_ playback: NotchPlayback?, first: Bool) -> Bool {
         guard let playback, let player = Self.player(of: playback), let song = Self.song(of: playback) else { return false }
-        guard !first else { songs[player] = song; return false }
-        guard playback.isPlaying else { return false }
-        guard let previous = songs.updateValue(song, forKey: player) else { return false }
-        return !previous.matches(song)
+        guard first || playback.isPlaying else { return false }
+        let previous = songs.updateValue(song, forKey: player)
+        return !first && previous?.matches(song) == false
     }
 
     /// Whether `next`, read after `current`, can be a player between songs:
@@ -198,13 +208,16 @@ struct NotchTrackChange {
     /// to the other.
     static func isBetweenSongs(_ next: NotchPlayback?, after current: NotchPlayback,
                                sources: [NotchPlaybackSource] = []) -> Bool {
-        guard let next else { return true }
-        guard current.isPlaying, !next.isPlaying else { return false }
-        guard let player = Self.player(of: next), player == Self.player(of: current) else {
-            return !sources.contains { $0.pid == current.track.appPID && $0.hasTrack }
+        guard let candidate = next else { return true }
+        if !current.isPlaying || candidate.isPlaying { return false }
+        if let player = Self.player(of: candidate), player == Self.player(of: current) {
+            // Incomplete metadata cannot confirm this was a simple pause.
+            guard let before = song(of: current), let after = song(of: candidate) else { return true }
+            return !before.matches(after)
         }
-        guard let song = Self.song(of: next), let played = Self.song(of: current) else { return true }
-        return !song.matches(played)
+        return !sources.contains { source in
+            source.hasTrack && source.pid == current.track.appPID
+        }
     }
 
     mutating func reset() { songs = [:] }

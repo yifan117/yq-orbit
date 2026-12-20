@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Search ambiguous project slugs iteratively with longest existing components first.
+// YQ modification 2026-12-20: Rework coverage tracking, allowance decoding and ISO date arithmetic.
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Darwin
 import Foundation
@@ -95,14 +98,13 @@ struct AgentLogState: Equatable {
     var runningCommands: Set<String> = []
 
     mutating func setUnmeteredResponse(_ response: CursorUnmeteredResponse?, id: String) {
-        let previous = cursorUnmeteredResponses[id]
-        guard previous != response else { return }
+        guard response != cursorUnmeteredResponses[id] else { return }
+        let old = cursorUnmeteredResponses[id]?.observation
         cursorUnmeteredResponses[id] = response
-        if let previous, previous.observation == cursorEarliestUnmeteredResponse,
-           response.map({ $0.observation > previous.observation }) ?? true {
+        if let instant = response?.observation, instant <= (cursorEarliestUnmeteredResponse ?? instant) {
+            cursorEarliestUnmeteredResponse = instant
+        } else if let old, old == cursorEarliestUnmeteredResponse {
             cursorEarliestUnmeteredResponse = cursorUnmeteredResponses.values.lazy.map(\.observation).min()
-        } else if let response {
-            cursorEarliestUnmeteredResponse = min(cursorEarliestUnmeteredResponse ?? response.observation, response.observation)
         }
     }
 
@@ -113,23 +115,24 @@ struct AgentLogState: Equatable {
 
     @discardableResult
     mutating func dropCursorCoverage(before horizon: Date) -> Bool {
-        var changed = false
-        let cutoff = Int((horizon.timeIntervalSince1970 / 60).rounded(.down))
-        if let first = cursorUnmeteredMinutes.first, first < cutoff {
-            cursorUnmeteredMinutes.remove(integersIn: 0..<cutoff)
-            cursorUnmeteredModelMinutes = cursorUnmeteredModelMinutes.filter { $0.value >= cutoff }
-            changed = true
+        // Keep the whole chart minute containing the horizon. Only an undated
+        // bound outside the chart can expire at the exact instant.
+        let minute = Int(floor(horizon.timeIntervalSince1970 / 60))
+        let boundary = Date(timeIntervalSince1970: Double(minute) * 60)
+        let trimMinutes = cursorUnmeteredMinutes.first.map { $0 < minute } ?? false
+        let trimResponses = cursorEarliestUnmeteredResponse.map { $0 < boundary } ?? false
+        let clearBound = cursorUndatedResponseThrough.map { $0 < horizon } ?? false
+
+        if trimMinutes {
+            cursorUnmeteredMinutes.remove(integersIn: 0..<minute)
+            cursorUnmeteredModelMinutes = cursorUnmeteredModelMinutes.filter { $0.value >= minute }
         }
-        let firstMinute = Date(timeIntervalSince1970: Double(cutoff) * 60)
-        if let earliest = cursorEarliestUnmeteredResponse, earliest < firstMinute {
-            restoreUnmeteredResponses(cursorUnmeteredResponses.filter { $0.value.observation >= firstMinute })
-            changed = true
+        if trimResponses {
+            let retained = cursorUnmeteredResponses.filter { $0.value.observation >= boundary }
+            restoreUnmeteredResponses(retained)
         }
-        if let through = cursorUndatedResponseThrough, through < horizon {
-            cursorUndatedResponseThrough = nil
-            return true
-        }
-        return changed
+        if clearBound { cursorUndatedResponseThrough = nil }
+        return trimMinutes || trimResponses || clearBound
     }
 }
 
@@ -151,6 +154,18 @@ struct OpenCodeSessionState: Equatable {
     var seenUserMessageIDs: Set<String> = []
     var completedAssistantMessageIDs: Set<String> = []
     var completedUserMessageIDs: Set<String> = []
+}
+
+extension AgentTokens {
+    /// Providers may move counts between categories. Never subtract usage
+    /// that was already attributed to another response.
+    func increase(since baseline: AgentTokens) -> AgentTokens {
+        var change = self
+        for field in [\AgentTokens.input, \.cacheWrite, \.cacheRead, \.output, \.reasoning] {
+            change[keyPath: field] = max(0, self[keyPath: field] - baseline[keyPath: field])
+        }
+        return change
+    }
 }
 
 enum AgentLogParser {
@@ -254,45 +269,47 @@ enum AgentLogParser {
     /// The workspace folder Cursor encodes in
     /// `~/.cursor/projects/<slug>/agent-transcripts/…`.
     static func cursorProject(from path: String) -> String {
-        let transcript = CursorTranscriptFiles(path: path)
-        let directory = transcript.flat.deletingLastPathComponent()
-        guard directory.lastPathComponent == "agent-transcripts" else { return "" }
-        let project = directory.deletingLastPathComponent()
+        let folder = CursorTranscriptFiles(path: path).flat.deletingLastPathComponent()
+        guard folder.lastPathComponent == "agent-transcripts" else { return "" }
+        let project = folder.deletingLastPathComponent()
         let slug = project.lastPathComponent
-        // Home is taken from the transcript path, not this Mac's account, so
-        // fixtures and other users' copied logs still name the project.
+        guard let home = cursorHome(containing: project) else { return native(slug) }
+
+        let prefix = home.split(separator: "/").joined(separator: "-")
+        if slug == prefix { return projectName(home) }
+        guard !prefix.isEmpty, slug.hasPrefix(prefix + "-") else { return native(slug) }
+
+        // If a copied workspace no longer exists, keep its entire relative slug.
+        let relative = String(slug.dropFirst(prefix.count + 1))
+        return resolveHyphenatedPath(base: home, encoded: relative).map(projectName) ?? native(relative)
+    }
+
+    /// Derive the home from the transcript tree, including copied logs.
+    private static func cursorHome(containing project: URL) -> String? {
         let projects = project.deletingLastPathComponent()
+        guard projects.lastPathComponent == "projects" else { return nil }
         let cursor = projects.deletingLastPathComponent()
-        guard projects.lastPathComponent == "projects", cursor.lastPathComponent == ".cursor" else { return native(slug) }
-        let homePath = cursor.deletingLastPathComponent().path
-        let encodedHome = homePath.split(separator: "/").joined(separator: "-")
-        if slug == encodedHome { return projectName(homePath) }
-        if !encodedHome.isEmpty, slug.hasPrefix(encodedHome + "-") {
-            let rest = String(slug.dropFirst(encodedHome.count + 1))
-            if let resolved = resolveHyphenatedPath(base: homePath, encoded: rest) {
-                return projectName(resolved)
-            }
-            return native(rest)
-        }
-        return native(slug)
+        guard cursor.lastPathComponent == ".cursor" else { return nil }
+        return cursor.deletingLastPathComponent().path
     }
 
     /// Cursor replaces both separators and literal hyphens with the same
     /// character. Only accept a reconstruction when the full directory exists.
     private static func resolveHyphenatedPath(base: String, encoded: String) -> String? {
-        let tokens = encoded.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
-        return resolveHyphenatedPath(base: base, tokens: ArraySlice(tokens))
-    }
-
-    private static func resolveHyphenatedPath(base: String, tokens: ArraySlice<String>) -> String? {
-        guard !tokens.isEmpty else { return base }
-        for length in (1...tokens.count).reversed() {
-            let name = tokens.prefix(length).joined(separator: "-")
-            guard !name.isEmpty, name != ".", name != ".." else { continue }
-            let next = (base as NSString).appendingPathComponent(name)
+        // Each frame records the next shorter component to try if a directory dead-ends.
+        let pieces = encoded.split(separator: "-", omittingEmptySubsequences: false)
+        var stack = [(folder: base, start: 0, end: pieces.count)]
+        while let frame = stack.popLast() {
+            if frame.start == pieces.count { return frame.folder }
+            guard frame.end > frame.start else { continue }
+            stack.append((frame.folder, frame.start, frame.end - 1))
+            let component = pieces[frame.start..<frame.end].joined(separator: "-")
+            guard !component.isEmpty, component != ".", component != ".." else { continue }
+            let path = (frame.folder as NSString).appendingPathComponent(component)
             var directory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: next, isDirectory: &directory), directory.boolValue,
-               let found = resolveHyphenatedPath(base: next, tokens: tokens.dropFirst(length)) { return found }
+            if FileManager.default.fileExists(atPath: path, isDirectory: &directory), directory.boolValue {
+                stack.append((path, frame.end, pieces.count))
+            }
         }
         return nil
     }
@@ -323,26 +340,28 @@ enum AgentLogParser {
     /// as the share left of its own limit instead.
     static func codexWindows(_ limits: [String: Any], observed: Date,
                              keys: WindowKeys = logWindowKeys) -> [AgentLimitWindow]? {
-        var windows: [AgentLimitWindow] = []
-        for slot in ["primary", "secondary"] {
-            guard let window = limits[slot] as? [String: Any],
-                  let used = (window[keys.used] as? NSNumber)?.doubleValue, used.isFinite else { continue }
-            let minutes = (window[keys.minutes] as? NSNumber)?.intValue
-            var resets = seconds(window[keys.resets])
-            if resets == nil, let delay = (window["resets_in_seconds"] as? NSNumber)?.doubleValue, delay.isFinite {
-                resets = observed.addingTimeInterval(max(0, delay))
+        func percentage(_ value: Any?) -> Double? {
+            guard let amount = (value as? NSNumber)?.doubleValue, amount.isFinite else { return nil }
+            return min(max(amount, 0), 100)
+        }
+        func read(_ slot: String) -> AgentLimitWindow? {
+            guard let data = limits[slot] as? [String: Any], let used = percentage(data[keys.used]) else { return nil }
+            let length = (data[keys.minutes] as? NSNumber)?.intValue
+            let relative = (data["resets_in_seconds"] as? NSNumber)?.doubleValue
+            let expiry = seconds(data[keys.resets]) ?? relative.flatMap {
+                $0.isFinite ? observed.addingTimeInterval(max($0, 0)) : nil
             }
-            windows.append(AgentLimitWindow(id: "codex.\(minutes.map(String.init) ?? slot)",
-                                            kind: kind(minutes: minutes), minutes: minutes, scope: nil,
-                                            usedPercent: min(100, max(0, used)), resetsAt: resets))
+            return AgentLimitWindow(id: "codex." + (length.map(String.init) ?? slot), kind: kind(minutes: length),
+                                    minutes: length, scope: nil, usedPercent: used, resetsAt: expiry)
         }
-        if windows.isEmpty, let individual = limits[keys.individual] as? [String: Any],
-           let remaining = (individual[keys.remaining] as? NSNumber)?.doubleValue, remaining.isFinite {
-            windows.append(AgentLimitWindow(id: "codex.individual", kind: .other, minutes: nil, scope: nil,
-                                            usedPercent: min(100, max(0, 100 - remaining)),
-                                            resetsAt: seconds(individual[keys.resets])))
+        let slots = ["primary", "secondary"].compactMap(read)
+        guard slots.isEmpty else {
+            return slots.sorted { ($0.minutes ?? Int.max) < ($1.minutes ?? Int.max) }
         }
-        return windows.sorted { ($0.minutes ?? .max) < ($1.minutes ?? .max) }
+        guard let data = limits[keys.individual] as? [String: Any],
+              let remaining = percentage(data[keys.remaining]) else { return [] }
+        return [AgentLimitWindow(id: "codex.individual", kind: .other, minutes: nil, scope: nil,
+                                 usedPercent: 100 - remaining, resetsAt: seconds(data[keys.resets]))]
     }
 
     static func kind(minutes: Int?) -> AgentLimitWindow.Kind {
@@ -409,49 +428,64 @@ enum AgentTimestamp {
         return lock.withLock { fractional.date(from: text) ?? whole.date(from: text) }
     }
 
-    private static func fast(_ b: [UInt8]) -> Date? {
-        guard b.count >= 20, b[4] == 0x2D, b[7] == 0x2D, b[10] == 0x54, b[13] == 0x3A, b[16] == 0x3A else { return nil }
-        func number(_ range: Range<Int>) -> Int? {
-            var value = 0
-            for index in range {
-                let digit = Int(b[index]) - 0x30
-                guard (0...9).contains(digit) else { return nil }
-                value = value * 10 + digit
-            }
-            return value
+    // Days before each month of an ordinary year. Count leap days separately so
+    // the ISO fast path and Cursor can use the same Gregorian calendar rules.
+    private static let monthStarts = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    static func leapYear(_ year: Int) -> Bool {
+        year.isMultiple(of: 400) || (year.isMultiple(of: 4) && !year.isMultiple(of: 100))
+    }
+
+    private static func fast(_ bytes: [UInt8]) -> Date? {
+        guard bytes.count >= 20 else { return nil }
+        var position = 0
+        func consume(_ expected: UInt8) -> Bool {
+            guard position < bytes.count, bytes[position] == expected else { return false }
+            position += 1
+            return true
         }
-        guard let year = number(0..<4), let month = number(5..<7), let day = number(8..<10),
-              let hour = number(11..<13), let minute = number(14..<16), let second = number(17..<19),
-              (1...12).contains(month), (1...31).contains(day), hour < 24, minute < 60, second < 61 else { return nil }
-        var index = 19
+        func digits(_ count: Int) -> Int? {
+            var result = 0
+            for _ in 0..<count {
+                guard position < bytes.count else { return nil }
+                let digit = bytes[position] &- 48
+                guard digit < 10 else { return nil }
+                result = 10 * result + Int(digit)
+                position += 1
+            }
+            return result
+        }
+        guard let year = digits(4), consume(UInt8(ascii: "-")), let month = digits(2), consume(UInt8(ascii: "-")),
+              let day = digits(2), consume(UInt8(ascii: "T")), let hour = digits(2), consume(UInt8(ascii: ":")),
+              let minute = digits(2), consume(UInt8(ascii: ":")), let second = digits(2),
+              (1...12).contains(month), (1...31).contains(day), hour <= 23, minute <= 59, second <= 60
+        else { return nil }
+
         var fraction = 0.0
-        if b[index] == 0x2E {
-            var scale = 0.1
-            index += 1
-            while index < b.count, (0x30...0x39).contains(b[index]) {
-                fraction += Double(b[index] - 0x30) * scale
-                scale /= 10
-                index += 1
+        if consume(UInt8(ascii: ".")) {
+            var weight = 0.1
+            while let digit = digits(1) {
+                fraction += Double(digit) * weight
+                weight /= 10
             }
         }
-        guard index < b.count else { return nil }
-        var offset = 0
-        if b[index] == 0x5A {
-            guard index == b.count - 1 else { return nil }
-        } else if b[index] == 0x2B || b[index] == 0x2D, b.count == index + 6, b[index + 3] == 0x3A,
-                  let hours = number(index + 1..<index + 3), let minutes = number(index + 4..<index + 6) {
-            offset = (hours * 3600 + minutes * 60) * (b[index] == 0x2B ? 1 : -1)
-        } else {
-            return nil
+        var localMinutes = hour * 60 + minute
+        if !consume(UInt8(ascii: "Z")) {
+            let east = consume(UInt8(ascii: "+"))
+            guard east || consume(UInt8(ascii: "-")), let hours = digits(2), consume(UInt8(ascii: ":")), let minutes = digits(2) else { return nil }
+            localMinutes += (east ? -1 : 1) * (60 * hours + minutes)
         }
-        // Days since 1970 from the civil date, valid for every Gregorian year.
-        let y = month <= 2 ? year - 1 : year
-        let era = (y >= 0 ? y : y - 399) / 400
-        let yoe = y - era * 400
-        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-        let days = era * 146_097 + doe - 719_468
-        let seconds = Double(days * 86_400 + hour * 3600 + minute * 60 + second - offset) + fraction
-        return Date(timeIntervalSince1970: seconds)
+        guard position == bytes.count else { return nil }
+
+        // Count from 1 Jan 0001. The proleptic year 0000 contributes 366 days.
+        func daysBefore(_ year: Int) -> Int {
+            if year == 0 { return -366 }
+            let n = year - 1
+            return n * 365 + n / 4 - n / 100 + n / 400
+        }
+        let adjustment = month > 2 && leapYear(year) ? 1 : 0
+        let ordinal = monthStarts[month - 1] + adjustment + day - 1
+        let days = daysBefore(year) - daysBefore(1970) + ordinal
+        let unix = (days * 1440 + localMinutes) * 60 + second
+        return Date(timeIntervalSince1970: Double(unix) + fraction)
     }
 }

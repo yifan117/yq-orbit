@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Reworked chooser input, capture routing and loupe drawing.
 
 import AppKit
 import Carbon.HIToolbox
@@ -253,30 +254,20 @@ final class ScreenshotSelectionController {
         let pickable = ScreenshotCaptureEngine.pickableWindows(
             hideYQUtilitiesWindows: hideYQUtilitiesWindows,
             protectedWindowIDs: captureExcludedWindowIDs)
-        let mainHeight = NSScreen.screens.first?.frame.height ?? 0
-
-        for screen in NSScreen.screens {
-            let displayID = screen.displayID
-            if freeze, frozenImages[displayID] == nil { continue }
-            let windows = Self.pickableWindows(pickable,
-                                               on: screen.frame,
-                                               mainScreenHeight: mainHeight)
-
-            let panel = ScreenshotOverlayPanel(screen: screen,
-                                               frozenImage: frozenImages[displayID],
-                                               windows: windows,
-                                               controller: self,
-                                               strings: strings,
-                                               purpose: purpose,
-                                               screenCaptureOptions: screenCaptureOptions)
-            if showLastRegion, let last = Self.lastRegion, last.displayID == displayID {
-                panel.overlayView.ghostRect = last.viewRect
-            }
-            // Populate the retained backing store before a full-screen
-            // opaque panel can expose its black background for one frame.
-            panel.contentView?.layoutSubtreeIfNeeded()
-            panel.display()
-            panels.append(panel)
+        let displays = NSScreen.screens
+        let menuBarHeight = displays.first?.frame.height ?? 0
+        let previous = showLastRegion ? Self.lastRegion : nil
+        for screen in displays {
+            let still = frozenImages[screen.displayID]
+            guard !freeze || still != nil else { continue }
+            let targets = Self.pickableWindows(pickable, on: screen.frame, mainScreenHeight: menuBarHeight)
+            let overlay = ScreenshotOverlayPanel(screen: screen, frozenImage: still, windows: targets,
+                controller: self, strings: strings, purpose: purpose, screenCaptureOptions: screenCaptureOptions)
+            if let previous, previous.displayID == screen.displayID { overlay.overlayView.ghostRect = previous.viewRect }
+            // Prime the backing store before the shielding window becomes visible.
+            overlay.contentView?.layoutSubtreeIfNeeded()
+            overlay.display()
+            panels.append(overlay)
         }
         guard !panels.isEmpty else {
             finish(.failed)
@@ -387,13 +378,13 @@ final class ScreenshotSelectionController {
                                         on screenFrame: CGRect,
                                         mainScreenHeight: CGFloat)
         -> [ScreenshotSupport.PickableWindow] {
-        entries.map { entry -> ScreenshotSupport.PickableWindow in
-            let cocoa = ScreenshotSupport.cocoaRect(fromWindowServer: entry.bounds,
-                                                    mainScreenHeight: mainScreenHeight)
-            let viewRect = ScreenshotSupport.flippedViewRect(fromCocoa: cocoa,
-                                                             screenFrame: screenFrame)
-            return ScreenshotSupport.PickableWindow(windowID: entry.id, frame: viewRect)
-        }.filter { $0.frame.intersects(CGRect(origin: .zero, size: screenFrame.size)) }
+        let viewport = CGRect(origin: .zero, size: screenFrame.size)
+        return entries.compactMap { entry in
+            let global = ScreenshotSupport.cocoaRect(fromWindowServer: entry.bounds, mainScreenHeight: mainScreenHeight)
+            let local = ScreenshotSupport.flippedViewRect(fromCocoa: global, screenFrame: screenFrame)
+            guard viewport.intersects(local) else { return nil }
+            return .init(windowID: entry.id, frame: local)
+        }
     }
 
     /// Live selection stays transparent, but the loupe still needs source
@@ -420,55 +411,57 @@ final class ScreenshotSelectionController {
     private func installKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self else { return event }
-            let inNotch = self.screenCaptureOptions?.controlsInNotch == true
-                && event.window === NotchService.shared.presentationWindow
-            guard event.window is ScreenshotOverlayPanel || inNotch else { return event }
-            if inNotch {
-                guard event.window?.attachedSheet == nil, !(event.window?.firstResponder is NSText),
-                      !ShortcutCapture.isCapturing else { return event }
-                let movesSelection = event.keyCode == UInt16(kVK_Space)
-                    && (self.spaceIsDown || self.panelUnderMouse()?.overlayView.isDragging == true)
-                if self.screenCaptureOptions?.hasFocusedControl == true,
-                   event.keyCode != UInt16(kVK_Escape), !movesSelection { return event }
+            let key = Int(event.keyCode)
+            let options = self.screenCaptureOptions
+            // Native controls keep focus except for Escape and a Space pan
+            // already owned by the selection surface.
+            if options?.controlsInNotch == true && event.window === NotchService.shared.presentationWindow {
+                if event.window?.attachedSheet != nil || event.window?.firstResponder is NSText
+                    || ShortcutCapture.isCapturing { return event }
+                if options?.hasFocusedControl == true && key != kVK_Escape {
+                    guard key == kVK_Space,
+                          self.spaceIsDown || self.panelUnderMouse()?.overlayView.isDragging == true else { return event }
+                }
+            } else if !(event.window is ScreenshotOverlayPanel) {
+                return event
             }
-            if event.type == .keyUp {
-                guard event.keyCode == UInt16(kVK_Space), self.spaceIsDown else { return event }
-                self.spaceIsDown = false
+
+            // Space is the only shortcut with a release action.
+            if key == kVK_Space {
+                if event.type == .keyUp {
+                    guard self.spaceIsDown else { return event }
+                    self.spaceIsDown = false
+                } else {
+                    guard self.panelUnderMouse()?.overlayView.isDragging == true else { return event }
+                    self.spaceIsDown = true
+                }
                 return nil
             }
-            switch Int(event.keyCode) {
-            case kVK_Escape:
-                self.finish(.cancelled)
-            case kVK_Return, kVK_ANSI_KeypadEnter:
-                self.confirmSelectionWithKeyboard()
-            case kVK_Space:
-                if let panel = self.panelUnderMouse(), panel.overlayView.isDragging {
-                    // Holding Space moves the in-progress selection.
-                    self.spaceIsDown = true
-                } else { return event }
-            case _ where Self.isRepeatRegionKey(event):
-                self.repeatLastRegion()
-            case _ where self.selectCaptureTool(for: event):
-                break
-            case _ where Self.isScrollingCaptureKey(event):
-                self.toggleScrollingCapture()
-            case _ where Self.isLoupeKey(event):
-                self.toggleLoupe()
-            case _ where Self.isCopyColorKey(event):
-                guard self.loupeAcceptsKeyboardActions else { return event }
-                self.copyLoupeColor()
-            case _ where Self.isNudgeKey(event):
-                guard self.loupeAcceptsKeyboardActions else { return event }
-                self.nudgePointer(keyCode: Int(event.keyCode),
-                                  fast: event.modifierFlags.contains(.shift))
+            guard event.type == .keyDown else { return event }
+            switch key {
+            case kVK_Escape: self.finish(.cancelled)
+            case kVK_Return, kVK_ANSI_KeypadEnter: self.confirmSelectionWithKeyboard()
             default:
-                return event
+                if Self.isRepeatRegionKey(event) {
+                    self.repeatLastRegion()
+                } else if self.selectCaptureTool(for: event) {
+                    return nil
+                } else if Self.isScrollingCaptureKey(event) {
+                    self.toggleScrollingCapture()
+                } else if Self.isLoupeKey(event) {
+                    self.toggleLoupe()
+                } else if self.loupeAcceptsKeyboardActions && Self.isCopyColorKey(event) {
+                    self.copyLoupeColor()
+                } else if self.loupeAcceptsKeyboardActions && Self.isNudgeKey(event) {
+                    self.nudgePointer(keyCode: key, fast: event.modifierFlags.contains(.shift))
+                } else {
+                    return event
+                }
             }
             return nil
         }
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == UInt16(kVK_Escape) else { return }
-            self?.finish(.cancelled)
+            if Int(event.keyCode) == kVK_Escape { self?.finish(.cancelled) }
         }
     }
 
@@ -549,10 +542,8 @@ final class ScreenshotSelectionController {
     }
 
     private static func isNudgeKey(_ event: NSEvent) -> Bool {
-        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty
-        else { return false }
-        return [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow]
-            .contains(Int(event.keyCode))
+        event.modifierFlags.isDisjoint(with: [.command, .control, .option])
+            && [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow].contains(Int(event.keyCode))
     }
 
     private var loupeAcceptsKeyboardActions: Bool {
@@ -577,35 +568,34 @@ final class ScreenshotSelectionController {
     /// hand with the position just warped to.
     private func nudgePointer(keyCode: Int, fast: Bool) {
         guard loupeAcceptsKeyboardActions else { return }
-        var dx: CGFloat = 0
-        var dy: CGFloat = 0
+        let direction: CGVector
         switch keyCode {
-        case kVK_LeftArrow: dx = -1
-        case kVK_RightArrow: dx = 1
-        case kVK_UpArrow: dy = 1
-        case kVK_DownArrow: dy = -1
+        case kVK_LeftArrow: direction = CGVector(dx: -1, dy: 0)
+        case kVK_RightArrow: direction = CGVector(dx: 1, dy: 0)
+        case kVK_UpArrow: direction = CGVector(dx: 0, dy: 1)
+        case kVK_DownArrow: direction = CGVector(dx: 0, dy: -1)
         default: return
         }
-        let location = currentPointerLocation ?? NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(location, $0.frame, false) })
-            ?? NSScreen.withMouse else { return }
-        let delta = ScreenshotSupport.captureLoupeNudge(dx: dx,
-                                                        dy: dy,
-                                                        fast: fast,
-                                                        scale: screen.backingScaleFactor)
-        var target = CGPoint(x: location.x + delta.x, y: location.y + delta.y)
-        if !NSScreen.screens.contains(where: { NSMouseInRect(target, $0.frame, false) }) {
-            // The pointer spans [minX, maxX) x (minY, maxY], as NSMouseInRect counts it.
-            let frame = screen.frame
-            let pixel = 1 / max(screen.backingScaleFactor, 1)
-            target = CGPoint(
-                x: min(max(target.x, frame.minX), frame.maxX - pixel),
-                y: min(max(target.y, frame.minY + pixel), frame.maxY))
+        let screens = NSScreen.screens
+        func owner(of location: CGPoint) -> NSScreen? {
+            screens.first { NSMouseInRect(location, $0.frame, false) }
         }
-        currentPointerLocation = target
-        let mainHeight = NSScreen.withMenuBar?.frame.height ?? 0
-        CGWarpMouseCursorPosition(CGPoint(x: target.x, y: mainHeight - target.y))
-        panels.forEach { $0.overlayView.refreshPointerState(mouseLocation: target) }
+        let start = currentPointerLocation ?? NSEvent.mouseLocation
+        guard let screen = owner(of: start) ?? NSScreen.withMouse else { return }
+        let scale = screen.backingScaleFactor
+        let delta = ScreenshotSupport.captureLoupeNudge(dx: direction.dx, dy: direction.dy, fast: fast, scale: scale)
+        var destination = CGPoint(x: start.x + delta.x, y: start.y + delta.y)
+        if owner(of: destination) == nil {
+            // Cocoa includes the left and top edges, excludes right and bottom.
+            let limits = screen.frame
+            let step = 1 / max(1, scale)
+            destination.x = min(max(destination.x, limits.minX), limits.maxX - step)
+            destination.y = min(max(destination.y, limits.minY + step), limits.maxY)
+        }
+        currentPointerLocation = destination
+        let top = NSScreen.withMenuBar?.frame.height ?? 0
+        CGWarpMouseCursorPosition(CGPoint(x: destination.x, y: top - destination.y))
+        for surface in panels { surface.overlayView.refreshPointerState(mouseLocation: destination) }
     }
 
     private func panelUnderMouse() -> ScreenshotOverlayPanel? {
@@ -620,16 +610,15 @@ final class ScreenshotSelectionController {
     // MARK: - Confirmations (called by the views)
 
     private func confirmSelectionWithKeyboard() {
-        if isPickingColor {
-            guard acceptsCaptureInput, !panels.contains(where: { $0.overlayView.isDragging }),
-                  let panel = panelUnderMouse() else { return }
-            let location = currentPointerLocation ?? NSEvent.mouseLocation
-            let point = CGPoint(x: location.x - panel.screenFrame.minX,
-                                y: panel.screenFrame.maxY - location.y)
-            confirmColor(at: point, on: panel)
-        } else if acceptsWindowClick {
-            captureFullDisplayUnderMouse()
+        guard isPickingColor else {
+            if acceptsWindowClick { captureFullDisplayUnderMouse() }
+            return
         }
+        guard acceptsCaptureInput, panels.allSatisfy({ !$0.overlayView.isDragging }),
+              let display = panelUnderMouse() else { return }
+        let cursor = currentPointerLocation ?? NSEvent.mouseLocation
+        let local = CGPoint(x: cursor.x - display.screenFrame.minX, y: display.screenFrame.maxY - cursor.y)
+        confirmColor(at: local, on: display)
     }
 
     /// The surfaces stop answering the pointer the instant a picture starts
@@ -670,45 +659,33 @@ final class ScreenshotSelectionController {
               viewRect.width >= 1, viewRect.height >= 1 else { return }
         markCapturePending()
         Self.lastRegion = (panel.displayID, viewRect)
-        if scrollingCaptureEnabled {
-            finish(.scrollingRegion(region(fromView: viewRect, on: panel, windowID: nil)))
+        if scrollingCaptureEnabled || activeMode == .geometry {
+            let area = region(fromView: viewRect, on: panel, windowID: nil)
+            finish(scrollingCaptureEnabled ? .scrollingRegion(area) : .region(area))
             return
         }
-        if activeMode == .geometry {
-            finish(.region(region(fromView: viewRect, on: panel, windowID: nil)))
-            return
-        }
-        if panel.frozenImage != nil {
+        guard panel.frozenImage == nil else {
             finishFrozenCrop(at: viewRect, on: panel)
-        } else {
-            captureLive(displayID: panel.displayID,
-                        pixelRect: ScreenshotSupport.imagePixelRect(
-                            fromView: viewRect,
-                            viewSize: panel.screenFrame.size,
-                            imageSize: panel.pixelSize),
-                        scale: panel.pixelScale,
-                        anchorRect: ScreenshotSupport.cocoaRect(
-                            fromFlippedView: viewRect,
-                            screenFrame: panel.screenFrame))
+            return
         }
+        let screen = panel.screenFrame
+        let pixels = ScreenshotSupport.imagePixelRect(fromView: viewRect, viewSize: screen.size, imageSize: panel.pixelSize)
+        let anchor = ScreenshotSupport.cocoaRect(fromFlippedView: viewRect, screenFrame: screen)
+        captureLive(displayID: panel.displayID, pixelRect: pixels, scale: panel.pixelScale, anchorRect: anchor)
     }
 
     /// A dragged rectangle selects everything visible in that part of the still.
     private func finishFrozenCrop(at viewRect: CGRect, on panel: ScreenshotOverlayPanel) {
-        guard let frozen = panel.frozenImage,
-              let cropped = frozen.cropping(to: ScreenshotSupport.imagePixelRect(
-                  fromView: viewRect,
-                  viewSize: panel.screenFrame.size,
-                  imageSize: panel.frozenImageSize ?? panel.pixelSize)) else {
+        let screen = panel.screenFrame
+        let size = panel.frozenImageSize ?? panel.pixelSize
+        let pixels = ScreenshotSupport.imagePixelRect(fromView: viewRect, viewSize: screen.size, imageSize: size)
+        guard let slice = panel.frozenImage?.cropping(to: pixels) else {
             finish(.failed)
             return
         }
-        finish(.captured(Capture(
-            image: cropped,
-            scale: panel.pixelScale,
-            anchorRect: ScreenshotSupport.cocoaRect(
-                fromFlippedView: viewRect,
-                screenFrame: panel.screenFrame))))
+        let anchor = ScreenshotSupport.cocoaRect(fromFlippedView: viewRect, screenFrame: screen)
+        finish(.captured(Capture(image: slice, scale: panel.pixelScale, anchorRect: anchor)))
+
     }
 
     fileprivate func confirmWindow(_ windowID: CGWindowID,
@@ -716,34 +693,24 @@ final class ScreenshotSelectionController {
                                    on panel: ScreenshotOverlayPanel) {
         guard acceptsCaptureInput, activeMode != .color else { return }
         markCapturePending()
-        if scrollingCaptureEnabled {
-            finish(.scrollingRegion(region(fromView: frame, on: panel, windowID: windowID)))
+        if scrollingCaptureEnabled || activeMode == .geometry {
+            let target = region(fromView: frame, on: panel, windowID: windowID)
+            finish(scrollingCaptureEnabled ? .scrollingRegion(target) : .region(target))
             return
         }
-        if activeMode == .geometry {
-            finish(.region(region(fromView: frame, on: panel, windowID: windowID)))
-            return
-        }
-        // The desktop still may contain another app over the target or only
-        // one display's slice. Retire the opaque chooser so a video producer
-        // can resume drawing, then capture only the selected window(s).
-        let wasFrozen = panel.frozenImage != nil
-        if wasFrozen { retirePanels() }
+
+        // An opaque overlay can pause the window's producer. Dismiss it
+        // before asking for a fresh composite, which can span displays.
+        let composite = panel.frozenImage != nil
+        let anchor = ScreenshotSupport.cocoaRect(fromFlippedView: frame, screenFrame: panel.screenFrame)
+        let scale = panel.pixelScale
+        if composite { retirePanels() }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            // A composite with an attached dialog may be captured at another
-            // display's scale than this panel's; record the one it has.
-            guard let capture = await ScreenshotCaptureEngine.captureWindow(
-                windowID, scale: panel.pixelScale, preferComposited: wasFrozen) else {
-                self.finish(.failed)
-                return
-            }
-            self.finish(.captured(Capture(
-                image: capture.image,
-                scale: capture.scale,
-                anchorRect: ScreenshotSupport.cocoaRect(
-                    fromFlippedView: frame,
-                    screenFrame: panel.screenFrame))))
+            let result = await ScreenshotCaptureEngine.captureWindow(
+                windowID, scale: scale, preferComposited: composite)
+            let capture = result.map { Capture(image: $0.image, scale: $0.scale, anchorRect: anchor) }
+            self.finish(capture.map(Outcome.captured) ?? .failed)
         }
     }
 
@@ -760,21 +727,15 @@ final class ScreenshotSelectionController {
 
     private func captureFullDisplay(on panel: ScreenshotOverlayPanel) {
         markCapturePending()
-        if activeMode == .geometry {
-            let whole = CGRect(origin: .zero, size: panel.screenFrame.size)
-            let selected = region(fromView: whole, on: panel, windowID: nil)
-            finish(scrollingCaptureEnabled ? .scrollingRegion(selected) : .region(selected))
-            return
-        }
-        if let frozen = panel.frozenImage {
-            finish(.captured(Capture(image: frozen,
-                                     scale: panel.pixelScale,
-                                     anchorRect: panel.screenFrame)))
-        } else {
-            captureLive(displayID: panel.displayID,
-                        pixelRect: nil,
-                        scale: panel.pixelScale,
-                        anchorRect: panel.screenFrame)
+        let frame = panel.screenFrame
+        switch (activeMode, panel.frozenImage) {
+        case (.geometry, _):
+            let area = region(fromView: CGRect(origin: .zero, size: frame.size), on: panel, windowID: nil)
+            finish(scrollingCaptureEnabled ? .scrollingRegion(area) : .region(area))
+        case (_, let image?):
+            finish(.captured(Capture(image: image, scale: panel.pixelScale, anchorRect: frame)))
+        case (_, nil):
+            captureLive(displayID: panel.displayID, pixelRect: nil, scale: panel.pixelScale, anchorRect: frame)
         }
     }
 
@@ -815,28 +776,17 @@ final class ScreenshotSelectionController {
         Task { @MainActor [weak self] in
             guard let self else { return }
             try? await Task.sleep(nanoseconds: 120_000_000)
-            guard var image = await ScreenshotCaptureEngine.captureDisplay(
-                displayID,
-                includePointer: self.includePointer,
+            let display = await ScreenshotCaptureEngine.captureDisplay(
+                displayID, includePointer: self.includePointer,
                 hideYQUtilitiesWindows: self.hideYQUtilitiesWindows,
                 protectedWindowIDs: self.captureExcludedWindowIDs)
-            else {
-                self.finish(.failed)
-                return
+            let output = display.flatMap { image -> CGImage? in
+                guard let pixelRect else { return image }
+                let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+                return image.cropping(to: ScreenshotSupport.clamp(pixelRect, to: bounds))
             }
-            if let pixelRect {
-                let clamped = ScreenshotSupport.clamp(
-                    pixelRect,
-                    to: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-                guard let cropped = image.cropping(to: clamped) else {
-                    self.finish(.failed)
-                    return
-                }
-                image = cropped
-            }
-            self.finish(.captured(Capture(image: image,
-                                          scale: scale,
-                                          anchorRect: anchorRect)))
+            let capture = output.map { Capture(image: $0, scale: scale, anchorRect: anchorRect) }
+            self.finish(capture.map(Outcome.captured) ?? .failed)
         }
     }
 
@@ -1212,18 +1162,23 @@ private final class ScreenshotOverlayView: NSView {
     /// be visible through NSEvent.mouseLocation yet when this runs.
     func refreshPointerState(mouseLocation: CGPoint? = nil) {
         guard let panel else { return }
+        let frame = panel.screenFrame
         let global = mouseLocation ?? controller?.currentPointerLocation ?? NSEvent.mouseLocation
-        let point = CGPoint(x: global.x - panel.screenFrame.minX,
-                            y: panel.screenFrame.maxY - global.y)
-        pointerIsInside = bounds.contains(point)
-        if pointerIsInside {
-            updatePointerHover(point)
-        } else {
-            hoveredWindow = nil
+        let local = CGPoint(x: global.x - frame.minX, y: frame.maxY - global.y)
+
+        // Both entry and exit can change the full-screen control. Resolve
+        // its visibility before choosing the cursor or requesting a redraw.
+        defer {
+            refreshFullScreenControlVisibility()
+            if pointerIsInside { refreshCursor(at: local) }
+            needsDisplay = true
         }
-        refreshFullScreenControlVisibility()
-        if pointerIsInside { refreshCursor(at: point) }
-        needsDisplay = true
+        guard bounds.contains(local) else {
+            pointerIsInside = false
+            hoveredWindow = nil
+            return
+        }
+        updatePointerHover(local)
     }
 
     func updateLoupeImage(_ image: CGImage?) {
@@ -1310,25 +1265,16 @@ private final class ScreenshotOverlayView: NSView {
             super.scrollWheel(with: event)
             return
         }
-        let steppedByDefault = UserDefaults.standard.bool(
-            forKey: DefaultsKey.screenshotLoupeSteppedZoomByDefault)
-        let stepped = ScreenshotSupport.captureLoupeUsesSteppedZoom(
-            steppedByDefault: steppedByDefault,
-            optionPressed: event.modifierFlags.contains(.option))
-        let wheelDelta: CGFloat
-        if let cgEvent = event.cgEvent {
-            wheelDelta = ScreenshotSupport.captureLoupeWheelDelta(
+        let delta = event.cgEvent.map { wheel in
+            ScreenshotSupport.captureLoupeWheelDelta(
                 scrollingDelta: event.scrollingDeltaY,
-                lineDelta: cgEvent.getIntegerValueField(.scrollWheelEventDeltaAxis1),
-                fixedPointDelta: cgEvent.getDoubleValueField(
-                    .scrollWheelEventFixedPtDeltaAxis1))
-        } else {
-            wheelDelta = event.scrollingDeltaY
-        }
-        controller.adjustLoupeZoom(
-            by: wheelDelta,
-            stepped: stepped,
-            isContinuous: event.hasPreciseScrollingDeltas)
+                lineDelta: wheel.getIntegerValueField(.scrollWheelEventDeltaAxis1),
+                fixedPointDelta: wheel.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1))
+        } ?? event.scrollingDeltaY
+        let stepped = ScreenshotSupport.captureLoupeUsesSteppedZoom(
+            steppedByDefault: UserDefaults.standard.bool(forKey: DefaultsKey.screenshotLoupeSteppedZoomByDefault),
+            optionPressed: event.modifierFlags.contains(.option))
+        controller.adjustLoupeZoom(by: delta, stepped: stepped, isContinuous: event.hasPreciseScrollingDeltas)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1346,64 +1292,51 @@ private final class ScreenshotOverlayView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard acceptsPointerInput, let controller, let origin = dragOrigin else { return }
+        let cursor = convert(event.locationInWindow, from: nil)
         controller.currentPointerLocation = nil
-        let point = convert(event.locationInWindow, from: nil)
         pointerIsInside = true
-        hoverPoint = point
-        if controller.isPickingColor {
-            lastDragPoint = point
+        hoverPoint = cursor
+        defer {
+            lastDragPoint = cursor
             needsDisplay = true
-            return
         }
-        if controller.spaceIsDown, selection.width > 0 {
-            // Space pans the selection instead of resizing it.
-            let delta = CGPoint(x: point.x - lastDragPoint.x, y: point.y - lastDragPoint.y)
-            selection.origin.x += delta.x
-            selection.origin.y += delta.y
-            dragOrigin = CGPoint(x: origin.x + delta.x, y: origin.y + delta.y)
+        guard !controller.isPickingColor else { return }
+
+        let proposed: CGRect
+        if controller.spaceIsDown && selection.width > 0 {
+            // Keep the anchor moving even when clipping at a display edge.
+            let dx = cursor.x - lastDragPoint.x, dy = cursor.y - lastDragPoint.y
+            dragOrigin = CGPoint(x: origin.x + dx, y: origin.y + dy)
+            proposed = selection.offsetBy(dx: dx, dy: dy)
         } else {
-            selection = ScreenshotSupport.selectionRect(
-                from: origin,
-                to: point,
-                square: event.modifierFlags.contains(.shift),
-                fromCenter: event.modifierFlags.contains(.option))
+            let flags = event.modifierFlags
+            proposed = ScreenshotSupport.selectionRect(from: origin, to: cursor,
+                square: flags.contains(.shift), fromCenter: flags.contains(.option))
         }
-        selection = ScreenshotSupport.clamp(selection, to: bounds)
-        lastDragPoint = point
-        needsDisplay = true
+        selection = ScreenshotSupport.clamp(proposed, to: bounds)
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard acceptsPointerInput, let controller, let panel else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        guard let origin = dragOrigin else { return }
+        guard acceptsPointerInput, let controller, let panel, let start = dragOrigin else { return }
+        let end = convert(event.locationInWindow, from: nil)
         dragOrigin = nil
         controller.spaceIsDown = false
-
         if controller.isPickingColor {
             selection = .zero
-            controller.confirmColor(at: point, on: panel)
+            controller.confirmColor(at: end, on: panel)
             return
         }
-
-        let clicked = ScreenshotSupport.isClick(from: origin, to: point)
-        if clicked {
-            if controller.acceptsWindowClick,
-               let target = ScreenshotSupport.window(at: point, in: windows) {
-                controller.confirmWindow(target.windowID, frame: target.frame, on: panel)
-            }
-            selection = .zero
-            needsDisplay = true
-            controller.setSelectionInProgress(false)
+        let tap = ScreenshotSupport.isClick(from: start, to: end)
+        if !tap && selection.width >= 2 && selection.height >= 2 {
+            controller.confirmRegion(selection, on: panel)
             return
         }
-        guard selection.width >= 2, selection.height >= 2 else {
-            selection = .zero
-            controller.setSelectionInProgress(false)
-            needsDisplay = true
-            return
+        if tap, controller.acceptsWindowClick, let hit = ScreenshotSupport.window(at: end, in: windows) {
+            controller.confirmWindow(hit.windowID, frame: hit.frame, on: panel)
         }
-        controller.confirmRegion(selection, on: panel)
+        selection = .zero
+        needsDisplay = true
+        controller.setSelectionInProgress(false)
     }
 
     func refreshGuideVisibility() {
@@ -1490,47 +1423,32 @@ private final class ScreenshotOverlayView: NSView {
               let controller,
               let panel
         else { return }
-        // Opening controls in the notch should not darken the whole desktop.
-        // Keep selection feedback, without the initial full-screen dim/tint.
-        let notchChooser = screenCaptureOptions?.controlsInNotch == true
-        let dimAlpha = ScreenshotSupport.selectionDimAlpha(notchControls: notchChooser,
-                                                          isFrozen: frozenImage != nil, isDragging: isDragging)
-        context.setFillColor(CGColor(gray: 0, alpha: dimAlpha))
-        if selection.width > 0, selection.height > 0 {
+        let inNotch = screenCaptureOptions?.controlsInNotch == true
+        let alpha = ScreenshotSupport.selectionDimAlpha(notchControls: inNotch,
+            isFrozen: frozenImage != nil, isDragging: isDragging)
+        context.setFillColor(CGColor(gray: 0, alpha: alpha))
+
+        // The highlight and the dim mask must always choose the same target.
+        func dimOutside(_ cutout: CGPath) {
             context.beginPath()
             context.addRect(bounds)
-            context.addPath(CGPath(roundedRect: selection,
-                                   cornerWidth: 8,
-                                   cornerHeight: 8,
-                                   transform: nil))
+            context.addPath(cutout)
             context.fillPath(using: .evenOdd)
+        }
+        if selection.width > 0 && selection.height > 0 {
+            dimOutside(CGPath(roundedRect: selection, cornerWidth: 8, cornerHeight: 8, transform: nil))
             drawSelectionChrome(context, pixelScale: panel.pixelScale)
-        } else if dragOrigin == nil, hoveredWindow != nil {
-            if let hovered = hoveredWindow {
-                context.beginPath()
-                context.addRect(bounds)
-                context.addRect(hovered.frame)
-                context.fillPath(using: .evenOdd)
-                if !notchChooser || pointerHasMoved { drawWindowHighlight(context, rect: hovered.frame) }
-            } else {
-                context.fill(bounds)
-            }
+        } else if !isDragging, let window = hoveredWindow {
+            dimOutside(CGPath(rect: window.frame, transform: nil))
+            if pointerHasMoved || !inNotch { drawWindowHighlight(context, rect: window.frame) }
         } else {
             context.fill(bounds)
         }
-
-        if controller.loupeEnabled, !controller.spaceIsDown,
-           pointerIsInside, let loupeImage {
-            let point = isDragging ? lastDragPoint : hoverPoint
-            drawCaptureLoupe(context,
-                             image: loupeImage,
-                             near: point,
+        if pointerIsInside, controller.loupeEnabled, !controller.spaceIsDown, let image = loupeImage {
+            drawCaptureLoupe(context, image: image, near: isDragging ? lastDragPoint : hoverPoint,
                              zoom: controller.loupeZoom)
         }
-
-        if let ghostRect, dragOrigin == nil, selection == .zero {
-            drawGhost(context, rect: ghostRect)
-        }
+        if !isDragging, selection == .zero, let ghost = ghostRect { drawGhost(context, rect: ghost) }
     }
 
     private func drawSelectionChrome(_ context: CGContext, pixelScale: CGFloat) {
@@ -1591,120 +1509,94 @@ private final class ScreenshotOverlayView: NSView {
                                   image: CGImage,
                                   near point: CGPoint,
                                   zoom: CGFloat) {
-        let imageSize = CGSize(width: image.width, height: image.height)
-        let pixelPoint = ScreenshotSupport.imagePixelPoint(
-            fromView: point,
-            viewSize: bounds.size,
-            imageSize: imageSize)
-        let sampleSide = ScreenshotSupport.captureLoupeSampleSide(zoom: zoom)
-        let source = ScreenshotSupport.cropLoupeSampleRect(
-            around: pixelPoint,
-            imageSize: imageSize,
-            sideLength: sampleSide)
-        guard let sample = image.cropping(to: source) else { return }
+        let pixels = CGSize(width: image.width, height: image.height)
+        let cursor = ScreenshotSupport.imagePixelPoint(fromView: point, viewSize: bounds.size, imageSize: pixels)
+        let source = ScreenshotSupport.cropLoupeSampleRect(around: cursor, imageSize: pixels,
+            sideLength: ScreenshotSupport.captureLoupeSampleSide(zoom: zoom))
+        guard let tile = image.cropping(to: source) else { return }
 
         let side = ScreenshotSupport.captureLoupeFrameSide
-        let infoHeight: CGFloat = 24
-        let infoGap: CGFloat = 6
-        let block = captureLoupeFrame(
-            near: point,
-            size: CGSize(width: side, height: side + infoGap + infoHeight))
-        let frame = CGRect(x: block.minX, y: block.minY, width: side, height: side)
-        let path = CGPath(roundedRect: frame,
-                          cornerWidth: 9,
-                          cornerHeight: 9,
-                          transform: nil)
+        let labelHeight: CGFloat = 24, gap: CGFloat = 6
+        let size = CGSize(width: side, height: side + gap + labelHeight)
+        let block = captureLoupeFrame(near: point, size: size)
+        let frame = CGRect(origin: block.origin, size: CGSize(width: side, height: side))
+        let outline = CGPath(roundedRect: frame, cornerWidth: 9, cornerHeight: 9, transform: nil)
+        let target = ScreenshotSupport.captureLoupeTargetPixelRect(around: cursor, source: source, frame: frame)
+
         context.saveGState()
-        context.addPath(path)
+        context.addPath(outline)
         context.clip()
+        // Flip only the bitmap. Grid, outline and readout use view coordinates.
+        context.saveGState()
         context.interpolationQuality = .none
-        // CGImage draws bottom-up inside the flipped overlay, so mirror only
-        // this destination to keep the magnified pixels upright.
-        context.translateBy(x: 0, y: bounds.height)
+        context.translateBy(x: frame.minX, y: frame.maxY)
         context.scaleBy(x: 1, y: -1)
-        let flippedFrame = CGRect(x: frame.minX,
-                                  y: bounds.height - frame.maxY,
-                                  width: frame.width,
-                                  height: frame.height)
-        context.draw(sample, in: flippedFrame)
+        context.draw(tile, in: CGRect(origin: .zero, size: frame.size))
         context.restoreGState()
 
-        // A ring around the target pixel rather than lines through it: the
-        // ring sits just outside the pixel so the sample keeps its own color
-        // (issue #755), and the pixel grid underneath makes each
-        // magnified cell read as the single screen pixel it is.
-        let target = ScreenshotSupport.captureLoupeTargetPixelRect(
-            around: pixelPoint,
-            source: source,
-            frame: frame)
-        let ring = target.insetBy(dx: -1, dy: -1)
-        let reticle = CGMutablePath()
-        reticle.addRect(ring)
-        // Arms still carry the eye in from the frame edges, which is what the
-        // selection tools aim with, and stop before they reach the pixel.
-        let arms = [
-            (CGPoint(x: ring.midX, y: frame.minY), CGPoint(x: ring.midX, y: ring.minY)),
-            (CGPoint(x: ring.midX, y: ring.maxY), CGPoint(x: ring.midX, y: frame.maxY)),
-            (CGPoint(x: frame.minX, y: ring.midY), CGPoint(x: ring.minX, y: ring.midY)),
-            (CGPoint(x: ring.maxX, y: ring.midY), CGPoint(x: frame.maxX, y: ring.midY)),
-        ]
-        for (start, end) in arms where end.x > start.x || end.y > start.y {
-            reticle.move(to: start)
-            reticle.addLine(to: end)
-        }
-
-        context.saveGState()
-        context.addPath(path)
-        context.clip()
-        if ScreenshotSupport.captureLoupeGridVisible(
-            frameSide: side, sampleSide: max(source.width, source.height)) {
+        if ScreenshotSupport.captureLoupeGridVisible(frameSide: side, sampleSide: max(source.width, source.height)) {
             drawLoupeGrid(context, frame: frame, source: source)
         }
-        context.addPath(reticle)
-        context.setStrokeColor(CGColor(gray: 0, alpha: 0.76))
-        context.setLineWidth(3)
-        context.strokePath()
-        context.addPath(reticle)
-        context.setStrokeColor(CGColor(gray: 1, alpha: 0.92))
-        context.setLineWidth(1)
-        context.strokePath()
+        let crosshair = Self.reticle(around: target, in: frame)
+        func stroke(_ path: CGPath, _ width: CGFloat, _ gray: CGFloat, _ opacity: CGFloat) {
+            context.addPath(path)
+            context.setLineWidth(width)
+            context.setStrokeColor(CGColor(gray: gray, alpha: opacity))
+            context.strokePath()
+        }
+        stroke(crosshair, 3, 0, 0.76)
+        stroke(crosshair, 1, 1, 0.92)
         context.restoreGState()
 
         context.saveGState()
-        context.addPath(path)
-        context.setStrokeColor(CGColor(gray: 1, alpha: 0.95))
-        context.setLineWidth(1.5)
-        context.strokePath()
+        stroke(outline, 1.5, 1, 0.95)
         context.restoreGState()
+        let label = CGRect(x: block.minX, y: frame.maxY + gap, width: side, height: labelHeight)
+        drawLoupeInfo(context, in: label, image: image, pixelPoint: cursor)
+    }
 
-        drawLoupeInfo(context,
-                      in: CGRect(x: frame.minX,
-                                 y: frame.maxY + infoGap,
-                                 width: frame.width,
-                                 height: infoHeight),
-                      image: image,
-                      pixelPoint: pixelPoint)
+    // The ring stays outside the selected cell. Each axis can have zero,
+    // one or two visible arms when the cursor reaches a display edge.
+    private static func reticle(around cell: CGRect, in frame: CGRect) -> CGPath {
+        let ring = cell.insetBy(dx: -1, dy: -1)
+        let path = CGMutablePath()
+        path.addRect(ring)
+        func arm(_ from: CGFloat, _ to: CGFloat, vertical: Bool) {
+            guard from < to else { return }
+            func xy(_ value: CGFloat) -> CGPoint {
+                vertical ? CGPoint(x: ring.midX, y: value) : CGPoint(x: value, y: ring.midY)
+            }
+            path.move(to: xy(from))
+            path.addLine(to: xy(to))
+        }
+        arm(frame.minY, ring.minY, vertical: true)
+        arm(ring.maxY, frame.maxY, vertical: true)
+        arm(frame.minX, ring.minX, vertical: false)
+        arm(ring.maxX, frame.maxX, vertical: false)
+        return path
     }
 
     /// Pixel grid: a faint line between every pair of sampled
     /// pixels, so each cell reads as the single screen pixel it magnifies.
     private func drawLoupeGrid(_ context: CGContext, frame: CGRect, source: CGRect) {
-        let columns = Int(source.width)
-        let rows = Int(source.height)
-        guard columns > 1, rows > 1 else { return }
+        let columns = Int(source.width), rows = Int(source.height)
+        guard min(columns, rows) > 1 else { return }
+        let grid = CGMutablePath()
+        func dividers(_ count: Int, vertical: Bool) {
+            let length = vertical ? frame.width : frame.height
+            for i in 1..<count {
+                let offset = CGFloat(i) * length / CGFloat(count)
+                let x = frame.minX + offset, y = frame.minY + offset
+                grid.move(to: vertical ? CGPoint(x: x, y: frame.minY) : CGPoint(x: frame.minX, y: y))
+                grid.addLine(to: vertical ? CGPoint(x: x, y: frame.maxY) : CGPoint(x: frame.maxX, y: y))
+            }
+        }
+        dividers(columns, vertical: true)
+        dividers(rows, vertical: false)
         context.saveGState()
+        context.addPath(grid)
         context.setStrokeColor(CGColor(gray: 0, alpha: 0.28))
         context.setLineWidth(1)
-        for column in 1..<columns {
-            let x = frame.minX + CGFloat(column) * frame.width / CGFloat(columns)
-            context.move(to: CGPoint(x: x, y: frame.minY))
-            context.addLine(to: CGPoint(x: x, y: frame.maxY))
-        }
-        for row in 1..<rows {
-            let y = frame.minY + CGFloat(row) * frame.height / CGFloat(rows)
-            context.move(to: CGPoint(x: frame.minX, y: y))
-            context.addLine(to: CGPoint(x: frame.maxX, y: y))
-        }
         context.strokePath()
         context.restoreGState()
     }
@@ -1725,36 +1617,20 @@ private final class ScreenshotOverlayView: NSView {
                                image: CGImage,
                                pixelPoint: CGPoint) {
         let sample = loupePixelColor(in: image, at: pixelPoint)
-        let x = Int(sample.point.x)
-        let y = Int(sample.point.y)
         var swatch: NSColor?
-        var value = ""
-        if let color = sample.color,
-           let srgb = color.usingColorSpace(.sRGB) {
+        var value: String?
+        if let color = sample.color, let srgb = color.usingColorSpace(.sRGB) {
             swatch = srgb
-            value = ColorSamplerService.shared.formattedValue(color) ?? ""
+            value = ColorSamplerService.shared.formattedValue(color)
         }
-        let text: String
-        if let copiedValue {
-            text = "✓ \(copiedValue)"
-        } else {
-            text = value.isEmpty ? "\(x), \(y)" : "\(value)   \(x), \(y)"
-        }
+        let text = loupeLabel(value: value, point: sample.point)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
             .foregroundColor: NSColor.white,
         ]
-        let textSize = text.size(withAttributes: attributes)
-        let swatchSide: CGFloat = swatch == nil ? 0 : 12
-        let swatchGap: CGFloat = swatch == nil ? 0 : 7
-        let contentWidth = swatchSide + swatchGap + textSize.width
-        let barWidth = min(max(contentWidth + 20, rect.width), bounds.width - 12)
-        var bar = CGRect(x: rect.midX - barWidth / 2,
-                         y: rect.minY,
-                         width: barWidth,
-                         height: rect.height)
-        bar.origin.x = min(max(bar.origin.x, bounds.minX + 6),
-                           bounds.maxX - bar.width - 6)
+        let layout = loupeLayout(in: rect, textSize: text.size(withAttributes: attributes),
+                                 showsSwatch: swatch != nil)
+        let bar = layout.bar
         let path = CGPath(roundedRect: bar, cornerWidth: 7, cornerHeight: 7,
                           transform: nil)
         context.saveGState()
@@ -1763,12 +1639,7 @@ private final class ScreenshotOverlayView: NSView {
         context.fillPath()
         context.restoreGState()
 
-        var cursor = bar.minX + (bar.width - contentWidth) / 2
-        if let swatch {
-            let swatchRect = CGRect(x: cursor,
-                                    y: bar.midY - swatchSide / 2,
-                                    width: swatchSide,
-                                    height: swatchSide)
+        if let swatch, let swatchRect = layout.swatch {
             context.saveGState()
             context.setFillColor(swatch.cgColor)
             context.fill(swatchRect)
@@ -1776,28 +1647,44 @@ private final class ScreenshotOverlayView: NSView {
             context.setLineWidth(1)
             context.stroke(swatchRect)
             context.restoreGState()
-            cursor += swatchSide + swatchGap
         }
-        text.draw(at: CGPoint(x: cursor, y: bar.midY - textSize.height / 2),
-                  withAttributes: attributes)
+        text.draw(at: layout.textOrigin, withAttributes: attributes)
+    }
+
+    private func loupeLabel(value: String?, point: CGPoint) -> String {
+        if let copiedValue { return "✓ \(copiedValue)" }
+        let position = "\(Int(point.x)), \(Int(point.y))"
+        guard let value, !value.isEmpty else { return position }
+        return value + "   " + position
+    }
+
+    private func loupeLayout(in rect: CGRect, textSize: CGSize, showsSwatch: Bool)
+        -> (bar: CGRect, swatch: CGRect?, textOrigin: CGPoint) {
+        let side: CGFloat = 12
+        let leading = showsSwatch ? side + 7 : 0
+        let contentWidth = leading + textSize.width
+        let margin: CGFloat = 6
+        let width = min(max(contentWidth + 20, rect.width), bounds.width - 2 * margin)
+        var bar = CGRect(x: rect.midX - width / 2, y: rect.minY, width: width, height: rect.height)
+        bar.origin.x = min(max(bar.origin.x, bounds.minX + margin), bounds.maxX - bar.width - margin)
+
+        // Center the swatch and label together even when the bar shifts at a display edge.
+        let start = bar.minX + (bar.width - contentWidth) / 2
+        let swatch = showsSwatch ? CGRect(x: start, y: bar.midY - side / 2, width: side, height: side) : nil
+        let text = CGPoint(x: start + leading, y: bar.midY - textSize.height / 2)
+        return (bar, swatch, text)
     }
 
     private func captureLoupeFrame(near point: CGPoint, size: CGSize) -> CGRect {
+        // Prefer right and above. Flip each axis independently before
+        // fitting the full block, including the readout, inside the view.
         let gap: CGFloat = 16
-        let inset: CGFloat = 8
-        var origin = CGPoint(x: point.x + gap,
-                             y: point.y - size.height - gap)
-        if origin.x + size.width > bounds.maxX - inset {
-            origin.x = point.x - size.width - gap
-        }
-        if origin.y < bounds.minY + inset {
-            origin.y = point.y + gap
-        }
-        origin.x = min(max(origin.x, bounds.minX + inset),
-                       bounds.maxX - size.width - inset)
-        origin.y = min(max(origin.y, bounds.minY + inset),
-                       bounds.maxY - size.height - inset)
-        return CGRect(origin: origin, size: size)
+        let right = point.x + gap, above = point.y - size.height - gap
+        let x = right + size.width > bounds.maxX - 8 ? point.x - size.width - gap : right
+        let y = above < bounds.minY + 8 ? point.y + gap : above
+        return CGRect(x: min(max(x, bounds.minX + 8), bounds.maxX - size.width - 8),
+                      y: min(max(y, bounds.minY + 8), bounds.maxY - size.height - 8),
+                      width: size.width, height: size.height)
     }
 
     // MARK: Text chrome
@@ -1970,22 +1857,7 @@ private struct CaptureGuideView: View {
             }
             Spacer(minLength: 8)
             HStack(spacing: 7) {
-                if !requiresDraggedRegion && !scrollingCaptureEnabled {
-                    CaptureKeyHint(key: "↩", icon: "rectangle.inset.filled")
-                }
-                if offersScrollingCapture {
-                    CaptureKeyHint(key: scrollingCaptureEnabled ? "S on" : "S",
-                                   icon: "rectangle.stack")
-                }
-                CaptureKeyHint(key: loupeEnabled ? "Z on" : "Z",
-                               icon: "plus.magnifyingglass")
-                if loupeEnabled {
-                    CaptureKeyHint(key: "C", icon: "doc.on.doc")
-                }
-                if offersRepeatLastRegion {
-                    CaptureKeyHint(key: "R", icon: "rectangle.dashed")
-                }
-                CaptureKeyHint(key: "esc", icon: "xmark")
+                ForEach(standardHints, id: \.icon) { hint in hint }
             }
         }
         .padding(.horizontal, 14)
@@ -1999,6 +1871,21 @@ private struct CaptureGuideView: View {
         }
         .shadow(color: .black.opacity(0.22), radius: 18, y: 7)
         .allowsHitTesting(false)
+    }
+
+    private var standardHints: [CaptureKeyHint] {
+        var hints: [CaptureKeyHint] = []
+        if !requiresDraggedRegion && !scrollingCaptureEnabled {
+            hints.append(.init(key: "↩", icon: "rectangle.inset.filled"))
+        }
+        if offersScrollingCapture {
+            hints.append(.init(key: scrollingCaptureEnabled ? "S on" : "S", icon: "rectangle.stack"))
+        }
+        hints.append(.init(key: loupeEnabled ? "Z on" : "Z", icon: "plus.magnifyingglass"))
+        if loupeEnabled { hints.append(.init(key: "C", icon: "doc.on.doc")) }
+        if offersRepeatLastRegion { hints.append(.init(key: "R", icon: "rectangle.dashed")) }
+        hints.append(.init(key: "esc", icon: "xmark"))
+        return hints
     }
 
     private var title: String {
@@ -2055,45 +1942,49 @@ private struct UnifiedCaptureGuideContent: View {
     }
 
     private var contextualGuide: some View {
-        HStack(spacing: 7) {
+        let capsule = Capsule(style: .continuous)
+        return HStack(spacing: 7) {
             Text(subtitle)
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
                 .minimumScaleFactor(0.8)
-                .help(options.selectedTool == .text ? l10n.s.ocrCaption
-                      : options.selectedTool == .qr ? l10n.s.qrScanCaption
-                      : subtitle)
-            if options.showsCaptureMenu, options.availableTools.count > 1 {
-                CaptureKeyHint(key: options.availableTools.map(\.shortcutKey).joined(separator: " "), icon: "keyboard")
-            }
-            if options.selectedTool != .color {
-                if !scrollingCaptureEnabled || options.selectedTool == .scrolling {
-                    CaptureKeyHint(key: "↩", icon: "rectangle.inset.filled")
-                }
-                if offersScrollingCapture {
-                    CaptureKeyHint(key: scrollingCaptureEnabled ? "S on" : "S",
-                                   icon: "rectangle.stack")
-                }
-                CaptureKeyHint(key: loupeEnabled ? "Z on" : "Z",
-                               icon: "plus.magnifyingglass")
-                if loupeEnabled {
-                    CaptureKeyHint(key: "C", icon: "doc.on.doc")
-                }
-                if offersRepeatLastRegion {
-                    CaptureKeyHint(key: "R", icon: "rectangle.dashed")
-                }
-            }
+                .help(guideHelp)
+            ForEach(guideHints, id: \.icon) { hint in hint }
         }
         .padding(.horizontal, 10)
         .frame(height: 30)
-        .background(CaptureChromeBackdrop(material: .ultraThinMaterial,
-                                          shape: Capsule(style: .continuous)))
-        .overlay {
-            Capsule(style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
-        }
+        .background(CaptureChromeBackdrop(material: .ultraThinMaterial, shape: capsule))
+        .overlay { capsule.strokeBorder(Color.primary.opacity(0.10), lineWidth: 1) }
         .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+    }
+
+    private var guideHelp: String {
+        switch options.selectedTool {
+        case .text: return l10n.s.ocrCaption
+        case .qr: return l10n.s.qrScanCaption
+        default: return subtitle
+        }
+    }
+
+    private var guideHints: [CaptureKeyHint] {
+        var hints: [CaptureKeyHint] = []
+        if options.showsCaptureMenu, options.availableTools.count > 1 {
+            let shortcuts = options.availableTools.map(\.shortcutKey).joined(separator: " ")
+            hints.append(CaptureKeyHint(key: shortcuts, icon: "keyboard"))
+        }
+        let tool = options.selectedTool
+        guard tool != .color else { return hints }
+        if tool == .scrolling || !scrollingCaptureEnabled {
+            hints.append(CaptureKeyHint(key: "↩", icon: "rectangle.inset.filled"))
+        }
+        if offersScrollingCapture {
+            hints.append(CaptureKeyHint(key: scrollingCaptureEnabled ? "S on" : "S", icon: "rectangle.stack"))
+        }
+        hints.append(CaptureKeyHint(key: loupeEnabled ? "Z on" : "Z", icon: "plus.magnifyingglass"))
+        if loupeEnabled { hints.append(CaptureKeyHint(key: "C", icon: "doc.on.doc")) }
+        if offersRepeatLastRegion { hints.append(CaptureKeyHint(key: "R", icon: "rectangle.dashed")) }
+        return hints
     }
 
     private var escapeHint: some View {

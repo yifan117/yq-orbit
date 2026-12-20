@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Separate checkpoint framing, counted collections and replay validation.
 
 import Foundation
 
@@ -94,25 +95,26 @@ enum AgentUsageArchive {
         }
         guard shouldContinue() else { return nil }
         let store = AgentUsageStore(saved: contents.store)
-        // The archive holds one selected reading for copies of a Cursor reply.
-        // On replay verified open turns still get the reader's prefix check.
-        let sharedTranscripts = Set(contents.store.records.lazy
-            .filter { $0.record.provider == .cursor && $0.key.hasPrefix("cursor-transcript:") && $0.sources.count > 1 }
-            .flatMap(\.sources))
-        var gone = store.files.subtracting(cursors.keys)
-        let sharing = store.files(sharingWith: gone).subtracting(gone).subtracting(sharedTranscripts)
-        for file in sharing { cursors[file] = nil }
-        gone.formUnion(sharing)
-        store.forget(files: gone)
-        let shared = sharedTranscripts.subtracting(gone)
-        if !shared.isEmpty {
-            store.forgetUsage(files: shared)
-            for path in shared { cursors[path]?.needsUsageReplay = true }
+        // Reconstruct shared Cursor replies by replaying usage while retaining open turns.
+        var replay = Set<String>()
+        for item in contents.store.records where item.sources.count > 1 {
+            if item.record.provider == .cursor && item.key.hasPrefix("cursor-transcript:") {
+                replay.formUnion(item.sources)
+            }
         }
-        // Prices may be newer than the ones the counts were saved with.
+        let missing = store.files.subtracting(cursors.keys)
+        let invalid = missing.union(store.files(sharingWith: missing).subtracting(replay))
+        for path in invalid { cursors.removeValue(forKey: path) }
+        store.forget(files: invalid)
+        replay.subtract(invalid)
+        if !replay.isEmpty {
+            store.forgetUsage(files: replay)
+            for path in replay { cursors[path]?.needsUsageReplay = true }
+        }
         store.reprice()
         store.dropRecords(before: horizon)
-        return (store, cursors, !cursorChanged && shared.isEmpty && cursors.count == contents.cursors.count && store.saved == contents.store)
+        let intact = !cursorChanged && replay.isEmpty && cursors.count == contents.cursors.count
+        return (store, cursors, intact && store.saved == contents.store)
     }
 
     static func remove() {
@@ -125,60 +127,27 @@ enum AgentUsageArchive {
     static func encode(_ contents: Contents, build: String) -> Data {
         var body = Writer()
         body.string(build)
-        body.count(contents.providers.count)
-        for provider in contents.providers.sorted(by: { $0.rawValue < $1.rawValue }) { body.provider(provider) }
-        let store = contents.store
-        body.count(store.records.count)
-        for entry in store.records {
-            body.string(entry.key)
-            body.record(entry.record)
-            // The billed tokens are nearly always the recorded ones.
-            let same = entry.billable.tokens == entry.record.tokens
-            body.bool(same)
-            if !same { body.tokens(entry.billable.tokens) }
-            body.bool(entry.billable.isAggregate)
-            body.int(entry.billable.longCacheWrite)
-            body.bytes.append(entry.billable.serviceTier.rawValue)
-            body.bool(entry.billable.hasEventTimestamp)
-            body.bool(entry.billable.assumesStandardTier)
-            body.bool(entry.billable.domestic)
-            body.int(entry.billable.webSearches)
-            body.count(entry.sources.count)
-            for source in entry.sources { body.string(source) }
+        let providers = contents.providers.sorted { $0.rawValue < $1.rawValue }
+        body.list(providers) { $0.provider($1) }
+        body.list(contents.store.records) { $0.entry($1) }
+        body.list(contents.store.limits) { $0.limits($1) }
+        body.optional(contents.store.codexPlan) { $0.string($1) }
+        body.date(contents.store.codexPlanObserved)
+        body.list(contents.store.turns) { $0.session($1) }
+        body.list(contents.store.waiting) { $0.session($1) }
+        body.list(contents.cursors) { $0.cursor($1) }
+
+        var table = Writer()
+        table.int(format)
+        table.list(body.strings) { output, text in
+            output.count(text.utf8.count)
+            output.bytes.append(contentsOf: text.utf8)
         }
-        body.count(store.limits.count)
-        for limits in store.limits { body.limits(limits) }
-        body.optional(store.codexPlan) { $0.string($1) }
-        body.date(store.codexPlanObserved)
-        for sessions in [store.turns, store.waiting] {
-            body.count(sessions.count)
-            for session in sessions { body.session(session) }
-        }
-        body.count(contents.cursors.count)
-        for cursor in contents.cursors {
-            body.string(cursor.path)
-            body.provider(cursor.provider)
-            body.unsigned(cursor.offset)
-            body.unsigned(cursor.identity)
-            body.bool(cursor.discarding)
-            body.date(cursor.modified)
-            body.state(cursor.state, provider: cursor.provider)
-            body.unsigned(cursor.fingerprint)
-            if cursor.provider == .cursor { body.optional(cursor.cursorSample) { $0.unsigned($1) } }
-        }
-        var data = Data(magic)
-        var header = Writer()
-        header.int(format)
-        header.count(body.strings.count)
-        for string in body.strings {
-            let bytes = Array(string.utf8)
-            header.count(bytes.count)
-            header.bytes.append(contentsOf: bytes)
-        }
-        data.append(contentsOf: header.bytes)
+        var data = Data(capacity: magic.count + table.bytes.count + body.bytes.count + 8)
+        data.append(contentsOf: magic)
+        data.append(contentsOf: table.bytes)
         data.append(contentsOf: body.bytes)
-        let sum = checksum(header.bytes, body.bytes)
-        withUnsafeBytes(of: sum.littleEndian) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: checksum(table.bytes, body.bytes).littleEndian) { data.append(contentsOf: $0) }
         return data
     }
 
@@ -192,61 +161,12 @@ enum AgentUsageArchive {
     }
 
     static func decode(_ data: Data, build: String) -> Contents? {
-        let sumSize = MemoryLayout<UInt64>.size
-        guard data.count > magic.count + sumSize, data.prefix(magic.count).elementsEqual(magic) else { return nil }
-        let payload = Array(data.dropFirst(magic.count).dropLast(sumSize))
-        let sum = data.suffix(sumSize).reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
-        guard checksum(payload) == sum else { return nil }
-        var reader = Reader(bytes: payload)
-        do {
-            guard try reader.int() == format else { return nil }
-            let strings = try reader.count()
-            reader.strings.reserveCapacity(strings)
-            for _ in 0..<strings {
-                let length = try reader.count()
-                reader.strings.append(String(decoding: try reader.take(length), as: UTF8.self))
-            }
-            guard try reader.string() == build else { return nil }
-            var providers = Set<AgentProvider>()
-            for _ in 0..<(try reader.count()) { providers.insert(try reader.provider()) }
-            var store = AgentUsageStore.Saved()
-            let records = try reader.count()
-            store.records.reserveCapacity(records)
-            for _ in 0..<records {
-                let key = try reader.string()
-                let record = try reader.record()
-                let same = try reader.bool()
-                let billable = AgentBillable(tokens: same ? record.tokens : try reader.tokens(),
-                                             isAggregate: try reader.bool(),
-                                             longCacheWrite: try reader.amount(), serviceTier: try reader.serviceTier(),
-                                             hasEventTimestamp: try reader.bool(), assumesStandardTier: try reader.bool(),
-                                             domestic: try reader.bool(), webSearches: try reader.amount())
-                var sources: [String] = []
-                for _ in 0..<(try reader.count()) { sources.append(try reader.string()) }
-                store.records.append(.init(key: key, record: record, billable: billable, sources: sources))
-            }
-            for _ in 0..<(try reader.count()) { store.limits.append(try reader.limits()) }
-            store.codexPlan = try reader.optional { try $0.string() }
-            store.codexPlanObserved = try reader.date()
-            for _ in 0..<(try reader.count()) { store.turns.append(try reader.session()) }
-            for _ in 0..<(try reader.count()) { store.waiting.append(try reader.session()) }
-            var cursors: [AgentLogCursor.Saved] = []
-            for _ in 0..<(try reader.count()) {
-                let path = try reader.string()
-                let provider = try reader.provider()
-                let offset = try reader.unsigned()
-                cursors.append(AgentLogCursor.Saved(path: path, provider: provider,
-                                                    offset: offset, identity: try reader.unsigned(),
-                                                    discarding: try reader.bool(), modified: try reader.date(),
-                                                    state: try reader.state(provider: provider, offset: offset),
-                                                    fingerprint: try reader.unsigned(),
-                                                    cursorSample: provider == .cursor ? try reader.optional { try $0.unsigned() } : nil))
-            }
-            guard reader.atEnd else { return nil }
-            return Contents(providers: providers, store: store, cursors: cursors)
-        } catch {
-            return nil
-        }
+        guard data.starts(with: magic), data.count > magic.count + 8 else { return nil }
+        let payload = Array(data.dropFirst(magic.count).dropLast(8))
+        let trailer = data.suffix(8).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        guard UInt64(littleEndian: trailer) == checksum(payload) else { return nil }
+        var input = Reader(bytes: payload)
+        return try? input.contents(for: build)
     }
 
     // MARK: Writing
@@ -256,13 +176,47 @@ enum AgentUsageArchive {
         private(set) var strings: [String] = []
         private var positions: [String: Int] = [:]
 
+        mutating func list<T>(_ items: [T], _ emit: (inout Writer, T) -> Void) {
+            count(items.count)
+            for item in items { emit(&self, item) }
+        }
+
+        mutating func entry(_ value: AgentUsageStore.Saved.Record) {
+            string(value.key)
+            record(value.record)
+            let billing = value.billable
+            let reuse = billing.tokens == value.record.tokens
+            bool(reuse)
+            if !reuse { tokens(billing.tokens) }
+            bool(billing.isAggregate)
+            int(billing.longCacheWrite)
+            bytes.append(billing.serviceTier.rawValue)
+            bool(billing.hasEventTimestamp)
+            bool(billing.assumesStandardTier)
+            bool(billing.domestic)
+            int(billing.webSearches)
+            list(value.sources) { $0.string($1) }
+        }
+
+        mutating func cursor(_ log: AgentLogCursor.Saved) {
+            string(log.path)
+            provider(log.provider)
+            unsigned(log.offset)
+            unsigned(log.identity)
+            bool(log.discarding)
+            date(log.modified)
+            state(log.state, provider: log.provider)
+            unsigned(log.fingerprint)
+            if log.provider == .cursor { optional(log.cursorSample) { $0.unsigned($1) } }
+        }
+
         mutating func unsigned(_ value: UInt64) {
-            var value = value
-            while value >= 0x80 {
-                bytes.append(UInt8(value & 0x7F) | 0x80)
-                value >>= 7
-            }
-            bytes.append(UInt8(value))
+            var rest = value
+            repeat {
+                let digit = UInt8(truncatingIfNeeded: rest) & 127
+                rest >>= 7
+                bytes.append(rest == 0 ? digit : digit | 128)
+            } while rest != 0
         }
 
         mutating func int(_ value: Int) {
@@ -294,10 +248,9 @@ enum AgentUsageArchive {
         }
 
         mutating func dictionary<Value>(_ values: [String: Value], _ write: (inout Writer, Value) -> Void) {
-            count(values.count)
-            for key in values.keys.sorted() {
-                string(key)
-                if let value = values[key] { write(&self, value) }
+            list(values.keys.sorted()) { output, key in
+                output.string(key)
+                if let item = values[key] { write(&output, item) }
             }
         }
 
@@ -394,18 +347,63 @@ enum AgentUsageArchive {
     private struct Malformed: Error {}
 
     private struct Reader {
-        let bytes: [UInt8]
-        var position = 0
-        var strings: [String] = []
+        private var remaining: ArraySlice<UInt8>
+        private var strings: [String] = []
 
-        init(bytes: [UInt8]) { self.bytes = bytes }
+        init(bytes: [UInt8]) { remaining = bytes[...] }
 
-        var atEnd: Bool { position == bytes.count }
+        mutating func contents(for build: String) throws -> Contents {
+            guard try int() == format else { throw Malformed() }
+            strings = try list { input in
+                let size = try input.count()
+                return String(decoding: try input.take(size), as: UTF8.self)
+            }
+            guard try string() == build else { throw Malformed() }
+            let providers = Set(try list { try $0.provider() })
+            let store = try AgentUsageStore.Saved(
+                records: list { try $0.entry() }, limits: list { try $0.limits() },
+                codexPlan: optional { try $0.string() }, codexPlanObserved: date(),
+                turns: list { try $0.session() }, waiting: list { try $0.session() })
+            let logs = try list { try $0.cursor() }
+            guard remaining.isEmpty else { throw Malformed() }
+            return Contents(providers: providers, store: store, cursors: logs)
+        }
+
+        mutating func list<T>(_ read: (inout Reader) throws -> T) throws -> [T] {
+            let size = try count()
+            var items: [T] = []
+            items.reserveCapacity(min(size, 4096))
+            for _ in 0..<size { items.append(try read(&self)) }
+            return items
+        }
+
+        mutating func entry() throws -> AgentUsageStore.Saved.Record {
+            let key = try string()
+            let reading = try record()
+            let billed = try bool() ? reading.tokens : try tokens()
+            let bill = try AgentBillable(tokens: billed, isAggregate: bool(), longCacheWrite: amount(),
+                                         serviceTier: serviceTier(), hasEventTimestamp: bool(),
+                                         assumesStandardTier: bool(), domestic: bool(), webSearches: amount())
+            return .init(key: key, record: reading, billable: bill, sources: try list { try $0.string() })
+        }
+
+        mutating func cursor() throws -> AgentLogCursor.Saved {
+            let path = try string()
+            let kind = try provider()
+            let end = try unsigned()
+            let inode = try unsigned()
+            let skipping = try bool()
+            let timestamp = try date()
+            let progress = try state(provider: kind, offset: end)
+            let digest = try unsigned()
+            let sample = kind == .cursor ? try optional { try $0.unsigned() } : nil
+            return .init(path: path, provider: kind, offset: end, identity: inode, discarding: skipping,
+                         modified: timestamp, state: progress, fingerprint: digest, cursorSample: sample)
+        }
 
         mutating func byte() throws -> UInt8 {
-            guard position < bytes.count else { throw Malformed() }
-            defer { position += 1 }
-            return bytes[position]
+            guard let next = remaining.popFirst() else { throw Malformed() }
+            return next
         }
 
         mutating func serviceTier() throws -> AgentServiceTier {
@@ -414,21 +412,20 @@ enum AgentUsageArchive {
         }
 
         mutating func take(_ length: Int) throws -> ArraySlice<UInt8> {
-            guard length <= bytes.count - position else { throw Malformed() }
-            defer { position += length }
-            return bytes[position..<position + length]
+            guard remaining.count >= length else { throw Malformed() }
+            let part = remaining.prefix(length)
+            remaining = remaining.dropFirst(length)
+            return part
         }
 
         mutating func unsigned() throws -> UInt64 {
-            var value: UInt64 = 0
-            var shift: UInt64 = 0
-            while true {
-                let next = try byte()
-                guard shift < 64 else { throw Malformed() }
-                value |= UInt64(next & 0x7F) << shift
-                if next < 0x80 { return value }
-                shift += 7
+            var result: UInt64 = 0
+            for shift in stride(from: 0, to: 64, by: 7) {
+                let digit = try byte()
+                result |= UInt64(digit & 127) << shift
+                if digit & 128 == 0 { return result }
             }
+            throw Malformed()
         }
 
         mutating func int() throws -> Int {
@@ -440,7 +437,7 @@ enum AgentUsageArchive {
         /// file from asking for an enormous allocation.
         mutating func count() throws -> Int {
             let value = try unsigned()
-            guard value <= UInt64(bytes.count - position) else { throw Malformed() }
+            guard value <= UInt64(remaining.count) else { throw Malformed() }
             return Int(value)
         }
 
@@ -453,9 +450,8 @@ enum AgentUsageArchive {
         }
 
         mutating func double() throws -> Double {
-            var raw: UInt64 = 0
-            for (shift, byte) in try take(8).enumerated() { raw |= UInt64(byte) << (8 * UInt64(shift)) }
-            let value = Double(bitPattern: raw)
+            let raw = try take(8).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+            let value = Double(bitPattern: UInt64(littleEndian: raw))
             guard value.isFinite else { throw Malformed() }
             return value
         }
@@ -508,25 +504,20 @@ enum AgentUsageArchive {
         }
 
         mutating func limits() throws -> AgentLimits {
-            let provider = try provider()
-            var windows: [AgentLimitWindow] = []
-            for _ in 0..<(try count()) {
-                let id = try string()
-                guard let kind = AgentLimitWindow.Kind(rawValue: try string()) else { throw Malformed() }
-                windows.append(AgentLimitWindow(id: id, kind: kind, minutes: try optional { try $0.int() },
-                                                scope: try optional { try $0.string() }, usedPercent: try double(),
-                                                resetsAt: try optional { try $0.date() },
-                                                estimatedResetsAt: try optional { try $0.date() }))
+            let agent = try provider()
+            let windows = try list { input -> AgentLimitWindow in
+                let identifier = try input.string()
+                guard let type = AgentLimitWindow.Kind(rawValue: try input.string()) else { throw Malformed() }
+                return try AgentLimitWindow(id: identifier, kind: type, minutes: input.optional { try $0.int() },
+                                            scope: input.optional { try $0.string() }, usedPercent: input.double(),
+                                            resetsAt: input.optional { try $0.date() },
+                                            estimatedResetsAt: input.optional { try $0.date() })
             }
-            let observed = try date()
-            let source: AgentLimits.Source
-            switch try unsigned() {
-            case 0: source = .sessionLog
-            case 1: source = .claudeApp
-            case 2: source = .account
-            default: throw Malformed()
-            }
-            return AgentLimits(provider: provider, windows: windows, observedAt: observed, source: source)
+            let time = try date()
+            let sources: [AgentLimits.Source] = [.sessionLog, .claudeApp, .account]
+            let tag = try unsigned()
+            guard tag < UInt64(sources.count) else { throw Malformed() }
+            return AgentLimits(provider: agent, windows: windows, observedAt: time, source: sources[Int(tag)])
         }
 
         mutating func session() throws -> AgentLiveSession {
@@ -548,40 +539,57 @@ enum AgentUsageArchive {
             value.copilotReportedRequests = try dictionary { try $0.amount() }
             value.copilotTurnID = try optional { try $0.string() }
             value.copilotFinalResponse = try bool()
-            if provider == .cursor {
-                value.cursorPromptCount = try amount()
-                // Each prompt consumed at least one JSON line before this offset.
-                guard UInt64(value.cursorPromptCount) <= offset / 8 else { throw Malformed() }
-                value.cursorPromptTimestamp = try optional { try $0.date() }
-                value.cursorLastActivity = try optional { try $0.date() }
-                let ranges = try count()
-                var remaining = min(offset / 8, UInt64(AgentUsageSnapshot.historyDuration / 60) + 1)
-                var previousEnd: UInt64?
-                for _ in 0..<ranges {
-                    let start = try unsigned(), length = try unsigned()
-                    guard length > 0, length <= remaining, start < UInt64(Int.max), length <= UInt64(Int.max) - start,
-                          previousEnd.map({ start > $0 }) ?? true else { throw Malformed() }
-                    let end = start + length
-                    value.cursorUnmeteredMinutes.insert(integersIn: Int(start)..<Int(end))
-                    previousEnd = end
-                    remaining -= length
-                }
-                value.cursorUnmeteredModelMinutes = try dictionary { try $0.amount() }
-                guard value.cursorUnmeteredModelMinutes.allSatisfy({ model, minute in
-                    !model.isEmpty && model.utf8.count <= 256 && !model.hasPrefix("<") && value.cursorUnmeteredMinutes.contains(minute)
-                }) else { throw Malformed() }
-                value.cursorUndatedResponseThrough = try optional { try $0.date() }
-                let responses = try dictionary { reader in
-                    CursorUnmeteredResponse(minute: try reader.optional { try $0.amount() }, model: try reader.string(),
-                                            undatedThrough: try reader.optional { try $0.date() })
-                }
-                guard UInt64(responses.count) <= offset / 8, responses.allSatisfy({ id, gap in
-                    !id.isEmpty && id.utf8.count <= 256 && gap.model.utf8.count <= 256 && !gap.model.hasPrefix("<")
-                        && (gap.minute == nil) != (gap.undatedThrough == nil) && gap.minute != Int.max
-                }) else { throw Malformed() }
-                value.restoreUnmeteredResponses(responses)
+            guard provider == .cursor else { return value }
+            let maximumEntries = offset / 8
+            value.cursorPromptCount = try amount()
+            guard UInt64(value.cursorPromptCount) <= maximumEntries else { throw Malformed() }
+            value.cursorPromptTimestamp = try optional { try $0.date() }
+            value.cursorLastActivity = try optional { try $0.date() }
+            let covered = try coverage(maximumEntries)
+            value.cursorUnmeteredMinutes = covered
+            value.cursorUnmeteredModelMinutes = try dictionary { try $0.amount() }
+            for (name, minute) in value.cursorUnmeteredModelMinutes {
+                guard !name.isEmpty, Self.validModel(name), covered.contains(minute) else { throw Malformed() }
             }
+            value.cursorUndatedResponseThrough = try optional { try $0.date() }
+            let responses = try dictionary { try $0.gap() }
+            guard UInt64(responses.count) <= maximumEntries,
+                  responses.keys.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 256 }) else { throw Malformed() }
+            value.restoreUnmeteredResponses(responses)
             return value
+        }
+
+        private static func validModel(_ name: String) -> Bool {
+            name.utf8.count <= 256 && !name.hasPrefix("<")
+        }
+
+        private mutating func gap() throws -> CursorUnmeteredResponse {
+            let minute = try optional { try $0.amount() }
+            let model = try string()
+            let through = try optional { try $0.date() }
+            guard Self.validModel(model), minute != Int.max else { throw Malformed() }
+            switch (minute, through) {
+            case (.some, nil), (nil, .some):
+                return CursorUnmeteredResponse(minute: minute, model: model, undatedThrough: through)
+            default: throw Malformed()
+            }
+        }
+
+        private mutating func coverage(_ maximum: UInt64) throws -> IndexSet {
+            let limit = min(maximum, UInt64(AgentUsageSnapshot.historyDuration / 60) + 1)
+            var result = IndexSet()
+            var minimum: UInt64 = 0
+            for _ in 0..<(try count()) {
+                let first = try unsigned()
+                let size = try unsigned()
+                // Adjacent intervals would have been encoded as one range.
+                guard first >= minimum, size != 0, size <= limit - UInt64(result.count),
+                      first <= UInt64(Int.max) - size else { throw Malformed() }
+                let end = first + size
+                result.insert(integersIn: Int(first)..<Int(end))
+                minimum = end + 1
+            }
+            return result
         }
     }
 }

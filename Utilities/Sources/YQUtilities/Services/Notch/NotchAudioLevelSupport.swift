@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Compute shared spectrum boundaries once per layout.
 
 import Foundation
 
@@ -81,31 +82,29 @@ enum NotchAudioLevelSupport {
     /// each band. Every band keeps at least one bin, and bin 0, the DC
     /// offset, belongs to none.
     static func bandRanges(sampleRate: Double, size: Int) -> [Range<Int>] {
-        let usable = max(2, size / 2)
-        let binWidth = sampleRate > 0 && size > 0 ? sampleRate / Double(size) : 1
-        var ranges: [Range<Int>] = []
-        for band in 0..<bandCount {
-            var lower = Int((bandEdgesHz[band] / binWidth).rounded(.down))
-            var upper = Int((bandEdgesHz[band + 1] / binWidth).rounded(.down))
-            lower = min(max(lower, 1), usable - 1)
-            upper = min(max(upper, lower + 1), usable)
-            ranges.append(lower..<upper)
+        let end = max(2, size / 2)
+        let spacing = sampleRate > 0 && size > 0 ? sampleRate / Double(size) : 1
+        let edges = bandEdgesHz.map { frequency -> Int in
+            let bin = frequency / spacing
+            if bin >= Double(end) { return end }
+            return max(1, Int(bin))
         }
-        return ranges
+        return zip(edges, edges.dropFirst()).map { left, right in
+            let lower = min(left, end - 1)
+            return lower..<max(lower + 1, right)
+        }
     }
 
     /// Each band's mean magnitude on a decibel scale with a floor, as a
     /// value from 0 to 1. Magnitudes are relative to full scale.
     static func bandLevels(magnitudes: [Float], bands: [Range<Int>]) -> [Double] {
         bands.map { band in
-            let clipped = band.clamped(to: 0..<magnitudes.count)
-            guard !clipped.isEmpty else { return 0 }
-            var sum: Float = 0
-            for bin in clipped { sum += magnitudes[bin] }
-            let mean = Double(sum) / Double(clipped.count)
-            guard mean > 0 else { return 0 }
-            let decibels = 20 * log10(mean)
-            return min(1, max(0, (decibels + floorDecibels) / floorDecibels))
+            let samples = magnitudes[band.clamped(to: magnitudes.indices)]
+            guard !samples.isEmpty else { return 0 }
+            let average = Double(samples.reduce(0, +)) / Double(samples.count)
+            guard average > 0 else { return 0 }
+            let aboveFloor = 20 * log10(average) + floorDecibels
+            return min(1, max(0, aboveFloor / floorDecibels))
         }
     }
 

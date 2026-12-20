@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Reconcile the registered Keep Awake shortcut with its Carbon handle.
 
 import Carbon.HIToolbox
 import Combine
@@ -12,9 +13,14 @@ final class HotkeyManager: ObservableObject {
     @Published private(set) var registrationFailed = false
     var onActivate: (() -> Void)?
 
-    private var hotKeyRef: EventHotKeyRef?
+    private struct Registration {
+        let shortcut: GlobalShortcut
+        let handle: EventHotKeyRef
+    }
+
+    private var registration: Registration?
     private var eventHandler: EventHandlerRef?
-    private var registeredShortcut: GlobalShortcut?
+    private static let identifier = EventHotKeyID(signature: 0x5655_544C, id: 1) // 'VUTL'
 
     private init() {}
 
@@ -24,68 +30,45 @@ final class HotkeyManager: ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool) {
-        enabled ? register() : unregister()
-    }
+        let desired = enabled ? GlobalShortcutRole.keepAwake.assignedShortcut() : nil
+        if let registration, registration.shortcut == desired { return }
 
-    private func register() {
-        guard let shortcut = GlobalShortcutRole.keepAwake.assignedShortcut() else {
-            unregister()
-            return
-        }
-        if hotKeyRef != nil, registeredShortcut == shortcut { return }
-        unregister()
-        if eventHandler == nil {
-            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                     eventKind: UInt32(kEventHotKeyPressed))
-            // The dispatcher delivers every registered hotkey to every handler,
-            // so filter by id — other features (e.g. the shelf) register their own.
-            InstallEventHandler(GetEventDispatcherTarget(), { _, event, userData -> OSStatus in
-                guard let userData else { return OSStatus(eventNotHandledErr) }
-                var hotKeyID = EventHotKeyID()
-                if let event {
-                    GetEventParameter(event, EventParamName(kEventParamDirectObject),
-                                      EventParamType(typeEventHotKeyID), nil,
-                                      MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
-                }
-                // Not our hotkey: hand it back so the dispatcher keeps walking the
-                // handler chain (the shelf installs its own handler on the same
-                // target). Returning noErr here would swallow the shelf's key.
-                // The signature must be checked too — ids alone repeat across
-                // the app's registrars and would hijack another feature's key.
-                guard hotKeyID.signature == 0x5655_544C, hotKeyID.id == 1
-                else { return OSStatus(eventNotHandledErr) }
-                let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
-                DispatchQueue.main.async { manager.onActivate?() }
-                return noErr
-            }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &eventHandler)
-        }
-        let hotKeyID = EventHotKeyID(signature: 0x5655_544C, id: 1) // 'VUTL'
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(shortcut.carbonKeyCode,
-                                         shortcut.carbonModifiers,
-                                         hotKeyID,
-                                         GetEventDispatcherTarget(),
-                                         0,
-                                         &ref)
-        if status == noErr, let ref {
-            hotKeyRef = ref
-            registeredShortcut = shortcut
-            registrationFailed = false
-            SystemShortcutTakeover.claim(DefaultsKey.keepAwakeShortcut, shortcut: shortcut)
-        } else {
-            hotKeyRef = nil
-            registeredShortcut = nil
-            registrationFailed = true
-        }
-    }
-
-    private func unregister() {
-        if let ref = hotKeyRef {
-            UnregisterEventHotKey(ref)
-            hotKeyRef = nil
+        if let old = registration {
+            UnregisterEventHotKey(old.handle)
+            registration = nil
             SystemShortcutTakeover.release(DefaultsKey.keepAwakeShortcut)
         }
-        registeredShortcut = nil
         registrationFailed = false
+        guard let desired else { return }
+
+        installHandlerIfNeeded()
+        var handle: EventHotKeyRef?
+        let status = RegisterEventHotKey(desired.carbonKeyCode, desired.carbonModifiers, Self.identifier,
+                                         GetEventDispatcherTarget(), 0, &handle)
+        guard status == noErr, let handle else {
+            registrationFailed = true
+            return
+        }
+        registration = Registration(shortcut: desired, handle: handle)
+        registrationFailed = false
+        SystemShortcutTakeover.claim(DefaultsKey.keepAwakeShortcut, shortcut: desired)
+    }
+
+    private func installHandlerIfNeeded() {
+        guard eventHandler == nil else { return }
+        var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetEventDispatcherTarget(), { _, event, context in
+            let skip = OSStatus(eventNotHandledErr)
+            guard let event, let context else { return skip }
+            var delivered = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &delivered)
+            // The shared dispatcher can send the same numeric ID for another feature.
+            let expected = HotkeyManager.identifier
+            guard delivered.id == expected.id, delivered.signature == expected.signature else { return skip }
+            let owner = Unmanaged<HotkeyManager>.fromOpaque(context).takeUnretainedValue()
+            DispatchQueue.main.async { owner.onActivate?() }
+            return noErr
+        }, 1, &pressed, Unmanaged.passUnretained(self).toOpaque(), &eventHandler)
     }
 }

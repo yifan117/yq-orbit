@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Resolve policy results under the lifetime lock.
 
 import Foundation
 
@@ -45,16 +46,21 @@ final class EventTapLifetime {
     /// The decision for a `tapDisabledByTimeout`/`tapDisabledByUserInput`
     /// notice. Must be called on the thread the tap's handler runs on.
     func recovery() -> EventTapRecovery {
-        lock.lock()
-        let active = !stopped
-        if active { policyAsks += 1 }
-        lock.unlock()
-        guard active else { return .leaveStopped }
-        guard rearm() else {
-            return stop() ? .tearDown : .leaveStopped
+        let consult = lock.withLock {
+            guard !stopped else { return false }
+            policyAsks += 1
+            return true
         }
-        // A stop that landed while the policy was being asked wins.
-        return isActive ? .rearm : .leaveStopped
+        guard consult else { return .leaveStopped }
+
+        // The owner may synchronously call stop() from inside the policy.
+        let permitted = rearm()
+        return lock.withLock {
+            guard !stopped else { return .leaveStopped }
+            if permitted { return .rearm }
+            stopped = true
+            return .tearDown
+        }
     }
 
     /// Ends this tap's lifetime. Returns whether this call ended it.

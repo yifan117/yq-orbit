@@ -2,7 +2,7 @@
 
 Free, open-source tools for your Mac’s notch. Control music, hold files between apps, run Focus and break timers, and keep a task awake. Install only on Apple silicon with macOS 14 or later.
 
-**0.2.12 Beta 22 · Build 45** · [Notch and playback controls](docs/releases/beta-22.md)
+**0.2.13 Beta 23 · Build 46** · [Discover in Orbit Utilities](docs/releases/beta-23.md)
 
 [Download the signed app](https://getorbitmac.com/api/free-download) · [Release log](https://getorbitmac.com/releases/) · [Website](https://getorbitmac.com/) · [YQ Software Solutions](https://yqsoftwaresolutions.com/) · [Buy me a coffee](https://buymeacoffee.com/yqsoftwaresolutions)
 
@@ -112,6 +112,10 @@ The smoke check simulates UI actions and a sleep notification. It does not put t
 ## Releases
 
 Run `bash Scripts/prepare-release.sh` with ORBIT_RELEASE_TAG, SIGN_IDENTITY and ORBIT_TEAM_ID set. It builds and signs the app, notarises and staples it using your Keychain notary profile, creates a signed and notarised drag-to-Applications DMG, and prepares the manual ZIP, a byte-identical dedicated Sparkle update ZIP and the signed Sparkle feed. DMG layout tools are pinned in Scripts/dmg-requirements.txt. Upload **Orbit.dmg**, **orbit-mac.zip**, **orbit-update.zip** and **orbit.xml** to a draft release before publishing. The publisher verifies both installer packages contain the same signed app before updating website download metadata. Homebrew and manual ZIP downloads use orbit-mac.zip. The signed feed points to orbit-update.zip so GitHub can count updater transfers separately. The two ZIP assets must have identical SHA-256 digests. Do not replace published assets or modify a signed feed. A local build never deploys a website.
+
+Every Orbit disk image requires a timestamped Developer ID Application signature for the Orbit team. The image uses a separate installer identifier. To make a signed local image from an already distribution-signed Orbit, Orbit Utilities, Orbit Storage or Orbit Markup bundle, run `bash Scripts/make-signed-dmg.sh "/path/to/Orbit Storage.app" "/path/to/Orbit Storage.dmg"` with the corresponding paths. The helper picks a unique valid identity from Keychain. If multiple certificates are available, set SIGN_IDENTITY to the exact certificate name or fingerprint. The helper rejects ad hoc builds and does not notarise, upload or publish a package. Keep local images private until Apple notarisation, stapling and distribution checks pass.
+
+Run `python3 Scripts/test-dmg-signing.py` to test identity selection and failure handling without signing anything. For independent signature verification use `python3 Scripts/dmg_signing.py "/path/to/Orbit Storage.app" --image "/path/to/Orbit Storage.dmg"`. The Orbit release workflow additionally checks Gatekeeper, the mounted bundle and the expected code hash.
 
 Official release signing keys are not included. Forks need their own identity and update feed.
 

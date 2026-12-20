@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: render one filtered result snapshot per pass.
 
 import SwiftUI
 
@@ -107,23 +108,17 @@ struct PanelPortManagerView: View {
 
     @ViewBuilder
     private var entriesList: some View {
-        if service.filteredEntries.isEmpty {
-            if service.refreshFailed {
-                EmptyView()
-            } else if service.hasLoadedOnce {
-                emptyState
-            } else {
-                loadingState
-            }
-        } else {
+        let entries = service.filteredEntries
+        if !entries.isEmpty {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(service.filteredEntries) { entry in
-                        portRow(entry)
-                    }
+                    ForEach(entries) { entry in portRow(entry) }
                 }
             }
             .frame(maxHeight: 260)
+        } else if !service.refreshFailed {
+            if service.hasLoadedOnce { emptyState }
+            else { loadingState }
         }
     }
 

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Check shared glass bounds and the accessibility override.
+// Modified by YQ Software Solutions on 2026-12-20. Check wheel subscription, event mask and routing.
+// YQ Software Solutions, 20 December 2026. Verify dialog filtering, status clicks and panel handoffs.
 
 import AppKit
 import Carbon.HIToolbox
@@ -147,7 +150,12 @@ enum SwitcherModelFeatureTests {
                 .joined(separator: "\n")
         }
         let switcher = code("Sources/YQUtilities/Services/Switcher/AppSwitcher.swift")
-        suite.expect(switcher.contains("CGEventType.scrollWheel.rawValue") && switcher.contains("case .scrollWheel:"),
+        let subscription = switcher.components(separatedBy: "let events: [CGEventType] = [")
+            .dropFirst().first?.components(separatedBy: "]").first ?? ""
+        suite.expect(subscription.contains(".scrollWheel")
+                     && switcher.contains("let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }")
+                     && switcher.contains("eventsOfInterest: mask")
+                     && switcher.contains("case .scrollWheel:"),
                      "the switcher subscribes to and handles scroll-wheel events")
         for path in ["Sources/YQUtilities/Services/SmoothScrollService.swift",
                      "Sources/YQUtilities/Services/MouseButtons/MouseButtonShortcutService.swift"] {
@@ -1804,8 +1812,18 @@ enum SwitcherModelFeatureTests {
             acceptsUndescribedSubroles: false,
             canMinimize: true),
                "a minimize button vouches only for a dialog, not for a floating panel")
-        suite.expect(placementCode.contains("let canMinimize = subrole == \"AXDialog\" && hasNormalWindowLevel")
-               && placementCode.contains("canMinimize: canMinimize"),
+        // Scope source checks to the method under test. Line wrapping and
+        // documentation should neither satisfy nor break a decision check.
+        func methodCode(_ source: String, _ header: String) -> String {
+            sourceBody(of: source, from: header, to: "\n    }")
+                .components(separatedBy: "\n")
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: " ").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        }
+        let dialogReading = methodCode(placementCode, "private static func userFacingReading(")
+        suite.expect(dialogReading.contains("let normal = (subrole == \"AXUnknown\" || subrole == \"AXDialog\") && id.map(normalLevelWindowIDs.contains) == true")
+               && dialogReading.contains("let minimizable = normal && subrole == \"AXDialog\" && !isCancelled() && hasWorkingMinimizeButton(window)")
+               && dialogReading.contains("canMinimize: minimizable"),
                "window enumeration reads the minimize button only for a normal-level dialog and passes it on")
 
         suite.expect(SwitcherSupport.sessionSourceItem(frontmostPID: nil,
@@ -2572,10 +2590,10 @@ enum SwitcherModelFeatureTests {
         // decision above is made consciously, never by omission.
         let releasePlist = NSDictionary(contentsOfFile: "Resources/Info.plist")
         let plistVersion = (releasePlist?["CFBundleShortVersionString"] as? String) ?? ""
-        suite.expect(plistVersion == "0.2.12-beta.22" && AppInfo.managedByOrbit,
+        suite.expect(plistVersion == "0.2.13-beta.23" && AppInfo.managedByOrbit,
                "the managed companion has the Orbit release version and no upstream release prompt")
         let plistBuild = (releasePlist?["CFBundleVersion"] as? String) ?? ""
-        suite.expect(plistBuild == "45",
+        suite.expect(plistBuild == "46",
                "every app version needs its own incremented bundle build")
         suite.expect(UpdateHighlightsInfo.releaseVersion == "3.4.0",
                "the stable release has its own tour marker without changing the installed version")
@@ -3050,7 +3068,9 @@ enum SwitcherModelFeatureTests {
         } else {
             suite.expect(false, "clicked() gates the reading lookup on the reading-click option")
         }
-        suite.expect(statusClickedCode.hasSuffix("onLeftClick?()"),
+        let clickRoute = methodCode(statusControllerSource, "@objc private func clicked() {")
+        suite.expect(clickRoute.contains("guard let event = NSApp.currentEvent else { onLeftClick?(); return }")
+                     && clickRoute.contains("let reading = combinedMetric(at: location, in: button) else { onLeftClick?() return } onMetricClick?("),
                      "a click no reading takes still opens the panel")
 
         // MARK: The panel surface reaches the popover arrow (issue #1030)
@@ -3087,7 +3107,10 @@ enum SwitcherModelFeatureTests {
                    && !panelGlassCode.contains("cornerRadius")
                    && !panelGlassCode.contains("strokeBorder"),
                "the panel leaves the corners and rim to the popover, without a second rounded outline (#2225)")
-        suite.expect(panelGlassCode.contains(".glassEffect(.regular, in: Rectangle())")
+        suite.expect(panelGlassCode.contains("let bounds = Rectangle()")
+                   && panelGlassCode.contains(".glassEffect(.regular, in: bounds)")
+                   && panelGlassCode.contains("guard liquidGlassEnabled, !reduceTransparency else { return nil }")
+                   && panelGlassCode.contains("let opacity = glassTintOpacity")
                    && panelGlassCode.contains("Rectangle()\n            .fill(.regularMaterial)"),
                "both the standard and the Liquid Glass surface fill the whole balloon, no shape of their own")
         let panelViewSource = (try? String(
@@ -3157,38 +3180,38 @@ enum SwitcherModelFeatureTests {
         // Both hide decisions and the title's leading space ask it, and an open
         // panel holds it: the returning glyph widens the item, and a separate
         // main item coming back shifts the metric item the panel hangs from.
-        let keepAwakeHoldCode = stripCommentLines((statusControllerSource
-            .components(separatedBy: "func setMicBadgeHeld(_ held: Bool) {").last ?? "")
-            .components(separatedBy: "\n    }").first ?? "")
-        suite.expect(statusControllerSource
-                        .components(separatedBy: "mustShowForSignal: signal || keepAwakeSignal").count == 4,
-               "every hide path brings the glyph back for a running Keep Awake")
-        suite.expect(keepAwakeHoldCode.contains("heldKeepAwakeSignal = currentKeepAwakeSignal")
-                     && keepAwakeHoldCode.contains("heldKeepAwakeSignal = nil")
-                     && keepAwakeHoldCode.contains("refresh()")
-                     && statusControllerSource.contains("heldKeepAwakeSignal ?? currentKeepAwakeSignal"),
+        let visibilityPolicy = methodCode(statusControllerSource, "private func automaticVisibility(")
+        let iconRender = methodCode(statusControllerSource, "private func updateIconAppearance() {")
+        let titleRender = methodCode(statusControllerSource, "private func performRefresh() {")
+        suite.expect(visibilityPolicy.contains("let required = signal || keepAwakeSignal")
+                     && visibilityPolicy.contains("let glyph = MenuBarSpacingSupport.shouldHideStatusIcon(")
+                     && visibilityPolicy.contains("let item = MenuBarSpacingSupport.shouldHideMainStatusItem(")
+                     && visibilityPolicy.components(separatedBy: "mustShowForSignal: required)").count == 3
+                     && iconRender.contains("automaticVisibility(titleLength: button.attributedTitle.length")
+                     && titleRender.contains("automaticVisibility(titleLength: title.length")
+                     && titleRender.contains("if !visibility.glyph { title.insert("),
+               "the glyph, main item and title padding share the running Keep Awake signal")
+        let keepAwakeHoldCode = methodCode(statusControllerSource, "func setMicBadgeHeld(_ held: Bool) {")
+        suite.expect(keepAwakeHoldCode.contains("guard held != (heldSignals != nil) else { return }")
+                     && keepAwakeHoldCode.contains("heldSignals = held ? (currentMicBadgeActive, currentKeepAwakeSignal) : nil")
+                     && keepAwakeHoldCode.contains("if !held { refresh() }")
+                     && methodCode(statusControllerSource, "private var keepAwakeSignal: Bool {")
+                        .contains("heldSignals?.awake ?? currentKeepAwakeSignal"),
                "starting or stopping Keep Awake from an open panel does not bring the glyph back under it")
-        // popoverDidClose keeps the hold while the panel switches anchors, so
-        // a switch that ends with the panel closed has to release it itself.
-        // Otherwise the glyph ignores Keep Awake until the next panel closes.
-        // Each failure branch is sliced at its own closing brace.
-        for (header, guardEnd, branchEnd, condition, label) in [
-            ("private func reanchorMetricPopover(", "activeMetric == detailKind else {",
-             "\n            }", "if !self.popover.isShown {", "closes while moving between metric items"),
-            ("private func useStablePopoverPositioningViewIfNeeded(", "view.window else {",
-             "\n        }", "if !popover.isShown {", "does not come back on its stable anchor"),
-        ] {
-            let switchCode = stripCommentLines((statusAnchorAppDelegateSource
-                .components(separatedBy: header).last ?? "")
-                .components(separatedBy: "\n    }").first ?? "")
-            let releaseCode = ((switchCode.components(separatedBy: guardEnd).dropFirst().first ?? "")
-                .components(separatedBy: branchEnd).first ?? "")
-                .components(separatedBy: condition).dropFirst().first ?? ""
-            suite.expect(releaseCode.contains("statusController.setMicBadgeHeld(false)")
-                         && releaseCode.contains("releasePanelResources()")
-                         && releaseCode.contains("endPanelActivationTracking()"),
-                   "a panel that \(label) releases the held glyph, its resources and activation tracking")
-        }
+        // popoverDidClose preserves the hold during a switch. A failed move
+        // must release it only when the popover has actually closed.
+        let metricTransfer = methodCode(statusAnchorAppDelegateSource, "private func reanchorMetricPopover(")
+        suite.expect(metricTransfer.contains("self.popoverIsSwitchingAnchor = false")
+                     && metricTransfer.contains("if !self.popover.isShown { self.statusController.setMicBadgeHeld(false) self.releasePanelResources() self.endPanelActivationTracking() }"),
+               "a panel that closes between metric items releases the held glyph, resources and activation tracking")
+        let stableAnchor = methodCode(statusAnchorAppDelegateSource, "private func useStablePopoverPositioningViewIfNeeded(")
+        let transfer = methodCode(statusAnchorAppDelegateSource, "private func transferPopover(")
+        let transferEnd = methodCode(statusAnchorAppDelegateSource, "private func endPositioningTransfer() {")
+        suite.expect(stableAnchor.contains("return transferPopover(to: positioningView, panel: panel, keeping: anchor)")
+                     && transfer.contains("guard popover.isShown, let popoverWindow = popover.contentViewController?.view.window else { endPopoverDriftCorrection() panel.close() removePopoverDismissMonitor() endPositioningTransfer() return false }")
+                     && transferEnd.contains("popoverIsSwitchingAnchor = false")
+                     && transferEnd.contains("guard !popover.isShown else { return } statusController.setMicBadgeHeld(false) releasePanelResources() endPanelActivationTracking()"),
+               "a failed stable anchor transfer releases the held glyph, resources and activation tracking on close")
         suite.expect(MenuBarSpacingSupport.shouldHideStatusIcon(optionEnabled: true, separateMetrics: false,
                                                           metricsEnabled: true, renderedTitleLength: 12,
                                                           mustShowForSignal: false),

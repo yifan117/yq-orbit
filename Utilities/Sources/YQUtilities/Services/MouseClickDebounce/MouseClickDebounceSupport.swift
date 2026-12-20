@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Track each button as idle, delivered or suppressed.
 
 import CoreGraphics
 import Foundation
@@ -47,86 +48,56 @@ struct MouseClickDebounceInput: Equatable {
 /// The Up of an accepted Down is never suppressed, so resetting the state or
 /// stopping the tap cannot leave a button held in the target app.
 struct MouseClickDebounceState {
-    private struct ButtonState {
-        var acceptedDown = false
-        var suppressedDown = false
-        var lastAcceptedUp: UInt64?
-        var lastEventTimestamp: UInt64?
+    private enum Press {
+        case idle
+        case delivered
+        case suppressed
     }
 
-    private var stateByButton: [Int64: ButtonState] = [:]
+    private struct Button {
+        var press = Press.idle
+        var releasedAt: UInt64?
+        var timestamp: UInt64 = 0
+
+        mutating func consume(_ event: MouseClickDebounceEvent, at now: UInt64, milliseconds: Int) -> Bool {
+            if now < timestamp { self = Button() }
+            timestamp = now
+            switch (event, press) {
+            case (.down, .idle):
+                let interval = UInt64(max(milliseconds, 0)) * 1_000_000
+                let bounced = releasedAt.map { now - $0 < interval } ?? false
+                press = bounced ? .suppressed : .delivered
+                return bounced
+            case (.down, _):
+                // A repeated packet never changes who owns the eventual Up.
+                return true
+            case (.dragged, _):
+                return press == .suppressed
+            case (.up, _):
+                defer { press = .idle }
+                if press == .delivered { releasedAt = now }
+                return press == .suppressed
+            }
+        }
+    }
+
+    // Only primary, secondary and middle can enter this filter.
+    private var buttons = Array(repeating: Button(), count: 3)
 
     mutating func reset() {
-        stateByButton.removeAll()
+        self = Self()
     }
 
     mutating func shouldSuppress(button: Int64,
                                  event: MouseClickDebounceEvent,
                                  timestampNanoseconds: UInt64,
                                  config: MouseClickDebounceConfig) -> Bool {
-        guard config.enabled, (0...2).contains(button) else {
-            stateByButton.removeValue(forKey: button)
+        guard (0...2).contains(button) else { return false }
+        let index = Int(button)
+        guard config.enabled else {
+            buttons[index] = Button()
             return false
         }
-
-        var buttonState = sanitizedState(for: button, timestamp: timestampNanoseconds)
-        defer {
-            buttonState.lastEventTimestamp = timestampNanoseconds
-            stateByButton[button] = buttonState
-        }
-
-        switch event {
-        case .down:
-            // Repeated Down while the accepted press is still held is noise,
-            // but its eventual Up still belongs to that accepted press.
-            if buttonState.acceptedDown {
-                return true
-            }
-            // More Down packets can arrive before the Up paired with a click
-            // already identified as bounce. They share the same suppressed Up.
-            if buttonState.suppressedDown {
-                return true
-            }
-
-            let window = UInt64(max(0, config.windowMilliseconds)) * 1_000_000
-            if let release = buttonState.lastAcceptedUp,
-               timestampNanoseconds >= release,
-               timestampNanoseconds - release < window {
-                buttonState.suppressedDown = true
-                return true
-            }
-
-            buttonState.acceptedDown = true
-            return false
-
-        case .dragged:
-            // A suppressed Down must also own its drag packets; otherwise the
-            // target app would receive a drag with no matching press.
-            return buttonState.suppressedDown
-
-        case .up:
-            if buttonState.suppressedDown {
-                buttonState.suppressedDown = false
-                return true
-            }
-            guard buttonState.acceptedDown else {
-                // An unmatched Up may be recovery from a disabled tap. Passing
-                // it through is the only fail-open choice and cannot stick.
-                return false
-            }
-            buttonState.acceptedDown = false
-            buttonState.lastAcceptedUp = timestampNanoseconds
-            return false
-        }
-    }
-
-    private func sanitizedState(for button: Int64,
-                                timestamp: UInt64) -> ButtonState {
-        var state = stateByButton[button] ?? ButtonState()
-        guard let previous = state.lastEventTimestamp else { return state }
-        if timestamp < previous {
-            state = ButtonState()
-        }
-        return state
+        return buttons[index].consume(event, at: timestampNanoseconds, milliseconds: config.windowMilliseconds)
     }
 }

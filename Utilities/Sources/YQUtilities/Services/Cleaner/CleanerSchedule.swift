@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Share a calendar rule between the timer and catch-up checks.
 
 import Foundation
 
@@ -16,28 +17,31 @@ enum CleanerSchedule {
         }
     }
 
-    /// The next moment the cleanup should fire strictly after `date`.
-    /// Weekly runs use `weekday` (1 = Sunday … 7 = Saturday, calendar
-    /// convention); daily runs ignore it. Off never fires.
-    static func nextFireDate(after date: Date,
-                             frequency: Frequency,
-                             hour: Int,
-                             minute: Int,
-                             weekday: Int,
-                             calendar: Calendar = .current) -> Date? {
-        var components = DateComponents()
-        components.hour = min(max(hour, 0), 23)
-        components.minute = min(max(minute, 0), 59)
-        switch frequency {
-        case .off:
-            return nil
-        case .daily:
-            break
-        case .weekly:
-            components.weekday = min(max(weekday, 1), 7)
+    /// Keep one wall-clock rule for both the previous run and the next timer.
+    /// Calendar resolves skipped local times, including daylight saving gaps.
+    struct Rule {
+        private let match: DateComponents
+
+        init?(_ frequency: Frequency, hour: Int, minute: Int, weekday: Int) {
+            guard frequency != .off else { return nil }
+            match = DateComponents(hour: min(23, max(0, hour)), minute: min(59, max(0, minute)),
+                                   weekday: frequency == .weekly ? min(7, max(1, weekday)) : nil)
         }
-        return calendar.nextDate(after: date, matching: components,
-                                 matchingPolicy: .nextTime)
+
+        func next(after date: Date, in calendar: Calendar) -> Date? {
+            calendar.nextDate(after: date, matching: match, matchingPolicy: .nextTime)
+        }
+
+        func overdue(since lastRun: Date?, at now: Date, in calendar: Calendar) -> Bool {
+            // Enabling a schedule for the first time starts a fresh interval.
+            guard let lastRun, let due = next(after: lastRun, in: calendar) else { return false }
+            return due <= now
+        }
+    }
+
+    static func nextFireDate(after date: Date, frequency: Frequency, hour: Int, minute: Int,
+                             weekday: Int, calendar: Calendar = .current) -> Date? {
+        Rule(frequency, hour: hour, minute: minute, weekday: weekday)?.next(after: date, in: calendar)
     }
 
     /// Twelve hour clock conversions for the schedule pickers, pinned by
@@ -62,13 +66,7 @@ enum CleanerSchedule {
                           minute: Int,
                           weekday: Int,
                           calendar: Calendar = .current) -> Bool {
-        guard frequency != .off else { return false }
-        // Never ran before: the schedule starts counting from now, without
-        // a surprise catch up clean on the very first enable.
-        guard let lastRun else { return false }
-        guard let due = nextFireDate(after: lastRun, frequency: frequency,
-                                     hour: hour, minute: minute,
-                                     weekday: weekday, calendar: calendar) else { return false }
-        return due <= now
+        Rule(frequency, hour: hour, minute: minute, weekday: weekday)?
+            .overdue(since: lastRun, at: now, in: calendar) ?? false
     }
 }

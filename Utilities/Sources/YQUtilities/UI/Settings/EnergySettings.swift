@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -87,15 +88,16 @@ struct EnergySettings: View {
     }
 
     private func refreshVisibleServices() {
-        if focus == nil || focus == .keepAwake {
-            awake.refreshPasswordlessStatus()
-        }
-        if focus == nil || focus == .extraBrightness {
-            ExtraBrightnessService.shared.syncWithPreferences()
-        }
-        if focus == nil || focus == .brightness {
-            // Displays may have changed since launch (docked, clamshell).
-            BrightnessService.shared.refresh()
+        // On the overview, run the probes in the same order as a full
+        // refresh. An anchored page only refreshes the requested service.
+        let sections: [SettingsSectionAnchor] = focus.map { [$0] } ?? [.keepAwake, .extraBrightness, .brightness]
+        for section in sections {
+            switch section {
+            case .keepAwake: awake.refreshPasswordlessStatus()
+            case .extraBrightness: ExtraBrightnessService.shared.syncWithPreferences()
+            case .brightness: BrightnessService.shared.refresh()
+            default: break
+            }
         }
     }
 
@@ -219,76 +221,77 @@ struct EnergySettings: View {
 
     /// Everything else Keep Awake can do, one row each.
     private var keepAwakeOptionsCard: some View {
-        SettingsCard(title: l10n.s.keepAwakeOptions) {
-            SettingsRow(symbol: "play.circle", title: l10n.s.keepAwakeAutoStart,
-                        caption: l10n.s.keepAwakeAutoStartCaption) {
-                Toggle(l10n.s.keepAwakeAutoStart, isOn: $keepAwakeAutoStart).labelsHidden()
-            }
-            SettingsRow(symbol: "cursorarrow.click.2", title: l10n.s.keepAwakeRightClickToggle,
-                        caption: l10n.s.keepAwakeRightClickToggleCaption) {
-                Toggle(l10n.s.keepAwakeRightClickToggle, isOn: $keepAwakeRightClickToggle).labelsHidden()
-            }
-            SettingsRow(symbol: "timer", title: l10n.s.showCountdown) {
-                Toggle(l10n.s.showCountdown, isOn: $showCountdown).labelsHidden()
-            }
-            SettingsRow(symbol: "display", title: displaySleepStrings.allowDisplaySleep,
-                        caption: displaySleepStrings.allowDisplaySleepCaption) {
-                Toggle(displaySleepStrings.allowDisplaySleep, isOn: $keepAwakeAllowDisplaySleep).labelsHidden()
-            }
-            SettingsRow(symbol: "cursorarrow.motionlines", title: l10n.s.keepAwakeMouseJiggle,
-                        caption: l10n.s.keepAwakeMouseJiggleCaption) {
-                Toggle(l10n.s.keepAwakeMouseJiggle, isOn: $keepAwakeMouseJiggle).labelsHidden()
-            }
-            if keepAwakeMouseJiggle {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(l10n.s.keepAwakeMouseJiggleInterval)
-                        Spacer()
-                        KeepAwakeMouseJiggleIntervalPicker(selection: $keepAwakeMouseJiggleInterval)
-                    }
-                    if !permissions.accessibility {
-                        PermissionRow(kind: .accessibility)
-                    }
-                }
-                .padding(.leading, settingsRowTextInset)
-            }
+        let strings = l10n.s
+        let sleep = displaySleepStrings
+        return SettingsCard(title: strings.keepAwakeOptions) {
+            awakeOption("play.circle", strings.keepAwakeAutoStart, strings.keepAwakeAutoStartCaption,
+                        isOn: $keepAwakeAutoStart)
+            awakeOption("cursorarrow.click.2", strings.keepAwakeRightClickToggle,
+                        strings.keepAwakeRightClickToggleCaption, isOn: $keepAwakeRightClickToggle)
+            awakeOption("timer", strings.showCountdown, isOn: $showCountdown)
+            awakeOption("display", sleep.allowDisplaySleep, sleep.allowDisplaySleepCaption,
+                        isOn: $keepAwakeAllowDisplaySleep)
+            awakeOption("cursorarrow.motionlines", strings.keepAwakeMouseJiggle,
+                        strings.keepAwakeMouseJiggleCaption, isOn: $keepAwakeMouseJiggle)
+            if keepAwakeMouseJiggle { jiggleOptions }
             Divider()
             KeepAwakeIconPicker(iconValue: $keepAwakeActiveIcon, tintValue: $keepAwakeIconTint)
             if PowerSampler.hasInternalBattery {
                 Divider()
-                SettingsRow(symbol: "battery.25percent", title: l10n.s.batteryDisableBelow,
-                            caption: l10n.s.batteryProtectionCaption) {
-                    Picker(l10n.s.batteryDisableBelow, selection: $batteryLimit) {
-                        Text(l10n.s.batteryNever).tag(0)
-                        Text("5%").tag(5)
-                        Text("10%").tag(10)
-                        Text("15%").tag(15)
-                        Text("20%").tag(20)
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                }
+                batteryLimitRow
             }
             Divider()
-            SettingsRow(symbol: "laptopcomputer", title: l10n.s.clamshellTitle, caption: clamshellCaption) {
-                Toggle(l10n.s.clamshellTitle, isOn: $awake.clamshellPreferred)
-                    .labelsHidden()
-                    .disabled(awake.clamshellSetupInProgress)
+            lidOptions
+        }
+    }
+
+    private func awakeOption(_ symbol: String, _ title: String, _ caption: String? = nil,
+                             isOn: Binding<Bool>, disabled: Bool = false) -> some View {
+        SettingsRow(symbol: symbol, title: title, caption: caption) {
+            Toggle(title, isOn: isOn).labelsHidden().disabled(disabled)
+        }
+    }
+
+    private var jiggleOptions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(l10n.s.keepAwakeMouseJiggleInterval)
+                Spacer()
+                KeepAwakeMouseJiggleIntervalPicker(selection: $keepAwakeMouseJiggleInterval)
             }
-            if awake.clamshellSetupFailed {
-                Text(l10n.s.sudoersFailed)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .padding(.leading, settingsRowTextInset)
-            }
-            if awake.clamshellPreferred {
-                SettingsRow(symbol: "sun.min", title: l10n.s.dimScreenOnLidCloseTitle,
-                            caption: l10n.s.dimScreenOnLidCloseCaption) {
-                    Toggle(l10n.s.dimScreenOnLidCloseTitle, isOn: $awake.dimScreenOnLidClose)
-                        .labelsHidden()
+            if !permissions.accessibility { PermissionRow(kind: .accessibility) }
+        }
+        .padding(.leading, settingsRowTextInset)
+    }
+
+    private var batteryLimitRow: some View {
+        let title = l10n.s.batteryDisableBelow
+        return SettingsRow(symbol: "battery.25percent", title: title, caption: l10n.s.batteryProtectionCaption) {
+            Picker(title, selection: $batteryLimit) {
+                Text(l10n.s.batteryNever).tag(0)
+                ForEach([5, 10, 15, 20], id: \.self) { percent in
+                    Text(verbatim: "\(percent)%").tag(percent)
                 }
-                .padding(.leading, settingsRowTextInset)
             }
+            .pickerStyle(.menu)
+            .labelsHidden()
+        }
+    }
+
+    @ViewBuilder
+    private var lidOptions: some View {
+        awakeOption("laptopcomputer", l10n.s.clamshellTitle, clamshellCaption,
+                    isOn: $awake.clamshellPreferred, disabled: awake.clamshellSetupInProgress)
+        if awake.clamshellSetupFailed {
+            Text(l10n.s.sudoersFailed)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .padding(.leading, settingsRowTextInset)
+        }
+        if awake.clamshellPreferred {
+            awakeOption("sun.min", l10n.s.dimScreenOnLidCloseTitle, l10n.s.dimScreenOnLidCloseCaption,
+                        isOn: $awake.dimScreenOnLidClose)
+                .padding(.leading, settingsRowTextInset)
         }
     }
 
@@ -300,107 +303,97 @@ struct EnergySettings: View {
 
     private var displaysCard: some View {
         let strings = FeatureStrings.brightness(l10n.language)
-        return SettingsCard {
-            SettingsRow(symbol: "display.2", title: strings.enable, caption: strings.enableCaption) {
-                Toggle(strings.enable, isOn: $brightnessEnabled)
+
+        func control(_ value: Binding<Bool>, symbol: String, title: String, caption: String,
+                     needsAccessibility: Bool = false) -> some View {
+            SettingsRow(symbol: symbol, title: title, caption: caption) {
+                Toggle(title, isOn: value)
                     .labelsHidden()
-                    .onChange(of: brightnessEnabled) { _, _ in
-                        BrightnessService.shared.syncWithPreferences()
+                    .onChange(of: value.wrappedValue) { _, enabled in
+                        if enabled && needsAccessibility { permissions.requestAccessibility() }
+                        brightness.syncWithPreferences()
                     }
             }
-            if brightnessEnabled {
-                Divider()
-                if brightness.displays.isEmpty {
-                    Text(strings.noDisplays)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(brightness.displays) { display in
-                        VStack(alignment: .leading, spacing: 6) {
-                            displayRow(display)
-                            if display.isActive, let audio = display.audio {
-                                MonitorSpeakerVolumeRow(displayName: display.label, audio: audio,
-                                                        strings: strings, compact: false)
-                                    .padding(.leading, 38)
-                            }
-                        }
+        }
+
+        @ViewBuilder
+        func monitors() -> some View {
+            let displays = brightness.displays
+            if displays.isEmpty {
+                Text(strings.noDisplays).font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(displays) { display in
+                VStack(alignment: .leading, spacing: 6) {
+                    displayRow(display)
+                    if display.isActive, let audio = display.audio {
+                        MonitorSpeakerVolumeRow(displayName: display.label, audio: audio,
+                                                strings: strings, compact: false)
+                            .padding(.leading, settingsRowTextInset)
                     }
                 }
-                if let failure = brightness.displayControlFailure {
-                    Text(displayControlFailureText(failure, strings: strings))
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
+            }
+            if let failure = brightness.displayControlFailure {
+                Text(displayControlFailureText(failure, strings: strings))
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        func options() -> some View {
+            let steps: [(BrightnessSupport.KeyStep, String)] = [
+                (.standard, strings.keyStepStandard), (.half, strings.keyStepHalf), (.quarter, strings.keyStepQuarter)
+            ]
+            let handlesBrightness = brightnessKeysEnabled || brightnessOSDEnabled
+                || brightnessKeyStepBinding.wrappedValue != .standard
+            let handlesVolume = displayVolume && displayVolumeKeys
+            return VStack(alignment: .leading, spacing: 13) {
+                control($brightnessKeysEnabled, symbol: "cursorarrow.rays", title: strings.keysToggle,
+                        caption: strings.keysCaption, needsAccessibility: true)
+                SettingsRow(symbol: "sun.min", title: strings.keyStep, caption: strings.keyStepCaption) {
+                    Picker(strings.keyStep, selection: brightnessKeyStepBinding) {
+                        ForEach(steps, id: \.0) { step, label in
+                            Text(label).tag(step)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
                 }
+                DisplayBrightnessShortcutControls(showsSettingsRow: true)
+                if brightness.brightnessOSDSupported {
+                    control($brightnessOSDEnabled, symbol: "sun.max", title: strings.osdToggle,
+                            caption: strings.osdCaption, needsAccessibility: true)
+                }
+                control($displayVolume, symbol: "speaker.wave.2", title: strings.volumeToggle,
+                        caption: strings.volumeCaption)
+                if displayVolume {
+                    control($displayVolumeKeys, symbol: "keyboard", title: strings.volumeKeysToggle,
+                            caption: strings.volumeKeysCaption, needsAccessibility: true)
+                }
+                if handlesVolume {
+                    MonitorVolumeKeyControls(strings: strings)
+                }
+                if (handlesBrightness || handlesVolume) && !permissions.accessibility {
+                    PermissionRow(kind: .accessibility)
+                }
+                Text(strings.externalCaption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        return SettingsCard {
+            control($brightnessEnabled, symbol: "display.2", title: strings.enable, caption: strings.enableCaption)
+            if brightnessEnabled {
+                Divider()
+                monitors()
                 DisclosureHeaderRow(isExpanded: $brightnessOptionsExpanded) {
                     Text(FeatureStrings.recorder(l10n.language).moreOptions)
                         .font(.subheadline.weight(.medium))
                     Spacer()
                 }
-                if brightnessOptionsExpanded {
-                    VStack(alignment: .leading, spacing: 13) {
-                        SettingsRow(symbol: "cursorarrow.rays", title: strings.keysToggle,
-                                    caption: strings.keysCaption) {
-                            Toggle(strings.keysToggle, isOn: $brightnessKeysEnabled)
-                                .labelsHidden()
-                                .onChange(of: brightnessKeysEnabled) { _, isOn in
-                                    if isOn { Permissions.shared.requestAccessibility() }
-                                    BrightnessService.shared.syncWithPreferences()
-                                }
-                        }
-                        SettingsRow(symbol: "sun.min", title: strings.keyStep, caption: strings.keyStepCaption) {
-                            Picker(strings.keyStep, selection: brightnessKeyStepBinding) {
-                                Text(strings.keyStepStandard).tag(BrightnessSupport.KeyStep.standard)
-                                Text(strings.keyStepHalf).tag(BrightnessSupport.KeyStep.half)
-                                Text(strings.keyStepQuarter).tag(BrightnessSupport.KeyStep.quarter)
-                            }
-                            .pickerStyle(.menu)
-                            .labelsHidden()
-                        }
-                        DisplayBrightnessShortcutControls(showsSettingsRow: true)
-                        if brightness.brightnessOSDSupported {
-                            SettingsRow(symbol: "sun.max", title: strings.osdToggle, caption: strings.osdCaption) {
-                                Toggle(strings.osdToggle, isOn: $brightnessOSDEnabled)
-                                    .labelsHidden()
-                                    .onChange(of: brightnessOSDEnabled) { _, isOn in
-                                        if isOn { Permissions.shared.requestAccessibility() }
-                                        BrightnessService.shared.syncWithPreferences()
-                                    }
-                            }
-                        }
-                        SettingsRow(symbol: "speaker.wave.2", title: strings.volumeToggle,
-                                    caption: strings.volumeCaption) {
-                            Toggle(strings.volumeToggle, isOn: $displayVolume)
-                                .labelsHidden()
-                                .onChange(of: displayVolume) { _, _ in
-                                    BrightnessService.shared.syncWithPreferences()
-                                }
-                        }
-                        if displayVolume {
-                            SettingsRow(symbol: "keyboard", title: strings.volumeKeysToggle,
-                                        caption: strings.volumeKeysCaption) {
-                                Toggle(strings.volumeKeysToggle, isOn: $displayVolumeKeys)
-                                    .labelsHidden()
-                                    .onChange(of: displayVolumeKeys) { _, isOn in
-                                        if isOn { Permissions.shared.requestAccessibility() }
-                                        BrightnessService.shared.syncWithPreferences()
-                                    }
-                            }
-                            if displayVolumeKeys {
-                                MonitorVolumeKeyControls(strings: strings)
-                            }
-                        }
-                        if brightnessKeysEnabled || brightnessOSDEnabled || (displayVolume && displayVolumeKeys)
-                            || BrightnessSupport.KeyStep.sanitized(brightnessKeyStep) != .standard,
-                           !permissions.accessibility {
-                            PermissionRow(kind: .accessibility)
-                        }
-                        Text(strings.externalCaption)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                if brightnessOptionsExpanded { options() }
             }
         }
     }
@@ -418,13 +411,13 @@ struct EnergySettings: View {
     }
 
     private func displayRow(_ display: BrightnessDisplay) -> some View {
-        HStack(spacing: 12) {
+        let tint = display.isActive ? Color.accentColor : Color.secondary
+        return HStack(spacing: 12) {
             Image(systemName: display.isBuiltIn ? "laptopcomputer" : "display")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(display.isActive ? Color.accentColor : Color.secondary)
+                .foregroundStyle(tint)
                 .frame(width: 26, height: 26)
-                .background((display.isActive ? Color.accentColor : Color.secondary).opacity(0.12),
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             Text(display.label)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -432,28 +425,35 @@ struct EnergySettings: View {
             if display.nameKey != nil {
                 DisplayRenameButton(display: display, language: l10n.language)
             }
-            if display.isActive, display.method != nil {
-                Slider(value: Binding(get: { display.brightness },
-                                      set: { BrightnessService.shared.setBrightness(
-                                          $0, for: display.id, target: display.brightnessTarget,
-                                          showOSD: brightnessOSDEnabled) }),
-                       in: 0...1)
-                    .disabled(brightness.isDisplayPending(display.id))
-                    .accessibilityLabel(display.label)
-                Text("\(Int((display.brightness * 100).rounded()))%")
-                    .font(.system(.body, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 52, alignment: .trailing)
-            } else {
-                Spacer()
-                if !display.isActive {
-                    Text(FeatureStrings.brightness(l10n.language).displayOff)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 52, alignment: .trailing)
-                }
-            }
+            brightnessControls(for: display)
             SoftwareDimmingButton(display: display)
             DisplayPowerButton(display: display)
+        }
+    }
+
+    @ViewBuilder
+    private func brightnessControls(for display: BrightnessDisplay) -> some View {
+        if display.isActive, display.method != nil {
+            // Capture the route with the row so a reconnected display cannot
+            // inherit queued writes just by reusing the same display ID.
+            let level = Binding(get: { display.brightness }, set: { value in
+                BrightnessService.shared.setBrightness(value, for: display.id, target: display.brightnessTarget,
+                                                        showOSD: brightnessOSDEnabled)
+            })
+            Slider(value: level, in: 0...1)
+                .disabled(brightness.isDisplayPending(display.id))
+                .accessibilityLabel(display.label)
+            Text("\(Int((display.brightness * 100).rounded()))%")
+                .font(.system(.body, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 52, alignment: .trailing)
+        } else {
+            Spacer()
+            if !display.isActive {
+                Text(FeatureStrings.brightness(l10n.language).displayOff)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 52, alignment: .trailing)
+            }
         }
     }
 

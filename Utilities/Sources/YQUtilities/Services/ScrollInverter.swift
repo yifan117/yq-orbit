@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Route annotated events through the shared wheel processing rules.
+// Modified by YQ Software Solutions on 2026-12-20. Resolve linear scrolling and speed ownership before wheel output.
 
 import AppKit
 import Combine
@@ -38,12 +40,7 @@ final class ScrollInverter: ObservableObject {
     /// a remote screen or sits over an app excepted from Scroll Direction
     /// comes back as it was.
     static func directionApplied(to event: CGEvent) -> CGEvent {
-        let traits = ScrollWheelEventTraits(
-            isContinuous: event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0,
-            momentumPhase: event.getIntegerValueField(.scrollWheelEventMomentumPhase),
-            scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase),
-            scrollCount: event.getIntegerValueField(.scrollWheelEventScrollCount)
-        )
+        let traits = ScrollWheelEventTraits(event)
         let direction = ScrollDirectionPreferences(defaults: UserDefaults.standard)
         guard direction.invertVertical || direction.invertHorizontal,
               ScrollWheelSupport.isMouseWheel(traits, secondsSinceLastGesturePhase: nil),
@@ -140,14 +137,36 @@ final class ScrollInverter: ObservableObject {
 
     private func start() {
         ScrollWheelHIDStage.shared.setWatching(true, for: .wheelTap)
-        if let port = tapStateLock.withLock({ tap }) {
-            CGEvent.tapEnable(tap: port, enable: true)
+        if let current = tapStateLock.withLock({ tap }) {
+            CGEvent.tapEnable(tap: current, enable: true)
             setSourceTracking(true)
-            pinchZoomLock.withLock { zoomState.start() }
-            isRunning = true
-            return
+        } else {
+            setSourceTracking(true)
+            guard installScrollTap() else {
+                ScrollWheelTarget.shared.setEnabled(false)
+                setSourceTracking(false)
+                ScrollWheelHIDStage.shared.setWatching(false, for: .wheelTap)
+                isRunning = false
+                retryAfterHandoff()
+                return
+            }
         }
-        setSourceTracking(true)
+        pinchZoomLock.withLock { zoomState.start() }
+        isRunning = true
+    }
+
+    private func retryAfterHandoff() {
+        guard !tapCreationRetryUsed else { return }
+        tapCreationRetryUsed = true
+        let work = DispatchWorkItem { [weak self] in
+            self?.tapCreationRetryWork = nil
+            self?.syncWithPreferences()
+        }
+        tapCreationRetryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    private func installScrollTap() -> Bool {
         guard let tap = CGEvent.tapCreate(
             tap: ScrollWheelSupport.tapLocation,
             place: .tailAppendEventTap,
@@ -160,24 +179,7 @@ final class ScrollInverter: ObservableObject {
                 return inverter.handle(type: type, event: event)
             },
             userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
-            ScrollWheelTarget.shared.setEnabled(false)
-            setSourceTracking(false)
-            ScrollWheelHIDStage.shared.setWatching(false, for: .wheelTap)
-            isRunning = false
-            // A create that fails during the session handoff gets one more look once the switch settles.
-            guard !tapCreationRetryUsed else { return }
-            tapCreationRetryUsed = true
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.tapCreationRetryWork = nil
-                self.syncWithPreferences()
-            }
-            tapCreationRetryWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
-            return
-        }
-
+        ) else { return false }
         tapCreationRetryUsed = false
         tapCreationRetryWork?.cancel()
         tapCreationRetryWork = nil
@@ -186,12 +188,9 @@ final class ScrollInverter: ObservableObject {
             self.tap = tap
             runLoopSource = source
         }
-        if let source {
-            PointerTapRunLoop.add(source)
-        }
+        if let source { PointerTapRunLoop.add(source) }
         CGEvent.tapEnable(tap: tap, enable: true)
-        pinchZoomLock.withLock { zoomState.start() }
-        isRunning = true
+        return true
     }
 
     private func stop() {
@@ -241,7 +240,7 @@ final class ScrollInverter: ObservableObject {
             }
             pinchZoomLock.withLock {
                 if let modifier = zoomState.pinchModifier,
-                   event.flags.intersection([.maskShift, .maskAlternate, .maskControl, .maskCommand]) != modifier.flag {
+                   !modifier.isHeldAlone(in: event.flags) {
                     endPinchZoomLocked()
                 }
             }
@@ -265,22 +264,8 @@ final class ScrollInverter: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        let traits = ScrollWheelEventTraits(
-            isContinuous: event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0,
-            momentumPhase: event.getIntegerValueField(.scrollWheelEventMomentumPhase),
-            scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase),
-            scrollCount: event.getIntegerValueField(.scrollWheelEventScrollCount)
-        )
-        let timestamp = EventTimestamp.nanoseconds(of: event)
-        let secondsSinceGesturePhase = lastGesturePhaseTimestamp.map {
-            Double(timestamp &- $0) / 1_000_000_000.0
-        }
-        if traits.momentumPhase != 0 || traits.scrollPhase != 0 {
-            lastGesturePhaseTimestamp = timestamp
-        }
-
-        guard ScrollWheelSupport.isMouseWheel(traits,
-                                              secondsSinceLastGesturePhase: secondsSinceGesturePhase)
+        let traits = ScrollWheelEventTraits(event)
+        guard traits.isWheel(at: EventTimestamp.nanoseconds(of: event), lastPhase: &lastGesturePhaseTimestamp)
         else { return Unmanaged.passUnretained(event) }
 
         let defaults = UserDefaults.standard
@@ -304,58 +289,35 @@ final class ScrollInverter: ObservableObject {
         if let speedKey { event.flags.remove(speedKey.flag) }
         // A Control speed claim already consumed its flag. Otherwise only a
         // real Control-to-horizontal tick can take priority over native zoom.
-        let controlRedirects = horizontalModifier == .control
-            && ScrollHorizontalModifier.control.isHeldAlone(in: event.flags)
-            && ScrollWheelSupport.isVerticalOnly(event)
-            && !ScrollWheelTarget.shared.contains(event.location)
-        let nativeZoom = event.flags.contains(.maskControl) && !controlRedirects
-        let linesPerNotch = nativeZoom ? nil : ScrollWheelSupport.linearLinesPerNotch(
-            defaults: defaults,
-            isAvailable: AppFeature.linearScroll.isAvailable,
-            isExcepted: {
-                MouseAppExceptions.shared.excludesPointerTarget(
-                    .linearScroll,
-                    at: event.location,
-                    sourceProcessID: sourceProcessID)
-            })
-        if let linesPerNotch {
-            // Capture both axes before any set: writing a line delta makes the
-            // system rederive its point and fixed-point fields.
-            let rawVertical = ScrollWheelAxisDelta(event, axis: .vertical)
-            let rawHorizontal = ScrollWheelAxisDelta(event, axis: .horizontal)
-            let linearVertical = ScrollWheelSupport.linearDelta(
-                rawVertical, isContinuous: traits.isContinuous,
-                linesPerNotch: linesPerNotch, speedMultiplier: speedMultiplier, carry: linearCarryVertical)
-            let linearHorizontal = ScrollWheelSupport.linearDelta(
-                rawHorizontal, isContinuous: traits.isContinuous,
-                linesPerNotch: linesPerNotch, speedMultiplier: speedMultiplier, carry: linearCarryHorizontal)
-            linearCarryVertical = linearVertical.carry
-            linearCarryHorizontal = linearHorizontal.carry
-            // A fraction of a notch is carried into the next event rather
-            // than delivered as an event that moves nothing.
-            if rawVertical.hasMovement || rawHorizontal.hasMovement,
-               !linearVertical.delta.hasMovement, !linearHorizontal.delta.hasMovement {
-                return nil
+        func linearSetting() -> Int? {
+            if event.flags.contains(.maskControl) {
+                guard horizontalModifier == .control,
+                      ScrollHorizontalModifier.control.isHeldAlone(in: event.flags),
+                      ScrollWheelSupport.isVerticalOnly(event),
+                      !ScrollWheelTarget.shared.contains(event.location) else { return nil }
             }
-            // Every axis that moves is written back, even when the capped line
-            // matches the one already there: a discrete event's line is what
-            // the system rederives the other fields from, so writing it is
-            // what takes a high-resolution wheel's leftover fraction out.
-            ScrollWheelSupport.writeLinear(
-                vertical: rawVertical.hasMovement ? linearVertical.delta : nil,
-                horizontal: rawHorizontal.hasMovement ? linearHorizontal.delta : nil,
-                to: event, isContinuous: traits.isContinuous)
-        } else {
-            // A fraction belongs to the active linear stream. Do not let it
-            // reappear after an excepted app or an off/uninstalled interval.
-            linearCarryVertical = 0
-            linearCarryHorizontal = 0
+            return ScrollWheelSupport.linearLinesPerNotch(
+                defaults: defaults, isAvailable: AppFeature.linearScroll.isAvailable,
+                isExcepted: {
+                    MouseAppExceptions.shared.excludesPointerTarget(
+                        .linearScroll, at: event.location, sourceProcessID: sourceProcessID)
+                })
         }
 
-        // Linear scrolling already scaled the distance before rounding. A
-        // plain wheel is scaled together with its direction, preserving both
-        // precise fields through the line writes.
-        let rawMultiplier = linesPerNotch == nil ? speedMultiplier : 1
+        let rawMultiplier: Int
+        switch linearSetting() {
+        case .some(let lines):
+            guard ScrollWheelSupport.applyLinear(
+                to: event, continuous: traits.isContinuous, lines: lines, speed: speedMultiplier,
+                verticalCarry: &linearCarryVertical, horizontalCarry: &linearCarryHorizontal
+            ) else { return nil }
+            rawMultiplier = 1
+        case .none:
+            // Never transfer fractions across a raw interval.
+            linearCarryVertical = 0
+            linearCarryHorizontal = 0
+            rawMultiplier = speedMultiplier
+        }
         if directionApplies || rawMultiplier != 1 {
             ScrollWheelSupport.applyDirection(
                 to: event, isContinuous: traits.isContinuous,
@@ -371,20 +333,19 @@ final class ScrollInverter: ObservableObject {
     /// Consumes a configured zoom wheel action. Called by both scroll taps so
     /// Smooth Scrolling cannot turn a zoom command into a synthetic glide.
     func consumeZoom(_ event: CGEvent, direction: ScrollDirectionPreferences) -> Bool {
-        guard !AppSwitcher.shared.scrollNavigationActive else { return false }
-        guard let action = direction.zoom.action(for: event) else { return false }
-        guard !ScrollWheelTarget.shared.contains(event.location) else {
-            pinchZoomLock.withLock {
-                endPinchZoomLocked()
-            }
-            return false
-        }
-        let delta = ScrollWheelSupport.zoomDelta(action.delta, axis: action.axis,
-                                                  invertVertical: direction.invertVertical,
-                                                  invertHorizontal: direction.invertHorizontal)
+        guard !AppSwitcher.shared.scrollNavigationActive,
+              let action = direction.zoom.action(for: event) else { return false }
+        let own = ScrollWheelTarget.shared.contains(event.location)
         return pinchZoomLock.withLock {
+            if own {
+                endPinchZoomLocked()
+                return false
+            }
             guard zoomState.accepts(direction.zoom) else { return false }
-            postPinchZoomLocked(delta, modifier: action.modifier, at: event.location)
+            let distance = ScrollWheelSupport.zoomDelta(
+                action.delta, axis: action.axis, invertVertical: direction.invertVertical,
+                invertHorizontal: direction.invertHorizontal)
+            postPinchZoomLocked(distance, modifier: action.modifier, at: event.location)
             return true
         }
     }

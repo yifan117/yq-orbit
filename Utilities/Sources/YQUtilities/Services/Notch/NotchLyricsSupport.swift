@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Rework timed lyrics, catalogue matching and artist lookups.
+// Modified by YQ Software Solutions on 2026-12-20. Validate metadata and consolidate artist and album candidates.
 
 import Foundation
 
@@ -37,37 +39,35 @@ struct NotchLyrics: Equatable {
     /// Highlighting changes only at lyric boundaries. Rebuild this schedule
     /// when playback or the user's offset changes, with no clock while paused.
     func changeDates(for playback: NotchPlayback, offset: Double, from now: Date) -> [Date] {
-        var dates = [now]
-        guard playback.isPlaying, playback.hasPosition, playback.rate.isFinite, playback.rate > 0,
-              offset.isFinite else { return dates }
+        guard playback.hasPosition && playback.isPlaying, offset.isFinite,
+              playback.rate > 0 && playback.rate.isFinite else { return [now] }
         let position = playback.position(at: now)
-        for line in lines {
-            let target = line.time + offset
-            guard target > position, target <= playback.duration else { continue }
-            let time = playback.sampledAt.timeIntervalSinceReferenceDate
-                + (target - playback.elapsed) / playback.rate
-            guard time.isFinite else { continue }
-            // Round toward the new verse: inverse rate/date arithmetic must
-            // not leave the highlight just before its boundary until the next verse.
-            dates.append(Date(timeIntervalSinceReferenceDate: max(now.timeIntervalSinceReferenceDate, time).nextUp))
+        let sample = playback.sampledAt.timeIntervalSinceReferenceDate
+        let future = lines.compactMap { line -> Date? in
+            let boundary = line.time + offset
+            guard boundary > position, boundary <= playback.duration else { return nil }
+            let date = sample + (boundary - playback.elapsed) / playback.rate
+            guard date.isFinite else { return nil }
+            // Rounding down can leave the previous verse highlighted.
+            return Date(timeIntervalSinceReferenceDate: max(now.timeIntervalSinceReferenceDate, date).nextUp)
         }
-        // SwiftUI can omit the last entry of a finite explicit timeline.
-        // Leave a terminal entry beyond playback so the final verse is delivered,
-        // without recurring wakeups or any scheduled work while paused.
-        if dates.count > 1 { dates.append(.distantFuture) }
-        return dates
+        // A finite SwiftUI timeline can omit its last entry.
+        return future.isEmpty ? [now] : [now] + future + [.distantFuture]
     }
 
     func activeIndex(at position: Double, offset: Double = 0) -> Int? {
         guard position.isFinite, offset.isFinite else { return nil }
         let time = position - offset
-        var lower = 0
-        var upper = lines.count
-        while lower < upper {
-            let middle = lower + (upper - lower) / 2
-            if lines[middle].time <= time { lower = middle + 1 } else { upper = middle }
+        // Binary lifting counts the prefix that has already started.
+        var count = 0
+        var step = 1
+        while step <= lines.count / 2 { step *= 2 }
+        while step != 0 {
+            let probe = count + step
+            if probe <= lines.count && lines[probe - 1].time <= time { count = probe }
+            step /= 2
         }
-        return lower == 0 ? nil : lower - 1
+        return count > 0 ? count - 1 : nil
     }
 }
 
@@ -127,21 +127,33 @@ enum NotchLyricsSupport {
     }
 
     static func lookupURL(for track: NotchMusicIdentity) -> URL? {
+        guard let album = validatedAlbum(for: track) else { return nil }
+        var fields = [URLQueryItem(name: "track_name", value: track.title),
+                      URLQueryItem(name: "artist_name", value: track.artist)]
+        if !album.isEmpty { fields.append(URLQueryItem(name: "album_name", value: album)) }
+        fields.append(URLQueryItem(name: "duration", value: String(track.duration)))
+        return lyricsURL(path: "/api/get", fields: fields)
+    }
+
+    // An empty release is valid. A nil result rejects the entire request,
+    // including discovery queries that would omit the release or shorten the title.
+    private static func validatedAlbum(for track: NotchMusicIdentity) -> String? {
+        guard track.duration.isFinite, (1...3600).contains(track.duration) else { return nil }
+        for field in [track.title, track.artist] {
+            guard field.utf8.count <= 1024,
+                  !field.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        }
         let album = catalogAlbum(track.album)
-        guard [track.title, track.artist].allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 1024 }),
-              album.isEmpty || album.utf8.count <= 1024,
-              track.duration.isFinite, (1...3600).contains(track.duration) else { return nil }
-        var url = URLComponents(string: "https://lrclib.net/api/get")!
-        // The release only separates two recordings of one song, and a player
-        // that reports none has nothing to send: the request leaves the field
-        // out rather than naming a release the service has no record of. A
-        // reported album stays inside the same byte bound as the other fields.
-        var items = [URLQueryItem(name: "track_name", value: track.title),
-                     URLQueryItem(name: "artist_name", value: track.artist)]
-        if !album.isEmpty { items.append(URLQueryItem(name: "album_name", value: album)) }
-        items.append(URLQueryItem(name: "duration", value: String(track.duration)))
-        url.queryItems = items
-        return url.url
+        return album.utf8.count <= 1024 ? album : nil
+    }
+
+    private static func lyricsURL(path: String, fields: [URLQueryItem]) -> URL? {
+        var request = URLComponents()
+        request.scheme = "https"
+        request.host = "lrclib.net"
+        request.path = path
+        request.queryItems = fields
+        return request.url
     }
 
     static func decode(_ data: Data, for track: NotchMusicIdentity) -> NotchLyrics? {
@@ -152,12 +164,35 @@ enum NotchLyricsSupport {
               albumMatches(object["albumName"] as? String, track.album),
               let duration = object["duration"] as? Double, duration.isFinite,
               abs(duration - track.duration) <= 2 else { return nil }
-        let plain = (object["plainLyrics"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let instrumental = object["instrumental"] as? Bool == true
-        let parsed = parse(object["syncedLyrics"] as? String ?? "", duration: track.duration)
-        guard instrumental || !plain.isEmpty || !parsed.isEmpty else { return nil }
-        return NotchLyrics(lines: instrumental ? [] : parsed, plain: instrumental ? "" : plain,
-                           instrumental: instrumental)
+        return Payload(object, duration: track.duration, search: false).lyrics
+    }
+
+    private typealias Record = [String: Any]
+
+    // Preserve the original words for deterministic tie breaking even if
+    // the instrumental flag suppresses them in the displayed result.
+    private struct Payload {
+        let plain: String
+        let lines: [NotchLyricLine]
+        let instrumental: Bool
+
+        init(_ row: Record, duration: Double, search: Bool) {
+            let text = row["plainLyrics"] as? String ?? ""
+            plain = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            instrumental = row["instrumental"] as? Bool == true
+            let source = row["syncedLyrics"] as? String ?? ""
+            lines = search ? catalogLines(source, duration: duration) : parse(source, duration: duration)
+        }
+
+        var lyrics: NotchLyrics? {
+            if instrumental { return NotchLyrics(lines: [], plain: "", instrumental: true) }
+            guard !plain.isEmpty || !lines.isEmpty else { return nil }
+            return NotchLyrics(lines: lines, plain: plain, instrumental: false)
+        }
+
+        var stableKey: String {
+            plain + "\n" + lines.map { "\($0.time):\($0.text)" }.joined(separator: "\n")
+        }
     }
 
     /// /get can return canonical punctuation and credit separators even for an
@@ -169,7 +204,7 @@ enum NotchLyricsSupport {
               let title = object["trackName"] as? String,
               let artist = object["artistName"] as? String,
               let album = object["albumName"] as? String,
-              !titleKey(track.title).isEmpty, titlesMatch(title, track),
+              Recording(track).accepts(title: title),
               !key(track.artist).isEmpty, creditsMatch(artist, track.artist),
               track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || key(catalogAlbum(album)) == key(catalogAlbum(track.album)) else { return nil }
         object["trackName"] = track.title
@@ -196,68 +231,126 @@ enum NotchLyricsSupport {
     /// Never remove recording qualifiers (live, remix, acoustic, etc.).
     static func searchURLs(for track: NotchMusicIdentity) -> [URL] {
         guard lookupURL(for: track) != nil else { return [] }
-        let primary = artistNames(track.artist).first ?? track.artist
-        let variants = [(track.title, track.artist), (track.title, primary),
-                        (searchText(track.title), searchText(primary))]
-        var urls: [URL] = []
-        var seen: Set<String> = []
-        for (title, artist) in variants {
-            guard !title.isEmpty, !artist.isEmpty, seen.insert(title.lowercased() + "\n" + artist.lowercased()).inserted else { continue }
-            var url = URLComponents(string: "https://lrclib.net/api/search")!
-            url.queryItems = [URLQueryItem(name: "track_name", value: title),
-                              URLQueryItem(name: "artist_name", value: artist)]
-            if let value = url.url, !urls.contains(value) { urls.append(value) }
+        let lead = artistNames(track.artist).first ?? track.artist
+        var searches: [URL] = []
+        var credits = Set<String>()
+        func add(_ title: String, by artist: String) {
+            guard !title.isEmpty, !artist.isEmpty else { return }
+            let key = title.lowercased() + "\n" + artist.lowercased()
+            guard credits.insert(key).inserted else { return }
+            var request = URLComponents()
+            request.scheme = "https"
+            request.host = "lrclib.net"
+            request.path = "/api/search"
+            request.queryItems = [URLQueryItem(name: "track_name", value: title),
+                                  URLQueryItem(name: "artist_name", value: artist)]
+            if let url = request.url, !searches.contains(url) { searches.append(url) }
         }
-        return urls
+        add(track.title, by: track.artist)
+        add(track.title, by: lead)
+        add(searchText(track.title), by: searchText(lead))
+        return searches
     }
 
     static func searchCandidates(_ data: Data, for track: NotchMusicIdentity, durationTolerance: Double = 2,
                                  verifiedArtistAliases: [String] = []) -> [Candidate] {
-        let aliases = Set(verifiedArtistAliases.map(key))
+        let rows = records(data)
+        guard !rows.isEmpty else { return [] }
+        let match = Recording(track, aliases: verifiedArtistAliases)
+        var matches = [Candidate]()
+        for row in rows {
+            guard let length = row["duration"] as? Double, length.isFinite else { continue }
+            let difference = abs(length - track.duration)
+            guard difference <= durationTolerance,
+                  let score = match.score(row),
+                  let size = try? JSONSerialization.data(withJSONObject: row).count,
+                  size <= maximumBytes else { continue }
+            let payload = Payload(row, duration: track.duration, search: true)
+            guard let lyrics = payload.lyrics else { continue }
+
+            let total = score + (lyrics.lines.isEmpty ? 0 : 1)
+            let id = row["id"] as? Int ?? 0
+            matches.append(Candidate(lyrics: lyrics, score: total, distance: difference,
+                                     recordID: id > 0 ? id : nil, stableKey: payload.stableKey))
+        }
+        return matches
+    }
+
+    private static func records(_ data: Data) -> [Record] {
         guard data.count <= maximumSearchBytes,
-              let objects = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-              objects.count <= 20 else { return [] }
-        return objects.compactMap { object in
-            guard let title = object["trackName"] as? String,
-                  let artist = object["artistName"] as? String,
-                  let album = object["albumName"] as? String,
-                  titlesMatch(title, track), !titleKey(title).isEmpty,
-                  searchCreditsMatch(artist, track, aliases: aliases),
-                  recordingKinds(album) == recordingKinds(track.album),
-                  let duration = object["duration"] as? Double, duration.isFinite,
-                  abs(duration - track.duration) <= durationTolerance,
-                  let encoded = try? JSONSerialization.data(withJSONObject: object),
-                  encoded.count <= maximumBytes else { return nil }
-            // Reuse the bounded parser and payload validation only after recording
-            // matching. The strict /get decoder remains unchanged.
-            let plain = (object["plainLyrics"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let instrumental = object["instrumental"] as? Bool == true
-            let lines = catalogLines(object["syncedLyrics"] as? String ?? "", duration: track.duration)
-            guard instrumental || !plain.isEmpty || !lines.isEmpty else { return nil }
-            let lyrics = NotchLyrics(lines: instrumental ? [] : lines, plain: instrumental ? "" : plain,
-                                     instrumental: instrumental)
-            let score = (key(catalogAlbum(album)) == key(catalogAlbum(track.album)) ? 8 : 0)
-                + (equal(title, track.title) ? 2 : 0)
-                + (creditsMatch(artist, track.artist) || (artistNames(track.artist).count == 1 && aliases.contains(key(artist))) ? 4 : 0)
-                + (!lines.isEmpty && !instrumental ? 1 : 0)
-            return Candidate(lyrics: lyrics, score: score, distance: abs(duration - track.duration),
-                             recordID: (object["id"] as? Int).flatMap { $0 > 0 ? $0 : nil },
-                             stableKey: plain + "\n" + lines.map { "\($0.time):\($0.text)" }.joined(separator: "\n"))
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [Record],
+              rows.count <= 20 else { return [] }
+        return rows
+    }
+
+    // Compile the expected title and credits once per response. A guest
+    // may appear in the title under a first name, but cannot replace the
+    // primary performer in an otherwise unrelated collaboration.
+    private struct Recording {
+        let track: NotchMusicIdentity
+        let title: String
+        let album: String
+        let kinds: Set<String>
+        let guests: Set<String>
+        let firstNames: Set<String>
+        let artist: String
+        let collaborators: Set<String>
+        let permitted: Set<String>
+        let aliases: Set<String>
+        let primary: String?
+        let solo: Bool
+
+        init(_ track: NotchMusicIdentity, aliases verified: [String] = []) {
+            self.track = track
+            title = titleKey(track.title)
+            album = key(catalogAlbum(track.album))
+            kinds = recordingKinds(track.album)
+            let names = artistNames(track.artist)
+            let featured = featuredNames(track.title)
+            let contributors = featured + names.dropFirst()
+            guests = Set(contributors.map(key))
+            firstNames = Set(contributors.compactMap { searchText($0).split(separator: " ").first.map(String.init) })
+            artist = key(track.artist)
+            primary = names.first.map(key)
+            solo = names.count == 1
+            aliases = Set(verified.map(key))
+            collaborators = Set(names.map(key))
+            permitted = collaborators.union(guests).union(aliases)
+        }
+
+        func accepts(title candidate: String) -> Bool {
+            guard !title.isEmpty, titleKey(candidate) == title else { return false }
+            return featuredNames(candidate).allSatisfy {
+                guests.contains(key($0)) || firstNames.contains(searchText($0))
+            }
+        }
+
+        func score(_ row: Record) -> Int? {
+            guard let primary, let song = row["trackName"] as? String,
+                  let release = row["albumName"] as? String,
+                  let credit = row["artistName"] as? String,
+                  accepts(title: song), recordingKinds(release) == kinds else { return nil }
+            let full = key(credit)
+            let names = Set(artistNames(credit).map(key))
+            let alias = aliases.contains(full)
+            if full != artist && !alias {
+                guard names.isSubset(of: permitted),
+                      names.contains(primary) || !aliases.isDisjoint(with: names) else { return nil }
+            }
+            var points = 0
+            if equal(song, track.title) { points += 2 }
+            if full == artist || names == collaborators || (solo && alias) { points += 4 }
+            if key(catalogAlbum(release)) == album { points += 8 }
+            return points
         }
     }
 
-    /// A known artist/title with the wrong recording length cannot be repaired
-    /// by renaming the artist. Avoid metadata requests in that case.
+    // A known recording with a different length does not need alias lookup.
     static func containsCatalogRecording(_ data: Data, for track: NotchMusicIdentity) -> Bool {
-        guard data.count <= maximumSearchBytes,
-              let objects = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]], objects.count <= 20 else { return false }
-        return objects.contains { object in
-            guard let title = object["trackName"] as? String, titlesMatch(title, track),
-                  let artist = object["artistName"] as? String,
-                  let album = object["albumName"] as? String,
-                  recordingKinds(album) == recordingKinds(track.album) else { return false }
-            return searchCreditsMatch(artist, track)
-        }
+        let rows = records(data)
+        guard !rows.isEmpty else { return false }
+        let recording = Recording(track)
+        return rows.contains { recording.score($0) != nil }
     }
 
     /// Incorrect catalog durations can accompany a full-length LRC. Keep its
@@ -271,12 +364,12 @@ enum NotchLyricsSupport {
     /// All candidates already passed recording checks. Resolve ties consistently
     /// rather than hiding available lyrics or depending on API response order.
     static func bestLyrics(in candidates: [Candidate]) -> NotchLyrics? {
-        candidates.sorted {
+        candidates.min {
             if $0.score != $1.score { return $0.score > $1.score }
             if $0.distance != $1.distance { return $0.distance < $1.distance }
             if $0.recordID != $1.recordID { return ($0.recordID ?? Int.max) < ($1.recordID ?? Int.max) }
             return $0.stableKey < $1.stableKey
-        }.first?.lyrics
+        }?.lyrics
     }
 
     /// Featured credits are artist metadata, and Original Mix is the default
@@ -298,17 +391,6 @@ enum NotchLyricsSupport {
         }
     }
 
-    private static func titlesMatch(_ title: String, _ track: NotchMusicIdentity) -> Bool {
-        guard !titleKey(track.title).isEmpty, titleKey(title) == titleKey(track.title) else { return false }
-        let expected = featuredNames(track.title) + Array(artistNames(track.artist).dropFirst())
-        return featuredNames(title).allSatisfy { guest in
-            expected.contains { name in
-                key(guest) == key(name) || (searchText(guest).split(separator: " ").count == 1
-                    && searchText(name).split(separator: " ").first.map(String.init) == searchText(guest))
-            }
-        }
-    }
-
     private static func titleKey(_ title: String) -> String { key(catalogTitle(title)) }
 
     /// One broader query, only after precise searches have no eligible result.
@@ -318,28 +400,43 @@ enum NotchLyricsSupport {
     }
 
     static func discoveryURLs(for track: NotchMusicIdentity) -> [URL] {
-        let primary = artistNames(track.artist).first ?? track.artist
-        guard !key(primary).isEmpty, lookupURL(for: track) != nil else { return [] }
-        let base = catalogTitle(track.title).replacingOccurrences(
-            of: #"\s*[\(\[][^\)\]]*(?:mix|edit|version|live|acoustic|instrumental|karaoke)[^\)\]]*[\)\]]"#,
-            with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines)
-        // An artist-only full-text query can discover word-boundary variants
-        // without a language-specific word splitter or song-name mapping.
-        var url = URLComponents(string: "https://lrclib.net/api/search")!
-        url.queryItems = base == track.title ? [URLQueryItem(name: "q", value: primary)]
-            : [URLQueryItem(name: "track_name", value: base), URLQueryItem(name: "artist_name", value: primary)]
-        return url.url.map { [$0] } ?? []
+        guard validatedAlbum(for: track) != nil else { return [] }
+        let lead = artistNames(track.artist).first ?? track.artist
+        guard !key(lead).isEmpty else { return [] }
+        let title = discoveryTitle(track.title)
+        let fields: [URLQueryItem]
+        if title == track.title {
+            // Full-text search can recover word-boundary variants without splitting the title.
+            fields = [URLQueryItem(name: "q", value: lead)]
+        } else {
+            fields = [URLQueryItem(name: "track_name", value: title),
+                      URLQueryItem(name: "artist_name", value: lead)]
+        }
+        guard let url = lyricsURL(path: "/api/search", fields: fields) else { return [] }
+        return [url]
+    }
+
+    private static func discoveryTitle(_ title: String) -> String {
+        let qualifier = #"\s*[\(\[][^\)\]]*(?:mix|edit|version|live|acoustic|instrumental|karaoke)[^\)\]]*[\)\]]"#
+        return catalogTitle(title)
+            .replacingOccurrences(of: qualifier, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func folded(_ text: String) -> String {
         // Fold Latin accents without turning Cyrillic й into и.
-        let latin = text.precomposedStringWithCanonicalMapping.map { character -> String in
-            let value = String(character)
-            return character.unicodeScalars.allSatisfy { $0.value < 0x0250 }
-                ? value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
-                : value.lowercased()
-        }.joined()
-        return latin.replacingOccurrences(of: "ё", with: "е")
+        let locale = Locale(identifier: "en_US_POSIX")
+        var result = ""
+        result.reserveCapacity(text.utf8.count)
+        for letter in text.precomposedStringWithCanonicalMapping {
+            let value = String(letter)
+            if letter.unicodeScalars.contains(where: { $0.value >= 0x0250 }) {
+                result += value.lowercased()
+            } else {
+                result += value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: locale)
+            }
+        }
+        return result.replacingOccurrences(of: "ё", with: "е")
     }
 
     private static func searchText(_ text: String) -> String {
@@ -361,25 +458,14 @@ enum NotchLyricsSupport {
         }.filter { !$0.isEmpty }
     }
 
-    /// Catalog credits may omit contributors or reorder known names, but
-    /// matching one performer does not establish an unrelated collaboration.
-    private static func searchCreditsMatch(_ artist: String, _ track: NotchMusicIdentity,
-                                           aliases: Set<String> = []) -> Bool {
-        guard let primary = artistNames(track.artist).first else { return false }
-        if key(artist) == key(track.artist) || aliases.contains(key(artist)) { return true }
-        let names = Set(artistNames(artist).map(key))
-        let expected = Set((artistNames(track.artist) + featuredNames(track.title)).map(key)).union(aliases)
-        return (names.contains(key(primary)) || !names.isDisjoint(with: aliases)) && names.isSubset(of: expected)
-    }
-
     private static func creditsMatch(_ first: String, _ second: String) -> Bool {
         key(first) == key(second) || Set(artistNames(first).map(key)) == Set(artistNames(second).map(key))
     }
 
     private static func recordingKinds(_ album: String) -> Set<String> {
-        let words = Set(searchText(album).components(separatedBy: " "))
-        return Set(["live", "concert", "концерт", "концертная", "remix", "remixes", "ремикс",
-                    "acoustic", "акустика", "instrumental", "karaoke"].filter { words.contains($0) })
+        let kinds: Set<String> = ["live", "concert", "концерт", "концертная", "remix", "remixes",
+                                  "ремикс", "acoustic", "акустика", "instrumental", "karaoke"]
+        return kinds.intersection(searchText(album).components(separatedBy: " "))
     }
 
     /// Apple Music names singles and EPs "Title - Single" and "Title - EP",
@@ -413,70 +499,65 @@ enum NotchLyricsSupport {
 
     static func parse(_ source: String, duration: Double) -> [NotchLyricLine] {
         guard source.utf8.count <= maximumBytes, duration.isFinite, duration > 0 else { return [] }
-        var entries: [NotchLyricLine] = []
-        var expandedBytes = 0
-        var fileOffset = 0.0
-        for rawLine in source.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
-            if line.lowercased().hasPrefix("[offset:"), line.hasSuffix("]"),
-               let value = Double(line.dropFirst(8).dropLast()), value.isFinite, abs(value) <= 60_000 {
-                fileOffset = value / 1000
+        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
+        var offset = 0.0
+        var budget = maximumBytes
+        var remaining = maximumLines
+        var verses: [(tags: [Double], words: String)] = []
+        for row in source.split(whereSeparator: \.isNewline) {
+            let line = row.trimmingCharacters(in: trim)
+            if line.lowercased().hasPrefix("[offset:"), line.last == "]",
+               let ms = Double(line.dropFirst(8).dropLast()), abs(ms) <= 60_000 {
+                offset = ms / 1000
                 continue
             }
-            var text = line[...]
-            var times: [Double] = []
-            while text.first == "[", let end = text.firstIndex(of: "]") {
-                let value = text[text.index(after: text.startIndex)..<end]
-                guard let time = timestamp(value) else { break }
-                guard times.count < maximumLines else { return [] }
-                times.append(time)
-                text = text[text.index(after: end)...]
+            var suffix = line[...]
+            var tags = [Double]()
+            while suffix.first == "[", let close = suffix.firstIndex(of: "]"),
+                  let time = timestamp(suffix[..<close].dropFirst()) {
+                guard remaining > 0 else { return [] }
+                remaining -= 1
+                tags.append(time)
+                suffix = suffix[close...].dropFirst()
             }
-            let words = text.trimmingCharacters(in: .whitespaces)
-            // Repeated time tags expand one input string into many displayed
-            // verses. Bound that expansion before storing or joining any copies.
-            let bytesPerEntry = words.utf8.count + (words.isEmpty ? 0 : 1)
-            // Empty timed lines end the preceding verse during an instrumental passage.
-            for time in times {
-                guard entries.count < maximumLines,
-                      bytesPerEntry <= maximumBytes - expandedBytes else { return [] }
-                expandedBytes += bytesPerEntry
-                entries.append(NotchLyricLine(time: time, text: words))
+            guard !tags.isEmpty else { continue }
+            let words = suffix.trimmingCharacters(in: .whitespaces)
+            let cost = words.isEmpty ? 0 : tags.count * (words.utf8.count + 1)
+            guard cost <= budget else { return [] }
+            budget -= cost
+            verses.append((tags, words))
+        }
+
+        // A late offset can collapse several timestamps to zero. Group
+        // after shifting so translations retain file order at that boundary.
+        var groups = [Double: [String]]()
+        var audible = false
+        for verse in verses {
+            for tag in verse.tags {
+                let start = max(0, tag - offset)
+                guard start <= duration else { continue }
+                if verse.words.isEmpty {
+                    if groups[start] == nil { groups[start] = [] }
+                } else {
+                    groups[start, default: []].append(verse.words)
+                    audible = true
+                }
             }
         }
-        var adjusted: [(index: Int, line: NotchLyricLine)] = []
-        for (index, line) in entries.enumerated() {
-            let time = max(0, line.time - fileOffset)
-            if time <= duration { adjusted.append((index, NotchLyricLine(time: time, text: line.text))) }
+        guard audible else { return [] }
+        return groups.keys.sorted().map { time in
+            NotchLyricLine(time: time, text: groups[time, default: []].joined(separator: "\n"))
         }
-        adjusted.sort { first, second in
-            if first.line.time == second.line.time { return first.index < second.index }
-            return first.line.time < second.line.time
-        }
-        var result: [NotchLyricLine] = []
-        var groupTime: Double?
-        var groupWords: [String] = []
-        func finishGroup() {
-            guard let groupTime else { return }
-            result.append(NotchLyricLine(time: groupTime, text: groupWords.joined(separator: "\n")))
-            groupWords.removeAll(keepingCapacity: true)
-        }
-        for (_, line) in adjusted {
-            if line.time != groupTime { finishGroup(); groupTime = line.time }
-            if !line.text.isEmpty { groupWords.append(line.text) }
-        }
-        finishGroup()
-        return result.contains(where: { !$0.text.isEmpty }) ? result : []
     }
 
     private static func timestamp(_ value: Substring) -> Double? {
-        let components = value.split(separator: ":", omittingEmptySubsequences: false)
-        guard components.count == 2, !components[0].isEmpty,
-              components[0].allSatisfy(\.isNumber), let minutes = Double(components[0]),
-              let seconds = Double(components[1]), seconds.isFinite, (0..<60).contains(seconds),
-              components[1].allSatisfy({ $0.isNumber || $0 == "." }),
-              minutes <= 10_080 else { return nil }
-        return minutes * 60 + seconds
+        guard let colon = value.firstIndex(of: ":") else { return nil }
+        let whole = value[..<colon]
+        let fraction = value[colon...].dropFirst()
+        guard whole.allSatisfy(\.isNumber), let minutes = Double(whole), minutes <= 10_080,
+              fraction.allSatisfy({ $0.isNumber || $0 == "." }),
+              let seconds = Double(fraction), (0..<60).contains(seconds) else { return nil }
+        return 60 * minutes + seconds
     }
 }
 
@@ -498,68 +579,96 @@ extension NotchLyricsSupport {
 
     static func artistIdentityURL(for track: NotchMusicIdentity) -> URL? {
         guard let primary = artistNames(track.artist).first, !key(primary).isEmpty, primary.utf8.count <= 256 else { return nil }
-        var url = URLComponents(string: "https://musicbrainz.org/ws/2/artist/")!
         let phrase = quotedQuery(primary)
-        url.queryItems = [URLQueryItem(name: "query", value: "artist:\(phrase) OR alias:\(phrase)"),
-                          URLQueryItem(name: "fmt", value: "json"), URLQueryItem(name: "limit", value: "5")]
-        return url.url
+        return metadataURL("artist", query: "artist:\(phrase) OR alias:\(phrase)")
+    }
+
+    private static func metadataURL(_ resource: String, query: String) -> URL? {
+        var url = URLComponents(string: "https://musicbrainz.org/ws/2/\(resource)/")
+        url?.queryItems = [.init(name: "query", value: query), .init(name: "fmt", value: "json"),
+                           .init(name: "limit", value: "5")]
+        return url?.url
     }
 
     /// Exact name/alias membership identifies candidates; search scores alone
     /// cannot establish identity. Reject truncated or overly broad results.
+    private typealias MetadataRow = [String: Any]
+
+    private static func metadata(_ data: Data, collection: String, countAllowed: (Int) -> Bool) -> [MetadataRow]? {
+        guard data.count <= maximumBytes,
+              let response = try? JSONSerialization.jsonObject(with: data) as? MetadataRow,
+              let total = response["count"] as? Int, countAllowed(total),
+              let rows = response[collection] as? [MetadataRow], rows.count <= 5 else { return nil }
+        return rows
+    }
+
+    private static func soloCredit(_ row: MetadataRow) -> (id: UUID, artist: MetadataRow, name: String?)? {
+        guard let credits = row["artist-credit"] as? [MetadataRow], credits.count == 1,
+              let artist = credits[0]["artist"] as? MetadataRow,
+              let raw = artist["id"] as? String, let id = UUID(uuidString: raw) else { return nil }
+        return (id, artist, credits[0]["name"] as? String)
+    }
+
     static func artistIdentities(_ data: Data, for track: NotchMusicIdentity, allowTruncated: Bool = false) -> [ArtistIdentity] {
-        guard data.count <= maximumBytes, let primary = artistNames(track.artist).first, !key(primary).isEmpty,
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let count = object["count"] as? Int, count >= 0, (count <= 5 || allowTruncated),
-              let artists = object["artists"] as? [[String: Any]], artists.count <= 5 else { return [] }
-        var identities: [UUID: ArtistIdentity] = [:]
-        for artist in artists {
-            guard let name = artist["name"] as? String, name.utf8.count <= 256,
-                  let rawID = artist["id"] as? String, let id = UUID(uuidString: rawID) else { continue }
-            let aliases = artist["aliases"] as? [[String: Any]] ?? []
-            guard aliases.count <= 100 else { continue }
-            let names = ([name, artist["sort-name"] as? String ?? ""] + aliases.compactMap { $0["name"] as? String })
-                .filter { !$0.isEmpty && $0.utf8.count <= 256 }
-            guard names.contains(where: { key($0) == key(primary) }) else { continue }
-            let english = aliases.filter { ($0["locale"] as? String) == "en" && ($0["primary"] as? Bool) == true }
-                .compactMap { $0["name"] as? String }.sorted()
-            var queryNames: [String] = []
-            for value in english + [name] where value.utf8.count <= 256 && key(value) != key(primary) {
-                if !queryNames.contains(where: { key($0) == key(value) }) { queryNames.append(value) }
+        guard let first = artistNames(track.artist).first,
+              let rows = metadata(data, collection: "artists", countAllowed: { $0 >= 0 && (allowTruncated || $0 <= 5) })
+        else { return [] }
+        let primary = key(first)
+        guard !primary.isEmpty else { return [] }
+        var indexed: [UUID: ArtistIdentity] = [:]
+        for row in rows {
+            let aliases = row["aliases"] as? [MetadataRow] ?? []
+            guard aliases.count <= 100, let name = row["name"] as? String, name.utf8.count <= 256,
+                  let raw = row["id"] as? String, let id = UUID(uuidString: raw) else { continue }
+            var names = [name, row["sort-name"] as? String ?? ""]
+            var english = [String]()
+            for alias in aliases {
+                guard let value = alias["name"] as? String else { continue }
+                names.append(value)
+                if alias["locale"] as? String == "en", alias["primary"] as? Bool == true {
+                    english.append(value)
+                }
             }
-            identities[id] = ArtistIdentity(id: id, names: names, queryNames: Array(queryNames.prefix(2)))
+            names.removeAll { $0.isEmpty || $0.utf8.count > 256 }
+            guard names.contains(where: { key($0) == primary }) else { continue }
+            var used: Set<String> = [primary]
+            var queries = [String]()
+            for candidate in english.sorted() + [name] where candidate.utf8.count <= 256 {
+                if used.insert(key(candidate)).inserted { queries.append(candidate) }
+                if queries.count == 2 { break }
+            }
+            indexed[id] = ArtistIdentity(id: id, names: names, queryNames: queries)
         }
-        return identities.values.sorted { $0.id.uuidString < $1.id.uuidString }
+        return indexed.values.sorted { $0.id.uuidString < $1.id.uuidString }
     }
 
     static func artistRecordingURL(for track: NotchMusicIdentity, candidates: [ArtistIdentity]) -> URL? {
         guard candidates.count == 1, track.title.utf8.count <= 256 else { return nil }
-        var url = URLComponents(string: "https://musicbrainz.org/ws/2/recording/")!
-        url.queryItems = [URLQueryItem(name: "query", value: "recording:\(quotedQuery(catalogTitle(track.title))) AND arid:\(candidates[0].id.uuidString.lowercased())"),
-                          URLQueryItem(name: "fmt", value: "json"), URLQueryItem(name: "limit", value: "5")]
-        return url.url
+        let title = quotedQuery(catalogTitle(track.title))
+        return metadataURL("recording", query: "recording:\(title) AND arid:\(candidates[0].id.uuidString.lowercased())")
     }
 
     static func recordingArtistIdentity(_ data: Data, for track: NotchMusicIdentity,
                                         candidates: [ArtistIdentity]) -> ArtistIdentity? {
-        guard candidates.count == 1, data.count <= maximumBytes,
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let count = object["count"] as? Int, count >= 0,
-              let recordings = object["recordings"] as? [[String: Any]], recordings.count <= 5 else { return nil }
+        guard candidates.count == 1,
+              let rows = metadata(data, collection: "recordings", countAllowed: { $0 >= 0 }) else { return nil }
         let source = candidates[0]
+        let expected = Recording(track)
         var names = source.names
         var queries = source.queryNames
-        for recording in recordings {
-            guard let title = recording["title"] as? String, titlesMatch(title, track),
-                  let length = recording["length"] as? Double, length.isFinite,
-                  abs(length / 1000 - track.duration) <= 2,
-                  let credits = recording["artist-credit"] as? [[String: Any]], credits.count == 1,
-                  let artist = credits[0]["artist"] as? [String: Any],
-                  let id = artist["id"] as? String, UUID(uuidString: id) == source.id,
-                  let credited = credits[0]["name"] as? String, !key(credited).isEmpty, credited.utf8.count <= 256 else { continue }
-            if !names.contains(where: { key($0) == key(credited) }) { names.append(credited) }
-            if key(credited) != key(artistNames(track.artist).first ?? track.artist),
-               !queries.contains(where: { key($0) == key(credited) }) { queries.append(credited) }
+        var known = Set(names.map(key))
+        var searched = Set(queries.map(key))
+        searched.insert(key(artistNames(track.artist).first ?? track.artist))
+        for row in rows {
+            guard let title = row["title"] as? String, expected.accepts(title: title),
+                  let duration = row["length"] as? Double, duration.isFinite,
+                  abs(duration / 1000 - track.duration) <= 2,
+                  let credit = soloCredit(row), credit.id == source.id,
+                  let name = credit.name, name.utf8.count <= 256 else { continue }
+            let normalized = key(name)
+            guard !normalized.isEmpty else { continue }
+            if known.insert(normalized).inserted { names.append(name) }
+            if searched.insert(normalized).inserted { queries.append(name) }
         }
         guard !queries.isEmpty else { return nil }
         return ArtistIdentity(id: source.id, names: names, queryNames: Array(queries.prefix(2)))
@@ -568,33 +677,31 @@ extension NotchLyricsSupport {
     static func artistAlbumURL(for track: NotchMusicIdentity) -> URL? {
         let album = catalogAlbum(track.album).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !album.isEmpty, album.utf8.count <= 256 else { return nil }
-        var url = URLComponents(string: "https://musicbrainz.org/ws/2/release-group/")!
-        url.queryItems = [URLQueryItem(name: "query", value: quotedQuery(album)),
-                          URLQueryItem(name: "fmt", value: "json"), URLQueryItem(name: "limit", value: "5")]
-        return url.url
+        return metadataURL("release-group", query: quotedQuery(album))
     }
 
     /// An ambiguous short artist name needs an independently matching album
     /// credited to exactly one of its identities. Never choose by API order.
     static func artistIdentity(_ data: Data, for track: NotchMusicIdentity, candidates: [ArtistIdentity]) -> ArtistIdentity? {
-        guard data.count <= maximumBytes,
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let count = object["count"] as? Int, count <= 5,
-              let groups = object["release-groups"] as? [[String: Any]], groups.count <= 5 else { return nil }
-        var identities: [UUID: ArtistIdentity] = [:]
+        guard let groups = metadata(data, collection: "release-groups", countAllowed: { $0 <= 5 }) else { return nil }
+        let album = key(catalogAlbum(track.album))
+        var match: ArtistIdentity?
         for group in groups {
-            guard let title = group["title"] as? String, key(title) == key(catalogAlbum(track.album)),
-                  let credits = group["artist-credit"] as? [[String: Any]], credits.count == 1,
-                  let artist = credits[0]["artist"] as? [String: Any],
-                  let rawID = artist["id"] as? String, let id = UUID(uuidString: rawID) else { continue }
-            let nested = try? JSONSerialization.data(withJSONObject: ["count": 1, "artists": [artist]])
-            if let identity = candidates.first(where: { $0.id == id })
-                ?? nested.flatMap({ artistIdentities($0, for: track).first }) {
-                identities[id] = identity
+            guard let title = group["title"] as? String, key(title) == album,
+                  let credit = soloCredit(group) else { continue }
+            let identity: ArtistIdentity
+            if let candidate = candidates.first(where: { $0.id == credit.id }) {
+                identity = candidate
+            } else {
+                let payload: MetadataRow = ["count": 1, "artists": [credit.artist]]
+                guard let nested = try? JSONSerialization.data(withJSONObject: payload),
+                      let verified = artistIdentities(nested, for: track).first else { continue }
+                identity = verified
             }
+            if let match, match.id != identity.id { return nil }
+            match = identity
         }
-        guard identities.count == 1 else { return nil }
-        return identities.values.first
+        return match
     }
 
     static func aliasSearchURLs(for track: NotchMusicIdentity, identity: ArtistIdentity) -> [URL] {

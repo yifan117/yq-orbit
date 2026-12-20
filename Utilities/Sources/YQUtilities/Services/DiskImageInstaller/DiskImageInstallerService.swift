@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Separate candidate selection, staging, verification and image cleanup.
 
 import AppKit
 import Darwin
@@ -99,18 +100,21 @@ final class DiskImageInstallerService {
 
     private func inspect(mountURL: URL) {
         guard mountObserver != nil else { return }
-        let path = mountURL.standardizedFileURL.resolvingSymlinksInPath().path
-        guard processingMounts.insert(path).inserted else { return }
+        let key = mountURL.standardizedFileURL.resolvingSymlinksInPath().path
+        guard processingMounts.insert(key).inserted else { return }
 
+        // Keep the reservation until the main queue accepts the result, even
+        // when no candidate was found or monitoring stopped during the scan.
+        let finish: (Candidate?) -> Void = { [weak self] result in
+            guard let self else { return }
+            self.processingMounts.remove(key)
+            guard self.mountObserver != nil, let result else { return }
+            self.pending.append(result)
+            self.presentNextCandidate()
+        }
         workQueue.async { [weak self] in
-            let candidate = self?.candidate(mountedAt: mountURL)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.processingMounts.remove(path)
-                guard self.mountObserver != nil, let candidate else { return }
-                self.pending.append(candidate)
-                self.presentNextCandidate()
-            }
+            let result = self?.candidate(mountedAt: mountURL)
+            DispatchQueue.main.async { finish(result) }
         }
     }
 
@@ -127,52 +131,39 @@ final class DiskImageInstallerService {
     }
 
     private func candidate(mountedAt mountURL: URL) -> Candidate? {
-        let fm = FileManager.default
-        let info = Self.run("/usr/bin/hdiutil", arguments: ["info", "-plist"])
-        guard info.status == 0,
-              let imageURL = DiskImageInstallerSupport.imageURL(mountedAt: mountURL,
-                                                                 hdiutilInfo: info.output),
-              !Self.isHomebrewImage(imageURL),
-              DiskImageInstallerSupport.offersInstall(
-                volumeIsBrowsable: (try? mountURL.resourceValues(forKeys: [.volumeIsBrowsableKey]))?
-                    .volumeIsBrowsable,
-                imageURL: imageURL, temporaryDirectories: [fm.temporaryDirectory, URL(fileURLWithPath: "/tmp")]),
-              let imageIdentity = Self.fileIdentity(at: imageURL),
-              let entries = try? fm.contentsOfDirectory(at: mountURL,
-                                                        includingPropertiesForKeys: [
-                                                            .isDirectoryKey,
-                                                            .isSymbolicLinkKey,
-                                                        ],
-                                                        options: [.skipsHiddenFiles])
-        else { return nil }
+        let files = FileManager.default
+        let response = Self.run("/usr/bin/hdiutil", arguments: ["info", "-plist"])
+        guard response.status == 0,
+              let image = DiskImageInstallerSupport.imageURL(mountedAt: mountURL, hdiutilInfo: response.output),
+              !Self.isHomebrewImage(image) else { return nil }
+        let visible = try? mountURL.resourceValues(forKeys: [.volumeIsBrowsableKey]).volumeIsBrowsable
+        guard DiskImageInstallerSupport.offersInstall(
+            volumeIsBrowsable: visible, imageURL: image,
+            temporaryDirectories: [files.temporaryDirectory, URL(fileURLWithPath: "/tmp")]),
+              let identity = Self.fileIdentity(at: image) else { return nil }
 
-        let apps = entries.filter { url in
-            guard url.pathExtension.caseInsensitiveCompare("app") == .orderedSame,
-                  let values = try? url.resourceValues(forKeys: [.isDirectoryKey,
-                                                                  .isSymbolicLinkKey]),
-                  values.isDirectory == true,
-                  values.isSymbolicLink != true
-            else { return false }
-            return Self.validBundle(at: url)
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let children = try? files.contentsOfDirectory(
+            at: mountURL, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        ) else { return nil }
+        var selected: URL?
+        for child in children where child.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
+            guard let metadata = try? child.resourceValues(forKeys: keys),
+                  metadata.isDirectory == true, metadata.isSymbolicLink != true,
+                  Self.validBundle(at: child) else { continue }
+            guard selected == nil else { return nil }
+            selected = child
         }
-        let useUserApplications = UserDefaults.standard.bool(
-            forKey: DefaultsKey.diskImageInstallerUseUserApplications)
-        guard apps.count == 1, let appURL = apps.first,
-              let collisionURLs = DiskImageInstallerSupport.collisionURLs(for: appURL,
-                useUserApplications: useUserApplications,
-                fileManager: fm),
-              collisionURLs.allSatisfy({ !fm.fileExists(atPath: $0.path) })
-        else { return nil }
-
-        let preferredName = Bundle(url: appURL)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-        return Candidate(mountURL: mountURL,
-                         appURL: appURL,
-                         imageURL: imageURL,
-                         imageIdentity: imageIdentity,
-                         hasDownloadOrigin: DiskImageInstallerSupport.hasDownloadOrigin(
-                            imageURL, downloadsURL: fm.urls(for: .downloadsDirectory, in: .userDomainMask).first),
-                         displayName: DiskImageInstallerSupport.displayName(preferred: preferredName,
-                                                                            appURL: appURL))
+        let personal = UserDefaults.standard.bool(forKey: DefaultsKey.diskImageInstallerUseUserApplications)
+        guard let app = selected,
+              let locations = DiskImageInstallerSupport.collisionURLs(
+                for: app, useUserApplications: personal, fileManager: files),
+              !locations.contains(where: { files.fileExists(atPath: $0.path) }) else { return nil }
+        let title = Bundle(url: app)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+        let origin = files.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        return Candidate(mountURL: mountURL, appURL: app, imageURL: image, imageIdentity: identity,
+                         hasDownloadOrigin: DiskImageInstallerSupport.hasDownloadOrigin(image, downloadsURL: origin),
+                         displayName: DiskImageInstallerSupport.displayName(preferred: title, appURL: app))
     }
 
     private func presentNextCandidate() {
@@ -235,21 +226,24 @@ final class DiskImageInstallerService {
                               trashingDownload trashesDownload: Bool, revealingApp revealsApp: Bool,
                               useUserApplications usesUserApplications: Bool) {
         showProgress(for: candidate, strings: strings)
-
         workQueue.async { [weak self] in
             let result = self?.install(candidate, trashingDownload: trashesDownload,
                                        useUserApplications: usesUserApplications)
                 ?? InstallResult(outcome: .failed(.copy), destinationURL: nil)
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.hideProgress()
-                self.present(result: result, candidate: candidate) { [weak self] in
-                    if revealsApp, result.outcome.isInstalled, let destinationURL = result.destinationURL {
-                        NSWorkspace.shared.activateFileViewerSelecting([destinationURL])
-                    }
-                    self?.finishCurrentCandidate()
-                }
+                self?.showInstallResult(result, for: candidate, revealingApp: revealsApp)
             }
+        }
+    }
+
+    private func showInstallResult(_ result: InstallResult, for candidate: Candidate, revealingApp: Bool) {
+        hideProgress()
+        let revealURL = revealingApp && result.outcome.isInstalled ? result.destinationURL : nil
+        present(result: result, candidate: candidate) { [weak self] in
+            if let revealURL {
+                NSWorkspace.shared.activateFileViewerSelecting([revealURL])
+            }
+            self?.finishCurrentCandidate()
         }
     }
 
@@ -307,95 +301,62 @@ final class DiskImageInstallerService {
 
     private func install(_ candidate: Candidate, trashingDownload: Bool,
                          useUserApplications: Bool) -> InstallResult {
-        let fm = FileManager.default
-        let applicationsDomain = DiskImageInstallerSupport.applicationsDomain(
-            useUserApplications: useUserApplications)
-        guard let applicationsURL = try? fm.url(for: .applicationDirectory,
-                                                in: applicationsDomain,
-                                                appropriateFor: nil,
-                                                create: true),
-              let destinationURL = DiskImageInstallerSupport.destinationURL(
-                for: candidate.appURL,
-                applicationsURL: applicationsURL),
-              let collisionURLs = DiskImageInstallerSupport.collisionURLs(for: candidate.appURL,
-                useUserApplications: useUserApplications,
-                fileManager: fm),
-              collisionURLs.contains(destinationURL)
-        else {
-            return InstallResult(outcome: .failed(.copy), destinationURL: nil)
-        }
-        guard collisionURLs.allSatisfy({ !fm.fileExists(atPath: $0.path) }) else {
-            return InstallResult(outcome: .failed(.alreadyInstalled),
-                                 destinationURL: destinationURL)
-        }
+        let domain = DiskImageInstallerSupport.applicationsDomain(useUserApplications: useUserApplications)
+        guard let directory = try? FileManager.default.url(
+            for: .applicationDirectory, in: domain, appropriateFor: nil, create: true),
+              let target = DiskImageInstallerSupport.destinationURL(for: candidate.appURL, applicationsURL: directory)
+        else { return InstallResult(outcome: .failed(.copy), destinationURL: nil) }
 
-        let stagingDirectory: URL
-        do {
-            stagingDirectory = try fm.url(for: .itemReplacementDirectory,
-                                          in: .userDomainMask,
-                                          appropriateFor: destinationURL.deletingLastPathComponent(),
-                                          create: true)
-        } catch {
-            return InstallResult(outcome: .failed(.copy), destinationURL: destinationURL)
-        }
-        defer { try? fm.removeItem(at: stagingDirectory) }
-
-        let stagedApp = stagingDirectory.appendingPathComponent(candidate.appURL.lastPathComponent,
-                                                                 isDirectory: true)
-        // Carrying the mounted image's quarantine over leaves the installed app eligible for
-        // path randomization, so macOS runs it from a read-only random location instead of
-        // Applications. The checks below are the same assessment that flag defers to.
-        let copy = Self.run("/usr/bin/ditto", arguments: [
-            "--rsrc", "--extattr", "--acl", "--noqtn",
-            candidate.appURL.path, stagedApp.path,
-        ])
-        guard copy.status == 0, Self.validBundle(at: stagedApp) else {
-            return InstallResult(outcome: .failed(.copy), destinationURL: destinationURL)
-        }
-        guard Self.gatekeeperAccepts(stagedApp) else {
-            return InstallResult(outcome: .failed(.verification), destinationURL: destinationURL)
-        }
-
-        do {
-            guard let finalCollisionURLs = DiskImageInstallerSupport.collisionURLs(
-                for: candidate.appURL,
-                useUserApplications: useUserApplications,
-                fileManager: fm),
-                finalCollisionURLs.contains(destinationURL)
-            else {
-                return InstallResult(outcome: .failed(.copy), destinationURL: destinationURL)
+        // Repeat the destination check after verification. The other Applications
+        // directory could have gained a copy while the image was being staged.
+        func conflict() -> InstallResult? {
+            guard let locations = DiskImageInstallerSupport.collisionURLs(
+                for: candidate.appURL, useUserApplications: useUserApplications, fileManager: .default),
+                  locations.contains(target) else {
+                return InstallResult(outcome: .failed(.copy), destinationURL: nil)
             }
-            guard finalCollisionURLs.allSatisfy({ !fm.fileExists(atPath: $0.path) }) else {
-                return InstallResult(outcome: .failed(.alreadyInstalled),
-                                     destinationURL: destinationURL)
+            if locations.contains(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+                return InstallResult(outcome: .failed(.alreadyInstalled), destinationURL: target)
             }
-            try fm.moveItem(at: stagedApp, to: destinationURL)
-        } catch {
-            return InstallResult(outcome: .failed(.copy), destinationURL: destinationURL)
+            return nil
         }
+        if let initial = conflict() { return initial }
+        let outcome = Self.publish(candidate.appURL, to: target, conflict: { conflict()?.outcome }) {
+            Self.finishInstallation(candidate, discardImage: trashingDownload)
+        }
+        return InstallResult(outcome: outcome, destinationURL: target)
+    }
 
+    private static func publish(_ app: URL, to target: URL, conflict: () -> InstallOutcome?,
+                                finish: () -> InstallOutcome) -> InstallOutcome {
+        let files = FileManager.default
         do {
-            try NSWorkspace.shared.unmountAndEjectDevice(at: candidate.mountURL)
-        } catch {
-            return InstallResult(outcome: .installedKeepingMount, destinationURL: destinationURL)
-        }
+            let scratch = try files.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                        appropriateFor: target.deletingLastPathComponent(), create: true)
+            defer { try? files.removeItem(at: scratch) }
+            let copy = scratch.appendingPathComponent(app.lastPathComponent, isDirectory: true)
+            // Avoid translocation of the installed bundle. Assess the staged
+            // copy here before it can reach either Applications directory.
+            let arguments = ["--rsrc", "--extattr", "--acl", "--noqtn", app.path, copy.path]
+            guard run("/usr/bin/ditto", arguments: arguments).status == 0,
+                  validBundle(at: copy) else { return .failed(.copy) }
+            guard gatekeeperAccepts(copy) else { return .failed(.verification) }
+            if let error = conflict() { return error }
+            try files.moveItem(at: copy, to: target)
+            return finish()
+        } catch { return .failed(.copy) }
+    }
 
-        guard trashingDownload else {
-            return InstallResult(outcome: .installed(downloadTrashed: false),
-                                 destinationURL: destinationURL)
-        }
-        guard Self.fileIdentity(at: candidate.imageURL) == candidate.imageIdentity else {
-            return InstallResult(outcome: .installedKeepingDownload,
-                                 destinationURL: destinationURL)
-        }
+    private static func finishInstallation(_ candidate: Candidate, discardImage: Bool) -> InstallOutcome {
+        do { try NSWorkspace.shared.unmountAndEjectDevice(at: candidate.mountURL) }
+        catch { return .installedKeepingMount }
+        if !discardImage { return .installed(downloadTrashed: false) }
+        let image = candidate.imageURL
+        guard fileIdentity(at: image) == candidate.imageIdentity else { return .installedKeepingDownload }
         do {
-            try fm.trashItem(at: candidate.imageURL, resultingItemURL: nil)
-            return InstallResult(outcome: .installed(downloadTrashed: true),
-                                 destinationURL: destinationURL)
-        } catch {
-            return InstallResult(outcome: .installedKeepingDownload,
-                                 destinationURL: destinationURL)
-        }
+            try FileManager.default.trashItem(at: image, resultingItemURL: nil)
+            return .installed(downloadTrashed: true)
+        } catch { return .installedKeepingDownload }
     }
 
     private func present(result: InstallResult, candidate: Candidate,

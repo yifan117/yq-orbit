@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Separate tap measurement, press ownership and frame sampling.
+// YQ Software Solutions, 2026-12-20. Roll back partial hotplug registrations and snapshot release ownership under the lock.
 
 import AppKit
 import ApplicationServices
@@ -80,18 +82,8 @@ final class MiddleClickService: ObservableObject {
     // judged when every finger lifts.
     private var tapFingers = 0
     private var radialMenuTapFingers = 0
-    /// The finger count the current candidate started with: the larger count
-    /// takes over when both taps are on and a fourth finger lands.
-    private var tapCandidateFingers = 0
     private var tapDragConflict = false
-    private var tapStartUptime: TimeInterval?
-    private var tapStartPosition: (x: Float, y: Float)?
-    private var tapStartSpread: Float?
-    private var tapMaxMovement: Float = 0
-    private var tapMaxSpreadChange: Float = 0
-    private var tapExceededCount = false
-    private var tapSawButton = false
-    private var tapPositionUnavailable = false
+    private var sequence = MiddleClickSupport.TapSequence()
 
     private init() {
         // Multitouch callbacks and the filter tap belong only to the login
@@ -114,11 +106,11 @@ final class MiddleClickService: ObservableObject {
                                                     defaults: defaults).contains(where: \.trackpadTap),
             middleClickTapFingers: tap)
         tapStateLock.withLock { middleClickOn = enabled }
-        stateLock.lock()
-        tapFingers = tap
-        radialMenuTapFingers = radialMenuTap
-        resetTapCandidateLocked()
-        stateLock.unlock()
+        stateLock.withLock {
+            tapFingers = tap
+            radialMenuTapFingers = radialMenuTap
+            resetTapCandidateLocked()
+        }
         refreshDragGestureConflict()
         if SessionActivitySupport.tapShouldRun(
             featureWanted: enabled || radialMenuTap > 0,
@@ -151,15 +143,16 @@ final class MiddleClickService: ObservableObject {
     /// conflict belong on the main thread, never in the path of a click. A
     /// stale answer refreshes behind the press and applies to the next one.
     private func dragGestureEnabled(now: TimeInterval) -> Bool {
-        dragLock.lock()
-        let cache = dragGestureCache
-        let needsRefresh = now - cache.readAt > 2 && !dragGestureRefreshScheduled
-        if needsRefresh { dragGestureRefreshScheduled = true }
-        dragLock.unlock()
-        if needsRefresh {
+        let snapshot = dragLock.withLock { () -> (enabled: Bool, refresh: Bool) in
+            let stale = now - dragGestureCache.readAt > 2
+            guard stale, !dragGestureRefreshScheduled else { return (dragGestureCache.enabled, false) }
+            dragGestureRefreshScheduled = true
+            return (dragGestureCache.enabled, true)
+        }
+        if snapshot.refresh {
             DispatchQueue.main.async { [weak self] in self?.refreshDragGestureConflict() }
         }
-        return cache.enabled
+        return snapshot.enabled
     }
 
     private static func systemThreeFingerDragEnabled() -> Bool {
@@ -189,16 +182,13 @@ final class MiddleClickService: ObservableObject {
             return
         }
 
+        let buttons: [CGEventType] = [.leftMouseDown, .leftMouseUp, .leftMouseDragged,
+                                      .rightMouseDown, .rightMouseUp, .rightMouseDragged]
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: CGEventMask(1 << CGEventType.leftMouseDown.rawValue)
-                | CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
-                | CGEventMask(1 << CGEventType.leftMouseDragged.rawValue)
-                | CGEventMask(1 << CGEventType.rightMouseDown.rawValue)
-                | CGEventMask(1 << CGEventType.rightMouseUp.rawValue)
-                | CGEventMask(1 << CGEventType.rightMouseDragged.rawValue),
+            eventsOfInterest: buttons.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) },
             callback: { _, type, event, userInfo in
                 guard let userInfo else { return Unmanaged.passUnretained(event) }
                 let service = Unmanaged<MiddleClickService>.fromOpaque(userInfo).takeUnretainedValue()
@@ -244,12 +234,12 @@ final class MiddleClickService: ObservableObject {
             lastTransformEnd = nil
             suppressedButtonSequence = false
         }
-        stateLock.lock()
-        fingerCount = 0
-        lastFrameUptime = 0
-        fingerCountSince = 0
-        resetTapCandidateLocked()
-        stateLock.unlock()
+        stateLock.withLock {
+            fingerCount = 0
+            lastFrameUptime = 0
+            fingerCountSince = 0
+            resetTapCandidateLocked()
+        }
         isRunning = false
         touchDeviceMissing = false
     }
@@ -307,6 +297,13 @@ final class MiddleClickService: ObservableObject {
         IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
         let context = Unmanaged.passUnretained(self).toOpaque()
         var iterators: [io_iterator_t] = []
+        var installed = false
+        defer {
+            if !installed {
+                for iterator in iterators { IOObjectRelease(iterator) }
+                IONotificationPortDestroy(port)
+            }
+        }
         for notification in [kIOFirstMatchNotification, kIOTerminatedNotification] {
             var iterator: io_iterator_t = 0
             let result = IOServiceAddMatchingNotification(
@@ -326,8 +323,6 @@ final class MiddleClickService: ObservableObject {
             )
             guard result == KERN_SUCCESS else {
                 if iterator != 0 { IOObjectRelease(iterator) }
-                for registered in iterators { IOObjectRelease(registered) }
-                IONotificationPortDestroy(port)
                 return
             }
             // Drain the existing devices or the notification never arms.
@@ -338,6 +333,7 @@ final class MiddleClickService: ObservableObject {
         }
         hotplugPort = port
         hotplugIterators = iterators
+        installed = true
     }
 
     private func removeObservers() {
@@ -359,97 +355,27 @@ final class MiddleClickService: ObservableObject {
     fileprivate func contactFrame(fingerCount count: Int,
                                   touches: UnsafeMutableRawPointer?) {
         let now = ProcessInfo.processInfo.systemUptime
-        var firedFingers: Int?
-        stateLock.lock()
-        if count != fingerCount { fingerCountSince = now }
-        fingerCount = count
-        lastFrameUptime = now
-        if tapFingers > 0 || radialMenuTapFingers > 0 {
-            // Touch geometry is read only while a tap option is on: with them
-            // off (the default) the per-frame cost stays what it always was.
-            let geometry = Multitouch.touchGeometry(touches: touches, count: count)
-            firedFingers = trackTapLocked(count: count, geometry: geometry, now: now)
+        let opensMenu = stateLock.withLock { () -> Bool? in
+            if count != fingerCount { fingerCountSince = now }
+            fingerCount = count
+            lastFrameUptime = now
+            guard tapFingers > 0 || radialMenuTapFingers > 0 else { return nil }
+            return sequence.update(
+                count: count, geometry: Multitouch.touchGeometry(touches: touches, count: count),
+                now: now, middle: tapFingers, radial: radialMenuTapFingers, systemDrag: tapDragConflict,
+                keyboardIdle: CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+            ).map { $0 == radialMenuTapFingers }
         }
-        let radialMenuFingers = radialMenuTapFingers
-        stateLock.unlock()
-        if let firedFingers {
-            if firedFingers == radialMenuFingers {
-                DispatchQueue.main.async { RadialMenuService.shared.toggleFromTrackpad() }
-            } else {
-                postMiddleTap()
-            }
+        guard let opensMenu else { return }
+        if opensMenu {
+            DispatchQueue.main.async { RadialMenuService.shared.toggleFromTrackpad() }
+        } else {
+            postMiddleTap()
         }
-    }
-
-    /// The tap candidate's life, under `stateLock`: born when the chosen
-    /// finger count lands, cancelled by extra fingers, movement (a swipe), a
-    /// physical click or unreadable positions, judged when the pad empties.
-    /// Returns the finger count of a finished touch that should fire.
-    private func trackTapLocked(count: Int,
-                                geometry: (center: (x: Float, y: Float), spread: Float)?,
-                                now: TimeInterval) -> Int? {
-        if count == 0 {
-            defer { resetTapCandidateLocked() }
-            guard let startedAt = tapStartUptime else { return nil }
-            let secondsSinceLastKeyDown = CGEventSource.secondsSinceLastEventType(
-                .combinedSessionState,
-                eventType: .keyDown
-            )
-            let fires = MiddleClickSupport.tapShouldFire(duration: now - startedAt,
-                                                         maxMovement: tapMaxMovement,
-                                                         maxSpreadChange: tapMaxSpreadChange,
-                                                         exceededFingerCount: tapExceededCount,
-                                                         buttonPressedDuring: tapSawButton,
-                                                         positionUnavailable: tapPositionUnavailable,
-                                                         systemDragGestureEnabled: tapDragConflict,
-                                                         tapFingers: tapCandidateFingers,
-                                                         secondsSinceLastKeyDown: secondsSinceLastKeyDown)
-            return fires ? tapCandidateFingers : nil
-        }
-        if count > max(tapFingers, radialMenuTapFingers) {
-            tapExceededCount = true
-            return nil
-        }
-        if count == tapFingers || count == radialMenuTapFingers {
-            if tapStartUptime == nil || count > tapCandidateFingers {
-                guard !tapExceededCount else { return nil }
-                tapCandidateFingers = count
-                tapStartUptime = now
-                tapStartPosition = geometry?.center
-                tapStartSpread = geometry?.spread
-                tapMaxMovement = 0
-                tapMaxSpreadChange = 0
-                tapSawButton = false
-                tapPositionUnavailable = geometry == nil
-            } else if count < tapCandidateFingers {
-                // A finger lifting from a larger tap leaves the candidate alone.
-            } else if let start = tapStartPosition, let geometry {
-                tapMaxMovement = max(tapMaxMovement,
-                                     max(abs(geometry.center.x - start.x),
-                                         abs(geometry.center.y - start.y)))
-                if let startSpread = tapStartSpread {
-                    tapMaxSpreadChange = max(tapMaxSpreadChange,
-                                             abs(geometry.spread - startSpread))
-                }
-            } else if geometry == nil {
-                tapPositionUnavailable = true
-            }
-        }
-        // Counts between 1 and tapFingers - 1 are fingers landing or lifting
-        // mid-touch; the candidate stays as it is until the pad empties.
-        return nil
     }
 
     private func resetTapCandidateLocked() {
-        tapCandidateFingers = 0
-        tapStartUptime = nil
-        tapStartPosition = nil
-        tapStartSpread = nil
-        tapMaxMovement = 0
-        tapMaxSpreadChange = 0
-        tapExceededCount = false
-        tapSawButton = false
-        tapPositionUnavailable = false
+        sequence = .init()
     }
 
     /// A judged tap becomes a full middle click at the current pointer. Runs
@@ -463,16 +389,13 @@ final class MiddleClickService: ObservableObject {
             // Nothing is synthesized over an app on the exception list.
             guard !MouseAppExceptions.shared.excludesPointerTarget(.middleClick, at: position) else { return }
             let source = CGEventSource(stateID: .hidSystemState)
-            guard let down = CGEvent(mouseEventSource: source,
-                                     mouseType: .otherMouseDown,
-                                     mouseCursorPosition: position,
-                                     mouseButton: .center),
-                  let up = CGEvent(mouseEventSource: source,
-                                   mouseType: .otherMouseUp,
-                                   mouseCursorPosition: position,
-                                   mouseButton: .center) else { return }
-            down.setIntegerValueField(.mouseEventClickState, value: 1)
-            up.setIntegerValueField(.mouseEventClickState, value: 1)
+            func click(_ type: CGEventType) -> CGEvent? {
+                let event = CGEvent(mouseEventSource: source, mouseType: type,
+                                    mouseCursorPosition: position, mouseButton: .center)
+                event?.setIntegerValueField(.mouseEventClickState, value: 1)
+                return event
+            }
+            guard let down = click(.otherMouseDown), let up = click(.otherMouseUp) else { return }
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
             self.tapStateLock.withLock {
@@ -518,47 +441,21 @@ final class MiddleClickService: ObservableObject {
         let now = ProcessInfo.processInfo.systemUptime
         switch type {
         case .leftMouseDown, .rightMouseDown:
-            stateLock.lock()
-            if tapStartUptime != nil { tapSawButton = true }
-            stateLock.unlock()
-            tapStateLock.lock()
-            guard middleClickOn else {
-                tapStateLock.unlock()
-                return Unmanaged.passUnretained(event)
+            stateLock.withLock { sequence.buttonDown() }
+            switch pressDisposition(at: now) {
+            case .native: return Unmanaged.passUnretained(event)
+            case .duplicate: return nil
+            case .lostRelease: releaseHeldMiddleButton()
+            case .inspect: break
             }
-            if suppressedButtonSequence {
-                tapStateLock.unlock()
-                return nil
-            }
-            var releaseLostHold = false
-            if middleButtonHeld {
-                // A lost release must not swallow the user's clicks forever.
-                if now - middleButtonHeldSince > 10 {
-                    releaseLostHold = true
-                } else {
-                    // Duplicate synthesized press while the middle button is
-                    // already being relayed: drop its whole sequence without
-                    // ending the real held click.
-                    suppressedButtonSequence = true
-                    tapStateLock.unlock()
-                    return nil
-                }
-            }
-            tapStateLock.unlock()
-            // The release posts an event and waits for it, so it happens with
-            // no lock held. It also ends a transform, which the bounce guard
-            // below reads back afterwards, exactly as it did inline.
-            if releaseLostHold { releaseHeldMiddleButton() }
             // An app on the exception list keeps the plain native click, so a
             // three-finger click means to it what it always meant (issue #358).
             if MouseAppExceptions.shared.excludesPointerTarget(.middleClick, at: event.location) {
                 return Unmanaged.passUnretained(event)
             }
-            stateLock.lock()
-            let count = fingerCount
-            let age = now - lastFrameUptime
-            let settledFor = now - fingerCountSince
-            stateLock.unlock()
+            let (count, age, settledFor) = stateLock.withLock {
+                (fingerCount, now - lastFrameUptime, now - fingerCountSince)
+            }
             let sinceLastTransformEnd = tapStateLock.withLock { lastTransformEnd }
             let action = MiddleClickSupport.actionForClick(
                 fingerCount: count,
@@ -591,39 +488,51 @@ final class MiddleClickService: ObservableObject {
             }
             return suppressed ? nil : Unmanaged.passUnretained(event)
         case .leftMouseUp, .rightMouseUp:
-            tapStateLock.lock()
-            if suppressedButtonSequence {
-                suppressedButtonSequence = false
-                tapStateLock.unlock()
-                return nil
+            let release = tapStateLock.withLock { () -> CGEventType? in
+                if suppressedButtonSequence {
+                    suppressedButtonSequence = false
+                    return nil
+                }
+                guard middleButtonHeld else { return type }
+                middleButtonHeld = false
+                middleButtonTargetPID = nil
+                lastTransformEnd = now
+                return .otherMouseUp
             }
-            guard middleButtonHeld else {
-                tapStateLock.unlock()
-                return Unmanaged.passUnretained(event)
-            }
-            middleButtonHeld = false
-            middleButtonTargetPID = nil
-            lastTransformEnd = now
-            tapStateLock.unlock()
-            return Unmanaged.passUnretained(asMiddle(event, type: .otherMouseUp))
+            guard let release else { return nil }
+            return Unmanaged.passUnretained(release == type ? event : asMiddle(event, type: release))
         default:
             return Unmanaged.passUnretained(event)
+        }
+    }
+
+    private enum PressDisposition { case native, duplicate, lostRelease, inspect }
+
+    // Recovery posts an event and waits for delivery. Decide under the lock,
+    // then release it before calling into the window server.
+    private func pressDisposition(at now: TimeInterval) -> PressDisposition {
+        tapStateLock.withLock {
+            guard middleClickOn else { return .native }
+            guard !suppressedButtonSequence else { return .duplicate }
+            guard middleButtonHeld else { return .inspect }
+            if now - middleButtonHeldSince > 10 { return .lostRelease }
+            suppressedButtonSequence = true
+            return .duplicate
         }
     }
 
     /// A transformed down must always get its matching middle-button up, even
     /// when the native release was lost or the event tap is being torn down.
     private func releaseHeldMiddleButton() {
-        tapStateLock.lock()
-        suppressedButtonSequence = false
-        guard middleButtonHeld else {
-            tapStateLock.unlock()
-            return
+        let release = tapStateLock.withLock { () -> (held: Bool, pid: pid_t?) in
+            suppressedButtonSequence = false
+            guard middleButtonHeld else { return (false, nil) }
+            defer { middleButtonTargetPID = nil }
+            middleButtonHeld = false
+            return (true, middleButtonTargetPID)
         }
-        middleButtonHeld = false
-        let targetPID = middleButtonTargetPID
-        middleButtonTargetPID = nil
-        tapStateLock.unlock()
+        guard release.held else { return }
+        let targetPID = release.pid
         let position = CGEvent(source: nil)?.location ?? .zero
         let event = CGEvent(mouseEventSource: CGEventSource(stateID: .hidSystemState),
                             mouseType: .otherMouseUp,
@@ -725,30 +634,24 @@ private enum Multitouch {
     static func touchGeometry(touches: UnsafeMutableRawPointer?,
                               count: Int) -> (center: (x: Float, y: Float), spread: Float)? {
         guard let touches, count > 0 else { return nil }
-        var sumX: Float = 0
-        var sumY: Float = 0
-        for index in 0..<count {
-            let base = touches.advanced(by: index * touchStride)
-            let x = base.loadUnaligned(fromByteOffset: touchPositionXOffset, as: Float.self)
-            let y = base.loadUnaligned(fromByteOffset: touchPositionYOffset, as: Float.self)
-            guard x.isFinite, y.isFinite,
-                  x >= -0.2, x <= 1.2, y >= -0.2, y <= 1.2 else { return nil }
-            sumX += x
-            sumY += y
+        func position(_ index: Int) -> SIMD2<Float> {
+            let record = touches.advanced(by: index * touchStride)
+            return SIMD2(record.loadUnaligned(fromByteOffset: touchPositionXOffset, as: Float.self),
+                         record.loadUnaligned(fromByteOffset: touchPositionYOffset, as: Float.self))
         }
-        let centerX = sumX / Float(count)
-        let centerY = sumY / Float(count)
-        var spread: Float = 0
+        let range: ClosedRange<Float> = -0.2...1.2
+        var total = SIMD2<Float>.zero
         for index in 0..<count {
-            let base = touches.advanced(by: index * touchStride)
-            let x = base.loadUnaligned(fromByteOffset: touchPositionXOffset, as: Float.self)
-            let y = base.loadUnaligned(fromByteOffset: touchPositionYOffset, as: Float.self)
-            let dx = x - centerX
-            let dy = y - centerY
-            spread += (dx * dx + dy * dy).squareRoot()
+            let point = position(index)
+            guard range.contains(point.x), range.contains(point.y) else { return nil }
+            total += point
         }
-        spread /= Float(count)
-        return ((centerX, centerY), spread)
+        let center = total / Float(count)
+        let distances = (0..<count).reduce(Float.zero) { sum, index in
+            let offset = position(index) - center
+            return sum + (offset * offset).sum().squareRoot()
+        }
+        return ((center.x, center.y), distances / Float(count))
     }
 
     private static func symbol<T>(_ name: String) -> T? {

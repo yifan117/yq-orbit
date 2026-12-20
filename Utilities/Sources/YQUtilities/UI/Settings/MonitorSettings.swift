@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import SwiftUI
@@ -525,12 +526,14 @@ private struct MenuBarUsageBarSettings: View {
     }
 
     private func sanitize() {
-        normalColor = MenuBarUsageBarSupport.sanitizedColorHex(normalColor,
-                                                               fallback: MenuBarUsageBarSupport.defaultNormalColor)
-        elevatedColor = MenuBarUsageBarSupport.sanitizedColorHex(elevatedColor,
-                                                                 fallback: MenuBarUsageBarSupport.defaultElevatedColor)
-        criticalColor = MenuBarUsageBarSupport.sanitizedColorHex(criticalColor,
-                                                                 fallback: MenuBarUsageBarSupport.defaultCriticalColor)
+        let palette = [
+            ($normalColor, MenuBarUsageBarSupport.defaultNormalColor),
+            ($elevatedColor, MenuBarUsageBarSupport.defaultElevatedColor),
+            ($criticalColor, MenuBarUsageBarSupport.defaultCriticalColor)
+        ]
+        for (value, fallback) in palette {
+            value.wrappedValue = MenuBarUsageBarSupport.sanitizedColorHex(value.wrappedValue, fallback: fallback)
+        }
         let thresholds = MenuBarUsageBarSupport.thresholds(medium: mediumThreshold,
                                                            high: highThreshold)
         mediumThreshold = thresholds.medium

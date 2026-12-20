@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import Carbon.HIToolbox
 import Foundation
@@ -27,12 +28,18 @@ enum InputSourceSelection {
     /// alone has no Latin layout to borrow). First enabled wins, because that
     /// is the order the Input menu shows.
     static func asciiLayoutID(currentID: String?, snapshots: [Snapshot]) -> String? {
-        if let currentID,
-           let current = snapshots.first(where: { $0.id == currentID }),
-           current.isASCIICapable, current.isLayout {
-            return nil
+        var candidate: String?
+        var needsCurrent = currentID != nil
+        for source in snapshots {
+            let eligible = source.isLayout && source.isASCIICapable
+            if needsCurrent && source.id == currentID {
+                if eligible { return nil }
+                needsCurrent = false
+            }
+            if candidate == nil && eligible { candidate = source.id }
+            if !needsCurrent && candidate != nil { break }
         }
-        return snapshots.first { $0.isASCIICapable && $0.isLayout }?.id
+        return candidate
     }
 
     /// The short code the island's layout notice shows: the source's first
@@ -105,21 +112,24 @@ enum InputSourceSelection {
 
     /// The languages a source types, in the order TIS keeps them.
     static func languages(of source: TISInputSource) -> [String] {
-        guard let pointer = TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages),
-              let list = Unmanaged<CFArray>.fromOpaque(pointer).takeUnretainedValue() as? [String]
-        else { return [] }
-        return list
+        let array: CFArray? = property(kTISPropertyInputSourceLanguages, of: source)
+        return (array as? [String]) ?? []
     }
 
-    static func inputSourceString(_ source: TISInputSource,
-                                  property: CFString) -> String? {
-        guard let pointer = TISGetInputSourceProperty(source, property) else { return nil }
-        return Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String
+    // Values are borrowed from the source. Keep the Unmanaged boundary here
+    // so all three property types follow the same ownership convention.
+    private static func property<Value: AnyObject>(_ key: CFString, of source: TISInputSource) -> Value? {
+        guard let address = TISGetInputSourceProperty(source, key) else { return nil }
+        return Unmanaged<Value>.fromOpaque(address).takeUnretainedValue()
     }
 
-    static func inputSourceBool(_ source: TISInputSource,
-                                property: CFString) -> Bool {
-        guard let pointer = TISGetInputSourceProperty(source, property) else { return false }
-        return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(pointer).takeUnretainedValue())
+    static func inputSourceString(_ source: TISInputSource, property key: CFString) -> String? {
+        let string: CFString? = property(key, of: source)
+        return string as String?
+    }
+
+    static func inputSourceBool(_ source: TISInputSource, property key: CFString) -> Bool {
+        let flag: CFBoolean? = property(key, of: source)
+        return flag.map { CFBooleanGetValue($0) } ?? false
     }
 }

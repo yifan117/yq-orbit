@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// Modified by YQ Software Solutions on 2026-12-20. Supply deterministic mixer boundaries.
+
+typealias MixerApp = MixerUniversalRoutingContract.MixerApp
+typealias Address = UnsafePointer<AudioObjectPropertyAddress>
+enum HAL {
+    static var readonly = false
+    static var writes: [Float] = []
+    static var channels: [UInt32] = []
+    static var events: [String] = []
+    static var removal: OSStatus = noErr
+    static func AudioObjectHasProperty(_ device: UInt32, _ address: Address) -> Bool {
+        precondition(device == 7 && address.pointee.mScope == kAudioObjectPropertyScopeOutput)
+        return true
+    }
+    static func AudioObjectIsPropertySettable(_ device: UInt32, _ address: Address,
+                                              _ flag: inout DarwinBoolean) -> OSStatus {
+        flag = DarwinBoolean(!readonly || address.pointee.mSelector == kAudioDevicePropertyVolumeScalar)
+        return noErr
+    }
+    static func AudioObjectSetPropertyData(_ device: UInt32, _ address: Address, _ count: UInt32,
+                                           _ qualifier: UnsafeRawPointer?, _ size: UInt32,
+                                           _ value: UnsafeRawPointer) -> OSStatus {
+        precondition(size == 4 && count == 0 && qualifier == nil)
+        let control = address.pointee
+        if control.mSelector == kAudioDevicePropertyMute {
+            precondition(value.load(as: UInt32.self) == 1)
+            channels.append(control.mElement)
+            return control.mElement == 1 ? noErr : -1
+        }
+        precondition(control.mElement == kAudioObjectPropertyElementMain)
+        writes.append(value.load(as: Float.self))
+        return control.mSelector == kAudioDevicePropertyVolumeScalar ? noErr : -1
+    }
+    static func AudioDeviceStop(_ id: UInt32, _ proc: Int) { events.append("stop") }
+    static func AudioObjectRemovePropertyListener(_ id: UInt32, _ address: Address,
+                                                   _ listener: Int, _ client: UnsafeMutableRawPointer) -> OSStatus {
+        events.append("detach")
+        return removal
+    }
+    static func AudioDeviceDestroyIOProcID(_ id: UInt32, _ proc: Int) { events.append("proc") }
+    static func AudioHardwareDestroyAggregateDevice(_ id: UInt32) { events.append("aggregate") }
+    static func AudioHardwareDestroyProcessTap(_ id: UInt32) { events.append("tap") }
+}
+
+final class Queue {
+    var jobs: [() -> Void] = []
+    func asyncAfter(deadline: DispatchTime, execute job: @escaping () -> Void) { jobs.append(job) }
+    func addOperation(_ job: @escaping () -> Void) { jobs.append(job) }
+    func drain() { while !jobs.isEmpty { jobs.removeFirst()() } }
+}
+
+final class AppVolumeMixer {
+    enum DefaultsKey { case appVolumes, appOutputDevices }
+    final class UserDefaults {
+        static let standard = UserDefaults()
+        var volumes = ["other": 0.4]
+        var routes = ["other": "usb"]
+        func set(_ values: [String: Double], forKey key: DefaultsKey) {
+            precondition(key == .appVolumes)
+            volumes = values
+        }
+        func set(_ values: [String: String], forKey key: DefaultsKey) {
+            precondition(key == .appOutputDevices)
+            routes = values
+        }
+    }
+    var sessionVolumes: [String: Double] = [:]
+    var sessionRoutes: [String: String] = [:]
+    func savedVolumes() -> [String: Double] { UserDefaults.standard.volumes }
+    func savedOutputDeviceUIDs() -> [String: String] { UserDefaults.standard.routes }
+    func isUnity(_ level: Double) -> Bool { MixerRoutingSupport.isUnity(level) }
+
+    let halQueue = Queue()
+    var outputControlDeviceID: UInt32? = 7
+    var outputControlListenerAddresses: [AudioObjectPropertyAddress] = []
+    var outputControlRefreshGeneration = 0
+    var nativeKeyReadGeneration: Int?
+    var volumeStepsNeedNativeKeys = true
+    func scheduleOutputControlRefresh(for device: UInt32, unobservedKey: Bool) {
+        precondition(device == 7 && unobservedKey)
+        nativeKeyReadGeneration = outputControlRefreshGeneration
+    }
+    static var device: UInt32 = 7
+    static var reads = 0
+    static var mute = false
+    static func defaultOutputDeviceID() -> UInt32? { device }
+    static func outputVolume(for device: UInt32) -> Float? { reads += 1; return 0 }
+    static func outputMuted(for device: UInt32) -> Bool? { mute }
+    private func isCurrentOutputAdjustment(_ adjustment: OutputAdjustment) -> Bool { true }
+    private func finishOutputAdjustment(_ adjustment: OutputAdjustment, result: OutputKeyResult) {
+        adjustment.completion(result)
+    }
+
+    static var streams: [UInt32] = [8]
+    static var routes: [UInt32: [UInt32]] = [1: [7], 2: [9]]
+    static var queries: [UInt32] = []
+    static func deviceID(forUID uid: String) -> UInt32? { uid == "desk" ? 7 : nil }
+    static func outputStreams(_ device: UInt32) -> [UInt32] { streams }
+    static func read(_ stream: UInt32, _ selector: UInt32, _ channel: inout UInt32) -> Bool {
+        channel = 1
+        return selector == kAudioStreamPropertyStartingChannel
+    }
+    static func read(_ stream: UInt32, _ selector: UInt32, _ format: inout AudioStreamBasicDescription) -> Bool {
+        format = .init(mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
+                       mFormatFlags: kAudioFormatFlagsNativeFloatPacked, mBytesPerPacket: 16,
+                       mFramesPerPacket: 1, mBytesPerFrame: 16, mChannelsPerFrame: 4, mBitsPerChannel: 32, mReserved: 0)
+        return selector == kAudioStreamPropertyVirtualFormat
+    }
+    static func objectList(_ process: UInt32, _ selector: UInt32, scope: UInt32) -> [UInt32] {
+        precondition(selector == kAudioProcessPropertyDevices && scope == kAudioObjectPropertyScopeOutput)
+        queries.append(process)
+        return routes[process] ?? []
+    }
+    // MIXER
+
+    func check(_ suite: TestSuite) {
+        let row = MixerUniversalRoutingContract.row("row", objects: [1, 2], persistenceID: "stable")
+        let temporary = MixerUniversalRoutingContract.row("pid", persistenceID: nil)
+        for app in [row, temporary] {
+            persistVolume(0.3, for: app)
+            persistOutputDeviceUID("dock", for: app)
+        }
+        suite.expect(savedVolumes()["stable"] == 0.3 && savedOutputDeviceUIDs()["stable"] == "dock"
+                     && sessionVolumes == ["pid": 0.3] && sessionRoutes == ["pid": "dock"], "distinct preference keys")
+        for app in [row, temporary] {
+            persistVolume(1.001, for: app)
+            persistOutputDeviceUID(nil, for: app)
+        }
+        suite.expect(sessionVolumes.isEmpty && sessionRoutes.isEmpty && savedVolumes() == ["other": 0.4]
+                     && savedOutputDeviceUIDs() == ["other": "usb"], "resets preserve unrelated preferences")
+
+        let pinned = MixerUniversalRoutingContract.row("pin", selectedUID: "usb")
+        let rows = Self.applyingUniversalOutputRoute(to: [pinned, row], requestedUID: "desk", defaultUID: "desk",
+                                                    defaultDevices: [7], previouslyRoutedObjects: [:])
+        suite.expect(rows.first == pinned && rows.last?.universalOutputRouteUID == "desk" && Self.queries == [1, 2],
+                     "one process off the default requires routing the whole app, pinned rows skip discovery")
+        suite.expect(Self.deviceStreamSource(objects: [1, 2], outputDeviceUID: "desk") == nil, "split routes use mixdown")
+        suite.expect(Self.deviceStreamSource(objects: [1, 3], outputDeviceUID: "desk")?.stream == 8,
+                     "a silent helper still permits wide capture")
+        Self.streams.append(10)
+        Self.queries = []
+        suite.expect(Self.deviceStreamSource(objects: [1], outputDeviceUID: "desk") == nil && Self.queries.isEmpty,
+                     "multiple streams reject direct capture before process reads")
+
+        suite.expect(!Self.setOutputVolume(-1, for: 7, permitsFallback: false) && HAL.writes == [0],
+                     "reject the first failed write when fallback is disabled")
+        suite.expect(Self.setOutputVolume(2, for: 7) && HAL.writes == [0, 1, 1], "clamp both write attempts")
+        HAL.readonly = true
+        suite.expect(Self.setOutputVolume(0.5, for: 7, permitsFallback: false) && HAL.writes == [0, 1, 1, 0.5],
+                     "skip a read-only virtual control without spending the write")
+        HAL.readonly = false
+        suite.expect(Self.setOutputMuted(true, for: 7) && HAL.channels == [0, 1, 2],
+                     "partial mute success still attempts the final channel")
+
+        outputControlListenerAddresses = [.init(mSelector: kAudioDevicePropertyVolumeScalar,
+                                                mScope: kAudioObjectPropertyScopeOutput, mElement: 0)]
+        refreshNativeKeyLevelIfUnobserved(.volumeUp)
+        suite.expect(nativeKeyReadGeneration == 0, "scalar observations cannot acknowledge a native virtual step")
+        volumeStepsNeedNativeKeys = false
+        refreshNativeKeyLevelIfUnobserved(.volumeDown)
+        suite.expect(nativeKeyReadGeneration == nil && outputControlRefreshGeneration == 1,
+                     "ordinary scalar observations cancel the outstanding native read")
+
+        var results: [OutputKeyResult] = []
+        let adjustment = OutputAdjustment(device: 7, lifetime: UUID(), keyGeneration: 0, volume: 0, muted: true,
+                                          completion: { results.append($0) })
+        confirmDirectOutputAdjustment(adjustment)
+        halQueue.drain()
+        suite.expect(Self.reads == 4 && results == [.unconfirmed], "even a silent slider waits for both controls")
+        confirmDirectOutputAdjustment(adjustment)
+        Self.device = 8
+        halQueue.drain()
+        suite.expect(Self.reads == 5 && results.last == .superseded, "never poll the new device for an old adjustment")
+        Self.device = 7
+        Self.mute = true
+        confirmDirectOutputAdjustment(adjustment, remainingReads: 0)
+        suite.expect(results.last == .applied, "the final read still counts")
+    }
+}
+
+enum AppFeature { case mixer, audioPriority, soundOutputSwitcher }
+enum AirPlayRouteManager { static let airPlaySentinelUID = "airplay" }
+enum TapGainEngine {
+    static let teardownQueue = Queue()
+    static func nominalSampleRateAddress() -> AudioObjectPropertyAddress { .init() }
+}
+final class AudioRingBuffer { deinit { HAL.events.append("release") } }
+final class AirPlayGainEngine {
+    typealias AudioDeviceIOProcID = Int
+    static let sampleRateListener = 42
+    var registration: AirPlayGainEngine? = nil
+    var levelWatch: AirPlayGainEngine? = nil
+    var aggregateID: UInt32 = 7
+    var tapID: UInt32 = 8
+    var ioProc: Int? = 9
+    var rateListenerClient: UnsafeMutableRawPointer? = Unmanaged.passRetained(AudioRingBuffer()).toOpaque()
+    func end() { HAL.events.append("end") }
+    // AIRPLAY
+
+    static func check(_ suite: TestSuite) {
+        for status: OSStatus in [noErr, -1] {
+            HAL.events = []
+            HAL.removal = status
+            let engine = AirPlayGainEngine()
+            let client = engine.rateListenerClient!
+            engine.registration = engine
+            engine.stop()
+            engine.stop()
+            suite.expect(HAL.events == ["end", "stop"], "registration and device stop exactly once before teardown")
+            TapGainEngine.teardownQueue.drain()
+            let release = status == noErr ? ["release"] : []
+            suite.expect(HAL.events == ["end", "stop", "detach"] + release + ["proc", "aggregate", "tap"],
+                         "refused listener removal retains the ring but still destroys the devices in order")
+            if status != noErr && !HAL.events.contains("release") {
+                Unmanaged<AudioRingBuffer>.fromOpaque(client).release()
+            }
+        }
+    }
+}
+
+let suite = TestSuite()
+OrbitLevelsRegressionTests.run(suite)
+MixerLevelCompensationContract.run(suite)
+MixerHeadphonesDisconnectContract.run(suite)
+let mixer = AppVolumeMixer()
+mixer.check(suite)
+AirPlayGainEngine.check(suite)
+suite.finish()

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Validate Finder requests and partition built-in and custom menu entries.
 
 import Foundation
 import CoreFoundation
@@ -102,29 +103,24 @@ struct FinderNewFileItem: Codable, Identifiable, Equatable {
     static let maximumTemplateBytes = 64 * 1024 * 1024
 
     var normalized: Self? {
-        var item = self
-        item.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        item.filename = filename.trimmingCharacters(in: .whitespacesAndNewlines)
-        item.suffix = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
-        if item.suffix.hasPrefix(".") { item.suffix.removeFirst() }
-        if let kind = item.builtIn { item.id = kind.itemID }
-        guard (!item.title.isEmpty || item.builtIn != nil), item.title.utf8.count <= 120,
-              !item.title.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-              Self.validComponent(item.filename),
-              item.suffix.isEmpty || Self.validComponent(item.suffix),
-              !item.suffix.hasPrefix("."), !item.suffix.hasSuffix("."),
-              !item.filename.hasSuffix("."),
-              item.outputName.utf8.count <= 220 else { return nil }
-        if let template = item.template {
-            guard !template.name.isEmpty, template.name.utf8.count <= 1024 else { return nil }
-        }
-        return item
-    }
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        let label = title.trimmingCharacters(in: whitespace)
+        guard builtIn != nil || !label.isEmpty, label.utf8.count <= 120,
+              !label.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        if let template, !(1...1024).contains(template.name.utf8.count) { return nil }
 
-    private static func validComponent(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".."
-            && !name.contains("/") && !name.contains(":")
-            && !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        let base = filename.trimmingCharacters(in: whitespace)
+        let trimmed = suffix.trimmingCharacters(in: whitespace)
+        let ext = trimmed.hasPrefix(".") ? String(trimmed.dropFirst()) : trimmed
+        guard !base.isEmpty, !ext.hasPrefix(".") else { return nil }
+        for component in [base, ext] {
+            guard !component.hasSuffix("."), !component.contains("/"), !component.contains(":"),
+                  !component.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        }
+        let result = Self(id: builtIn?.itemID ?? id, title: label, filename: base, suffix: ext,
+                          template: template, builtIn: builtIn, enabled: enabled,
+                          useBuiltInContent: useBuiltInContent)
+        return result.outputName.utf8.count <= 220 ? result : nil
     }
 
     var outputName: String { filename + (suffix.isEmpty ? "" : "." + suffix) }
@@ -151,24 +147,16 @@ struct FinderNewFileItem: Codable, Identifiable, Equatable {
     /// custom-list preferences are read only for migration.
     static func items(_ raw: String, legacySelection: String? = nil,
                       legacyCustom: String = "[]") -> [Self] {
-        let defaults = defaults(legacySelection)
-        let stored = decoded(raw) ?? (defaults + (decoded(legacyCustom) ?? []).filter(\.canDelete))
-        let reserved = Set(FinderNewFileKind.allCases.map(\.itemID))
-        var seen = Set<UUID>()
-        var customCount = 0
-        var result: [Self] = []
-        for item in stored {
-            if item.canDelete {
-                guard !reserved.contains(item.id), customCount < maximum else { continue }
-            }
-            guard seen.insert(item.id).inserted else { continue }
-            if item.canDelete { customCount += 1 }
-            result.append(item)
+        let stock = defaults(legacySelection)
+        let reserved = Set(stock.map(\.id))
+        var missing = reserved
+        var custom = Set<UUID>()
+        let candidates = decoded(raw) ?? (stock + (decoded(legacyCustom) ?? []).filter(\.canDelete))
+        let accepted = candidates.filter { item in
+            if item.builtIn != nil { return missing.remove(item.id) != nil }
+            return custom.count < maximum && !reserved.contains(item.id) && custom.insert(item.id).inserted
         }
-        // Built-in entries cannot be deleted, including by a malformed or
-        // incomplete settings backup. Restore any missing default entries.
-        result += defaults.filter { !seen.contains($0.id) }
-        return result
+        return accepted + stock.filter { missing.contains($0.id) }
     }
 
     /// Match the panel editor's directional move: dropping onto a row
@@ -244,18 +232,23 @@ struct FinderNewFileRequest: Codable, Equatable {
     static let maximumPayloadBytes = 16_384
 
     static func isLocalDirectoryURL(_ url: URL) -> Bool {
-        url.isFileURL && [nil, "", "localhost"].contains(url.host)
-            && url.path.hasPrefix("/") && !url.path.contains("\0")
-            && url.path.utf8.count <= 8_192
-            && url.query == nil && url.fragment == nil
-            && url.user == nil && url.password == nil && url.port == nil
+        guard url.isFileURL, url.query == nil, url.fragment == nil, url.user == nil,
+              url.password == nil, url.port == nil else { return false }
+        switch url.host {
+        case nil, "", "localhost":
+            let path = url.path
+            return path.hasPrefix("/") && path.utf8.count <= 8_192 && !path.contains("\0")
+        default: return false
+        }
     }
 
     func isValid(now: Date = Date()) -> Bool {
-        let age = now.timeIntervalSince(createdAt)
-        guard (kind != nil) != (customID != nil), age >= -2, age <= Self.maximumAge else { return false }
-        if let directory { return chooseDirectory == nil && Self.isLocalDirectoryURL(directory) }
-        return chooseDirectory == true && customID != nil
+        guard (-2...Self.maximumAge).contains(now.timeIntervalSince(createdAt)) else { return false }
+        switch (kind, customID, directory, chooseDirectory) {
+        case (.some, nil, let url?, nil), (nil, .some, let url?, nil): return Self.isLocalDirectoryURL(url)
+        case (nil, .some, nil, true): return true
+        default: return false
+        }
     }
 
     static var scheme: String {
@@ -282,12 +275,15 @@ struct FinderNewFileRequest: Codable, Equatable {
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               parts.scheme == scheme, parts.host == "create", parts.path.isEmpty,
               parts.fragment == nil, parts.user == nil, parts.password == nil, parts.port == nil,
-              let query = parts.queryItems, query.count == 1, query[0].name == "request",
-              let value = query[0].value, let data = Data(base64Encoded: value),
-              data.count <= maximumPayloadBytes,
-              let request = try? JSONDecoder().decode(Self.self, from: data),
-              request.isValid(now: now) else { return nil }
-        return request
+              let fields = parts.queryItems, fields.count == 1, let field = fields.first,
+              field.name == "request", let encoded = field.value else { return nil }
+        return decodePayload(encoded, now: now)
+    }
+
+    private static func decodePayload(_ encoded: String, now: Date) -> Self? {
+        guard let bytes = Data(base64Encoded: encoded), bytes.count <= maximumPayloadBytes,
+              let value = try? JSONDecoder().decode(Self.self, from: bytes) else { return nil }
+        return value.isValid(now: now) ? value : nil
     }
 
 }
@@ -298,29 +294,28 @@ struct FinderNewFileRequest: Codable, Equatable {
 enum FinderNewFileExtensionElection {
     static func ensureIgnored(identifier: String,
                               run: ([String]) -> (status: Int32, output: String)) -> Bool {
-        let query = ["-m", "-Av", "-i", identifier]
-        let initial = run(query)
-        guard initial.status == 0 else { return false }
-        if isIgnored(initial.output, identifier: identifier) { return true }
-        guard run(["-e", "ignore", "-i", identifier]).status == 0 else { return false }
-        let verified = run(query)
-        return verified.status == 0 && isIgnored(verified.output, identifier: identifier)
+        for attempt in 0...1 {
+            let state = run(["-m", "-Av", "-i", identifier])
+            guard state.status == 0 else { return false }
+            if isIgnored(state.output, identifier: identifier) { return true }
+            if attempt == 0, run(["-e", "ignore", "-i", identifier]).status != 0 { return false }
+        }
+        return false
     }
 
     static func isIgnored(_ output: String, identifier: String) -> Bool {
-        let lines = output.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-        let matches = lines.filter { line in
-            line.dropFirst().trimmingCharacters(in: .whitespaces).hasPrefix(identifier + "(")
-                || line.hasPrefix(identifier + "(")
+        var emptyListing = true
+        var ignored = false
+        let prefix = identifier + "("
+        for raw in output.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty && line != "(0 plug-ins)" && line != "(no matches)" { emptyListing = false }
+            guard line.hasPrefix(prefix) || line.dropFirst().trimmingCharacters(in: .whitespaces).hasPrefix(prefix)
+            else { continue }
+            if line.hasPrefix("-") { ignored = true }
+            else if !line.hasPrefix("=") { return false }
         }
-        if matches.isEmpty {
-            // A successful query with no registered copies needs no reset.
-            return lines.allSatisfy { $0.isEmpty || $0 == "(0 plug-ins)" || $0 == "(no matches)" }
-        }
-        // Superseded copies aren't active; the selected copy must be ignored.
-        return matches.contains { $0.hasPrefix("-") }
-            && matches.allSatisfy { $0.hasPrefix("-") || $0.hasPrefix("=") }
+        return ignored || emptyListing
     }
 }
 

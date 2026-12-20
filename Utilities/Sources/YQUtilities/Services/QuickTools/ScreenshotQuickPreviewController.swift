@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Rework preview key dispatch, monitor cleanup and share completion.
 
 import AppKit
 import Carbon.HIToolbox
@@ -114,8 +115,7 @@ final class ScreenshotQuickPreviewController {
                     guard let self else { return }
                     self.shownInNotch = false
                     self.pointerInside = false
-                    if let keyMonitor = self.keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-                    self.keyMonitor = nil
+                    self.detachKeyboard()
                     self.show(inNotch: false)
                 },
                 close: { [weak self] in self?.close() },
@@ -276,10 +276,7 @@ final class ScreenshotQuickPreviewController {
         closed = true
         dismissWork?.cancel()
         dismissWork = nil
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
+        detachKeyboard()
         panel?.orderOut(nil)
         panel = nil
         if shownInNotch {
@@ -289,27 +286,30 @@ final class ScreenshotQuickPreviewController {
         onClose()
     }
 
-    private func perform(_ requested: Action) {
-        guard !closed else { return }
-        // Keyboard shortcuts honor the grayed-out buttons: what the
-        // after-capture action already did is not done twice.
-        guard !model.disabledActions.contains(requested) else { return }
+    private func pauseAutoDismiss() {
         dismissWork?.cancel()
         dismissWork = nil
-        if requested == .edit {
-            // Release the island's non-activating key panel before promoting
-            // the app and constructing another SwiftUI window. Defer past the
-            // button's current update rather than nesting editor layout in it.
-            let action = action
+    }
+
+    private func finishAction(completed: Bool) {
+        if completed { close() } else { scheduleAutoDismiss() }
+    }
+
+    private func perform(_ requested: Action) {
+        // Keyboard shortcuts follow the same availability rules as buttons.
+        guard !closed, !model.disabledActions.contains(requested) else { return }
+        pauseAutoDismiss()
+        switch requested {
+        case .edit:
+            // Release the key panel before editor layout. Only the handler
+            // needs to survive until the next turn of the main queue.
+            let edit = action
             close()
-            DispatchQueue.main.async { _ = action(requested) }
-            return
+            DispatchQueue.main.async { _ = edit(.edit) }
+        default:
+            let performed = action(requested)
+            finishAction(completed: !performed.isEmpty)
         }
-        guard !action(requested).isEmpty else {
-            scheduleAutoDismiss()
-            return
-        }
-        close()
     }
 
     func shareLink() {
@@ -326,23 +326,22 @@ final class ScreenshotQuickPreviewController {
     /// target finishes it the way Copy does.
     private func performSystemShare() {
         guard !closed, !systemSharing else { return }
-        dismissWork?.cancel()
-        dismissWork = nil
+        pauseAutoDismiss()
         guard let url = shareFile() else {
             NSSound.beep()
             scheduleAutoDismiss()
             return
         }
-        systemSharing = true
-        let shown = shareAnchor.present([url]) { [weak self] chosen in
+
+        // A missing anchor has no completion callback. Resolve it exactly
+        // as if the user dismissed the sheet without choosing a destination.
+        let finish = { [weak self] (chosen: Bool) in
             guard let self else { return }
             self.systemSharing = false
-            if chosen { self.close() } else { self.scheduleAutoDismiss() }
+            self.finishAction(completed: chosen)
         }
-        if !shown {
-            systemSharing = false
-            scheduleAutoDismiss()
-        }
+        systemSharing = true
+        if !shareAnchor.present([url], completion: finish) { finish(false) }
     }
 
     private func performShare(_ duration: ScreenshotShareDuration) {
@@ -351,26 +350,18 @@ final class ScreenshotQuickPreviewController {
         dismissWork = nil
         model.sharing = true
         share(duration) { [weak self] record in
-            guard let self, !self.closed,
-                  AppFeature.screenshot.isAvailable,
-                  UserDefaults.standard.bool(forKey: DefaultsKey.screenshotSharingEnabled) else {
-                if let self, !self.closed {
-                    self.model.sharing = false
-                    self.scheduleAutoDismiss()
-                }
+            let active = self.flatMap { $0.closed ? nil : $0 }
+            let allowed = active != nil && AppFeature.screenshot.isAvailable
+                && UserDefaults.standard.bool(forKey: DefaultsKey.screenshotSharingEnabled)
+            active?.model.sharing = false
+            guard let self, allowed, let record else {
+                active?.scheduleAutoDismiss()
                 if let record {
-                    Task { @MainActor in
-                        try? await ScreenshotShareService.shared.delete(record)
-                    }
+                    Task { @MainActor in try? await ScreenshotShareService.shared.delete(record) }
                 }
                 return
             }
-            self.model.sharing = false
-            guard let record else {
-                self.scheduleAutoDismiss()
-                return
-            }
-            if self.copyLinkAndClose(record) { return }
+            guard !self.copyLinkAndClose(record) else { return }
             withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
                 self.model.sharedRecord = record
             }
@@ -406,30 +397,33 @@ final class ScreenshotQuickPreviewController {
     }
 
     private func deleteSharedLink() {
-        guard let record = model.sharedRecord, !model.deletingShare else { return }
+        guard !model.deletingShare, let record = model.sharedRecord else { return }
         dismissWork?.cancel()
         dismissWork = nil
         model.deletingShare = true
         Task { @MainActor [weak self] in
             guard let self else { return }
-            do {
-                try await ScreenshotShareService.shared.delete(record)
-                guard !self.closed else { return }
-                withAnimation(.easeOut(duration: 0.2)) {
-                    self.model.sharedRecord = nil
-                    self.model.deletingShare = false
-                }
-                QuickToolHUD.show(icon: "link", message: self.strings.linkDeletedHUD)
-                self.autoDismissDuration = self.baseDismissDuration
-                self.resizePanel(showingLink: false)
-            } catch {
-                guard !self.closed else { return }
+            let deleted = (try? await ScreenshotShareService.shared.delete(record)) != nil
+            guard !self.closed else { return }
+            defer { self.scheduleAutoDismiss() }
+            guard deleted else {
                 self.model.deletingShare = false
                 QuickToolHUD.show(icon: "link", message: self.strings.deleteFailedHUD)
                 NSSound.beep()
+                return
             }
-            self.scheduleAutoDismiss()
+            self.clearDeletedLink()
         }
+    }
+
+    @MainActor private func clearDeletedLink() {
+        withAnimation(.easeOut(duration: 0.2)) {
+            model.sharedRecord = nil
+            model.deletingShare = false
+        }
+        QuickToolHUD.show(icon: "link", message: strings.linkDeletedHUD)
+        autoDismissDuration = baseDismissDuration
+        resizePanel(showingLink: false)
     }
 
     fileprivate static func size(showingLink: Bool) -> CGSize {
@@ -483,57 +477,49 @@ final class ScreenshotQuickPreviewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + dismissDuration, execute: work)
     }
 
+    private func detachKeyboard() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+    }
+
     private func installKeyMonitor(for panel: NSPanel) {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak panel] event in
             guard let self, !self.closed, let panel, panel.isVisible, event.window === panel,
                   !self.shownInNotch || NotchService.shared.isCaptureVisible(id: self.presentationID),
                   panel.attachedSheet == nil, !(panel.firstResponder is NSText),
                   !ShortcutCapture.isCapturing else { return event }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
             let key = Int(event.keyCode)
-            if flags.intersection([.command, .option, .shift, .control]) == .command {
-                let text = event.charactersIgnoringModifiers?.folding(
+            let command = flags.contains(.command)
+            if flags == .command {
+                // Respect the layout for Latin letters. On other layouts
+                // the physical W key still closes the preview.
+                let folded = event.charactersIgnoringModifiers?.folding(
                     options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
-                let letter = text?.count == 1 ? text?.first : nil
-                let isLatinLetter = letter.map { $0.isASCII && $0.isLetter } ?? false
-                if isLatinLetter ? letter == "w" : key == kVK_ANSI_W {
+                let latin = folded.flatMap { value -> Character? in
+                    guard value.count == 1, let c = value.first, c.isASCII && c.isLetter else { return nil }
+                    return c
+                }
+                if latin.map({ $0 == "w" }) ?? (key == kVK_ANSI_W) {
                     self.close()
                     return nil
                 }
             }
-            if flags.contains(.command) {
-                switch key {
-                case kVK_ANSI_C:
-                    self.perform(.copy)
-                    return nil
-                case kVK_ANSI_S:
-                    self.perform(.save)
-                    return nil
-                case kVK_Delete, kVK_ForwardDelete:
-                    self.perform(.discard)
-                    return nil
-                default:
-                    return event
-                }
-            }
-            guard flags.isDisjoint(with: [.command, .control, .option]) else { return event }
-            switch key {
-            case kVK_Return, kVK_ANSI_KeypadEnter, kVK_ANSI_E:
-                self.perform(.edit)
-                return nil
-            case kVK_Delete, kVK_ForwardDelete:
-                self.perform(.discard)
-                return nil
-            case kVK_Escape:
-                // Escape only dismisses. Before the after-capture actions it
-                // was equivalent to discard; now a discard can delete a file
-                // the HUD just announced as saved, and "make this popup go
-                // away" must never do that. Deleting stays on Trash and ⌫.
+            guard command || flags.isDisjoint(with: [.control, .option]) else { return event }
+            let action: Action
+            switch (command, key) {
+            case (_, kVK_Delete), (_, kVK_ForwardDelete): action = .discard
+            case (true, kVK_ANSI_C): action = .copy
+            case (true, kVK_ANSI_S): action = .save
+            case (false, kVK_Return), (false, kVK_ANSI_KeypadEnter), (false, kVK_ANSI_E): action = .edit
+            case (false, kVK_Escape):
+                // Dismiss without trashing a capture that was already saved.
                 self.close()
                 return nil
-            default:
-                return event
+            default: return event
             }
+            self.perform(action)
+            return nil
         }
     }
 }
@@ -701,60 +687,53 @@ private struct ScreenshotQuickPreviewView: View {
     }
 
     private var preview: some View {
-        VStack(spacing: 10) {
-            Button {
-                perform(.edit)
-            } label: {
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(maxWidth: 320, maxHeight: 138)
-                    .frame(width: embedded ? nil : 320, height: 138)
-                    .background(Color.black.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                    )
-            }
-            .buttonStyle(.plain)
-            .onDrag(dragItem)
-            .screenshotSafeHelp(strings.editButton)
-            .accessibilityLabel(strings.editButton)
-            .overlay(alignment: .topLeading) {
-                if showsDismissButton { thumbnailDismissButton }
-            }
-            .overlay(alignment: .topTrailing) {
-                // The floating action row already fills its fixed width in
-                // longer languages, so Copy text, share and pin ride on the
-                // thumbnail there instead of squeezing Save, Copy and Edit.
-                if !embedded { thumbnailButtons }
-            }
-
+        let panelSize = embedded ? nil : ScreenshotQuickPreviewController.size(showingLink: model.sharedRecord != nil)
+        let panel = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return VStack(spacing: 10) {
+            thumbnail
             if let record = model.sharedRecord {
                 sharedLinkRow(record)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
-
             if !embedded { actionBar }
         }
         .padding(10)
-        .frame(width: embedded ? nil : ScreenshotQuickPreviewController.size(showingLink: false).width,
-               height: embedded ? nil : ScreenshotQuickPreviewController.size(
-                   showingLink: model.sharedRecord != nil).height)
+        .frame(width: panelSize?.width, height: panelSize?.height)
         .background {
-            if !embedded {
-                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.regularMaterial)
-            }
+            if !embedded { panel.fill(.regularMaterial) }
         }
         .overlay {
-            if !embedded {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
-            }
+            if !embedded { panel.strokeBorder(Color.primary.opacity(0.10), lineWidth: 1) }
         }
         .onHover(perform: previewHoverChanged)
+    }
+
+    private var thumbnail: some View {
+        let outline = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return Button {
+            perform(.edit)
+        } label: {
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(maxWidth: 320, maxHeight: 138)
+                .frame(width: embedded ? nil : 320, height: 138)
+                .background(Color.black.opacity(0.12))
+                .clipShape(outline)
+                .overlay(outline.strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .onDrag(dragItem)
+        .screenshotSafeHelp(strings.editButton)
+        .accessibilityLabel(strings.editButton)
+        .overlay(alignment: .topLeading) {
+            if showsDismissButton { thumbnailDismissButton }
+        }
+        .overlay(alignment: .topTrailing) {
+            // Leave the floating row enough room for translated button titles.
+            if !embedded { thumbnailButtons }
+        }
     }
 
     private func previewHoverChanged(_ inside: Bool) {

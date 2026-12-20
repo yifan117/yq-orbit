@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Separate track scheduling and pass budgeting from AVFoundation operations.
 
 import AVFoundation
 import CoreMedia
@@ -38,34 +39,53 @@ enum MediaVideoTargetEncoder {
                        destination: URL,
                        isCancelled: () -> Bool,
                        progress: (Double) -> Void) throws -> Int64 {
-        var scale = 1.0
-        for pass in 0..<maximumPasses {
-            guard let plan = MediaSupport.videoSizePlan(targetBytes: targetBytes,
-                                                        duration: trim.duration,
-                                                        sourceSize: source.naturalSize,
-                                                        frameRate: source.frameRate,
-                                                        hasAudio: !source.audioTracks.isEmpty,
-                                                        scale: scale)
-            else { throw EncodeError.targetTooSmall }
+        var retry = PassBudget()
+        repeat {
+            guard let plan = MediaSupport.videoSizePlan(
+                targetBytes: targetBytes, duration: trim.duration, sourceSize: source.naturalSize,
+                frameRate: source.frameRate, hasAudio: !source.audioTracks.isEmpty, scale: retry.scale
+            ) else { throw EncodeError.targetTooSmall }
 
-            try runPass(source: source,
-                        trim: trim,
-                        plan: plan,
-                        destination: destination,
-                        isCancelled: isCancelled,
-                        progress: progress)
+            try runPass(source: source, trim: trim, plan: plan, destination: destination,
+                        isCancelled: isCancelled, progress: progress)
+            let written = fileSize(destination)
+            if written <= targetBytes { return written }
+            if !retry.reduce(actual: written, target: targetBytes) { break }
+        } while true
 
-            let bytes = fileSize(destination)
-            if bytes <= targetBytes { return bytes }
-            guard pass + 1 < maximumPasses,
-                  let next = MediaSupport.targetRetryScale(current: scale,
-                                                           actualBytes: bytes,
-                                                           targetBytes: targetBytes)
-            else { break }
-            scale = next
-        }
         try? FileManager.default.removeItem(at: destination)
         throw EncodeError.targetTooSmall
+    }
+
+    struct PassBudget {
+        private var attemptsLeft = maximumPasses - 1
+        private(set) var scale = 1.0
+
+        mutating func reduce(actual: Int64, target: Int64) -> Bool {
+            guard attemptsLeft > 0,
+                  let smaller = MediaSupport.targetRetryScale(current: scale, actualBytes: actual, targetBytes: target)
+            else { return false }
+            attemptsLeft -= 1
+            scale = smaller
+            return true
+        }
+    }
+
+    enum Transfer {
+        case video, audio, discardAudio, wait
+
+        /// Only compare timestamps for tracks which can accept a sample now.
+        /// A missing audio input differs from an input under backpressure.
+        static func next(video: CMTime?, audio: CMTime?, videoReady: Bool, audioReady: Bool?) -> Self {
+            let readyVideo = videoReady ? video : nil
+            let readyAudio = audioReady == true ? audio : nil
+            switch (readyVideo, readyAudio) {
+            case let (v?, a?): return v <= a ? .video : .audio
+            case (.some, nil): return .video
+            case (nil, .some): return .audio
+            case (nil, nil): return audio != nil && audioReady == nil ? .discardAudio : .wait
+            }
+        }
     }
 
     private static func runPass(source: Source,
@@ -140,54 +160,13 @@ enum MediaVideoTargetEncoder {
         }
         writer.startSession(atSourceTime: start)
 
-        let expectedFrames = max(1, Int((trim.duration * max(1, source.frameRate)).rounded()))
-        var appendedFrames = 0
-        var pendingVideo = videoOutput.copyNextSampleBuffer()
-        var pendingAudio = audioOutput?.copyNextSampleBuffer()
-
-        // Both tracks are drained by whichever holds the earlier sample, so the
-        // writer receives them interleaved the way it would from a live source.
-        // It answers by holding one input back while it waits on the other,
-        // which is why a pass never waits on the input it would have preferred:
-        // it hands the sample to whichever input can take one.
-        while pendingVideo != nil || pendingAudio != nil {
-            if isCancelled() {
-                reader.cancelReading()
-                writer.cancelWriting()
-                throw EncodeError.cancelled
-            }
-            let videoTime = pendingVideo.map { CMSampleBufferGetPresentationTimeStamp($0) }
-            let audioTime = pendingAudio.map { CMSampleBufferGetPresentationTimeStamp($0) }
-            let prefersVideo: Bool
-            switch (videoTime, audioTime) {
-            case let (video?, audio?): prefersVideo = video <= audio
-            case (_?, nil): prefersVideo = true
-            default: prefersVideo = false
-            }
-            let takesVideo = pendingVideo != nil && videoInput.isReadyForMoreMediaData
-            let takesAudio = pendingAudio != nil && audioInput?.isReadyForMoreMediaData == true
-
-            if takesVideo, prefersVideo || !takesAudio, let buffer = pendingVideo {
-                guard videoInput.append(buffer) else { throw writeFailure(writer) }
-                appendedFrames += 1
-                progress(min(0.99, Double(appendedFrames) / Double(expectedFrames)))
-                pendingVideo = videoOutput.copyNextSampleBuffer()
-            } else if takesAudio, let input = audioInput, let buffer = pendingAudio {
-                guard input.append(buffer) else { throw writeFailure(writer) }
-                pendingAudio = audioOutput?.copyNextSampleBuffer()
-            } else if pendingAudio != nil, audioInput == nil {
-                // The audio track was read but the writer refused an input for
-                // it, so the samples are dropped instead of piling up.
-                pendingAudio = nil
-            } else {
-                guard writer.status == .writing else { throw writeFailure(writer) }
-                Thread.sleep(forTimeInterval: 0.002)
-            }
-        }
-
+        try transfer(videoOutput: videoOutput, videoInput: videoInput, audioOutput: audioOutput,
+                     audioInput: audioInput, reader: reader, writer: writer,
+                     expectedFrames: max(1, Int((trim.duration * max(1, source.frameRate)).rounded())),
+                     isCancelled: isCancelled, progress: progress)
         videoInput.markAsFinished()
         audioInput?.markAsFinished()
-        guard reader.status != .failed else {
+        if reader.status == .failed {
             writer.cancelWriting()
             throw EncodeError.failed(reader.error?.localizedDescription ?? "Video could not be read.")
         }
@@ -201,6 +180,42 @@ enum MediaVideoTargetEncoder {
             }
         }
         guard writer.status == .completed else { throw writeFailure(writer) }
+    }
+
+    private static func transfer(videoOutput: AVAssetReaderOutput, videoInput: AVAssetWriterInput,
+                                 audioOutput: AVAssetReaderOutput?, audioInput: AVAssetWriterInput?,
+                                 reader: AVAssetReader, writer: AVAssetWriter, expectedFrames: Int,
+                                 isCancelled: () -> Bool, progress: (Double) -> Void) throws {
+        var video = videoOutput.copyNextSampleBuffer()
+        var audio = audioOutput?.copyNextSampleBuffer()
+        var frames = 0
+        while video != nil || audio != nil {
+            guard !isCancelled() else {
+                reader.cancelReading()
+                writer.cancelWriting()
+                throw EncodeError.cancelled
+            }
+
+            let action = Transfer.next(video: video.map(CMSampleBufferGetPresentationTimeStamp),
+                                       audio: audio.map(CMSampleBufferGetPresentationTimeStamp),
+                                       videoReady: video != nil && videoInput.isReadyForMoreMediaData,
+                                       audioReady: audio == nil ? nil : audioInput?.isReadyForMoreMediaData)
+            switch action {
+            case .video:
+                guard let sample = video, videoInput.append(sample) else { throw writeFailure(writer) }
+                frames += 1
+                progress(min(0.99, Double(frames) / Double(expectedFrames)))
+                video = videoOutput.copyNextSampleBuffer()
+            case .audio:
+                guard let sample = audio, audioInput?.append(sample) == true else { throw writeFailure(writer) }
+                audio = audioOutput?.copyNextSampleBuffer()
+            case .discardAudio:
+                audio = nil
+            case .wait:
+                guard writer.status == .writing else { throw writeFailure(writer) }
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+        }
     }
 
     private static func writeFailure(_ writer: AVAssetWriter) -> EncodeError {

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Separate file identity decisions from batch resolution and share the restore budget.
+
+// Updated 20 December 2026 by YQ Software Solutions. Rework Shelf selection,
+// drag gestures, reveal order, tile layout and click handling.
 
 import AppKit
 import Foundation
@@ -19,10 +23,18 @@ enum ShelfSelectionSupport {
     static func rangeSelectionIDs<ID: Equatable>(allIDs: [ID],
                                                  anchorID: ID?,
                                                  targetID: ID) -> [ID] {
-        guard let target = allIDs.firstIndex(of: targetID) else { return [] }
-        let anchor = anchorID.flatMap { allIDs.firstIndex(of: $0) } ?? target
-        let bounds = min(anchor, target)...max(anchor, target)
-        return Array(allIDs[bounds])
+        // Stop once both endpoints have appeared. The first occurrence of
+        // each ID determines the range, even if a tile is listed twice.
+        var anchor: Int?
+        var target: Int?
+        for (index, id) in allIDs.enumerated() {
+            if target == nil, id == targetID { target = index }
+            if anchor == nil, let anchorID, id == anchorID { anchor = index }
+            if target != nil, anchor != nil || anchorID == nil { break }
+        }
+        guard let target else { return [] }
+        guard let anchor else { return [allIDs[target]] }
+        return Array(allIDs[min(anchor, target)...max(anchor, target)])
     }
 }
 
@@ -37,19 +49,17 @@ struct ShelfShortcutSelectionRequests {
         case add([URL])
     }
 
-    private var lastTicket: UInt64 = 0
-    private var pendingTicket: UInt64?
-
-    var hasPending: Bool { pendingTicket != nil }
+    private var generation: UInt64 = 0
+    private(set) var hasPending = false
 
     mutating func begin() -> UInt64 {
-        lastTicket &+= 1
-        pendingTicket = lastTicket
-        return lastTicket
+        generation &+= 1
+        hasPending = true
+        return generation
     }
 
     mutating func invalidate() {
-        pendingTicket = nil
+        hasPending = false
     }
 
     /// Settles a reply once. `stillAllowed` is the feature state rechecked when
@@ -60,11 +70,15 @@ struct ShelfShortcutSelectionRequests {
     /// second press is the ordinary way to close it.
     mutating func resolve(_ ticket: UInt64, urls: [URL], stillAllowed: Bool,
                           shelvedPaths: Set<String> = []) -> Outcome {
-        guard ticket == pendingTicket else { return .discard }
-        pendingTicket = nil
+        guard hasPending, generation == ticket else { return .discard }
+        invalidate()
         guard stillAllowed else { return .discard }
-        let fresh = urls.filter { !shelvedPaths.contains($0.standardizedFileURL.path) }
-        return fresh.isEmpty ? .toggle : .add(fresh)
+
+        var additions = urls
+        if !shelvedPaths.isEmpty {
+            additions.removeAll { shelvedPaths.contains($0.standardizedFileURL.path) }
+        }
+        return additions.isEmpty ? .toggle : .add(additions)
     }
 }
 
@@ -75,14 +89,17 @@ enum ShelfDragGesture {
 
     /// A press opens once. Check the pasteboard only for a pending press.
     mutating func shouldOpenWithShift(shiftDown: Bool, contentDrag: () -> Bool) -> Bool {
-        guard self != .idle else { return false }
-        guard shiftDown else {
-            self = .tracking
+        switch self {
+        case .idle:
             return false
+        case .openedWithShift:
+            if !shiftDown { self = .tracking }
+            return false
+        case .tracking:
+            guard shiftDown && contentDrag() else { return false }
+            self = .openedWithShift
+            return true
         }
-        guard self == .tracking, contentDrag() else { return false }
-        self = .openedWithShift
-        return true
     }
 }
 
@@ -108,13 +125,21 @@ enum ShelfRevealSupport {
     static func visibleAncestorID(of target: UUID,
                                   in nodes: [ShelfRevealNode],
                                   expanded: Set<UUID>) -> UUID? {
-        for node in nodes {
-            if node.id == target { return node.id }
-            guard !node.children.isEmpty else { continue }
-            guard let deeper = visibleAncestorID(of: target,
-                                                 in: node.children,
-                                                 expanded: expanded) else { continue }
-            return expanded.contains(node.id) ? deeper : node.id
+        // Visit each pile before its following siblings. Carry the first
+        // collapsed pile down its branch and restore the previous one when
+        // returning to siblings. Only unfinished levels need stack entries.
+        typealias Level = (remaining: ArraySlice<ShelfRevealNode>, collapsed: UUID?)
+        var pending: [Level] = [(nodes[...], nil)]
+        while var level = pending.popLast() {
+            while let node = level.remaining.popFirst() {
+                if node.id == target { return level.collapsed ?? node.id }
+                guard !node.children.isEmpty else { continue }
+                if !level.remaining.isEmpty { pending.append(level) }
+                if level.collapsed == nil, !expanded.contains(node.id) {
+                    level.collapsed = node.id
+                }
+                level.remaining = node.children[...]
+            }
         }
         return nil
     }
@@ -130,14 +155,27 @@ enum ShelfRevealSupport {
 }
 
 enum ShelfTileLayout {
+    // Both axes use the same spacing, with no gap after the final tile.
+    private static func capacity(_ extent: CGFloat, tile: CGFloat, spacing: CGFloat, inset: CGFloat) -> Int {
+        let available = extent - 2 * inset + spacing
+        let stride = tile + spacing
+        guard stride > 0, let count = Int(exactly: (available / stride).rounded(.down)) else { return 1 }
+        return max(1, count)
+    }
+
+    private static func frame(column: Int, row: Int, size: CGSize, spacing: CGFloat, inset: CGFloat) -> CGRect {
+        let origin = CGPoint(x: inset + CGFloat(column) * (size.width + spacing),
+                             y: inset + CGFloat(row) * (size.height + spacing))
+        return CGRect(origin: origin, size: size)
+    }
+
     /// How many tile columns fit a given width, never fewer than one so a
     /// narrow panel still lays out.
     static func columnCount(contentWidth: CGFloat,
                             tileWidth: CGFloat,
                             spacing: CGFloat,
                             inset: CGFloat) -> Int {
-        let usable = contentWidth - inset * 2 + spacing
-        return max(1, Int(usable / (tileWidth + spacing)))
+        capacity(contentWidth, tile: tileWidth, spacing: spacing, inset: inset)
     }
 
     /// How many tile rows fit a given height, for a strip that flows sideways.
@@ -145,8 +183,7 @@ enum ShelfTileLayout {
                          tileHeight: CGFloat,
                          spacing: CGFloat,
                          inset: CGFloat) -> Int {
-        let usable = contentHeight - inset * 2 + spacing
-        return max(1, Int(usable / (tileHeight + spacing)))
+        capacity(contentHeight, tile: tileHeight, spacing: spacing, inset: inset)
     }
 
     /// Where the tile at `index` sits when tiles fill each column top to
@@ -156,13 +193,9 @@ enum ShelfTileLayout {
                                   tileSize: CGSize,
                                   spacing: CGFloat,
                                   inset: CGFloat) -> CGRect {
-        let safeRows = max(1, rows)
-        let column = index / safeRows
-        let row = index % safeRows
-        return CGRect(x: inset + CGFloat(column) * (tileSize.width + spacing),
-                      y: inset + CGFloat(row) * (tileSize.height + spacing),
-                      width: tileSize.width,
-                      height: tileSize.height)
+        let position = index.quotientAndRemainder(dividingBy: max(1, rows))
+        return frame(column: position.quotient, row: position.remainder,
+                     size: tileSize, spacing: spacing, inset: inset)
     }
 
     /// The document size for a sideways strip: wide enough for every column
@@ -173,12 +206,15 @@ enum ShelfTileLayout {
                                      tileSize: CGSize,
                                      spacing: CGFloat,
                                      inset: CGFloat) -> CGSize {
-        let safeRows = max(1, rows)
-        let columns = max(1, Int(ceil(Double(itemCount) / Double(safeRows))))
-        let filledRows = min(safeRows, max(1, itemCount))
-        let width = inset * 2 + CGFloat(columns) * tileSize.width + CGFloat(columns - 1) * spacing
-        let height = inset * 2 + CGFloat(filledRows) * tileSize.height + CGFloat(filledRows - 1) * spacing
-        return CGSize(width: max(width, visibleSize.width), height: max(height, visibleSize.height))
+        // Keep one slot even before any tiles or viewport bounds arrive.
+        let slots = max(1, itemCount)
+        let heightInTiles = min(slots, max(1, rows))
+        let widthInTiles = 1 + (slots - 1) / heightInTiles
+        func extent(_ count: Int, tile: CGFloat) -> CGFloat {
+            2 * inset + CGFloat(count) * tile + CGFloat(count - 1) * spacing
+        }
+        return CGSize(width: max(extent(widthInTiles, tile: tileSize.width), visibleSize.width),
+                      height: max(extent(heightInTiles, tile: tileSize.height), visibleSize.height))
     }
 
     /// Where the tile at `index` sits in the flipped document view.
@@ -187,13 +223,9 @@ enum ShelfTileLayout {
                           tileSize: CGSize,
                           spacing: CGFloat,
                           inset: CGFloat) -> CGRect {
-        let safeColumns = max(1, columns)
-        let column = index % safeColumns
-        let row = index / safeColumns
-        return CGRect(x: inset + CGFloat(column) * (tileSize.width + spacing),
-                      y: inset + CGFloat(row) * (tileSize.height + spacing),
-                      width: tileSize.width,
-                      height: tileSize.height)
+        let position = index.quotientAndRemainder(dividingBy: max(1, columns))
+        return frame(column: position.remainder, row: position.quotient,
+                     size: tileSize, spacing: spacing, inset: inset)
     }
 }
 
@@ -215,16 +247,17 @@ enum ShelfInteractionSupport {
                                 isBatch: Bool,
                                 holdsFile: Bool,
                                 modifiers: NSEvent.ModifierFlags) -> ShelfTileClickAction {
-        if isBatch, clickCount >= 2 { return .toggleBatchExpansion }
-        if modifiers.contains(.shift) { return .extendSelection }
-        if holdsFile, modifiers.isDisjoint(with: fileClickModifiers) {
-            switch clickCount {
-            case 2: return .openFile
-            case 3...: return .ignore
-            default: break
-            }
+        let keys = modifiers.intersection(fileClickModifiers)
+        switch clickCount {
+        case 2... where isBatch:
+            return .toggleBatchExpansion
+        case _ where keys.contains(.shift):
+            return .extendSelection
+        case 2... where holdsFile && keys.isEmpty:
+            return clickCount == 2 ? .openFile : .ignore
+        default:
+            return .toggleSelection
         }
-        return .toggleSelection
     }
 
     /// App exclusions only suppress automatic Shelf appearances. A deliberate
@@ -252,8 +285,13 @@ enum ShelfInteractionSupport {
                               beganInDock: Bool,
                               hasDroppableContent: () -> Bool) -> Bool {
         let baseline = beganInDock ? restingChangeCount : gestureChangeCount
-        guard changeCount != baseline else { return false }
-        return hasDroppableContent()
+        return changeCount != baseline && hasDroppableContent()
+    }
+
+    // Dismissal counts every tile that left the panel. Removal counts
+    // only those that are unprotected. Neither applies to an internal merge.
+    private static func acceptedDrop(_ accepted: Bool, count: Int) -> Bool {
+        accepted && count > 0
     }
 
     /// A successful drag that really left the Shelf can dismiss it. Cancelled
@@ -262,7 +300,7 @@ enum ShelfInteractionSupport {
                                      draggedItemCount: Int,
                                      closeAfterDrop: Bool,
                                      pinned: Bool) -> Bool {
-        dropAccepted && draggedItemCount > 0 && closeAfterDrop && !pinned
+        closeAfterDrop && !pinned && acceptedDrop(dropAccepted, count: draggedItemCount)
     }
 
     /// Keeping an item after it was dragged out is safe only when the source
@@ -271,13 +309,14 @@ enum ShelfInteractionSupport {
     static func shouldRemoveAfterDrag(dropAccepted: Bool,
                                       draggedItemCount: Int,
                                       removeAfterDrop: Bool) -> Bool {
-        dropAccepted && draggedItemCount > 0 && removeAfterDrop
+        removeAfterDrop && acceptedDrop(dropAccepted, count: draggedItemCount)
     }
 
     /// The dragged tiles that may leave the Shelf after a drop. A pinned item,
     /// or anything inside a pinned pile, is reused across sessions and stays.
     static func removableAfterDrag(_ draggedIDs: [UUID], protectedIDs: Set<UUID>) -> [UUID] {
-        draggedIDs.filter { !protectedIDs.contains($0) }
+        guard !protectedIDs.isEmpty else { return draggedIDs }
+        return draggedIDs.filter { !protectedIDs.contains($0) }
     }
 
     /// A pinned item is dragged out again and again, so a destination must
@@ -359,35 +398,37 @@ enum ShelfFileResolution {
         /// Every consumer that can update the tile must verify the move,
         /// including actions that never open the file themselves.
         fileprivate func verifiedReference(to target: URL, refreshed: Data? = nil) -> NSURL? {
-            let keys: Set<URLResourceKey> = [.fileIdentifierKey, .volumeUUIDStringKey, .creationDateKey]
+            let identity: [URLResourceKey] = [.volumeUUIDStringKey, .creationDateKey, .fileIdentifierKey]
             guard let bookmark, let reference = ShelfFileResolution.fileReference(to: target),
-                  let current = try? reference.resourceValues(forKeys: Array(keys)) else { return nil }
+                  let values = try? reference.resourceValues(forKeys: identity),
+                  let volume = values[.volumeUUIDStringKey] as? String,
+                  let created = values[.creationDateKey] as? Date else { return nil }
+            let fileID = (values[.fileIdentifierKey] as? NSNumber)?.uint64Value
 
-            func matches(_ data: Data) -> Bool {
-                guard let saved = URL.resourceValues(forKeys: keys.union([.pathKey]), fromBookmarkData: data),
-                      let created = saved.creationDate, current[.creationDateKey] as? Date == created,
-                      let volume = saved.volumeUUIDString, current[.volumeUUIDStringKey] as? String == volume else { return false }
-                if let identifier = saved.fileIdentifier {
-                    return identifier == (current[.fileIdentifierKey] as? NSNumber)?.uint64Value
+            // A path can change hands during renewal. Check both snapshots
+            // against the same native reference before allowing either use.
+            var snapshots = [bookmark]
+            if let refreshed, refreshed != bookmark { snapshots.append(refreshed) }
+            let keys = Set(identity + [.pathKey])
+            for data in snapshots {
+                guard let saved = URL.resourceValues(forKeys: keys, fromBookmarkData: data),
+                      saved.volumeUUIDString == volume, saved.creationDate == created else { return nil }
+                if let id = saved.fileIdentifier {
+                    guard fileID == id else { return nil }
+                    continue
                 }
-                // Older bookmarks lack an explicit file ID. Foundation can
-                // return the new occupant of the original path as stale.
+
+                // Legacy bookmarks need an independent resolution. A stale
+                // result is evidence of a move only with a distinct old path.
                 var stale = false
-                guard let resolved = try? URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting],
-                                              relativeTo: nil, bookmarkDataIsStale: &stale),
-                      ShelfFileResolution.fileReference(to: resolved) == reference else { return false }
-                // Restore can already have followed a rename. A stale
-                // bookmark pointing to the same old path is ambiguous.
+                guard let destination = try? URL(resolvingBookmarkData: data,
+                                                  options: [.withoutUI, .withoutMounting],
+                                                  relativeTo: nil, bookmarkDataIsStale: &stale),
+                      ShelfFileResolution.fileReference(to: destination) == reference else { return nil }
                 if stale {
-                    guard let originalPath = saved.path, originalPath != resolved.path else { return false }
+                    guard let path = saved.path, path != destination.path else { return nil }
                 }
-                return true
             }
-
-            guard matches(bookmark) else { return nil }
-            // A temporary replacement may have occupied the new path when
-            // resolution made the bookmark that will be saved with the tile.
-            if let refreshed, refreshed != bookmark, !matches(refreshed) { return nil }
             return reference
         }
     }
@@ -401,17 +442,20 @@ enum ShelfFileResolution {
     static func isLocalFile(_ url: URL) -> Bool {
         guard url.isFileURL, url.path.hasPrefix("/"),
               url.query(percentEncoded: true) == nil, url.fragment(percentEncoded: true) == nil else { return false }
-        // An invalid host, user or port can look absent after decoding.
-        // Only an empty authority or localhost may precede the local path.
+
+        // Match the raw authority including its terminating slash. A decoded
+        // nil host can also mean malformed credentials or a malformed port.
         let resource = url.absoluteString.dropFirst("file:".count)
-        if resource.hasPrefix("//") {
-            let authority = resource.dropFirst(2).prefix { $0 != "/" }
-            guard authority.isEmpty || authority == "localhost" else { return false }
+        if resource.hasPrefix("//"), !resource.hasPrefix("///"), !resource.hasPrefix("//localhost/") {
+            return false
         }
-        // URL.path preserves encoded NUL and slash as literal filename text.
-        let encoded = url.path(percentEncoded: true)
-        guard let decoded = encoded.removingPercentEncoding else { return false }
-        return !decoded.utf8.contains(0) && !encoded.contains("%2F") && !encoded.contains("%2f")
+
+        // A literal %252F is a valid filename. Check separators before
+        // decoding once for invalid UTF-8 and embedded NULs.
+        let path = url.path(percentEncoded: true)
+        guard !path.contains("%2F"), !path.contains("%2f"),
+              let decoded = path.removingPercentEncoding else { return false }
+        return !decoded.utf8.contains(0)
     }
 
     /// Keep the native reference intact from the identity check to NSWorkspace.
@@ -508,70 +552,64 @@ enum ShelfFileResolution {
                         isPackageAt: (URL) -> Bool = isPackage,
                         resolveBookmark: (Data) -> String? = ShelfPersistenceSupport.resolvedBookmarkPath,
                         isCancelled: () -> Bool = { false }) -> Result {
-        var result = Result()
-        var packageFlags: [URL: Bool] = [:]
-        func notePackageContent(_ url: URL) {
-            guard wantsPackageContent, !result.containsPackageContent else { return }
-            result.containsPackageContent = ShelfInteractionSupport.isInsidePackage(url) { ancestor in
-                if let flag = packageFlags[ancestor] { return flag }
-                let flag = isPackageAt(ancestor)
-                packageFlags[ancestor] = flag
-                return flag
-            }
+        var output = Result()
+        var packages = [URL: Bool]()
+        func package(_ ancestor: URL) -> Bool {
+            if let known = packages[ancestor] { return known }
+            let value = isPackageAt(ancestor)
+            packages[ancestor] = value
+            return value
         }
-        func retireIfMissingForever(_ url: URL, _ id: UUID) {
-            guard isMissingForever(url, presence: presence) else { return }
-            result.missingIDs.append(id)
-        }
-        for candidate in candidates {
-            if isCancelled() { return Result(cancelled: true) }
-            guard isLocalFile(candidate.url) else { continue }
-            // With no bookmark the first lookup defines the gesture's file.
-            // Even the presence check can outlive a rename on a slow provider.
-            let pathOnlyReference = bindMenuFiles && candidate.bookmark == nil
-                ? fileReference(to: candidate.url) : nil
-            let current = presence(candidate.url.path)
-            if current == .present {
-                let reference: NSURL?
-                if bindMenuFiles || candidate.hasSavedIdentity {
-                    reference = pathOnlyReference ?? candidate.verifiedReference(to: candidate.url)
-                    guard reference != nil else { continue }
-                } else {
-                    reference = nil
+        for input in candidates {
+            guard !isCancelled() else { return Result(cancelled: true) }
+            switch locate(input, bind: bindMenuFiles, presence: presence, lookup: resolveBookmark) {
+            case .unavailable: continue
+            case .missing:
+                if isMissingForever(input.url, presence: presence) { output.missingIDs.append(input.id) }
+            case .found(let file):
+                output.living.append(file)
+                if wantsPackageContent && !output.containsPackageContent {
+                    output.containsPackageContent = ShelfInteractionSupport.isInsidePackage(file.url, isPackage: package)
                 }
-                result.living.append(File(id: candidate.id, url: candidate.url,
-                                          healed: false, bookmark: nil, reference: reference))
-                notePackageContent(candidate.url)
-                continue
-            }
-            // A permission or provider error says nothing about the file, so
-            // the candidate is neither retired nor healed from a bookmark that
-            // may be pointing at the same unreadable path.
-            guard current == .absent else { continue }
-            // The path died; its bookmark gets one chance to find it again.
-            guard let bookmark = candidate.bookmark,
-                  let path = resolveBookmark(bookmark) else {
-                retireIfMissingForever(candidate.url, candidate.id)
-                continue
-            }
-            switch presence(path) {
-            case .present:
-                let healed = URL(fileURLWithPath: path)
-                let refreshed = Self.bookmark(for: healed)
-                // A replacement or an unverifiable move is not proof of deletion.
-                guard let reference = candidate.verifiedReference(to: healed, refreshed: refreshed) else { continue }
-                result.living.append(File(id: candidate.id, url: healed, healed: true,
-                                          bookmark: refreshed ?? bookmark, reference: reference))
-                notePackageContent(healed)
-            case .unknown:
-                // The bookmark names a file the process cannot read right
-                // now; that is not proof the file is gone.
-                continue
-            case .absent:
-                retireIfMissingForever(candidate.url, candidate.id)
             }
         }
-        return isCancelled() ? Result(cancelled: true) : result
+        return isCancelled() ? Result(cancelled: true) : output
+    }
+
+    private enum Location {
+        case found(File), missing, unavailable
+    }
+
+    private static func locate(_ item: Candidate, bind: Bool,
+                               presence: (String) -> Presence, lookup: (Data) -> String?) -> Location {
+        let original = item.url
+        guard isLocalFile(original) else { return .unavailable }
+        // Capture a path-only menu identity before probing a potentially slow provider.
+        let initial = bind && item.bookmark == nil ? fileReference(to: original) : nil
+        switch presence(original.path) {
+        case .unknown: return .unavailable
+        case .present:
+            var file = File(id: item.id, url: original, healed: false, bookmark: nil)
+            if bind || item.hasSavedIdentity {
+                guard let identity = initial ?? item.verifiedReference(to: original) else { return .unavailable }
+                file.reference = identity
+            }
+            return .found(file)
+        case .absent:
+            guard let saved = item.bookmark, let path = lookup(saved) else { return .missing }
+            switch presence(path) {
+            case .unknown: return .unavailable
+            case .absent: return .missing
+            case .present:
+                let destination = URL(fileURLWithPath: path)
+                let fresh = bookmark(for: destination)
+                guard let identity = item.verifiedReference(to: destination, refreshed: fresh) else {
+                    return .unavailable
+                }
+                return .found(File(id: item.id, url: destination, healed: true,
+                                   bookmark: fresh ?? saved, reference: identity))
+            }
+        }
     }
 
     /// The same resolution on a background queue; completion runs there too.
@@ -705,8 +743,7 @@ struct ShelfActionOrigin {
     let generation: UUID?
 
     init?(_ view: NSView?) {
-        guard let view, let window = view.window,
-              ShelfTilePresentation.isStillOnScreen(view: view, in: window) else { return nil }
+        guard let view, let window = ShelfTilePresentation.visibleWindow(of: view) else { return nil }
         self.view = view
         self.window = window
         identity = ObjectIdentifier(view)
@@ -728,9 +765,15 @@ struct ShelfActionOrigin {
 /// its panel out and leaves the tiles attached to it, so a non-nil window alone
 /// would let a menu or a drag appear over a shelf the user already closed.
 enum ShelfTilePresentation {
+    // Finder may have keyboard focus throughout a valid Shelf gesture.
+    fileprivate static func visibleWindow(of view: NSView) -> NSWindow? {
+        guard let host = view.window, host.isVisible, !view.isHiddenOrHasHiddenAncestor else { return nil }
+        return host
+    }
+
     static func isStillOnScreen(view: NSView, in window: NSWindow?) -> Bool {
-        guard let window, view.window === window, window.isVisible else { return false }
-        return !view.isHiddenOrHasHiddenAncestor
+        guard let window else { return false }
+        return visibleWindow(of: view) === window
     }
 }
 
@@ -805,17 +848,21 @@ enum ShelfMenuSupport {
                                    },
                                    limit: Int = 40) -> [ShelfMenuApplication] {
         guard let first = urls.first else { return [] }
-        var common = Set(applicationsFor(first))
-        for url in urls.dropFirst() {
-            common.formIntersection(applicationsFor(url))
+        let candidates = urls.dropFirst().reduce(into: Set(applicationsFor(first))) { shared, file in
+            shared.formIntersection(applicationsFor(file))
         }
-        let rows = common.filter { fileExists($0.path) }
-            .map { (url: $0, name: displayName($0.path)) }
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        return rows.prefix(limit).map { row in
-            ShelfMenuApplication(url: row.url, name: row.name,
-                                 icon: sizedIcon(icon(row.url)))
+        let installed = candidates.filter { fileExists($0.path) }
+        var choices = installed.map { (url: $0, name: displayName($0.path)) }
+        choices.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+        // Resolve images only after ranking, even when several bundles
+        // present the same name.
+        var rows: [ShelfMenuApplication] = []
+        for choice in choices.prefix(limit) {
+            let image = sizedIcon(icon(choice.url))
+            rows.append(ShelfMenuApplication(url: choice.url, name: choice.name, icon: image))
         }
+        return rows
     }
 
     /// Launch Services may return a shared image, so resize a copy rather than
@@ -863,12 +910,15 @@ enum ShelfPasteboardSupport {
     /// promised pasteboard items in order; a receiver without one goes last.
     static func mergedItemIndices(companionPositions: [Int], receiverIndices: [Int],
                                   promisePositions: [Int]) -> [Int] {
-        let positions = companionPositions + receiverIndices.map { index in
-            promisePositions.indices.contains(index) ? promisePositions[index] : Int.max
+        var buckets: [Int: [Int]] = [:]
+        for (offset, position) in companionPositions.enumerated() {
+            buckets[position, default: []].append(offset)
         }
-        return positions.indices.sorted {
-            positions[$0] == positions[$1] ? $0 < $1 : positions[$0] < positions[$1]
+        for (offset, receiver) in receiverIndices.enumerated() {
+            let key = promisePositions.indices.contains(receiver) ? promisePositions[receiver] : Int.max
+            buckets[key, default: []].append(companionPositions.count + offset)
         }
+        return buckets.keys.sorted().flatMap { buckets[$0] ?? [] }
     }
 
     static let filePromiseTypeIdentifiers: Set<String> = {
@@ -928,14 +978,15 @@ enum ShelfPasteboardSupport {
     /// Only modern promises identify a single file. A legacy batch may
     /// advertise one type even when it will deliver several files.
     static func chromiumInlineImageType(itemTypes: [String], promisedTypes: [String]) -> String? {
-        guard itemTypes.contains("org.chromium.chromium-initiated-drag"),
-              itemTypes.contains("com.apple.pasteboard.promised-file-url"),
-              itemTypes.contains("com.apple.pasteboard.promised-file-content-type"),
-              !itemTypes.contains("Apple files promise pasteboard type"),
-              !itemTypes.contains("public.file-url"),
-              promisedTypes.count == 1, let type = promisedTypes.first,
-              imageExtensions[type] != nil, itemTypes.contains(type) else { return nil }
-        return type
+        guard promisedTypes.count == 1, let format = promisedTypes.first,
+              imageExtensions.keys.contains(format) else { return nil }
+        let offered = Set(itemTypes)
+        let required = ["org.chromium.chromium-initiated-drag", format,
+                        "com.apple.pasteboard.promised-file-url",
+                        "com.apple.pasteboard.promised-file-content-type"]
+        guard offered.isSuperset(of: required),
+              offered.isDisjoint(with: ["Apple files promise pasteboard type", "public.file-url"]) else { return nil }
+        return format
     }
 
     private static let imageExtensions = [
@@ -946,54 +997,66 @@ enum ShelfPasteboardSupport {
     /// ImageIO can identify and even render a truncated image. Check the
     /// container boundaries as well as the actual format and a decoded frame.
     static func matchesInlineImage(_ data: Data, type: String) -> Bool {
-        switch type {
-        case "public.png":
-            guard data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
-                  data.suffix(12) == Data([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]) else { return false }
-        case "public.jpeg":
-            guard data.starts(with: [0xff, 0xd8, 0xff]), data.suffix(2) == Data([0xff, 0xd9]) else { return false }
-        case "org.webmproject.webp":
-            guard data.starts(with: "RIFF".utf8), data.dropFirst(8).starts(with: "WEBP".utf8),
-                  data.dropFirst(4).prefix(4).reversed().reduce(0, { $0 * 256 + Int($1) }) == data.count - 8
-            else { return false }
-        case "com.compuserve.gif":
-            guard data.starts(with: "GIF87a".utf8) || data.starts(with: "GIF89a".utf8),
-                  data.last == 0x3b else { return false }
-        default: return false
-        }
+        guard completeContainer(data, format: type),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) as String? == type, CGImageSourceGetCount(source) > 0,
+              let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as NSDictionary? else { return false }
+        guard let width = metadata[kCGImagePropertyPixelWidth] as? Int, width > 0,
+              let height = metadata[kCGImagePropertyPixelHeight] as? Int, height > 0,
+              width <= 40_000_000 / height else { return false }
         let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                        kCGImageSourceThumbnailMaxPixelSize: 32] as CFDictionary
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetType(source) as String? == type, CGImageSourceGetCount(source) > 0,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as NSDictionary?,
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0, width <= 40_000_000 / height,
-              CGImageSourceCreateThumbnailAtIndex(source, 0, options) != nil else { return false }
+        if CGImageSourceCreateThumbnailAtIndex(source, 0, options) == nil { return false }
         return CGImageSourceGetStatus(source) == .statusComplete
             && CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
+    }
+
+    private static func completeContainer(_ data: Data, format: String) -> Bool {
+        func framed(by header: [UInt8], ending: [UInt8]) -> Bool {
+            data.starts(with: header) && data.suffix(ending.count).elementsEqual(ending)
+        }
+        switch format {
+        case "public.jpeg":
+            return framed(by: [0xff, 0xd8, 0xff], ending: [0xff, 0xd9])
+        case "public.png":
+            return framed(by: [137, 80, 78, 71, 13, 10, 26, 10],
+                          ending: [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+        case "com.compuserve.gif":
+            return data.last == 0x3b && ["GIF87a", "GIF89a"].contains { data.starts(with: $0.utf8) }
+        case "org.webmproject.webp":
+            guard data.count >= 12, data.starts(with: "RIFF".utf8),
+                  data.dropFirst(8).starts(with: "WEBP".utf8) else { return false }
+            let length = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }
+            return Int(UInt32(littleEndian: length)) == data.count - 8
+        default: return false
+        }
     }
 
     /// Use the URL only for a display name. Split before decoding so an
     /// encoded slash cannot turn one component into a different path.
     static func inlineImageFileName(sourceURL: URL?, type: String, fallbackBase: String) -> String? {
-        guard let extensions = imageExtensions[type], let preferred = extensions.first else { return nil }
-        let fallback = "\(fallbackBase).\(preferred)"
-        guard let sourceURL, let parts = URLComponents(url: sourceURL, resolvingAgainstBaseURL: false),
-              ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
-              parts.host?.isEmpty == false, parts.user == nil, parts.password == nil,
-              let name = parts.percentEncodedPath.split(separator: "/", omittingEmptySubsequences: false)
-                .last.flatMap({ String($0).removingPercentEncoding }),
-              !name.isEmpty, name.utf8.count <= 200, !name.contains(".."),
-              name == name.trimmingCharacters(in: CharacterSet(charactersIn: ". ")),
-              name.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0)
-                  || " ._-+()[]@,".unicodeScalars.contains($0) }) else { return fallback }
-        let suffix = (name as NSString).pathExtension.lowercased()
-        if extensions.contains(suffix) { return name }
-        let imageSuffix = imageExtensions.values.contains { $0.contains(suffix) }
-            || ["bmp", "tif", "tiff", "avif", "heif", "heic", "svg"].contains(suffix)
-        let base = imageSuffix ? (name as NSString).deletingPathExtension : name
-        return "\(base).\(preferred)"
+        guard let allowed = imageExtensions[type], let standard = allowed.first else { return nil }
+        guard let sourceURL, let name = displayName(from: sourceURL) else { return fallbackBase + "." + standard }
+        let file = name as NSString
+        let ext = file.pathExtension.lowercased()
+        if allowed.contains(ext) { return name }
+        let other = ["bmp", "tif", "tiff", "avif", "heif", "heic", "svg"]
+        let replace = other.contains(ext) || imageExtensions.values.contains { $0.contains(ext) }
+        return (replace ? file.deletingPathExtension : name) + "." + standard
+    }
+
+    private static func displayName(from url: URL) -> String? {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              parts.host?.isEmpty == false, parts.user == nil, parts.password == nil else { return nil }
+        let path = parts.percentEncodedPath
+        let start = path.lastIndex(of: "/").map { path.index(after: $0) } ?? path.startIndex
+        guard let name = path[start...].removingPercentEncoding, (1...200).contains(name.utf8.count),
+              !name.contains(".."), name.trimmingCharacters(in: CharacterSet(charactersIn: ". ")) == name else {
+            return nil
+        }
+        let accepted = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " ._-+()[]@,"))
+        return name.unicodeScalars.allSatisfy(accepted.contains) ? name : nil
     }
 }
 
@@ -1044,20 +1107,23 @@ struct ShelfTooltipStrings {
     enum Form { case one, few, many }
 
     func form(for count: Int) -> Form {
-        let magnitude = abs(count)
+        // Reduce to the number that controls agreement, then apply the
+        // same one/few cutoffs to both three-form languages.
+        let number: UInt
         switch agreement {
         case .oneAndMany:
-            return magnitude == 1 ? .one : .many
+            return count.magnitude == 1 ? .one : .many
         case .byWholeNumber:
-            if magnitude == 1 { return .one }
-            return (2...4).contains(magnitude) ? .few : .many
+            number = count.magnitude
         case .byLastDigits:
-            if (11...14).contains(magnitude % 100) { return .many }
-            switch magnitude % 10 {
-            case 1: return .one
-            case 2, 3, 4: return .few
-            default: return .many
-            }
+            let ending = count.magnitude % 100
+            guard !(11...14).contains(ending) else { return .many }
+            number = ending % 10
+        }
+        switch number {
+        case 1: return .one
+        case 2...4: return .few
+        default: return .many
         }
     }
 }
@@ -1117,37 +1183,28 @@ enum ShelfTooltipSupport {
     /// in practice) still returns a plain string rather than crashing or
     /// leaving a dangling colon with nothing after it.
     static func text(forPile breakdown: ShelfTooltipPileBreakdown, strings: ShelfTooltipStrings) -> String {
+        typealias Row = (count: Int, one: String, few: String, many: String)
+        let rows: [Row] = [
+            (breakdown.images, strings.imageSingular, strings.imageFew, strings.imagePlural),
+            (breakdown.files, strings.fileSingular, strings.fileFew, strings.filePlural),
+            (breakdown.notes, strings.noteSingular, strings.noteFew, strings.notePlural),
+            (breakdown.links, strings.linkSingular, strings.linkFew, strings.linkPlural)
+        ]
         var parts: [String] = []
-        func worded(_ count: Int, _ one: String, _ few: String, _ many: String) -> String {
-            switch strings.form(for: count) {
-            case .one: return String(format: one, count)
-            case .few: return String(format: few, count)
-            case .many: return String(format: many, count)
+        for row in rows where row.count > 0 {
+            let format: String
+            switch strings.form(for: row.count) {
+            case .one: format = row.one
+            case .few: format = row.few
+            case .many: format = row.many
             }
+            parts.append(String(format: format, row.count))
         }
-        if breakdown.images > 0 {
-            parts.append(worded(breakdown.images,
-                                strings.imageSingular, strings.imageFew, strings.imagePlural))
-        }
-        if breakdown.files > 0 {
-            parts.append(worded(breakdown.files,
-                                strings.fileSingular, strings.fileFew, strings.filePlural))
-        }
-        if breakdown.notes > 0 {
-            parts.append(worded(breakdown.notes,
-                                strings.noteSingular, strings.noteFew, strings.notePlural))
-        }
-        if breakdown.links > 0 {
-            parts.append(worded(breakdown.links,
-                                strings.linkSingular, strings.linkFew, strings.linkPlural))
-        }
-        // A pile always holds two or more, so the items count only ever needs
-        // the middle form or the last one.
-        let itemsText = strings.form(for: breakdown.total) == .few
-            ? String(format: strings.itemsFew, breakdown.total)
-            : String(format: strings.itemsFormat, breakdown.total)
-        guard !parts.isEmpty else { return itemsText }
-        return "\(itemsText): \(parts.joined(separator: ", "))"
+        // The total has no separate singular form.
+        let total = breakdown.total
+        let heading = strings.form(for: total) == .few ? strings.itemsFew : strings.itemsFormat
+        let title = String(format: heading, total)
+        return parts.isEmpty ? title : title + ": " + parts.joined(separator: ", ")
     }
 }
 
@@ -1203,26 +1260,32 @@ enum ShelfEdgeDragSupport {
     /// counts either, so parking over a Dock icon to drop there doesn't
     /// also peek the shelf.
     static func match(at point: CGPoint, screens: [ShelfEdgeScreen], distance: CGFloat) -> ShelfEdgeMatch? {
-        let ordered = screens.enumerated().sorted {
-            distanceSquared(from: point, to: $0.element.frame) < distanceSquared(from: point, to: $1.element.frame)
-        }
-        for (index, screen) in ordered {
+        // Rank only eligible matches. Strict improvement preserves display
+        // order at a tie, including points inside overlapping screens.
+        var nearest: (match: ShelfEdgeMatch, squared: CGFloat)?
+        for (index, screen) in screens.enumerated() {
             let frame = screen.frame
             guard frame.width > 0, frame.height > 0,
                   point.x >= frame.minX - distance, point.x <= frame.maxX + distance,
-                  point.y >= frame.minY - distance, point.y <= frame.maxY + distance
-            else { continue }
-            let others = screens.enumerated().compactMap { $0.offset == index ? nil : $0.element.frame }
-            let nearLeft = point.x <= frame.minX + distance
-                && point.x >= screen.visibleFrame.minX
-                && !hasNeighbor(at: CGPoint(x: frame.minX - distance - 1, y: point.y), frames: others)
-            if nearLeft { return ShelfEdgeMatch(edge: .left, screen: frame) }
-            let nearRight = point.x >= frame.maxX - distance
-                && point.x <= screen.visibleFrame.maxX
-                && !hasNeighbor(at: CGPoint(x: frame.maxX + distance + 1, y: point.y), frames: others)
-            if nearRight { return ShelfEdgeMatch(edge: .right, screen: frame) }
+                  point.y >= frame.minY - distance, point.y <= frame.maxY + distance else { continue }
+
+            let squared = distanceSquared(from: point, to: frame)
+            if let nearest, squared >= nearest.squared { continue }
+            let left = point.x >= screen.visibleFrame.minX && point.x <= frame.minX + distance
+            let right = point.x <= screen.visibleFrame.maxX && point.x >= frame.maxX - distance
+            guard left || right else { continue }
+
+            let others = screens.indices.compactMap { $0 == index ? nil : screens[$0].frame }
+            func exposed(_ x: CGFloat) -> Bool {
+                !hasNeighbor(at: CGPoint(x: x, y: point.y), frames: others)
+            }
+            if left && exposed(frame.minX - distance - 1) {
+                nearest = (ShelfEdgeMatch(edge: .left, screen: frame), squared)
+            } else if right && exposed(frame.maxX + distance + 1) {
+                nearest = (ShelfEdgeMatch(edge: .right, screen: frame), squared)
+            }
         }
-        return nil
+        return nearest?.match
     }
 
     /// Whether the point is still within `distance` of the same edge and
@@ -1330,15 +1393,14 @@ enum ShelfDockDragSupport {
                                 panelFrame: CGRect?,
                                 anchorFrame: CGRect?,
                                 screenFrame: CGRect?) -> Bool {
-        if isProximate, let panelFrame, panelFrame.width > 0, panelFrame.height > 0 {
-            return panelFrame.insetBy(dx: -retreatMargin, dy: -retreatMargin).contains(point)
+        let target: CGRect?
+        switch panelFrame {
+        case let frame? where isProximate && frame.width > 0 && frame.height > 0:
+            target = frame.insetBy(dx: -retreatMargin, dy: -retreatMargin)
+        default:
+            target = triggerFrame(pillFrame: panelFrame, anchorFrame: anchorFrame, screenFrame: screenFrame)
         }
-        guard let target = triggerFrame(pillFrame: panelFrame,
-                                       anchorFrame: anchorFrame,
-                                       screenFrame: screenFrame) else {
-            return false
-        }
-        return target.contains(point)
+        return target?.contains(point) == true
     }
 
     /// Whether a dwell that began at `since` has lasted long enough to count
@@ -1410,17 +1472,29 @@ extension ShelfPersistedItem {
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(id: try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
-                  kind: try container.decode(Kind.self, forKey: .kind),
-                  title: try container.decodeIfPresent(String.self, forKey: .title) ?? "",
-                  text: try container.decodeIfPresent(String.self, forKey: .text),
-                  url: try container.decodeIfPresent(String.self, forKey: .url),
-                  path: try container.decodeIfPresent(String.self, forKey: .path),
-                  bookmark: try container.decodeIfPresent(Data.self, forKey: .bookmark),
-                  children: try container.decodeIfPresent([FailableShelfPersistedItem].self, forKey: .children)?
-                      .compactMap(\.value),
-                  pinned: try container.decodeIfPresent(Bool.self, forKey: .pinned))
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        func optional<T: Decodable>(_ key: CodingKeys) throws -> T? {
+            try fields.decodeIfPresent(T.self, forKey: key)
+        }
+
+        // Decode children one at a time. Preserve an explicit empty array,
+        // even when every child belongs to a newer format.
+        func readChildren() throws -> [ShelfPersistedItem]? {
+            guard fields.contains(.children), try !fields.decodeNil(forKey: .children) else { return nil }
+            var list = try fields.nestedUnkeyedContainer(forKey: .children)
+            var children: [ShelfPersistedItem] = []
+            while !list.isAtEnd {
+                if let item = try list.decode(FailableShelfPersistedItem.self).value {
+                    children.append(item)
+                }
+            }
+            return children
+        }
+
+        try self.init(id: optional(.id) ?? UUID(), kind: fields.decode(Kind.self, forKey: .kind),
+                      title: optional(.title) ?? "", text: optional(.text), url: optional(.url),
+                      path: optional(.path), bookmark: optional(.bookmark),
+                      children: readChildren(), pinned: optional(.pinned))
     }
 }
 
@@ -1467,17 +1541,22 @@ enum ShelfPersistenceSupport {
     /// lost an entry that way comes back as `.partial`, not `.items`.
     static func load(_ data: Data?) -> ShelfStoreLoad {
         guard let data else { return .items([]) }
-        guard let decoded = try? JSONDecoder().decode([FailableShelfPersistedItem].self,
-                                                      from: data) else { return .unreadable }
-        let items = decoded.compactMap(\.value)
-        // A stored list where nothing survived is a shelf this build cannot
-        // read (a downgrade past a format change), not one the user emptied.
-        if !decoded.isEmpty, items.isEmpty { return .unreadable }
-        // Counted rather than read off `decoded.count`: an entry can also drop
-        // itself inside a batch, and its payload file is as real as a top-level
-        // one's. The blob kept still points at every dropped entry's file.
-        let stored = storedEntryCount(try? JSONSerialization.jsonObject(with: data))
-        return stored == readEntryCount(items) ? .items(items) : .partial(items)
+        do {
+            let entries = try JSONDecoder().decode([FailableShelfPersistedItem].self, from: data)
+            guard !entries.isEmpty else { return .items([]) }
+
+            let recovered = entries.compactMap(\.value)
+            guard !recovered.isEmpty else { return .unreadable }
+            guard recovered.count == entries.count else { return .partial(recovered) }
+
+            // Even a surviving batch may have lost children. Only a complete
+            // tree is safe to write back over the original store.
+            let tree = try? JSONSerialization.jsonObject(with: data)
+            guard storedEntryCount(tree) == readEntryCount(recovered) else { return .partial(recovered) }
+            return .items(recovered)
+        } catch {
+            return .unreadable
+        }
     }
 
     /// Entries the blob describes at every depth, readable or not.
@@ -1554,9 +1633,24 @@ enum ShelfPersistenceSupport {
     static func sanitized(_ items: [ShelfPersistedItem],
                           fileExists: (String) -> Bool,
                           resolveBookmark: (Data) -> String? = { _ in nil }) -> [ShelfPersistedItem] {
-        var remainingLeaves = maxLeaves
-        return sanitized(items, depth: 0, remainingLeaves: &remainingLeaves,
-                         fileExists: fileExists, resolveBookmark: resolveBookmark)
+        var budget = maxLeaves
+        func visit(_ rows: [ShelfPersistedItem], level: Int) -> [ShelfPersistedItem] {
+            guard level < maxDepth else { return [] }
+            var kept: [ShelfPersistedItem] = []
+            for row in rows {
+                if budget == 0 { break }
+                if row.kind == .batch {
+                    let children = visit(row.children ?? [], level: level + 1)
+                    guard let pile = restoredPile(row, containing: children) else { continue }
+                    kept.append(pile)
+                } else if let leaf = restoredLeaf(row, exists: fileExists, lookup: resolveBookmark) {
+                    kept.append(leaf)
+                    budget -= 1
+                }
+            }
+            return kept
+        }
+        return visit(items, level: 0)
     }
 
     /// For a path under /Volumes, the volume root directory that must exist
@@ -1581,64 +1675,42 @@ enum ShelfPersistenceSupport {
         return url.path
     }
 
-    private static func sanitized(_ items: [ShelfPersistedItem],
-                                  depth: Int,
-                                  remainingLeaves: inout Int,
-                                  fileExists: (String) -> Bool,
-                                  resolveBookmark: (Data) -> String?) -> [ShelfPersistedItem] {
-        guard depth < maxDepth else { return [] }
-        var result: [ShelfPersistedItem] = []
-        for item in items {
-            guard remainingLeaves > 0 else { break }
-            switch item.kind {
-            case .file:
-                guard let path = item.path, ShelfFileResolution.isAbsolutePath(path) else { continue }
-                var keptPath = path
-                var keptTitle = item.title
-                if !fileExists(path) {
-                    guard let bookmark = item.bookmark,
-                          let healed = resolveBookmark(bookmark),
-                          fileExists(healed) else { continue }
-                    // A race at the new path must leave the original record
-                    // available for a later retry, including its pin and title.
-                    if item.restoredFile?.verifiedReference(to: URL(fileURLWithPath: healed)) != nil {
-                        keptPath = healed
-                        keptTitle = (healed as NSString).lastPathComponent
-                    }
-                }
-                remainingLeaves -= 1
-                result.append(ShelfPersistedItem(id: item.id, kind: .file, title: keptTitle,
-                                                 path: keptPath, bookmark: item.bookmark,
-                                                 pinned: item.pinned))
-            case .text:
-                guard let text = item.text,
-                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                remainingLeaves -= 1
-                result.append(ShelfPersistedItem(id: item.id, kind: .text, title: item.title,
-                                                 text: String(text.prefix(maxTextLength)),
-                                                 pinned: item.pinned))
-            case .link:
-                guard let raw = item.url, let url = URL(string: raw),
-                      url.scheme != nil, !url.isFileURL else { continue }
-                remainingLeaves -= 1
-                result.append(ShelfPersistedItem(id: item.id, kind: .link, title: item.title, url: raw,
-                                                 pinned: item.pinned))
-            case .batch:
-                let children = sanitized(item.children ?? [], depth: depth + 1,
-                                         remainingLeaves: &remainingLeaves,
-                                         fileExists: fileExists, resolveBookmark: resolveBookmark)
-                if children.isEmpty { continue }
-                if children.count == 1 {
-                    // The survivor inherits the pile's pin, as it does live.
-                    var survivor = children[0]
-                    if item.pinned == true { survivor.pinned = true }
-                    result.append(survivor)
-                    continue
-                }
-                result.append(ShelfPersistedItem(id: item.id, kind: .batch, title: item.title,
-                                                 children: children, pinned: item.pinned))
-            }
+    private static func restoredPile(_ row: ShelfPersistedItem,
+                                     containing children: [ShelfPersistedItem]) -> ShelfPersistedItem? {
+        guard var first = children.first else { return nil }
+        if children.count > 1 {
+            return .init(id: row.id, kind: .batch, title: row.title, children: children, pinned: row.pinned)
         }
-        return result
+        if row.pinned == true { first.pinned = true }
+        return first
+    }
+
+    private static func restoredLeaf(_ row: ShelfPersistedItem, exists: (String) -> Bool,
+                                     lookup: (Data) -> String?) -> ShelfPersistedItem? {
+        // Rebuild from the fields for this kind only. Never retain children on a leaf.
+        var clean = ShelfPersistedItem(id: row.id, kind: row.kind, title: row.title, pinned: row.pinned)
+        switch row.kind {
+        case .batch: return nil
+        case .link:
+            guard let value = row.url, let link = URL(string: value), !link.isFileURL, link.scheme != nil else {
+                return nil
+            }
+            clean.url = value
+        case .text:
+            guard let value = row.text,
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            clean.text = String(value.prefix(maxTextLength))
+        case .file:
+            guard let original = row.path, ShelfFileResolution.isAbsolutePath(original) else { return nil }
+            clean.path = original
+            clean.bookmark = row.bookmark
+            if exists(original) { return clean }
+            guard let moved = row.bookmark.flatMap(lookup), exists(moved) else { return nil }
+            // Keep the old record for retry if identity changed during the move.
+            guard row.restoredFile?.verifiedReference(to: URL(fileURLWithPath: moved)) != nil else { return clean }
+            return .init(id: row.id, kind: .file, title: (moved as NSString).lastPathComponent,
+                         path: moved, bookmark: row.bookmark, pinned: row.pinned)
+        }
+        return clean
     }
 }

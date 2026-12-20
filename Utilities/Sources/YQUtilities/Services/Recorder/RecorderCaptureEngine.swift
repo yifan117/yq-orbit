@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
+// YQ modification 2026-12-20 — Separate stream configuration from startup and share cancellation cleanup.
 
 import AVFoundation
 import AppKit
@@ -90,6 +92,65 @@ final class RecorderCaptureEngine: NSObject {
         }
         guard let filter = preparedFilter else { return .noContent }
 
+        let configuration = Self.configuration(for: region, frameRate: frameRate, capturesSystemAudio: capturesSystemAudio)
+        let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+        var outputs: [SCStreamOutputType] = []
+        if region != nil { outputs.append(.screen) }
+        if capturesSystemAudio { outputs.append(.audio) }
+        do {
+            for type in outputs { try stream.addStreamOutput(self, type: type, sampleHandlerQueue: queue) }
+            guard !isCancelled(), reserve(stream) else { return .streamFailed }
+            willStartCapture(CMClockGetTime(CMClockGetHostTimeClock()))
+            try await stream.startCapture()
+        } catch {
+            let failure = Self.failure(for: error)
+            await abandon(stream)
+            return failure
+        }
+        guard !isCancelled() else {
+            await abandon(stream)
+            return .streamFailed
+        }
+        let running = lifecycleLock.withLock { self.stream === stream && lifecycle.didStart() }
+        if running { return nil }
+        await drain(stream)
+        return .streamFailed
+    }
+
+    private func reserve(_ candidate: SCStream) -> Bool {
+        lifecycleLock.withLock {
+            guard stream == nil, lifecycle.beginStart() else { return false }
+            stream = candidate
+            return true
+        }
+    }
+
+    private func abandon(_ candidate: SCStream) async {
+        lifecycleLock.withLock {
+            lifecycle.stop()
+            if stream === candidate { stream = nil }
+        }
+        await drain(candidate)
+    }
+
+    func stop() async {
+        let active = lifecycleLock.withLock { () -> SCStream? in
+            lifecycle.stop()
+            defer { stream = nil }
+            return stream
+        }
+        await drain(active)
+    }
+
+    private func drain(_ active: SCStream?) async {
+        try? await active?.stopCapture()
+        // A callback already admitted by the lifecycle must reach the
+        // writer before the session enqueues its final barrier.
+        queue.sync {}
+    }
+
+    private static func configuration(for region: RecorderSupport.Region?, frameRate: Int,
+                                      capturesSystemAudio: Bool) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         if let region {
             configuration.width = Int(region.pixelRect.width)
@@ -114,7 +175,7 @@ final class RecorderCaptureEngine: NSObject {
             configuration.ignoreShadowsDisplay = true
             configuration.ignoreShadowsSingleWindow = true
             if region.windowID == nil {
-                configuration.sourceRect = Self.sourceRect(for: region)
+                configuration.sourceRect = region.displayPointRect
             }
         } else {
             // A legitimate display filter, but no screen output or video encoder.
@@ -131,72 +192,7 @@ final class RecorderCaptureEngine: NSObject {
             configuration.excludesCurrentProcessAudio = true
         }
 
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        do {
-            if region != nil {
-                try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-            }
-            if capturesSystemAudio {
-                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
-            }
-            guard !isCancelled() else { return .streamFailed }
-            let willStart = lifecycleLock.withLock { () -> Bool in
-                guard self.stream == nil, lifecycle.beginStart() else { return false }
-                self.stream = stream
-                return true
-            }
-            guard willStart else { return .streamFailed }
-            willStartCapture(CMClockGetTime(CMClockGetHostTimeClock()))
-            try await stream.startCapture()
-        } catch {
-            let failure = Self.failure(for: error)
-            lifecycleLock.withLock {
-                lifecycle.stop()
-                if self.stream === stream { self.stream = nil }
-            }
-            await stopAndDrain(stream)
-            return failure
-        }
-
-        if isCancelled() {
-            lifecycleLock.withLock {
-                lifecycle.stop()
-                if self.stream === stream { self.stream = nil }
-            }
-            await stopAndDrain(stream)
-            return .streamFailed
-        }
-
-        let didStart = lifecycleLock.withLock { () -> Bool in
-            guard self.stream === stream, lifecycle.didStart() else { return false }
-            return true
-        }
-        guard didStart else {
-            await stopAndDrain(stream)
-            return .streamFailed
-        }
-        return nil
-    }
-
-    /// Stops the stream and waits for it, so the writer can finish knowing no
-    /// further buffer is on its way.
-    func stop() async {
-        let stream = lifecycleLock.withLock { () -> SCStream? in
-            lifecycle.stop()
-            let stream = self.stream
-            self.stream = nil
-            return stream
-        }
-        if let stream { try? await stream.stopCapture() }
-        // A callback may already have passed its lifecycle check. Draining its
-        // serial queue makes it enqueue into the writer before the session's
-        // own writer barrier and finalization.
-        queue.sync {}
-    }
-
-    private func stopAndDrain(_ stream: SCStream) async {
-        try? await stream.stopCapture()
-        queue.sync {}
+        return configuration
     }
 
     // MARK: - Filter
@@ -204,38 +200,29 @@ final class RecorderCaptureEngine: NSObject {
     private static func filter(for region: RecorderSupport.Region,
                                in content: SCShareableContent,
                                excluding windowNumbers: [Int]) -> SCContentFilter? {
-        if let windowID = region.windowID,
-           let window = content.windows.first(where: { $0.windowID == windowID }) {
-            return SCContentFilter(desktopIndependentWindow: window)
+        let windows = content.windows
+        if let target = region.windowID, let match = windows.first(where: { $0.windowID == target }) {
+            return SCContentFilter(desktopIndependentWindow: match)
         }
-        guard let display = content.displays.first(where: { $0.displayID == region.displayID })
-        else { return nil }
-        let excluded = Set(windowNumbers.map { CGWindowID($0) })
-        let ownPID = NSRunningApplication.current.processIdentifier
-        let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
-        guard let ownApplication = content.applications.first(where: { $0.processID == ownPID })
-                ?? ownWindows.compactMap(\.owningApplication).first else { return nil }
-        let exceptedIDs = RecorderSupport.exceptedOwnWindowIDs(
-            ownWindowIDs: Set(ownWindows.map(\.windowID)),
-            protectedWindowIDs: excluded
-        )
-        let ordinaryWindows = ownWindows.filter { exceptedIDs.contains($0.windowID) }
-        return SCContentFilter(display: display,
-                               excludingApplications: [ownApplication],
-                               exceptingWindows: ordinaryWindows)
-    }
 
-    /// The recorded area inside the display, in points with a top-left origin,
-    /// which is the space ScreenCaptureKit reads `sourceRect` in.
-    private static func sourceRect(for region: RecorderSupport.Region) -> CGRect {
-        let scale = region.scale > 0 ? region.scale : 1
-        return CGRect(x: region.pixelRect.origin.x / scale,
-                      y: region.pixelRect.origin.y / scale,
-                      width: region.pixelRect.width / scale,
-                      height: region.pixelRect.height / scale)
+        // Display capture excludes the whole app, including future overlays. Admit
+        // only ordinary windows present in this snapshot, in their original order.
+        guard let display = content.displays.first(where: { $0.displayID == region.displayID }) else {
+            return nil
+        }
+        let pid = NSRunningApplication.current.processIdentifier
+        let protected = Set(windowNumbers.lazy.map { CGWindowID($0) })
+        var application = content.applications.first { $0.processID == pid }
+        var exceptions: [SCWindow] = []
+        for window in windows {
+            guard let owner = window.owningApplication, owner.processID == pid else { continue }
+            if application == nil { application = owner }
+            if !protected.contains(window.windowID) { exceptions.append(window) }
+        }
+        guard let application else { return nil }
+        return SCContentFilter(display: display, excludingApplications: [application],
+                               exceptingWindows: exceptions)
     }
-
-    // MARK: - Errors
 
     private static func failure(for error: Error) -> RecorderFailure {
         let nsError = error as NSError
@@ -273,32 +260,39 @@ final class RecorderAudioDeviceWatch: @unchecked Sendable {
     private func observe(_ selector: AudioObjectPropertySelector) -> Bool {
         let address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
                                                  mElement: kAudioObjectPropertyElementMain)
-        let system = AudioObjectID(kAudioObjectSystemObject)
-        func device() -> AudioObjectID? {
-            var property = address
-            var id = AudioObjectID(0)
-            var size = UInt32(MemoryLayout.size(ofValue: id))
-            return AudioObjectGetPropertyData(system, &property, 0, nil, &size, &id) == noErr ? id : nil
-        }
-        guard let original = device() else { return false }
+        guard let baseline = Self.defaultDevice(at: address) else { return false }
+
         let check = { [weak self] in
-            guard let current = device(), current != original else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                let callback = self.lock.withLock {
-                    defer { self.onChange = nil }
-                    return self.onChange
-                }
-                callback?()
-            }
+            guard let device = Self.defaultDevice(at: address), device != baseline else { return }
+            DispatchQueue.main.async { [weak self] in self?.deliverDeviceChange() }
         }
         let listener: AudioObjectPropertyListenerBlock = { _, _ in check() }
         var property = address
-        guard AudioObjectAddPropertyListenerBlock(system, &property, Self.queue, listener) == noErr else { return false }
+        let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
+                                                         &property, Self.queue, listener)
+        guard status == noErr else { return false }
         listeners.append((address, listener))
-        // The default could have changed between the baseline and registration.
-        check()
+        check() // Cover a change during registration.
         return true
+    }
+
+    private static func defaultDevice(at address: AudioObjectPropertyAddress) -> AudioObjectID? {
+        var property = address
+        var value: AudioObjectID = 0
+        var bytes = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &property,
+                                                0, nil, &bytes, &value)
+        return status == noErr ? value : nil
+    }
+
+    private func deliverDeviceChange() {
+        // Input and output share one notification. Stop can still withdraw
+        // it while delivery is queued, and the callback can itself call stop.
+        let callback = lock.withLock {
+            defer { onChange = nil }
+            return onChange
+        }
+        callback?()
     }
 
     func stop() {
@@ -338,36 +332,42 @@ final class RecorderMicrophoneCapture: NSObject,
     private var observers: [NSObjectProtocol] = []
 
     func start(synchronizingTo clock: CMClock) async -> Bool {
-        await withCheckedContinuation { continuation in
+        await withCheckedContinuation { reply in
             queue.async { [self] in
-                guard configureIfNeeded() else {
-                    continuation.resume(returning: false)
-                    return
-                }
-                targetClock = clock
-                if observers.isEmpty {
-                    for name in [AVCaptureSession.runtimeErrorNotification,
-                                 AVCaptureSession.wasInterruptedNotification] {
-                        observers.append(NotificationCenter.default.addObserver(
-                            forName: name, object: session, queue: .main) { [weak self] _ in
-                                self?.onUnavailable?()
-                            })
-                    }
-                }
-                session.startRunning()
-                continuation.resume(returning: session.isRunning)
+                reply.resume(returning: startOnQueue(clock))
             }
         }
     }
 
+    private func startOnQueue(_ clock: CMClock) -> Bool {
+        guard configureIfNeeded() else { return false }
+        targetClock = clock
+        if observers.isEmpty {
+            let failures = [AVCaptureSession.runtimeErrorNotification,
+                            AVCaptureSession.wasInterruptedNotification]
+            observers = failures.map { name in
+                NotificationCenter.default.addObserver(forName: name, object: session, queue: .main) {
+                    [weak self] _ in self?.onUnavailable?()
+                }
+            }
+        }
+        session.startRunning()
+        return session.isRunning
+    }
+
     func stop() async {
-        await withCheckedContinuation { continuation in
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             queue.async { [self] in
-                observers.forEach(NotificationCenter.default.removeObserver)
+                defer {
+                    targetClock = nil
+                    done.resume()
+                }
+                // Disconnect failure notifications before stopping the session.
+                let center = NotificationCenter.default
+                for token in observers { center.removeObserver(token) }
                 observers.removeAll()
-                if session.isRunning { session.stopRunning() }
-                targetClock = nil
-                continuation.resume()
+                guard session.isRunning else { return }
+                session.stopRunning()
             }
         }
     }
@@ -375,15 +375,28 @@ final class RecorderMicrophoneCapture: NSObject,
     deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 
     private func configureIfNeeded() -> Bool {
-        if configured { return true }
-        guard let device = AVCaptureDevice.default(for: .audio),
-              let input = try? AVCaptureDeviceInput(device: device)
-        else { return false }
+        if !configured {
+            guard let microphone = AVCaptureDevice.default(for: .audio),
+                  let input = try? AVCaptureDeviceInput(device: microphone) else { return false }
+            configured = connect(input, to: Self.microphoneOutput())
+        }
+        return configured
+    }
 
+    private func connect(_ input: AVCaptureDeviceInput, to output: AVCaptureAudioDataOutput) -> Bool {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        // Preflight both ends before mutating the session so a retry starts clean.
+        guard session.canAddInput(input), session.canAddOutput(output) else { return false }
+        session.addInput(input)
+        session.addOutput(output)
+        output.setSampleBufferDelegate(self, queue: queue)
+        return true
+    }
+
+    private static func microphoneOutput() -> AVCaptureAudioDataOutput {
+        // Interleaved Float32 for every device, retaining its rate and channels.
         let output = AVCaptureAudioDataOutput()
-        // USB microphones can expose integer PCM while the audio system runs
-        // in Float32. Request one representation before handing samples off,
-        // leaving the device's sample rate and channel layout intact.
         output.audioSettings = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVLinearPCMBitDepthKey: 32,
@@ -391,14 +404,7 @@ final class RecorderMicrophoneCapture: NSObject,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false,
         ]
-        session.beginConfiguration()
-        defer { session.commitConfiguration() }
-        guard session.canAddInput(input), session.canAddOutput(output) else { return false }
-        session.addInput(input)
-        session.addOutput(output)
-        output.setSampleBufferDelegate(self, queue: queue)
-        configured = true
-        return true
+        return output
     }
 
     func captureOutput(_ output: AVCaptureOutput,
@@ -422,24 +428,23 @@ extension RecorderCaptureEngine: SCStreamOutput {
     func stream(_ stream: SCStream,
                 didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
-        guard lifecycleLock.withLock({
+        let active = lifecycleLock.withLock {
             lifecycle.acceptsSamples && self.stream === stream
-        }),
-              CMSampleBufferIsValid(sampleBuffer),
-              let clock = stream.synchronizationClock else { return }
-        let kind: Kind
-        switch type {
-        case .screen:
-            guard Self.carriesPixels(sampleBuffer) else { return }
-            kind = .video
-        case .audio:
-            kind = .systemAudio
-        default:
-            return
         }
-        guard let synchronized = RecorderSampleTiming.converted(sampleBuffer,
-            from: clock, to: CMClockGetHostTimeClock()) else { return }
-        delegate?.captureEngine(self, didOutput: synchronized, of: kind)
+        guard active, CMSampleBufferIsValid(sampleBuffer),
+              let source = stream.synchronizationClock,
+              let kind = Self.sampleKind(type, buffer: sampleBuffer),
+              let sample = RecorderSampleTiming.converted(sampleBuffer, from: source,
+                                                           to: CMClockGetHostTimeClock()) else { return }
+        delegate?.captureEngine(self, didOutput: sample, of: kind)
+    }
+
+    private static func sampleKind(_ type: SCStreamOutputType, buffer: CMSampleBuffer) -> Kind? {
+        switch type {
+        case .audio: return .systemAudio
+        case .screen: return carriesPixels(buffer) ? .video : nil
+        default: return nil
+        }
     }
 
     /// A screen buffer only counts when the display actually changed and the
@@ -459,17 +464,21 @@ extension RecorderCaptureEngine: SCStreamOutput {
 
 extension RecorderCaptureEngine: SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let shouldReport = lifecycleLock.withLock { () -> Bool in
-            guard lifecycle.acceptsSamples, self.stream === stream else { return false }
-            lifecycle.stop()
-            self.stream = nil
-            return true
-        }
-        guard shouldReport else { return }
-        let failure = Self.failure(for: error)
+        guard endUnexpectedly(stream) else { return }
+        let reason = Self.failure(for: error)
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.delegate?.captureEngine(self, didStopWith: failure)
+            guard let engine = self else { return }
+            engine.delegate?.captureEngine(engine, didStopWith: reason)
+        }
+    }
+
+    // Only the first error for the current stream can win against an explicit stop.
+    private func endUnexpectedly(_ candidate: SCStream) -> Bool {
+        lifecycleLock.withLock {
+            guard stream === candidate, lifecycle.acceptsSamples else { return false }
+            lifecycle.stop()
+            stream = nil
+            return true
         }
     }
 }

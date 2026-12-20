@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Express invalid sample retention as a bounded cache update.
+// Modified by YQ Software Solutions on 2026-12-20: select the hottest available mapped region in one pass.
 
 import Darwin
 import Foundation
@@ -135,47 +137,38 @@ enum TemperatureSensorSelector {
 
     static func displayedCPUTemperature(readings: [(key: String, value: Double)],
                                         platform: CPUTemperaturePlatform) -> Double? {
-        let valid = readings.filter { isPlausibleTemperature($0.value) }
-        guard !valid.isEmpty else { return nil }
-
-        let core = valid.filter { isCPUCoreKey($0.key, platform: platform) }
-        if let value = core.map({ $0.value }).max() {
-            return value
+        let mapped = coreKeys(for: platform)
+        var hottest: Double?
+        var fallback: Double?
+        // The display may use auxiliary sensors if all mapped regions are
+        // missing. Fan control still requires its own validated sensor set.
+        for (key, value) in readings where isPlausibleTemperature(value) {
+            if mapped.contains(key) {
+                hottest = max(hottest ?? value, value)
+            } else if hottest == nil {
+                fallback = max(fallback ?? value, value)
+            }
         }
-        // Not every Mac carries the sensors its chip generation is mapped to.
-        // One that does not showed the hottest reading of its CPU families
-        // instead, for as long as the app has had this panel, until 3.3.3
-        // restricted the answer to the mapped sensors and left those Macs with
-        // nothing. This is that reading, restored exactly. Fan control is a
-        // separate decision and keeps requiring its own mapped readings.
-        return valid.map { $0.value }.max()
+        return hottest ?? fallback
     }
 
     static func hasCPUCoreSet(platform: CPUTemperaturePlatform) -> Bool {
-        switch platform {
-        case .appleM1Family, .appleM2Family, .appleM3Family, .appleM4Family,
-             .appleM4ProFamily, .appleM4MaxFamily, .appleM5Family:
-            return true
-        case .unmappedAppleSilicon, .generic: return false
-        }
+        !coreKeys(for: platform).isEmpty
     }
 
     static func isCPUCoreKey(_ key: String, platform: CPUTemperaturePlatform) -> Bool {
+        coreKeys(for: platform).contains(key)
+    }
+
+    private static func coreKeys(for platform: CPUTemperaturePlatform) -> Set<String> {
         switch platform {
-        case .appleM1Family:
-            return appleM1CPUCoreKeys.contains(key)
-        case .appleM2Family:
-            return appleM2CPUCoreKeys.contains(key)
-        case .appleM3Family:
-            return appleM3CPUCoreKeys.contains(key)
-        case .appleM4Family:
-            return appleM4CPUCoreKeys.contains(key)
-        case .appleM4ProFamily, .appleM4MaxFamily:
-            return appleM4ProMaxCPUCoreKeys.contains(key)
-        case .appleM5Family:
-            return appleM5CPUCoreKeys.contains(key)
-        case .unmappedAppleSilicon, .generic:
-            return false
+        case .appleM1Family: return appleM1CPUCoreKeys
+        case .appleM2Family: return appleM2CPUCoreKeys
+        case .appleM3Family: return appleM3CPUCoreKeys
+        case .appleM4Family: return appleM4CPUCoreKeys
+        case .appleM4ProFamily, .appleM4MaxFamily: return appleM4ProMaxCPUCoreKeys
+        case .appleM5Family: return appleM5CPUCoreKeys
+        case .generic, .unmappedAppleSilicon: return []
         }
     }
 
@@ -192,16 +185,12 @@ enum TemperatureSensorSelector {
                                       minimum: Double = 1) -> Double? {
         if let reading, reading > 1, reading >= minimum, reading < 125 {
             cache = CachedSensorReading(value: reading, updatedAt: now, missedSamples: 0)
-            return reading
+        } else if let held = cache, held.missedSamples < 4, now - held.updatedAt <= maxAge {
+            cache?.missedSamples += 1
+        } else {
+            cache = nil
         }
-        guard var cached = cache else { return nil }
-        cached.missedSamples += 1
-        if cached.missedSamples <= 4, now - cached.updatedAt <= maxAge {
-            cache = cached
-            return cached.value
-        }
-        cache = nil
-        return nil
+        return cache?.value
     }
 
     private static func appleSiliconGeneration(in brand: String) -> Int? {

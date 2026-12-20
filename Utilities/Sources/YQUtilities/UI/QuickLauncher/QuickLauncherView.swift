@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import SwiftUI
 
@@ -210,19 +211,8 @@ struct QuickLauncherView: View {
     /// tile in view.
     @ViewBuilder private var grid: some View {
         if let notchSize, !launcher.isEditing {
-            let rows = NotchLayout.railRows(count: launcher.visibleItems.count,
-                                            perRow: NotchLayout.railCapacity(width: notchSize.width, itemWidth: NotchLayout.toolWidth,
-                                                                             spacing: NotchLayout.toolSpacing),
-                                            rowHeight: NotchLayout.toolHeight, spacing: NotchLayout.toolSpacing, height: notchSize.height)
-            let titleInset = NotchLayout.toolTitleInset(count: launcher.visibleItems.count, rows: rows, width: notchSize.width)
-            NotchRail(items: launcher.visibleItems, rows: rows, itemWidth: NotchLayout.toolWidth, width: notchSize.width,
-                      spacing: NotchLayout.toolSpacing, leastSpacing: NotchLayout.toolLeastSpacing,
-                      rowSpacing: NotchLayout.toolSpacing,
-                      scrollTarget: launcher.keyboardIndex.flatMap { index in
-                          launcher.visibleItems.indices.contains(index) ? launcher.visibleItems[index].id : nil
-                      }) { item in
-                cell(item, titleInset: titleInset).frame(height: NotchLayout.toolHeight)
-            }
+            // Resolve sizing and keyboard focus against the same visible list.
+            toolRail(launcher.visibleItems, size: notchSize)
         } else {
             LazyVGrid(columns: columns, spacing: notchSize == nil ? 10 : 6) {
                 ForEach(launcher.visibleItems) { item in
@@ -234,6 +224,21 @@ struct QuickLauncherView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func toolRail(_ items: [QuickLauncherItem], size: CGSize) -> some View {
+        let spacing = NotchLayout.toolSpacing
+        let capacity = NotchLayout.railCapacity(width: size.width, itemWidth: NotchLayout.toolWidth,
+                                               spacing: spacing)
+        let rows = NotchLayout.railRows(count: items.count, perRow: capacity, rowHeight: NotchLayout.toolHeight,
+                                        spacing: spacing, height: size.height)
+        let titleInset = NotchLayout.toolTitleInset(count: items.count, rows: rows, width: size.width)
+        let target = launcher.keyboardIndex.flatMap { items.indices.contains($0) ? items[$0].id : nil }
+        return NotchRail(items: items, rows: rows, itemWidth: NotchLayout.toolWidth, width: size.width,
+                         spacing: spacing, leastSpacing: NotchLayout.toolLeastSpacing,
+                         rowSpacing: spacing, scrollTarget: target) { item in
+            cell(item, titleInset: titleInset).frame(height: NotchLayout.toolHeight)
         }
     }
 
@@ -571,38 +576,49 @@ struct QuickLauncherView: View {
 struct FlowLayoutLite: Layout {
     var spacing: CGFloat = 6
 
+    // Keep the wrapping decision identical for measurement and placement,
+    // including a first item wider than the entire proposed row.
+    private struct Flow {
+        let left: CGFloat
+        let right: CGFloat
+        let spacing: CGFloat
+        private var cursor: CGPoint
+        private var tallest: CGFloat = 0
+
+        init(origin: CGPoint, right: CGFloat, spacing: CGFloat) {
+            left = origin.x
+            self.right = right
+            self.spacing = spacing
+            cursor = origin
+        }
+
+        var bottom: CGFloat { cursor.y + tallest }
+
+        mutating func append(_ size: CGSize) -> CGPoint {
+            if cursor.x > left && cursor.x + size.width > right {
+                cursor.x = left
+                cursor.y += tallest + spacing
+                tallest = 0
+            }
+            let placement = cursor
+            tallest = max(tallest, size.height)
+            cursor.x += size.width + spacing
+            return placement
+        }
+    }
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let width = proposal.width ?? 380
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0, x + size.width > width {
-                x = 0
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
-        }
-        return CGSize(width: width, height: y + rowHeight)
+        var flow = Flow(origin: .zero, right: width, spacing: spacing)
+        for child in subviews { _ = flow.append(child.sizeThatFits(.unspecified)) }
+        return CGSize(width: width, height: flow.bottom)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX
-        var y = bounds.minY
-        var rowHeight: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX, x + size.width > bounds.maxX {
-                x = bounds.minX
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            subview.place(at: CGPoint(x: x, y: y), proposal: .unspecified)
-            x += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
+        var flow = Flow(origin: CGPoint(x: bounds.minX, y: bounds.minY), right: bounds.maxX, spacing: spacing)
+        for child in subviews {
+            let point = flow.append(child.sizeThatFits(.unspecified))
+            child.place(at: point, proposal: .unspecified)
         }
     }
 }

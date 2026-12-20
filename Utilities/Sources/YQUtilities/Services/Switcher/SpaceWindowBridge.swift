@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions, 20 December 2026. Separate focus delivery from failed-handoff recovery.
 
 import AppKit
 import ApplicationServices
@@ -39,16 +41,19 @@ enum SpaceWindowBridge {
     }
 
     static func allWindowIDs() -> Set<CGWindowID>? {
-        guard let list = windowIDList(),
-              CFArrayGetCount(list) > 0 else { return nil }
-        var ids: Set<CGWindowID> = []
-        ids.reserveCapacity(CFArrayGetCount(list))
-        for index in 0..<CFArrayGetCount(list) {
-            guard let id = CGWindowID(exactly: UInt(bitPattern: CFArrayGetValueAtIndex(list, index))),
-                  id != kCGNullWindowID else { return nil }
-            ids.insert(id)
+        guard let raw = windowIDList() else { return nil }
+        let count = CFArrayGetCount(raw)
+        guard count != 0 else { return nil }
+
+        // The array holds integer bits, not CF objects. Never publish a
+        // partial snapshot as evidence that a window disappeared.
+        var snapshot = Set<CGWindowID>(minimumCapacity: count)
+        for slot in 0..<count {
+            let bits = UInt(bitPattern: CFArrayGetValueAtIndex(raw, slot))
+            guard let id = CGWindowID(exactly: bits), id != kCGNullWindowID else { return nil }
+            snapshot.insert(id)
         }
-        return ids
+        return snapshot
     }
 
     private static let connection: ConnectionID = {
@@ -137,10 +142,32 @@ enum SpaceWindowBridge {
         /// With separate Spaces, only the island's display controls visibility.
         /// A shared Space applies to every display even if its UUID is absent.
         func isFullscreen(on displayID: CGDirectDisplayID, separateSpaces: Bool) -> Bool {
-            let candidates = separateSpaces ? displays.filter { $0.displayID == displayID } : displays
-            return candidates.contains { display in
-                display.currentSpace.map { display.fullscreenSpaces.contains($0) } == true
+            displays.contains { entry in
+                guard !separateSpaces || entry.displayID == displayID,
+                      let current = entry.currentSpace else { return false }
+                return entry.fullscreenSpaces.contains(current)
             }
+        }
+
+        static func decode(_ rows: [[String: Any]], identifiers: [String: CGDirectDisplayID]) -> Topology? {
+            func spaceID(_ record: [String: Any]?) -> UInt64? {
+                (record?["id64"] as? NSNumber)?.uint64Value
+            }
+            let entries = rows.compactMap { row -> DisplayInfo? in
+                guard let records = row["Spaces"] as? [[String: Any]] else { return nil }
+                var order: [UInt64] = []
+                var full = Set<UInt64>()
+                for record in records {
+                    guard let id = spaceID(record) else { continue }
+                    order.append(id)
+                    if (record["type"] as? NSNumber)?.intValue == 4 { full.insert(id) }
+                }
+                guard !order.isEmpty else { return nil }
+                let uuid = row["Display Identifier"] as? String
+                return DisplayInfo(displayID: uuid.flatMap { identifiers[$0] }, spaces: order,
+                                   fullscreenSpaces: full, currentSpace: spaceID(row["Current Space"] as? [String: Any]))
+            }
+            return entries.isEmpty ? nil : Topology(displays: entries)
         }
 
         /// Displays in order.
@@ -184,26 +211,7 @@ enum SpaceWindowBridge {
               !displayDicts.isEmpty
         else { return nil }
 
-        var displays: [Topology.DisplayInfo] = []
-        for display in displayDicts {
-            let spaceDictionaries = display["Spaces"] as? [[String: Any]] ?? []
-            let row = spaceDictionaries
-                .compactMap { ($0["id64"] as? NSNumber)?.uint64Value }
-            guard !row.isEmpty else { continue }
-            let fullscreenSpaces = Set(spaceDictionaries.compactMap { space -> UInt64? in
-                guard (space["type"] as? NSNumber)?.intValue == 4 else { return nil }
-                return (space["id64"] as? NSNumber)?.uint64Value
-            })
-            let current = (display["Current Space"] as? [String: Any])?["id64"] as? NSNumber
-            let uuidStr = display["Display Identifier"] as? String
-            let displayID = uuidStr.flatMap { displayIDsByUUID[$0] }
-            displays.append(Topology.DisplayInfo(displayID: displayID,
-                                                 spaces: row,
-                                                 fullscreenSpaces: fullscreenSpaces,
-                                                 currentSpace: current?.uint64Value))
-        }
-        guard !displays.isEmpty else { return nil }
-        return Topology(displays: displays)
+        return Topology.decode(displayDicts, identifiers: displayIDsByUUID)
     }
 
     private typealias MoveWindowsToSpaceFunction =
@@ -217,14 +225,13 @@ enum SpaceWindowBridge {
     /// point. Nil when the Space queries are unavailable, so callers can carry
     /// on without moving anything rather than guessing at a destination.
     static func visibleSpace(near pointer: CGPoint) -> UInt64? {
-        guard let topology = topology() else { return nil }
+        guard let displays = topology()?.displays else { return nil }
         let screen = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main
-        if let number = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
-            .uint32Value,
-           let display = topology.displays.first(where: { $0.displayID == number }) {
-            return display.currentSpace
-        }
-        return topology.displays.first?.currentSpace
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        let number = screen?.deviceDescription[key] as? NSNumber
+        // A matched display with no current Space must stay unknown.
+        let match = number.flatMap { id in displays.first { $0.displayID == id.uint32Value } }
+        return (match ?? displays.first)?.currentSpace
     }
 
     /// Brings one window onto the Space the pointer's display is showing. A
@@ -288,40 +295,37 @@ enum SpaceWindowBridge {
     /// another app, so the tags come from one batched window query, which
     /// still answers for every app. Nil when that query is missing.
     private static func windowTags(of windowIDs: [CGWindowID]) -> [CGWindowID: UInt64]? {
-        guard connection != 0, let windowQuery else { return nil }
-        // An empty list would answer with unrelated windows.
-        guard !windowIDs.isEmpty else { return [:] }
-        guard let query = windowQuery.query(connection, windowIDs.map { NSNumber(value: $0) } as CFArray,
-                                            0)?.takeRetainedValue(),
-              let iterator = windowQuery.windows(query)?.takeRetainedValue()
-        else { return nil }
-        var tags: [CGWindowID: UInt64] = [:]
-        while windowQuery.advance(iterator) {
-            tags[windowQuery.windowID(iterator)] = windowQuery.tags(iterator)
+        guard connection != 0, let api = windowQuery else { return nil }
+        // The server interprets an empty filter as an unrestricted query.
+        if windowIDs.isEmpty { return [:] }
+        let filter = windowIDs.map { NSNumber(value: $0) } as CFArray
+        guard let result = api.query(connection, filter, 0)?.takeRetainedValue(),
+              let cursor = api.windows(result)?.takeRetainedValue() else { return nil }
+
+        // Keep the backing result alive through the last cursor read.
+        return withExtendedLifetime(result) {
+            var values = [CGWindowID: UInt64](minimumCapacity: windowIDs.count)
+            while api.advance(cursor) {
+                values[api.windowID(cursor)] = api.tags(cursor)
+            }
+            return values
         }
-        return tags
     }
 
     /// False when the window server cannot answer, preserving the existing
     /// cross-Space behavior instead of hiding a legitimate window on a guess.
     static func isExcludedFromWindowCycle(_ windowID: CGWindowID) -> Bool {
-        if let tags = windowTags(of: [windowID])?[windowID], tags != 0 {
-            return SpaceHopSupport.isExcludedFromWindowCycle(windowTags: tags)
+        // Other apps can yield zero tags from either API. Prefer the batch
+        // answer when present, and only pay for a second lookup on a miss.
+        func legacyTags() -> UInt64? {
+            guard connection != 0, let getWindowTags else { return nil }
+            var words = [UInt32](repeating: 0, count: 2)
+            guard getWindowTags(connection, windowID, &words, UInt.bitWidth) == .success else { return nil }
+            return UInt64(words[0]) | (UInt64(words[1]) << 32)
         }
-        // The batched query was measured on macOS 27 only. Without its
-        // answer, or with one of zeros, the per-window read keeps the flag
-        // where it answered before; on macOS 27 it reads zeros for other
-        // apps, so nothing hides.
-        guard connection != 0, let getWindowTags else { return false }
-        var tags = [UInt32](repeating: 0, count: 2)
-        return tags.withUnsafeMutableBufferPointer { buffer in
-            guard let base = buffer.baseAddress,
-                  getWindowTags(connection, windowID, base,
-                                MemoryLayout<UnsafeRawPointer>.size * 8) == .success
-            else { return false }
-            return SpaceHopSupport.isExcludedFromWindowCycle(
-                windowTags: UInt64(buffer[0]) | UInt64(buffer[1]) << 32)
-        }
+        let batch = windowTags(of: [windowID])?[windowID] ?? 0
+        let tags = batch == 0 ? legacyTags() ?? 0 : batch
+        return SpaceHopSupport.isExcludedFromWindowCycle(windowTags: tags)
     }
 
     /// The windows among `windowIDs` that the window server hid along with
@@ -450,25 +454,27 @@ enum SpaceWindowBridge {
     static func frontWindow(_ windowID: CGWindowID, ownerPID: pid_t) -> Bool {
         guard let setFrontProcess, let processForPID else { return false }
         let app = NSRunningApplication(processIdentifier: ownerPID)
-        let usesClick = SwitcherSupport.usesActivationClick(executablePath: app?.executableURL?.path,
-                                                          localizedName: app?.localizedName)
-        guard !usesClick || postEventRecord != nil else { return false }
-        var psn = ProcessSerialNumber()
-        guard processForPID(ownerPID, &psn) == noErr else { return false }
+        let requiresPress = SwitcherSupport.usesActivationClick(executablePath: app?.executableURL?.path,
+                                                               localizedName: app?.localizedName)
+        // Check the entire delivery path before changing the front process.
+        if requiresPress && postEventRecord == nil { return false }
+        var process = ProcessSerialNumber()
         let userGenerated: UInt32 = 0x200
-        guard setFrontProcess(&psn, windowID, userGenerated) == .success else { return false }
-        guard usesClick else { return true }
+        guard processForPID(ownerPID, &process) == noErr,
+              setFrontProcess(&process, windowID, userGenerated) == .success else { return false }
+        if !requiresPress { return true }
+
         guard let postEventRecord else { return false }
-        var targetID = windowID
-        var record = [UInt8](repeating: 0, count: 0x100)
-        record[0x04] = 0xf8 // declared record length
-        record[0x3a] = 0x10
-        withUnsafeBytes(of: &targetID) { record.replaceSubrange(0x3c..<0x3c + $0.count, with: $0) }
-        // Window-relative location, far past the bottom-right of any window.
-        var farPoint = CGPoint(x: 300_000, y: 300_000)
-        withUnsafeBytes(of: &farPoint) { record.replaceSubrange(0x20..<0x20 + $0.count, with: $0) }
-        record[0x08] = 0x01 // left mouse down alone makes the window key
-        return postEventRecord(&psn, &record) == .success
+        // Only a down event is needed here. Keep its window coordinates off content.
+        var press = [UInt8](repeating: 0, count: 0x100)
+        press[0x04] = 0xf8
+        press[0x08] = 0x01
+        press[0x3a] = 0x10
+        press.withUnsafeMutableBytes { bytes in
+            bytes.storeBytes(of: CGPoint(x: 300_000, y: 300_000), toByteOffset: 0x20, as: CGPoint.self)
+            bytes.storeBytes(of: windowID, toByteOffset: 0x3c, as: CGWindowID.self)
+        }
+        return postEventRecord(&process, &press) == .success
     }
 
     /// Hands the keyboard to a window and leaves the stacking order alone,
@@ -485,92 +491,66 @@ enum SpaceWindowBridge {
                                   while isCurrent: @escaping () -> Bool,
                                   canFocus: @escaping (CGWindowID) -> Bool = { _ in true },
                                   completion: @escaping (Bool) -> Void) {
-        // The no-raise activation is optional. The focus-record handoff still
-        // needs the process and the event transport.
         guard isCurrent(), processForPID != nil, postEventRecord != nil,
-              !needsFocusPress || canFocus(windowID) else {
-            completion(false)
-            return
+              !needsFocusPress || canFocus(windowID) else { return completion(false) }
+
+        func inFront() -> Bool {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == ownerPID
         }
-        if let readDesktopFocus {
-            // Finder does not list the desktop in AXWindows. Only its original
-            // focus and the on-screen desktop can justify this handoff.
-            func inFront() -> Bool {
-                NSWorkspace.shared.frontmostApplication?.processIdentifier == ownerPID
-            }
-            guard let desktopID = focusedWindowID, desktopID != windowID,
-                  inFront(), canFocus(desktopID), canFocus(windowID),
-                  postFocusRecord(desktopID, ownerPID: ownerPID, gained: false) else {
-                completion(false)
-                return
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                guard inFront(), canFocus(desktopID) else {
-                    completion(false)
-                    return
-                }
-                readDesktopFocus { stillFocused, targetListed in
-                    guard stillFocused, inFront(), canFocus(desktopID) else {
-                        completion(false)
-                        return
-                    }
-                    let deliver = isCurrent() && targetListed && canFocus(windowID)
-                    let destination = deliver ? windowID : desktopID
-                    let sent = needsFocusPress
-                        ? makeKeyWithPress(destination, ownerPID: ownerPID, handoff: true) == .delivered
-                        : makeKeyWithoutRaise(destination, ownerPID: ownerPID)
-                    guard deliver, !sent, inFront(), canFocus(desktopID) else {
-                        completion(deliver && sent)
-                        return
-                    }
-                    // The attempt itself may have moved focus. Read it again.
-                    // A failed press or release must never trigger another down.
-                    readDesktopFocus { stillFocused, _ in
-                        if stillFocused, inFront(), canFocus(desktopID) {
-                            postFocusRecord(desktopID, ownerPID: ownerPID, gained: true)
-                        }
-                        completion(false)
-                    }
-                }
-            }
-            return
-        }
-        guard let focusedWindowID else {
+        func deliver(_ id: CGWindowID, handoff: Bool) -> Bool {
             if needsFocusPress {
-                completion(makeKeyWithPress(windowID, ownerPID: ownerPID, handoff: false) == .delivered)
-            } else {
-                completion(makeKeyWithoutRaise(windowID, ownerPID: ownerPID))
+                return makeKeyWithPress(id, ownerPID: ownerPID, handoff: handoff) == .delivered
             }
-            return
+            return makeKeyWithoutRaise(id, ownerPID: ownerPID)
         }
-        guard postFocusRecord(focusedWindowID, ownerPID: ownerPID, gained: false) else {
-            completion(false)
-            return
+        guard let previous = focusedWindowID else {
+            guard readDesktopFocus == nil else { return completion(false) }
+            return completion(deliver(windowID, handoff: false))
         }
-        if needsFocusPress {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                finishFocusHandoff(windowID, ownerPID: ownerPID, replacing: focusedWindowID,
-                                   while: isCurrent, canFocus: canFocus, completion: completion)
+
+        // Finder omits the desktop from AXWindows. Its own read must confirm
+        // focus before each delivery or recovery, including after a failed press.
+        func finishDesktop(_ read: @escaping (@escaping (Bool, Bool) -> Void) -> Void) {
+            guard inFront(), canFocus(previous) else { return completion(false) }
+            read { focused, listed in
+                guard focused, inFront(), canFocus(previous) else { return completion(false) }
+                guard isCurrent(), listed, canFocus(windowID) else {
+                    _ = deliver(previous, handoff: true)
+                    return completion(false)
+                }
+                if deliver(windowID, handoff: true) { return completion(true) }
+                guard inFront(), canFocus(previous) else { return completion(false) }
+                read { retained, _ in
+                    if retained, inFront(), canFocus(previous) {
+                        postFocusRecord(previous, ownerPID: ownerPID, gained: true)
+                    }
+                    completion(false)
+                }
             }
-            return
         }
-        let restoreFocus = {
-            if FocusFollowsMouseSupport.shouldRestoreFocus(
-                to: focusedWindowID,
-                reportedFocusedWindowID: WindowActivator.focusedWindowID(for: ownerPID),
-                appIsFrontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier == ownerPID) {
-                postFocusRecord(focusedWindowID, ownerPID: ownerPID, gained: true)
-            }
+
+        if readDesktopFocus != nil {
+            guard previous != windowID, inFront(), canFocus(previous), canFocus(windowID)
+            else { return completion(false) }
         }
+        guard postFocusRecord(previous, ownerPID: ownerPID, gained: false) else { return completion(false) }
+
+        // All handoffs have one loss record followed by the same settling delay.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-            guard isCurrent() else {
-                restoreFocus()
-                completion(false)
-                return
+            if let readDesktopFocus {
+                finishDesktop(readDesktopFocus)
+            } else if needsFocusPress {
+                finishFocusHandoff(windowID, ownerPID: ownerPID, replacing: previous,
+                                   while: isCurrent, canFocus: canFocus, completion: completion)
+            } else {
+                let sent = isCurrent() && makeKeyWithoutRaise(windowID, ownerPID: ownerPID)
+                if !sent, FocusFollowsMouseSupport.shouldRestoreFocus(
+                    to: previous, reportedFocusedWindowID: WindowActivator.focusedWindowID(for: ownerPID),
+                    appIsFrontmost: inFront()) {
+                    postFocusRecord(previous, ownerPID: ownerPID, gained: true)
+                }
+                completion(sent)
             }
-            let succeeded = makeKeyWithoutRaise(windowID, ownerPID: ownerPID)
-            if !succeeded { restoreFocus() }
-            completion(succeeded)
         }
     }
 
@@ -605,32 +585,29 @@ enum SpaceWindowBridge {
             completion(false)
             return
         }
-        func restore(_ focused: CGWindowID?, _ listed: Set<CGWindowID>, after attempt: FocusAttempt? = nil) {
-            if listed.contains(oldID), canFocus(oldID),
-               FocusFollowsMouseSupport.shouldRestoreFocus(to: oldID, reportedFocusedWindowID: focused,
-                                                           appIsFrontmost: inFront()) {
-                // Never send a second down while a release is unconfirmed.
-                if attempt == .releaseFailed {
-                    postFocusRecord(oldID, ownerPID: ownerPID, gained: true)
-                } else {
-                    _ = makeKeyWithPress(oldID, ownerPID: ownerPID, handoff: true)
-                }
-            }
-            completion(false)
-        }
-        WindowActivator.readFocusWindows(for: ownerPID) { focused, listed in
-            guard isCurrent(), inFront(), canFocus(windowID), listed.contains(windowID),
-                  focused == nil || focused == oldID else {
-                restore(focused, listed)
-                return
-            }
-            let attempt = makeKeyWithPress(windowID, ownerPID: ownerPID, handoff: true)
-            if attempt == .delivered {
-                completion(true)
+        func recover(_ focus: CGWindowID?, _ listed: Set<CGWindowID>, releaseFailed: Bool) {
+            defer { completion(false) }
+            guard listed.contains(oldID), canFocus(oldID),
+                  FocusFollowsMouseSupport.shouldRestoreFocus(
+                      to: oldID, reportedFocusedWindowID: focus, appIsFrontmost: inFront()) else { return }
+            if releaseFailed {
+                // Never send a second press after a failed release.
+                postFocusRecord(oldID, ownerPID: ownerPID, gained: true)
             } else {
-                // The request itself may have moved focus. Never restore from
-                // the snapshot taken before that request.
-                WindowActivator.readFocusWindows(for: ownerPID) { restore($0, $1, after: attempt) }
+                _ = makeKeyWithPress(oldID, ownerPID: ownerPID, handoff: true)
+            }
+        }
+        WindowActivator.readFocusWindows(for: ownerPID) { focus, listed in
+            let eligible = isCurrent() && inFront() && canFocus(windowID)
+                && listed.contains(windowID) && (focus == nil || focus == oldID)
+            guard eligible else { return recover(focus, listed, releaseFailed: false) }
+            let outcome = makeKeyWithPress(windowID, ownerPID: ownerPID, handoff: true)
+            switch outcome {
+            case .delivered: completion(true)
+            case .failed, .releaseFailed:
+                WindowActivator.readFocusWindows(for: ownerPID) { now, windows in
+                    recover(now, windows, releaseFailed: outcome == .releaseFailed)
+                }
             }
         }
     }
@@ -644,40 +621,46 @@ enum SpaceWindowBridge {
     private static func makeKeyWithPress(_ windowID: CGWindowID, ownerPID: pid_t, handoff: Bool) -> FocusAttempt {
         guard let app = NSRunningApplication(processIdentifier: ownerPID),
               !app.isTerminated, !app.isHidden else { return .failed }
-        let gained = handoff ? postFocusRecord(windowID, ownerPID: ownerPID, gained: true) : nil
-        var psn = ProcessSerialNumber()
-        let userGenerated: UInt32 = 0x200
-        guard let setFrontProcess, let processForPID,
-              processForPID(ownerPID, &psn) == noErr,
-              setFrontProcess(&psn, windowID, userGenerated) == .success else {
-            let delivered = gained ?? postFocusRecord(windowID, ownerPID: ownerPID, gained: true)
-            return delivered ? .delivered : .failed
+
+        func gainFocus() -> FocusAttempt {
+            postFocusRecord(windowID, ownerPID: ownerPID, gained: true) ? .delivered : .failed
         }
-        guard SwitcherSupport.usesActivationClick(executablePath: app.executableURL?.path,
-                                                  localizedName: app.localizedName) else { return .delivered }
-        return postKeyPress(windowID, psn: &psn)
+        let priorGain = handoff ? gainFocus() : nil
+        var process = ProcessSerialNumber()
+        let userGenerated: UInt32 = 0x200
+        if let setFrontProcess, let processForPID,
+           processForPID(ownerPID, &process) == noErr,
+           setFrontProcess(&process, windowID, userGenerated) == .success {
+            let needsPress = SwitcherSupport.usesActivationClick(executablePath: app.executableURL?.path,
+                                                                localizedName: app.localizedName)
+            return needsPress ? postKeyPress(windowID, psn: &process) : .delivered
+        }
+        return priorGain ?? gainFocus()
     }
 
     /// Both the screen and the window coordinates must miss the content
     /// and resize border. Release only a delivered press, on the same PSN.
     private static func postKeyPress(_ windowID: CGWindowID, psn: inout ProcessSerialNumber) -> FocusAttempt {
         guard let postEventRecord else { return .failed }
-        var targetID = windowID
-        var farPoint = CGPoint(x: 300_000, y: 300_000)
-        for type: UInt8 in [0x01, 0x02] {
-            var record = [UInt8](repeating: 0, count: 0x100)
-            record[0x04] = 0xf8
-            record[0x08] = type
-            record[0x3a] = 0x10
-            withUnsafeBytes(of: &targetID) { record.replaceSubrange(0x3c..<0x3c + $0.count, with: $0) }
-            for offset in [0x10, 0x20] {
-                withUnsafeBytes(of: &farPoint) { record.replaceSubrange(offset..<offset + $0.count, with: $0) }
-            }
-            guard postEventRecord(&psn, &record) == .success else {
-                return type == 0x02 ? .releaseFailed : .failed
-            }
+
+        // Both halves carry the same target and off-screen coordinates.
+        // Give the mutable system call its own copy for each delivery.
+        var template = [UInt8](repeating: 0, count: 0x100)
+        template[0x04] = 0xf8
+        template[0x3a] = 0x10
+        let point = CGPoint(x: 300_000, y: 300_000)
+        template.withUnsafeMutableBytes { bytes in
+            bytes.storeBytes(of: point, toByteOffset: 0x10, as: CGPoint.self)
+            bytes.storeBytes(of: point, toByteOffset: 0x20, as: CGPoint.self)
+            bytes.storeBytes(of: windowID, toByteOffset: 0x3c, as: CGWindowID.self)
         }
-        return .delivered
+        func send(_ type: UInt8) -> Bool {
+            var record = template
+            record[0x08] = type
+            return postEventRecord(&psn, &record) == .success
+        }
+        guard send(0x01) else { return .failed }
+        return send(0x02) ? .delivered : .releaseFailed
     }
 
     @discardableResult

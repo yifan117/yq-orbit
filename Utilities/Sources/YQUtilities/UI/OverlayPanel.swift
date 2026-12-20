@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Shared panel accessibility and appearance policy.
 
 import AppKit
 
@@ -9,5 +10,5 @@ import AppKit
 /// overlays they leave alone are undescribed windows. It stays an accessible
 /// window for assistive technology.
 class OverlayPanel: NSPanel {
-    override func accessibilitySubrole() -> NSAccessibility.Subrole? { .unknown }
+    final override func accessibilitySubrole() -> NSAccessibility.Subrole? { .unknown }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: capture one breakdown sample and skip folded CPU reads.
 
 import SwiftUI
 
@@ -103,12 +104,8 @@ struct SystemSection: View {
         (sysCPU && cpuAvailable) || (sysGPU && gpuAvailable)
     }
 
-    private var visibleBlocks: [Block] {
-        orderedBlocks.filter { isBlockAvailable($0) && isVisible($0) }
-    }
-
     private func blocks(editing: Bool) -> [Block] {
-        editing ? orderedBlocks.filter(isBlockAvailable) : visibleBlocks
+        orderedBlocks.filter { isBlockAvailable($0) && (editing || isVisible($0)) }
     }
 
     private func isBlockAvailable(_ block: Block) -> Bool {
@@ -241,24 +238,24 @@ struct SystemSection: View {
     }
 
     private func refreshBreakdown() {
-        guard let kind = expanded, kind != .cpu || !sysCPUCores || cpuAppsExpanded else { return }
+        guard let kind = expanded else { return }
+        if kind == .cpu && sysCPUCores && !cpuAppsExpanded { return }
+
         lastBreakdownRefresh = Date()
         breakdownIsLoading = breakdownRows.isEmpty
-        let sampleInterval = percentageSampleInterval
-        let cpuPercentage = monitor.snapshot.cpuUsage.map { $0 * 100 }
-        let gpuPercentage = monitor.snapshot.gpuUsage.map { $0 * 100 }
+        let snapshot = monitor.snapshot
+        let interval = percentageSampleInterval
+        let limit = breakdownLimit
+        let percentages = (cpu: snapshot.cpuUsage.map { 100 * $0 }, gpu: snapshot.gpuUsage.map { 100 * $0 })
         DispatchQueue.global(qos: .utility).async {
-            let rows = ProcessUsageService.shared.top(kind,
-                                                      limit: breakdownLimit,
-                                                      sampleInterval: sampleInterval,
-                                                      cpuPercentage: cpuPercentage,
-                                                      gpuPercentage: gpuPercentage)
+            let sample = ProcessUsageService.shared.top(kind, limit: limit, sampleInterval: interval,
+                                                       cpuPercentage: percentages.cpu, gpuPercentage: percentages.gpu)
             DispatchQueue.main.async {
                 guard expanded == kind else { return }
                 breakdownIsLoading = false
-                if !rows.isEmpty || breakdownRows.isEmpty {
-                    breakdownRows = rows
-                }
+                // A transient empty sample must not erase a populated list.
+                guard breakdownRows.isEmpty || !sample.isEmpty else { return }
+                breakdownRows = sample
             }
         }
     }
@@ -270,19 +267,19 @@ struct SystemSection: View {
     @ViewBuilder
     private func breakdownList(for kind: BreakdownKind) -> some View {
         if expanded == kind {
+            let rows = breakdownRows
+            let indent: CGFloat = 38
             VStack(alignment: .leading, spacing: 4) {
-                if breakdownRows.isEmpty {
-                    Text(breakdownIsLoading ? l10n.s.breakdownMeasuring : emptyBreakdownText(for: kind))
+                if rows.isEmpty {
+                    let hint = breakdownIsLoading ? l10n.s.breakdownMeasuring : emptyBreakdownText(for: kind)
+                    Text(hint)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
-                        .padding(.leading, 38)
-                } else {
-                    ForEach(breakdownRows) { row in
-                        ProcessUsageRow(row: row,
-                                        value: breakdownValue(row, for: kind),
-                                        iconSize: 14,
-                                        leadingPadding: 38)
-                    }
+                        .padding(.leading, indent)
+                }
+                ForEach(rows) { row in
+                    ProcessUsageRow(row: row, value: breakdownValue(row, for: kind),
+                                    iconSize: 14, leadingPadding: indent)
                 }
             }
         }
@@ -301,36 +298,35 @@ struct SystemSection: View {
 
     @ViewBuilder
     private func temperatureGrid(editing: Bool) -> some View {
-        if !sysTemps {
-            PanelHiddenItemRow(title: l10n.s.temperatures,
-                               systemImage: "thermometer.medium",
-                               isVisible: $sysTemps)
-        } else {
+        let title = l10n.s.temperatures
+        if sysTemps {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    subsectionLabel(l10n.s.temperatures)
+                    subsectionLabel(title)
                     Spacer(minLength: 0)
-                    if editing {
-                        PanelInlineHideButton(isVisible: $sysTemps)
-                    }
+                    if editing { PanelInlineHideButton(isVisible: $sysTemps) }
                 }
-                HStack(spacing: 8) {
-                    if cpuAvailable {
-                        temperatureCell(icon: "cpu", label: l10n.s.cpuLabel,
-                                        value: monitor.snapshot.cpuTemperature)
-                    }
-                    if gpuAvailable {
-                        temperatureCell(icon: "memorychip", label: l10n.s.gpuLabel,
-                                        value: monitor.snapshot.gpuTemperature)
-                    }
-                }
-                if monitor.snapshot.cpuTemperature == nil,
-                   monitor.snapshot.gpuTemperature == nil {
-                    Text(l10n.s.monitorUnavailable)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                }
+                temperatureReadings
             }
+        } else {
+            PanelHiddenItemRow(title: title, systemImage: "thermometer.medium", isVisible: $sysTemps)
+        }
+    }
+
+    @ViewBuilder private var temperatureReadings: some View {
+        let sample = monitor.snapshot
+        HStack(spacing: 8) {
+            if cpuAvailable {
+                temperatureCell(icon: "cpu", label: l10n.s.cpuLabel, value: sample.cpuTemperature)
+            }
+            if gpuAvailable {
+                temperatureCell(icon: "memorychip", label: l10n.s.gpuLabel, value: sample.gpuTemperature)
+            }
+        }
+        if sample.cpuTemperature == nil && sample.gpuTemperature == nil {
+            Text(l10n.s.monitorUnavailable)
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
         }
     }
 

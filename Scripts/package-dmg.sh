@@ -7,19 +7,14 @@ image="$output/Orbit.dmg"
 profile=${ORBIT_NOTARY_PROFILE:-Orbit}
 : "${ORBIT_TEAM_ID:?Set the Apple Developer team}"
 : "${SIGN_IDENTITY:?Set a Developer ID signing identity}"
-[[ "$ORBIT_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]
-codesign --verify --deep --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$ORBIT_TEAM_ID\" and identifier \"com.yifan117.Orbit\"" "$app"
+[[ "${app##*/}" == Orbit.app && ! -L "$image" ]] || exit 1
+python3 Scripts/dmg_signing.py "$app"
 xcrun stapler validate "$app"
-mkdir -p "$output"
 if [[ ! -e "$image" ]]; then
-  if [[ ! -x .build/dmg-tools/bin/python ]]; then
-    python3 -m venv .build/dmg-tools
-    .build/dmg-tools/bin/pip install -r Scripts/dmg-requirements.txt
-  fi
-  .build/dmg-tools/bin/python Scripts/create-dmg.py --app "$app" --output "$image"
-  codesign --force --timestamp --identifier com.yifan117.Orbit.Installer --sign "$SIGN_IDENTITY" "$image"
+  bash Scripts/make-signed-dmg.sh "$app" "$image"
 fi
-codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$ORBIT_TEAM_ID\"" "$image"
+# Cached and resumed builds must satisfy the same distribution requirements.
+python3 Scripts/dmg_signing.py "$app" --image "$image"
 if ! xcrun stapler validate "$image" >/dev/null 2>&1; then
   cdhash=$(codesign -dvvv "$image" 2>&1 | awk -F= '/^CDHash=/{print $2}')
   [[ "$cdhash" =~ ^[a-f0-9]{40}$ ]]

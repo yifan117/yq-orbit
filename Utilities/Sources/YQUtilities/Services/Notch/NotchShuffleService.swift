@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Coordinate shuffle requests and readback.
 
 import Foundation
 
@@ -44,9 +45,17 @@ final class NotchShuffleService: ObservableObject {
         if availability?.target != target { availability = nil; enabled = nil; pending = false; switchID = UUID() }
         guard let target else { return }
         queue.async { [weak self] in
-            let available = NotchMusicAutomation.inspect(target).flatMap { $0.capabilities.shuffle == nil ? nil : $0 }
-            let state = available.flatMap(NotchMusicAutomation.shuffle(of:))
-            let allowed = available.map(NotchMusicAutomation.shuffleAllowed(by:)) ?? true
+            let inspected = NotchMusicAutomation.inspect(target)
+            let available = inspected?.capabilities.shuffle == nil ? nil : inspected
+            let state: Bool?
+            let allowed: Bool
+            if let available {
+                state = NotchMusicAutomation.shuffle(of: available)
+                allowed = NotchMusicAutomation.shuffleAllowed(by: available)
+            } else {
+                state = nil
+                allowed = true
+            }
             DispatchQueue.main.async {
                 guard let self, self.generation == requested else { return }
                 self.availability = available
@@ -60,32 +69,35 @@ final class NotchShuffleService: ObservableObject {
     /// next one switches shuffle.
     func toggle() {
         guard !pending, !requestingAccess, let available = availability, available.target.isCurrent else { return }
-        if available.access == .consent { requestAccess(available); return }
-        guard available.access == .granted, allowed, let current = enabled else { return }
+        switch available.access {
+        case .consent: return requestAccess(available)
+        case .granted: break
+        default: return
+        }
+        guard allowed, let current = enabled else { return }
         pending = true
         let id = UUID()
         switchID = id
-        queue.async { [weak self] in
-            let sent = NotchMusicAutomation.setShuffle(!current, availability: available)
-            DispatchQueue.main.async {
-                guard let self, self.switchID == id else { return }
-                self.pending = false
-                guard self.availability?.target == available.target else { return }
-                self.enabled = sent ? !current : current
-                // A switch that did not go through may mean consent was taken
-                // back or the player went away, so the page looks again.
-                if !sent { self.refresh(for: NotchMusicService.shared.playback) }
+
+        // Acknowledgement ends the pending state. A separate read after
+        // the player settles can correct the optimistic value.
+        let apply: (Bool?, Bool) -> Void = { [weak self] value, acknowledgement in
+            guard let self, self.switchID == id else { return }
+            if acknowledgement { self.pending = false }
+            guard self.availability?.target == available.target else { return }
+            if let value {
+                self.enabled = value
+            } else if acknowledgement {
+                self.enabled = current
+                self.refresh(for: NotchMusicService.shared.playback)
             }
-            // Some players answer with the old state for about a second after
-            // the switch, so the player's own answer is asked for a moment
-            // later. It also corrects a song change's read in the meantime.
-            self?.queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                let state = NotchMusicAutomation.shuffle(of: available)
-                DispatchQueue.main.async {
-                    guard let self, self.switchID == id, self.availability?.target == available.target,
-                          let state else { return }
-                    self.enabled = state
-                }
+        }
+        queue.async { [weak self] in
+            let accepted = NotchMusicAutomation.setShuffle(!current, availability: available)
+            DispatchQueue.main.async { apply(accepted ? !current : nil, true) }
+            self?.queue.asyncAfter(deadline: .now() + 1.5) {
+                let refreshed = NotchMusicAutomation.shuffle(of: available)
+                DispatchQueue.main.async { apply(refreshed, false) }
             }
         }
     }
@@ -102,18 +114,19 @@ final class NotchShuffleService: ObservableObject {
 
     private func requestAccess(_ available: NotchMusicAutomation.Availability) {
         requestingAccess = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            if available.target.isCurrent { _ = AppleScriptRunner.consentToAutomate(bundleID: available.target.bundleIdentifier) }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.requestingAccess = false
-                // A new song while the dialog was up already read the old
-                // answer, so only a closed page skips the look after it.
-                guard self.open else { return }
-                // The playback buttons share this consent, so they look again too.
-                NotchMusicService.shared.refreshAutomation()
-                self.refresh(for: NotchMusicService.shared.playback)
-            }
+        let didFinish = { [weak self] in
+            guard let self else { return }
+            self.requestingAccess = false
+            guard self.open else { return }
+            // Consent is shared, and the song may have changed during the prompt.
+            let player = NotchMusicService.shared
+            player.refreshAutomation()
+            self.refresh(for: player.playback)
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [target = available.target] in
+            defer { DispatchQueue.main.async { didFinish() } }
+            guard target.isCurrent else { return }
+            _ = AppleScriptRunner.consentToAutomate(bundleID: target.bundleIdentifier)
         }
     }
 }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Render both speed columns and decide graph visibility from one snapshot.
+// Modified by YQ Software Solutions on 2026-12-20: use per-panel process sampling and cancel stale reads.
 
 import SwiftUI
 
@@ -21,12 +23,13 @@ struct NetworkSection: View {
     @AppStorage(DefaultsKey.panelNetworkOrder) private var networkOrderRaw = ""
     @AppStorage(DefaultsKey.networkSpeedUnit) private var speedUnit = NetworkSpeedUnit.bytes
     @State private var draggingBlock: Block?
-    @State private var appRows: [ProcessUsage] = []
-    @State private var appRowsLoading = false
+    private var processes = PanelProcessFeed()
     @State private var lastAppRefresh = Date.distantPast
-    @State private var appRefreshSerial = 0
-    @State private var networkMonitoringActive = false
     private let appLimit = 6
+
+    init(collapsible: Bool = true) {
+        self.collapsible = collapsible
+    }
 
     var body: some View {
         PanelSection(.network, title: l10n.s.networkSection, collapsible: collapsible,
@@ -51,32 +54,13 @@ struct NetworkSection: View {
             }
             .panelCard()
         }
-        .onAppear {
-            if netApps {
-                startNetworkMonitoringIfNeeded()
-            }
-            refreshAppRows(force: true, delay: 0.2)
-        }
-        .onReceive(monitor.$snapshot) { _ in
-            refreshAppRows(force: false, delay: 0.2)
-        }
+        .onAppear { if netApps { startAppRows() } }
+        .onReceive(monitor.$snapshot) { _ in refreshAppRows(force: false, delay: 0.2) }
         .onChange(of: netApps) { _, visible in
-            if visible {
-                startNetworkMonitoringIfNeeded()
-                refreshAppRows(force: true, delay: 0.2)
-            } else {
-                appRefreshSerial &+= 1
-                appRows = []
-                appRowsLoading = false
-                stopNetworkMonitoringIfNeeded()
-            }
+            if visible { startAppRows() }
+            else { processes.clear() }
         }
-        .onDisappear {
-            appRefreshSerial &+= 1
-            appRows = []
-            appRowsLoading = false
-            stopNetworkMonitoringIfNeeded()
-        }
+        .onDisappear { processes.clear() }
     }
 
     private enum Block: String, PanelOrderItem { case speed, apps, totals, addresses, test }
@@ -150,12 +134,12 @@ struct NetworkSection: View {
                         PanelInlineHideButton(isVisible: $netApps)
                     }
                 }
-                if appRows.isEmpty {
-                    Text(appRowsLoading ? l10n.s.breakdownMeasuring : l10n.s.networkAppsIdle)
+                if processes.rows.isEmpty {
+                    Text(processes.loading ? l10n.s.breakdownMeasuring : l10n.s.networkAppsIdle)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
                 } else {
-                    ForEach(appRows) { row in
+                    ForEach(processes.rows) { row in
                         ProcessUsageRow(row: row,
                                         value: networkValue(row),
                                         iconSize: 14)
@@ -167,11 +151,8 @@ struct NetworkSection: View {
 
     @ViewBuilder
     private func speedBlock(editing: Bool) -> some View {
-        if !netSpeed {
-            PanelHiddenItemRow(title: l10n.s.monitorItemNetSpeed,
-                               systemImage: "arrow.down",
-                               isVisible: $netSpeed)
-        } else {
+        if netSpeed {
+            let snapshot = monitor.snapshot
             VStack(alignment: .leading, spacing: 10) {
                 if editing {
                     HStack {
@@ -179,22 +160,26 @@ struct NetworkSection: View {
                         PanelInlineHideButton(isVisible: $netSpeed)
                     }
                 }
-                HStack(spacing: 10) {
-                    rateColumn(icon: "arrow.down",
-                               label: l10n.s.networkDownload,
-                               value: monitor.snapshot.netDownBytesPerSec,
-                               color: .accentColor)
-                    Divider().frame(height: 28)
-                    rateColumn(icon: "arrow.up",
-                               label: l10n.s.networkUpload,
-                               value: monitor.snapshot.netUpBytesPerSec,
-                               color: PanelMetricColor.green(for: colorScheme))
-                    speedUnitToggle
-                }
-                if showGraph, monitor.snapshot.netDownHistory.count >= 2 {
+                speedReadings(snapshot)
+                if showGraph && snapshot.netDownHistory.count >= 2 {
                     graph
                 }
             }
+        } else {
+            PanelHiddenItemRow(title: l10n.s.monitorItemNetSpeed,
+                               systemImage: "arrow.down",
+                               isVisible: $netSpeed)
+        }
+    }
+
+    private func speedReadings(_ snapshot: SystemSnapshot) -> some View {
+        HStack(spacing: 10) {
+            rateColumn(icon: "arrow.down", label: l10n.s.networkDownload,
+                       value: snapshot.netDownBytesPerSec, color: .accentColor)
+            Divider().frame(height: 28)
+            rateColumn(icon: "arrow.up", label: l10n.s.networkUpload,
+                       value: snapshot.netUpBytesPerSec, color: PanelMetricColor.green(for: colorScheme))
+            speedUnitToggle
         }
     }
 
@@ -342,57 +327,20 @@ struct NetworkSection: View {
                      : String(format: "%.1f", locale: MetricFormat.locale, value)
     }
 
-    private func startNetworkMonitoringIfNeeded() {
-        guard !networkMonitoringActive else { return }
-        networkMonitoringActive = true
-        ProcessUsageService.shared.startNetworkMonitoring()
-    }
-
-    private func stopNetworkMonitoringIfNeeded() {
-        guard networkMonitoringActive else { return }
-        networkMonitoringActive = false
-        ProcessUsageService.shared.stopNetworkMonitoring()
+    private func startAppRows() {
+        processes.monitorNetwork(true)
+        refreshAppRows(force: true, delay: 0.2)
     }
 
     private func refreshAppRows(force: Bool, delay: TimeInterval = 0) {
-        guard netApps else { return }
-        if force {
-            if let cached = ProcessUsageService.shared.cachedTop(.network, limit: appLimit) {
-                appRows = cached
-                appRowsLoading = false
-            } else {
-                appRows = []
-                appRowsLoading = true
-            }
-        }
-        guard force || Date().timeIntervalSince(lastAppRefresh) > 2 else { return }
+        guard netApps, force || Date().timeIntervalSince(lastAppRefresh) > 2 else { return }
+        // The network card throttles at scheduling time, the detail at read time.
         lastAppRefresh = Date()
-
-        appRefreshSerial &+= 1
-        let serial = appRefreshSerial
-        let run = {
-            guard self.appRefreshSerial == serial, self.netApps else { return }
-            self.appRowsLoading = self.appRows.isEmpty
-            DispatchQueue.global(qos: .utility).async {
-                let rows = ProcessUsageService.shared.top(.network, limit: appLimit)
-                let isWarmingUp = ProcessUsageService.shared.networkMonitoringIsWarmingUp
-                DispatchQueue.main.async {
-                    guard self.appRefreshSerial == serial, self.netApps else { return }
-                    self.appRowsLoading = rows.isEmpty && isWarmingUp
-                    if !rows.isEmpty || self.appRows.isEmpty {
-                        self.appRows = rows
-                    }
-                    if rows.isEmpty && isWarmingUp {
-                        self.refreshAppRows(force: true, delay: 1.0)
-                    }
-                }
-            }
-        }
-        if delay > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: run)
-        } else {
-            run()
-        }
+        let limit = appLimit
+        processes.refresh(.network, limit: limit, force: force, delay: delay,
+                          accepts: { netApps },
+                          sample: { ProcessUsageService.shared.top(.network, limit: limit) },
+                          retry: { refreshAppRows(force: true, delay: 1) })
     }
 
     private func networkValue(_ row: ProcessUsage) -> String {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: reuse package prompt with the original removal confirmation.
 
 import SwiftUI
 
@@ -368,11 +369,9 @@ struct PanelUninstallerView: View {
         // The alert would hang from the island as a sheet; there it asks on its own.
         guard !inNotch else {
             DispatchQueue.main.async {
-                guard NSAlert.confirmAboveIsland(l10n.s.homebrewConfirmUninstallTitle,
-                                                 message: String(format: l10n.s.homebrewConfirmUninstallBodyFormat,
-                                                                 confirmation.package.displayName),
-                                                 action: l10n.s.homebrewUninstall, destructive: true,
-                                                 cancel: l10n.s.uninstallerCancel) else { return }
+                let request = HomebrewPendingAction(action: .uninstall, package: confirmation.package)
+                let prompt = PanelPackagePrompt(request, strings: l10n.s)
+                guard prompt.confirmed(cancel: l10n.s.uninstallerCancel) else { return }
                 uninstaller.removeSelectedWithHomebrew(confirmation: confirmation)
             }
             return
@@ -388,27 +387,26 @@ struct PanelUninstallerView: View {
 
     @ViewBuilder
     private var homebrewStatus: some View {
-        if uninstaller.homebrewCheckFailed {
+        switch UninstallerView.HomebrewStatus(uninstaller: uninstaller, homebrew: homebrew) {
+        case .hidden:
+            EmptyView()
+        case .failed:
             UninstallerHomebrewFailureNote { uninstaller.retryHomebrewCheck(host: scanHost) }
-        } else if let package = uninstaller.selectedHomebrewPackage {
-            if let status = homebrew.operationStatus,
-               status.action == .uninstall,
-               status.package?.id == package.id {
-                HomebrewOperationOutputView(homebrew: homebrew, output: .status(status), compact: true)
-                if let tap = homebrew.untrustedTap {
-                    HomebrewTrustCard(tap: tap, compact: true)
-                }
-                if let error = homebrew.errorMessage, !error.isEmpty {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } else {
-                Label(String(format: l10n.s.uninstallerHomebrewPackageFormat, package.displayName),
-                      systemImage: "shippingbox")
+        case .package(let name):
+            Label(String(format: l10n.s.uninstallerHomebrewPackageFormat, name), systemImage: "shippingbox")
+                .font(.system(size: 9.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Divider()
+        case .operation(let status):
+            HomebrewOperationOutputView(homebrew: homebrew, output: .status(status), compact: true)
+            if let tap = homebrew.untrustedTap {
+                HomebrewTrustCard(tap: tap, compact: true)
+            }
+            if let error = homebrew.errorMessage, !error.isEmpty {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Divider()

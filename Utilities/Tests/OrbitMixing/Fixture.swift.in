@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// Modified by YQ Software Solutions on 2026-12-20. Use a manual clock and silent fake engines.
+
+enum AppFeature { case mixer, audioPriority, soundOutputSwitcher }
+struct OrbitAudioProcessingSignature {}
+enum AirPlayRouteManager {
+    static let shared = AirPlayRouteManager.self
+    static let airPlaySentinelUID = "airplay"
+    static let isListed = true
+    static let isSpeakerConnected = false
+    static var active = false
+    static func routedAudioChanged(active: Bool) { self.active = active }
+}
+
+final class Engine: GainEngine {
+    let processingSignature = OrbitAudioProcessingSignature()
+    var clockDeviceUID: String?
+    var capturesOnlyTargetOutput = true
+    var hasCapturedSignal = true
+    var renderCycles: UInt64 = 2
+    var requiresRebuild = false
+    var hasRenderedAudio = true
+    var outputDeviceUID = "local"
+    var tappedObjects: [AudioObjectID] = [7]
+    let gainBox = MixerGainBox(1)
+    var gain: Float = 1
+    var stopped = false
+    func stop() { stopped = true }
+    func refreshLevelCompensation(immediately: Bool) {}
+}
+
+final class Fixture {
+    struct Output { let uid: String }
+    let outputDevices = [Output(uid: "local")]
+    var apps: [MixerApp] = []
+    var engines: [String: any GainEngine] = [:]
+    var builds = MixerEngineBuilds()
+    var engineRecovery = MixerEngineRecovery()
+    var engineRenderProgress: [String: MixerRoutingSupport.EngineRenderObservation] = [:]
+    var lastAudibleVolume: [String: Double] = [:]
+    var objectsLostAt: [String: Double] = [:]
+    var engineChangeAt: [String: Double] = [:]
+    var saved: [Double] = []
+    var next: Double?
+    var retries = 0
+    var requests = 0
+    var now: Double = 100
+    func CFAbsoluteTimeGetCurrent() -> Double { now }
+    func scheduleEngineReconcile(after delay: Double) { next = delay }
+    func persistVolume(_ volume: Double, for app: MixerApp) { saved.append(volume) }
+    func appNeedsEngine(_ app: MixerApp) -> Bool { !MixerRoutingSupport.isUnity(app.volume) }
+    func discardEngine(for id: String) { engines.removeValue(forKey: id)?.stop() }
+    func retryInvalidatedEngine(for id: String) -> Bool { retries += 1; return true }
+    func applyRouting(for app: MixerApp) { requests += 1 }
+    func forgetEngineStateOfMissingRows(_ rows: [String: MixerApp]) {}
+    func tick() { next = nil; reconcileEngines(with: apps) }
+    // INSERT MIXER METHODS
+}
+
+let mixer = Fixture()
+let engine = Engine()
+mixer.engines["a"] = engine
+let row = MixerApp(id: "a", persistenceID: nil, ownerPid: 1, name: "Fixture",
+                   audioObjects: [7], isPlaying: true, selectedOutputDeviceUID: nil,
+                   effectiveOutputDeviceUID: "local", outputDeviceUnavailable: false, volume: 1.5)
+mixer.apps = [row]
+mixer.apps[0].pendingVolume = .init(safeVolume: 0.5, keepingUnityTap: true)
+mixer.tick()
+precondition(mixer.saved.isEmpty && mixer.next == 1.5)
+engine.gainBox.confirm(engine.gainBox.ticket)
+mixer.now += 0.5
+mixer.tick()
+precondition(mixer.saved == [1.5] && mixer.next == 1 && mixer.apps[0].pendingVolume == nil)
+engine.renderCycles += 1
+mixer.now += 0.5
+mixer.tick()
+precondition(mixer.next == 1.5 && mixer.saved == [1.5] && !engine.stopped)
+mixer.now += 1.5
+mixer.tick()
+precondition(engine.stopped && mixer.engines.isEmpty && mixer.requests > 0)
+let replacement = Engine()
+mixer.engines["a"] = replacement
+mixer.tick()
+mixer.now += 1.5
+mixer.tick()
+let route = MixerEngineRecovery.Configuration(objects: [7], outputDeviceUID: "local")
+precondition(replacement.stopped && !mixer.engineRecovery.allowsBuild("a", configuration: route))
+
+let unstarted = Engine()
+unstarted.requiresRebuild = true
+unstarted.renderCycles = 0
+mixer.engines["a"] = unstarted
+mixer.tick()
+precondition(mixer.retries == 1)
+mixer.apps = []
+mixer.tick()
+precondition(!unstarted.stopped && mixer.next == MixerRoutingSupport.engineChurnCoalescingWindow)
+mixer.apps = [MixerApp(id: "b", persistenceID: nil, ownerPid: 2, name: "Next",
+                       audioObjects: [7], isPlaying: true, selectedOutputDeviceUID: nil,
+                       effectiveOutputDeviceUID: "airplay", outputDeviceUnavailable: false, volume: 1)]
+mixer.tick()
+precondition(unstarted.stopped && AirPlayRouteManager.active)
+print("Mixer engine transitions OK")

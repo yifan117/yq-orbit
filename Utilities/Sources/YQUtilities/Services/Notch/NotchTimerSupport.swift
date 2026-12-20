@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 to rework timer sessions and display calculations.
 
 import AppKit
 import CoreGraphics
@@ -8,12 +9,17 @@ import Foundation
 enum NotchTimerMode: String, CaseIterable { case timer, pomodoro, stopwatch }
 enum NotchTimerPhase: String { case timer, focus, shortBreak, longBreak, stopwatch }
 
+private func bounded<T: Comparable>(_ value: T, to range: ClosedRange<T>) -> T {
+    min(max(value, range.lowerBound), range.upperBound)
+}
+
 enum NotchTimerRulerScale {
     static let spacing = 14.0
 
     static func moving(_ value: Double, by points: Double) -> Double {
         guard value.isFinite, points.isFinite else { return 1 }
-        return min(180, max(1, value - points / spacing))
+        let range = NotchTimerSupport.minuteRange
+        return bounded(value - points / spacing, to: Double(range.lowerBound)...Double(range.upperBound))
     }
 
     static func minute(_ value: Double) -> Int {
@@ -28,14 +34,19 @@ enum NotchTimerRulerScale {
     /// duration over an empty half. The inset fits the hour labels as well.
     static func selectionX(selected: Int, width: Double) -> Double {
         guard width.isFinite, width > 0 else { return 0 }
-        let inset = min(24, width / 2)
-        let selected = min(180, max(1, selected))
-        let leading = Double(selected - 1) * spacing
-        let trailing = Double(180 - selected) * spacing
-        if leading + trailing <= width - 2 * inset {
-            return (width - leading - trailing) / 2 + leading
+        let range = NotchTimerSupport.minuteRange
+        let span = offset(of: range.upperBound, selected: range.lowerBound)
+        let position = offset(of: NotchTimerSupport.timerMinutes(selected), selected: range.lowerBound)
+        let center = width / 2
+        let margin = min(24, center)
+        if width - 2 * margin >= span {
+            return (width - span) / 2 + position
         }
-        return min(inset + leading, max(width / 2, width - inset - trailing))
+
+        // Keep the selected tick centred until one end reaches its margin.
+        let leftmost = width - margin - (span - position)
+        let rightmost = margin + position
+        return bounded(center, to: leftmost...rightmost)
     }
 
     static func label(for minute: Int) -> String {
@@ -56,19 +67,25 @@ struct NotchPomodoroConfiguration: Equatable {
 
     init(focusMinutes: Int = 25, shortBreakMinutes: Int = 5, longBreakMinutes: Int = 15,
          longBreakInterval: Int = 4, totalSessions: Int = 4) {
-        self.focusMinutes = min(Self.focusRange.upperBound, max(Self.focusRange.lowerBound, focusMinutes))
-        self.shortBreakMinutes = min(Self.breakRange.upperBound, max(Self.breakRange.lowerBound, shortBreakMinutes))
-        self.longBreakMinutes = min(Self.breakRange.upperBound, max(Self.breakRange.lowerBound, longBreakMinutes))
-        self.longBreakInterval = min(Self.sessionRange.upperBound, max(Self.sessionRange.lowerBound, longBreakInterval))
-        self.totalSessions = min(Self.sessionRange.upperBound, max(Self.sessionRange.lowerBound, totalSessions))
+        self.focusMinutes = bounded(focusMinutes, to: Self.focusRange)
+        self.shortBreakMinutes = bounded(shortBreakMinutes, to: Self.breakRange)
+        self.longBreakMinutes = bounded(longBreakMinutes, to: Self.breakRange)
+        self.longBreakInterval = bounded(longBreakInterval, to: Self.sessionRange)
+        self.totalSessions = bounded(totalSessions, to: Self.sessionRange)
     }
 
     static func load(in defaults: UserDefaults = .standard) -> Self {
-        Self(focusMinutes: defaults.object(forKey: DefaultsKey.notchPomodoroFocusMinutes) as? Int ?? 25,
-             shortBreakMinutes: defaults.object(forKey: DefaultsKey.notchPomodoroShortBreakMinutes) as? Int ?? 5,
-             longBreakMinutes: defaults.object(forKey: DefaultsKey.notchPomodoroLongBreakMinutes) as? Int ?? 15,
-             longBreakInterval: defaults.object(forKey: DefaultsKey.notchPomodoroLongBreakInterval) as? Int ?? 4,
-             totalSessions: defaults.object(forKey: DefaultsKey.notchPomodoroTotalSessions) as? Int ?? 4)
+        let fallback = Self()
+        func read(_ key: String, or value: Int) -> Int {
+            defaults.object(forKey: key) as? Int ?? value
+        }
+        return Self(
+            focusMinutes: read(DefaultsKey.notchPomodoroFocusMinutes, or: fallback.focusMinutes),
+            shortBreakMinutes: read(DefaultsKey.notchPomodoroShortBreakMinutes, or: fallback.shortBreakMinutes),
+            longBreakMinutes: read(DefaultsKey.notchPomodoroLongBreakMinutes, or: fallback.longBreakMinutes),
+            longBreakInterval: read(DefaultsKey.notchPomodoroLongBreakInterval, or: fallback.longBreakInterval),
+            totalSessions: read(DefaultsKey.notchPomodoroTotalSessions, or: fallback.totalSessions)
+        )
     }
 }
 
@@ -93,93 +110,128 @@ enum NotchPomodoroOption: CaseIterable, Identifiable {
     }
 }
 
-/// The anchor is an injected, continuous time coordinate: a countdown's
-/// deadline, or the instant a stopwatch read zero. UI refreshes and delayed
-/// callbacks never subtract ticks, so sleep and busy frames cannot drift.
+/// Running clocks use a continuous time coordinate. For a countdown the
+/// anchor is its deadline, for a stopwatch it is the instant it read zero.
 struct NotchTimerSession: Equatable {
-    private(set) var mode: NotchTimerMode = .timer
-    private(set) var phase: NotchTimerPhase = .timer
-    private(set) var duration: TimeInterval = 300
-    private(set) var anchor: TimeInterval?
-    private(set) var pausedReading: TimeInterval?
-    private(set) var completed = false
-    private(set) var completedFocuses = 0
-    private(set) var configuration = NotchPomodoroConfiguration()
-
-    var countsUp: Bool { mode == .stopwatch }
-    var isRunning: Bool { anchor != nil }
-    var isPaused: Bool { pausedReading != nil }
-    var hasSession: Bool { isRunning || isPaused || completed }
-    var deadline: TimeInterval? { countsUp ? nil : anchor }
-    var cycleFinished: Bool { mode == .pomodoro && completed && completedFocuses >= configuration.totalSessions }
-    var canStartNext: Bool { mode == .pomodoro && completed && !cycleFinished }
-    var sessionNumber: Int {
-        min(configuration.totalSessions, completedFocuses + (phase == .focus && !completed ? 1 : 0))
+    private enum Clock: Equatable {
+        case idle
+        case running(anchor: TimeInterval)
+        case paused(reading: TimeInterval)
+        case finished
     }
 
-    /// Seconds left in a countdown, or elapsed on a stopwatch.
+    private var clock = Clock.idle
+    private var timerMinutes = 5
+    private(set) var phase = NotchTimerPhase.timer
+    private(set) var configuration = NotchPomodoroConfiguration()
+    private(set) var sessionNumber = 0
+
+    var mode: NotchTimerMode {
+        switch phase {
+        case .timer: return .timer
+        case .stopwatch: return .stopwatch
+        case .focus, .shortBreak, .longBreak: return .pomodoro
+        }
+    }
+
+    var duration: TimeInterval {
+        let minutes: Int
+        switch phase {
+        case .timer: minutes = timerMinutes
+        case .focus: minutes = configuration.focusMinutes
+        case .shortBreak: minutes = configuration.shortBreakMinutes
+        case .longBreak: minutes = configuration.longBreakMinutes
+        case .stopwatch: return 0
+        }
+        return TimeInterval(minutes * 60)
+    }
+
+    var anchor: TimeInterval? {
+        guard case let .running(value) = clock else { return nil }
+        return value
+    }
+
+    var pausedReading: TimeInterval? {
+        guard case let .paused(value) = clock else { return nil }
+        return value
+    }
+
+    var countsUp: Bool { phase == .stopwatch }
+    var isRunning: Bool { anchor != nil }
+    var isPaused: Bool { pausedReading != nil }
+    var hasSession: Bool { clock != .idle }
+    var completed: Bool { clock == .finished }
+    var deadline: TimeInterval? { countsUp ? nil : anchor }
+
+    // Focus and its following break share a number. Only an unfinished
+    // focus is on screen before it has earned its place in the total.
+    var completedFocuses: Int {
+        if phase == .focus && !completed { return sessionNumber - 1 }
+        return sessionNumber
+    }
+
+    var cycleFinished: Bool {
+        completed && phase == .focus && sessionNumber == configuration.totalSessions
+    }
+
+    var canStartNext: Bool { completed && mode == .pomodoro && !cycleFinished }
+
+    var nextPhase: NotchTimerPhase {
+        guard phase == .focus else { return .focus }
+        return completedFocuses.isMultiple(of: configuration.longBreakInterval) ? .longBreak : .shortBreak
+    }
+
     func reading(at now: TimeInterval) -> TimeInterval {
-        if let anchor { return max(0, countsUp ? now - anchor : anchor - now) }
-        return pausedReading ?? (completed || countsUp ? 0 : duration)
+        switch clock {
+        case .idle: return duration
+        case .finished: return 0
+        case let .paused(value): return value
+        case let .running(anchor):
+            let interval = countsUp ? now - anchor : anchor - now
+            return max(0, interval)
+        }
     }
 
     mutating func start(mode: NotchTimerMode, minutes: Int, now: TimeInterval,
                         configuration: NotchPomodoroConfiguration = NotchPomodoroConfiguration()) {
-        guard !hasSession, now.isFinite else { return }
-        self.mode = mode
+        guard clock == .idle, now.isFinite else { return }
         self.configuration = configuration
-        completedFocuses = 0
         switch mode {
         case .timer:
-            phase = .timer
-            duration = Double(NotchTimerSupport.timerMinutes(minutes)) * 60
-            anchor = now + duration
-        case .pomodoro:
-            phase = .focus
-            duration = Double(configuration.focusMinutes) * 60
-            anchor = now + duration
-        case .stopwatch:
-            phase = .stopwatch
-            duration = 0
-            anchor = now
+            timerMinutes = NotchTimerSupport.timerMinutes(minutes)
+            begin(.timer, at: now)
+        case .pomodoro: begin(.focus, at: now)
+        case .stopwatch: begin(.stopwatch, at: now)
         }
     }
 
-    @discardableResult mutating func finishIfDue(at now: TimeInterval) -> Bool {
-        guard let deadline, now.isFinite, now >= deadline else { return false }
-        anchor = nil
-        pausedReading = nil
-        completed = true
-        if phase == .focus { completedFocuses += 1 }
+    private mutating func begin(_ phase: NotchTimerPhase, at now: TimeInterval) {
+        self.phase = phase
+        if phase == .focus { sessionNumber += 1 }
+        clock = .running(anchor: countsUp ? now : now + duration)
+    }
+
+    @discardableResult
+    mutating func finishIfDue(at now: TimeInterval) -> Bool {
+        guard now.isFinite, let deadline, deadline <= now else { return false }
+        clock = .finished
         return true
     }
 
     mutating func pause(at now: TimeInterval) {
-        guard isRunning, now.isFinite else { return }
-        if finishIfDue(at: now) { return }
-        pausedReading = reading(at: now)
-        anchor = nil
+        guard now.isFinite, isRunning, !finishIfDue(at: now) else { return }
+        clock = .paused(reading: reading(at: now))
     }
 
     mutating func resume(at now: TimeInterval) {
-        guard let reading = pausedReading, now.isFinite else { return }
-        pausedReading = nil
-        anchor = countsUp ? now - reading : now + reading
+        guard now.isFinite, case let .paused(value) = clock else { return }
+        clock = .running(anchor: countsUp ? now - value : now + value)
     }
 
-    var nextPhase: NotchTimerPhase {
-        phase == .focus ? (completedFocuses.isMultiple(of: configuration.longBreakInterval) ? .longBreak : .shortBreak) : .focus
-    }
-
-    /// A new phase always starts by an explicit action. Returning from a long
-    /// sleep cannot silently complete work/break cycles the user never took.
+    /// Even after a long sleep the next phase waits for an explicit start.
     mutating func startNext(at now: TimeInterval) {
-        guard canStartNext, now.isFinite else { return }
-        phase = nextPhase
-        duration = Double(phase == .focus ? configuration.focusMinutes
-            : phase == .longBreak ? configuration.longBreakMinutes : configuration.shortBreakMinutes) * 60
-        completed = false
-        anchor = now + duration
+        guard now.isFinite, canStartNext else { return }
+        begin(nextPhase, at: now)
     }
 
     mutating func cancel() { self = Self() }
@@ -244,59 +296,67 @@ enum NotchTimerSupport {
         static let padding: CGFloat = 10
     }
 
-    static let timerLimit: TimeInterval = 180 * 60
+    fileprivate static let minuteRange = 1...180
+    static let timerLimit = TimeInterval(minuteRange.upperBound * 60)
+
     /// A stopwatch keeps counting; its clock saturates at the widest reading
     /// the surface fits, two hour digits.
     static let stopwatchLimit: TimeInterval = 100 * 3600 - 1
 
-    static func timerMinutes(_ value: Int) -> Int { min(180, max(1, value)) }
+    static func timerMinutes(_ value: Int) -> Int { bounded(value, to: minuteRange) }
 
     static func savedMode(in defaults: UserDefaults = .standard) -> NotchTimerMode {
         NotchTimerMode(rawValue: defaults.string(forKey: DefaultsKey.notchTimerMode) ?? "") ?? .timer
     }
 
-    private static func wholeSeconds(_ value: TimeInterval, limit: TimeInterval,
-                                     rounded rule: FloatingPointRoundingRule) -> Int {
-        value.isFinite ? Int(min(limit, max(0, value)).rounded(rule)) : 0
-    }
+    /// Round the entire reading before splitting it so 59:59.9 can carry
+    /// into the hour. Limits apply only to the display.
+    private struct ClockDigits {
+        let totalSeconds: Int
 
-    private static func clockText(seconds: Int) -> String {
-        if seconds >= 3600 {
-            return String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+        init(_ value: TimeInterval, limit: TimeInterval, rounding: FloatingPointRoundingRule) {
+            let seconds = value.isFinite ? bounded(value, to: 0...limit) : 0
+            totalSeconds = Int(seconds.rounded(rounding))
         }
-        return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+
+        var hours: Int { totalSeconds / 3600 }
+        var minutes: Int { totalSeconds / 60 % 60 }
+
+        var clock: String {
+            let tail = String(format: "%02d:%02d", minutes, totalSeconds % 60)
+            return hours == 0 ? tail : "\(hours):\(tail)"
+        }
+
+        var compactHours: String {
+            NotchTimerSupport.hoursText(hours: hours, minutes: minutes)
+        }
     }
 
     static func clockText(_ remaining: TimeInterval) -> String {
-        clockText(seconds: wholeSeconds(remaining, limit: timerLimit, rounded: .up))
+        ClockDigits(remaining, limit: timerLimit, rounding: .up).clock
     }
 
-    /// Elapsed time never rounds up: a stopwatch cannot show a second that
-    /// has not passed yet.
     static func stopwatchText(_ elapsed: TimeInterval) -> String {
-        clockText(seconds: wholeSeconds(elapsed, limit: stopwatchLimit, rounded: .down))
+        ClockDigits(elapsed, limit: stopwatchLimit, rounding: .down).clock
     }
 
-    /// Hours read as "1h35", never "1:35", which beside the minute clock
-    /// would pass for one minute and thirty five seconds.
+    /// Use an h to distinguish hours and minutes from minutes and seconds.
     static func hoursText(hours: Int, minutes: Int) -> String {
         String(format: "%dh%02d", hours, minutes)
     }
 
     static func compactHoursText(_ remaining: TimeInterval) -> String {
-        let seconds = wholeSeconds(remaining, limit: timerLimit, rounded: .down)
-        return hoursText(hours: seconds / 3600, minutes: seconds / 60 % 60)
+        ClockDigits(remaining, limit: timerLimit, rounding: .down).compactHours
     }
 
-    /// The compact strip keeps a stopwatch's seconds, the reading that shows
-    /// it is alive, until hours take their place.
     static func compactStopwatchText(_ elapsed: TimeInterval) -> String {
-        let seconds = wholeSeconds(elapsed, limit: stopwatchLimit, rounded: .down)
-        return seconds >= 3600 ? hoursText(hours: seconds / 3600, minutes: seconds / 60 % 60) : clockText(seconds: seconds)
+        let digits = ClockDigits(elapsed, limit: stopwatchLimit, rounding: .down)
+        return digits.hours > 0 ? digits.compactHours : digits.clock
     }
 
     static func clockText(for session: NotchTimerSession, at now: TimeInterval) -> String {
-        session.countsUp ? stopwatchText(session.reading(at: now)) : clockText(session.reading(at: now))
+        let value = session.reading(at: now)
+        return session.countsUp ? stopwatchText(value) : clockText(value)
     }
 
     /// What a clock's digits roll on. The closed island can show a clock for
@@ -320,9 +380,9 @@ enum NotchTimerSupport {
     static func secondBoundaryOffset(for session: NotchTimerSession, at now: TimeInterval) -> TimeInterval {
         let reading = session.reading(at: now)
         guard reading.isFinite else { return 0 }
-        let fraction = reading.truncatingRemainder(dividingBy: 1)
-        let offset = session.countsUp ? 1 - fraction : fraction
-        return offset > 0 ? offset : 1
+        let fraction = reading - reading.rounded(.down)
+        guard fraction != 0 else { return 1 }
+        return session.countsUp ? 1 - fraction : fraction
     }
 
     /// Start of the periodic schedule that ticks the clock, relative to now.
@@ -334,9 +394,13 @@ enum NotchTimerSupport {
     }
 
     static func compactText(_ remaining: TimeInterval, locale: Locale) -> String {
-        let seconds = remaining.isFinite ? ceil(min(timerLimit, max(0, remaining))) : 0
-        let units: Set<Duration.UnitsFormatStyle.Unit> = seconds >= 3600
-            ? [.hours, .minutes] : [seconds >= 60 ? .minutes : .seconds]
+        let seconds = ClockDigits(remaining, limit: timerLimit, rounding: .up).totalSeconds
+        let units: Set<Duration.UnitsFormatStyle.Unit>
+        switch seconds {
+        case 0..<60: units = [.seconds]
+        case 60..<3600: units = [.minutes]
+        default: units = [.hours, .minutes]
+        }
         return Duration.seconds(seconds).formatted(.units(
             allowed: units, width: .narrow,
             fractionalPart: .hide(rounded: .down)).locale(locale))

@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// YQ modification 2026-12-20 — Substitute synthetic tracks, cursor symbols and upload responses.
+
+import AppKit
+import CoreMedia
+
+struct ScreenshotFeatureStrings {
+    let shareOneHour = "1h", shareSixHours = "6h"
+}
+
+enum Symbols {
+    static var missing = Set<String>()
+    static var scale: Float = 2.5
+    static var status: Int32 = 0
+    static func dlopen(_ path: String, _ mode: Int32) -> UnsafeMutableRawPointer? {
+        missing.contains("framework") ? nil : UnsafeMutableRawPointer(bitPattern: 1)
+    }
+    static func dlsym(_ handle: UnsafeMutableRawPointer, _ name: String) -> UnsafeMutableRawPointer? {
+        guard !missing.contains(name) else { return nil }
+        let number: @convention(c) () -> Int32 = { 42 }
+        let hidden: @convention(c) () -> Bool = { false }
+        let read: @convention(c) (Int32, UnsafeMutablePointer<Float>) -> Int32 = { connection, value in
+            precondition(connection == 42 || connection == 0)
+            value.pointee = Symbols.scale
+            return Symbols.status
+        }
+        switch name {
+        case "CGCursorIsVisible": return unsafeBitCast(hidden, to: UnsafeMutableRawPointer.self)
+        case "CGSGetCursorScale": return unsafeBitCast(read, to: UnsafeMutableRawPointer.self)
+        case "CGSMainConnectionID", "CGSCurrentCursorSeed", "CGSGetGlobalCursorDataSize", "CGSGetGlobalCursorData":
+            // The bitmap functions are checked for presence only.
+            return unsafeBitCast(number, to: UnsafeMutableRawPointer.self)
+        default: return nil
+        }
+    }
+}
+
+@main enum Checks {
+    @MainActor static func main() async throws {
+        let suite = TestSuite()
+        OrbitVideoRegressionTests.run(suite)
+        cursor(suite)
+        try index(suite)
+        await preview(suite)
+        await sharing(suite)
+        suite.finish()
+    }
+}
+
+final class Index {
+    let decoder = JSONDecoder()
+    var storageDirectory: URL?
+    // INDEX
+
+    func read() throws -> [RecordingShareRecord] { try loadRecords() }
+}
+
+struct Track {
+    enum SizeKey { case naturalSize }
+    enum TransformKey { case preferredTransform }
+    var rotated = false
+    func load(_ key: SizeKey) async throws -> CGSize { CGSize(width: 640, height: 480) }
+    func load(_ key: TransformKey) async throws -> CGAffineTransform {
+        guard rotated else { throw RecordingShareError.unavailable }
+        return CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 480, ty: 0)
+    }
+}
+
+final class Asset {
+    enum DurationKey { case duration }
+    enum TrackKey { case video }
+    var tracks = [Track()]
+    func load(_ key: DurationKey) async throws -> CMTime { CMTime(value: 9, timescale: 1) }
+    func loadTracks(withMediaType key: TrackKey) async throws -> [Track] { tracks }
+}
+enum RecorderAudioSource {
+    case system
+    static func tracks(in asset: Asset) async -> [Self: Track] { [.system: Track()] }
+}
+enum RecorderCaptureRate {
+    static func frameRate(of video: Track) async -> Int { 30 }
+}
+struct Document {
+    var length: Double = 0
+    var revision = 1
+    func sanitized(duration: Double) -> Self { Self(length: duration, revision: revision) }
+}
+final class Item {
+    let asset = Asset()
+    var videoComposition: Int? = 99
+}
+final class Player {
+    var currentItem: Item? = Item()
+}
+struct RecorderComposer {
+    let plan: Int
+    var canvasSize: CGSize { CGSize(width: 320, height: 240) }
+    static var duringRender: (() -> Void)?
+    static func makePlan(document: Document, track: Int, sourceSize: CGSize, frameRate: Int,
+                         duration: Double) -> Int? {
+        document.revision > 0 ? document.revision : nil
+    }
+    static func videoComposition(track: Track, asset: Asset, duration: CMTime, frameRate: Int,
+                                 composer: Self, sourceSize: CGSize, outputSize: CGSize) async -> Int? {
+        duringRender?()
+        return composer.plan
+    }
+}
+
+final class RecorderExporter {
+    enum Failure { case cancelled, tooLargeForSharing, writeFailed }
+    final class ShareArtifact {
+        var discarded = 0
+        func discard() { discarded += 1 }
+    }
+    static var reply: (ShareArtifact?, Failure?) = (nil, nil)
+    func exportForSharing(take: Int, document: Document, progress: @escaping (Double) -> Void) async
+        -> (artifact: ShareArtifact?, failure: Failure?) { Self.reply }
+}
+@MainActor final class RecordingShareService {
+    static let shared = RecordingShareService()
+    static let record = RecordingShareRecord(id: "test", endpoint: URL(string: "https://test.invalid")!,
+                                              expiresAt: Date(timeIntervalSince1970: 100), deleteToken: "fixture")
+    var upload: ((RecordingShareDuration) throws -> Void)?
+    func createLink(artifact: RecorderExporter.ShareArtifact,
+                    duration: RecordingShareDuration) async throws -> RecordingShareRecord {
+        defer { artifact.discard() }
+        try upload?(duration)
+        return Self.record
+    }
+}
+final class Model {
+    let player = Player()
+    let sourceAsset = Asset()
+    var duration: Double = 0
+    var sourceSize = CGSize.zero
+    var sourceFrameRate = 60
+    var document = Document()
+    var audioSources = Set<RecorderAudioSource>()
+    var actions: [String] = []
+    var previewTask: Task<Void, Never>?
+    var isPickingBlurArea = false, isAimingZoom = false
+    let pointerTrack = 1, take = 1
+    var isExporting = false
+    var exportProgress: Double = 0
+    var exportPhase: ExportPhase = .saving
+    var shareTask: Task<Void, Never>?
+    var exporter: RecorderExporter?
+    func pause() { actions.append("pause") }
+    func loadAudioWaveforms(_ tracks: [RecorderAudioSource: Track]) { actions.append("audio") }
+    func generateZoomsIfNeeded() { actions.append("zooms") }
+    func loadThumbnails() { actions.append("thumbnails") }
+    func rebuildComposition() { actions.append("composition") }
+    func start() { load() }
+    // MODEL
+}
+
+@MainActor extension Checks {
+    static func cursor(_ suite: TestSuite) {
+        let full = RecorderCursorCatalog()
+        suite.expect(full.isAvailable && full.currentSeed() == 42 && !full.isPointerVisible()
+                     && full.systemScale == 2.5, "typed cursor functions read the synthetic connection")
+        for name in ["CGSGetGlobalCursorData", "CGSGetGlobalCursorDataSize", "CGSMainConnectionID",
+                     "CGSCurrentCursorSeed", "framework"] {
+            Symbols.missing = [name]
+            suite.expect(!RecorderCursorCatalog().isAvailable, "missing \(name) prevents capture")
+        }
+        Symbols.missing = ["CGSGetCursorScale", "CGCursorIsVisible"]
+        let fallback = RecorderCursorCatalog()
+        suite.expect(fallback.isAvailable && fallback.systemScale == 1 && fallback.isPointerVisible(),
+                     "missing optional symbols use defaults")
+        Symbols.missing = []
+        for (scale, expected) in [(Float.nan, 1.0), (.infinity, 1), (-1, 1), (0.5, 1), (10, 4)] {
+            Symbols.scale = scale
+            suite.expect(RecorderCursorCatalog().systemScale == expected, "cursor scale handles \(scale)")
+        }
+        Symbols.status = 1
+        suite.expect(RecorderCursorCatalog().systemScale == 1, "a failing scale call ignores its output")
+    }
+
+    static func index(_ suite: TestSuite) throws {
+        let index = Index()
+        do {
+            _ = try index.read()
+            suite.expect(false, "missing container must throw")
+        } catch RecordingShareError.localStorage {}
+        let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TMPDIR"]!)
+        index.storageDirectory = root
+        let path = root.appendingPathComponent("records.json")
+        suite.expect(try index.read().isEmpty, "missing index starts empty")
+        let records = [RecordingShareService.record, RecordingShareService.record]
+        try JSONEncoder().encode(records).write(to: path)
+        suite.expect(try index.read() == records, "index loading preserves expired and duplicate links for reconciliation")
+        try Data("{}".utf8).write(to: path)
+        do {
+            _ = try index.read()
+            suite.expect(false, "invalid index must throw")
+        } catch RecordingShareError.localStorage {}
+        try FileManager.default.removeItem(at: path)
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+        do {
+            _ = try index.read()
+            suite.expect(false, "unreadable index must throw")
+        } catch RecordingShareError.localStorage {}
+    }
+
+    static func preview(_ suite: TestSuite) async {
+        for tracks in [[Track(rotated: true)], [Track()], []] {
+            let model = Model()
+            model.sourceAsset.tracks = tracks
+            model.start()
+            for _ in 0..<2000 {
+                if !model.actions.isEmpty { break }
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            }
+            suite.expect(model.document.length == 9 && model.audioSources == [.system]
+                         && model.actions == ["audio", "zooms", "thumbnails", "composition"],
+                         "video metadata is optional for the rest of the editor")
+            let size = tracks.first.map { $0.rotated ? CGSize(width: 480, height: 640)
+                                                     : CGSize(width: 640, height: 480) }
+            suite.expect(model.sourceSize == (size ?? .zero) && model.sourceFrameRate == (tracks.isEmpty ? 60 : 30),
+                         "load rotates the display and falls back independently on missing metadata")
+        }
+        let model = Model()
+        model.duration = 9
+        model.sourceSize = CGSize(width: 640, height: 480)
+        let item = model.player.currentItem!
+        model.rebuildPreview()
+        let first = model.previewTask
+        model.isPickingBlurArea = true
+        model.rebuildPreview()
+        await first?.value
+        suite.expect(first?.isCancelled == true && item.videoComposition == 99, "area selection cancels pending work")
+        model.isPickingBlurArea = false
+        model.rebuildPreview()
+        model.document.revision = 0
+        await model.previewTask?.value
+        suite.expect(item.videoComposition == 1, "preview uses the scheduled revision")
+        model.rebuildPreview()
+        await model.previewTask?.value
+        suite.expect(item.videoComposition == nil, "plain edit clears the composition")
+        model.document.revision = 3
+        item.videoComposition = 12
+        item.asset.tracks = []
+        model.rebuildPreview()
+        await model.previewTask?.value
+        suite.expect(item.videoComposition == 12, "a missing track leaves the previous preview intact")
+        item.asset.tracks = [Track()]
+        RecorderComposer.duringRender = { model.previewTask?.cancel() }
+        model.rebuildPreview()
+        await model.previewTask?.value
+        RecorderComposer.duringRender = nil
+        suite.expect(item.videoComposition == 12, "cancelled render cannot overwrite a newer preview")
+    }
+
+    static func sharing(_ suite: TestSuite) async {
+        let model = Model()
+        let service = RecordingShareService.shared
+        let artifact = RecorderExporter.ShareArtifact()
+        var uploads = 0
+        service.upload = { duration in
+            uploads += 1
+            suite.expect(duration == .sixHours && model.exportPhase == .uploading && model.exportProgress == 1,
+                         "only a compressed file reaches upload with its selected duration")
+        }
+        defer { service.upload = nil }
+        func attempt(_ file: RecorderExporter.ShareArtifact?, _ failure: RecorderExporter.Failure?,
+                     cancel: Bool = false) async -> Result<RecordingShareRecord, Model.ShareFailure>? {
+            RecorderExporter.reply = (file, failure)
+            var replies = [Result<RecordingShareRecord, Model.ShareFailure>]()
+            model.share(.sixHours) { result in
+                suite.expect(!model.isExporting && model.exporter == nil && model.shareTask == nil,
+                             "share state clears before calling the client")
+                replies.append(result)
+            }
+            model.share(.oneHour) { _ in suite.expect(false, "duplicate share must be ignored") }
+            let task = model.shareTask
+            if cancel { task?.cancel() }
+            await task?.value
+            suite.expect(replies.count == 1, "each accepted share completes exactly once")
+            return replies.first
+        }
+        for (failure, expected) in [(RecorderExporter.Failure?.none, Model.ShareFailure.failed),
+                                    (.cancelled, .cancelled), (.tooLargeForSharing, .tooLarge),
+                                    (.writeFailed, .failed)] {
+            let reply = await attempt(nil, failure)
+            suite.expect(reply == .failure(expected), "compression failure maps to \(expected)")
+        }
+        let orphan = RecorderExporter.ShareArtifact()
+        RecorderExporter.reply = (orphan, nil)
+        var closed: Model? = Model()
+        closed?.share(.oneHour) { _ in suite.expect(false, "a closed editor receives no completion") }
+        let pending = closed?.shareTask
+        closed = nil
+        await pending?.value
+        suite.expect(orphan.discarded == 1 && uploads == 0, "a closed editor leaves no temporary artifact")
+
+        let cancelled = await attempt(artifact, nil, cancel: true)
+        suite.expect(cancelled == .failure(.cancelled) && artifact.discarded == 1 && uploads == 0,
+                     "cancellation before handoff discards the temporary file")
+        let success = await attempt(artifact, nil)
+        suite.expect(success == .success(RecordingShareService.record) && uploads == 1 && artifact.discarded == 2,
+                     "uploader owns the successful artifact")
+        service.upload = { _ in throw RecordingShareError.rejected }
+        let rejected = await attempt(artifact, nil)
+        suite.expect(rejected == .failure(.failed), "upload errors reach the editor")
+        service.upload = { _ in
+            model.shareTask?.cancel()
+            throw RecordingShareError.unavailable
+        }
+        let interrupted = await attempt(artifact, nil)
+        suite.expect(interrupted == .failure(.cancelled), "cancellation during a failed upload wins")
+    }
+}

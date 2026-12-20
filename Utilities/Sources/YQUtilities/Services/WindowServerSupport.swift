@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import CoreGraphics
@@ -66,6 +67,29 @@ enum WindowServerSupport {
         return CGRect(x: x, y: y, width: width, height: height)
     }
 
+    // Keep decoding lazy. An invalid first match must not make a later
+    // duplicate ID supply its owner or bounds.
+    private struct Row {
+        let fields: [String: Any]
+        var number: CGWindowID? { (fields[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
+        var owner: pid_t? { (fields[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value }
+        var normal: Bool {
+            (fields[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
+                && ((fields[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0
+        }
+        var frame: CGRect? { WindowServerSupport.bounds(from: fields) }
+
+        func hit(at point: CGPoint, includingFarEdges: Bool, excluding own: pid_t) -> (CGRect, pid_t)? {
+            guard let frame, frame.width >= 80, frame.height >= 80 else { return nil }
+            if includingFarEdges {
+                guard point.x >= frame.minX, point.x <= frame.maxX,
+                      point.y >= frame.minY, point.y <= frame.maxY else { return nil }
+            } else if !frame.contains(point) { return nil }
+            guard normal, let owner, owner != own else { return nil }
+            return (frame, owner)
+        }
+    }
+
     /// One window's rectangle, straight from the window server.
     ///
     /// The window server composites this window every frame, so it already
@@ -83,11 +107,7 @@ enum WindowServerSupport {
     /// answer for a window that has gone, so the identifier is matched rather
     /// than trusting the first entry back.
     static func frame(ofWindowID windowID: CGWindowID, in windows: [[String: Any]]) -> CGRect? {
-        for window in windows
-        where (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID {
-            return bounds(from: window)
-        }
-        return nil
+        windows.lazy.map(Row.init).first { $0.number == windowID }?.frame
     }
 
     /// The process that owns one window, straight from the window server.
@@ -99,11 +119,7 @@ enum WindowServerSupport {
 
     /// The scan itself, matching the identifier like the rectangle scan.
     static func ownerProcessID(ofWindowID windowID: CGWindowID, in windows: [[String: Any]]) -> pid_t? {
-        for window in windows
-        where (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID {
-            return (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
-        }
-        return nil
+        windows.lazy.map(Row.init).first { $0.number == windowID }?.owner
     }
 
     /// The app that owns the normal window in front of all the others, the
@@ -112,13 +128,7 @@ enum WindowServerSupport {
     /// windows stay under another app's. A fully transparent window is in
     /// front of nothing, so the scan looks past it.
     static func frontWindowOwner(in windows: [[String: Any]]) -> pid_t? {
-        for window in windows {
-            guard (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-                  (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0
-            else { continue }
-            return (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
-        }
-        return nil
+        windows.lazy.map(Row.init).first { $0.normal }?.owner
     }
 
     /// The frontmost window that answers for a click, with the edges compared
@@ -130,26 +140,13 @@ enum WindowServerSupport {
                                 at point: CGPoint,
                                 ownProcessID: pid_t,
                                 pidIsEligible: (pid_t) -> Bool) -> WindowServerWindowCandidate? {
-        for window in windows {
-            guard let bounds = bounds(from: window),
-                  bounds.width >= 80, bounds.height >= 80,
-                  point.x >= bounds.minX, point.x <= bounds.maxX,
-                  point.y >= bounds.minY, point.y <= bounds.maxY,
-                  let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  layer == 0,
-                  (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
-                  let pid = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  pid != ownProcessID,
-                  pidIsEligible(pid),
-                  let number = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value
-            else { continue }
-            return WindowServerWindowCandidate(pid: pid,
-                                               windowID: CGWindowID(number),
-                                               frame: bounds)
+        for row in windows.lazy.map(Row.init) {
+            guard let (frame, pid) = row.hit(at: point, includingFarEdges: true, excluding: ownProcessID),
+                  pidIsEligible(pid), let id = row.number else { continue }
+            return WindowServerWindowCandidate(pid: pid, windowID: id, frame: frame)
         }
         return nil
     }
-
 
     /// The traffic light a click landed on, if any. `CGRect.contains` decides
     /// what the point is over, so the far edge belongs to the window next to
@@ -163,28 +160,12 @@ enum WindowServerSupport {
                                       button: TrafficLightButton,
                                       ownProcessID: pid_t,
                                       pidIsEligible: (pid_t) -> Bool) -> TrafficLightCandidate? {
-        for window in windows {
-            guard let bounds = bounds(from: window),
-                  bounds.width >= 80,
-                  bounds.height >= 80,
-                  bounds.contains(point) else {
-                continue
-            }
-
-            guard let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  layer == 0,
-                  (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
-                  let ownerPID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  ownerPID != ownProcessID,
-                  let number = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value else {
-                continue
-            }
-
-            guard pidIsEligible(ownerPID),
-                  contains(point, inTrafficLightAreaOf: bounds, button: button) else {
-                return nil
-            }
-            return TrafficLightCandidate(pid: ownerPID, windowID: CGWindowID(number), frame: bounds)
+        for row in windows.lazy.map(Row.init) {
+            guard let (frame, pid) = row.hit(at: point, includingFarEdges: false, excluding: ownProcessID),
+                  let id = row.number else { continue }
+            guard pidIsEligible(pid), contains(point, inTrafficLightAreaOf: frame, button: button)
+            else { return nil }
+            return TrafficLightCandidate(pid: pid, windowID: id, frame: frame)
         }
         return nil
     }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Darwin
 import Foundation
@@ -31,17 +32,24 @@ private final class BoundedProcessOutput: @unchecked Sendable {
 /// cancelling a queued request and that request launching its child.
 final class BoundedProcessCancellation: @unchecked Sendable {
     private let lock = NSLock()
-    private var cancelled = false
-    private var process: Process?
+    private enum State {
+        case ready, active(Process), cancelled
+    }
+    private var state = State.ready
 
-    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    var isCancelled: Bool {
+        lock.withLock {
+            if case .cancelled = state { return true }
+            return false
+        }
+    }
 
     func cancel() {
-        lock.lock()
-        guard !cancelled else { lock.unlock(); return }
-        cancelled = true
-        let child = process
-        lock.unlock()
+        let child: Process? = lock.withLock {
+            defer { state = .cancelled }
+            guard case let .active(process) = state else { return nil }
+            return process
+        }
         guard let child, child.isRunning else { return }
         child.terminate()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
@@ -50,17 +58,17 @@ final class BoundedProcessCancellation: @unchecked Sendable {
     }
 
     func launch(_ child: Process) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !cancelled, process == nil else { throw CancellationError() }
-        try child.run()
-        process = child
+        try lock.withLock {
+            guard case .ready = state else { throw CancellationError() }
+            try child.run()
+            state = .active(child)
+        }
     }
 
     func release(_ child: Process) {
-        lock.lock()
-        defer { lock.unlock() }
-        if process === child { process = nil }
+        lock.withLock {
+            if case let .active(current) = state, current === child { state = .ready }
+        }
     }
 }
 
@@ -69,6 +77,18 @@ private struct BoundedChild {
     let pid: pid_t
     let terminate: () -> Void
     let status: () -> Int32
+
+    // Only a normal exit may read status. Once the first wait expires
+    // even a cooperative exit during the grace period counts as a timeout.
+    func wait(on exit: DispatchSemaphore, seconds: TimeInterval) -> Bool {
+        if exit.wait(timeout: .now() + max(0, seconds)) == .success { return true }
+        terminate()
+        if exit.wait(timeout: .now() + 0.5) == .timedOut {
+            kill(pid, SIGKILL)
+            _ = exit.wait(timeout: .now() + 0.5)
+        }
+        return false
+    }
 }
 
 /// The raw wait status, written before the exit is signalled and read only
@@ -168,48 +188,28 @@ enum BoundedProcessRunner {
         let output = BoundedProcessOutput(limit: maxOutputBytes)
         let drained = DispatchSemaphore(value: 0)
         let reader = pipe.fileHandleForReading
+        func stopReading() {
+            reader.readabilityHandler = nil
+            try? reader.close()
+        }
         reader.readabilityHandler = { handle in
             let chunk = handle.availableData
-            if chunk.isEmpty {
-                drained.signal()
-            } else {
-                // Keep draining after the retained prefix is full so the child
-                // can never block on a full pipe or turn output into memory use.
-                output.append(chunk)
-            }
+            // Continue to consume the pipe even when the prefix is full.
+            if chunk.isEmpty { drained.signal() }
+            else { output.append(chunk) }
         }
 
         let finished = DispatchSemaphore(value: 0)
-        let child: BoundedChild
-        do {
-            child = try launch(finished)
-        } catch {
-            reader.readabilityHandler = nil
-            try? reader.close()
+        guard let child = try? launch(finished) else {
+            stopReading()
             return Result(status: -1, output: Data(), timedOut: false)
         }
-
-        var didFinish = finished.wait(timeout: .now() + max(0, timeout)) == .success
-        let timedOut = !didFinish
-        if timedOut {
-            child.terminate()
-            didFinish = finished.wait(timeout: .now() + 0.5) == .success
-            if !didFinish {
-                kill(child.pid, SIGKILL)
-                _ = finished.wait(timeout: .now() + 0.5)
-            }
-        }
-
-        // A child may inherit stdout after the command itself exits. Give an
-        // ordinary EOF a moment to deliver the tail, then close our descriptor
-        // so that inherited handle cannot leave a reader alive indefinitely.
+        let exited = child.wait(on: finished, seconds: timeout)
+        // A descendant may still hold the write end. Limit the tail wait.
         _ = drained.wait(timeout: .now() + 0.2)
-        reader.readabilityHandler = nil
-        try? reader.close()
-
-        return Result(status: timedOut ? -1 : child.status(),
-                      output: output.value(),
-                      timedOut: timedOut)
+        stopReading()
+        return Result(status: exited ? child.status() : -1,
+                      output: output.value(), timedOut: !exited)
     }
 
     /// No descriptor of the app reaches the child besides the three set here,
@@ -218,36 +218,53 @@ enum BoundedProcessRunner {
                                           _ arguments: [String],
                                           environment: [String: String]?,
                                           output: Int32) throws -> pid_t {
+        // The spawn family returns errors directly. Never start a child with
+        // a partially configured descriptor table or signal disposition.
+        func check(_ result: Int32) throws {
+            if result != 0 { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EINVAL) }
+        }
+
         var attributes: posix_spawnattr_t?
-        posix_spawnattr_init(&attributes)
+        try check(posix_spawnattr_init(&attributes))
         defer { posix_spawnattr_destroy(&attributes) }
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT
-                                                    | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
-        var noSignals = sigset_t()
-        sigemptyset(&noSignals)
-        posix_spawnattr_setsigmask(&attributes, &noSignals)
-        var defaultSignals = sigset_t()
-        sigfillset(&defaultSignals)
-        sigdelset(&defaultSignals, SIGKILL)
-        sigdelset(&defaultSignals, SIGSTOP)
-        posix_spawnattr_setsigdefault(&attributes, &defaultSignals)
+        let session = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT
+        let signals = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF
+        try check(posix_spawnattr_setflags(&attributes, Int16(session | signals)))
+
+        var mask = sigset_t()
+        sigemptyset(&mask)
+        try check(posix_spawnattr_setsigmask(&attributes, &mask))
+        sigfillset(&mask)
+        for signal in [SIGKILL, SIGSTOP] { sigdelset(&mask, signal) }
+        try check(posix_spawnattr_setsigdefault(&attributes, &mask))
 
         var actions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&actions)
+        try check(posix_spawn_file_actions_init(&actions))
         defer { posix_spawn_file_actions_destroy(&actions) }
-        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO)
-        posix_spawn_file_actions_adddup2(&actions, output, STDERR_FILENO)
+        try check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0))
+        for stream in [STDOUT_FILENO, STDERR_FILENO] {
+            try check(posix_spawn_file_actions_adddup2(&actions, output, stream))
+        }
 
-        let argv = ([path] + arguments).map { strdup($0) } + [nil]
-        defer { argv.forEach { free($0) } }
-        let envp = (environment ?? ProcessInfo.processInfo.environment)
-            .map { strdup("\($0.key)=\($0.value)") } + [nil]
-        defer { envp.forEach { free($0) } }
+        let variables = environment ?? ProcessInfo.processInfo.environment
+        return try withSpawnStrings([path] + arguments) { argv in
+            try withSpawnStrings(variables.map { "\($0.key)=\($0.value)" }) { envp in
+                var pid: pid_t = 0
+                try check(posix_spawn(&pid, path, &actions, &attributes, argv, envp))
+                return pid
+            }
+        }
+    }
 
-        var pid: pid_t = 0
-        let error = posix_spawn(&pid, path, &actions, &attributes, argv, envp)
-        guard error == 0 else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EINVAL) }
-        return pid
+    private static func withSpawnStrings(_ strings: [String],
+                                         perform: ([UnsafeMutablePointer<CChar>?]) throws -> pid_t) throws -> pid_t {
+        var vector: [UnsafeMutablePointer<CChar>?] = []
+        defer { vector.forEach { free($0) } }
+        for string in strings {
+            guard let copy = strdup(string) else { throw POSIXError(.ENOMEM) }
+            vector.append(copy)
+        }
+        vector.append(nil)
+        return try perform(vector)
     }
 }

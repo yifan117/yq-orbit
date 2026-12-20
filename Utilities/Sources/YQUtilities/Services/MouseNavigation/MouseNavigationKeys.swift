@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Resolve the Command-plus fallback during the primary layout scan.
+// YQ Software Solutions, 2026-12-20. Publish navigation equivalents together after probing the current menu.
 
 import AppKit
 import Carbon.HIToolbox
@@ -54,27 +56,26 @@ enum MouseNavigationKeys {
             SettingsWindow.navigationItem(for: $0, in: mainMenu) == nil
         }) else { return }
         let host = NSMenuItem()
-        // The app's menu bar is visible while one of its own windows is
-        // focused, so the probe must never be drawable.
-        host.isHidden = true
         let menu = NSMenu()
-        let probes = MouseNavigationDirection.allCases.map { direction -> (MouseNavigationDirection, NSMenuItem) in
-            let item = NSMenuItem(title: "",
-                                  action: nil,
-                                  keyEquivalent: MouseNavigationSupport.commandCharacter(for: direction))
-            item.keyEquivalentModifierMask = .command
-            item.isHidden = true
-            menu.addItem(item)
-            return (direction, item)
+        let directions = MouseNavigationDirection.allCases
+        let items = directions.map { direction -> NSMenuItem in
+            let key = MouseNavigationSupport.commandCharacter(for: direction)
+            let probe = NSMenuItem(title: "", action: nil, keyEquivalent: key)
+            probe.keyEquivalentModifierMask = .command
+            probe.isHidden = true
+            menu.addItem(probe)
+            return probe
         }
+        host.isHidden = true
         host.submenu = menu
         mainMenu.addItem(host)
-
         DispatchQueue.main.async {
-            for (direction, item) in probes {
-                resolved[direction] = shortcut(of: item)
-            }
-            mainMenu.removeItem(host)
+            defer { mainMenu.removeItem(host) }
+            // Resolve both directions in the same menu snapshot. A failed
+            // probe drops the stale equivalent for that direction.
+            resolved = Dictionary(uniqueKeysWithValues: zip(directions, items).compactMap { direction, item in
+                shortcut(of: item).map { (direction, $0) }
+            })
         }
     }
 
@@ -92,17 +93,14 @@ enum MouseNavigationKeys {
     /// The key macOS left on an item declaring one of the commands, or nil
     /// when the item carries none.
     private static func shortcut(of item: NSMenuItem) -> Shortcut? {
-        guard let character = MouseNavigationSupport
-            .sanitizedCommandCharacter(item.keyEquivalent) else { return nil }
-        let mask = item.keyEquivalentModifierMask
-        return Shortcut(
-            character: character,
-            menuModifiers: MouseNavigationSupport.menuModifiers(
-                shift: mask.contains(.shift),
-                option: mask.contains(.option),
-                control: mask.contains(.control),
-                command: mask.contains(.command),
-                character: character))
+        MouseNavigationSupport.sanitizedCommandCharacter(item.keyEquivalent).map { key in
+            let flags = item.keyEquivalentModifierMask
+            let modifiers = MouseNavigationSupport.menuModifiers(
+                shift: flags.contains(.shift), option: flags.contains(.option),
+                control: flags.contains(.control), command: flags.contains(.command),
+                character: key)
+            return Shortcut(character: key, menuModifiers: modifiers)
+        }
     }
 
     /// Forgets the answer, so the declared brackets stand in again until the
@@ -113,11 +111,18 @@ enum MouseNavigationKeys {
     /// extra modifiers and send a different shortcut in their place.
     static func commandStroke(for shortcut: Shortcut, layout: Data? = nil)
         -> (keyCode: CGKeyCode, needsShift: Bool)? {
-        guard shortcut.menuModifiers == 0 || shortcut.menuModifiers == 1 else { return nil }
-        let stroke = layout.map { keyStroke(for: shortcut.character, layout: $0, command: true) }
-            ?? keyStroke(for: shortcut.character, command: true)
-        guard let stroke else { return nil }
-        return (stroke.keyCode, stroke.needsShift || shortcut.menuModifiers == 1)
+        // AX omits Command by default. Shift is the only additional bit
+        // that the synthetic navigation command knows how to reproduce.
+        let shift: UInt32 = 1
+        guard shortcut.menuModifiers & ~shift == 0 else { return nil }
+        let stroke: (keyCode: CGKeyCode, needsShift: Bool)?
+        if let layout {
+            // A miss in a supplied layout is final.
+            stroke = keyStroke(for: shortcut.character, layout: layout, command: true)
+        } else {
+            stroke = keyStroke(for: shortcut.character, command: true)
+        }
+        return stroke.map { ($0.keyCode, $0.needsShift || shortcut.menuModifiers == shift) }
     }
 
     /// The key a finger would press for a character on the current keyboard,
@@ -138,22 +143,23 @@ enum MouseNavigationKeys {
     /// Command map. Resolve the same modifiers the caller will actually post.
     static func keyStroke(for character: String, layout: Data,
                            command: Bool) -> (keyCode: CGKeyCode, needsShift: Bool)? {
-        // Plain keys first: a shortcut that needs Shift is a worse match than
-        // the same character sitting on a key of its own.
-        for needsShift in [false, true] {
-            for keyCode in UInt16(0)...127
-                where keyCode != UInt16(kVK_ANSI_KeypadPlus) && keyCode != UInt16(kVK_ANSI_KeypadMinus)
-                    && producedCharacter(from: layout, keyCode: keyCode, shift: needsShift, command: command) == character {
-                return (CGKeyCode(keyCode), needsShift)
+        // Examine each map once. Remember the first Equal in case the
+        // Command map gives no explicit Plus, even with Shift held.
+        let allowEqual = command && character == "+"
+        var equal: CGKeyCode?
+        for shifted in [false, true] {
+            for key in CGKeyCode(0)...127 {
+                switch Int(key) {
+                case kVK_ANSI_KeypadPlus, kVK_ANSI_KeypadMinus: continue
+                default: break
+                }
+                guard let output = producedCharacter(from: layout, keyCode: key, shift: shifted,
+                                                      command: command) else { continue }
+                if output == character { return (key, shifted) }
+                if allowEqual && equal == nil && output == "=" { equal = key }
             }
         }
-        // The US Command table suppresses Shift for punctuation and reports
-        // "=" for Shift-Command-Equal too. Standard zoom-in uses that key;
-        // resolve Equal in the Command map, never in the typing layout.
-        if command, character == "+", let equal = keyStroke(for: "=", layout: layout, command: true) {
-            return (equal.keyCode, true)
-        }
-        return nil
+        return equal.map { ($0, true) }
     }
 
     private static func producedCharacter(from layout: Data, keyCode: UInt16, shift: Bool, command: Bool) -> String? {

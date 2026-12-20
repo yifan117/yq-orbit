@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Coordinate candidate search, alias lookup and local imports.
 
 import AppKit
 import Combine
@@ -76,39 +77,50 @@ final class NotchLyricsService: ObservableObject {
         if changedTrack { spotifyStart = nil; memory.select(next); settledAttempt = nil }
         self.visible = wanted
         self.online = online
-        guard wanted, let track else { state = lyrics == nil ? .idle : .ready; return }
-        if lyrics != nil { state = .ready; return }
-        guard online else { state = .consent; return }
-        load(track)
+        switch (lyrics, wanted ? track : nil) {
+        case (.some, _): state = .ready
+        case (nil, nil): state = .idle
+        case (nil, let selection?):
+            if online { load(selection) } else { state = .consent }
+        }
     }
 
     /// Called for actual adapter metadata, including an explicit empty snapshot.
     /// A hidden view supplies no such evidence and must not discard an import.
     func playbackChanged(_ playback: NotchPlayback?) {
         guard NotchLyricsSupport.isEnabled() else { stop(); return }
-        let next = playback.map(NotchMusicIdentity.init)
-        if isShortened(next, playback: playback) { return }
+        let incoming = playback.map(NotchMusicIdentity.init)
+        guard !isShortened(incoming, playback: playback) else { return }
+
+        // Only uninterrupted playback can extend an unconfirmed Spotify start.
         let sample = playback.flatMap(SpotifyStart.init)
-        // Only a continuous series of adapter samples can establish a fade.
-        // Keep one exact alternative length, never a chain of reductions.
-        if let start = spotifyStart, start.shortened == nil, let sample, start.continues(with: sample) {
-            if next == track { spotifyStart = sample; return }
-            if let next, let track, next.itemIdentifier == track.itemIdentifier,
-               next.title == track.title, next.artist == track.artist, next.album == track.album,
-               next.duration < track.duration, start.duration - sample.duration <= SpotifyStart.maximumFade {
-                spotifyStart?.shortened = next
-                return
-            }
+        let continuing = spotifyStart.flatMap { start -> SpotifyStart? in
+            guard start.shortened == nil, let sample, start.continues(with: sample) else { return nil }
+            return start
         }
-        guard next != track else { spotifyStart = nil; return }
-        let wasVisible = visible
+        if incoming == track {
+            spotifyStart = continuing == nil ? nil : sample
+            return
+        }
+
+        // Compare rounded identities, but measure the fade using the two raw samples.
+        if var start = continuing, let sample, let current = track, let incoming,
+           incoming.duration < current.duration, start.duration - sample.duration <= SpotifyStart.maximumFade,
+           (incoming.itemIdentifier, incoming.title, incoming.artist, incoming.album)
+            == (current.itemIdentifier, current.title, current.artist, current.album) {
+            start.shortened = incoming
+            spotifyStart = start
+            return
+        }
+
+        let reopen = visible
         cancel()
         spotifyStart = sample
-        memory.select(next)
+        memory.select(incoming)
         settledAttempt = nil
         visible = false
         state = .idle
-        if let playback { update(playback: playback, visible: wasVisible) }
+        if let playback { update(playback: playback, visible: reopen) }
     }
 
     func retry() {
@@ -173,9 +185,12 @@ final class NotchLyricsService: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.acceptsResult(for: track, generation: requested) else { return }
                 self.session = nil
-                if let lyrics { self.finish(lyrics, for: track, failed: false) }
-                else if !result.canSearch { self.finish(nil, for: track, failed: true) }
-                else {
+                switch (lyrics, result.canSearch) {
+                case (let exact?, _):
+                    self.finish(exact, for: track, failed: false)
+                case (nil, false):
+                    self.finish(nil, for: track, failed: true)
+                case (nil, true):
                     self.search(track, urls: NotchLyricsSupport.searchURLs(for: track),
                                 candidates: [], failed: result.failed, generation: requested)
                 }
@@ -189,8 +204,14 @@ final class NotchLyricsService: ObservableObject {
 
     private func finish(_ lyrics: NotchLyrics?, for track: NotchMusicIdentity, failed: Bool) {
         guard memory.replace(lyrics, for: track) else { return }
-        settledAttempt = lyrics == nil ? (track, failed, Date().addingTimeInterval(failed ? 15 : 60)) : nil
-        state = lyrics != nil ? .ready : failed ? .failed : .unavailable
+        if lyrics != nil {
+            settledAttempt = nil
+            state = .ready
+        } else {
+            let expiry = Date().addingTimeInterval(failed ? 15 : 60)
+            settledAttempt = (track, failed, expiry)
+            state = failed ? .failed : .unavailable
+        }
     }
 
     /// Sequential, bounded catalog fallback. Each callback
@@ -200,24 +221,18 @@ final class NotchLyricsService: ObservableObject {
                         verifiedArtistAliases: [String] = [], mayResolveAliases: Bool = true, mayDiscover: Bool = true) {
         guard acceptsResult(for: track, generation: requested) else { return }
         guard let url = urls.first else {
-            if candidates.isEmpty && !failed && mayDiscover && NotchLyricsSupport.prefersDiscovery(for: track) {
-                search(track, urls: NotchLyricsSupport.discoveryURLs(for: track), candidates: [], failed: false,
-                       generation: requested, verifiedArtistAliases: verifiedArtistAliases,
-                       mayResolveAliases: mayResolveAliases, mayDiscover: false)
-                return
+            // A successful empty pass may try another source. Discovery
+            // comes first for decorated titles and last for plain titles.
+            guard candidates.isEmpty, !failed, mayDiscover || mayResolveAliases else {
+                return finish(NotchLyricsSupport.bestLyrics(in: candidates), for: track, failed: failed)
             }
-            if candidates.isEmpty && !failed && mayResolveAliases {
-                resolveArtist(track, generation: requested)
-                return
+            if mayResolveAliases && (!mayDiscover || !NotchLyricsSupport.prefersDiscovery(for: track)) {
+                return resolveArtist(track, generation: requested)
             }
-            if candidates.isEmpty && !failed && mayDiscover {
-                search(track, urls: NotchLyricsSupport.discoveryURLs(for: track), candidates: [], failed: false,
-                       generation: requested, verifiedArtistAliases: verifiedArtistAliases,
-                       mayResolveAliases: false, mayDiscover: false)
-                return
-            }
-            finish(NotchLyricsSupport.bestLyrics(in: candidates), for: track, failed: failed)
-            return
+            return search(track, urls: NotchLyricsSupport.discoveryURLs(for: track),
+                          candidates: [], failed: false, generation: requested,
+                          verifiedArtistAliases: verifiedArtistAliases,
+                          mayResolveAliases: mayResolveAliases, mayDiscover: false)
         }
         session = NotchLyricsDownload.load(url, maximumBytes: NotchLyricsSupport.maximumSearchBytes) { [weak self] result in
             let found = result.data.map { NotchLyricsSupport.searchCandidates($0, for: track,
@@ -260,27 +275,24 @@ final class NotchLyricsService: ObservableObject {
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             let broad = (object?["count"] as? Int ?? 0) > 5
             let artists = NotchLyricsSupport.artistIdentities(data, for: track, allowTruncated: broad)
-            if artists.count == 1 && artists[0].queryNames.isEmpty,
-               let recordingURL = NotchLyricsSupport.artistRecordingURL(for: track, candidates: artists) {
-                self.requestArtistMetadata(recordingURL, track: track, generation: requested) { [weak self] reply in
-                    guard let self else { return }
-                    let identity = reply.data.flatMap {
-                        NotchLyricsSupport.recordingArtistIdentity($0, for: track, candidates: artists)
-                    }
-                    self.cacheArtist(identity, for: track, failed: reply.data == nil, generation: requested)
-                }
+            let verification: URL
+            let identify: (Data) -> NotchLyricsSupport.ArtistIdentity?
+            if artists.count == 1, artists[0].queryNames.isEmpty,
+               let url = NotchLyricsSupport.artistRecordingURL(for: track, candidates: artists) {
+                verification = url
+                identify = { NotchLyricsSupport.recordingArtistIdentity($0, for: track, candidates: artists) }
             } else if artists.count == 1 && !broad {
-                self.cacheArtist(artists.first, for: track, failed: false, generation: requested)
-            } else if !artists.isEmpty, let albumURL = NotchLyricsSupport.artistAlbumURL(for: track) {
-                self.requestArtistMetadata(albumURL, track: track, generation: requested) { [weak self] reply in
-                    guard let self else { return }
-                    let identity = reply.data.flatMap {
-                        NotchLyricsSupport.artistIdentity($0, for: track, candidates: artists)
-                    }
-                    self.cacheArtist(identity, for: track, failed: reply.data == nil, generation: requested)
-                }
+                return self.cacheArtist(artists.first, for: track, failed: false, generation: requested)
+            } else if !artists.isEmpty, let url = NotchLyricsSupport.artistAlbumURL(for: track) {
+                verification = url
+                identify = { NotchLyricsSupport.artistIdentity($0, for: track, candidates: artists) }
             } else {
-                self.cacheArtist(nil, for: track, failed: false, generation: requested)
+                return self.cacheArtist(nil, for: track, failed: false, generation: requested)
+            }
+            self.requestArtistMetadata(verification, track: track, generation: requested) { [weak self] reply in
+                guard let self else { return }
+                self.cacheArtist(reply.data.flatMap(identify), for: track,
+                                 failed: reply.data == nil, generation: requested)
             }
         }
     }
@@ -309,29 +321,36 @@ final class NotchLyricsService: ObservableObject {
     private func cacheArtist(_ identity: NotchLyricsSupport.ArtistIdentity?, for track: NotchMusicIdentity,
                              failed: Bool, generation requested: UUID) {
         guard acceptsResult(for: track, generation: requested) else { return }
-        artistCache = artistCache.filter { $0.value.expires > Date() }
-        if artistCache.count >= 32, let oldest = artistCache.min(by: { $0.value.expires < $1.value.expires })?.key {
-            artistCache.removeValue(forKey: oldest)
+        let lifetime: TimeInterval
+        switch (failed, identity) {
+        case (true, _): lifetime = 15
+        case (false, nil): lifetime = 600
+        case (false, .some): lifetime = 3600
         }
-        artistCache[NotchLyricsSupport.artistCacheKey(for: track)] =
-            (identity, failed, Date().addingTimeInterval(failed ? 15 : identity == nil ? 600 : 3600))
+
+        let now = Date()
+        artistCache = artistCache.filter { $0.value.expires > now }
+        if artistCache.count >= 32 {
+            let firstExpiry = artistCache.min { $0.value.expires < $1.value.expires }
+            if let firstExpiry { artistCache.removeValue(forKey: firstExpiry.key) }
+        }
+        let key = NotchLyricsSupport.artistCacheKey(for: track)
+        artistCache[key] = (identity, failed, now.addingTimeInterval(lifetime))
         searchArtist(track, identity: identity, failed: failed, generation: requested)
     }
 
     private func searchArtist(_ track: NotchMusicIdentity, identity: NotchLyricsSupport.ArtistIdentity?,
                               failed: Bool, generation requested: UUID) {
         guard acceptsResult(for: track, generation: requested) else { return }
-        guard let identity else {
-            if !failed && !NotchLyricsSupport.prefersDiscovery(for: track) {
-                search(track, urls: NotchLyricsSupport.discoveryURLs(for: track), candidates: [], failed: false,
-                       generation: requested, mayResolveAliases: false, mayDiscover: false)
-            } else { finish(nil, for: track, failed: failed) }
-            return
+        let discover = !NotchLyricsSupport.prefersDiscovery(for: track)
+        if identity == nil && (failed || !discover) {
+            return finish(nil, for: track, failed: failed)
         }
-        search(track, urls: NotchLyricsSupport.aliasSearchURLs(for: track, identity: identity),
-               candidates: [], failed: false, generation: requested,
-               verifiedArtistAliases: identity.names, mayResolveAliases: false,
-               mayDiscover: !NotchLyricsSupport.prefersDiscovery(for: track))
+        let urls = identity.map { NotchLyricsSupport.aliasSearchURLs(for: track, identity: $0) }
+            ?? NotchLyricsSupport.discoveryURLs(for: track)
+        search(track, urls: urls, candidates: [], failed: false, generation: requested,
+               verifiedArtistAliases: identity?.names ?? [], mayResolveAliases: false,
+               mayDiscover: identity != nil && discover)
     }
 
     func importLyrics() {
@@ -369,24 +388,23 @@ final class NotchLyricsService: ObservableObject {
             self.cancel()
             let importedGeneration = self.generation
             DispatchQueue.global(qos: .userInitiated).async {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                var lines: [NotchLyricLine] = []
-                if let handle = try? FileHandle(forReadingFrom: url) {
-                    defer { try? handle.close() }
-                    if let data = try? handle.read(upToCount: NotchLyricsSupport.maximumBytes + 1),
-                       data.count <= NotchLyricsSupport.maximumBytes,
-                       let text = String(data: data, encoding: .utf8) {
-                        lines = NotchLyricsSupport.parse(text, duration: track.duration)
-                    }
+                func readSelection() -> NotchLyrics? {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+                    defer { try? file.close() }
+                    let limit = NotchLyricsSupport.maximumBytes
+                    guard let bytes = try? file.read(upToCount: limit + 1), bytes.count <= limit,
+                          let text = String(data: bytes, encoding: .utf8) else { return nil }
+                    let lines = NotchLyricsSupport.parse(text, duration: track.duration)
+                    return lines.isEmpty ? nil : NotchLyrics(lines: lines, plain: "", instrumental: false)
                 }
-                let imported = lines
+                let selection = readSelection()
                 DispatchQueue.main.async {
-                    guard self.generation == importedGeneration, self.track == track, self.visible,
-                          NotchLyricsSupport.isEnabled() else { return }
-                    guard self.memory.replace(imported.isEmpty ? nil : NotchLyrics(lines: imported, plain: "", instrumental: false),
-                                              for: track) else { return }
-                    self.state = imported.isEmpty ? .failed : .ready
+                    guard self.generation == importedGeneration, self.track == track,
+                          self.visible, NotchLyricsSupport.isEnabled(),
+                          self.memory.replace(selection, for: track) else { return }
+                    self.state = selection == nil ? .failed : .ready
                 }
             }
         }

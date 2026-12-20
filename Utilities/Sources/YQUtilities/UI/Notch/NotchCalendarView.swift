@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: compute agenda dates once and discard empty groups while assembling them.
 
 import SwiftUI
 import EventKit
@@ -223,12 +224,20 @@ struct NotchCalendarView: View {
     }
 
     private func groups(now: Date) -> [DayGroup] {
-        let days = selectedDay.map { [$0] } ?? (0..<7).compactMap {
-            Calendar.current.date(byAdding: .day, value: $0, to: Calendar.current.startOfDay(for: now))
+        func group(_ day: Date, from events: [NotchCalendarEvent]) -> DayGroup? {
+            let matches = NotchCalendarSupport.events(events, on: day)
+            return matches.isEmpty ? nil : DayGroup(day: day, events: matches)
         }
-        let events = selectedDay == nil ? NotchCalendarSupport.upcoming(calendar.events, now: now) : calendar.events
-        return days.map { DayGroup(day: $0, events: NotchCalendarSupport.events(events, on: $0)) }
-            .filter { !$0.events.isEmpty }
+        if let selectedDay {
+            return group(selectedDay, from: calendar.events).map { [$0] } ?? []
+        }
+        let local = Calendar.current
+        let today = local.startOfDay(for: now)
+        let upcoming = NotchCalendarSupport.upcoming(calendar.events, now: now)
+        return (0..<7).compactMap { offset in
+            guard let day = local.date(byAdding: .day, value: offset, to: today) else { return nil }
+            return group(day, from: upcoming)
+        }
     }
 
     /// Scrolls once to the countdown's event opened from the closed island,
@@ -250,32 +259,40 @@ struct NotchCalendarView: View {
     }
 
     @ViewBuilder private func appointmentList(now: Date) -> some View {
-        let groups = groups(now: now)
-        let next = NotchCalendarSupport.next(calendar.events, now: now)
         if calendar.loading {
             ProgressView().controlSize(.small)
                 .frame(maxWidth: .infinity, minHeight: 72)
-        } else if groups.isEmpty {
-            emptyAgenda.frame(maxWidth: .infinity, minHeight: 72)
         } else {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(groups, id: \.day) { group in
-                    VStack(alignment: .leading, spacing: 7) {
-                        if selectedDay == nil { dayLabel(group.day, now: now) }
-                        ForEach(group.events) { event in
-                            NotchCalendarEventRow(event: event, day: group.day, now: now,
-                                                  isNext: event.id == next?.id, text: text,
-                                                  countdown: countdownChoice(event, now: now),
-                                                  choose: { calendar.setCountdown($0, for: event) },
-                                                  join: event.meetingURL == nil ? nil : { joinMeeting(event) }) {
-                                openCalendar(showing: event)
-                            }
-                            .id(event.id)
-                        }
+            let days = groups(now: now)
+            if days.isEmpty {
+                emptyAgenda.frame(maxWidth: .infinity, minHeight: 72)
+            } else {
+                // Highlight the next event in the whole calendar, even when
+                // the agenda is filtered to a single day.
+                let nextID = NotchCalendarSupport.next(calendar.events, now: now)?.id
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    ForEach(days, id: \.day) { day in
+                        appointments(on: day, now: now, nextID: nextID)
                     }
                 }
+                .padding(.bottom, 2)
             }
-            .padding(.bottom, 2)
+        }
+    }
+
+    private func appointments(on group: DayGroup, now: Date, nextID: String?) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if selectedDay == nil { dayLabel(group.day, now: now) }
+            ForEach(group.events) { event in
+                NotchCalendarEventRow(event: event, day: group.day, now: now,
+                                      isNext: event.id == nextID, text: text,
+                                      countdown: countdownChoice(event, now: now),
+                                      choose: { calendar.setCountdown($0, for: event) },
+                                      join: event.meetingURL == nil ? nil : { joinMeeting(event) }) {
+                    openCalendar(showing: event)
+                }
+                .id(event.id)
+            }
         }
     }
 

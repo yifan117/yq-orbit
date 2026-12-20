@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build .build/cache .build/tmp
+export TMPDIR="$PWD/.build/tmp" CLANG_MODULE_CACHE_PATH="$PWD/.build/cache/clang"
+out="$PWD/build/Orbit Markup.app"
+if [[ -e "$out" ]]; then
+    echo "Move the existing build/Orbit Markup.app aside before packaging." >&2
+    exit 1
+fi
+stage=$(mktemp -d "$PWD/build/package.XXXXXX")
+app="$stage/Orbit Markup.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/OrbitMarkup.iconset"
+plutil -lint Resources/Info.plist
+cp -X Resources/Info.plist "$app/Contents/"
+cp -X LICENSE "$app/Contents/Resources/"
+swift -module-cache-path "$PWD/.build/cache/modules" Scripts/Icon.swift "$stage/OrbitMarkup.iconset" "$app/Contents/Resources/OrbitMarkup.icns"
+Scripts/swift-local build -c release --arch arm64 "$@"
+cp -X .build/scratch/release/OrbitMarkup "$app/Contents/MacOS/"
+# Clear build-folder metadata on the newly assembled copy only.
+if xattr -p com.apple.FinderInfo "$app" >/dev/null 2>&1; then xattr -d com.apple.FinderInfo "$app"; fi
+codesign --force --sign - --timestamp=none "$app"
+codesign --verify --strict --verbose=2 "$app"
+mv "$app" "$out"
+if xattr -p com.apple.FinderInfo "$out" >/dev/null 2>&1; then xattr -d com.apple.FinderInfo "$out"; fi
+codesign --verify --strict --verbose=2 "$out"
+echo "$out"

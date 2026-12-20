@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: batch inbox updates and validate message fields and sources.
 
 import AppKit
 
@@ -51,29 +52,42 @@ struct NotchNotificationInbox {
     }
 
     mutating func update(_ live: [NotchSystemNotification]) -> [NotchSystemNotification] {
-        let byID = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        func refreshed(_ item: NotchSystemNotification) -> NotchSystemNotification {
-            if let current = byID[item.id] { return current }
-            var expired = item; expired.canOpen = false
-            return expired
-        }
-        items = items.map(refreshed)
-        pendingItems = pendingItems.map(refreshed)
-        var arrivals: [NotchSystemNotification] = []
-        for item in live where seen.insert(item.id).inserted {
-            guard primed else { continue }
-            if opening != nil {
-                pendingItems.append(item)
-                if pendingItems.count > NotchNotificationSupport.maximumItems { pendingItems.removeFirst() }
-            } else {
-                items.insert(item, at: 0)
-                if items.count > NotchNotificationSupport.maximumItems { items.removeLast() }
-                arrivals.append(item)
+        let current = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        func refresh(_ list: inout [NotchSystemNotification]) {
+            for index in list.indices {
+                if let replacement = current[list[index].id] {
+                    list[index] = replacement
+                } else {
+                    list[index].canOpen = false
+                }
             }
         }
+        refresh(&items)
+        refresh(&pendingItems)
+
+        // The first occurrence determines arrival order. The last one
+        // supplies the latest state of an already mirrored message.
+        let new = live.filter { seen.insert($0.id).inserted }
+        let publish = primed && opening == nil
+        if publish {
+            prepend(new)
+        } else if primed && !new.isEmpty {
+            pendingItems = Array((pendingItems + new).suffix(NotchNotificationSupport.maximumItems))
+        }
         primed = true
-        if seen.count > 200 { seen = Set(items.map(\.id) + pendingItems.map(\.id) + live.map(\.id)) }
-        return arrivals
+        if seen.count > 200 {
+            seen = Set(current.keys)
+            seen.formUnion(items.lazy.map(\.id))
+            seen.formUnion(pendingItems.lazy.map(\.id))
+        }
+        return publish ? new : []
+    }
+
+    private mutating func prepend(_ arrivals: [NotchSystemNotification]) {
+        guard !arrivals.isEmpty else { return }
+        let limit = NotchNotificationSupport.maximumItems
+        let recent = arrivals.suffix(limit)
+        items = recent.reversed() + items.prefix(limit - recent.count)
     }
 
     /// The opening stays unresolved across slow reads and failed focus
@@ -85,10 +99,7 @@ struct NotchNotificationInbox {
         let arrivals = pendingItems
         pendingItems.removeAll()
         guard !centerFocused else { return [] }
-        for item in arrivals {
-            items.insert(item, at: 0)
-            if items.count > NotchNotificationSupport.maximumItems { items.removeLast() }
-        }
+        prepend(arrivals)
         return arrivals
     }
 
@@ -141,11 +152,20 @@ enum NotchNotificationSupport {
             }
             return String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let names = names.filter { $0.utf8.count <= 256 }.map(label).filter { !$0.isEmpty }
-        let matches = Set(applications.filter { app in
-            names.contains { label(app.name).compare($0, options: .caseInsensitive) == .orderedSame }
-        }.map(\.bundleIdentifier))
-        return matches.count == 1 ? matches.first : nil
+        let labels = names.compactMap { name -> String? in
+            guard name.utf8.count <= 256 else { return nil }
+            let key = label(name)
+            return key.isEmpty ? nil : key
+        }
+        guard !labels.isEmpty else { return nil }
+        var match: String?
+        for app in applications {
+            let name = label(app.name)
+            guard labels.contains(where: { name.compare($0, options: .caseInsensitive) == .orderedSame }) else { continue }
+            if let match, match != app.bundleIdentifier { return nil }
+            match = app.bundleIdentifier
+        }
+        return match
     }
 
     /// Many messages arrive while their app is closed, so installed apps can
@@ -186,23 +206,24 @@ enum NotchNotificationSupport {
     }
 
     static func content(from texts: [Text]) -> NotchNotificationContent? {
-        func values(_ identifier: String) -> [String] {
-            texts.filter { $0.identifier == identifier }.map { $0.value.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
+        guard texts.allSatisfy({ $0.value.utf8.count <= 16_384 }) else { return nil }
+        if texts.allSatisfy({ $0.identifier.isEmpty }) {
+            // Unlabelled cards preserve whitespace and use positional fields.
+            guard (2...3).contains(texts.count), !texts.contains(where: { $0.value.isEmpty }) else { return nil }
+            return .init(app: "", title: texts[0].value, subtitle: texts.count == 2 ? "" : texts[1].value,
+                         body: texts[texts.count - 1].value)
         }
-        let headers = values("header"), titles = values("title"), bodies = values("body")
-        let subtitles = values("subtitle")
-        if texts.allSatisfy({ $0.identifier.isEmpty }), (2...3).contains(texts.count),
-           texts.allSatisfy({ !$0.value.isEmpty && $0.value.utf8.count <= 16_384 }) {
-            return NotchNotificationContent(app: "", title: texts[0].value,
-                                            subtitle: texts.count == 3 ? texts[1].value : "",
-                                            body: texts[texts.count - 1].value)
+
+        // Two populated copies of any field could be different messages.
+        var fields: [String: String] = [:]
+        for text in texts where ["header", "title", "subtitle", "body"].contains(text.identifier) {
+            let value = text.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if value.isEmpty { continue }
+            guard fields.updateValue(value, forKey: text.identifier) == nil else { return nil }
         }
-        // Multiple messages in a stack must never be flattened into one sender.
-        guard headers.count <= 1, titles.count == 1, bodies.count <= 1, subtitles.count <= 1,
-              texts.allSatisfy({ $0.value.utf8.count <= 16_384 }) else { return nil }
-        return NotchNotificationContent(app: headers.first ?? "", title: titles[0],
-                                        subtitle: subtitles.first ?? "", body: bodies.first ?? "")
+        guard let title = fields["title"] else { return nil }
+        return .init(app: fields["header"] ?? "", title: title,
+                     subtitle: fields["subtitle"] ?? "", body: fields["body"] ?? "")
     }
 
     /// Structural view markers are not durable message identities. Opening

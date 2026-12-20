@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 
@@ -35,20 +36,22 @@ final class PointerDisplayService: ObservableObject {
     }
 
     func moveToNextDisplay() {
-        let screens = NSScreen.screens
-        // NSMouseInRect, like the brightness shortcuts: frame.contains misses
-        // a pointer resting on a display's top edge.
-        guard let currentIndex = screens.firstIndex(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }),
-              let target = WindowLayoutGeometry.adjacentDisplayIndex(currentIndex: currentIndex,
-                                                                      frames: screens.map(\.frame),
-                                                                      movingForward: true)
-        else { return }
-        let displayID = screens[target].displayID
+        let displays = NSScreen.screens
+        let frames = displays.map(\.frame)
+        guard let index = Self.destination(in: frames, pointer: NSEvent.mouseLocation) else { return }
+        let displayID = displays[index].displayID
         guard displayID != 0 else { return }
         let bounds = CGDisplayBounds(displayID)
         CGWarpMouseCursorPosition(CGPoint(x: bounds.midX, y: bounds.midY))
         // Without this the next physical movement can snap the pointer back
         // to where it was before the warp.
         CGAssociateMouseAndMouseCursorPosition(1)
+    }
+
+    // Use the same frame snapshot for hit testing and ordering. AppKit
+    // includes the top row and excludes the bottom row at a display seam.
+    private static func destination(in frames: [CGRect], pointer: @autoclosure () -> CGPoint) -> Int? {
+        guard let start = frames.firstIndex(where: { NSMouseInRect(pointer(), $0, false) }) else { return nil }
+        return WindowLayoutGeometry.adjacentDisplayIndex(currentIndex: start, frames: frames, movingForward: true)
     }
 }

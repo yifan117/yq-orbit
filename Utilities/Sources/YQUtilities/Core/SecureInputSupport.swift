@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate registry state from app attribution.
 
 import Foundation
 
@@ -57,31 +58,22 @@ enum SecureInputSupport {
                        ownPid: pid_t,
                        runningApp: (pid_t) -> (name: String, pid: pid_t)?,
                        isProcessAlive: (pid_t) -> Bool) -> Holder {
-        // The flag is the authority on whether anything is blocked. The
-        // recorded PID can outlive it, so consulting the read first would
-        // warn about a condition that has already cleared.
-        guard isEnabled else { return .off }
-        switch read {
-        case .unavailable:
-            return .unknown
-        case .noHolder:
-            return .unattributed
-        case .holder(let pid):
-            guard pid > 0 else { return .unattributed }
+        func lead(for pid: pid_t) -> Holder {
             if let app = runningApp(pid), !app.name.isEmpty {
-                // Settings makes YQUtilities a regular, active app, and it never
-                // turns secure input on, so finding it recorded only means
-                // something in the background turned it on meanwhile.
+                // Settings can be frontmost when another process enables secure input.
                 guard app.pid != ownPid else { return .unknown }
                 return .app(name: app.name, pid: app.pid)
             }
-            // A logout is the fallback once the app recorded has quit, since
-            // nothing is left to point at. A live process can resolve to no
-            // name instead: a system password prompt is not served by a
-            // regular app (`loginwindow` runs as an accessory), and ending
-            // the session is the last thing to tell the person looking at
-            // that prompt.
+            // A live system prompt (e.g. loginwindow) may have no regular app.
             return isProcessAlive(pid) ? .unknown : .unattributed
+        }
+
+        // A stale registry entry cannot override the system flag.
+        guard isEnabled else { return .off }
+        switch read {
+        case .unavailable: return .unknown
+        case .holder(let pid) where pid > 0: return lead(for: pid)
+        case .noHolder, .holder: return .unattributed
         }
     }
 

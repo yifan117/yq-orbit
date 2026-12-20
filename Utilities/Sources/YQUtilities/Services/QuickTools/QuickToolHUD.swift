@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Scoped dismissals to each presentation and moved the finish guard into the scrolling model.
+// Modified by YQ Software Solutions on 2026-12-20. Centralised main queue presentation and scrolling control lifecycle.
 
 import AppKit
 import SwiftUI
@@ -10,16 +12,24 @@ enum QuickToolHUD {
     private static var panel: NSPanel?
     private static var scrollingPanel: ScrollingCapturePanel?
     private static var scrollingModel: ScrollingCaptureHUDModel?
+
+    private final class Presentation {
+        let collapses: Bool
+        var timeout: DispatchWorkItem?
+
+        init(collapses: Bool) { self.collapses = collapses }
+
+        func cancelTimeout() {
+            timeout?.cancel()
+            timeout = nil
+        }
+    }
+
+    private static var current: Presentation?
     private static var countdowns: [ScreenCaptureTool: CountdownHUD] = [:]
-    private static var dismissWork: DispatchWorkItem?
     /// Confirmations size to their text up to this width. Persistent capture
     /// instructions wrap at this width and grow vertically to remain readable.
     fileprivate static let messageWidthLimit: CGFloat = 360
-    /// Bumped by every show(). A dismiss whose fade-out was overtaken by a
-    /// newer show() must not order the panel out from its completion handler.
-    private static var generation = 0
-    private static var collapsesOnDismiss = false
-
     /// The confirmation panel, when one is on screen. A recording in progress
     /// leaves it out of the picture; nothing else needs to know it exists.
     static var currentWindowNumber: Int? {
@@ -38,10 +48,17 @@ enum QuickToolHUD {
     /// and the detail is the text or link that landed on the clipboard. It
     /// stays long enough to read, then folds away on its own.
     static func showCopied(title: String, detail: String, openURL: URL? = nil) {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { showCopied(title: title, detail: detail, openURL: openURL) }
-            return
+        onMain {
+            presentCopy(title: title, detail: detail, openURL: openURL)
         }
+    }
+
+    private static func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread { work() }
+        else { DispatchQueue.main.async { work() } }
+    }
+
+    private static func presentCopy(title: String, detail: String, openURL: URL?) {
         let screenWidth = NSScreen.pointerVisibleFrame.width
         let layout = CopiedCardLayout.measure(title: title,
                                               detail: detail,
@@ -58,11 +75,15 @@ enum QuickToolHUD {
     }
 
     static func show(icon: String, message: String, swatch: NSColor? = nil, showsFullMessage: Bool = false) {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { show(icon: icon, message: message, swatch: swatch, showsFullMessage: showsFullMessage) }
-            return
+        onMain {
+            let content = confirmation(icon: icon, message: message, swatch: swatch, showsFullMessage: showsFullMessage)
+            present(AnyView(content), dismissAfter: showsFullMessage ? 4 : 1.5)
         }
-        let content = HStack(spacing: 8) {
+    }
+
+    private static func confirmation(icon: String, message: String, swatch: NSColor?,
+                                     showsFullMessage: Bool) -> some View {
+        HStack(spacing: 8) {
             if let swatch {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(Color(nsColor: swatch))
@@ -99,8 +120,6 @@ enum QuickToolHUD {
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-        present(AnyView(content), dismissAfter: showsFullMessage ? 4 : 1.5)
     }
 
     static var currentCountdownWindowNumbers: [Int] {
@@ -133,45 +152,31 @@ enum QuickToolHUD {
                                      avoiding scrollPoint: CGPoint?,
                                      onFinish: @escaping () -> Void,
                                      onCancel: @escaping () -> Void) {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async {
-                showScrollingCapture(message: message,
-                                     finishTitle: finishTitle,
-                                     cancelTitle: cancelTitle,
-                                     avoiding: scrollPoint,
-                                     onFinish: onFinish,
-                                     onCancel: onCancel)
-            }
-            return
+        onMain {
+            let model = ScrollingCaptureHUDModel(message: message)
+            scrollingModel = model
+            let view = ScrollingCaptureHUDView(
+                model: model, finishTitle: finishTitle, cancelTitle: cancelTitle,
+                onFinish: { model.finish(onFinish) }, onCancel: onCancel)
+            showControls(AnyView(view), avoiding: scrollPoint)
         }
-        let model = ScrollingCaptureHUDModel(message: message)
-        scrollingModel = model
-        let content = ScrollingCaptureHUDView(model: model,
-                                              finishTitle: finishTitle,
-                                              cancelTitle: cancelTitle,
-                                              onFinish: {
-                                                  guard !model.isFinishing else { return }
-                                                  model.isFinishing = true
-                                                  onFinish()
-                                              },
-                                              onCancel: onCancel)
-        let host = FirstMouseHostingView(rootView: AnyView(content))
+    }
+
+    private static func showControls(_ controls: AnyView, avoiding point: CGPoint?) {
+        let host = FirstMouseHostingView(rootView: controls)
         host.layoutSubtreeIfNeeded()
         let size = host.fittingSize
         let panel = ensureScrollingPanel()
         panel.contentView = host
-        panel.setFrame(ScreenshotSupport.scrollingControlsFrame(
-            size: size, visibleFrame: NSScreen.pointerVisibleFrame, avoiding: scrollPoint), display: true)
+        let bounds = ScreenshotSupport.scrollingControlsFrame(
+            size: size, visibleFrame: NSScreen.pointerVisibleFrame, avoiding: point)
+        panel.setFrame(bounds, display: true)
         panel.orderFrontRegardless()
         panel.makeKey()
     }
 
     static func updateScrollingCapture(height: Int) {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { updateScrollingCapture(height: height) }
-            return
-        }
-        scrollingModel?.height = height
+        onMain { scrollingModel?.height = height }
     }
 
     static func markScrollingCaptureFinishing() {
@@ -179,13 +184,11 @@ enum QuickToolHUD {
     }
 
     static func dismissScrollingCapture() {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { dismissScrollingCapture() }
-            return
+        onMain {
+            scrollingPanel?.orderOut(nil)
+            scrollingPanel?.contentView = nil
+            scrollingModel = nil
         }
-        scrollingPanel?.orderOut(nil)
-        scrollingPanel?.contentView = nil
-        scrollingModel = nil
     }
 
     private static func present(_ content: AnyView,
@@ -198,7 +201,9 @@ enum QuickToolHUD {
 
         let panel = ensurePanel()
         panel.ignoresMouseEvents = !acceptsMouse
-        collapsesOnDismiss = collapses
+        current?.cancelTimeout()
+        let presentation = Presentation(collapses: collapses)
+        current = presentation
         panel.contentViewController = host
 
         let frame = NSScreen.pointerVisibleFrame
@@ -207,7 +212,6 @@ enum QuickToolHUD {
                               width: size.width,
                               height: size.height),
                        display: true)
-        generation += 1
         panel.alphaValue = 0
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { context in
@@ -215,35 +219,33 @@ enum QuickToolHUD {
             panel.animator().alphaValue = 1
         }
 
-        dismissWork?.cancel()
-        let work = DispatchWorkItem { dismiss() }
-        dismissWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + dismissAfter, execute: work)
+        let timeout = DispatchWorkItem { [weak presentation] in
+            guard let presentation, current === presentation else { return }
+            dismiss()
+        }
+        presentation.timeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + dismissAfter, execute: timeout)
     }
 
     private static func dismiss() {
-        guard let panel else { return }
-        let dismissed = generation
-        let collapse = collapsesOnDismiss
-        let start = panel.frame
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = collapse ? 0.28 : 0.22
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        guard let panel, let presentation = current else { return }
+        presentation.cancelTimeout()
+        let frame = panel.frame
+        NSAnimationContext.runAnimationGroup({ animation in
+            animation.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            animation.duration = presentation.collapses ? 0.28 : 0.22
             panel.animator().alphaValue = 0
-            if collapse {
-                panel.animator().setFrame(NSRect(x: start.minX,
-                                                 y: start.maxY - 8,
-                                                 width: start.width,
-                                                 height: 8),
-                                          display: true)
+            if presentation.collapses {
+                let strip = CGRect(x: frame.minX, y: frame.maxY - 8, width: frame.width, height: 8)
+                panel.animator().setFrame(strip, display: true)
             }
         }, completionHandler: {
-            guard generation == dismissed else { return }
+            // The panel may already have been reused by the next confirmation.
+            guard current === presentation else { return }
+            current = nil
             panel.orderOut(nil)
             panel.contentViewController = nil
             panel.ignoresMouseEvents = true
-            collapsesOnDismiss = false
-            dismissWork = nil
         })
     }
 
@@ -462,6 +464,12 @@ private final class ScrollingCaptureHUDModel: ObservableObject {
 
     init(message: String) {
         self.message = message
+    }
+
+    func finish(_ action: () -> Void) {
+        guard !isFinishing else { return }
+        isFinishing = true
+        action()
     }
 }
 

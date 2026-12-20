@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions on 2026-12-20. Reworked edge splits, drag classification, title bar restoration and button tracking.
 
 import CoreGraphics
 import Foundation
@@ -88,52 +90,22 @@ enum WindowGestureSupport {
     /// and a press that never became one is always given back exactly once.
     static func decide(state: WindowGestureState,
                        input: WindowGestureInput) -> WindowGestureDecision {
-        switch state {
-        case .idle:
-            if case .buttonDown(_, let chordMatched) = input {
-                return chordMatched ? .arm : .passThrough
-            }
-            return .passThrough
+        // Only an undecided press can be returned to the application.
+        switch (input, state) {
+        case (.buttonDown(_, true), .idle): return .arm
+        case (.buttonDown(true, _), .pending): return .restartAsIdle
+        case (.buttonDown(false, _), .pending): return .flushThenRestart
 
-        case .pending:
-            switch input {
-            case .buttonDragged(let tracked, let pastSlop):
-                guard tracked else { return .flushThenPass }
-                return pastSlop ? .promote : .hold
-            case .buttonUp(let tracked):
-                return tracked ? .replayThenPass : .flushThenPass
-            case .buttonDown(let sameButton, _):
-                // Same button pressing again means its release never arrived.
-                // The app never saw that press, so dropping it leaves nothing
-                // half done, and replaying it here would click at a stale
-                // spot. A different button means the first one is still held
-                // and its release is still coming, so that press has to go
-                // back or the app would get a release it never pressed.
-                return sameButton ? .restartAsIdle : .flushThenRestart
-            case .tapDisabled(let buttonStillDown):
-                // Giving the press back only closes into a whole click if a
-                // release is still coming. With the button already up, the
-                // release went to the app while the tap was off, so handing
-                // the press back now would leave it pressed with nothing to
-                // lift it.
-                return buttonStillDown ? .flushThenPass : .dropState
-            case .otherEvent, .accessibilityLost:
-                return .flushThenPass
-            }
+        case (.buttonDragged(true, let moved), .pending): return moved ? .promote : .hold
+        case (.buttonDragged(true, _), .active): return .applyMove
+        case (.buttonUp(true), .pending): return .replayThenPass
+        case (.buttonUp(true), .active): return .applyFinish
 
-        case .active:
-            switch input {
-            case .buttonDragged(let tracked, _):
-                return tracked ? .applyMove : .passThrough
-            case .buttonUp(let tracked):
-                return tracked ? .applyFinish : .passThrough
-            case .buttonDown, .otherEvent:
-                return .passThrough
-            case .tapDisabled, .accessibilityLost:
-                // The app never received the press that started the gesture,
-                // so there is nothing to give back.
-                return .dropState
-            }
+        // If the release already went through, replay would leave a button down.
+        case (.tapDisabled(false), .pending),
+             (.tapDisabled, .active), (.accessibilityLost, .active): return .dropState
+        case (_, .pending): return .flushThenPass
+        case (_, .idle), (_, .active): return .passThrough
         }
     }
 
@@ -145,22 +117,24 @@ enum WindowGestureSupport {
     /// primary modifier is required so Shift by itself can never take over
     /// ordinary range selection and text dragging throughout the system.
     static func modifiers(from storedValue: String?) -> GlobalShortcutModifiers {
-        guard let storedValue else { return defaultModifiers }
-        var modifiers: GlobalShortcutModifiers = []
-        for token in storedValue.split(separator: "+") {
-            switch token {
-            case "control": modifiers.insert(.control)
-            case "option": modifiers.insert(.option)
-            case "shift": modifiers.insert(.shift)
-            case "command": modifiers.insert(.command)
-            default: return defaultModifiers
-            }
-        }
-        // Shift is reserved as the resize variant of the same primary drag,
-        // which keeps the feature fully usable from a trackpad.
-        modifiers.formIntersection(moveModifierMask)
-        return modifiers.hasPrimaryModifier ? modifiers : defaultModifiers
+        let fields = storedValue?.split(separator: "+") ?? []
+        let move = (parseModifiers(fields) ?? []).intersection(moveModifierMask)
+        return move.hasPrimaryModifier ? move : defaultModifiers
     }
+
+    // Move settings skip empty fields. A directional binding must validate every field.
+    fileprivate static func parseModifiers(_ fields: [Substring]) -> GlobalShortcutModifiers? {
+        var result: GlobalShortcutModifiers = []
+        for field in fields {
+            guard let key = modifierNames[field] else { return nil }
+            result.formUnion(key)
+        }
+        return result
+    }
+
+    private static let modifierNames: [Substring: GlobalShortcutModifiers] = [
+        "option": .option, "command": .command, "control": .control, "shift": .shift,
+    ]
 
     static func storageValue(for modifiers: GlobalShortcutModifiers) -> String {
         let sanitized = modifiers.intersection(moveModifierMask)
@@ -189,29 +163,19 @@ enum WindowGestureSupport {
     /// resizing from anywhere in the window always has a visible result.
     static func resizeEdges(at point: CGPoint, in frame: CGRect) -> WindowGestureResizeEdges {
         guard frame.width > 0, frame.height > 0 else { return [] }
-        let localX = min(max(point.x - frame.minX, 0), frame.width)
-        let localY = min(max(point.y - frame.minY, 0), frame.height)
-        var edges: WindowGestureResizeEdges = []
-
-        if localX < frame.width / 3 {
-            edges.insert(.left)
-        } else if localX > frame.width * 2 / 3 {
-            edges.insert(.right)
+        typealias Edge = WindowGestureResizeEdges
+        func axis(_ offset: CGFloat, _ length: CGFloat, _ low: Edge, _ high: Edge)
+            -> (zone: Edge, closest: Edge, distance: CGFloat) {
+            let x = min(max(offset, 0), length)
+            let zone: Edge = x < length / 3 ? low : x > length * 2 / 3 ? high : []
+            return x <= length - x ? (zone, low, x) : (zone, high, length - x)
         }
-        if localY < frame.height / 3 {
-            edges.insert(.top)
-        } else if localY > frame.height * 2 / 3 {
-            edges.insert(.bottom)
-        }
-
-        guard edges.isEmpty else { return edges }
-        let candidates: [(CGFloat, WindowGestureResizeEdges)] = [
-            (localX, .left),
-            (frame.width - localX, .right),
-            (localY, .top),
-            (frame.height - localY, .bottom),
-        ]
-        return candidates.min { $0.0 < $1.0 }?.1 ?? .right
+        let x = axis(point.x - frame.minX, frame.width, .left, .right)
+        let y = axis(point.y - frame.minY, frame.height, .top, .bottom)
+        let zone = x.zone.union(y.zone)
+        if !zone.isEmpty { return zone }
+        // Stable ties prefer the horizontal axis, then the smaller coordinate.
+        return y.distance < x.distance ? y.closest : x.closest
     }
 
     /// AX window coordinates use a top-left origin. Resizing a top or left
@@ -223,26 +187,18 @@ enum WindowGestureSupport {
                              pointerNow: CGPoint,
                              edges: WindowGestureResizeEdges,
                              minimumSize: CGSize = CGSize(width: 120, height: 80)) -> CGRect {
-        let deltaX = pointerNow.x - pointerStart.x
-        let deltaY = pointerNow.y - pointerStart.y
-        var origin = original.origin
-        var size = original.size
-
-        if edges.contains(.left) {
-            size.width = max(minimumSize.width, original.width - deltaX)
-            origin.x = original.maxX - size.width
-        } else if edges.contains(.right) {
-            size.width = max(minimumSize.width, original.width + deltaX)
+        func length(_ initial: CGFloat, _ delta: CGFloat, _ floor: CGFloat,
+                    _ start: WindowGestureResizeEdges, _ end: WindowGestureResizeEdges) -> CGFloat {
+            guard edges.contains(start) || edges.contains(end) else { return initial }
+            let growth = edges.contains(start) ? -delta : delta
+            return max(floor, abs(initial) + growth)
         }
-
-        if edges.contains(.top) {
-            size.height = max(minimumSize.height, original.height - deltaY)
-            origin.y = original.maxY - size.height
-        } else if edges.contains(.bottom) {
-            size.height = max(minimumSize.height, original.height + deltaY)
-        }
-
-        return CGRect(origin: origin, size: size)
+        let size = CGSize(
+            width: length(original.size.width, pointerNow.x - pointerStart.x, minimumSize.width, .left, .right),
+            height: length(original.size.height, pointerNow.y - pointerStart.y, minimumSize.height, .top, .bottom))
+        let position = anchoredOrigin(original: original, requestedOrigin: original.origin,
+                                      acceptedSize: size, edges: edges)
+        return CGRect(origin: position, size: size)
     }
 
     /// Reanchors the far edge after an app applies a larger minimum size than
@@ -321,19 +277,17 @@ enum WindowDirectionalGestureSupport {
         let dy = point.y - origin.y
         guard hypot(dx, dy) >= activationDistance else { return nil }
 
-        // Standard 8-way angular division (45° per slice):
-        var degrees = atan2(dy, dx) * 180.0 / .pi
-        if degrees < 0 { degrees += 360.0 }
-
-        if degrees >= 337.5 || degrees < 22.5 { return .rightHalf }
-        if degrees >= 22.5 && degrees < 67.5 { return .topRight }
-        if degrees >= 67.5 && degrees < 112.5 { return .topHalf }
-        if degrees >= 112.5 && degrees < 157.5 { return .topLeft }
-        if degrees >= 157.5 && degrees < 202.5 { return .leftHalf }
-        if degrees >= 202.5 && degrees < 247.5 { return .bottomLeft }
-        if degrees >= 247.5 && degrees < 292.5 { return .bottomHalf }
-        return .bottomRight
+        // Store each transition at the far boundary of its sector. Comparing
+        // thresholds directly keeps exact half-sector ties in the next sector.
+        let angle = atan2(dy, dx) * 180 / CGFloat.pi
+        let bearing = angle < 0 ? angle + 360 : angle
+        return sectors.first { bearing < $0.end }?.action ?? .rightHalf
     }
+
+    private static let sectors: [(end: CGFloat, action: WindowDirectionalAction)] = [
+        (22.5, .rightHalf), (67.5, .topRight), (112.5, .topHalf), (157.5, .topLeft),
+        (202.5, .leftHalf), (247.5, .bottomLeft), (292.5, .bottomHalf), (337.5, .bottomRight),
+    ]
 
     /// Holding the ring open keeps keys auto-repeating. Those repeats must not
     /// force maximize/minimize, or the default ⌃⌥Space binding fights the
@@ -465,18 +419,27 @@ struct WindowEdgeSnapLayout: Equatable {
     /// use or too many areas is dropped, so that zone keeps its default and a
     /// value written by a newer version never breaks the others.
     init(storageValue: String?) {
-        for entry in (storageValue ?? "").split(separator: ",") {
-            let pair = entry.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard pair.count == 2,
-                  let zone = WindowEdgeSnapZone(rawValue: pair[0].trimmingCharacters(in: .whitespaces))
-            else { continue }
-            let names = pair[1].split(separator: "+", omittingEmptySubsequences: false)
-            let actions = names.compactMap {
-                WindowLayoutAction(rawValue: $0.trimmingCharacters(in: .whitespaces))
-            }
-            guard actions.count == names.count, Self.accepts(actions, for: zone) else { continue }
+        guard let storageValue else { return }
+        for entry in storageValue.split(separator: ",") {
+            guard let separator = entry.firstIndex(of: "=") else { continue }
+            let name = entry[..<separator].trimmingCharacters(in: .whitespaces)
+            guard let zone = WindowEdgeSnapZone(rawValue: name) else { continue }
+            let value = entry[entry.index(after: separator)...]
+            guard let actions = Self.decode(value, for: zone) else { continue }
             set(actions, for: zone)
         }
+    }
+
+    // A partial or oversized assignment must leave any earlier assignment intact.
+    private static func decode(_ value: Substring, for zone: WindowEdgeSnapZone) -> [WindowLayoutAction]? {
+        var parts: [WindowLayoutAction] = []
+        for field in value.split(separator: "+", omittingEmptySubsequences: false) {
+            guard parts.count < zone.maximumParts,
+                  let action = WindowLayoutAction(rawValue: field.trimmingCharacters(in: .whitespaces))
+            else { return nil }
+            parts.append(action)
+        }
+        return accepts(parts, for: zone) ? parts : nil
     }
 
     var storageValue: String {
@@ -499,11 +462,12 @@ struct WindowEdgeSnapLayout: Equatable {
     }
 
     mutating func setAction(_ action: WindowLayoutAction, for zone: WindowEdgeSnapZone, part: Int) {
-        var actions = actions(for: zone)
-        guard actions.indices.contains(part) else { return }
-        actions[part] = action
-        guard Self.accepts(actions, for: zone) else { return }
-        set(actions, for: zone)
+        // Replacing one part preserves the validated split and every other placement.
+        guard WindowEdgeSnapPlacementGroup.placements.contains(action) else { return }
+        var split = actions(for: zone)
+        guard split.indices.contains(part), split[part] != action else { return }
+        split[part] = action
+        set(split, for: zone)
     }
 
     /// A split edge starts with the screen's equal columns along the top or
@@ -512,20 +476,17 @@ struct WindowEdgeSnapLayout: Equatable {
     /// default back, and picking the count an edge already has keeps its
     /// placements.
     mutating func setPartCount(_ count: Int, for zone: WindowEdgeSnapZone) {
-        guard count != actions(for: zone).count else { return }
-        let parts: [WindowLayoutAction]
-        switch (count, zone.isHorizontalEdge) {
-        case (1, _): parts = [zone.defaultAction]
-        case (2, true): parts = [.leftHalf, .rightHalf]
-        case (3, true): parts = [.leftThird, .centerThird, .rightThird]
-        case (4, true): parts = [.leftQuarter, .leftMiddleQuarter, .rightMiddleQuarter, .rightQuarter]
-        case (2, false): parts = [.topHalf, .bottomHalf]
-        case (3, false): parts = [.topThird, .middleThird, .bottomThird]
-        case (4, false): parts = [.topQuarter, .upperMiddleQuarter, .lowerMiddleQuarter, .bottomQuarter]
-        default: return
-        }
-        guard parts.count <= zone.maximumParts else { return }
-        set(parts, for: zone)
+        guard (1...zone.maximumParts).contains(count), count != actions(for: zone).count else { return }
+        let columns: [[WindowLayoutAction]] = [
+            [.leftHalf, .rightHalf], [.leftThird, .centerThird, .rightThird],
+            [.leftQuarter, .leftMiddleQuarter, .rightMiddleQuarter, .rightQuarter]
+        ]
+        let rows: [[WindowLayoutAction]] = [
+            [.topHalf, .bottomHalf], [.topThird, .middleThird, .bottomThird],
+            [.topQuarter, .upperMiddleQuarter, .lowerMiddleQuarter, .bottomQuarter]
+        ]
+        let splits = zone.isHorizontalEdge ? columns : rows
+        set(count == 1 ? [zone.defaultAction] : splits[count - 2], for: zone)
     }
 
     /// Where a placement puts a window on a 16:10 screen, as fractions of it
@@ -579,24 +540,22 @@ struct WindowEdgeSnapPointerTrail {
     var lastTime: TimeInterval? { samples.last?.time }
 
     mutating func append(_ point: CGPoint, at time: TimeInterval) {
-        if let last = samples.last {
-            if time < last.time {
-                samples.removeAll()
-            } else if time - last.time >= Self.stillAfter {
-                // After a pause the path starts again from where the pointer
-                // rested, as if it set off within the shortest span, so the
-                // stop is not averaged in and a flick out of it reads fast.
-                samples = [(time - Self.minimumSpan, last.point)]
+        if let previous = samples.last {
+            let gap = time - previous.time
+            if gap < 0 {
+                reset()
+            } else if gap >= Self.stillAfter {
+                samples = [(time - Self.minimumSpan, previous.point)]
             }
         }
+        // Keep one sample spanning the cutoff. Trim in one batch even if
+        // many high-frequency events expired between callbacks.
+        var discard = max(0, samples.count + 1 - Self.capacity)
+        while discard + 1 < samples.count && time - samples[discard + 1].time >= Self.span {
+            discard += 1
+        }
+        if discard > 0 { samples.removeFirst(discard) }
         samples.append((time, point))
-        // One sample from before the span stays as its starting point.
-        while samples.count > 2, time - samples[1].time >= Self.span {
-            samples.removeFirst()
-        }
-        if samples.count > Self.capacity {
-            samples.removeFirst(samples.count - Self.capacity)
-        }
     }
 
     mutating func reset() {
@@ -689,19 +648,20 @@ enum WindowEdgeSnapSupport {
                               pointerStart: CGPoint,
                               pointerNow: CGPoint,
                               screenFrame: CGRect?) -> CGRect {
-        let ratio = snapped.width > 0
-            ? min(max((pointerStart.x - snapped.minX) / snapped.width, 0), 1)
-            : 0.5
-        let grabY = min(max(pointerStart.y - snapped.minY, 0), restoreSize.height)
-        var origin = CGPoint(x: pointerNow.x - ratio * restoreSize.width,
-                             y: pointerNow.y - grabY)
-        if let screenFrame {
-            if restoreSize.width <= screenFrame.width {
-                origin.x = min(max(origin.x, screenFrame.minX), screenFrame.maxX - restoreSize.width)
-            }
-            origin.y = max(origin.y, screenFrame.minY)
+        func limited(_ offset: CGFloat, to span: CGFloat) -> CGFloat {
+            min(max(offset, 0), span)
         }
-        return CGRect(origin: origin, size: restoreSize)
+        let fraction = snapped.width > 0 ? limited((pointerStart.x - snapped.minX) / snapped.width, to: 1) : 0.5
+        let down = limited(pointerStart.y - snapped.minY, to: restoreSize.height)
+        var result = CGRect(origin: pointerNow, size: restoreSize)
+        result.origin.x -= restoreSize.width * fraction
+        result.origin.y -= down
+        guard let screen = screenFrame else { return result }
+        result.origin.y = max(result.origin.y, screen.minY)
+        // Leave oversized windows under the grab point.
+        guard restoreSize.width <= screen.width else { return result }
+        result.origin.x = min(max(result.origin.x, screen.minX), screen.maxX - restoreSize.width)
+        return result
     }
 
     static var isSystemTopWindowOverviewDragEnabled: Bool {
@@ -741,45 +701,28 @@ enum WindowEdgeSnapSupport {
               point.x <= frame.maxX + resizeCornerDistance,
               point.y >= frame.minY - resizeCornerDistance,
               point.y <= frame.maxY + resizeCornerDistance else { return false }
-        let nearVerticalCorner = abs(point.x - frame.minX) <= resizeCornerDistance
-            || abs(point.x - frame.maxX) <= resizeCornerDistance
-        let nearHorizontalCorner = abs(point.y - frame.minY) <= resizeCornerDistance
-            || abs(point.y - frame.maxY) <= resizeCornerDistance
-        let nearEdge = abs(point.x - frame.minX) <= resizeEdgeDistance
-            || abs(point.x - frame.maxX) <= resizeEdgeDistance
-            || abs(point.y - frame.minY) <= resizeEdgeDistance
-            || abs(point.y - frame.maxY) <= resizeEdgeDistance
-        return nearEdge || (nearVerticalCorner && nearHorizontalCorner)
+        let x = min(abs(point.x - frame.minX), abs(point.x - frame.maxX))
+        let y = min(abs(point.y - frame.minY), abs(point.y - frame.maxY))
+        return min(x, y) <= resizeEdgeDistance || max(x, y) <= resizeCornerDistance
     }
 
-    /// A pointer drag is only a window move after the same window follows it.
-    /// Content drags leave the frame still, while native resizing keeps at
-    /// least two frame edges anchored. Neither may turn into a placement just
-    /// because the pointer ends at a screen edge. A tiled window restoring its
-    /// old size while it starts moving is still a move.
     static func classify(initialFrame: CGRect,
                          currentFrame: CGRect,
                          pointerStart: CGPoint,
                          pointerNow: CGPoint) -> WindowEdgeDragClassification {
-        let sizeChanged = abs(currentFrame.width - initialFrame.width) > sizeTolerance
-            || abs(currentFrame.height - initialFrame.height) > sizeTolerance
-        if sizeChanged, sharesPerpendicularEdges(initialFrame, currentFrame) {
+        let dw = abs(currentFrame.width - initialFrame.width)
+        let dh = abs(currentFrame.height - initialFrame.height)
+        if (dw > sizeTolerance || dh > sizeTolerance) && sharesPerpendicularEdges(initialFrame, currentFrame) {
             return .resizing
         }
-
-        let windowDelta = CGPoint(x: currentFrame.minX - initialFrame.minX,
-                                  y: currentFrame.minY - initialFrame.minY)
-        let pointerDelta = CGPoint(x: pointerNow.x - pointerStart.x,
-                                   y: pointerNow.y - pointerStart.y)
-        let windowDistance = hypot(windowDelta.x, windowDelta.y)
-        guard windowDistance > movementThreshold else { return .waiting }
-
-        let pointerDistance = hypot(pointerDelta.x, pointerDelta.y)
-        guard pointerDistance > movementThreshold else { return .unrelated }
-        let alignment = (windowDelta.x * pointerDelta.x + windowDelta.y * pointerDelta.y)
-            / (windowDistance * pointerDistance)
-        let ratio = windowDistance / pointerDistance
-        return alignment >= 0.6 && ratio >= 0.2 && ratio <= 1.8 ? .moving : .unrelated
+        let travel = CGVector(dx: currentFrame.minX - initialFrame.minX, dy: currentFrame.minY - initialFrame.minY)
+        let moved = hypot(travel.dx, travel.dy)
+        guard moved > movementThreshold else { return .waiting }
+        let input = CGVector(dx: pointerNow.x - pointerStart.x, dy: pointerNow.y - pointerStart.y)
+        let dragged = hypot(input.dx, input.dy)
+        guard dragged > movementThreshold, (0.2...1.8).contains(moved / dragged) else { return .unrelated }
+        let dot = travel.dx * input.dx + travel.dy * input.dy
+        return dot / (moved * dragged) >= 0.6 ? .moving : .unrelated
     }
 
     /// Resolves the hot zone under an AppKit-coordinate pointer. Screen frames
@@ -803,105 +746,67 @@ enum WindowEdgeSnapSupport {
                        enabledZones: Set<WindowEdgeSnapZone> =
                            WindowEdgeSnapZone.allEnabled,
                        layout: WindowEdgeSnapLayout = .standard) -> WindowEdgeSnapTarget? {
-        let settledAcross = abs(velocity.dx) <= crossingSpeed
-        let settledUpDown = abs(velocity.dy) <= crossingSpeed
-        let frames = screens.map(\.frame)
-        let ordered = screens.enumerated().sorted {
-            let first = distanceSquared(from: point, to: $0.element.frame)
-            let second = distanceSquared(from: point, to: $1.element.frame)
-            guard first == second else { return first < second }
-            // On a seam both displays are at distance zero. The one holding
-            // the pointer wins, and an otherwise equal pair keeps the order
-            // the system gave, which sorting alone does not promise.
-            let holdsFirst = holds($0.element.frame, point)
-            guard holdsFirst == holds($1.element.frame, point) else { return holdsFirst }
-            return $0.offset < $1.offset
-        }
-        for (_, screen) in ordered {
+        // Rank only screens with a usable edge. On seams prefer the screen
+        // containing the pointer, retaining input order for all other ties.
+        var winner: (rank: (CGFloat, Int), hit: Hit, visible: CGRect)?
+        for screen in screens {
             let frame = screen.frame
             guard frame.width > 0, frame.height > 0,
                   screen.visibleFrame.width > 0, screen.visibleFrame.height > 0,
-                  point.x >= frame.minX - distance,
-                  point.x <= frame.maxX + distance,
-                  point.y >= frame.minY - distance,
-                  point.y <= frame.maxY + distance
-            else { continue }
-
-            // Just past each edge, level with the pointer: another display
-            // there makes the edge a seam.
-            let open = { (probe: CGPoint) in frames.contains { $0 != frame && $0.contains(probe) } }
-            let nearLeft = abs(point.x - frame.minX) <= distance
-                && (settledAcross || !open(CGPoint(x: frame.minX - 0.5, y: point.y)))
-            let nearRight = abs(point.x - frame.maxX) <= distance
-                && (settledAcross || !open(CGPoint(x: frame.maxX + 0.5, y: point.y)))
-            let visibleTop = min(max(screen.visibleFrame.maxY, frame.minY), frame.maxY)
-            let nearTop = point.y >= visibleTop - distance && point.y <= frame.maxY + distance
-                && (settledUpDown || !open(CGPoint(x: point.x, y: frame.maxY + 0.5)))
-            let nearBottom = abs(point.y - frame.minY) <= distance
-                && (settledUpDown || !open(CGPoint(x: point.x, y: frame.minY - 0.5)))
-            guard nearLeft || nearRight || nearTop || nearBottom else { continue }
-
-            let horizontalCorner = horizontalCornerWidth(for: frame)
-            let verticalCorner = min(max(frame.height * 0.18, 80), 160)
-            let zone: WindowEdgeSnapZone
-            if nearTop {
-                if point.x <= frame.minX + horizontalCorner {
-                    zone = .topLeft
-                } else if point.x >= frame.maxX - horizontalCorner {
-                    zone = .topRight
-                } else {
-                    zone = .top
-                }
-            } else if nearBottom {
-                if point.x <= frame.minX + horizontalCorner {
-                    zone = .bottomLeft
-                } else if point.x >= frame.maxX - horizontalCorner {
-                    zone = .bottomRight
-                } else {
-                    zone = .bottom
-                }
-            } else if nearLeft {
-                if point.y >= frame.maxY - verticalCorner {
-                    zone = .topLeft
-                } else if point.y <= frame.minY + verticalCorner {
-                    zone = .bottomLeft
-                } else {
-                    zone = .left
-                }
-            } else {
-                if point.y >= frame.maxY - verticalCorner {
-                    zone = .topRight
-                } else if point.y <= frame.minY + verticalCorner {
-                    zone = .bottomRight
-                } else {
-                    zone = .right
-                }
+                  point.x >= frame.minX - distance, point.x <= frame.maxX + distance,
+                  point.y >= frame.minY - distance, point.y <= frame.maxY + distance else { continue }
+            let rank = (distanceSquared(from: point, to: frame), holds(frame, point) ? 0 : 1)
+            if let winner, winner.rank <= rank { continue }
+            if let hit = edgeHit(point, on: screen, screens: screens, velocity: velocity, distance: distance) {
+                winner = (rank, hit, screen.visibleFrame)
             }
-            guard enabledZones.contains(zone) else { return nil }
-
-            let along: CGFloat
-            if zone.isHorizontalEdge {
-                along = (point.x - frame.minX - horizontalCorner)
-                    / max(frame.width - 2 * horizontalCorner, 1)
-            } else if zone.isVerticalEdge {
-                along = (frame.maxY - verticalCorner - point.y)
-                    / max(frame.height - 2 * verticalCorner, 1)
-            } else {
-                along = 0
-            }
-            let action = layout.action(for: zone, along: along)
-            let targetFrame = WindowLayoutGeometry.rect(for: action,
-                                                        current: screen.visibleFrame,
-                                                        visibleFrame: screen.visibleFrame,
-                                                        windowGap: WindowLayoutGaps.windowGap,
-                                                        screenGap: WindowLayoutGaps.screenGap,
-                                                        marginPercent: WindowLayoutMargin.percent)
-            return WindowEdgeSnapTarget(zone: zone,
-                                        action: action,
-                                        frame: targetFrame.integral,
-                                        visibleFrame: screen.visibleFrame)
         }
-        return nil
+        // A disabled zone on the winning display vetoes the entire snap.
+        guard let (_, hit, visible) = winner, enabledZones.contains(hit.zone) else { return nil }
+        let action = layout.action(for: hit.zone, along: hit.fraction)
+        let rect = WindowLayoutGeometry.rect(
+            for: action, current: visible, visibleFrame: visible,
+            windowGap: WindowLayoutGaps.windowGap, screenGap: WindowLayoutGaps.screenGap,
+            marginPercent: WindowLayoutMargin.percent)
+        return WindowEdgeSnapTarget(zone: hit.zone, action: action, frame: rect.integral, visibleFrame: visible)
+    }
+
+    private typealias Hit = (zone: WindowEdgeSnapZone, fraction: CGFloat)
+
+    private static func edgeHit(_ point: CGPoint, on screen: WindowEdgeSnapScreen,
+                                screens: [WindowEdgeSnapScreen], velocity: CGVector,
+                                distance: CGFloat) -> Hit? {
+        let frame = screen.frame
+        func available(_ speed: CGFloat, beyond probe: CGPoint) -> Bool {
+            abs(speed) <= crossingSpeed || !screens.contains { $0.frame != frame && $0.frame.contains(probe) }
+        }
+        // Check horizontal edges first. The menu bar belongs to the top target.
+        let top = min(max(screen.visibleFrame.maxY, frame.minY), frame.maxY)
+        let x = horizontalCornerWidth(for: frame)
+        func horizontal(_ leading: WindowEdgeSnapZone, _ middle: WindowEdgeSnapZone,
+                        _ trailing: WindowEdgeSnapZone) -> Hit {
+            if point.x <= frame.minX + x { return (leading, 0) }
+            if point.x >= frame.maxX - x { return (trailing, 0) }
+            return (middle, (point.x - frame.minX - x) / max(1, frame.width - x * 2))
+        }
+        if point.y >= top - distance,
+           available(velocity.dy, beyond: CGPoint(x: point.x, y: frame.maxY + 0.5)) {
+            return horizontal(.topLeft, .top, .topRight)
+        }
+        if abs(point.y - frame.minY) <= distance,
+           available(velocity.dy, beyond: CGPoint(x: point.x, y: frame.minY - 0.5)) {
+            return horizontal(.bottomLeft, .bottom, .bottomRight)
+        }
+        let left = abs(point.x - frame.minX) <= distance
+            && available(velocity.dx, beyond: CGPoint(x: frame.minX - 0.5, y: point.y))
+        if !left {
+            guard abs(point.x - frame.maxX) <= distance,
+                  available(velocity.dx, beyond: CGPoint(x: frame.maxX + 0.5, y: point.y)) else { return nil }
+        }
+        let y = min(max(frame.height * 0.18, 80), 160)
+        if point.y >= frame.maxY - y { return (left ? .topLeft : .topRight, 0) }
+        if point.y <= frame.minY + y { return (left ? .bottomLeft : .bottomRight, 0) }
+        return (left ? .left : .right, (frame.maxY - y - point.y) / max(1, frame.height - y * 2))
     }
 
     private static func horizontalCornerWidth(for frame: CGRect) -> CGFloat {
@@ -948,17 +853,8 @@ enum WindowDirectionalTrigger: Equatable {
     init?(storageValue: String) {
         if storageValue.hasPrefix("modifiers:") {
             let tokens = storageValue.dropFirst("modifiers:".count).split(separator: "+", omittingEmptySubsequences: false)
-            var modifiers: GlobalShortcutModifiers = []
-            for token in tokens {
-                switch token {
-                case "control": modifiers.insert(.control)
-                case "option": modifiers.insert(.option)
-                case "shift": modifiers.insert(.shift)
-                case "command": modifiers.insert(.command)
-                default: return nil
-                }
-            }
-            guard modifiers.isValidWindowDirectionalTrigger else { return nil }
+            guard let modifiers = WindowGestureSupport.parseModifiers(tokens),
+                  modifiers.isValidWindowDirectionalTrigger else { return nil }
             self = .modifiers(modifiers)
         } else {
             guard let shortcut = GlobalShortcut(storageValue: storageValue) else { return nil }
@@ -1044,20 +940,19 @@ struct WindowDirectionalModifierButtons {
     }
 
     mutating func observe(_ type: CGEventType, buttonNumber: Int64) {
-        let button: Int64
-        let isDown: Bool
+        let index: Int64
         switch type {
-        case .leftMouseDown: (button, isDown) = (0, true)
-        case .leftMouseUp: (button, isDown) = (0, false)
-        case .rightMouseDown: (button, isDown) = (1, true)
-        case .rightMouseUp: (button, isDown) = (1, false)
-        case .otherMouseDown: (button, isDown) = (buttonNumber, true)
-        case .otherMouseUp: (button, isDown) = (buttonNumber, false)
+        case .leftMouseDown, .leftMouseUp: index = 0
+        case .rightMouseDown, .rightMouseUp: index = 1
+        case .otherMouseDown, .otherMouseUp: index = buttonNumber
         default: return
         }
-        guard (0..<32).contains(button) else { return }
-        let bit = UInt32(1) << Int(button)
-        if isDown { mask |= bit } else { mask &= ~bit }
+        guard index >= 0 && index < 32 else { return }
+        let bit = UInt32(1) << index
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown: mask |= bit
+        default: mask &= ~bit
+        }
     }
 }
 
@@ -1107,22 +1002,27 @@ enum WindowDirectionalModifierStartupGuard {
         isCurrent: () -> Bool = { true },
         lookupTarget: () -> Value?
     ) -> WindowDirectionalModifierStartupOutcome<Value> {
-        func canContinue() -> Bool {
+        func stillEligible() -> Bool {
             guard isCurrent() else { return false }
-            let pointerInputSinceArm = armedAt.map {
-                currentSnapshot().hasPointerInput(since: $0)
-            } ?? false
+            let interrupted: Bool
+            if let armedAt {
+                interrupted = currentSnapshot().hasPointerInput(since: armedAt)
+            } else {
+                interrupted = false
+            }
             return WindowDirectionalModifierInputPolicy.canBegin(
-                mouseButtonPressed: mouseButtonPressed(),
-                pointerInputSinceArm: pointerInputSinceArm)
+                mouseButtonPressed: mouseButtonPressed(), pointerInputSinceArm: interrupted)
         }
 
-        guard canContinue() else { return .cancelled }
+        // Each synchronous operation can admit new input. A failed operation
+        // owns its error, while a successful one needs a fresh custody check.
+        guard stillEligible() else { return .cancelled }
         guard startObserving() else { return .observationFailed }
-        guard canContinue() else { return .cancelled }
-        guard let target = lookupTarget() else { return .targetUnavailable }
-        guard canContinue() else { return .cancelled }
-        return .ready(target)
+        guard stillEligible() else { return .cancelled }
+        switch lookupTarget() {
+        case nil: return .targetUnavailable
+        case .some(let target): return stillEligible() ? .ready(target) : .cancelled
+        }
     }
 }
 
@@ -1141,20 +1041,19 @@ struct WindowDirectionalModifierHold {
         WindowDirectionalModifierOwnership(registrationID: registrationID, generation: generation)
     }
     private(set) var generation: UInt64 = 0
-    private var active = false
-    private var waitingForRelease: Bool
+    private enum Phase { case listening, tracking, releasing }
+    private var phase: Phase
     private var held: GlobalShortcutModifiers
 
     init(expected: GlobalShortcutModifiers, initiallyHeld: GlobalShortcutModifiers = []) {
         self.expected = expected
         held = initiallyHeld
-        waitingForRelease = !initiallyHeld.isEmpty
+        phase = initiallyHeld.isEmpty ? .listening : .releasing
     }
 
     mutating func cancel() {
         generation &+= 1
-        active = false
-        waitingForRelease = true
+        phase = .releasing
     }
 
     mutating func cancelForKeyPress() -> Bool {
@@ -1162,34 +1061,34 @@ struct WindowDirectionalModifierHold {
     }
 
     mutating func cancelForInput() -> Bool {
-        guard active || !held.isEmpty else { return false }
+        guard phase == .tracking || !held.isEmpty else { return false }
         cancel()
         return true
     }
 
     mutating func update(_ held: GlobalShortcutModifiers) -> Decision {
         self.held = held
-        if active {
-            guard held == expected else {
-                let released = !held.isSuperset(of: expected)
-                cancel()
-                waitingForRelease = !held.isEmpty
-                return released ? .finish : .cancel
+        switch phase {
+        case .releasing:
+            if held.isEmpty { phase = .listening }
+            return .none
+        case .listening:
+            if held == expected {
+                generation &+= 1
+                phase = .tracking
+                return .begin
             }
-        } else if waitingForRelease {
-            waitingForRelease = !held.isEmpty
-        } else if !held.subtracting(expected).isEmpty {
-            // Once an unrelated modifier joins this physical hold, releasing
-            // it must not turn the remainder into a fresh trigger chord.
-            cancel()
-            waitingForRelease = !held.isEmpty
-            return .cancel
-        } else if held == expected {
-            generation &+= 1
-            active = true
-            return .begin
+            guard !held.isSubset(of: expected) else { return .none }
+        case .tracking:
+            guard held != expected else { return .none }
         }
-        return .none
+
+        // Losing a required key ends an active gesture, even when another
+        // modifier arrived in the same flags-changed event.
+        let finished = phase == .tracking && !held.isSuperset(of: expected)
+        cancel()
+        if held.isEmpty { phase = .listening }
+        return finished ? .finish : .cancel
     }
 }
 

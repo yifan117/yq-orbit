@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions on 2026-12-20. Index the first app per identity before sorting duplicate display names.
 
 import AppKit
 import CoreServices
@@ -76,31 +78,39 @@ enum InstalledApps {
 
     private static func allocatedSize(of url: URL, cancel: CleanerSupport.ScanCancellation,
                                       visited: (() -> Void)?) -> Int64? {
-        var info = stat()
-        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
-        var total = info.st_blocks * Int64(S_BLKSIZE)
-        var hardLinks = Set<UninstallerSupport.FileIdentity>()
-        var failed = false
-        guard let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [],
+        func attributes(_ url: URL) -> stat? {
+            var entry = stat()
+            return lstat(url.path, &entry) == 0 ? entry : nil
+        }
+        guard let root = attributes(url), root.st_mode & S_IFMT == S_IFDIR else { return nil }
+
+        var complete = true
+        guard let entries = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [],
                                                            options: [], errorHandler: { _, _ in
-            failed = true
+            complete = false
             return false
         }) else { return nil }
-        for case let item as URL in walker {
-            guard !cancel.isCancelled, lstat(item.path, &info) == 0 else { return nil }
-            let kind = info.st_mode & S_IFMT
-            // The enumerator already skips symlink targets. Calling
-            // skipDescendants here can skip the next real directory instead.
-            if kind == S_IFLNK { continue }
-            if kind == S_IFREG, info.st_nlink > 1 {
-                let identity = UninstallerSupport.FileIdentity(device: UInt64(bitPattern: Int64(info.st_dev)),
-                                                               inode: UInt64(info.st_ino))
-                if !hardLinks.insert(identity).inserted { continue }
+
+        // Count disk blocks, including the bundle directory. Only regular
+        // files can share storage via hard links. Never follow a symlink.
+        var blocks = root.st_blocks
+        var counted = Set<UninstallerSupport.FileIdentity>()
+        for case let file as URL in entries {
+            guard !cancel.isCancelled, let entry = attributes(file) else { return nil }
+            switch entry.st_mode & S_IFMT {
+            case S_IFLNK:
+                continue
+            case S_IFREG where entry.st_nlink > 1:
+                let key = UninstallerSupport.FileIdentity(device: UInt64(bitPattern: Int64(entry.st_dev)),
+                                                            inode: UInt64(entry.st_ino))
+                guard counted.insert(key).inserted else { continue }
+            default:
+                break
             }
-            total += info.st_blocks * Int64(S_BLKSIZE)
+            blocks += entry.st_blocks
             visited?()
         }
-        return failed ? nil : total
+        return complete ? blocks * Int64(S_BLKSIZE) : nil
     }
 
     static func url(for bundleID: String) -> URL? {
@@ -228,64 +238,54 @@ enum InstalledApps {
         let fm = FileManager.default
         let roots = folders ?? applicationRoots(includeSystemApplications: includeSystemApplications,
                                                 homeDirectory: NSHomeDirectory())
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
-        var seen = Set<String>()
-        var apps: [InstalledApp] = []
+        var accepted = Set<String>()
+        var apps = [InstalledApp]()
 
-        for root in roots where fm.fileExists(atPath: root.path) {
-            // Hidden entries are deliberately NOT skipped: the browser that
-            // ships with macOS lives on the system volume and is exposed in
-            // /Applications as a hidden symlink, so skipping them left it out
-            // of every picker. Only bundles ending in .app are taken anyway.
-            guard let enumerator = fm.enumerator(at: root,
-                                                includingPropertiesForKeys: keys,
-                                                options: [.skipsPackageDescendants]) else {
-                continue
+        // Deduplicate by the destination, but keep the first URL for Finder.
+        enum Origin { case folder, spotlight, other }
+        @discardableResult
+        func record(_ candidate: URL, from source: Origin = .other) -> Bool {
+            let resolved = source == .spotlight ? candidate : candidate.resolvingSymlinksInPath()
+            let key = resolved.standardizedFileURL.path
+            if source == .folder && !includeSystemApplications && isSystemApplication(at: candidate) {
+                return false
             }
-            for case let found as URL in enumerator {
-                guard found.pathExtension == "app" else { continue }
-                let shipped = includeBundledApplications ? bundledApplications(in: found, fileManager: fm) : []
-                for url in [found] + shipped {
-                    // A link's target decides whether the app is the system's:
-                    // the path inside the application folder says nothing.
-                    let resolved = url.resolvingSymlinksInPath()
-                    let isSystemApp = isSystemApplication(at: url)
-                    guard includeSystemApplications || !isSystemApp else { continue }
-                    guard seen.insert(resolved.standardizedFileURL.path).inserted else { continue }
-                    apps.append(app(at: url, fileManager: fm))
+            guard accepted.insert(key).inserted else { return false }
+            apps.append(app(at: candidate, fileManager: fm))
+            return true
+        }
+
+        for folder in roots where fm.fileExists(atPath: folder.path) {
+            // Include hidden links such as Safari, but never walk a package.
+            guard let contents = fm.enumerator(at: folder,
+                                               includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey],
+                                               options: .skipsPackageDescendants) else { continue }
+            for case let bundle as URL in contents where bundle.pathExtension == "app" {
+                record(bundle, from: .folder)
+                if includeBundledApplications {
+                    for tool in bundledApplications(in: bundle, fileManager: fm) {
+                        record(tool, from: .folder)
+                    }
                 }
             }
         }
-
-        if includeSystemApplications, folders == nil {
-            for bundleID in systemBundleIDsOutsideFolders {
-                guard let url = url(for: bundleID),
-                      seen.insert(url.resolvingSymlinksInPath().standardizedFileURL.path).inserted else {
-                    continue
-                }
-                apps.append(app(at: url, fileManager: fm))
+        if folders == nil && includeSystemApplications {
+            for id in systemBundleIDsOutsideFolders {
+                if let bundle = url(for: id) { record(bundle) }
             }
         }
 
-        for path in applicationScanPaths(folderPaths: [],
-                                         spotlightPaths: spotlightPaths,
-                                         homeDirectory: NSHomeDirectory()) {
-            let url = URL(fileURLWithPath: path)
-            guard fm.fileExists(atPath: path),
-                  seen.insert(url.standardizedFileURL.path).inserted else { continue }
-            apps.append(app(at: url, fileManager: fm))
-            // A copy of Xcode kept in the home folder ships the same tools as
-            // one in an application folder.
-            guard includeBundledApplications else { continue }
-            for tool in bundledApplications(in: url, fileManager: fm)
-            where seen.insert(tool.resolvingSymlinksInPath().standardizedFileURL.path).inserted {
-                apps.append(app(at: tool, fileManager: fm))
+        let indexed = applicationScanPaths(folderPaths: [], spotlightPaths: spotlightPaths,
+                                           homeDirectory: NSHomeDirectory())
+        for path in indexed where fm.fileExists(atPath: path) {
+            // These paths are already resolved. Expand only new bundles.
+            let bundle = URL(fileURLWithPath: path)
+            guard record(bundle, from: .spotlight) else { continue }
+            if includeBundledApplications {
+                for tool in bundledApplications(in: bundle, fileManager: fm) { record(tool) }
             }
         }
-
-        return apps.sorted {
-            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-        }
+        return apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     /// Merges the normal Applications folders with shallow Spotlight results
@@ -298,41 +298,37 @@ enum InstalledApps {
             .resolvingSymlinksInPath()
             .standardizedFileURL.path
         let homePrefix = home.hasSuffix("/") ? home : home + "/"
-        var seen = Set<String>()
-        var result: [String] = []
+        var indexed = Set<String>()
 
-        func append(_ path: String, fromSpotlight: Bool) {
-            let url = URL(fileURLWithPath: path)
-                .resolvingSymlinksInPath()
-                .standardizedFileURL
-            let normalized = url.path
-            guard url.pathExtension.lowercased() == "app",
-                  !isSystemApplication(at: url),
-                  !normalized.split(separator: "/").dropLast().contains(where: {
-                      $0.lowercased().hasSuffix(".app")
-                  }) else { return }
-
-            if fromSpotlight {
-                guard normalized.hasPrefix(homePrefix) else { return }
-                let components = normalized.dropFirst(homePrefix.count).split(separator: "/")
-                let folders = components.dropLast()
-                guard (1...3).contains(components.count),
-                      components.first?.lowercased() != "library",
-                      !folders.contains(where: { $0.hasPrefix(".") }) else { return }
-            }
-
-            guard seen.insert(normalized).inserted else { return }
-            result.append(normalized)
+        func shallowHomePath(_ path: String) -> Bool {
+            guard path.hasPrefix(homePrefix) else { return false }
+            let parts = path.dropFirst(homePrefix.count).split(separator: "/")
+            return (1...3).contains(parts.count)
+                && parts.first?.lowercased() != "library"
+                && parts.dropLast().allSatisfy { !$0.hasPrefix(".") }
         }
 
-        folderPaths.forEach { append($0, fromSpotlight: false) }
-        spotlightPaths.forEach { append($0, fromSpotlight: true) }
-        return result
+        func collect(_ paths: [String], accepting: (String) -> Bool) -> [String] {
+            paths.compactMap { path in
+                let bundle = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+                let key = bundle.path
+                guard bundle.pathExtension.lowercased() == "app", accepting(key),
+                      !isSystemApplication(at: bundle), !indexed.contains(key) else { return nil }
+                for ancestor in key.split(separator: "/").dropLast() {
+                    if ancestor.lowercased().hasSuffix(".app") { return nil }
+                }
+                indexed.insert(key)
+                return key
+            }
+        }
+
+        var paths = collect(folderPaths) { _ in true }
+        paths += collect(spotlightPaths, accepting: shallowHomePath)
+        return paths
     }
 
     private static func app(at url: URL, fileManager fm: FileManager) -> InstalledApp {
-        var name = fm.displayName(atPath: url.path)
-        if name.hasSuffix(".app") { name.removeLast(4) }
+        let name = displayName(fromFinderName: fm.displayName(atPath: url.path))
         return InstalledApp(id: url.standardizedFileURL.path,
                             name: name,
                             bundleID: Bundle(url: url)?.bundleIdentifier,
@@ -349,37 +345,32 @@ enum InstalledApps {
                                    executableURL: URL?,
                                    localizedName: String?,
                                    acceptsExecutables: Bool) -> InstalledApp? {
-        guard activationPolicy == .regular else { return nil }
+        guard activationPolicy == .regular, bundleID?.isEmpty != true else { return nil }
 
-        if let bundleID, bundleID.isEmpty { return nil }
-        let isAppBundle = bundleURL?.pathExtension.caseInsensitiveCompare("app") == .orderedSame
-
-        if let bundleID, let bundleURL, isAppBundle {
-            let name = localizedName ?? FileManager.default.displayName(atPath: bundleURL.path)
-            return InstalledApp(id: bundleURL.standardizedFileURL.path,
-                                name: name,
-                                bundleID: bundleID,
-                                url: bundleURL,
-                                isSystem: isSystemApplication(at: bundleURL),
-                                explicitIdentity: nil)
+        let location: URL
+        let key: String
+        let identifier: String?
+        let explicit: String?
+        if let bundleID, let bundleURL, bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
+            location = bundleURL
+            key = bundleURL.standardizedFileURL.path
+            identifier = bundleID
+            explicit = nil
+        } else {
+            guard acceptsExecutables, let executableURL,
+                  let identity = MouseAppExceptionSupport.identity(bundleID: bundleID,
+                                                                  executablePath: executableURL.path)
+            else { return nil }
+            let path = MouseAppExceptionSupport.isExecutablePathIdentity(identity)
+            location = path ? URL(fileURLWithPath: identity) : executableURL
+            identifier = path ? nil : identity
+            key = identity
+            explicit = identity
         }
-
-        guard acceptsExecutables, let executableURL else { return nil }
-        guard let identity = MouseAppExceptionSupport.identity(
-            bundleID: bundleID,
-            executablePath: executableURL.path
-        ) else { return nil }
-
-        let isPathIdentity = MouseAppExceptionSupport.isExecutablePathIdentity(identity)
-        let url = isPathIdentity ? URL(fileURLWithPath: identity) : executableURL
-        let name = localizedName ?? FileManager.default.displayName(atPath: url.path)
-
-        return InstalledApp(id: identity,
-                            name: name,
-                            bundleID: isPathIdentity ? nil : identity,
-                            url: url,
-                            isSystem: isSystemApplication(at: url),
-                            explicitIdentity: identity)
+        return InstalledApp(id: key,
+                            name: localizedName ?? FileManager.default.displayName(atPath: location.path),
+                            bundleID: identifier, url: location,
+                            isSystem: isSystemApplication(at: location), explicitIdentity: explicit)
     }
 
     static func runningApplication(_ app: NSRunningApplication,
@@ -394,20 +385,18 @@ enum InstalledApps {
 
     static func deduplicatedAndFiltered(_ apps: [InstalledApp],
                                         excluding excludedIdentities: Set<String>) -> [InstalledApp] {
-        var seen = Set<String>()
-        return apps.filter { app in
-            guard let identity = app.identity,
-                  !excludedIdentities.contains(identity),
-                  seen.insert(identity).inserted else { return false }
-            return true
-        }.sorted {
-            let byName = $0.name.localizedCaseInsensitiveCompare($1.name)
-            // Equal display names — three runtimes all named "java" — fall
-            // back to the identity so the rows hold one order between renders.
-            return byName == .orderedSame
-                ? ($0.identity ?? "") < ($1.identity ?? "")
-                : byName == .orderedAscending
+        var first: [String: InstalledApp] = [:]
+        for app in apps {
+            guard let key = app.identity, !excludedIdentities.contains(key), first[key] == nil else { continue }
+            first[key] = app
         }
+        return first.sorted { left, right in
+            switch left.value.name.localizedCaseInsensitiveCompare(right.value.name) {
+            case .orderedSame: return left.key < right.key
+            case .orderedAscending: return true
+            case .orderedDescending: return false
+            }
+        }.map(\.value)
     }
 
     static func installedBundleApplications(excluding excludedBundleIDs: Set<String>,
@@ -436,27 +425,21 @@ enum AppListSort: Hashable {
     }
 
     static func sorted(_ apps: [InstalledApps.InstalledApp], by order: AppListSort) -> [InstalledApps.InstalledApp] {
-        switch order {
-        case .name:
-            return apps
-        case .size:
-            return apps.sorted { lhs, rhs in
-                let (a, b) = (lhs.usage?.size ?? -1, rhs.usage?.size ?? -1)
-                if a != b { return a > b }
-                if (lhs.usage == nil) != (rhs.usage == nil) { return lhs.usage != nil }
-                return byName(lhs, rhs)
+        guard order != .name else { return apps }
+        return apps.sorted { lhs, rhs in
+            if order == .size {
+                let left = lhs.usage?.size ?? -1
+                let right = rhs.usage?.size ?? -1
+                if left != right { return left > right }
             }
-        case .lastUsed:
-            return apps.sorted { lhs, rhs in
-                switch (lhs.usage, rhs.usage) {
-                case (nil, nil): return byName(lhs, rhs)
-                case (nil, _): return false
-                case (_, nil): return true
-                case let (left?, right?):
-                    let (a, b) = (left.lastUsed ?? .distantPast, right.lastUsed ?? .distantPast)
-                    return a != b ? a < b : byName(lhs, rhs)
-                }
+            // A completed scan with no value still precedes pending work.
+            if (lhs.usage == nil) != (rhs.usage == nil) { return lhs.usage != nil }
+            if order == .lastUsed {
+                let left = lhs.usage?.lastUsed ?? .distantPast
+                let right = rhs.usage?.lastUsed ?? .distantPast
+                if left != right { return left < right }
             }
+            return byName(lhs, rhs)
         }
     }
 }

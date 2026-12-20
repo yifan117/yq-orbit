@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// YQ modification 2026-12-20 — Run production code against isolated buffers, stores and requests.
+
+import AVFoundation
+import CoreImage
+import Foundation
+import ImageIO
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum RecorderExporter {}
+enum ScreenshotSupport {}
+
+enum Plate {
+    static func draw(_ style: ScreenshotSupport.BackdropStyle) -> CGImage {
+        let context = CGContext(data: nil, width: 16, height: 8, bitsPerComponent: 8, bytesPerRow: 64,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.clear(CGRect(x: 0, y: 0, width: 16, height: 8))
+        drawFill(style: style, in: context, canvas: CGSize(width: 16, height: 8))
+        return context.makeImage()!
+    }
+
+    static func check(_ suite: TestSuite, _ folder: URL) throws {
+        let red = [1.0, 0, 0], blue = [0.0, 0, 1]
+        func pixel(_ image: CGImage) -> [UInt8] {
+            // ImageIO may return indexed pixels or a different byte order.
+            let sample = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                   space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            sample.setBlendMode(.copy)
+            sample.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return Array(UnsafeRawBufferPointer(start: sample.data, count: 4))
+        }
+        let first = draw(.init(kind: .solid, colors: [red, blue]))
+        let second = draw(.init(kind: .gradient, colors: [[], blue]))
+        suite.expect(pixel(first) == [255, 0, 0, 255] && pixel(second) == [0, 0, 255, 255],
+                     "solid reads the first swatch and gradients skip malformed stops")
+        suite.expect(pixel(draw(.init(kind: .solid, colors: [[], red]))) == [0, 0, 0, 0],
+                     "a missing first colour leaves the canvas intact")
+        suite.expect(pixel(draw(.init())) == [0, 0, 0, 255], "no backdrop paints black")
+        suite.expect(aspectFillRect(for: first, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+                     == CGRect(x: -4, y: 0, width: 16, height: 8), "a wide image is cropped equally at both edges")
+
+        let url = folder.appendingPathComponent("frames.gif")
+        let writer = try RecorderGIFWriter(url: url, fps: 10, framesPerChunk: 2)
+        for frame in [first, second, first] { try writer.append(frame) }
+        try writer.finish()
+        let source = CGImageSourceCreateWithURL(url as CFURL, nil)!
+        suite.expect(CGImageSourceGetCount(source) == 3, "the final partial chunk follows the full one")
+        for i in 0..<3 {
+            let image = CGImageSourceCreateImageAtIndex(source, i, nil)!
+            let bytes = pixel(image)
+            suite.expect(bytes == (i == 1 ? [0, 0, 255, 255] : [255, 0, 0, 255]), "decoded GIF frame \(i) retains its colour")
+        }
+    }
+}
+
+enum MediaServiceState: Equatable {
+    case idle, cancelled, running(progress: Double, message: String)
+}
+final class MediaWorkspaceSelection {
+    var state = MediaServiceState.running(progress: 0, message: "video")
+}
+final class Worker {
+    var isRunning = true
+    let processIdentifier: Int32 = 42
+    var stopped = false
+    func terminate() { stopped = true }
+    func cancel() { stopped = true }
+}
+
+enum MediaVideoTargetEncoder {
+    static func encode(source: Source, trim: MediaTrimRange, targetBytes: Int64, destination: URL,
+                       isCancelled: () -> Bool, progress: (Double) -> Void) throws -> Int64 {
+        if isCancelled() { throw EncodeError.cancelled }
+        guard targetBytes == 42, trim.duration == 2, source.frameRate == 30,
+              destination.lastPathComponent == "movie" else { throw EncodeError.unsupported }
+        [0.0, 0.001, 0.02, 0.023, 0, 1].forEach(progress)
+        throw EncodeError.targetTooSmall
+    }
+}
+
+private final class Jobs {
+    let lock = NSLock()
+    let workspace = MediaWorkspaceSelection()
+    var token: MediaCancellationToken? = MediaCancellationToken()
+    var activeProcess: Worker? = Worker()
+    var activeVisionRequest: Worker? = Worker()
+    var operationID = UUID()
+    var updates: [MediaServiceState] = []
+    var killed: Int32?
+    func kill(_ pid: Int32, _ signal: Int32) { if signal == SIGKILL { killed = pid } }
+    func publish(_ state: MediaServiceState, operationID: UUID) {
+        precondition(lock.try())
+        defer { lock.unlock() }
+        if operationID == self.operationID { updates.append(state) }
+    }
+
+    func check(_ suite: TestSuite, _ folder: URL) throws {
+        let asset = AVMutableComposition()
+        let track = asset.addMutableTrack(withMediaType: .video, preferredTrackID: 1)!
+        let geometry = VideoGeometry(videoTrack: track, audioTracks: [], naturalSize: .zero,
+                                     preferredTransform: .identity, frameRate: 30)
+        let original = operationID, cancellation = token!, process = activeProcess!, vision = activeVisionRequest!
+        func failure(_ source: VideoGeometry?) -> MediaFailure? {
+            do {
+                try encodeVideoToTargetSize(asset: asset, geometry: source,
+                    stagedOutputURL: folder.appendingPathComponent("movie"), trim: .init(start: 1, end: 3),
+                    targetBytes: 42, operationID: original, token: cancellation)
+            } catch let box as MediaFailureBox { return box.failure }
+            catch { return nil }
+            return nil
+        }
+        suite.expect(failure(nil) == .noVideoTrack && failure(geometry) == .targetTooSmall,
+                     "missing geometry and budget failure stay distinct")
+        suite.expect(updates == [0, 0.02, 0, 1].map { .running(progress: $0, message: "video") },
+                     "a new pass can restart progress but equal integer percentages coalesce")
+        let other = MediaWorkspaceSelection()
+        stop(with: .cancelled, for: other, immediately: true)
+        suite.expect(other.state != .idle && killed == nil, "foreign cancellation cannot stop the worker")
+        stop(with: .idle, for: other, immediately: false)
+        suite.expect(other.state == .idle && !cancellation.isCancelled && operationID == original,
+                     "foreign reset applies only to its requester")
+        stop(with: .cancelled, for: workspace, immediately: true)
+        suite.expect(killed == 42 && !process.stopped && vision.stopped && failure(geometry) == .cancelled,
+                     "immediate cancellation reaches every worker")
+        suite.expect(operationID != original && updates.last == .cancelled && token == nil
+                     && activeVisionRequest == nil && activeProcess == nil, "the new terminal ID retires the job")
+        let graceful = Jobs(), worker = graceful.activeProcess!
+        graceful.stop(with: .idle, for: nil, immediately: false)
+        suite.expect(worker.stopped && graceful.killed == nil, "unscoped reset requests graceful termination")
+
+        let image = Plate.draw(.init(kind: .preset, presetID: "ocean"))
+        for strip in [true, false] {
+            let url = folder.appendingPathComponent(strip ? "private.jpg" : "tagged.jpg")
+            let options = MediaImageOptions(quality: 0.8, maxDimension: 16, format: .jpeg, stripMetadata: strip)
+            try writeImage(image, properties: [kCGImagePropertyOrientation: 6,
+                kCGImagePropertyDPIWidth: 144, kCGImagePropertyDPIHeight: 144],
+                outputURL: url, options: options)
+            let source = CGImageSourceCreateWithURL(url as CFURL, nil)!
+            let tags = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)! as NSDictionary
+            suite.expect((tags[kCGImagePropertyDPIWidth] as? Int == 144) == !strip && tags[kCGImagePropertyOrientation] as? Int != 6,
+                         "metadata follows the strip setting while the source orientation is always removed")
+        }
+        for format in [MediaImageFormat.png, .pdf] {
+            let output = folder.appendingPathComponent("sample." + format.fileExtension)
+            let options = MediaImageOptions(quality: 0.5, maxDimension: 16, format: format, stripMetadata: false)
+            try writeImage(image, properties: [kCGImagePropertyOrientation: 6], outputURL: output, options: options)
+            if format == .pdf {
+                let pdf = CGPDFDocument(output as CFURL)!
+                suite.expect(pdf.numberOfPages == 1 && pdf.page(at: 1)?.getBoxRect(.mediaBox).size
+                             == CGSize(width: 16, height: 8), "PDF preserves pixel geometry in one page")
+            } else {
+                let raster = CGImageSourceCreateWithURL(output as CFURL, nil)!
+                let decoded = CGImageSourceCreateImageAtIndex(raster, 0, nil)!
+                suite.expect(decoded.width == 16 && decoded.height == 8, "raster dimensions survive export")
+                let backdrop = Plate.draw(.init(kind: .image, imagePath: output.path))
+                let bytes = backdrop.dataProvider!.data! as Data
+                suite.expect(bytes[3] == 255 && bytes[2] > bytes[0],
+                             "the generated ocean image paints opaque blue pixels over a clear canvas")
+            }
+        }
+    }
+}
+
+final class Store {
+    struct Take { let folder: URL, videoURL: URL }
+    enum AudioStatus { case audio, uncertain }
+    enum Fault: Error { case copy, removal }
+    var manager: Store { self }
+    var copyFails = false, owned = true
+    var status = AudioStatus.audio
+    var removals: [URL] = []
+    var failure: URL?
+    func copyItem(at: URL, to: URL) throws { if copyFails { throw Fault.copy } }
+    func removeItem(at url: URL) throws {
+        removals.append(url)
+        if failure == url { throw Fault.removal }
+    }
+    func lease(_ take: Take) throws -> Int32 { 77 }
+    var closed = 0
+    func close(_ descriptor: Int32) { precondition(descriptor == 77); closed += 1 }
+    func audioStatus(_ take: Take) async -> AudioStatus { status }
+    func owns(_ take: Take) -> Bool { owned }
+
+    func check(_ suite: TestSuite, _ folder: URL) async throws {
+        let take = Take(folder: folder, videoURL: folder.appendingPathComponent("master"))
+        let output = folder.appendingPathComponent("destination")
+        copyFails = true
+        do { try saveDirectly(take, to: output); suite.expect(false, "copy failure must escape") }
+        catch Fault.copy {}
+        suite.expect(removals.isEmpty, "a failed copy never removes the existing destination")
+        copyFails = false
+        try saveDirectly(take, to: output)
+        suite.expect(removals == [folder], "a successful copy retires only the original folder")
+        removals = []
+        failure = folder
+        do { try saveDirectly(take, to: output); suite.expect(false, "folder removal must fail") }
+        catch Fault.removal {}
+        suite.expect(removals == [folder, output], "a failed take cleanup rolls back only the new copy")
+        removals = []
+        for valid in [false, true] {
+            status = valid ? .audio : .uncertain
+            owned = !valid
+            do { try await discardAudio(take); suite.expect(false, "unsafe discard must fail") }
+            catch CocoaError.fileReadCorruptFile {}
+        }
+        suite.expect(closed == 2 && removals.isEmpty, "both rejection paths release the lease without deleting")
+        owned = true
+        failure = take.videoURL
+        do { try await discardAudio(take); suite.expect(false, "master removal failure must escape") }
+        catch Fault.removal {}
+        suite.expect(closed == 3 && removals == [take.videoURL], "master failure prevents folder removal")
+        failure = folder
+        removals = []
+        try await discardAudio(take)
+        suite.expect(closed == 4 && removals == [take.videoURL, folder], "only folder cleanup is best effort")
+    }
+}
+
+@MainActor
+final class Shares {
+    var session: Shares { self }
+    var status = 0
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        precondition(request.url?.path == "/base/v1/recordings/item" && request.httpMethod == "DELETE")
+        precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer test")
+        precondition(request.value(forHTTPHeaderField: "Accept") == "application/json")
+        if status == 0 { throw URLError(.cancelled) }
+        return (Data(), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+
+    func check(_ suite: TestSuite) async throws {
+        let record = RecordingShareRecord(id: "item", endpoint: URL(string: "https://example.invalid/base")!,
+                                          expiresAt: .distantFuture, deleteToken: "test")
+        for code in [204, 404, 200, 403, 500, 0] {
+            status = code
+            do {
+                try await deleteRemote(record)
+                suite.expect(code == 204 || code == 404, "unexpected delete success for \(code)")
+            } catch RecordingShareError.unavailable {
+                suite.expect(code != 204 && code != 404, "unexpected delete failure for \(code)")
+            }
+        }
+    }
+}
+
+@main
+enum StreamChecks {
+    @MainActor static func main() async throws {
+        let folder = URL(fileURLWithPath: CommandLine.arguments[1])
+        let suite = TestSuite()
+        OrbitStreamRegressionTests.run(suite)
+        Compositor().check(suite)
+        Card().check(suite)
+        try Plate.check(suite, folder)
+        try Jobs().check(suite, folder)
+        try await Store().check(suite, folder)
+        try await Shares().check(suite)
+        suite.finish()
+    }
+}
+
+// The request and GPU queue are doubles. Core Image still builds the actual frame graph.
+struct Compositor {
+    struct RecorderCompositionInstruction {
+        let timing = RecorderExportTiming(speed: 2)
+        let trackID = 9
+        let sourceTransform = CGAffineTransform(translationX: 3, y: 0)
+        let composer: AVAsynchronousVideoCompositionRequest
+    }
+    final class AVAsynchronousVideoCompositionRequest {
+        var videoCompositionInstruction: Any?
+        var renderContext: AVAsynchronousVideoCompositionRequest { self }
+        let compositionTime = CMTime(value: 3, timescale: 2)
+        let canvasSize = CGSize(width: 16, height: 8)
+        var buffer: CVPixelBuffer?
+        var source: CVPixelBuffer?
+        var events: [String] = []
+        func newPixelBuffer() -> CVPixelBuffer? { buffer }
+        func sourceFrame(byTrackID track: Int) -> CVPixelBuffer? { precondition(track == 9); return source }
+        func render(_ image: CIImage, at time: Double) -> CIImage {
+            precondition(time == 3)
+            events.append(image.extent.isEmpty ? "tail" : "x=\(Int(image.extent.minX))")
+            return image
+        }
+        func finish(withComposedVideoFrame output: CVPixelBuffer) { events.append("finished") }
+        func finish(with error: Error) { events.append("error") }
+    }
+    final class Queue {
+        var waits = 0
+        func startTask(toRender frame: CIImage, to destination: CIRenderDestination) throws -> Queue {
+            precondition(frame.extent.contains(CGRect(x: 0, y: 0, width: 16, height: 8)))
+            return self
+        }
+        var fail = false
+        func waitUntilCompleted() throws {
+            waits += 1
+            if fail { throw CocoaError(.fileWriteUnknown) }
+        }
+    }
+    static let context = Queue()
+
+    func check(_ suite: TestSuite) {
+        let request = AVAsynchronousVideoCompositionRequest()
+        startRequest(request)
+        request.videoCompositionInstruction = RecorderCompositionInstruction(composer: request)
+        defer { request.videoCompositionInstruction = nil }
+        startRequest(request)
+        CVPixelBufferCreate(nil, 8, 8, kCVPixelFormatType_32BGRA, nil, &request.buffer)
+        startRequest(request)
+        request.source = request.buffer
+        startRequest(request)
+        Self.context.fail = true
+        startRequest(request)
+        suite.expect(request.events == ["error", "error", "tail", "finished", "x=3", "finished", "x=3", "error"]
+                     && Self.context.waits == 3, "each request finishes once, even for audio tails or render failures")
+    }
+}
+
+@MainActor
+final class Card {
+    struct Range { var trimStart = 0.0, trimEnd = 1.0 }
+    @Binding var workspace: Range
+    init() { _workspace = .constant(Range()) }
+    var rows: [String] = []
+    func row(_ name: String) -> EmptyView { rows.append(name); return EmptyView() }
+    func timeRangeRow(start: Binding<Double>, end: Binding<Double>) -> EmptyView { row("trim") }
+    func sizingPicker(selection: Binding<String>) -> EmptyView { row("sizing") }
+    func targetSizeRow(value: Binding<Int>) -> EmptyView { row("target \(value.wrappedValue)") }
+
+    func check(_ suite: TestSuite) {
+        for mode in ["targetSize", "resolution", "unknown"] {
+            rows = []
+            _ = movieSizing(selection: .constant(mode), target: .constant(17)) { row("resolution") }
+            suite.expect(rows == ["trim", "sizing", mode == "targetSize" ? "target 17" : "resolution"],
+                         "movie controls choose one group after the trim and sizing rows for \(mode)")
+        }
+    }
+}

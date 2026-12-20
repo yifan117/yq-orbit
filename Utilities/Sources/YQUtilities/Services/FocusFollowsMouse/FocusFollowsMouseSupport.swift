@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Associate retry timing with the active hover evaluation.
+// YQ Software Solutions, 2026-12-20. Share visibility and geometry filtering between window and desktop hit tests.
 
 import ApplicationServices
 import CoreGraphics
@@ -24,30 +26,28 @@ enum FocusFollowsMouseSupport {
                                     clickThroughWindowIDs: Set<CGWindowID>,
                                     query: (pid_t) -> Result?) -> Result? {
         guard pointerWindowID != kCGNullWindowID else { return nil }
-        for window in windows {
-            guard let bounds = WindowServerSupport.bounds(from: window),
-                  bounds.contains(point),
-                  (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0
-            else { continue }
-
-            guard let processID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  processID > 0 else { return nil }
-            if processID == ownProcessID {
-                guard let windowID = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                      clickThroughWindowIDs.contains(windowID) else { return nil }
-                continue
+        // Select in server order. An opaque local window or an unknown owner
+        // blocks the query even if the receiving window appears further down.
+        for info in windows where coversPointer(info, at: point) {
+            let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+            switch owner {
+            case ...0: return nil
+            case ownProcessID:
+                guard let id, clickThroughWindowIDs.contains(id) else { return nil }
+            default:
+                if id != pointerWindowID { continue }
+                guard let layer = info[kCGWindowLayer as String] as? NSNumber,
+                      MouseAppExceptionSupport.appWindowLayers.contains(layer.intValue) else { return nil }
+                return query(owner)
             }
-            guard (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value == pointerWindowID
-            else { continue }
-            // The Dock, the menu bar, a banner and the desktop are not what
-            // hover follows, and neither is the app behind them, since the
-            // pointer is on them and not on it.
-            guard let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  MouseAppExceptionSupport.appWindowLayers.contains(layer)
-            else { return nil }
-            return query(processID)
         }
         return nil
+    }
+
+    private static func coversPointer(_ info: [String: Any], at point: CGPoint) -> Bool {
+        let opacity = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+        return opacity > 0 && WindowServerSupport.bounds(from: info)?.contains(point) == true
     }
 
     static func shouldActivate(targetWindowID: CGWindowID,
@@ -118,8 +118,7 @@ enum FocusFollowsMouseSupport {
         for info in windows {
             guard (info[kCGWindowOwnerPID as String] as? pid_t) == ownerPID,
                   (info[kCGWindowLayer as String] as? Int) == level,
-                  (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
-                  WindowServerSupport.bounds(from: info)?.contains(point) == true,
+                  coversPointer(info, at: point),
                   let id = info[kCGWindowNumber as String] as? CGWindowID, id != kCGNullWindowID
             else { continue }
             return id
@@ -143,74 +142,68 @@ struct FocusFollowsMouseEvaluation: Equatable {
 }
 
 struct FocusFollowsMouseState: Equatable {
-    private enum EvaluationPhase: Equatable {
-        case pending, evaluating, completed, cancelled
+    private enum Phase: Equatable {
+        case pending
+        case evaluating(moved: Bool)
+        case completed
+        case cancelled
     }
 
     private(set) var point: CGPoint?
     private(set) var movedAt: TimeInterval = 0
     private(set) var generation: UInt64 = 0
-    private var phase = EvaluationPhase.pending
+    private var phase = Phase.pending
     private var windowID: CGWindowID?
     private var lastMovementAt: TimeInterval = 0
-    private var movedDuringEvaluation = false
 
     var hasPendingEvaluation: Bool {
         point != nil && phase == .pending
     }
 
-    /// With a window ID, the delay counts time over that window, so moving
-    /// within it keeps a pending lookup or a completed focus. A canceled
-    /// attempt can try again after movement. Without an ID, movement always
-    /// restarts the delay.
-    mutating func recordMovement(to point: CGPoint, at time: TimeInterval, windowID: CGWindowID? = nil) {
-        defer {
-            self.point = point
-            lastMovementAt = time
-        }
-        if let windowID, windowID == self.windowID, self.point != nil {
-            if phase == .evaluating { movedDuringEvaluation = true }
-            if phase != .cancelled { return }
-        }
-        self.windowID = windowID
+    private mutating func beginDwell(at time: TimeInterval) {
         movedAt = time
         generation &+= 1
         phase = .pending
-        movedDuringEvaluation = false
+    }
+
+    mutating func recordMovement(to point: CGPoint, at time: TimeInterval, windowID: CGWindowID? = nil) {
+        let sameWindow = self.point != nil && windowID != nil && self.windowID == windowID
+        self.point = point
+        lastMovementAt = time
+        self.windowID = windowID
+        // Motion in the same window only matters if the lookup fails.
+        if !sameWindow || phase == .cancelled {
+            beginDwell(at: time)
+        } else if case .evaluating = phase {
+            phase = .evaluating(moved: true)
+        }
     }
 
     mutating func reset() {
         point = nil
-        generation &+= 1
-        phase = .pending
-        movedDuringEvaluation = false
+        beginDwell(at: movedAt)
     }
 
     mutating func nextEvaluation(at time: TimeInterval,
                                  delayMilliseconds: Int) -> FocusFollowsMouseEvaluation? {
-        guard let point,
-              hasPendingEvaluation,
-              time - movedAt >= Double(FocusFollowsMouseSupport.sanitizedDelay(delayMilliseconds)) / 1_000
-        else { return nil }
-        phase = .evaluating
-        movedDuringEvaluation = false
+        guard phase == .pending, let point else { return nil }
+        let delay = Double(FocusFollowsMouseSupport.sanitizedDelay(delayMilliseconds)) / 1_000
+        guard time - movedAt >= delay else { return nil }
+        phase = .evaluating(moved: false)
         return FocusFollowsMouseEvaluation(point: point, generation: generation)
     }
 
-    /// A failed lookup or canceled handoff consumes no successful focus. Wait
-    /// for movement, or preserve movement that arrived while the attempt ran.
     mutating func finishEvaluation(_ evaluation: FocusFollowsMouseEvaluation, succeeded: Bool) {
-        guard isCurrent(evaluation) else { return }
-        phase = succeeded ? .completed : .cancelled
-        if !succeeded, movedDuringEvaluation {
-            movedAt = lastMovementAt
-            generation &+= 1
-            phase = .pending
+        guard evaluation.generation == generation, case .evaluating(let retry) = phase else { return }
+        if !succeeded, retry {
+            beginDwell(at: lastMovementAt)
+        } else {
+            phase = succeeded ? .completed : .cancelled
         }
-        movedDuringEvaluation = false
     }
 
     func isCurrent(_ evaluation: FocusFollowsMouseEvaluation) -> Bool {
-        evaluation.generation == generation && phase == .evaluating
+        guard case .evaluating = phase else { return false }
+        return evaluation.generation == generation
     }
 }

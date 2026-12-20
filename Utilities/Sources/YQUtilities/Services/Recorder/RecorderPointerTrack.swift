@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Read and write packed words with bounded record counts.
 
 import CoreGraphics
 import Foundation
@@ -64,121 +65,114 @@ struct RecorderPointerTrack: Equatable {
 
     // MARK: - Encoding
 
-    private static let magic: [UInt8] = [0x56, 0x52, 0x50, 0x54] // "VRPT"
-    private static let version: UInt16 = 3
-    private static let headerSize = 28
-    private static let sampleSize = 16
-    private static let clickSize = 8
-    private static let shapeHeaderSize = 20
+    // VRPT v3 is a stream of little-endian 32-bit words interleaved
+    // with unpadded PNGs. The version occupies only half of its word.
+    private static let signature: UInt32 = 0x5450_5256
+    private static let version: UInt32 = 3
 
     func encoded() -> Data {
-        var data = Data(capacity: Self.headerSize
-                        + samples.count * Self.sampleSize
-                        + clicks.count * Self.clickSize)
-        data.append(contentsOf: Self.magic)
-        data.appendLittleEndian(Self.version)
-        data.appendLittleEndian(UInt16(0))
-        data.appendLittleEndian(Float(systemScale).bitPattern)
-        data.appendLittleEndian(Float(displayScale).bitPattern)
-        data.appendLittleEndian(UInt32(samples.count))
-        data.appendLittleEndian(UInt32(clicks.count))
-        data.appendLittleEndian(UInt32(shapes.count))
+        let fixed = 28 + 16 * samples.count + 8 * clicks.count
+        var data = Data(capacity: shapes.reduce(fixed) { $0 + 20 + $1.png.count })
+
+        func put(_ word: UInt32) {
+            withUnsafeBytes(of: word.littleEndian) { data.append(contentsOf: $0) }
+        }
+        func number(_ value: Double) { put(Float(value).bitPattern) }
+
+        put(Self.signature)
+        put(Self.version)
+        number(systemScale)
+        number(displayScale)
+        put(UInt32(samples.count))
+        put(UInt32(clicks.count))
+        put(UInt32(shapes.count))
         for sample in samples {
-            data.appendLittleEndian(Float(sample.time).bitPattern)
-            data.appendLittleEndian(Float(sample.point.x).bitPattern)
-            data.appendLittleEndian(Float(sample.point.y).bitPattern)
-            data.appendLittleEndian(UInt16(clamping: sample.shapeIndex))
-            data.appendLittleEndian(UInt16(sample.isPointerVisible ? 1 : 0))
+            number(sample.time)
+            number(sample.point.x)
+            number(sample.point.y)
+            let index = UInt32(UInt16(clamping: sample.shapeIndex))
+            put(sample.isPointerVisible ? index | 0x10000 : index)
         }
         for click in clicks {
-            data.appendLittleEndian(Float(click.time).bitPattern)
-            data.appendLittleEndian(UInt32(click.isDown ? 1 : 0))
+            number(click.time)
+            put(click.isDown ? 1 : 0)
         }
         for shape in shapes {
-            data.appendLittleEndian(Float(shape.hotSpot.x).bitPattern)
-            data.appendLittleEndian(Float(shape.hotSpot.y).bitPattern)
-            data.appendLittleEndian(Float(shape.pointSize.width).bitPattern)
-            data.appendLittleEndian(Float(shape.pointSize.height).bitPattern)
-            data.appendLittleEndian(UInt32(shape.png.count))
+            number(shape.hotSpot.x)
+            number(shape.hotSpot.y)
+            number(shape.pointSize.width)
+            number(shape.pointSize.height)
+            put(UInt32(shape.png.count))
             data.append(shape.png)
         }
         return data
     }
 
-    /// A track written by a recording that crashed mid-flush is truncated, not
-    /// corrupt: whatever whole records are there are kept and the rest is
-    /// dropped, so a crash costs the tail and not the effect.
     static func decoded(_ data: Data?) -> RecorderPointerTrack {
-        guard let data, data.count >= headerSize,
-              Array(data.prefix(4)) == magic,
-              let fileVersion = data.readUInt16(at: 4), fileVersion == version
-        else { return RecorderPointerTrack() }
+        guard let data, data.count >= 28 else { return Self() }
+        return data.withUnsafeBytes { buffer in
+            var reader = Reader(buffer: buffer)
+            return reader.track()
+        }
+    }
 
-        let scale = Float(bitPattern: data.readUInt32(at: 8) ?? 0)
-        let display = Float(bitPattern: data.readUInt32(at: 12) ?? 0)
-        let declaredSamples = Int(data.readUInt32(at: 16) ?? 0)
-        let declaredClicks = Int(data.readUInt32(at: 20) ?? 0)
-        let declaredShapes = Int(data.readUInt32(at: 24) ?? 0)
+    private struct Reader {
+        let buffer: UnsafeRawBufferPointer
+        var cursor = 0
+        var remaining: Int { buffer.count - cursor }
 
-        var samples: [RecorderMotion.Sample] = []
-        var offset = headerSize
-        let sampleLimit = min(declaredSamples, max(0, (data.count - offset) / sampleSize))
-        samples.reserveCapacity(sampleLimit)
-        for _ in 0..<sampleLimit {
-            guard let t = data.readFloat(at: offset),
-                  let x = data.readFloat(at: offset + 4),
-                  let y = data.readFloat(at: offset + 8),
-                  let shape = data.readUInt16(at: offset + 12),
-                  let visible = data.readUInt16(at: offset + 14)
-            else { break }
-            offset += sampleSize
-            guard t.isFinite, x.isFinite, y.isFinite else { continue }
-            samples.append(RecorderMotion.Sample(time: Double(t),
-                                                 point: CGPoint(x: Double(x), y: Double(y)),
-                                                 shapeIndex: Int(shape),
-                                                 isPointerVisible: visible != 0))
+        // The caller checks the complete record before consuming its words.
+        // A PNG can leave the following shape at any byte alignment.
+        mutating func word() -> UInt32 {
+            defer { cursor += 4 }
+            return UInt32(littleEndian: buffer.loadUnaligned(fromByteOffset: cursor, as: UInt32.self))
         }
 
-        var clicks: [RecorderMotion.Click] = []
-        let clickLimit = min(declaredClicks, max(0, (data.count - offset) / clickSize))
-        clicks.reserveCapacity(clickLimit)
-        for _ in 0..<clickLimit {
-            guard let t = data.readFloat(at: offset),
-                  let down = data.readUInt32(at: offset + 4)
-            else { break }
-            offset += clickSize
-            guard t.isFinite else { continue }
-            clicks.append(RecorderMotion.Click(time: Double(t), isDown: down != 0))
+        mutating func number() -> Double { Double(Float(bitPattern: word())) }
+
+        mutating func scale(or fallback: Double) -> Double {
+            let value = number()
+            return value.isFinite && value > 0 ? value : fallback
         }
 
-        var shapes: [CursorShape] = []
-        let shapeLimit = min(declaredShapes, max(0, (data.count - offset) / shapeHeaderSize))
-        shapes.reserveCapacity(shapeLimit)
-        for _ in 0..<shapeLimit {
-            guard let hotX = data.readFloat(at: offset),
-                  let hotY = data.readFloat(at: offset + 4),
-                  let width = data.readFloat(at: offset + 8),
-                  let height = data.readFloat(at: offset + 12),
-                  let length = data.readUInt32(at: offset + 16)
-            else { break }
-            let start = offset + shapeHeaderSize
-            let end = start + Int(length)
-            guard length > 0, end <= data.count else { break }
-            let png = data.subdata(in: (data.startIndex + start)..<(data.startIndex + end))
-            offset = end
-            guard hotX.isFinite, hotY.isFinite, width > 0, height > 0 else { continue }
-            shapes.append(CursorShape(png: png,
-                                      hotSpot: CGPoint(x: Double(hotX), y: Double(hotY)),
-                                      pointSize: CGSize(width: Double(width),
-                                                        height: Double(height))))
-        }
+        mutating func track() -> RecorderPointerTrack {
+            guard word() == signature, word() & 0xffff == version else { return .init() }
+            var result = RecorderPointerTrack(systemScale: scale(or: 1), displayScale: scale(or: 2))
+            let motionCount = Int(word()), clickCount = Int(word()), shapeCount = Int(word())
 
-        return RecorderPointerTrack(
-            samples: samples,
-            clicks: clicks,
-            shapes: shapes,
-            systemScale: scale.isFinite && scale > 0 ? Double(scale) : 1,
-            displayScale: display.isFinite && display > 0 ? Double(display) : 2)
+            // Bound reservations by bytes present, including for partial flushes.
+            let motions = min(motionCount, remaining / 16)
+            result.samples.reserveCapacity(motions)
+            for _ in 0..<motions {
+                let time = number(), x = number(), y = number()
+                let flags = word()
+                if time.isFinite && x.isFinite && y.isFinite {
+                    result.samples.append(.init(time: time, point: CGPoint(x: x, y: y),
+                                                shapeIndex: Int(flags & 0xffff),
+                                                isPointerVisible: flags >> 16 != 0))
+                }
+            }
+            let clicks = min(clickCount, remaining / 8)
+            result.clicks.reserveCapacity(clicks)
+            for _ in 0..<clicks {
+                let time = number()
+                let pressed = word() != 0
+                if time.isFinite { result.clicks.append(.init(time: time, isDown: pressed)) }
+            }
+            for _ in 0..<shapeCount {
+                guard remaining >= 20 else { break }
+                let x = number(), y = number(), width = number(), height = number()
+                let length = Int(word())
+                guard length > 0, length <= remaining else { break }
+                let start = cursor
+                cursor += length
+                guard x.isFinite, y.isFinite, width > 0, height > 0 else { continue }
+                result.shapes.append(.init(png: Data(buffer[start..<cursor]),
+                                           hotSpot: CGPoint(x: x, y: y),
+                                           pointSize: CGSize(width: width, height: height)))
+            }
+            return result
+        }
     }
 
     static func pngData(_ image: CGImage) -> Data? {
@@ -188,39 +182,5 @@ struct RecorderPointerTrack: Equatable {
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return data as Data
-    }
-}
-
-private extension Data {
-    mutating func appendLittleEndian(_ value: UInt16) {
-        append(UInt8(value & 0xFF))
-        append(UInt8((value >> 8) & 0xFF))
-    }
-
-    mutating func appendLittleEndian(_ value: UInt32) {
-        append(UInt8(value & 0xFF))
-        append(UInt8((value >> 8) & 0xFF))
-        append(UInt8((value >> 16) & 0xFF))
-        append(UInt8((value >> 24) & 0xFF))
-    }
-
-    func readUInt16(at offset: Int) -> UInt16? {
-        guard offset >= 0, offset + 2 <= count else { return nil }
-        let base = startIndex + offset
-        return UInt16(self[base]) | (UInt16(self[base + 1]) << 8)
-    }
-
-    func readUInt32(at offset: Int) -> UInt32? {
-        guard offset >= 0, offset + 4 <= count else { return nil }
-        let base = startIndex + offset
-        return UInt32(self[base])
-            | (UInt32(self[base + 1]) << 8)
-            | (UInt32(self[base + 2]) << 16)
-            | (UInt32(self[base + 3]) << 24)
-    }
-
-    func readFloat(at offset: Int) -> Float? {
-        guard let bits = readUInt32(at: offset) else { return nil }
-        return Float(bitPattern: bits)
     }
 }

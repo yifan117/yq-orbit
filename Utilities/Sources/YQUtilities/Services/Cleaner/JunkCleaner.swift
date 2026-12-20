@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Rework scan sequencing, inventory and removal accounting.
+// Modified by YQ Software Solutions on 2026-12-20: rebuild plugin, launch item, backup and Trash enumeration.
 
 import AppKit
 import Combine
@@ -85,9 +87,9 @@ final class JunkCleaner: ObservableObject {
     private var scanWasViewed = false
     let presentations = CleanupPresentations()
 
-    var selectedSize: Int64 { items.filter(\.include).reduce(0) { $0 + $1.size } }
+    var selectedSize: Int64 { items.lazy.filter(\.include).reduce(0) { $0 + $1.size } }
     var totalSize: Int64 { items.reduce(0) { $0 + $1.size } }
-    var selectedCount: Int { items.filter(\.include).count }
+    var selectedCount: Int { items.lazy.filter(\.include).count }
 
     func items(in category: CleanerSupport.Category) -> [Item] {
         items.filter { $0.category == category }
@@ -103,11 +105,12 @@ final class JunkCleaner: ObservableObject {
     /// the app for seconds on a group of thousands.
     func setInclude(_ include: Bool, forItems ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
-        var updated = items
-        for index in updated.indices where ids.contains(updated[index].id) {
-            updated[index].include = include
+        items = items.map { item in
+            guard ids.contains(item.id) else { return item }
+            var result = item
+            result.include = include
+            return result
         }
-        items = updated
     }
 
     func setInclude(_ include: Bool, forCategory category: CleanerSupport.Category) {
@@ -167,34 +170,42 @@ final class JunkCleaner: ObservableObject {
             guard !cancellation.isCancelled else { return }
             let audioPluginIDs = Self.installedAudioPluginBundleIDs()
             let installedApps = Self.installedBundleIDs()
-            // A path claimed by the leftover scan must not reappear under
-            // caches or logs: one path, one row, one decision.
+            // Only the leftover pass claims entries from later categories.
             var claimed = Set<String>()
-            let categories: [(CleanerSupport.Category, () -> [Item])] = [
-                (.leftovers, {
-                    let found = Self.scanLeftovers(installedApps: installedApps, audioPluginIDs: audioPluginIDs)
-                    claimed.formUnion(found.map { $0.url.standardizedFileURL.path })
-                    return found
-                }),
-                (.loginItems, { Self.scanOrphanedLaunchPlists(installed: installedApps.union(audioPluginIDs)) }),
-                (.caches, { Self.scanCaches(excluding: claimed, audioPluginIDs: audioPluginIDs) }),
-                (.logs, { Self.scanLogs(excluding: claimed) }),
-                (.developer, { Self.scanDeveloperJunk() }),
-                (.trash, { Self.scanTrash() }),
-                (.deviceBackups, { Self.scanDeviceBackups() }),
-            ] + (screenshots.map { search in
-                [(.screenshots, { Self.scanScreenshots(in: search.folders, days: search.days) })]
-            } ?? [])
-            for (category, run) in categories {
+            var order: [CleanerSupport.Category] = [.leftovers, .loginItems, .caches, .logs,
+                                                     .developer, .trash, .deviceBackups]
+            if screenshots != nil { order.append(.screenshots) }
+            for category in order {
                 guard !cancellation.isCancelled else { return }
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.scanToken == token else { return }
-                    self.scanningCategory = category
+                    guard self?.scanToken == token else { return }
+                    self?.scanningCategory = category
                 }
-                let found = run()
+
+                let batch: [Item]
+                switch category {
+                case .leftovers:
+                    batch = Self.scanLeftovers(installedApps: installedApps, audioPluginIDs: audioPluginIDs)
+                    claimed = Set(batch.map { $0.url.standardizedFileURL.path })
+                case .loginItems:
+                    batch = Self.scanOrphanedLaunchPlists(installed: installedApps.union(audioPluginIDs))
+                case .caches:
+                    batch = Self.scanCaches(excluding: claimed, audioPluginIDs: audioPluginIDs)
+                case .logs:
+                    batch = Self.scanLogs(excluding: claimed)
+                case .developer:
+                    batch = Self.scanDeveloperJunk()
+                case .trash:
+                    batch = Self.scanTrash()
+                case .deviceBackups:
+                    batch = Self.scanDeviceBackups()
+                case .screenshots:
+                    guard let screenshots else { continue }
+                    batch = Self.scanScreenshots(in: screenshots.folders, days: screenshots.days)
+                }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.scanToken == token else { return }
-                    self.items.append(contentsOf: found)
+                    self.items.append(contentsOf: batch)
                 }
             }
             DispatchQueue.main.async { [weak self] in
@@ -236,54 +247,45 @@ final class JunkCleaner: ObservableObject {
         phase = .cleaning
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let fm = FileManager.default
-            var freed: Int64 = 0
-            var failed = 0
-            var stubborn: [Item] = []
+            // Every selection starts as a failure. Credit a row only once the
+            // relevant operation has succeeded, including zero-byte entries.
+            var remaining = chosen.count
+            var bytes: Int64 = 0
+            func credit(_ item: Item) {
+                remaining -= 1
+                bytes += item.size
+            }
 
-            // Emptying the Trash MUST come first: the row means the Trash as
-            // it was scanned. Running it after the moves would silently wipe
-            // the very items this clean just made recoverable, which reads
-            // as "nothing ever went to the Trash".
+            // An explicit empty must precede every move. It can block for
+            // consent, so build the ownership inventory only after it returns.
             for item in chosen where item.category == .trash {
-                if Self.emptyTrash() { freed += item.size } else { failed += 1 }
+                if Self.emptyTrash() { credit(item) }
             }
-
-            // Emptying the Trash may have waited for Finder. Read ownership after it returns.
-            let canRemove = Self.removalCheck(for: chosen)
-            for item in chosen where item.category != .trash {
-                guard canRemove(item) else {
-                    failed += 1
-                    continue
-                }
+            let eligible = Self.removalCheck(for: chosen)
+            var refused: [Item] = []
+            for item in chosen where item.category != .trash && eligible(item) {
                 do {
-                    try fm.trashItem(at: item.url, resultingItemURL: nil)
-                    freed += item.size
+                    try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
+                    credit(item)
                 } catch {
-                    stubborn.append(item)
+                    // A job could reacquire its owner during Finder's prompt.
+                    if escalate && item.category != .loginItems { refused.append(item) }
                 }
             }
 
-            // Finder may wait for an administrator password after receiving the URLs.
-            // A login item can regain its owner during that wait, so leave its plist in place.
-            let candidates = escalate ? stubborn.filter { $0.category != .loginItems && canRemove($0) } : []
-            if !candidates.isEmpty, AppleScriptRunner.consentToAutomate(bundleID: "com.apple.finder") {
-                // An owner may have been installed while the consent prompt was open.
-                let stillSafe = candidates.filter(Self.removalCheck(for: candidates))
-                if !stillSafe.isEmpty {
-                    Self.trashViaFinder(stillSafe.map(\.url))
+            let requested = refused.filter(eligible)
+            if !requested.isEmpty && AppleScriptRunner.consentToAutomate(bundleID: "com.apple.finder") {
+                let verified = requested.filter(Self.removalCheck(for: requested))
+                if !verified.isEmpty { Self.trashViaFinder(verified.map(\.url)) }
+                for item in verified where UninstallerSupport.isConfirmedAbsent(at: item.url) {
+                    credit(item)
                 }
-                let removed = stillSafe.filter { UninstallerSupport.isConfirmedAbsent(at: $0.url) }
-                freed += removed.reduce(0) { $0 + $1.size }
-                failed += stubborn.count - removed.count
-            } else {
-                failed += stubborn.count
             }
-
+            let result = Phase.done(freed: bytes, failed: remaining)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.scanToken == token, self.phase == .cleaning else { return }
                 self.items = []
-                self.phase = .done(freed: freed, failed: failed)
+                self.phase = result
             }
         }
     }
@@ -308,42 +310,38 @@ final class JunkCleaner: ObservableObject {
               UninstallerSupport.fileIdentity(at: url) == expectedIdentity,
               !UninstallerSupport.isSymbolicLink(url),
               url.resolvingSymlinksInPath().standardizedFileURL.path == path else { return false }
-        // Xcode may have opened since the scan. A folder offered unchecked
-        // was explicitly selected by the user and stays eligible.
-        if item.category == .developer, item.recommended,
-           path == home + CleanerPolicy.derivedDataPath, isXcodeRunning() { return false }
-        let parent = url.deletingLastPathComponent()
-        let isLeftoverCache = item.category == .leftovers && parent.lastPathComponent == "Caches"
-        if item.category == .caches || isLeftoverCache {
-            guard !CleanerPolicy.isExcludedCacheEntry(url.lastPathComponent,
-                                                      audioPluginIDs: audioPluginIDs) else { return false }
-        }
-        // A plugin alone cannot justify a recommendation that a fresh scan
-        // would now offer as an unchecked leftover.
-        if [.caches, .logs].contains(item.category), item.recommended, !audioPluginIDs.isEmpty,
-           let owner = leftoverOwner(entry: url.lastPathComponent, url: url, usesContainerMetadata: false),
-           !CleanerSupport.isProtectedBundleID(owner),
-           CleanerSupport.isOwned(candidate: owner, byInstalled: audioPluginIDs)
-               || CleanerSupport.sharesVendorNamespace(candidate: owner, withInstalled: audioPluginIDs),
-           !hasLivingOwner(owner, installed: installedApps()) { return false }
-        if item.category == .leftovers {
+        guard url.pathComponents.count >= 4 else { return false }
+        let directory = url.deletingLastPathComponent()
+        let entry = url.lastPathComponent
+        let cache = item.category == .caches || (item.category == .leftovers && directory.lastPathComponent == "Caches")
+        if cache && CleanerPolicy.isExcludedCacheEntry(entry, audioPluginIDs: audioPluginIDs) { return false }
+
+        switch item.category {
+        case .developer:
+            // Manual selection can opt into a folder that was offered unchecked.
+            return !item.recommended || path != home + CleanerPolicy.derivedDataPath || !isXcodeRunning()
+        case .caches, .logs:
+            guard item.recommended, !audioPluginIDs.isEmpty,
+                  let id = leftoverOwner(entry: entry, url: url, usesContainerMetadata: false),
+                  !CleanerSupport.isProtectedBundleID(id) else { return true }
+            let pluginClaim = CleanerSupport.isOwned(candidate: id, byInstalled: audioPluginIDs)
+                || CleanerSupport.sharesVendorNamespace(candidate: id, withInstalled: audioPluginIDs)
+            return !pluginClaim || hasLivingOwner(id, installed: installedApps())
+        case .leftovers:
             let apps = installedApps()
-            let installed = usesAppOwnersForLeftovers(in: parent) ? apps : apps.union(audioPluginIDs)
-            guard isDirectLeftoverRootChild(url),
-                  CleanerSupport.isAttributableBundleID(item.detail),
-                  !CleanerSupport.isProtectedBundleID(item.detail),
-                  !hasLivingLeftoverOwner(item.detail, at: url, installed: installed) else { return false }
+            let owners = usesAppOwnersForLeftovers(in: directory) ? apps : apps.union(audioPluginIDs)
+            return isDirectLeftoverRootChild(url)
+                && CleanerSupport.isAttributableBundleID(item.detail)
+                && !CleanerSupport.isProtectedBundleID(item.detail)
+                && !hasLivingLeftoverOwner(item.detail, at: url, installed: owners)
+        case .loginItems:
+            let owners = installedApps().union(audioPluginIDs)
+            return orphanedLaunchPlistDetail(at: url, installed: owners) == item.detail
+        case .screenshots:
+            return isScreenshotFolderChild(url) && isScreenCapture(url)
+        case .deviceBackups, .trash:
+            return true
         }
-        if item.category == .loginItems {
-            // Only move the selected plist. launchd may have loaded another file with the same label.
-            let installed = installedApps().union(audioPluginIDs)
-            guard orphanedLaunchPlistDetail(at: url, installed: installed) == item.detail else { return false }
-        }
-        if item.category == .screenshots {
-            guard isScreenshotFolderChild(url), isScreenCapture(url) else { return false }
-        }
-        // Depth guard: anything this shallow is a root of some kind, never junk.
-        return url.pathComponents.count >= 4
     }
 
     private static func trashViaFinder(_ urls: [URL]) {
@@ -372,43 +370,33 @@ final class JunkCleaner: ObservableObject {
     /// covering subfolders and suites), everything currently running, and
     /// login item helpers nested inside those apps.
     private static func installedBundleIDs() -> Set<String> {
-        var ids = Set<String>()
-        let fm = FileManager.default
-        let roots = ["/Applications", "/System/Applications",
-                     NSHomeDirectory() + "/Applications"]
-
-        func remember(app url: URL) {
-            if let id = Bundle(url: url)?.bundleIdentifier {
-                ids.insert(id.lowercased())
-            }
+        var identifiers = Set<String>()
+        func record(_ url: URL) {
+            if let id = Bundle(url: url)?.bundleIdentifier { identifiers.insert(id.lowercased()) }
         }
-
-        func collect(at url: URL, depth: Int) {
-            guard depth > 0 else { return }
-            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-            guard let entries = try? fm.contentsOfDirectory(at: url,
-                                                            includingPropertiesForKeys: Array(keys),
-                                                            options: [.skipsHiddenFiles]) else { return }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        let roots = ["/Applications", "/System/Applications", NSHomeDirectory() + "/Applications"]
+        var pending = roots.reversed().map { (URL(fileURLWithPath: $0), 3) }
+        while let (directory, depth) = pending.popLast() {
+            guard let entries = try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+            else { continue }
             for entry in entries {
-                let values = try? entry.resourceValues(forKeys: keys)
-                guard values?.isSymbolicLink != true, values?.isDirectory == true else { continue }
+                guard let attributes = try? entry.resourceValues(forKeys: keys),
+                      attributes.isDirectory == true, attributes.isSymbolicLink != true else { continue }
                 if entry.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
-                    remember(app: entry)
-                    collect(at: entry.appendingPathComponent("Contents/Library/LoginItems"), depth: 1)
-                } else {
-                    collect(at: entry, depth: depth - 1)
+                    record(entry)
+                    pending.append((entry.appendingPathComponent("Contents/Library/LoginItems"), 1))
+                } else if depth > 1 {
+                    pending.append((entry, depth - 1))
                 }
             }
         }
-
-        for root in roots {
-            collect(at: URL(fileURLWithPath: root), depth: 3)
+        for process in NSWorkspace.shared.runningApplications {
+            if let id = process.bundleIdentifier { identifiers.insert(id.lowercased()) }
+            if let bundle = process.bundleURL { record(bundle) }
         }
-        for app in NSWorkspace.shared.runningApplications {
-            if let id = app.bundleIdentifier { ids.insert(id.lowercased()) }
-            if let url = app.bundleURL { remember(app: url) }
-        }
-        return ids
+        return identifiers
     }
 
     /// Audio plugins are not apps, yet they keep preferences, support data
@@ -416,23 +404,20 @@ final class JunkCleaner: ObservableObject {
     /// living owner like an app; without it, a plugin's license reads as the
     /// leftover of an uninstalled app.
     private static func installedAudioPluginBundleIDs() -> Set<String> {
-        let extensions: Set<String> = ["component", "vst", "vst3", "clap", "aaxplugin"]
-        let roots = [NSHomeDirectory() + "/Library", systemLibrary].flatMap {
-            [$0 + "/Audio/Plug-Ins", $0 + "/Application Support/Avid/Audio/Plug-Ins"]
-        }
-        var ids = Set<String>()
-        for root in roots {
-            guard let enumerator = FileManager.default.enumerator(
-                at: URL(fileURLWithPath: root, isDirectory: true),
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
-            for case let url as URL in enumerator {
-                guard extensions.contains(url.pathExtension.lowercased()),
-                      let id = Bundle(url: url)?.bundleIdentifier else { continue }
-                ids.insert(id.lowercased())
+        let formats: Set<String> = ["component", "vst", "vst3", "clap", "aaxplugin"]
+        let locations = ["/Audio/Plug-Ins", "/Application Support/Avid/Audio/Plug-Ins"]
+        var plugins = Set<String>()
+        for library in [NSHomeDirectory() + "/Library", systemLibrary] {
+            for location in locations {
+                let root = URL(fileURLWithPath: library + location, isDirectory: true)
+                guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil,
+                                                                 options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+                for case let file as URL in files where formats.contains(file.pathExtension.lowercased()) {
+                    if let bundle = Bundle(url: file)?.bundleIdentifier { plugins.insert(bundle.lowercased()) }
+                }
             }
         }
-        return ids
+        return plugins
     }
 
     /// The final say on whether a candidate identifier has a living owner:
@@ -447,14 +432,19 @@ final class JunkCleaner: ObservableObject {
 
     private static func hasLivingLeftoverOwner(_ owner: String, at url: URL, installed: Set<String>) -> Bool {
         if hasLivingOwner(owner, installed: installed) { return true }
-        let isSupportEntry = [NSHomeDirectory() + "/Library", systemLibrary].contains { library in
-            let support = URL(fileURLWithPath: library + "/Application Support", isDirectory: true)
-            return CleanerSupport.isDirectChild(url, of: support)
+
+        // Reversed domains are evidence only for top-level support folders.
+        func isSupportChild(in library: String) -> Bool {
+            let root = URL(fileURLWithPath: library + "/Application Support", isDirectory: true)
+            return CleanerSupport.isDirectChild(url, of: root)
         }
-        guard isSupportEntry,
-              CleanerSupport.isOwnedSupportDomain(url.lastPathComponent, byInstalled: installed) else { return false }
-        // A confirmed file remains eligible. Keep the entry if its type cannot be read.
-        return (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != false
+        guard isSupportChild(in: NSHomeDirectory() + "/Library") || isSupportChild(in: systemLibrary),
+              CleanerSupport.isOwnedSupportDomain(url.lastPathComponent, byInstalled: installed) else {
+            return false
+        }
+        // Only a confirmed non-directory can be released for cleanup.
+        let attributes = try? url.resourceValues(forKeys: [.isDirectoryKey])
+        return attributes?.isDirectory ?? true
     }
 
     // MARK: - Category scanners
@@ -544,24 +534,17 @@ final class JunkCleaner: ObservableObject {
         guard let entries = try? fm.contentsOfDirectory(at: root,
                                                         includingPropertiesForKeys: Array(keys),
                                                         options: []) else { return }
-        let isCacheRoot = root.lastPathComponent == "Caches"
+        let cache = root.lastPathComponent == "Caches"
         for url in entries {
-            let entry = url.lastPathComponent
-            guard !entry.hasPrefix(".") else { continue }
-            if isCacheRoot && CleanerPolicy.isExcludedCacheEntry(entry, audioPluginIDs: audioPluginIDs) { continue }
-            let values = try? url.resourceValues(forKeys: keys)
-            guard values?.isSymbolicLink != true else { continue }
-            if let owner = leftoverOwner(entry: entry, url: url,
-                                         usesContainerMetadata: usesContainerMetadata) {
-                if CleanerSupport.isProtectedBundleID(owner)
-                    || hasLivingLeftoverOwner(owner, at: url, installed: installed) {
-                    continue
-                }
-                found.append(Item(url: url, category: .leftovers,
-                                  size: directorySize(of: url, fm: fm),
-                                  detail: owner,
-                                  recommended: CleanerPolicy.precheckLeftovers))
-            }
+            let name = url.lastPathComponent
+            guard !name.hasPrefix("."),
+                  !(cache && CleanerPolicy.isExcludedCacheEntry(name, audioPluginIDs: audioPluginIDs)),
+                  (try? url.resourceValues(forKeys: keys))?.isSymbolicLink != true,
+                  let owner = leftoverOwner(entry: name, url: url, usesContainerMetadata: usesContainerMetadata),
+                  !CleanerSupport.isProtectedBundleID(owner),
+                  !hasLivingLeftoverOwner(owner, at: url, installed: installed) else { continue }
+            found.append(Item(url: url, category: .leftovers, size: directorySize(of: url, fm: fm),
+                              detail: owner, recommended: CleanerPolicy.precheckLeftovers))
         }
     }
 
@@ -592,23 +575,21 @@ final class JunkCleaner: ObservableObject {
     /// deleted app listed under Login Items and Extensions.
     private static func scanOrphanedLaunchPlists(installed: Set<String>) -> [Item] {
         let fm = FileManager.default
-        let roots = [NSHomeDirectory() + "/Library/LaunchAgents",
-                     systemLibrary + "/LaunchAgents",
-                     systemLibrary + "/LaunchDaemons"]
-        var found: [Item] = []
-        for root in roots {
-            guard let entries = try? fm.contentsOfDirectory(atPath: root) else { continue }
-            for entry in entries where entry.hasSuffix(".plist") {
-                let url = URL(fileURLWithPath: root).appendingPathComponent(entry)
-                guard !UninstallerSupport.isSymbolicLink(url),
-                      let detail = orphanedLaunchPlistDetail(at: url, installed: installed) else { continue }
-                found.append(Item(url: url, category: .loginItems,
-                                  size: directorySize(of: url, fm: fm),
-                                  detail: detail,
-                                  recommended: CleanerPolicy.precheckLoginItems))
+        let locations = [NSHomeDirectory() + "/Library/LaunchAgents",
+                         systemLibrary + "/LaunchAgents", systemLibrary + "/LaunchDaemons"]
+        let items = locations.flatMap { directory -> [Item] in
+            guard let files = try? fm.contentsOfDirectory(atPath: directory) else { return [] }
+            let folder = URL(fileURLWithPath: directory)
+            return files.compactMap { name in
+                guard name.hasSuffix(".plist") else { return nil }
+                let file = folder.appendingPathComponent(name)
+                guard !UninstallerSupport.isSymbolicLink(file),
+                      let label = orphanedLaunchPlistDetail(at: file, installed: installed) else { return nil }
+                return Item(url: file, category: .loginItems, size: directorySize(of: file, fm: fm),
+                            detail: label, recommended: CleanerPolicy.precheckLoginItems)
             }
         }
-        return sorted(found)
+        return sorted(items)
     }
 
     /// Reads the current plist so a selected job must still qualify at cleanup.
@@ -629,46 +610,35 @@ final class JunkCleaner: ObservableObject {
 
     private static func scanCaches(excluding claimed: Set<String>, audioPluginIDs: Set<String>) -> [Item] {
         let fm = FileManager.default
-        let dir = NSHomeDirectory() + "/Library/Caches"
-        guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return [] }
-        var found: [Item] = []
-        for entry in entries where !entry.hasPrefix(".") {
-            guard !CleanerPolicy.isExcludedCacheEntry(entry, audioPluginIDs: audioPluginIDs) else { continue }
-            let url = URL(fileURLWithPath: dir).appendingPathComponent(entry)
-            guard !claimed.contains(url.standardizedFileURL.path) else { continue }
-            let size = directorySize(of: url, fm: fm)
-            guard size > 0 else { continue }
-            found.append(Item(url: url, category: .caches, size: size,
-                              detail: entry,
-                              recommended: CleanerPolicy.precheckCacheEntry(entry, audioPluginIDs: audioPluginIDs)))
-        }
-        return sorted(found)
+        let root = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Caches")
+        let names = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
+        return sorted(names.compactMap { name in
+            guard !name.hasPrefix("."), !CleanerPolicy.isExcludedCacheEntry(name, audioPluginIDs: audioPluginIDs)
+            else { return nil }
+            let file = root.appendingPathComponent(name)
+            guard !claimed.contains(file.standardizedFileURL.path) else { return nil }
+            let bytes = directorySize(of: file, fm: fm)
+            guard bytes > 0 else { return nil }
+            return Item(url: file, category: .caches, size: bytes, detail: name,
+                        recommended: CleanerPolicy.precheckCacheEntry(name, audioPluginIDs: audioPluginIDs))
+        })
     }
 
     private static func scanLogs(excluding claimed: Set<String>) -> [Item] {
         let fm = FileManager.default
-        var found: [Item] = []
-        let logsDir = NSHomeDirectory() + "/Library/Logs"
-        if let entries = try? fm.contentsOfDirectory(atPath: logsDir) {
-            for entry in entries where entry != "DiagnosticReports"
-                && !entry.hasPrefix(".")
-                && !CleanerPolicy.isExcludedCacheEntry(entry) {
-                let url = URL(fileURLWithPath: logsDir).appendingPathComponent(entry)
-                guard !claimed.contains(url.standardizedFileURL.path) else { continue }
-                let size = directorySize(of: url, fm: fm)
-                guard size > 0 else { continue }
-                found.append(Item(url: url, category: .logs, size: size,
-                                  detail: entry, recommended: CleanerPolicy.precheckLogs))
-            }
-        }
-        let reports = logsDir + "/DiagnosticReports"
-        let reportsURL = URL(fileURLWithPath: reports)
-        let reportsSize = directorySize(of: reportsURL, fm: fm)
-        if reportsSize > 0 {
-            found.append(Item(url: reportsURL, category: .logs, size: reportsSize,
-                              detail: "DiagnosticReports", recommended: CleanerPolicy.precheckLogs))
-        }
-        return sorted(found)
+        let root = NSHomeDirectory() + "/Library/Logs"
+        let reports = "DiagnosticReports"
+        let entries = (try? fm.contentsOfDirectory(atPath: root)) ?? []
+        // DiagnosticReports is always probed separately, even when listing
+        // the parent directory failed. Keep it last among same-sized rows.
+        let names = entries.filter { $0 != reports && !$0.hasPrefix(".") && !CleanerPolicy.isExcludedCacheEntry($0) }
+        return sorted((names + [reports]).compactMap { name in
+            let file = URL(fileURLWithPath: root + "/" + name)
+            guard name == reports || !claimed.contains(file.standardizedFileURL.path) else { return nil }
+            let bytes = directorySize(of: file, fm: fm)
+            guard bytes > 0 else { return nil }
+            return Item(url: file, category: .logs, size: bytes, detail: name, recommended: CleanerPolicy.precheckLogs)
+        })
     }
 
     private static func isXcodeRunning() -> Bool {
@@ -699,27 +669,29 @@ final class JunkCleaner: ObservableObject {
     /// unreadable and nothing is offered.
     private static func scanDeviceBackups() -> [Item] {
         let fm = FileManager.default
-        let root = NSHomeDirectory() + "/Library/Application Support/MobileSync/Backup"
-        guard let entries = try? fm.contentsOfDirectory(atPath: root) else { return [] }
-        var found: [Item] = []
-        for entry in entries where !entry.hasPrefix(".") {
-            let url = URL(fileURLWithPath: root).appendingPathComponent(entry)
-            var isDirectory: ObjCBool = false
-            guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory),
-                  isDirectory.boolValue else { continue }
-            let size = directorySize(of: url, fm: fm)
-            guard size > 0 else { continue }
-            let info = NSDictionary(contentsOf: url.appendingPathComponent("Info.plist"))
-            let device = info?["Device Name"] as? String
-            let date = (info?["Last Backup Date"] as? Date).map {
-                DateFormatter.localizedString(from: $0, dateStyle: .medium, timeStyle: .none)
+        let directory = NSHomeDirectory() + "/Library/Application Support/MobileSync/Backup"
+        guard let entries = try? fm.contentsOfDirectory(atPath: directory) else { return [] }
+        func description(_ backup: URL, fallback: String) -> String {
+            let info = NSDictionary(contentsOf: backup.appendingPathComponent("Info.plist"))
+            var parts = [String]()
+            if let name = info?["Device Name"] as? String { parts.append(name) }
+            if let date = info?["Last Backup Date"] as? Date {
+                parts.append(DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .none))
             }
-            let detail = [device, date].compactMap { $0 }.joined(separator: ", ")
-            found.append(Item(url: url, category: .deviceBackups, size: size,
-                              detail: detail.isEmpty ? entry : detail,
-                              recommended: CleanerPolicy.precheckDeviceBackups))
+            let label = parts.joined(separator: ", ")
+            return label.isEmpty ? fallback : label
         }
-        return sorted(found)
+        let root = URL(fileURLWithPath: directory)
+        return sorted(entries.compactMap { entry in
+            guard !entry.hasPrefix(".") else { return nil }
+            let backup = root.appendingPathComponent(entry)
+            var folder: ObjCBool = false
+            guard fm.fileExists(atPath: backup.path, isDirectory: &folder), folder.boolValue else { return nil }
+            let bytes = directorySize(of: backup, fm: fm)
+            guard bytes > 0 else { return nil }
+            return Item(url: backup, category: .deviceBackups, size: bytes,
+                        detail: description(backup, fallback: entry), recommended: CleanerPolicy.precheckDeviceBackups)
+        })
     }
 
     /// The folders and age of the forgotten screenshot search, or nil when
@@ -760,38 +732,34 @@ final class JunkCleaner: ObservableObject {
     /// one is a decision about it, so it never shows up again. Without
     /// access to a folder nothing from it is offered.
     private static func scanScreenshots(in folders: [URL], days: Int) -> [Item] {
-        let fm = FileManager.default
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey,
-                                         .creationDateKey, .contentModificationDateKey]
+        let keys: Set<URLResourceKey> = [.creationDateKey, .contentModificationDateKey,
+                                         .isSymbolicLinkKey, .isRegularFileKey]
         let now = Date()
-        var found: [Item] = []
-        for folder in folders {
-            guard let entries = try? fm.contentsOfDirectory(at: folder,
-                                                            includingPropertiesForKeys: Array(keys),
-                                                            options: [.skipsHiddenFiles]) else { continue }
-            for url in entries {
-                guard let values = try? url.resourceValues(forKeys: keys),
-                      values.isRegularFile == true, values.isSymbolicLink != true,
-                      let created = values.creationDate,
-                      isScreenCapture(url),
-                      CleanerSupport.screenshotKeepsDefaultName(url.lastPathComponent,
-                                                                created: created) else { continue }
-                let lastUsed = extendedAttribute(CleanerSupport.lastUsedDateAttribute, of: url)
-                    .flatMap(CleanerSupport.lastUsedDate(fromAttribute:))
-                guard CleanerSupport.isForgottenScreenshot(created: created,
-                                                           modified: values.contentModificationDate,
-                                                           lastUsed: lastUsed,
-                                                           now: now, days: days) else { continue }
-                let size = fileSize(url)
-                guard size > 0 else { continue }
-                found.append(Item(url: url, category: .screenshots, size: size,
-                                  detail: DateFormatter.localizedString(from: created,
-                                                                        dateStyle: .medium,
-                                                                        timeStyle: .none),
-                                  recommended: CleanerPolicy.precheckScreenshots))
-            }
+        func inspect(_ file: URL) -> Item? {
+            guard let attributes = try? file.resourceValues(forKeys: keys),
+                  attributes.isRegularFile == true, attributes.isSymbolicLink != true,
+                  let date = attributes.creationDate, isScreenCapture(file),
+                  CleanerSupport.screenshotKeepsDefaultName(file.lastPathComponent, created: date) else { return nil }
+
+            let opened = extendedAttribute(CleanerSupport.lastUsedDateAttribute, of: file)
+                .flatMap(CleanerSupport.lastUsedDate(fromAttribute:))
+            guard CleanerSupport.isForgottenScreenshot(created: date, modified: attributes.contentModificationDate,
+                                                       lastUsed: opened, now: now, days: days) else { return nil }
+            let size = fileSize(file)
+            guard size > 0 else { return nil }
+            return Item(url: file, category: .screenshots, size: size,
+                        detail: DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .none),
+                        recommended: CleanerPolicy.precheckScreenshots)
         }
-        return sorted(found)
+
+        let fields = Array(keys)
+        var captures: [Item] = []
+        for directory in folders {
+            let children = try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: fields, options: [.skipsHiddenFiles])
+            if let children { captures.append(contentsOf: children.compactMap(inspect)) }
+        }
+        return sorted(captures)
     }
 
     private static func isScreenCapture(_ url: URL) -> Bool {
@@ -814,20 +782,14 @@ final class JunkCleaner: ObservableObject {
 
     private static func scanTrash() -> [Item] {
         let fm = FileManager.default
-        let trash = NSHomeDirectory() + "/.Trash"
-        // Only what the user can see in the Trash counts: an "empty" Trash
-        // still carries hidden bookkeeping files (.DS_Store), and offering
-        // to empty those reads as a lie.
-        guard let entries = try? fm.contentsOfDirectory(atPath: trash) else { return [] }
-        let visible = entries.filter { !$0.hasPrefix(".") }
-        guard !visible.isEmpty else { return [] }
-        let url = URL(fileURLWithPath: trash)
-        let size = visible.reduce(Int64(0)) {
-            $0 + directorySize(of: url.appendingPathComponent($1), fm: fm)
+        let directory = URL(fileURLWithPath: NSHomeDirectory() + "/.Trash")
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return [] }
+        var bytes: Int64 = 0
+        for name in names where !name.hasPrefix(".") {
+            bytes += directorySize(of: directory.appendingPathComponent(name), fm: fm)
         }
-        guard size > 0 else { return [] }
-        return [Item(url: url, category: .trash, size: size,
-                     detail: "", recommended: false)]
+        if bytes <= 0 { return [] }
+        return [Item(url: directory, category: .trash, size: bytes, detail: "", recommended: false)]
     }
 
     // MARK: - Helpers
@@ -838,21 +800,17 @@ final class JunkCleaner: ObservableObject {
 
     private static func directorySize(of url: URL, fm: FileManager) -> Int64 {
         if UninstallerSupport.isSymbolicLink(url) { return 0 }
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
-        if !isDir.boolValue { return fileSize(url) }
-        var total: Int64 = 0
-        if let enumerator = fm.enumerator(at: url,
-                                          includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey],
-                                          options: [], errorHandler: nil) {
-            for case let item as URL in enumerator {
-                if UninstallerSupport.isSymbolicLink(item) {
-                    continue
-                }
-                total += fileSize(item)
-            }
+        var directory: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &directory) else { return 0 }
+        guard directory.boolValue else { return fileSize(url) }
+        let fields: [URLResourceKey] = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
+        guard let files = fm.enumerator(at: url, includingPropertiesForKeys: fields, options: [], errorHandler: nil) else {
+            return 0
         }
-        return total
+        return files.reduce(Int64.zero) { size, child in
+            guard let file = child as? URL, !UninstallerSupport.isSymbolicLink(file) else { return size }
+            return size + fileSize(file)
+        }
     }
 
     private static func fileSize(_ url: URL) -> Int64 {

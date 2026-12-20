@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: retain a single scrub target and separate toggle dispatch from presentation.
 
 import SwiftUI
 
@@ -318,17 +319,22 @@ struct NotchMusicView: View {
     /// The player the buttons drive, as its icon, opening the same choice.
     private func sourceMenu(_ playback: NotchPlayback) -> some View {
         let extras = FeatureStrings.notchMusicExtras(l10n.language)
-        let current = service.sources.first { $0.pid == playback.track.appPID }
+        let sources = service.sources
+        let current = sources.first { $0.pid == playback.track.appPID }
         let app = playback.track.appPID.map { NotchPlayerApps.app(pid: $0, bundle: playback.track.appBundleIdentifier) }
         let name = current?.displayName ?? app?.name ?? playback.track.appBundleIdentifier ?? extras.playbackSource
         let icon = app?.icon
-        var items = [NotchMenuItem(title: extras.automaticSource, checked: service.sourceIsAutomatic) { service.selectSource(nil) },
-                     .separator]
-        items += service.sources.map { source in
-            let title = source.displayName ?? NotchPlayerApps.app(pid: source.pid, bundle: source.bundleIdentifier).name
-                ?? source.bundleIdentifier
-            // The chosen row, even while the automatic player fills its gap.
-            return NotchMenuItem(title: title, checked: source.pid == service.selectedSourcePID) { service.selectSource(source.selection) }
+        let automatic = NotchMenuItem(title: extras.automaticSource, checked: service.sourceIsAutomatic) {
+            service.selectSource(nil)
+        }
+        var items: [NotchMenuItem] = [automatic, .separator]
+        let chosen = service.selectedSourcePID
+        for player in sources {
+            let bundle = player.bundleIdentifier
+            let label = player.displayName ?? NotchPlayerApps.app(pid: player.pid, bundle: bundle).name ?? bundle
+            items.append(NotchMenuItem(title: label, checked: player.pid == chosen) {
+                service.selectSource(player.selection)
+            })
         }
         return NotchMenuButton(title: extras.playbackSource, items: items, cornerRadius: 6) {
             Group {
@@ -570,15 +576,18 @@ private struct NotchMusicTransport: View {
         .frame(height: height)
     }
 
+    private func togglePlayback() {
+        guard service.canPerform(.toggle) else {
+            service.requestAutomationAccess()
+            return
+        }
+        let direct = playback.canSendCommandsDirectly
+        guard service.send(.toggle, context: playback.commandContext), direct else { return }
+        requestedPlaying = !showsPlaying
+    }
+
     private var toggleButton: some View {
-        Button {
-            if service.canPerform(.toggle) {
-                // Only a player the island writes to directly answers fast enough
-                // to show its word early; a slower path waits for the player.
-                let direct = playback.canSendCommandsDirectly
-                if service.send(.toggle, context: playback.commandContext), direct { requestedPlaying = !showsPlaying }
-            } else { service.requestAutomationAccess() }
-        } label: {
+        Button(action: togglePlayback) {
             Image(systemName: showsPlaying ? "pause.fill" : "play.fill")
                 .font(.system(size: compact ? 22 : slot == nil ? 26 : 28, weight: .semibold))
                 .foregroundStyle(.white)
@@ -630,15 +639,18 @@ struct NotchMusicTimeline: View {
     /// island does, which leaves its short row room for the artist.
     var timesBeside = false
     @ObservedObject private var l10n = L10n.shared
-    @State private var scrubPosition: Double?
-    @State private var scrubTrack: RadialNowPlayingSnapshot?
-    @State private var scrubContext: NotchPlaybackContext?
+    private struct Scrub {
+        let track: RadialNowPlayingSnapshot
+        let context: NotchPlaybackContext?
+        var position: Double
+    }
+    @State private var scrub: Scrub?
     @State private var pendingSeek: UUID?
 
     var body: some View {
         if playback.duration > 0 {
             TimelineView(.animation(minimumInterval: 1, paused: !playback.isPlaying)) { context in
-                let position = scrubPosition ?? playback.position(at: context.date)
+                let position = scrub?.position ?? playback.position(at: context.date)
                 Group {
                     if timesBeside {
                         HStack(spacing: 8) {
@@ -673,8 +685,8 @@ struct NotchMusicTimeline: View {
             .onChange(of: playback.track) { clearScrub() }
             .onChange(of: playback.commandContext) { clearScrub() }
             .onChange(of: playback.sampledAt) {
-                if pendingSeek != nil, let scrubPosition,
-                   abs(playback.position(at: Date()) - scrubPosition) <= 2 { clearScrub() }
+                if pendingSeek != nil, let scrub,
+                   abs(playback.position(at: Date()) - scrub.position) <= 2 { clearScrub() }
             }
             .task(id: pendingSeek) {
                 guard pendingSeek != nil else { return }
@@ -690,26 +702,13 @@ struct NotchMusicTimeline: View {
     @ViewBuilder private func bar(_ position: TimeInterval) -> some View {
         if service.canSeek {
             NotchLevelSlider(
-                value: Binding(get: { position }, set: {
-                    if scrubTrack == nil {
-                        scrubTrack = playback.track
-                        scrubContext = playback.commandContext
-                    }
-                    scrubPosition = $0
-                }),
+                value: Binding(get: { position }, set: updateScrub),
                 label: FeatureStrings.notch(l10n.language).playbackPosition,
                 range: 0...playback.duration,
                 tint: tint,
                 valueLabel: timestamp(position),
                 scrollable: false,
-                onEditingChanged: { editing in
-                    if editing {
-                        pendingSeek = nil
-                    } else if let scrubPosition, let scrubTrack {
-                        service.seek(to: scrubPosition, in: scrubTrack, context: scrubContext)
-                        pendingSeek = UUID()
-                    }
-                })
+                onEditingChanged: scrubEditingChanged)
                 .frame(height: 10)
                 .disabled(service.commandPending)
         } else {
@@ -717,11 +716,26 @@ struct NotchMusicTimeline: View {
         }
     }
 
+    private func updateScrub(_ position: Double) {
+        if scrub == nil {
+            scrub = Scrub(track: playback.track, context: playback.commandContext, position: position)
+        } else {
+            scrub?.position = position
+        }
+    }
+
+    private func scrubEditingChanged(_ editing: Bool) {
+        if editing {
+            pendingSeek = nil
+        } else if let scrub {
+            service.seek(to: scrub.position, in: scrub.track, context: scrub.context)
+            pendingSeek = UUID()
+        }
+    }
+
     private func clearScrub() {
         pendingSeek = nil
-        scrubPosition = nil
-        scrubTrack = nil
-        scrubContext = nil
+        scrub = nil
     }
 
     private func timestamp(_ interval: TimeInterval) -> String {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: resolve enumerated and named sensor descriptors through one lookup.
 
 import Foundation
 import IOKit
@@ -46,27 +47,16 @@ final class SMCClient {
     /// Enumerates every SMC key whose name passes `filter`. Done once at startup;
     /// the resulting keys are then read directly on each refresh.
     func keys(where filter: (String) -> Bool) -> [Key] {
-        var result: [Key] = []
-        for index in 0..<keyCount() {
-            var probe = SMCParamStruct()
-            probe.data8 = Self.cmdKeyFromIndex
-            probe.data32 = UInt32(index)
-            guard let out = call(&probe), out.result == 0 else { continue }
-
-            let name = Self.fourCCString(out.key)
-            guard filter(name) else { continue }
-
-            var infoIn = SMCParamStruct()
-            infoIn.key = out.key
-            infoIn.data8 = Self.cmdKeyInfo
-            guard let info = call(&infoIn), info.result == 0 else { continue }
-
-            result.append(Key(code: out.key,
-                              name: name,
-                              dataSize: info.keyInfo.dataSize,
-                              dataType: Self.fourCCString(info.keyInfo.dataType)))
+        (0..<keyCount()).compactMap { index in
+            var request = SMCParamStruct()
+            request.data8 = Self.cmdKeyFromIndex
+            request.data32 = UInt32(index)
+            guard let reply = call(&request), reply.result == 0 else { return nil }
+            let name = Self.fourCCString(reply.key)
+            // A failed ASCII conversion must never change the code we query.
+            guard filter(name) else { return nil }
+            return descriptor(code: reply.key, name: name)
         }
-        return result
     }
 
     /// Reads a temperature-style value in the key's native encoding.
@@ -96,34 +86,38 @@ final class SMCClient {
     }
 
     func writeBytes(_ bytes: [UInt8], to key: Key) throws {
-        guard key.dataSize > 0, key.dataSize <= 32,
-              bytes.count == Int(key.dataSize) else {
-            throw WriteError.invalidPayload
+        var request = SMCParamStruct()
+        try withUnsafeMutableBytes(of: &request.bytes) { payload in
+            guard !bytes.isEmpty, bytes.count == Int(key.dataSize), bytes.count <= payload.count else {
+                throw WriteError.invalidPayload
+            }
+            payload.copyBytes(from: bytes)
         }
-        var input = SMCParamStruct()
-        input.key = key.code
-        input.keyInfo.dataSize = key.dataSize
-        input.data8 = Self.cmdWriteKey
-        withUnsafeMutableBytes(of: &input.bytes) { destination in
-            destination.copyBytes(from: bytes)
-        }
-        let (result, output) = invoke(&input)
-        guard result == kIOReturnSuccess else { throw WriteError.transport(result) }
-        guard output.result == 0 else { throw WriteError.controller(output.result) }
+        request.data8 = Self.cmdWriteKey
+        request.key = key.code
+        request.keyInfo.dataSize = key.dataSize
+
+        let (transport, reply) = invoke(&request)
+        // A failed transport leaves the controller result undefined.
+        guard transport == kIOReturnSuccess else { throw WriteError.transport(transport) }
+        if reply.result != 0 { throw WriteError.controller(reply.result) }
     }
 
     /// Looks up a single key by its 4-character code, returning its size and type
     /// so `readValue` can decode it. Cheaper than enumerating every key — used to
     /// resolve the power sensors directly.
     func key(named name: String) -> Key? {
-        var probe = SMCParamStruct()
-        probe.key = Self.fourCC(name)
-        probe.data8 = Self.cmdKeyInfo
-        guard let out = call(&probe), out.result == 0 else { return nil }
-        return Key(code: probe.key,
-                   name: name,
-                   dataSize: out.keyInfo.dataSize,
-                   dataType: Self.fourCCString(out.keyInfo.dataType))
+        descriptor(code: Self.fourCC(name), name: name)
+    }
+
+    private func descriptor(code: UInt32, name: String) -> Key? {
+        var request = SMCParamStruct()
+        request.key = code
+        request.data8 = Self.cmdKeyInfo
+        guard let response = call(&request), response.result == 0 else { return nil }
+        let metadata = response.keyInfo
+        return Key(code: code, name: name, dataSize: metadata.dataSize,
+                   dataType: Self.fourCCString(metadata.dataType))
     }
 
     // MARK: - Plumbing
@@ -134,8 +128,9 @@ final class SMCClient {
         input.keyInfo.dataSize = 4
         input.data8 = Self.cmdReadKey
         guard let out = call(&input), out.result == 0 else { return 0 }
-        let b = withUnsafeBytes(of: out.bytes) { Array($0.prefix(4)) }
-        return Int(UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3]))
+        return withUnsafeBytes(of: out.bytes) { bytes in
+            bytes.prefix(4).reduce(0) { ($0 << 8) + Int($1) }
+        }
     }
 
     private func call(_ input: inout SMCParamStruct) -> SMCParamStruct? {

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Rework version ordering, package ownership and store and catalog matching.
+// Modified by YQ Software Solutions on 2026-12-20: Index package owners and consolidate store and catalog lookups.
 
 import Foundation
 
@@ -111,14 +113,16 @@ enum AppUpdatesSupport {
     static func decodedRules(_ raw: String?) -> [UpdateRule] {
         guard let data = raw?.data(using: .utf8),
               let rules = try? JSONDecoder().decode([UpdateRule].self, from: data) else { return [] }
-        var seen = Set<String>()
-        return rules.filter { rule in
-            !rule.bundleID.isEmpty && !rule.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && rule.bundleID.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
-                && !rule.bundleID.contains("/")
-                && (rule.version.map { !isUncomparable($0) } ?? true)
-                && seen.insert(rule.bundleID).inserted
+        var accepted = Set<String>()
+        var result = [UpdateRule]()
+        for rule in rules {
+            let id = rule.bundleID
+            guard !id.isEmpty, !id.contains("/"), id.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+                  !rule.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            if let pinned = rule.version, isUncomparable(pinned) { continue }
+            if accepted.insert(id).inserted { result.append(rule) }
         }
+        return result
     }
 
     static func encodedRules(_ rules: [UpdateRule]) -> String? {
@@ -156,7 +160,12 @@ enum AppUpdatesSupport {
     }
 
     static func visibleItems(_ items: [Item], rules: [UpdateRule]) -> [Item] {
-        items.filter { item in !rules.contains { $0.hides(item) } }
+        guard !rules.isEmpty else { return items }
+        let byBundle = Dictionary(grouping: rules, by: \.bundleID)
+        return items.filter { item in
+            guard let id = item.bundleID, let choices = byBundle[id] else { return true }
+            return !choices.contains { $0.hides(item) }
+        }
     }
 
     // MARK: - Version comparison
@@ -187,15 +196,14 @@ enum AppUpdatesSupport {
     /// do not lie. A shorter version only loses when the extra parts are not
     /// all zero, so "1.2" and "1.2.0" are the same release.
     static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        let left = parts(of: lhs)
-        let right = parts(of: rhs)
-        for index in 0..<max(left.count, right.count) {
-            let a = index < left.count ? left[index] : ""
-            let b = index < right.count ? right[index] : ""
-            let result = comparePart(a, b)
-            if result != .orderedSame { return result }
+        var left = parts(of: lhs).makeIterator()
+        var right = parts(of: rhs).makeIterator()
+        while true {
+            let a = left.next(), b = right.next()
+            if a == nil && b == nil { return .orderedSame }
+            let order = comparePart(a ?? "", b ?? "")
+            if order != .orderedSame { return order }
         }
-        return .orderedSame
     }
 
     static func isNewer(_ candidate: String, than installed: String) -> Bool {
@@ -209,66 +217,44 @@ enum AppUpdatesSupport {
     }
 
     private static func comparePart(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        let leftDigits = lhs.allSatisfy(\.isNumber) && !lhs.isEmpty
-        let rightDigits = rhs.allSatisfy(\.isNumber) && !rhs.isEmpty
-        if leftDigits && rightDigits {
-            return compareDigits(lhs, rhs)
-        }
-        // A missing part counts as zero, so "1.2" equals "1.2.0" but loses
-        // to "1.2.1"; a missing part against a word loses (1.2 < 1.2beta is
-        // never claimed, the word side simply wins the tie-break).
-        if lhs.isEmpty { return rightDigits && stripLeadingZeros(rhs).isEmpty ? .orderedSame : .orderedAscending }
-        if rhs.isEmpty { return leftDigits && stripLeadingZeros(lhs).isEmpty ? .orderedSame : .orderedDescending }
         if lhs == rhs { return .orderedSame }
-        // "9a" against "10" must never fall to plain text, where "9…" would
-        // outrank "10": the number in front decides first. With the numbers
-        // tied, the bare part is the release and the suffixed one is what
-        // came before it, so "5" beats "5beta".
-        let leftNumber = String(lhs.prefix(while: \.isNumber))
-        let rightNumber = String(rhs.prefix(while: \.isNumber))
-        if leftNumber.isEmpty != rightNumber.isEmpty {
-            return leftNumber.isEmpty ? .orderedAscending : .orderedDescending
+        if lhs.isEmpty || rhs.isEmpty {
+            let extra = lhs.isEmpty ? rhs : lhs
+            if extra.allSatisfy({ $0 == "0" }) { return .orderedSame }
+            return lhs.isEmpty ? .orderedAscending : .orderedDescending
         }
-        if !leftNumber.isEmpty {
-            let numbers = compareDigits(leftNumber, rightNumber)
-            if numbers != .orderedSame { return numbers }
-            let leftBare = leftNumber.count == lhs.count
-            let rightBare = rightNumber.count == rhs.count
-            if leftBare != rightBare {
-                return leftBare ? .orderedDescending : .orderedAscending
-            }
-        }
-        // The text tie-break folds case, so two spellings of one release are
-        // equal here. Returning descending for both directions made the
-        // result antisymmetric and left isNewer true against itself.
-        let left = lhs.lowercased(), right = rhs.lowercased()
-        if left == right { return .orderedSame }
-        // A number after the letters is still a number: as text, "beta10"
-        // sorts before "beta9" and the tenth beta is never offered.
-        let leftRuns = runs(of: left), rightRuns = runs(of: right)
-        for (a, b) in zip(leftRuns, rightRuns) where a != b {
-            if a.allSatisfy(\.isNumber) && b.allSatisfy(\.isNumber) {
-                let numbers = compareDigits(a, b)
-                if numbers != .orderedSame { return numbers }
-            } else {
-                return a < b ? .orderedAscending : .orderedDescending
-            }
-        }
-        if leftRuns.count == rightRuns.count { return .orderedSame }
-        return leftRuns.count < rightRuns.count ? .orderedAscending : .orderedDescending
-    }
 
-    /// "beta10" as ["beta", "10"]: stretches of digits and of everything else.
-    private static func runs(of part: String) -> [String] {
-        var runs: [String] = []
-        for character in part {
-            if let last = runs.last?.last, last.isNumber == character.isNumber {
-                runs[runs.count - 1].append(character)
-            } else {
-                runs.append(String(character))
-            }
+        let a = lhs.prefix(while: \.isNumber)
+        let b = rhs.prefix(while: \.isNumber)
+        if a.isEmpty != b.isEmpty { return a.isEmpty ? .orderedAscending : .orderedDescending }
+        if !a.isEmpty {
+            let numeric = compareDigits(String(a), String(b))
+            if numeric != .orderedSame { return numeric }
+            // A bare release outranks its own suffixed previews.
+            let bareLeft = a.endIndex == lhs.endIndex
+            let bareRight = b.endIndex == rhs.endIndex
+            if bareLeft && bareRight { return .orderedSame }
+            if bareLeft != bareRight { return bareLeft ? .orderedDescending : .orderedAscending }
         }
-        return runs
+
+        // Consume adjacent letters and digits separately. Stop at the first
+        // difference, without constructing arrays of all runs on either side.
+        var left = lhs[a.endIndex...].lowercased()[...]
+        var right = rhs[b.endIndex...].lowercased()[...]
+        while let lc = left.first, let rc = right.first {
+            let l = left.prefix { $0.isNumber == lc.isNumber }
+            let r = right.prefix { $0.isNumber == rc.isNumber }
+            if lc.isNumber && rc.isNumber {
+                let order = compareDigits(String(l), String(r))
+                if order != .orderedSame { return order }
+            } else if l != r {
+                return l < r ? .orderedAscending : .orderedDescending
+            }
+            left = left[l.endIndex...]
+            right = right[r.endIndex...]
+        }
+        if left.isEmpty == right.isEmpty { return .orderedSame }
+        return left.isEmpty ? .orderedAscending : .orderedDescending
     }
 
     /// Compared as text after dropping leading zeros, so versions with more
@@ -326,63 +312,54 @@ enum AppUpdatesSupport {
                                apps: [InstalledApp])
         -> [Item] {
         guard !outdated.isEmpty else { return [] }
-        let recordsByToken = Dictionary(grouping: installed, by: \.token)
-        let claims = PackageClaims(installed)
-        return outdated.compactMap { update -> Item? in
-            guard update.kind == .cask, !update.isPinned else { return nil }
-            guard !ignoredTokens.contains(update.name) else { return nil }
-            guard !isUncomparable(update.currentVersion) else { return nil }
-            guard let records = recordsByToken[update.name], records.count == 1, let record = records.first,
-                  let bundle = packageBundle(for: record, apps: apps),
-                  !bundle.isFromAppStore, bundle.isUpdateCandidate,
-                  claims.uniqueOwner(of: bundle) == record.token else {
-                return nil
+        let ownership = PackageClaims(installed)
+        let byToken = Dictionary(grouping: installed, by: \.token)
+        var owners = [String: InstalledApp]()
+        var resolved = Set<String>()
+        var updates = [Item]()
+        for offer in outdated where offer.kind == .cask && !offer.isPinned {
+            let token = offer.name
+            guard !ignoredTokens.contains(token), !isUncomparable(offer.currentVersion) else { continue }
+            if resolved.insert(token).inserted,
+               let records = byToken[token], records.count == 1,
+               let app = packageBundle(for: records[0], apps: apps),
+               !app.isFromAppStore, app.isUpdateCandidate, ownership.uniqueOwner(of: app) == token {
+                owners[token] = app
             }
-            let installedVersion = bundle.version
-            guard isNewer(update.currentVersion, than: installedVersion) else { return nil }
-            return Item(id: "\(Source.packageManager.rawValue):\(update.name)",
-                        source: .packageManager,
-                        name: bundle.name,
-                        installedVersion: installedVersion,
-                        latestVersion: versionCore(update.currentVersion),
-                        token: update.name,
-                        bundlePath: bundle.path,
-                        storePage: nil,
-                        bundleID: bundle.bundleID)
+            guard let app = owners[token], isNewer(offer.currentVersion, than: app.version) else { continue }
+            updates.append(Item(id: "\(Source.packageManager.rawValue):\(token)", source: .packageManager,
+                                name: app.name, installedVersion: app.version, latestVersion: versionCore(offer.currentVersion),
+                                token: token, bundlePath: app.path, storePage: nil, bundleID: app.bundleID))
         }
+        return updates
     }
 
     static func packageBundle(for record: HomebrewCaskRecord,
                               apps: [InstalledApp],
                               homeDirectory: String = NSHomeDirectory()) -> InstalledApp? {
-        if !record.appPaths.isEmpty {
-            let managedPaths = Set(record.appPaths.map {
-                URL(fileURLWithPath: $0).standardizedFileURL.path
-            })
-            let exact = apps.filter {
-                managedPaths.contains(URL(fileURLWithPath: $0.path).standardizedFileURL.path)
-            }
-            return exact.count == 1 ? exact[0] : nil
-        }
+        let paths = Set(record.appPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
         let names = candidateBundleNames(for: record)
-        let standardDirectories = Set([
-            URL(fileURLWithPath: "/Applications", isDirectory: true).standardizedFileURL.path,
-            URL(fileURLWithPath: homeDirectory, isDirectory: true)
-                .appendingPathComponent("Applications", isDirectory: true)
-                .standardizedFileURL.path,
-        ])
-        let candidates = apps.filter {
-            let url = URL(fileURLWithPath: $0.path).standardizedFileURL
-            return names.contains(url.lastPathComponent)
-                && standardDirectories.contains(url.deletingLastPathComponent().path)
+        let userApps = URL(fileURLWithPath: homeDirectory, isDirectory: true)
+            .appendingPathComponent("Applications", isDirectory: true).standardizedFileURL.path
+        var match: InstalledApp?
+        for app in apps {
+            let location = URL(fileURLWithPath: app.path).standardizedFileURL
+            if paths.isEmpty {
+                let folder = location.deletingLastPathComponent().path
+                guard folder == "/Applications" || folder == userApps,
+                      names.contains(location.lastPathComponent) else { continue }
+            } else if !paths.contains(location.path) {
+                continue
+            }
+            // Check identity only after eliminating ambiguous copies.
+            if match != nil { return nil }
+            match = app
         }
-        guard candidates.count == 1, let candidate = candidates.first else { return nil }
-        if isKarabinerInstaller(record) {
-            guard !candidate.isFromAppStore, candidate.bundleID == "org.pqrs.Karabiner-Elements.Settings",
-                  URL(fileURLWithPath: candidate.path).standardizedFileURL.deletingLastPathComponent().path
-                    == "/Applications" else { return nil }
-        }
-        return candidate
+        guard isKarabinerInstaller(record) else { return match }
+        guard let match, match.bundleID == "org.pqrs.Karabiner-Elements.Settings", !match.isFromAppStore,
+              URL(fileURLWithPath: match.path).standardizedFileURL.deletingLastPathComponent().path == "/Applications"
+        else { return nil }
+        return match
     }
 
     // The Karabiner package installs the Settings bundle in /Applications.
@@ -403,36 +380,33 @@ enum AppUpdatesSupport {
     // Index every receipt, including current casks. An exact path takes precedence
     // over a declared filename, which in turn beats a display-name guess.
     private struct PackageClaims {
-        private var paths: [String: Set<String>] = [:]
-        private var names: [String: Set<String>] = [:]
-        private var fallbackNames: [String: Set<String>] = [:]
+        private enum Evidence: Hashable {
+            case path(String), filename(String), inferred(String)
+        }
+        private var owners: [Evidence: Set<String>] = [:]
 
         init(_ installed: [HomebrewCaskRecord]) {
             for record in installed {
-                if record.appPaths.isEmpty && record.appFileNames.isEmpty {
+                let paths = record.appPaths.map { URL(fileURLWithPath: $0).standardizedFileURL }
+                let unmatched = Set(record.appFileNames).subtracting(paths.map(\.lastPathComponent))
+                for path in paths { owners[.path(path.path), default: []].insert(record.token) }
+                for name in unmatched { owners[.filename(name), default: []].insert(record.token) }
+                if paths.isEmpty && record.appFileNames.isEmpty {
                     for name in candidateBundleNames(for: record) {
-                        fallbackNames[name, default: []].insert(record.token)
+                        owners[.inferred(name), default: []].insert(record.token)
                     }
-                    continue
-                }
-                // A path for one artifact does not resolve a different name-only artifact.
-                var unresolved = Set(record.appFileNames)
-                for path in record.appPaths {
-                    let url = URL(fileURLWithPath: path).standardizedFileURL
-                    paths[url.path, default: []].insert(record.token)
-                    unresolved.remove(url.lastPathComponent)
-                }
-                for name in unresolved {
-                    names[name, default: []].insert(record.token)
                 }
             }
         }
 
         func uniqueOwner(of bundle: InstalledApp) -> String? {
-            let target = URL(fileURLWithPath: bundle.path).standardizedFileURL
-            let name = target.lastPathComponent
-            let owners = paths[target.path] ?? names[name] ?? fallbackNames[name]
-            return owners?.count == 1 ? owners?.first : nil
+            let url = URL(fileURLWithPath: bundle.path).standardizedFileURL
+            let file = url.lastPathComponent
+            let priority: [Evidence] = [.path(url.path), .filename(file), .inferred(file)]
+            for key in priority {
+                if let claims = owners[key] { return claims.count == 1 ? claims.first : nil }
+            }
+            return nil
         }
     }
 
@@ -458,27 +432,26 @@ enum AppUpdatesSupport {
 
     static func storeLookupURL(bundleIDs: [String], country: String?) -> URL? {
         guard !bundleIDs.isEmpty else { return nil }
-        var components = URLComponents(string: "https://itunes.apple.com/lookup")
-        var query = [URLQueryItem(name: "bundleId", value: bundleIDs.joined(separator: ",")),
-                     URLQueryItem(name: "entity", value: "macSoftware")]
-        if let country, !country.isEmpty {
-            query.append(URLQueryItem(name: "country", value: country))
-        }
-        components?.queryItems = query
-        return components?.url
+        return lookup("https://itunes.apple.com/lookup",
+                      [("bundleId", bundleIDs.joined(separator: ",")), ("entity", "macSoftware")],
+                      country: country, key: "country")
     }
 
     static func storeIDLookupURL(ids: [String], country: String?) -> URL? {
-        guard !ids.isEmpty, ids.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { return nil }
-        var components = URLComponents(string: "https://uclient-api.itunes.apple.com/WebObjects/MZStorePlatform.woa/wa/lookup")
-        var query = [URLQueryItem(name: "id", value: ids.joined(separator: ",")),
-                     URLQueryItem(name: "version", value: "2"),
-                     URLQueryItem(name: "p", value: "mdm-lockup"),
-                     URLQueryItem(name: "caller", value: "MDM"),
-                     URLQueryItem(name: "platform", value: "macappstore")]
-        if let country, !country.isEmpty { query.append(URLQueryItem(name: "cc", value: country)) }
-        components?.queryItems = query
-        return components?.url
+        guard !ids.isEmpty, ids.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } })
+        else { return nil }
+        return lookup("https://uclient-api.itunes.apple.com/WebObjects/MZStorePlatform.woa/wa/lookup",
+                      [("id", ids.joined(separator: ",")), ("version", "2"), ("p", "mdm-lockup"),
+                       ("caller", "MDM"), ("platform", "macappstore")], country: country, key: "cc")
+    }
+
+    private static func lookup(_ endpoint: String, _ fields: [(String, String)],
+                               country: String?, key: String) -> URL? {
+        var url = URLComponents(string: endpoint)
+        var items = fields.map { URLQueryItem(name: $0.0, value: $0.1) }
+        if let country, !country.isEmpty { items.append(URLQueryItem(name: key, value: country)) }
+        url?.queryItems = items
+        return url?.url
     }
 
     /// The platform-specific lookup supplies the Mac build and Mac minimum
@@ -487,44 +460,41 @@ enum AppUpdatesSupport {
         guard let data, let statusCode, (200..<300).contains(statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = root["results"] as? [String: [String: Any]] else { return [:] }
-        var entries: [String: StoreEntry] = [:]
-        for result in results.values {
-            guard let families = result["deviceFamilies"] as? [String], families.contains("mac"),
-                  let bundleID = result["bundleId"] as? String, !bundleID.isEmpty,
-                  let minimum = result["minimumOSVersion"] as? String, !minimum.isEmpty,
-                  let offers = result["offers"] as? [[String: Any]] else { continue }
-            let versions = offers.compactMap { offer -> String? in
-                guard let assets = offer["assets"] as? [[String: Any]],
-                      assets.contains(where: { $0["flavor"] as? String == "macSoftware" }),
-                      let version = offer["version"] as? [String: Any],
-                      let display = version["display"] as? String, !display.isEmpty else { return nil }
-                return display
-            }
-            guard let version = versions.max(by: { compare($0, $1) == .orderedAscending }) else { continue }
-            entries[bundleID] = StoreEntry(bundleID: bundleID, version: version,
-                                           minimumOSVersion: minimum, page: result["url"] as? String)
+        return storeIndex(results.values.compactMap(macOffer))
+    }
+
+    private static func macOffer(_ listing: [String: Any]) -> StoreEntry? {
+        guard let id = listing["bundleId"] as? String, !id.isEmpty,
+              let minimum = listing["minimumOSVersion"] as? String, !minimum.isEmpty,
+              (listing["deviceFamilies"] as? [String])?.contains("mac") == true,
+              let offers = listing["offers"] as? [[String: Any]] else { return nil }
+        var newest: String?
+        for offer in offers {
+            guard let version = offer["version"] as? [String: Any],
+                  let display = version["display"] as? String, !display.isEmpty,
+                  let assets = offer["assets"] as? [[String: Any]],
+                  assets.contains(where: { $0["flavor"] as? String == "macSoftware" }) else { continue }
+            if let newest, compare(newest, display) != .orderedAscending { continue }
+            newest = display
         }
-        return entries
+        guard let newest else { return nil }
+        return StoreEntry(bundleID: id, version: newest, minimumOSVersion: minimum, page: listing["url"] as? String)
+    }
+
+    private static func storeIndex(_ entries: [StoreEntry]) -> [String: StoreEntry] {
+        Dictionary(entries.map { ($0.bundleID, $0) }, uniquingKeysWith: { _, last in last })
     }
 
     static func parseStoreLookup(_ data: Data) -> [String: StoreEntry] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let results = root["results"] as? [[String: Any]] else { return [:] }
-        var entries: [String: StoreEntry] = [:]
-        for result in results {
-            // A bundle-ID lookup can ignore `entity` and return another
-            // platform's listing. Its version and minimum OS then describe
-            // a different binary, so only accept records identified as Mac.
-            guard result["kind"] as? String == "mac-software" else { continue }
-            guard let bundleID = result["bundleId"] as? String,
-                  let version = result["version"] as? String,
-                  !version.isEmpty else { continue }
-            entries[bundleID] = StoreEntry(bundleID: bundleID,
-                                           version: version,
-                                           minimumOSVersion: result["minimumOsVersion"] as? String,
-                                           page: result["trackViewUrl"] as? String)
-        }
-        return entries
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["results"] as? [[String: Any]] else { return [:] }
+        // A bundle-ID query can also return the mobile listing.
+        return storeIndex(rows.compactMap { row in
+            guard row["kind"] as? String == "mac-software", let id = row["bundleId"] as? String,
+                  let display = row["version"] as? String, !display.isEmpty else { return nil }
+            return StoreEntry(bundleID: id, version: display, minimumOSVersion: row["minimumOsVersion"] as? String,
+                              page: row["trackViewUrl"] as? String)
+        })
     }
 
     static func storeLookupResponse(_ data: Data?, statusCode: Int?) -> [String: StoreEntry] {
@@ -591,39 +561,25 @@ enum AppUpdatesSupport {
     /// a comparable version and macOS compatibility. Unknown fields remain
     /// ignored, while an unknown macOS constraint makes that entry ineligible.
     static func parseOnlineCatalog(_ data: Data) -> [CatalogEntry]? {
-        guard let rawEntries = try? JSONDecoder().decode([RawCatalogEntry].self, from: data) else {
-            return nil
-        }
-        return rawEntries.compactMap { raw in
-            var appNames: [String] = []
-            var bundleIDs: [String] = []
-            for artifact in raw.artifacts {
-                if let app = artifact.app {
-                    let targets = app.compactMap(\.target)
-                    let finalNames: [String]
-                    if let target = artifact.target, target.hasSuffix(".app") {
-                        finalNames = [target]
-                    } else {
-                        finalNames = targets.isEmpty ? app.compactMap(\.source) : targets
-                    }
-                    appNames.append(contentsOf: finalNames.map(bundleName))
-                }
-                bundleIDs.append(contentsOf: artifact.uninstall?.flatMap(\.quit) ?? [])
-                appNames.append(contentsOf: artifact.uninstall?.flatMap(\.appNames) ?? [])
+        guard let records = try? JSONDecoder().decode([RawCatalogEntry].self, from: data) else { return nil }
+        var catalog = [CatalogEntry]()
+        for record in records {
+            var names = [String]()
+            var ids = [String]()
+            for artifact in record.artifacts {
+                names += artifact.installedNames
+                for action in artifact.uninstall ?? [] { ids += action.quit }
             }
-            appNames = uniqueNonempty(appNames)
-            bundleIDs = uniqueNonempty(bundleIDs)
-            guard !appNames.isEmpty || !bundleIDs.isEmpty else { return nil }
-            let constraints = raw.dependsOn?.macOS ?? [:]
-            return CatalogEntry(
-                token: raw.token,
-                version: raw.version,
-                appNames: appNames,
-                bundleIDs: bundleIDs,
-                minimumOSVersions: constraints[">="] ?? [],
-                exactOSVersions: constraints["=="] ?? [],
-                hasUnsupportedOSConstraint: constraints.keys.contains { $0 != ">=" && $0 != "==" })
+            let apps = uniqueNonempty(names)
+            let identifiers = uniqueNonempty(ids)
+            guard !apps.isEmpty || !identifiers.isEmpty else { continue }
+            let constraints = record.dependsOn?.macOS ?? [:]
+            catalog.append(.init(token: record.token, version: record.version, appNames: apps,
+                                 bundleIDs: identifiers, minimumOSVersions: constraints[">="] ?? [],
+                                 exactOSVersions: constraints["=="] ?? [],
+                                 hasUnsupportedOSConstraint: !Set(constraints.keys).isSubset(of: [">=", "=="])))
         }
+        return catalog
     }
 
     /// A missing body, failed HTTP response or malformed document all mean
@@ -658,35 +614,38 @@ enum AppUpdatesSupport {
                                installedBuild: String = "") -> String {
         let catalogVersion = withoutBuildLabel(catalogVersion)
         let installed = versionCore(installedVersion)
-        guard !installed.contains("-"),
-              let dash = catalogVersion.lastIndex(of: "-") else { return catalogVersion }
-        let release = catalogVersion[..<dash]
-        let build = catalogVersion[catalogVersion.index(after: dash)...]
-        let releaseParts = release.split(separator: ".", omittingEmptySubsequences: false)
-        func isNumber(_ part: Substring) -> Bool {
-            !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isNumber }
-        }
+        let fields = catalogVersion.split(separator: "-", omittingEmptySubsequences: false)
+        guard fields.count == 2, !installed.contains("-") else { return catalogVersion }
+        let releaseParts = fields[0].split(separator: ".", omittingEmptySubsequences: false)
+        let build = fields[1]
         guard build.count >= 3, isNumber(build),
               releaseParts.count > 1, releaseParts.allSatisfy(isNumber),
               parts(of: installed).dropFirst(releaseParts.count).allSatisfy({
                   $0.allSatisfy(\.isNumber) && stripLeadingZeros($0).isEmpty
               }) else { return catalogVersion }
-        // Only a build with as many digits as the catalog's counts the same
-        // way; a shorter or longer one ("21", a 13-digit timestamp) is some
-        // other number. A build written out in full ("4.0.4.4900") is this
-        // release followed by its build.
-        var ownBuild = installedBuild.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ownParts = ownBuild.split(separator: ".", omittingEmptySubsequences: false)
-        if ownParts.count == releaseParts.count + 1, ownParts.allSatisfy(isNumber),
-           zip(releaseParts, ownParts).allSatisfy({ compareDigits(String($0), String($1)) == .orderedSame }) {
-            ownBuild = String(ownParts[releaseParts.count])
-        }
-        if isNumber(Substring(ownBuild)),
+
+        if let ownBuild = buildCounter(installedBuild, for: releaseParts),
            stripLeadingZeros(ownBuild).count == stripLeadingZeros(String(build)).count,
            compareDigits(String(build), ownBuild) == .orderedDescending {
             return catalogVersion
         }
-        return String(release)
+        return String(fields[0])
+    }
+
+    private static func isNumber(_ part: Substring) -> Bool {
+        !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    // A dotted bundle build must repeat the release. For either form, compare
+    // only counters with matching significant widths (timestamps are common).
+    private static func buildCounter(_ installedBuild: String, for releaseParts: [Substring]) -> String? {
+        let trimmed = installedBuild.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ownParts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        if ownParts.count == releaseParts.count + 1, ownParts.allSatisfy(isNumber),
+           zip(releaseParts, ownParts).allSatisfy({ compareDigits(String($0), String($1)) == .orderedSame }) {
+            return String(ownParts[releaseParts.count])
+        }
+        return isNumber(trimmed[...]) ? trimmed : nil
     }
 
     /// A commit hash after the last dash ("3.6.7-dbc92f97") or build metadata
@@ -695,17 +654,19 @@ enum AppUpdatesSupport {
     /// of it counts. A plain number after a plus ("3.22.3+105") is a build and
     /// is compared like one after a dash.
     private static func withoutBuildLabel(_ version: String) -> String {
-        var version = version
-        if let plus = version.firstIndex(of: "+"), version[..<plus].contains(where: \.isNumber) {
-            let metadata = version[version.index(after: plus)...]
-            version = !metadata.isEmpty && metadata.allSatisfy({ $0.isASCII && $0.isNumber })
-                ? String(version[..<plus]) + "-" + metadata : String(version[..<plus])
-        }
-        guard let dash = version.lastIndex(of: "-") else { return version }
-        let label = version[version.index(after: dash)...]
+        let release = normalizingPlusBuild(version)
+        guard let dash = release.lastIndex(of: "-") else { return release }
+        let label = release[release.index(after: dash)...]
         let isHash = label.count >= 7 && label.allSatisfy { "0123456789abcdef".contains($0) }
             && label.contains(where: \.isLetter) && label.contains(where: \.isNumber)
-        return isHash ? String(version[..<dash]) : version
+        return isHash ? String(release[..<dash]) : release
+    }
+
+    private static func normalizingPlusBuild(_ version: String) -> String {
+        guard let plus = version.firstIndex(of: "+"),
+              version[..<plus].contains(where: \.isNumber) else { return version }
+        let metadata = version[version.index(after: plus)...]
+        return isNumber(metadata) ? String(version[..<plus]) + "-" + metadata : String(version[..<plus])
     }
 
     /// The version and build a new project starts with, or a version of only
@@ -747,34 +708,33 @@ enum AppUpdatesSupport {
     static func installedNumber(_ app: InstalledApp, against release: String,
                                 allowCatalogHeuristics: Bool = true) -> String {
         let shown = versionCore(app.version)
-        let build = app.buildVersion.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let shownParts = numericParts(shown), let buildParts = numericParts(build),
-              let releaseParts = numericParts(release, maxSplits: shownParts.count),
-              releaseParts.count == shownParts.count + 1,
-              zip(shownParts, releaseParts).allSatisfy({ compareDigits($0, $1) == .orderedSame })
-        else { return app.version }
+        guard let fields = numericParts(shown) else { return app.version }
+        let normalized = fields.map(stripLeadingZeros)
+        func extendsShownVersion(_ parts: [String]) -> Bool {
+            parts.dropLast().elementsEqual(normalized) { stripLeadingZeros($0) == $1 }
+        }
 
-        // A bundle can show 26.218.1108 and use 26218.1108.0006 as its build.
-        // Check both fields of the five-digit prefix and the remaining public
-        // component before comparing the installed build with the release.
-        if shownParts.count == 3, buildParts.count == 3 {
-            let prefix = stripLeadingZeros(buildParts[0])
-            if prefix.count == 5,
-               compareDigits(String(prefix.prefix(2)), shownParts[0]) == .orderedSame,
-               compareDigits(String(prefix.suffix(3)), shownParts[1]) == .orderedSame,
-               compareDigits(buildParts[1], shownParts[2]) == .orderedSame {
-                return "\(shown).\(buildParts[2])"
+        guard let releaseParts = numericParts(release, maxSplits: fields.count),
+              extendsShownVersion(releaseParts) else { return app.version }
+        let build = app.buildVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let buildParts = numericParts(build) else { return app.version }
+
+        // A packed build like 26084.504.6 encodes 26.084.504 plus a counter.
+        // Expand it before matching so the same numeric rules apply to manifests.
+        if fields.count == 3, buildParts.count == 3 {
+            let packed = stripLeadingZeros(buildParts[0])
+            if packed.count == 5 {
+                let expanded = [String(packed.prefix(2)), String(packed.suffix(3))] + buildParts.dropFirst()
+                if extendsShownVersion(expanded) { return "\(shown).\(buildParts[2])" }
             }
         }
 
-        // Catalogs also append counters such as 2258 in 2.19.0.2258.
-        // A counter of the same length cannot identify a manifest release.
+        // Only catalogs can infer a counter from its significant digit count.
         guard let catalogBuild = releaseParts.last, stripLeadingZeros(catalogBuild).count >= 3,
               allowCatalogHeuristics else { return app.version }
         if buildParts.count == releaseParts.count,
-           zip(shownParts, buildParts).allSatisfy({ compareDigits($0, $1) == .orderedSame }),
-           let ownBuild = buildParts.last,
-           stripLeadingZeros(ownBuild).count == stripLeadingZeros(catalogBuild).count {
+           extendsShownVersion(buildParts), let counter = buildParts.last,
+           stripLeadingZeros(counter).count == stripLeadingZeros(catalogBuild).count {
             return build
         }
         guard buildParts.count == 1,
@@ -791,19 +751,24 @@ enum AppUpdatesSupport {
     /// so does a bundle that reports a dash of its own.
     static func catalogOnlyAddsUnreportedParts(_ catalogVersion: String, installedVersion: String) -> Bool {
         let installed = versionCore(installedVersion)
-        guard !installed.contains("-"), let installedParts = numericParts(installed) else { return false }
-        guard let dash = catalogVersion.lastIndex(of: "-") else {
-            guard let catalogParts = numericParts(catalogVersion) else { return false }
-            let addsBuild = catalogParts.count == installedParts.count + 1
-                && stripLeadingZeros(catalogParts[installedParts.count]).count >= 3
-            return (catalogParts.count >= installedParts.count + 2 || addsBuild)
-                && zip(installedParts, catalogParts).allSatisfy { compareDigits($0, $1) == .orderedSame }
+        let fields = catalogVersion.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let release = String(fields[0])
+        guard let installedParts = numericParts(installed),
+              let catalogParts = numericParts(release) else { return false }
+
+        // A dash revision belongs to a whole release, where trailing zeros are equivalent.
+        if fields.count == 2 {
+            let suffix = fields[1]
+            guard catalogParts.count > 1 else { return false }
+            return (1...2).contains(suffix.count) && suffix.allSatisfy { $0.isASCII && $0.isNumber }
+                && compare(release, installed) == .orderedSame
         }
-        let release = String(catalogVersion[..<dash])
-        let suffix = catalogVersion[catalogVersion.index(after: dash)...]
-        return (1...2).contains(suffix.count) && suffix.allSatisfy { $0.isASCII && $0.isNumber }
-            && (numericParts(release)?.count ?? 0) > 1
-            && compare(release, installed) == .orderedSame
+
+        // For a dotted extension, every reported component must match in place.
+        let addsBuild = catalogParts.count == installedParts.count + 1
+            && stripLeadingZeros(catalogParts[installedParts.count]).count >= 3
+        return (catalogParts.count >= installedParts.count + 2 || addsBuild)
+            && zip(installedParts, catalogParts).allSatisfy { compareDigits($0, $1) == .orderedSame }
     }
 
     /// A catalog number the bundle cannot be placed against: a version with
@@ -834,27 +799,27 @@ enum AppUpdatesSupport {
                                       operatingSystemVersion: String,
                                       ignoredTokens: Set<String> = [])
         -> (items: [Item], checkedPaths: Set<String>, uncomparableApps: [InstalledApp]) {
-        var entriesByName: [String: [CatalogEntry]] = [:]
-        var entriesByID: [String: [CatalogEntry]] = [:]
-        for entry in catalog where !ignoredTokens.contains(entry.token) {
-            for name in entry.appNames {
-                entriesByName[name, default: []].append(entry)
-            }
-            // An uninstall list can also name companion apps it must quit.
-            // Only a single declared identity can stand in for a filename.
-            if entry.bundleIDs.count == 1, let id = entry.bundleIDs.first {
-                entriesByID[id, default: []].append(entry)
+        enum Key: Hashable { case filename(String), identity(String) }
+        var index: [Key: [Int]] = [:]
+        for (offset, entry) in catalog.enumerated() where !ignoredTokens.contains(entry.token) {
+            for file in entry.appNames { index[.filename(file), default: []].append(offset) }
+            // A multi-app quit list does not identify the owner of a renamed bundle.
+            if entry.bundleIDs.count == 1 {
+                index[.identity(entry.bundleIDs[0]), default: []].append(offset)
             }
         }
 
         var checkedPaths = Set<String>()
         var uncomparableApps: [InstalledApp] = []
         let items = apps.compactMap { app -> Item? in
-            let installedName = URL(fileURLWithPath: app.path).lastPathComponent
-            let named = entriesByName[installedName] ?? []
-            let matches = named.isEmpty
-                ? entriesByID[app.bundleID] ?? []
-                : named.filter { $0.bundleIDs.isEmpty || $0.bundleIDs.contains(app.bundleID) }
+            let matches: [CatalogEntry]
+            if let named = index[.filename(bundleName(app.path))] {
+                matches = named.map { catalog[$0] }.filter {
+                    $0.bundleIDs.isEmpty || $0.bundleIDs.contains(app.bundleID)
+                }
+            } else {
+                matches = (index[.identity(app.bundleID)] ?? []).map { catalog[$0] }
+            }
             guard matches.count == 1, let entry = matches.first else { return nil }
             guard !isUncomparable(entry.version),
                   isCompatible(entry,
@@ -888,13 +853,14 @@ enum AppUpdatesSupport {
     private static func isCompatible(_ entry: CatalogEntry,
                                      operatingSystemVersion: String) -> Bool {
         guard !entry.hasUnsupportedOSConstraint else { return false }
-        guard entry.minimumOSVersions.allSatisfy({
-            compare(operatingSystemVersion, $0) != .orderedAscending
-        }) else { return false }
-        guard !entry.exactOSVersions.isEmpty else { return true }
-        return entry.exactOSVersions.contains {
-            compare(operatingSystemVersion, $0) == .orderedSame
-                || operatingSystemVersion.hasPrefix("\($0).")
+        // Every minimum applies, while exact releases are alternatives.
+        for floor in entry.minimumOSVersions where compare(operatingSystemVersion, floor) == .orderedAscending {
+            return false
+        }
+        let releases = entry.exactOSVersions
+        return releases.isEmpty || releases.contains { release in
+            operatingSystemVersion.hasPrefix(release + ".")
+                || compare(operatingSystemVersion, release) == .orderedSame
         }
     }
 
@@ -931,6 +897,15 @@ enum AppUpdatesSupport {
         let app: [RawCatalogApp]?
         let target: String?
         let uninstall: [RawCatalogUninstall]?
+
+        var installedNames: [String] {
+            let removed = uninstall?.flatMap(\.appNames) ?? []
+            guard let app else { return removed }
+            if let target, target.hasSuffix(".app") { return [bundleName(target)] + removed }
+            let renamed = app.compactMap(\.target)
+            let paths = renamed.isEmpty ? app.compactMap(\.source) : renamed
+            return paths.map(bundleName) + removed
+        }
     }
 
     private struct RawCatalogApp: Decodable {
@@ -958,20 +933,25 @@ enum AppUpdatesSupport {
         enum CodingKeys: String, CodingKey { case quit, delete }
 
         init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            func strings(_ key: CodingKeys) -> [String] {
-                if let values = try? container.decode([String].self, forKey: key) { return values }
-                if let value = try? container.decode(String.self, forKey: key) { return [value] }
-                return []
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            quit = Self.values(.quit, in: fields)
+            appNames = Self.values(.delete, in: fields).compactMap(Self.applicationName)
+        }
+
+        private static func values(_ key: CodingKeys, in fields: KeyedDecodingContainer<CodingKeys>) -> [String] {
+            if let single = try? fields.decode(String.self, forKey: key) { return [single] }
+            return (try? fields.decode([String].self, forKey: key)) ?? []
+        }
+
+        // A package can identify its app solely through a literal deletion
+        // path. Patterns and nested paths do not identify a specific bundle.
+        private static func applicationName(_ path: String) -> String? {
+            guard path.hasSuffix(".app"), !path.contains(where: { "*?[]".contains($0) }) else { return nil }
+            let file = path as NSString
+            switch file.deletingLastPathComponent {
+            case "/Applications", "~/Applications": return file.lastPathComponent
+            default: return nil
             }
-            quit = strings(.quit)
-            // Installer packages often declare their app only in removal
-            // metadata. Accept a literal app in a standard application folder.
-            appNames = strings(.delete).filter {
-                let parent = ($0 as NSString).deletingLastPathComponent
-                return (parent == "/Applications" || parent == "~/Applications")
-                    && $0.hasSuffix(".app") && !$0.contains(where: { "*?[]".contains($0) })
-            }.map { ($0 as NSString).lastPathComponent }
         }
     }
 
@@ -1013,12 +993,10 @@ enum AppUpdatesSupport {
     static func reconciledSelection(previous: Set<String>,
                                     knownIDs: Set<String>,
                                     items: [Item]) -> Set<String> {
-        let selectable = items.filter(\.isSelectable)
-        var next = previous.intersection(Set(selectable.map(\.id)))
-        for item in selectable where !knownIDs.contains(item.id) {
-            next.insert(item.id)
-        }
-        return next
+        Set(items.compactMap { item in
+            guard item.isSelectable, previous.contains(item.id) || !knownIDs.contains(item.id) else { return nil }
+            return item.id
+        })
     }
 
     // MARK: - Background schedule

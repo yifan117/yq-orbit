@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Resolve wheel deltas per axis and track burst direction transitions.
 
 import Foundation
 
@@ -28,34 +29,30 @@ enum MouseButtonShortcutSupport {
     struct SideWheelGestureGate {
         static let quietNanoseconds: UInt64 = 250_000_000
 
-        private var lastTimestamp: UInt64?
-        private var firedDirections: UInt8 = 0
+        private enum Burst {
+            case empty
+            case one(Int64)
+            case both
+        }
+        private var burst = Burst.empty
+        private var lastPacket: UInt64 = 0
 
         mutating func shouldFire(_ input: Int64, at timestamp: UInt64) -> Bool {
-            let bit: UInt8
-            switch input {
-            case MouseButtonShortcutSupport.sideWheelLeftInput: bit = 1
-            case MouseButtonShortcutSupport.sideWheelRightInput: bit = 2
+            guard input == sideWheelLeftInput || input == sideWheelRightInput else { return false }
+            if timestamp < lastPacket || timestamp - lastPacket > Self.quietNanoseconds {
+                burst = .empty
+            }
+            lastPacket = timestamp
+            switch burst {
+            case .empty: burst = .one(input)
+            case .one(let prior) where prior != input: burst = .both
             default: return false
             }
-
-            if let lastTimestamp,
-               timestamp >= lastTimestamp,
-               timestamp - lastTimestamp <= Self.quietNanoseconds {
-                self.lastTimestamp = timestamp
-            } else {
-                lastTimestamp = timestamp
-                firedDirections = 0
-            }
-
-            guard firedDirections & bit == 0 else { return false }
-            firedDirections |= bit
             return true
         }
 
         mutating func reset() {
-            lastTimestamp = nil
-            firedDirections = 0
+            self = Self()
         }
     }
 
@@ -79,28 +76,14 @@ enum MouseButtonShortcutSupport {
     static func sideWheelInput(isContinuous: Bool,
                                vertical: (line: Double, fixedPoint: Double, point: Double),
                                horizontal: (line: Double, fixedPoint: Double, point: Double)) -> Int64? {
-        guard vertical.line.isFinite,
-              vertical.fixedPoint.isFinite,
-              vertical.point.isFinite,
-              horizontal.line.isFinite,
-              horizontal.fixedPoint.isFinite,
-              horizontal.point.isFinite else { return nil }
-        let verticalDelta: Double
-        let horizontalDelta: Double
-        if isContinuous {
-            verticalDelta = vertical.point != 0
-                ? vertical.point : (vertical.fixedPoint != 0 ? vertical.fixedPoint : vertical.line)
-            horizontalDelta = horizontal.point != 0
-                ? horizontal.point : (horizontal.fixedPoint != 0 ? horizontal.fixedPoint : horizontal.line)
-        } else {
-            verticalDelta = vertical.fixedPoint != 0
-                ? vertical.fixedPoint : (vertical.line != 0 ? vertical.line : vertical.point)
-            horizontalDelta = horizontal.fixedPoint != 0
-                ? horizontal.fixedPoint : (horizontal.line != 0 ? horizontal.line : horizontal.point)
+        func delta(_ axis: (line: Double, fixedPoint: Double, point: Double)) -> Double? {
+            guard axis.line.isFinite, axis.fixedPoint.isFinite, axis.point.isFinite else { return nil }
+            if isContinuous && axis.point != 0 { return axis.point }
+            if axis.fixedPoint != 0 { return axis.fixedPoint }
+            return axis.line != 0 ? axis.line : axis.point
         }
-        guard horizontalDelta != 0, abs(horizontalDelta) > abs(verticalDelta) else { return nil }
-        // AppKit defines a positive horizontal delta as movement to the left.
-        return horizontalDelta > 0 ? sideWheelLeftInput : sideWheelRightInput
+        guard let x = delta(horizontal), let y = delta(vertical), abs(x) > abs(y) else { return nil }
+        return x.sign == .plus ? sideWheelLeftInput : sideWheelRightInput
     }
 
     /// Mappings persist as a plain dictionary of button number to the same

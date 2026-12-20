@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Publish ejection states through the main queue.
 
 import AppKit
 import Combine
@@ -66,15 +67,15 @@ final class DiskProtectionService: ObservableObject {
 
     func eject(_ disk: DiskDeviceReading) {
         guard disk.canEject else { return }
-        DispatchQueue.main.async {
-            self.states[disk.id] = .ejecting
-        }
-        let volumeURL = URL(fileURLWithPath: disk.mountPath)
+        // Queue both state changes through the same main-thread publisher.
+        complete(diskID: disk.id, state: .ejecting)
+        let volume = URL(fileURLWithPath: disk.mountPath)
         DispatchQueue.global(qos: .utility).async {
-            do {
-                try NSWorkspace.shared.unmountAndEjectDevice(at: volumeURL)
+            let attempt = Result { try NSWorkspace.shared.unmountAndEjectDevice(at: volume) }
+            switch attempt {
+            case .success:
                 self.complete(diskID: disk.id, state: .ready)
-            } catch {
+            case .failure(let error):
                 self.ejectWithDiskArbitration(disk, fallbackError: error)
             }
         }

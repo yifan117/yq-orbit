@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: keep observations, publication state and file evidence together per progress.
+// Modified by YQ Software Solutions on 2026-12-20. Revalidate progress updates.
 
 import Foundation
 
@@ -13,10 +15,16 @@ final class NotchDownloadProgressObserver {
     private let refreshLock = NSLock()
     private var refreshQueued = false // Protected by refreshLock, including native callbacks.
     // Everything below is confined to queue.
-    private var progress: [UUID: Progress] = [:]
-    private var publications: [UUID: NotchDownloadPublication] = [:]
-    private var observations: [UUID: [NSKeyValueObservation]] = [:]
-    private var sources: [UUID: NotchDownloadSource] = [:]
+    private final class Entry {
+        let progress: Progress
+        var publication: NotchDownloadPublication?
+        var source: NotchDownloadSource?
+        var observations: [NSKeyValueObservation] = []
+
+        init(_ progress: Progress) { self.progress = progress }
+    }
+
+    private var entries: [UUID: Entry] = [:]
     private var finishedSources: [NotchDownloadSource: Date] = [:]
 
     init(folder: URL, queue: DispatchQueue,
@@ -29,16 +37,15 @@ final class NotchDownloadProgressObserver {
     func add(_ value: Progress, id: UUID) {
         let initial = NotchDownloadProgressSnapshot(value)
         queue.async { [self] in
-            guard !cancellation.isCancelled, progress.count < NotchDownloadSupport.maximumObservedFiles,
-                  progress[id] == nil else { return }
-            if initial.fileURL != nil, initial.fileOperationKind != nil {
-                guard let publication = NotchDownloadPublication(initial, folder: folder) else { return }
-                publications[id] = publication
-                sources[id] = source(of: value, matching: initial)
+            guard !cancellation.isCancelled, entries[id] == nil,
+                  entries.count < NotchDownloadSupport.maximumObservedFiles else { return }
+            let entry = Entry(value)
+            if initial.fileURL != nil && initial.fileOperationKind != nil {
+                guard attach(entry, to: initial) else { return }
             }
-            progress[id] = value
+            entries[id] = entry
             let update: () -> Void = { [weak self] in self?.requestRefresh() }
-            observations[id] = [
+            entry.observations = [
                 value.observe(\.fractionCompleted) { _, _ in update() },
                 value.observe(\.isPaused) { _, _ in update() },
                 value.observe(\.isCancelled) { _, _ in update() },
@@ -53,70 +60,66 @@ final class NotchDownloadProgressObserver {
     }
 
     func requestRefresh() {
-        refreshLock.lock()
-        guard !cancellation.isCancelled, !refreshQueued else { refreshLock.unlock(); return }
-        refreshQueued = true
-        refreshLock.unlock()
+        let schedule = refreshLock.withLock {
+            guard !cancellation.isCancelled && !refreshQueued else { return false }
+            refreshQueued = true
+            return true
+        }
+        guard schedule else { return }
         queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self else { return }
-            self.refreshLock.lock()
-            self.refreshQueued = false
-            self.refreshLock.unlock()
+            self.refreshLock.withLock { self.refreshQueued = false }
             self.refresh()
         }
     }
 
     func remove(_ id: UUID) {
         queue.async { [self] in
-            guard !cancellation.isCancelled, let removed = progress.removeValue(forKey: id) else { return }
-            observations.removeValue(forKey: id)
-            let snapshot = NotchDownloadProgressSnapshot(removed)
-            rememberCompletion(id, snapshot: snapshot)
-            var completed: [NotchDownloadItem] = []
-            if var publication = publications.removeValue(forKey: id),
-               let item = publication.item(snapshot, folder: folder), item.completed {
-                completed = [item]
-            }
-            refresh(completed: completed)
+            guard !cancellation.isCancelled, let entry = entries.removeValue(forKey: id) else { return }
+            entry.observations.removeAll()
+            let snapshot = NotchDownloadProgressSnapshot(entry.progress)
+            rememberCompletion(entry.source, snapshot: snapshot)
+            let last = entry.publication?.item(snapshot, folder: folder)
+            refresh(completed: last.flatMap { $0.completed ? [$0] : nil } ?? [])
         }
+    }
+
+    // Publishers may supply their URL and operation after registration.
+    // Capture the file baseline only when both are available.
+    private func attach(_ entry: Entry, to snapshot: NotchDownloadProgressSnapshot) -> Bool {
+        guard let publication = NotchDownloadPublication(snapshot, folder: folder) else { return false }
+        entry.publication = publication
+        entry.source = source(of: entry.progress, matching: snapshot)
+        return true
     }
 
     private func refresh(completed: [NotchDownloadItem] = []) {
         var items: [NotchDownloadItem] = []
-        var invalid: [UUID] = []
-        for (id, value) in progress {
+        var expired: [UUID] = []
+        for (id, entry) in entries {
             guard !cancellation.isCancelled else { return }
-            let snapshot = NotchDownloadProgressSnapshot(value)
-            if publications[id] == nil {
-                // A publication from another app, like Safari, arrives a moment
-                // before its file URL and kind. Judge it once they are here.
-                guard snapshot.fileURL != nil, snapshot.fileOperationKind != nil else {
-                    if snapshot.isFinished || snapshot.isCancelled { invalid.append(id) }
+            let snapshot = NotchDownloadProgressSnapshot(entry.progress)
+            if entry.publication == nil {
+                if snapshot.fileURL == nil || snapshot.fileOperationKind == nil {
+                    if snapshot.isCancelled || snapshot.isFinished { expired.append(id) }
                     continue
                 }
-                publications[id] = NotchDownloadPublication(snapshot, folder: folder)
-                if publications[id] != nil {
-                    sources[id] = source(of: value, matching: snapshot)
+                guard attach(entry, to: snapshot) else {
+                    expired.append(id)
+                    continue
                 }
             }
-            guard var publication = publications[id],
-                  let item = publication.item(snapshot, folder: folder) else {
-                invalid.append(id)
-                continue
+            if let item = entry.publication?.item(snapshot, folder: folder) {
+                items.append(item)
+            } else {
+                expired.append(id)
             }
-            publications[id] = publication
-            items.append(item)
         }
-        for id in invalid {
-            if let value = progress[id] {
-                rememberCompletion(id, snapshot: NotchDownloadProgressSnapshot(value))
-            }
-            observations.removeValue(forKey: id)
-            publications.removeValue(forKey: id)
-            progress.removeValue(forKey: id)
+        for id in expired {
+            guard let entry = entries.removeValue(forKey: id) else { continue }
+            rememberCompletion(entry.source, snapshot: NotchDownloadProgressSnapshot(entry.progress))
         }
-        guard !cancellation.isCancelled else { return }
-        changed(items, completed)
+        if !cancellation.isCancelled { changed(items, completed) }
     }
 
     /// Called by the folder scan on this same queue. A browser's final path
@@ -127,10 +130,9 @@ final class NotchDownloadProgressObserver {
         guard !cancellation.isCancelled, let source = partial.source else { return false }
         finishedSources = finishedSources.filter { now.timeIntervalSince($0.value) < 5 }
         var observed = false
-        for (id, original) in sources where original == source {
-            guard let value = progress[id] else { continue }
+        for entry in entries.values where entry.source == source {
+            guard finished(NotchDownloadProgressSnapshot(entry.progress)) else { return false }
             observed = true
-            guard finished(NotchDownloadProgressSnapshot(value)) else { return false }
         }
         return observed || finishedSources[source] != nil
     }
@@ -141,19 +143,21 @@ final class NotchDownloadProgressObserver {
     }
 
     private func source(of value: Progress, matching initial: NotchDownloadProgressSnapshot) -> NotchDownloadSource? {
-        let current = NotchDownloadProgressSnapshot(value)
-        guard !current.isFinished, !current.isCancelled,
-              let url = NotchDownloadSupport.publishedURL(current, folder: folder),
-              url == NotchDownloadSupport.publishedURL(initial, folder: folder) else { return nil }
-        let source = NotchDownloadSupport.partialSource(at: url)
-        let latest = NotchDownloadProgressSnapshot(value)
-        guard !latest.isFinished, !latest.isCancelled,
-              NotchDownloadSupport.publishedURL(latest, folder: folder) == url else { return nil }
-        return source
+        // Check both sides of the filesystem lookup. Progress may have
+        // moved to another destination or finished while the lookup ran.
+        func activeURL() -> URL? {
+            let observed = NotchDownloadProgressSnapshot(value)
+            guard !observed.isCancelled, !observed.isFinished else { return nil }
+            return NotchDownloadSupport.publishedURL(observed, folder: folder)
+        }
+        guard let url = activeURL(), url == NotchDownloadSupport.publishedURL(initial, folder: folder)
+        else { return nil }
+        let identity = NotchDownloadSupport.partialSource(at: url)
+        return activeURL() == url ? identity : nil
     }
 
-    private func rememberCompletion(_ id: UUID, snapshot: NotchDownloadProgressSnapshot) {
-        guard let source = sources.removeValue(forKey: id) else { return }
+    private func rememberCompletion(_ source: NotchDownloadSource?, snapshot: NotchDownloadProgressSnapshot) {
+        guard let source else { return }
         finishedSources.removeValue(forKey: source)
         guard finished(snapshot) else { return }
         let now = Date()
@@ -168,10 +172,7 @@ final class NotchDownloadProgressObserver {
     func stop() {
         cancellation.cancel()
         queue.async { [self] in
-            observations.removeAll()
-            progress.removeAll()
-            publications.removeAll()
-            sources.removeAll()
+            entries.removeAll()
             finishedSources.removeAll()
         }
     }

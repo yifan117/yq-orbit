@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import Carbon.HIToolbox
@@ -148,38 +149,35 @@ struct PlainTextEditor: NSViewRepresentable {
         let observation = text.sink { [weak coordinator, weak view] next in
             let selected = id()
             guard let coordinator, let view else { return }
-            // A reload or another host can replace the same note. Invalidate
-            // stale undo immediately, but let SwiftUI batch the text updates
-            // in a hidden editor instead of copying the note on every key.
-            if selected == current {
-                guard !coordinator.isPublishingEdit, undo.canUndo || undo.canRedo,
-                      !(view.string as NSString).isEqual(to: next) else { return }
+            func discardHistory() {
                 view.breakUndoCoalescing()
                 undo.removeAllActions()
+            }
+            guard selected != current else {
+                // A hidden peer can receive external text without a redraw.
+                if !coordinator.isPublishingEdit, undo.canUndo || undo.canRedo,
+                   !(view.string as NSString).isEqual(to: next) {
+                    discardHistory()
+                }
                 return
             }
-            // SwiftUI can coalesce a trip through another tab into one update.
-            // Keep the position of the last rendered document until then.
-            if coordinator.departure == nil, !view.hasMarkedText() {
+            // Multiple tab changes can arrive before the next SwiftUI pass.
+            // Only the first departure has a rendered viewport to save.
+            if coordinator.departure == nil && !view.hasMarkedText() {
                 coordinator.departure = (current, view.selectedRange(), view.visibleRect.origin)
             }
             current = selected
-            // A keystroke can arrive before SwiftUI renders the new tab.
-            coordinator.isApplyingExternalText = true
-            if view.hasMarkedText() { view.unmarkText() }
-            view.breakUndoCoalescing()
-            undo.removeAllActions()
-            // While previewing, the next search scrolls from the hidden
-            // editor's current position. Resetting it can hide a saved match.
-            if !view.isHiddenOrHasHiddenAncestor { view.scroll(.zero) }
-            view.string = next
-            if let start = coordinator.departure, start.id == selected,
-               Range(start.selection, in: next) != nil {
-                view.setSelectedRange(start.selection)
+            coordinator.applyExternalChange {
+                if view.hasMarkedText() { view.unmarkText() }
+                discardHistory()
+                if !view.isHiddenOrHasHiddenAncestor { view.scroll(.zero) }
+                view.string = next
+                guard let saved = coordinator.departure, saved.id == selected,
+                      Range(saved.selection, in: next) != nil else { return }
+                view.setSelectedRange(saved.selection)
                 view.layoutSubtreeIfNeeded()
-                view.scroll(start.origin)
+                view.scroll(saved.origin)
             }
-            coordinator.isApplyingExternalText = false
         }
         // AppKit can replay a text edit without notifying the delegate,
         // particularly while the preview has the keyboard.
@@ -217,9 +215,7 @@ struct PlainTextEditor: NSViewRepresentable {
         guard !textView.hasMarkedText(), !context.coordinator.matches(textView.string, text) else { return }
         // Setting .string posts a selection notification, and answering it
         // here would write state from inside a view update.
-        context.coordinator.isApplyingExternalText = true
-        textView.string = text
-        context.coordinator.isApplyingExternalText = false
+        context.coordinator.applyExternalChange { textView.string = text }
         // Programmatic replaces (load, retention, restore) invalidate undo
         // entries recorded against the old storage; replaying one would
         // resurrect cleared text or throw a range exception.
@@ -246,6 +242,13 @@ struct PlainTextEditor: NSViewRepresentable {
 
         func undoManager(for view: NSTextView) -> UndoManager? { documentUndo }
 
+        fileprivate func applyExternalChange(_ change: () -> Void) {
+            let previous = isApplyingExternalText
+            isApplyingExternalText = true
+            defer { isApplyingExternalText = previous }
+            change()
+        }
+
         // A tracked note shares UTF-16 offsets with its Markdown preview.
         // Swift considers "é" and "e\u{301}" equal even though their ranges differ.
         fileprivate func matches(_ lhs: String, _ rhs: String) -> Bool {
@@ -265,34 +268,25 @@ struct PlainTextEditor: NSViewRepresentable {
         func installLineMoveMonitor(for textView: NSTextView) {
             self.textView = textView
             lineMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                if let self, let textView = self.textView,
-                   event.window === textView.window,
-                   textView.window?.firstResponder === textView,
-                   !textView.hasMarkedText(),
-                   [kVK_Return, kVK_ANSI_KeypadEnter].contains(Int(event.keyCode)) {
-                    let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
-                    if flags == .shift, self.continuesLists {
-                        self.continueList(in: textView)
-                        return nil
-                    }
-                    if flags == .command, let onCommandReturn = self.onCommandReturn {
-                        onCommandReturn()
-                        return nil
-                    }
-                }
-                guard let self, let textView = self.textView,
-                      event.window === textView.window,
-                      textView.window?.firstResponder === textView,
-                      !textView.hasMarkedText(),
-                      event.modifierFlags.intersection([.command, .option, .shift, .control]) == .option
-                else { return event }
-                let direction: PlainTextLineMover.Direction
+                guard let self, let editor = self.textView, event.window === editor.window,
+                      editor.window?.firstResponder === editor, !editor.hasMarkedText() else { return event }
+                let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
                 switch Int(event.keyCode) {
-                case kVK_UpArrow: direction = .up
-                case kVK_DownArrow: direction = .down
+                case kVK_Return, kVK_ANSI_KeypadEnter:
+                    if flags == .shift && self.continuesLists {
+                        self.continueList(in: editor)
+                    } else if flags == .command, let submit = self.onCommandReturn {
+                        submit()
+                    } else {
+                        return event
+                    }
+                    return nil
+                case kVK_UpArrow, kVK_DownArrow:
+                    guard flags == .option else { return event }
+                    let up = Int(event.keyCode) == kVK_UpArrow
+                    return self.moveLine(up ? .up : .down, in: editor) ? nil : event
                 default: return event
                 }
-                return self.moveLine(direction, in: textView) ? nil : event
             }
         }
 
@@ -316,22 +310,19 @@ struct PlainTextEditor: NSViewRepresentable {
             let before = textView.selectedRange()
             guard let result = PlainTextLineMover.moving(direction, in: textView.string, selection: before)
             else { return false }
-            // Only the two neighbours trade places, in a span that keeps its
-            // length, so only that span is replaced: undo then restores two
-            // lines rather than the whole note.
-            let full = textView.string as NSString
-            let block = full.lineRange(for: before)
-            let span = direction == .up
-                ? NSUnionRange(full.lineRange(for: NSRange(location: block.location - 1, length: 0)), block)
-                : NSUnionRange(block, full.lineRange(for: NSRange(location: NSMaxRange(block), length: 0)))
+            // Extend the selected block to include the neighbour that was
+            // rotated across it, retaining the original line separators.
+            let input = textView.string as NSString
+            let block = input.lineRange(for: before)
+            let neighbour = direction == .up ? block.location - 1 : block.upperBound
+            let adjacent = input.lineRange(for: NSRange(location: neighbour, length: 0))
+            let span = NSUnionRange(block, adjacent)
             let replacement = (result.text as NSString).substring(with: span)
-            if !matches(replacement, full.substring(with: span)) {
+            if !matches(replacement, input.substring(with: span)) {
                 guard textView.isEditable else { return false }
                 textView.breakUndoCoalescing()
-                // Undo leaves the caret at the end of what it restored;
-                // these put the selection back on both sides of the step.
-                // The first goes in before the text view's own undo, so it
-                // runs after it.
+                // Register on either side of the TextKit transaction so
+                // undo and redo each restore their own selection last.
                 Self.keepSelection(before, whenUndoing: true, in: textView)
                 guard textView.shouldChangeText(in: span, replacementString: replacement) else { return false }
                 textView.textStorage?.replaceCharacters(in: span, with: replacement)
@@ -359,13 +350,20 @@ struct PlainTextEditor: NSViewRepresentable {
                       replacementString: String?) -> Bool {
             guard completesTaskBoxes, replacementString == "]", range.length == 0,
                   !textView.hasMarkedText() else { return true }
-            let full = textView.string as NSString
-            guard range.location <= full.length else { return true }
-            let line = full.lineRange(for: NSRange(location: range.location, length: 0))
-            let before = full.substring(with: NSRange(location: line.location, length: range.location - line.location))
-            guard ScratchpadSupport.completesEmptyTaskBox(before: before) else { return true }
-            textView.insertText(" ]", replacementRange: range)
-            return false
+
+            // AppKit reports UTF-16 offsets. Ask only for the line start so
+            // a long suffix after the caret need not be traversed.
+            let buffer = textView.string as NSString
+            let caret = range.location
+            guard (0...buffer.length).contains(caret) else { return true }
+            var start = 0
+            buffer.getLineStart(&start, end: nil, contentsEnd: nil, for: range)
+            let prefix = buffer.substring(with: NSRange(location: start, length: caret - start))
+            if ScratchpadSupport.completesEmptyTaskBox(before: prefix) {
+                textView.insertText(" ]", replacementRange: range)
+                return false
+            }
+            return true
         }
 
         func textDidChange(_ notification: Notification) {

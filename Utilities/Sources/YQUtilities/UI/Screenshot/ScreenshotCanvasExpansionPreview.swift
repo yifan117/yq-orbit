@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Computed grip frames from a centred ring and rounding from draft corner displacement.
 
 import SwiftUI
 
@@ -75,17 +76,19 @@ struct ScreenshotCanvasExpansionPreview: View {
         /// The grips match the selection handles: a 3.5 pt ring drawn with
         /// a 1.5 pt line, scaled like the capture.
         init(draftSize: CGSize, displayScale: CGFloat) {
-            let radius = 3.5 * displayScale
-            let lineWidth = 1.5 * displayScale
-            let outset = ((radius + lineWidth) / 8).rounded(.up) * 8
-            let frame = CGRect(origin: CGPoint(x: outset, y: outset), size: draftSize)
-            size = CGSize(width: draftSize.width + outset * 2, height: draftSize.height + outset * 2)
-            draft = frame
-            gripLineWidth = lineWidth
-            grips = ScreenshotSupport.Handle.allCases.map { handle in
-                let point = handle.position(in: frame)
-                return CGRect(x: point.x - radius, y: point.y - radius,
-                              width: radius * 2, height: radius * 2)
+            let diameter = 7 * displayScale
+            let stroke = 1.5 * displayScale
+            let tile: CGFloat = 8
+            let border = ceil((diameter / 2 + stroke) / tile) * tile
+            let origin = CGPoint(x: border, y: border)
+            let area = CGRect(origin: origin, size: draftSize)
+            let ring = CGRect(x: -diameter / 2, y: -diameter / 2, width: diameter, height: diameter)
+            draft = area
+            size = CGSize(width: draftSize.width + 2 * border, height: draftSize.height + 2 * border)
+            gripLineWidth = stroke
+            grips = ScreenshotSupport.Handle.allCases.map {
+                let center = $0.position(in: area)
+                return ring.offsetBy(dx: center.x, dy: center.y)
             }
         }
     }
@@ -98,17 +101,16 @@ struct ScreenshotCanvasExpansionPreview: View {
     /// so the card's own rounding shows there, and before a drag nothing is
     /// filled.
     static func cardHole(_ card: CGRect, in draft: CGRect, cornerRadius: CGFloat) -> CGPath {
-        // The draft grows by whole pixels, so edges this close are the same
-        // edge, apart only by rounding in the scaling.
-        func moved(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) > 0.001 }
-        let left = moved(card.minX, draft.minX), top = moved(card.minY, draft.minY)
-        let right = moved(card.maxX, draft.maxX), bottom = moved(card.maxY, draft.maxY)
-        let radius = cornerRadius > 0 ? cornerRadius + 1 : 0
-        func corner(_ meetsMargin: Bool) -> CGFloat { meetsMargin ? radius : 0 }
-        let radii = RectangleCornerRadii(topLeading: corner(top || left),
-                                         bottomLeading: corner(bottom || left),
-                                         bottomTrailing: corner(bottom || right),
-                                         topTrailing: corner(top || right))
+        // A draft corner coincides with the card only when both of its
+        // coordinates agree, allowing for fractional display scaling.
+        func radius(_ x: CGFloat, _ y: CGFloat) -> CGFloat {
+            guard cornerRadius > 0, max(abs(x), abs(y)) > 0.001 else { return 0 }
+            return cornerRadius + 1
+        }
+        let x0 = draft.minX - card.minX, x1 = draft.maxX - card.maxX
+        let y0 = draft.minY - card.minY, y1 = draft.maxY - card.maxY
+        let radii = RectangleCornerRadii(topLeading: radius(x0, y0), bottomLeading: radius(x0, y1),
+                                         bottomTrailing: radius(x1, y1), topTrailing: radius(x1, y0))
         return UnevenRoundedRectangle(cornerRadii: radii, style: .continuous).path(in: card).cgPath
     }
 }

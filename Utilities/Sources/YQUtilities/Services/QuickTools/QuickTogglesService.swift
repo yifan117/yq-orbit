@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Centralised queued action results, Finder permissions and disk decisions.
 
 import AppKit
 
@@ -57,17 +58,17 @@ final class QuickTogglesService: ObservableObject {
 
     func syncWithPreferences() {
         let available = quitAppsAvailable
-        let defaults = UserDefaults.standard
-        shortcutRegistrationFailed = !hotkey.sync(
-            enabled: available && defaults.bool(forKey: DefaultsKey.quitAppsShortcutEnabled),
-            shortcut: GlobalShortcut.saved(for: DefaultsKey.quitAppsShortcut,
-                                           fallback: .quitAllDefault),
-            storageKey: DefaultsKey.quitAppsShortcut)
-        othersShortcutRegistrationFailed = !othersHotkey.sync(
-            enabled: available && defaults.bool(forKey: DefaultsKey.quitAppsExceptFrontShortcutEnabled),
-            shortcut: GlobalShortcut.saved(for: DefaultsKey.quitAppsExceptFrontShortcut,
-                                           fallback: .quitAllExceptFrontDefault),
-            storageKey: DefaultsKey.quitAppsExceptFrontShortcut)
+        func failed(_ key: QuickToolHotkey, enabledBy flag: String, storedIn name: String,
+                    fallback: GlobalShortcut) -> Bool {
+            let enabled = available && UserDefaults.standard.bool(forKey: flag)
+            let shortcut = GlobalShortcut.saved(for: name, fallback: fallback)
+            return !key.sync(enabled: enabled, shortcut: shortcut, storageKey: name)
+        }
+        shortcutRegistrationFailed = failed(hotkey, enabledBy: DefaultsKey.quitAppsShortcutEnabled,
+                                            storedIn: DefaultsKey.quitAppsShortcut, fallback: .quitAllDefault)
+        othersShortcutRegistrationFailed = failed(othersHotkey, enabledBy: DefaultsKey.quitAppsExceptFrontShortcutEnabled,
+                                                  storedIn: DefaultsKey.quitAppsExceptFrontShortcut,
+                                                  fallback: .quitAllExceptFrontDefault)
         if !available {
             hotkey.unregister()
             othersHotkey.unregister()
@@ -162,16 +163,15 @@ final class QuickTogglesService: ObservableObject {
     /// listed as an exception and `keepingPID` are left alone.
     func quitAllApps(keepingPID: pid_t?) {
         guard quitAppsAvailable, beginRun(.quitAllApps) else { return }
-        let exceptions = Set(quitAllExceptions)
-        // `terminate()` only posts the quit request, and running-app state
-        // updates on the main run loop, so the sweep stays on main.
+        defer { finishRun(.quitAllApps, state: nil) }
         let running = NSWorkspace.shared.runningApplications
-        let targets = Set(QuickTogglesSupport.batchQuitTargets(
-            running.map(Self.candidate), exceptions: exceptions, keepingPID: keepingPID))
-        for app in running where targets.contains(app.processIdentifier) {
-            _ = app.terminate()
+        let selected = QuickTogglesSupport.batchQuitTargets(running.map(Self.candidate),
+                                                           exceptions: Set(quitAllExceptions),
+                                                           keepingPID: keepingPID)
+        let requested = Set(selected)
+        for app in running {
+            if requested.contains(app.processIdentifier) { _ = app.terminate() }
         }
-        finishRun(.quitAllApps, state: nil)
     }
 
     /// Asks one app to quit, exceptions included: picking its row is explicit.
@@ -252,26 +252,17 @@ final class QuickTogglesService: ObservableObject {
     /// monitor's "Eject all". Enumerated fresh on each click, so the action
     /// never keeps a disk list alive.
     func ejectAllDisks() {
-        guard available, beginRun(.ejectDisks) else { return }
-        workQueue.async {
-            let volumes = Self.ejectableVolumeURLs()
-            guard !volumes.isEmpty else {
-                self.finishRun(.ejectDisks, state: nil)
-                return
-            }
-            var failures = 0
-            for url in volumes {
-                do {
-                    try NSWorkspace.shared.unmountAndEjectDevice(at: url)
-                } catch {
-                    // A drive that carries more than one volume leaves whole on
-                    // the first eject, so the ones still on the list are gone
-                    // before their turn comes and refuse an eject of their own.
-                    // Only a volume that is still mounted really failed.
-                    if Self.isMounted(url) { failures += 1 }
+        enqueue(.ejectDisks) {
+            var result: RunState?
+            // Keep trying after a failure. A sibling on the same disk may
+            // already be gone by the time its turn arrives.
+            for volume in Self.ejectableVolumeURLs() {
+                do { try NSWorkspace.shared.unmountAndEjectDevice(at: volume) }
+                catch {
+                    if Self.isMounted(volume) { result = .failed }
                 }
             }
-            self.finishRun(.ejectDisks, state: failures == 0 ? nil : .failed)
+            return result
         }
     }
 
@@ -290,10 +281,8 @@ final class QuickTogglesService: ObservableObject {
     }
 
     func turnDisplayOff() {
-        guard available, beginRun(.displayOff) else { return }
-        workQueue.async {
-            let result = Shell.run("/usr/bin/pmset", ["displaysleepnow"])
-            self.finishRun(.displayOff, state: result.status == 0 ? nil : .failed)
+        enqueue(.displayOff) {
+            Shell.run("/usr/bin/pmset", ["displaysleepnow"]).status == 0 ? nil : .failed
         }
     }
 
@@ -310,17 +299,16 @@ final class QuickTogglesService: ObservableObject {
     /// System Settings, so the row goes back to being clickable. Called when
     /// the list appears; checked off the main thread (the AE check blocks).
     func refreshPermissionStates() {
-        let marked = states.filter { $0.value == .needsPermission }.map(\.key)
-        guard !marked.isEmpty else { return }
+        // A grant is shared by all actions using the same Automation target.
+        let waiting = states.compactMap { $0.value == .needsPermission ? $0.key : nil }
+        guard !waiting.isEmpty else { return }
         workQueue.async {
-            for action in marked {
-                guard let target = Self.automationTarget(for: action) else { continue }
-                if Permissions.automationStatus(for: target) == .granted {
-                    DispatchQueue.main.async {
-                        if self.states[action] == .needsPermission {
-                            self.states[action] = nil
-                        }
-                    }
+            for action in waiting {
+                guard let target = Self.automationTarget(for: action),
+                      Permissions.automationStatus(for: target) == .granted else { continue }
+                DispatchQueue.main.async {
+                    guard self.states[action] == .needsPermission else { return }
+                    self.states[action] = nil
                 }
             }
         }
@@ -343,37 +331,32 @@ final class QuickTogglesService: ObservableObject {
         }
     }
 
+    private func enqueue(_ action: QuickToggleAction, work: @escaping () -> RunState?) {
+        guard available, beginRun(action) else { return }
+        workQueue.async {
+            let result = work()
+            self.finishRun(action, state: result, resets: result != .needsPermission)
+        }
+    }
+
     private func runAppleScript(_ action: QuickToggleAction,
                                 target: Permissions.AutomationTarget,
                                 source: String) {
-        guard available, beginRun(action) else { return }
-        workQueue.async {
-            // Denied consent never re-prompts by itself: surface the grant
-            // button instead of a silent failure. Undetermined runs straight
-            // into the script, which is what triggers the system prompt.
-            if Permissions.automationStatus(for: target) == .denied {
-                self.finishRun(action, state: .needsPermission, resets: false)
-                return
-            }
-            let result = AppleScriptRunner.runDetailed(source)
-            if result.ok {
-                self.finishRun(action, state: nil)
-            } else if QuickTogglesSupport.isPermissionError(result.errorNumber) {
-                self.finishRun(action, state: .needsPermission, resets: false)
-            } else {
-                self.finishRun(action, state: .failed)
-            }
+        enqueue(action) {
+            // An undetermined grant must reach the system prompt.
+            guard Permissions.automationStatus(for: target) != .denied else { return .needsPermission }
+            let response = AppleScriptRunner.runDetailed(source)
+            if response.ok { return nil }
+            return QuickTogglesSupport.isPermissionError(response.errorNumber) ? .needsPermission : .failed
         }
     }
 
     private func toggleFinderFlag(_ action: QuickToggleAction, key: String, to value: Bool) {
-        guard available, beginRun(action) else { return }
-        workQueue.async {
-            CFPreferencesSetAppValue(key as CFString,
-                                     value as CFBoolean,
-                                     QuickTogglesSupport.finderDomain as CFString)
-            CFPreferencesAppSynchronize(QuickTogglesSupport.finderDomain as CFString)
-            self.finishRun(action, state: self.restartFinder() ? nil : .failed)
+        enqueue(action) {
+            let domain = QuickTogglesSupport.finderDomain as CFString
+            CFPreferencesSetAppValue(key as CFString, value as CFBoolean, domain)
+            CFPreferencesAppSynchronize(domain)
+            return self.restartFinder() ? nil : .failed
         }
     }
 
@@ -386,27 +369,24 @@ final class QuickTogglesService: ObservableObject {
     /// killall does it; never prompts either way. Work-queue only: the exit
     /// poll blocks.
     private func restartFinder() -> Bool {
-        if Permissions.automationStatus(for: .finder) == .granted,
-           AppleScriptRunner.runDetailed(QuickTogglesSupport.quitFinderSource).ok,
-           waitForFinderExit() {
-            let url = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = false
-            NSWorkspace.shared.openApplication(at: url, configuration: configuration)
-            return true
+        guard Permissions.automationStatus(for: .finder) == .granted,
+              AppleScriptRunner.runDetailed(QuickTogglesSupport.quitFinderSource).ok,
+              waitForFinderExit() else {
+            return Shell.run("/usr/bin/killall", ["Finder"]).status == 0
         }
-        return Shell.run("/usr/bin/killall", ["Finder"]).status == 0
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        let finder = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
+        NSWorkspace.shared.openApplication(at: finder, configuration: configuration)
+        return true
     }
 
-    /// A quit Finder stays quit (nothing relaunches it), so the poll only
-    /// confirms the exit before the relaunch; a Finder that is still around
-    /// after the timeout is busy and falls back to killall.
     private func waitForFinderExit() -> Bool {
-        for _ in 0..<30 {
-            if Shell.run("/usr/bin/pgrep", ["-x", "Finder"]).status != 0 {
-                return true
-            }
+        var remaining = 30
+        while remaining > 0 {
+            guard Shell.run("/usr/bin/pgrep", ["-x", "Finder"]).status == 0 else { return true }
             usleep(100_000)
+            remaining -= 1
         }
         return false
     }
@@ -459,27 +439,27 @@ final class QuickTogglesService: ObservableObject {
         guard let urls = FileManager.default.mountedVolumeURLs(
             includingResourceValuesForKeys: Array(keys),
             options: [.skipHiddenVolumes]) else { return [] }
-        let excludedList = UserDefaults.standard.stringArray(forKey: DefaultsKey.diskEjectExcludedVolumes) ?? []
-        let excludedSet = Set(excludedList.map { $0.lowercased() })
+        let saved = UserDefaults.standard.stringArray(forKey: DefaultsKey.diskEjectExcludedVolumes) ?? []
+        let exclusions = Set(saved.map { $0.lowercased() })
         return urls.filter { url in
-            guard let values = try? url.resourceValues(forKeys: keys) else { return false }
-            // A volume with no bus of its own, a mounted image for one, states
-            // no internal flag at all, so only a stated internal bus counts as
-            // internal. The local flag stays strict: a volume that will not say
-            // it is local is left alone. The volume the Mac started from falls
-            // back to its mount point, so a missing flag cannot expose it.
-            let name = values.volumeLocalizedName ?? values.volumeName ?? url.lastPathComponent
-            return QuickTogglesSupport.shouldOfferEject(isInternal: values.volumeIsInternal ?? false,
-                                                        isRemovable: values.volumeIsRemovable ?? false,
-                                                        isEjectable: values.volumeIsEjectable ?? false,
-                                                        isLocal: values.volumeIsLocal ?? false,
-                                                        isRootFileSystem: values.volumeIsRootFileSystem
-                                                            ?? (url.path == "/"),
-                                                        volumeName: name,
-                                                        volumeUUID: values.volumeUUIDString,
-                                                        mountPath: url.path,
-                                                        excludedVolumes: excludedSet)
+            guard let flags = try? url.resourceValues(forKeys: keys) else { return false }
+            return offersEjection(at: url, flags: flags, excluding: exclusions)
         }
+    }
+
+    private static func offersEjection(at url: URL, flags: URLResourceValues, excluding: Set<String>) -> Bool {
+        // A missing bus flag is normal for disk images. Locality needs
+        // positive confirmation and a missing root flag falls back to path.
+        let root = flags.volumeIsRootFileSystem ?? (url.path == "/")
+        let label = flags.volumeLocalizedName ?? flags.volumeName ?? url.lastPathComponent
+        return QuickTogglesSupport.shouldOfferEject(
+            isInternal: flags.volumeIsInternal == true,
+            isRemovable: flags.volumeIsRemovable == true,
+            isEjectable: flags.volumeIsEjectable == true,
+            isLocal: flags.volumeIsLocal == true,
+            isRootFileSystem: root,
+            volumeName: label, volumeUUID: flags.volumeUUIDString,
+            mountPath: url.path, excludedVolumes: excluding)
     }
 
     /// Whether a volume is still on the mount table, asked only after an eject

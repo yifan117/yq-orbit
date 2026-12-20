@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Journal changes to held shortcuts and check conflicts in one pass.
 
 import Foundation
 
@@ -33,20 +34,21 @@ enum SystemShortcutTakeoverSupport {
     static func apply(_ transition: SystemShortcutTransition, owned: Set<Int32>,
                       setEnabled: (Int32, Bool) -> Bool,
                       persist: (Set<Int32>) -> Void) -> Set<Int32> {
-        var next = owned
+        var held = owned
+        func record(_ id: Int32, suppress: Bool) {
+            if suppress { held.insert(id) } else { held.remove(id) }
+            persist(held)
+        }
         for id in transition.suppress {
-            let newlyOwned = next.insert(id).inserted
-            if newlyOwned { persist(next) }
-            if !setEnabled(id, false), newlyOwned {
-                next.remove(id)
-                persist(next)
-            }
+            let known = held.contains(id)
+            if !known { record(id, suppress: true) }
+            let accepted = setEnabled(id, false)
+            if !accepted && !known { record(id, suppress: false) }
         }
-        for id in transition.restore where setEnabled(id, true) {
-            next.remove(id)
-            persist(next)
+        for id in transition.restore {
+            if setEnabled(id, true) { record(id, suppress: false) }
         }
-        return next
+        return held
     }
 
     /// Live ids whose combination equals `shortcut` exactly. `enabled` is
@@ -100,7 +102,9 @@ extension SystemShortcutTakeoverSupport {
         // permitted ids are not in its way even while held, as in the live rule.
         guard let liveEntries else { return false }
         let permitted = role?.permittedSystemShortcutIDs ?? []
-        return !ids(matching: shortcut, in: liveEntries).subtracting(permitted).isDisjoint(with: held)
+        return liveEntries.contains { entry in
+            held.contains(entry.id) && !permitted.contains(entry.id) && entry.shortcut == shortcut
+        }
     }
 
     static func recorderDecision(shortcut: GlobalShortcut,

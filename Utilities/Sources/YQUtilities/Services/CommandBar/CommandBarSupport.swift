@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for the Mac launcher refactor.
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import CryptoKit
 import Foundation
@@ -300,13 +302,14 @@ enum CommandBarSearch {
         guard CFStringTransform(romanized, nil, kCFStringTransformMandarinLatin, false),
               romanized as String != title else { return "" }
         CFStringTransform(romanized, nil, kCFStringTransformStripDiacritics, false)
-        let syllables = (romanized as String)
-            .split { !$0.isLetter && !$0.isNumber }
-            .map { $0.lowercased() }
-        guard !syllables.isEmpty else { return "" }
-        let joined = syllables.joined()
-        let initials = String(syllables.compactMap(\.first))
-        return joined == initials ? joined : joined + " " + initials
+        var spelling = ""
+        var initials = ""
+        for part in (romanized as String).split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            let word = part.lowercased()
+            spelling += word
+            if let initial = word.first { initials.append(initial) }
+        }
+        return spelling == initials ? spelling : spelling + " " + initials
     }
 
     static func applicationKeywords(title: String,
@@ -326,34 +329,33 @@ enum CommandBarSearch {
     /// every language: the verb is whatever the format says around the name,
     /// and languages written without spaces match by containment.
     static func matchesVerb(_ query: String, in formats: [String]) -> Bool {
-        formats.contains { format in
-            if matchesVerb(query, in: format) { return true }
-            // Japanese can place the verb directly after the app name. Match
-            // the format's fixed ends too, without admitting a name alone.
-            let pieces = format.components(separatedBy: "%@")
-            guard pieces.count == 2 else { return false }
-            let prefix = normalized(pieces[0]), suffix = normalized(pieces[1])
-            guard !prefix.isEmpty || !suffix.isEmpty else { return false }
-            let text = normalized(query)
-            return text.hasPrefix(prefix) && text.hasSuffix(suffix)
+        let text = normalized(query)
+        for format in formats {
+            if containsVerb(text, format: format) { return true }
+            // Some translations attach one or both ends directly to the app name.
+            let sides = format.components(separatedBy: "%@")
+            guard sides.count == 2 else { continue }
+            let start = normalized(sides[0])
+            let end = normalized(sides[1])
+            if !(start.isEmpty && end.isEmpty), text.hasPrefix(start), text.hasSuffix(end) { return true }
         }
+        return false
     }
 
     static func matchesVerb(_ query: String, in format: String) -> Bool {
-        let verb = normalized(format.replacingOccurrences(of: "%@", with: " "))
+        containsVerb(normalized(query), format: format)
+    }
+
+    private static func containsVerb(_ text: String, format: String) -> Bool {
+        let words = normalized(format.replacingOccurrences(of: "%@", with: " "))
             .trimmingCharacters(in: .whitespaces)
-        guard !verb.isEmpty else { return false }
-        let normalizedQuery = normalized(query)
-        guard !normalizedQuery.isEmpty else { return false }
-        for token in normalizedQuery.split(separator: " ").map(String.init) where token.count >= 2 {
-            for word in verb.split(separator: " ").map(String.init) {
-                if word.hasPrefix(token) || token.hasPrefix(word) { return true }
-            }
-            // Japanese, Chinese and Korean write the verb against the name
-            // with no space to split on.
-            if verb.contains(token) { return true }
+        guard !words.isEmpty else { return false }
+        let parts = words.split(separator: " ")
+        return text.split(separator: " ").contains { token in
+            guard token.count >= 2 else { return false }
+            if words.contains(String(token)) { return true }
+            return parts.contains { token.hasPrefix($0) || $0.hasPrefix(token) }
         }
-        return false
     }
 
     /// Where a color typed on its own goes in the list. It leads, unless a row
@@ -384,97 +386,106 @@ enum CommandBarSearch {
     static func score(normalizedTitle: String,
                       normalizedKeywords: String,
                       normalizedQuery: String) -> Int? {
-        score(normalizedTitle: normalizedTitle,
-              normalizedKeywords: normalizedKeywords,
-              normalizedQuery: normalizedQuery,
-              tokens: QueryToken.tokens(of: normalizedQuery))
+        Query(normalizedQuery).score(title: normalizedTitle, keywords: normalizedKeywords)?.total
     }
 
-    /// A query token, measured once per keystroke rather than once per row:
-    /// the ranking asks every row about the same few letters.
-    private struct QueryToken {
-        let text: String
-        let count: Int
-        let utf8: [UInt8]
-        let isASCII: Bool
-        /// Digit tokens are values, never typos.
-        let isFuzzy: Bool
+    // The tier and bonus describe the same literal hit. Keep them together
+    // so learning can reorder peers without promoting a weaker match.
+    private enum Hit: Int {
+        case indirect = 0, keyword = 350, contains = 700, prefix = 900, exact = 1200
 
-        init(_ text: Substring) {
-            self.text = String(text)
-            count = text.count
-            utf8 = Array(text.utf8)
-            isASCII = utf8.allSatisfy { $0 < 0x80 }
-            isFuzzy = !text.allSatisfy(\.isNumber)
-        }
-
-        static func tokens(of normalizedQuery: String) -> [QueryToken] {
-            normalizedQuery.split(separator: " ").map(QueryToken.init)
+        init(_ query: String, title: String, keywords: String) {
+            if query == title { self = .exact }
+            else if title.hasPrefix(query) { self = .prefix }
+            else if title.contains(query) { self = .contains }
+            else if !keywords.isEmpty && keywords.contains(query) { self = .keyword }
+            else { self = .indirect }
         }
     }
 
-    private static func score(normalizedTitle: String,
-                              normalizedKeywords: String,
-                              normalizedQuery: String,
-                              tokens: [QueryToken]) -> Int? {
-        guard !normalizedQuery.isEmpty else { return nil }
-        let haystack = normalizedKeywords.isEmpty
-            ? normalizedTitle
-            : normalizedTitle + " " + normalizedKeywords
-        let words = haystack.split(separator: " ")
-        // In ASCII one byte is one character, so the token passes below can
-        // compare bytes and skip grapheme breaking. Most rows are ASCII and
-        // most of them match nothing, which is exactly the row that runs
-        // every pass.
-        let haystackIsASCII = haystack.utf8.allSatisfy { $0 < 0x80 }
+    private struct Query {
+        let phrase: String
+        let parts: [Token]
 
-        var score = 0
-        for token in tokens {
-            guard let tokenScore = bestTokenScore(token, in: words, haystack: haystack,
-                                                  ascii: haystackIsASCII && token.isASCII) else {
-                return nil
+        init(_ phrase: String) {
+            self.phrase = phrase
+            parts = phrase.split(separator: " ").map(Token.init)
+        }
+
+        func score(title: String, keywords: String) -> (hit: Hit, total: Int)? {
+            guard !phrase.isEmpty else { return nil }
+            let content = keywords.isEmpty ? title : title + " " + keywords
+            let ascii = content.utf8.allSatisfy { $0 < 128 }
+            let words = content.split(separator: " ")
+            var points = 0
+            for part in parts {
+                guard let value = part.points(in: content, words: words, ascii: ascii) else { return nil }
+                points += value
             }
-            score += tokenScore
+            let hit = Hit(phrase, title: title, keywords: keywords)
+            return (hit, points + hit.rawValue)
         }
-
-        if normalizedTitle == normalizedQuery {
-            score += 1200
-        } else if normalizedTitle.hasPrefix(normalizedQuery) {
-            score += 900
-        } else if normalizedTitle.contains(normalizedQuery) {
-            score += 700
-        } else if !normalizedKeywords.isEmpty, normalizedKeywords.contains(normalizedQuery) {
-            score += 350
-        }
-        return score
     }
 
-    /// Indexes of the matching candidates, best first. Deliberate preferences
-    /// lead match quality; ties keep the caller's order so equally good rows
-    /// stay where the catalog put them.
+    private struct Token {
+        let value: String
+        let bytes: [UInt8]?
+        let length: Int
+        let allowsTypos: Bool
+
+        init(_ part: Substring) {
+            value = String(part)
+            bytes = part.utf8.allSatisfy { $0 < 128 } ? Array(part.utf8) : nil
+            length = part.count
+            allowsTypos = length >= 3 && !part.allSatisfy(\.isNumber)
+        }
+
+        func points(in content: String, words: [Substring], ascii: Bool) -> Int? {
+            if ascii, let bytes {
+                return evaluate(bytes, words: words.lazy.map(\.utf8)) {
+                    let view = content.utf8
+                    return view.withContiguousStorageIfAvailable { buffer in
+                        buffer.indices.contains { i in
+                            buffer[i] == bytes[0] && buffer[i...].starts(with: bytes)
+                        }
+                    } ?? view.indices.contains { view[$0...].starts(with: bytes) }
+                }
+            }
+            return evaluate(value, words: words) { content.contains(value) }
+        }
+
+        private func evaluate<N: Collection, W: Collection>(
+            _ needle: N, words: W, contains: () -> Bool
+        ) -> Int? where W.Element: Collection, W.Element.Element == N.Element, N.Element: Equatable {
+            var prefix = false
+            for word in words where word.starts(with: needle) {
+                if word.elementsEqual(needle) { return 140 }
+                prefix = true
+            }
+            if prefix { return 80 }
+            if contains() { return 44 }
+            guard allowsTypos else { return nil }
+            if words.contains(where: { $0.count >= length && follows(needle, in: $0) }) { return 24 }
+            let pattern = Array(needle)
+            let tolerance = length == 3 ? 0 : 1
+            for word in words where abs(word.count - length) <= tolerance {
+                if editMatches(pattern, Array(word), swapOnly: length == 3) { return 16 }
+            }
+            return nil
+        }
+    }
+
     static func rankedIndexes(candidates: [CommandBarCandidate], matching query: String) -> [Int] {
-        let normalizedQuery = normalized(query)
-        let tokens = QueryToken.tokens(of: normalizedQuery)
-        let scored: [(index: Int, priority: Int, tier: Int, score: Int, position: Int)] = candidates.enumerated()
-            .compactMap { position, candidate in
-                guard let base = score(normalizedTitle: candidate.normalizedTitle,
-                                       normalizedKeywords: candidate.normalizedKeywords,
-                                       normalizedQuery: normalizedQuery,
-                                       tokens: tokens) else { return nil }
-                let tier = matchTier(title: candidate.normalizedTitle,
-                                     keywords: candidate.normalizedKeywords,
-                                     query: normalizedQuery)
-                return (candidate.index, candidate.priority, tier,
-                        base + candidate.boost, position)
+        let request = Query(normalized(query))
+        guard !request.phrase.isEmpty else { return [] }
+        var matches: [(index: Int, rank: (Int, Int, Int))] = []
+        for row in candidates {
+            if let match = request.score(title: row.normalizedTitle, keywords: row.normalizedKeywords) {
+                matches.append((row.index, (row.priority, match.hit.rawValue, match.total + row.boost)))
             }
-        return scored
-            .sorted {
-                if $0.priority != $1.priority { return $0.priority > $1.priority }
-                if $0.tier != $1.tier { return $0.tier > $1.tier }
-                if $0.score != $1.score { return $0.score > $1.score }
-                return $0.position < $1.position
-            }
-            .map(\.index)
+        }
+        // Swift's stable sort preserves catalogue order for equal ranks.
+        return matches.sorted { $0.rank > $1.rank }.map(\.index)
     }
 
     /// A feature's own rows keep one order whatever their titles score: its
@@ -488,121 +499,50 @@ enum CommandBarSearch {
     /// of its own, named as the feature is, as its Settings page.
     /// `id` and `priority` read a candidate by its index.
     static func featureOrdered(_ ranked: [Int], id: (Int) -> String, priority: (Int) -> Int) -> [Int] {
-        // The feature a row belongs to, and its turn among that feature's rows.
-        func role(_ id: String) -> (feature: Substring, turn: Int)? {
-            if id.hasPrefix("settings.feature.") { return (id.dropFirst("settings.feature.".count), 2) }
-            if id.hasPrefix("settings.") {
-                let page = id.dropFirst("settings.".count)
-                return page.contains(".") ? nil : (page, 2)
-            }
-            if id.hasPrefix("toggle.") {
-                let name = id.dropFirst("toggle.".count)
-                return (name.split(separator: ".", maxSplits: 1).first ?? name, 0)
-            }
-            guard id.hasPrefix("action.") else { return nil }
-            let name = id.dropFirst("action.".count)
-            guard let dot = name.firstIndex(of: ".") else { return (name, 0) }
-            return (name[..<dot], 1)
+        struct Slots {
+            var indices: [Int] = []
+            var commands: [Int] = []
+            var presets: [Int] = []
+            var pages: [Int] = []
         }
-        var slots: [Substring: [Int]] = [:]
-        for (position, index) in ranked.enumerated() where priority(index) == 0 {
-            guard let role = role(id(index)) else { continue }
-            slots[role.feature, default: []].append(position)
-        }
-        var result = ranked
-        for positions in slots.values where positions.count > 1 {
-            let members = positions.map { ranked[$0] }
-            // Rows with the same turn keep the order they ranked in.
-            let ordered = members.enumerated().sorted {
-                let first = role(id($0.element))?.turn ?? 0, second = role(id($1.element))?.turn ?? 0
-                return first != second ? first < second : $0.offset < $1.offset
-            }.map(\.element)
-            for (slot, index) in zip(positions, ordered) { result[slot] = index }
-        }
-        return result
-    }
 
-    /// Broad text quality is compared before passive signals such as usage and
-    /// source preference. Explicit aliases and learned query choices arrive as
-    /// priority instead, because they record what the person actually meant.
-    private static func matchTier(title: String, keywords: String, query: String) -> Int {
-        if title == query { return 5 }
-        if title.hasPrefix(query) { return 4 }
-        if title.contains(query) { return 3 }
-        if !keywords.isEmpty, keywords.contains(query) { return 2 }
-        return 1
-    }
+        var groups: [Substring: Slots] = [:]
+        for (slot, row) in ranked.enumerated() where priority(row) == 0 {
+            let identifier = id(row)
+            guard let separator = identifier.firstIndex(of: ".") else { continue }
+            let tail = identifier[identifier.index(after: separator)...]
+            let feature: Substring
+            let bucket: WritableKeyPath<Slots, [Int]>
+            switch identifier[..<separator] {
+            case "settings":
+                if tail.hasPrefix("feature.") {
+                    feature = tail.dropFirst("feature.".count)
+                } else {
+                    guard !tail.contains(".") else { continue }
+                    feature = tail
+                }
+                bucket = \.pages
+            case "action":
+                feature = tail.prefix { $0 != "." }
+                bucket = feature.endIndex == tail.endIndex ? \.commands : \.presets
+            case "toggle":
+                feature = tail.split(separator: ".", maxSplits: 1).first ?? tail
+                bucket = \.commands
+            default: continue
+            }
+            groups[feature, default: Slots()].indices.append(slot)
+            groups[feature, default: Slots()][keyPath: bucket].append(row)
+        }
 
-    private static func bestTokenScore(_ token: QueryToken, in words: [Substring],
-                                       haystack: String, ascii: Bool) -> Int? {
-        var best: Int?
-        for word in words {
-            if ascii {
-                if word.utf8.elementsEqual(token.utf8) { return 140 }
-                if word.utf8.starts(with: token.utf8) { best = max(best ?? 0, 80) }
-            } else {
-                if word == token.text { return 140 }
-                if word.hasPrefix(token.text) { best = max(best ?? 0, 80) }
+        var output = ranked
+        for group in groups.values where group.indices.count > 1 {
+            for (index, row) in zip(group.indices, group.commands + group.presets + group.pages) {
+                output[index] = row
             }
         }
-        if best == nil, ascii ? asciiContains(haystack, token.utf8) : haystack.contains(token.text) {
-            best = 44
-        }
-        // Fuzzy passes only rescue typing mistakes, so they need some length
-        // to bite on; two letters matching half the catalog helps no one.
-        guard best == nil, token.isFuzzy, token.count >= 3 else { return best }
-        // Each pass rules a word out by its length before reading it: in
-        // ASCII the byte count is the character count, and it costs nothing.
-        for word in words {
-            let matched = ascii
-                ? word.utf8.count >= token.count && asciiIsSubsequence(token.utf8, of: word.utf8)
-                : isSubsequence(token.text, of: String(word))
-            if matched { return 24 }
-        }
-        for word in words {
-            let matched = ascii
-                ? word.utf8.count == token.count && adjacentTransposition(token.utf8, Array(word.utf8))
-                : isAdjacentTransposition(token.text, String(word))
-            if matched { return 16 }
-        }
-        guard token.count >= 4 else { return nil }
-        for word in words {
-            let matched = ascii
-                ? abs(word.utf8.count - token.count) <= 1 && oneEditApart(token.utf8, Array(word.utf8))
-                : withinOneEdit(token.text, String(word))
-            if matched { return 16 }
-        }
-        return nil
+        return output
     }
 
-    private static func asciiContains(_ haystack: String, _ needle: [UInt8]) -> Bool {
-        haystack.utf8.withContiguousStorageIfAvailable { bytesContain($0, needle) }
-            ?? bytesContain(Array(haystack.utf8), needle)
-    }
-
-    private static func bytesContain<Bytes: RandomAccessCollection>(_ bytes: Bytes, _ needle: [UInt8]) -> Bool
-    where Bytes.Element == UInt8, Bytes.Index == Int {
-        guard !needle.isEmpty else { return true }
-        guard needle.count <= bytes.count else { return false }
-        let first = needle[0]
-        for start in 0...(bytes.count - needle.count) where bytes[start] == first {
-            var offset = 1
-            while offset < needle.count, bytes[start + offset] == needle[offset] { offset += 1 }
-            if offset == needle.count { return true }
-        }
-        return false
-    }
-
-    private static func asciiIsSubsequence(_ needle: [UInt8], of word: Substring.UTF8View) -> Bool {
-        var next = 0
-        for byte in word where next < needle.count && byte == needle[next] { next += 1 }
-        return next == needle.count
-    }
-
-    /// The positions to keep when ids repeat: the first of each, in order.
-    /// Two rows with one id is undefined behaviour in a SwiftUI list, and the
-    /// list is stitched together from six providers plus whatever the person
-    /// saved, so the last word on it belongs somewhere that tests can reach.
     static func firstOccurrences(of ids: [String]) -> [Int] {
         var seen = Set<String>()
         return ids.indices.filter { seen.insert(ids[$0]).inserted }
@@ -614,108 +554,67 @@ enum CommandBarSearch {
     /// worse than highlighting nothing.
     static func highlightOffsets(title: String, query: String) -> Set<Int> {
         let folded = foldedCharacters(title)
-        guard !folded.isEmpty else { return [] }
-        var offsets = Set<Int>()
-        for token in normalized(query).split(separator: " ").map(Array.init) where !token.isEmpty {
-            guard let start = firstIndex(of: token, in: folded) else { continue }
-            for position in start..<(start + token.count) { offsets.insert(position) }
+        var result = Set<Int>()
+        for part in normalized(query).split(separator: " ") {
+            var fallback: Int?
+            for i in folded.indices where folded[i] == part.first && folded[i...].starts(with: part) {
+                if i == 0 || folded[i - 1] == " " {
+                    fallback = i
+                    break
+                }
+                if fallback == nil { fallback = i }
+            }
+            if let start = fallback { result.formUnion(start..<(start + part.count)) }
         }
-        return offsets
+        return result
     }
 
-    /// Folds each character on its own so the folded array stays aligned with
-    /// the original, one position per character.
     private static func foldedCharacters(_ value: String) -> [Character] {
-        value.map { character in
-            let folded = String(character).folding(
-                options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
-                locale: nil)
-            return folded.first ?? character
+        value.map {
+            String($0).folding(options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive],
+                               locale: nil).first ?? $0
         }
-    }
-
-    private static func firstIndex(of token: [Character], in haystack: [Character]) -> Int? {
-        guard token.count <= haystack.count else { return nil }
-        // Word starts first: highlighting "set" inside "Reset" when the title
-        // also begins with "Settings" would point at the wrong place.
-        for start in 0...(haystack.count - token.count) {
-            let isWordStart = start == 0 || haystack[start - 1] == " "
-            guard isWordStart else { continue }
-            if Array(haystack[start..<(start + token.count)]) == token { return start }
-        }
-        for start in 0...(haystack.count - token.count)
-        where Array(haystack[start..<(start + token.count)]) == token {
-            return start
-        }
-        return nil
     }
 
     static func isSubsequence(_ needle: String, of word: String) -> Bool {
-        guard needle.count <= word.count else { return false }
-        var position = word.startIndex
-        for character in needle {
-            guard let found = word[position...].firstIndex(of: character) else { return false }
-            position = word.index(after: found)
+        follows(needle, in: word)
+    }
+
+    private static func follows<N: Sequence, W: Sequence>(_ needle: N, in word: W) -> Bool
+    where N.Element == W.Element, N.Element: Equatable {
+        var remaining = word.makeIterator()
+        for target in needle {
+            while true {
+                guard let next = remaining.next() else { return false }
+                if next == target { break }
+            }
         }
         return true
     }
 
-    /// True only when one neighboring pair was typed in reverse order.
     static func isAdjacentTransposition(_ first: String, _ second: String) -> Bool {
-        adjacentTransposition(Array(first), Array(second))
+        editMatches(Array(first), Array(second), swapOnly: true)
     }
 
-    private static func adjacentTransposition<T: Equatable>(_ a: [T], _ b: [T]) -> Bool {
-        guard a.count == b.count else { return false }
-        var firstMismatch: Int?
-        var swapped = false
-        for index in a.indices where a[index] != b[index] {
-            guard !swapped else { return false }
-            guard let previous = firstMismatch else {
-                firstMismatch = index
-                continue
-            }
-            guard index == previous + 1,
-                  a[previous] == b[index], a[index] == b[previous] else { return false }
-            swapped = true
-        }
-        return swapped
-    }
-
-    /// True when the strings are at most one substitution, insertion,
-    /// deletion or adjacent swap apart.
     static func withinOneEdit(_ first: String, _ second: String) -> Bool {
-        oneEditApart(Array(first), Array(second))
+        editMatches(Array(first), Array(second), swapOnly: false)
     }
 
-    private static func oneEditApart<T: Equatable>(_ a: [T], _ b: [T]) -> Bool {
-        if abs(a.count - b.count) > 1 { return false }
-        if a == b { return true }
-        var i = 0, j = 0
-        var edited = false
-        while i < a.count, j < b.count {
-            if a[i] == b[j] {
-                i += 1
-                j += 1
-                continue
-            }
-            if edited { return false }
-            edited = true
-            if a.count == b.count {
-                if i + 1 < a.count, j + 1 < b.count, a[i] == b[j + 1], a[i + 1] == b[j] {
-                    i += 2
-                    j += 2
-                } else {
-                    i += 1
-                    j += 1
-                }
-            } else if a.count > b.count {
-                i += 1
-            } else {
-                j += 1
-            }
+    // Remove the common prefix. Exactly one operation must then account
+    // for the whole remaining difference, including the end of either word.
+    private static func editMatches<T: Equatable>(_ a: [T], _ b: [T], swapOnly: Bool) -> Bool {
+        let delta = a.count - b.count
+        guard abs(delta) <= (swapOnly ? 0 : 1) else { return false }
+        let common = min(a.count, b.count)
+        var i = 0
+        while i < common && a[i] == b[i] { i += 1 }
+        if i == common { return !swapOnly }
+        if delta != 0 {
+            return a[(i + max(delta, 0))...].elementsEqual(b[(i + max(-delta, 0))...])
         }
-        return true
+        if !swapOnly && a[(i + 1)...].elementsEqual(b[(i + 1)...]) { return true }
+        return i + 1 < common && a[i] == b[i + 1] && b[i] == a[i + 1]
+            && a[(i + 2)...].elementsEqual(b[(i + 2)...])
     }
 }
 
@@ -761,26 +660,24 @@ struct CommandBarNumberSplit: Equatable {
 
 extension CommandBarSearch {
     static func splitTrailingNumber(_ query: String) -> CommandBarNumberSplit {
-        let tokens = query.split(separator: " ").map(String.init)
-        guard tokens.count >= 2, let last = tokens.last else {
-            return CommandBarNumberSplit(text: query.trimmingCharacters(in: .whitespaces), number: nil)
+        var parts = query.split(separator: " ")
+        if parts.count > 1, let last = parts.popLast(), let value = unsignedValue(last) {
+            return .init(text: parts.joined(separator: " "), number: value)
         }
-        var digits = last
-        if digits.hasSuffix("%") { digits = String(digits.dropLast()) }
-        guard !digits.isEmpty, digits.allSatisfy(\.isNumber), let value = Int(digits) else {
-            return CommandBarNumberSplit(text: query.trimmingCharacters(in: .whitespaces), number: nil)
-        }
-        return CommandBarNumberSplit(text: tokens.dropLast().joined(separator: " "), number: value)
+        return .init(text: query.trimmingCharacters(in: .whitespaces), number: nil)
+    }
+
+    private static func unsignedValue(_ token: Substring, limit: Int = .max) -> Int? {
+        let number = token.last == "%" ? token.dropLast() : token
+        guard number.count <= limit, number.allSatisfy(\.isNumber) else { return nil }
+        return Int(number)
     }
 
     /// The value typed while the bar asks for a number in place. Accepts an
     /// optional %, rejects everything else, clamps into the command's range.
     static func argumentValue(_ text: String, in range: ClosedRange<Int>) -> Int? {
-        var digits = text.trimmingCharacters(in: .whitespaces)
-        if digits.hasSuffix("%") { digits = String(digits.dropLast()) }
-        guard !digits.isEmpty, digits.count <= 4, digits.allSatisfy(\.isNumber),
-              let value = Int(digits) else { return nil }
-        return min(max(value, range.lowerBound), range.upperBound)
+        let token = text.trimmingCharacters(in: .whitespaces)
+        return unsignedValue(token[...], limit: 4).map { max(range.lowerBound, min($0, range.upperBound)) }
     }
 }
 
@@ -810,17 +707,26 @@ enum CommandBarUsage {
     /// The map after one more run of `id`. Oldest ids fall off past the cap so
     /// the store never grows with the years.
     static func recording(_ usage: [String: CommandBarUse], id: String, now: Double) -> [String: CommandBarUse] {
-        var next = usage
-        var use = next[id] ?? CommandBarUse(count: 0, lastUsed: now)
-        use.count = min(use.count + 1, 999)
-        use.lastUsed = now
-        next[id] = use
-        if next.count > storedIDLimit {
-            let surplus = next.sorted { $0.value.lastUsed < $1.value.lastUsed }
-                .prefix(next.count - storedIDLimit)
-            for entry in surplus { next.removeValue(forKey: entry.key) }
+        var result = usage
+        increment(&result, id: id, now: now, limit: storedIDLimit)
+        return result
+    }
+
+    fileprivate static func increment(_ usage: inout [String: CommandBarUse], id: String,
+                                      now: Double, limit: Int) {
+        let previous = usage[id]?.count ?? 0
+        usage[id] = .init(count: min(previous, 998) + 1, lastUsed: now)
+        trim(&usage, to: limit, timestamp: \.lastUsed)
+    }
+
+    fileprivate static func trim<Value>(_ items: inout [String: Value], to limit: Int,
+                                        timestamp: (Value) -> Double) {
+        let count = items.count - limit
+        guard count > 0 else { return }
+        let ages = items.map { (key: $0.key, stamp: timestamp($0.value)) }
+        for entry in ages.sorted(by: { $0.stamp < $1.stamp }).prefix(count) {
+            items[entry.key] = nil
         }
-        return next
     }
 
     /// The ranking boost habit earns. Capped well below a literal text hit so
@@ -844,23 +750,19 @@ enum CommandBarUsage {
                               available: [String],
                               curated: [String],
                               limit: Int) -> [String] {
-        let availableSet = Set(available)
-        var picked: [String] = []
-        let used = usage
-            .filter { availableSet.contains($0.key) && $0.value.count > 0 }
-            .sorted {
-                $0.value.count != $1.value.count
-                    ? $0.value.count > $1.value.count
-                    : $0.value.lastUsed > $1.value.lastUsed
-            }
-            .map(\.key)
-        picked.append(contentsOf: used.prefix(limit))
-        for id in curated where picked.count < limit {
-            if availableSet.contains(id), !picked.contains(id) {
-                picked.append(id)
-            }
+        var remaining = Set(available)
+        let history = usage.filter { remaining.contains($0.key) && $0.value.count > 0 }
+        var result = history.sorted { preferred($0.value, to: $1.value) }.prefix(limit).map(\.key)
+        remaining.subtract(result)
+        for item in curated {
+            if result.count == limit { break }
+            if remaining.remove(item) != nil { result.append(item) }
         }
-        return picked
+        return result
+    }
+
+    private static func preferred(_ a: CommandBarUse, to b: CommandBarUse) -> Bool {
+        (a.count, a.lastUsed) > (b.count, b.lastUsed)
     }
 
     /// Empty category browsers keep their useful catalog order until the
@@ -868,24 +770,16 @@ enum CommandBarUsage {
     /// while unseen rows retain their original relative order.
     static func categoryIDs(usage: [String: CommandBarUse],
                             available: [String]) -> [String] {
-        available.enumerated().sorted { left, right in
-            let leftUse = usage[left.element].flatMap { $0.count > 0 ? $0 : nil }
-            let rightUse = usage[right.element].flatMap { $0.count > 0 ? $0 : nil }
-            switch (leftUse, rightUse) {
-            case let (leftUse?, rightUse?):
-                if leftUse.count != rightUse.count { return leftUse.count > rightUse.count }
-                if leftUse.lastUsed != rightUse.lastUsed {
-                    return leftUse.lastUsed > rightUse.lastUsed
-                }
-                return left.offset < right.offset
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            case (nil, nil):
-                return left.offset < right.offset
+        var used: [(id: String, use: CommandBarUse)] = []
+        var unseen: [String] = []
+        for id in available {
+            if let item = usage[id], item.count > 0 {
+                used.append((id, item))
+            } else {
+                unseen.append(id)
             }
-        }.map(\.element)
+        }
+        return used.sorted { preferred($0.use, to: $1.use) }.map(\.id) + unseen
     }
 }
 
@@ -933,39 +827,27 @@ enum CommandBarQueryHabits {
                           preparedQuery: PreparedQuery,
                           resultID: String,
                           now: Double) -> Store {
-        var next = store
-        for queryKey in preparedQuery.keys {
-            var choices = next[queryKey.digest] ?? [:]
-            var use = choices[resultID] ?? CommandBarUse(count: 0, lastUsed: now)
-            use.count = min(use.count + 1, 999)
-            use.lastUsed = now
-            choices[resultID] = use
-            if choices.count > resultLimit {
-                for choice in choices.sorted(by: { $0.value.lastUsed < $1.value.lastUsed })
-                    .prefix(choices.count - resultLimit) {
-                    choices.removeValue(forKey: choice.key)
-                }
-            }
-            next[queryKey.digest] = choices
+        var result = store
+        for (digest, _) in preparedQuery.keys {
+            CommandBarUsage.increment(&result[digest, default: [:]], id: resultID, now: now, limit: resultLimit)
         }
-        if next.count > storedQueryLimit {
-            let surplus = next.sorted { latestUse(in: $0.value) < latestUse(in: $1.value) }
-                .prefix(next.count - storedQueryLimit)
-            for entry in surplus { next.removeValue(forKey: entry.key) }
-        }
-        return next
+        CommandBarUsage.trim(&result, to: storedQueryLimit, timestamp: latestUse)
+        return result
     }
 
     static func boost(for resultID: String,
                       preparedQuery: PreparedQuery,
                       store: Store,
                       now: Double) -> Int {
-        preparedQuery.keys.reduce(0) { best, queryKey in
-            guard let use = store[queryKey.digest]?[resultID] else { return best }
-            let learned = CommandBarUsage.boost(for: use, now: now) * 5
-                + queryKey.specificity * 6
-            return max(best, min(learned, 720))
+        let ceiling = 720
+        var best = 0
+        for (digest, specificity) in preparedQuery.keys {
+            guard let use = store[digest]?[resultID] else { continue }
+            let score = 5 * CommandBarUsage.boost(for: use, now: now) + 6 * specificity
+            if score >= ceiling { return ceiling }
+            best = max(best, score)
         }
+        return best
     }
 
     static func removing(resultID: String, from store: Store) -> Store {
@@ -989,51 +871,22 @@ enum CommandBarQueryHabits {
                         key: Data?,
                         cache: inout PreparationCache,
                         digest: (String, Data) -> String = digest) -> PreparedQuery {
-        let normalized = String(CommandBarSearch.normalized(query).prefix(24))
         guard let key, key.count == 32 else {
-            cache.normalizedQuery = normalized
-            cache.key = nil
-            cache.prepared = PreparedQuery(keys: [])
+            cache.reset()
             return cache.prepared
         }
-
-        let characters = Array(normalized)
-        guard cache.key == key else {
-            cache.normalizedQuery = normalized
-            cache.key = key
-            cache.prepared = PreparedQuery(keys: preparedKeys(characters, key: key, digest: digest))
-            return cache.prepared
+        let value = String(CommandBarSearch.normalized(query).prefix(24))
+        let previous = cache.normalizedQuery
+        if key == cache.key && previous == value { return cache.prepared }
+        let available = cache.key == key && (value.hasPrefix(previous) || previous.hasPrefix(value))
+        var keys = available ? Array(cache.prepared.keys.prefix(value.count)) : []
+        var cursor = value.index(value.startIndex, offsetBy: keys.count)
+        while cursor < value.endIndex {
+            value.formIndex(after: &cursor)
+            keys.append((digest(String(value[..<cursor]), key), keys.count + 1))
         }
-        if normalized == cache.normalizedQuery { return cache.prepared }
-
-        let old = cache.normalizedQuery
-        if normalized.hasPrefix(old) {
-            var keys = cache.prepared.keys
-            let firstNewLength = Array(old).count + 1
-            if firstNewLength <= characters.count {
-                for length in firstNewLength...characters.count {
-                    let prefix = String(characters.prefix(length))
-                    keys.append((digest(prefix, key), length))
-                }
-            }
-            cache.prepared = PreparedQuery(keys: keys)
-        } else if old.hasPrefix(normalized) {
-            cache.prepared = PreparedQuery(
-                keys: cache.prepared.keys.filter { $0.specificity <= characters.count })
-        } else {
-            cache.prepared = PreparedQuery(keys: preparedKeys(characters, key: key, digest: digest))
-        }
-        cache.normalizedQuery = normalized
+        cache = PreparationCache(normalizedQuery: value, key: key, prepared: PreparedQuery(keys: keys))
         return cache.prepared
-    }
-
-    private static func preparedKeys(_ characters: [Character],
-                                     key: Data,
-                                     digest: (String, Data) -> String) -> [(String, Int)] {
-        guard !characters.isEmpty else { return [] }
-        return (1...characters.count).map { length in
-            (digest(String(characters.prefix(length)), key), length)
-        }
     }
 
     private static func digest(_ prefix: String, key: Data) -> String {
@@ -1120,32 +973,30 @@ enum CommandBarAppSort {
                              title: (Item) -> String, key: (Item) -> String,
                              aliases: [String: String], shortcuts: [String: GlobalShortcut],
                              pins: Set<String>) -> [Item] {
-        func text(_ item: Item) -> String? {
+        // Snapshot the selected field once per app. Empty cells always trail
+        // populated cells, and equal fields always use ascending display names.
+        let rows = items.map { item -> (item: Item, name: String, value: String?, pinned: Bool) in
+            let name = title(item)
             switch column {
-            case .name: return title(item)
-            case .alias: return aliases[key(item)].flatMap { $0.isEmpty ? nil : $0 }
-            case .shortcut: return shortcuts[key(item)]?.displayString
-            case .pinned: return nil
+            case .name: return (item, name, name, false)
+            case .alias:
+                let alias = aliases[key(item)]
+                return (item, name, alias?.isEmpty == true ? nil : alias, false)
+            case .shortcut: return (item, name, shortcuts[key(item)]?.displayString, false)
+            case .pinned: return (item, name, nil, pins.contains(key(item)))
             }
         }
-        func byTitle(_ lhs: Item, _ rhs: Item) -> Bool {
-            title(lhs).localizedStandardCompare(title(rhs)) == .orderedAscending
-        }
-        return items.sorted { lhs, rhs in
-            if column == .pinned {
-                let left = pins.contains(key(lhs)), right = pins.contains(key(rhs))
-                if left != right { return ascending ? left : right }
-                return byTitle(lhs, rhs)
+        return rows.sorted { a, b in
+            if a.pinned != b.pinned { return a.pinned == ascending }
+            if let left = a.value, let right = b.value {
+                let comparison = left.localizedStandardCompare(right)
+                if comparison != .orderedSame {
+                    return comparison == (ascending ? .orderedAscending : .orderedDescending)
+                }
+            } else if (a.value == nil) != (b.value == nil) {
+                return a.value != nil
             }
-            switch (text(lhs), text(rhs)) {
-            case (nil, nil): return byTitle(lhs, rhs)
-            case (nil, _): return false
-            case (_, nil): return true
-            case let (left?, right?):
-                let order = left.localizedStandardCompare(right)
-                if order == .orderedSame { return byTitle(lhs, rhs) }
-                return ascending ? order == .orderedAscending : order == .orderedDescending
-            }
-        }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }.map(\.item)
     }
 }

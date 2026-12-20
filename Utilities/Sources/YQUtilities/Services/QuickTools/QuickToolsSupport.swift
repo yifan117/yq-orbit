@@ -1,24 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Unified grid navigation and reading order.
+// Modified by YQ Software Solutions on 2026-12-20. Shared image scaling and panel bounds, classified clipboard tokens and simplified card sizing.
 
 import AppKit
 import UniformTypeIdentifiers
 
 enum QuickToolsSupport {
     static func sampledColor(in image: CGImage, x: Int, y: Int) -> NSColor? {
-        guard let pixel = image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1))
-        else { return nil }
-        let bitmap = NSBitmapImageRep(cgImage: pixel)
-        guard let color = bitmap.colorAt(x: 0, y: 0) else { return nil }
-        // colorAt returns the pixel's components tagged as a generic color
-        // space. Preserve the bitmap's profile before converting to sRGB.
-        var components = [CGFloat](repeating: 0, count: color.numberOfComponents)
-        color.getComponents(&components)
-        guard components.count == bitmap.colorSpace.numberOfColorComponents + 1
-        else { return nil }
-        return NSColor(colorSpace: bitmap.colorSpace,
-                       components: components,
-                       count: components.count)
+        let region = CGRect(x: x, y: y, width: 1, height: 1)
+        guard let sample = image.cropping(to: region) else { return nil }
+        let bitmap = NSBitmapImageRep(cgImage: sample)
+        let profile = bitmap.colorSpace
+        let count = profile.numberOfColorComponents + 1
+        // colorAt may use a generic profile. Retag the channels including alpha
+        // only when the source profile can describe that exact layout.
+        guard let pixel = bitmap.colorAt(x: 0, y: 0), pixel.numberOfComponents == count else { return nil }
+        var channels = [CGFloat](repeating: 0, count: count)
+        pixel.getComponents(&channels)
+        return NSColor(colorSpace: profile, components: channels, count: count)
+    }
+
+    /// Recognition and capture history need the same sRGB bitmap format.
+    /// History also uses these bytes to validate a pre-digest thumbnail.
+    static func scaledSRGB(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        let format = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let canvas = CGContext(data: nil, width: width, height: height,
+                                     bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                     bitmapInfo: format) else { return nil }
+        canvas.interpolationQuality = .high
+        canvas.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return canvas.makeImage()
     }
 
     // MARK: - Quick launcher
@@ -41,36 +54,30 @@ enum QuickToolsSupport {
                           count: Int,
                           columns: Int,
                           direction: GridDirection) -> Int {
-        guard count > 0, columns > 0 else { return 0 }
-        let current = min(max(index, 0), count - 1)
-        let candidate: Int
-        switch direction {
-        case .left: candidate = current - 1
-        case .right: candidate = current + 1
-        case .up: candidate = current - columns
-        case .down: candidate = current + columns
-        }
-        guard candidate >= 0, candidate < count else { return current }
-        if direction == .left, current % columns == 0 { return current }
-        if direction == .right, current % columns == columns - 1 { return current }
-        return candidate
+        gridIndex(after: index, count: count, flow: .rows(columns: columns), direction: direction)
     }
 
-    /// A column-major rail is the row-major walk with the axes swapped.
     static func gridIndex(after index: Int, count: Int, flow: GridFlow, direction: GridDirection) -> Int {
+        guard count > 0 else { return 0 }
+        // Split motion into steps within a strip and jumps to a parallel strip.
+        let span: Int
+        let within: Bool
         switch flow {
         case .rows(let columns):
-            return gridIndex(after: index, count: count, columns: columns, direction: direction)
+            guard columns > 0 else { return 0 }
+            span = columns
+            within = direction == .left || direction == .right
         case .columns(let rows):
-            let transposed: GridDirection
-            switch direction {
-            case .up: transposed = .left
-            case .down: transposed = .right
-            case .left: transposed = .up
-            case .right: transposed = .down
-            }
-            return gridIndex(after: index, count: count, columns: max(1, rows), direction: transposed)
+            span = max(1, rows)
+            within = direction == .up || direction == .down
         }
+        let position = min(count - 1, max(0, index))
+        let forward = direction == .right || direction == .down
+        let room = forward ? count - 1 - position : position
+        let distance = within ? 1 : span
+        guard room >= distance else { return position }
+        let next = forward ? position + distance : position - distance
+        return within && next / span != position / span ? position : next
     }
 
     /// The launcher's hidden-item set travels as a comma-joined string.
@@ -94,32 +101,35 @@ enum QuickToolsSupport {
     /// to right within the same visual row. Empty lines are dropped.
     static func joinedRecognizedText(_ lines: [RecognizedLine],
                                      removingLineBreaks: Bool) -> String {
-        let texts = lines
-            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .sorted {
-                // Vision's y grows upward; bucket rows so tiny baseline
-                // wobbles don't shuffle words of the same line.
-                let rowA = (1 - $0.y) * 50
-                let rowB = (1 - $1.y) * 50
-                if abs(rowA - rowB) >= 0.5 { return rowA < rowB }
-                return $0.x < $1.x
-            }
-            .map(\.text)
-        guard removingLineBreaks else { return texts.joined(separator: "\n") }
+        let ordered = readingOrder(lines, content: \.text, x: \.x, y: \.y)
+        guard removingLineBreaks else { return ordered.joined(separator: "\n") }
 
-        let normalizedTexts = texts.map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return normalizedTexts.reduce(into: "") { joined, line in
-            guard !joined.isEmpty else {
-                joined = line
-                return
+        var result = ""
+        var previousWasTight = false
+        for raw in ordered {
+            let word = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let scalars = word.unicodeScalars
+            if !result.isEmpty && !(previousWasTight && scalars.first.map(isTightScriptScalar) == true) {
+                result.append(" ")
             }
-            let joinsTightly = joined.unicodeScalars.last.map(isTightScriptScalar) == true
-                && line.unicodeScalars.first.map(isTightScriptScalar) == true
-            joined.append(joinsTightly ? "" : " ")
-            joined.append(line)
+            result += word
+            previousWasTight = scalars.last.map(isTightScriptScalar) == true
         }
+        return result
+    }
+
+    private static func readingOrder<Item>(_ items: [Item], content: (Item) -> String,
+                                           x: (Item) -> Double, y: (Item) -> Double) -> [String] {
+        // Compute the Vision baseline once per observation. Keep sub-row
+        // comparisons pairwise so close observations still sort by X.
+        let observations = items.compactMap { item -> (row: Double, x: Double, text: String)? in
+            let value = content(item)
+            guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return ((1 - y(item)) * 50, x(item), value)
+        }
+        return observations.sorted { a, b in
+            abs(a.row - b.row) >= 0.5 ? a.row < b.row : a.x < b.x
+        }.map { $0.text }
     }
 
     // CJK punctuation, kana, Han. Hangul syllables and halfwidth Hangul jamo
@@ -150,16 +160,7 @@ enum QuickToolsSupport {
     /// Joins decoded codes in natural reading order (top to bottom, left to
     /// right), dropping empty payloads. Several codes are newline separated.
     static func joinedBarcodePayloads(_ codes: [DecodedBarcode]) -> String {
-        codes
-            .filter { !$0.payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .sorted {
-                let rowA = (1 - $0.y) * 50
-                let rowB = (1 - $1.y) * 50
-                if abs(rowA - rowB) >= 0.5 { return rowA < rowB }
-                return $0.x < $1.x
-            }
-            .map(\.payload)
-            .joined(separator: "\n")
+        readingOrder(codes, content: \.payload, x: \.x, y: \.y).joined(separator: "\n")
     }
 
     // MARK: - Paste as plain text
@@ -185,31 +186,40 @@ enum QuickToolsSupport {
     /// Anything else, a cell's "example.com" or "2.4GHz" included, is text
     /// that came with a picture of itself and still pastes plain.
     static func isMediaTextFallback(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return true }
-        guard !trimmed.contains(where: { $0.isWhitespace }) else { return false }
-        let lowercased = trimmed.lowercased()
-        if lowercased.hasPrefix("data:") || lowercased.hasPrefix("blob:")
-            || (trimmed.contains("://") && URL(string: trimmed)?.scheme != nil) { return true }
-        let name = trimmed as NSString
-        guard !name.deletingPathExtension.isEmpty, !name.pathExtension.isEmpty,
-              let type = UTType(filenameExtension: name.pathExtension.lowercased()) else { return false }
-        return type.conforms(to: .image) || type.conforms(to: .audiovisualContent) || type.conforms(to: .pdf)
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty { return true }
+        guard let token = singleToken(value) else { return false }
+        let scheme = token.lowercased()
+        if scheme.hasPrefix("data:") || scheme.hasPrefix("blob:") { return true }
+        if token.contains("://"), URL(string: token)?.scheme != nil { return true }
+
+        let path = token as NSString
+        let suffix = path.pathExtension.lowercased()
+        guard !suffix.isEmpty, !path.deletingPathExtension.isEmpty,
+              let media = UTType(filenameExtension: suffix) else { return false }
+        let formats: [UTType] = [.image, .audiovisualContent, .pdf]
+        return formats.contains { media.conforms(to: $0) }
+    }
+
+    private static func singleToken(_ value: String) -> String? {
+        guard !value.isEmpty, !value.contains(where: { $0.isWhitespace }) else { return nil }
+        return value
     }
 
     /// The payload as a web link for the optional open action. Limited to
     /// http and https on purpose: a scanned code must never be able to launch
     /// an arbitrary URL scheme (mailto, tel, custom app schemes and so on).
     static func openableURL(from payload: String) -> URL? {
-        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              !trimmed.contains(where: { $0.isWhitespace }),
-              let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host, !host.isEmpty
-        else { return nil }
-        return url
+        guard let token = singleToken(payload.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let link = URL(string: token), let scheme = link.scheme?.lowercased(),
+              ["https", "http"].contains(scheme), link.host?.isEmpty == false else { return nil }
+        return link
+    }
+
+    static func panelFrame(origin: CGPoint, size: CGSize, screen: CGRect, margin: CGFloat) -> CGRect {
+        let x = min(max(origin.x, screen.minX + margin), screen.maxX - size.width - margin)
+        let y = min(max(origin.y, screen.minY + margin), screen.maxY - size.height - margin)
+        return CGRect(x: x, y: y, width: size.width, height: size.height)
     }
 }
 
@@ -235,29 +245,18 @@ enum CopiedCardLayout {
                         detail: String,
                         showsOpen: Bool,
                         screenWidth: CGFloat) -> Measurement {
-        let cap = min(maxCardWidth, max(180, screenWidth - 48))
-        let contentCap = cap - horizontalPadding
-        let titleWidth = min(contentCap, measuredWidth(title, semibold: true) + 28)
-        let detailWidth = min(contentCap, measuredWidth(detail, semibold: false))
-        let contentWidth = min(contentCap, max(titleWidth, detailWidth, 120))
-        let naturalDetailHeight = measuredHeight(detail, width: contentWidth)
-        let detailHeight = min(max(naturalDetailHeight, 16), maxDetailHeight)
-        let width = min(cap, contentWidth + horizontalPadding)
-        var height = verticalPadding + titleRowHeight + spacing + detailHeight
-        if showsOpen { height += openRowHeight }
-        return Measurement(cardSize: CGSize(width: width, height: height),
-                           contentWidth: contentWidth,
-                           detailHeight: detailHeight,
-                           scrolls: naturalDetailHeight > maxDetailHeight + 1)
-    }
-
-    private static func measuredWidth(_ text: String, semibold: Bool) -> CGFloat {
-        ceil(textRect(text, semibold: semibold,
-                      width: .greatestFiniteMagnitude).width)
-    }
-
-    private static func measuredHeight(_ text: String, width: CGFloat) -> CGFloat {
-        ceil(textRect(text, semibold: false, width: width).height)
+        let available = min(maxCardWidth, max(180, screenWidth - 48)) - horizontalPadding
+        func preferredWidth(_ string: String, title: Bool) -> CGFloat {
+            let rect = textRect(string, semibold: title, width: .greatestFiniteMagnitude)
+            return ceil(rect.width) + (title ? 28 : 0)
+        }
+        let desired = max(120, preferredWidth(title, title: true), preferredWidth(detail, title: false))
+        let width = min(available, desired)
+        let measured = ceil(textRect(detail, semibold: false, width: width).height)
+        let body = min(maxDetailHeight, max(16, measured))
+        let controls = verticalPadding + titleRowHeight + spacing + (showsOpen ? openRowHeight : 0)
+        return Measurement(cardSize: CGSize(width: width + horizontalPadding, height: body + controls),
+                           contentWidth: width, detailHeight: body, scrolls: measured > maxDetailHeight + 1)
     }
 
     private static func textRect(_ text: String, semibold: Bool, width: CGFloat) -> CGRect {

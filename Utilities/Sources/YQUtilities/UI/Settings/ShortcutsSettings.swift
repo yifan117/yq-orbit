@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -33,10 +34,9 @@ struct ShortcutsSettings: View {
     }
 
     private var visibleGroups: [FeatureGroup] {
-        FeatureGroup.allCases.filter { group in
-            availableRoles.contains { $0.group == group }
-                || (group == .windowsDock && AppFeature.windowLayout.isAvailable)
-        }
+        var groups = Set(availableRoles.map(\.group))
+        if AppFeature.windowLayout.isAvailable { groups.insert(.windowsDock) }
+        return FeatureGroup.allCases.filter(groups.contains)
     }
 
     var body: some View {
@@ -81,16 +81,17 @@ struct ShortcutsSettings: View {
     }
 
     private func featuresWithShortcuts(in group: FeatureGroup) -> [AppFeature] {
-        AppFeature.allCases.filter { feature in
-            // The screenshot slot anchors the combined capture group; the
-            // other capture tools render inside it instead of on their own.
-            if feature == .screenshot { return group == .tools && !captureRoles.isEmpty }
-            if GlobalShortcutRole.captureFeatures.contains(feature) { return false }
-            if feature == .windowLayout {
-                return group == .windowsDock && feature.isAvailable
-            }
-            return availableRoles.contains { $0.feature == feature && $0.group == group }
+        let roles = availableRoles
+        var members = Set(roles.filter { $0.group == group }.map(\.feature))
+        members.subtract(GlobalShortcutRole.captureFeatures)
+        if group == .tools && !GlobalShortcutRole.captureRoles(in: roles).isEmpty {
+            members.insert(.screenshot)
         }
+        members.remove(.windowLayout)
+        if group == .windowsDock && AppFeature.windowLayout.isAvailable {
+            members.insert(.windowLayout)
+        }
+        return AppFeature.allCases.filter(members.contains)
     }
 
     /// One group for every capture tool's shortcut. Rows keep each tool's own
@@ -114,48 +115,42 @@ struct ShortcutsSettings: View {
 
     @ViewBuilder
     private func featureRows(_ feature: AppFeature, in group: FeatureGroup) -> some View {
-        let roles = availableRoles.filter { $0.feature == feature && $0.group == group }
-        let count = feature == .windowLayout
-            ? WindowLayoutAction.shortcutActions.count + roles.count
-            : roles.count
         if feature == .radialMenu {
             RadialMenuShortcutsRow(text: text)
-        } else if count > 1 {
-            featureHeader(feature, roles: roles, count: count, in: group)
-            if expandedFeatures[group, default: []].contains(feature) {
-                if feature == .windowLayout {
-                    ForEach(WindowLayoutAction.shortcutActions) { action in
-                        CentralWindowLayoutShortcutRow(
-                            action: action,
-                            shortcutsEnabled: UserDefaults.standard.bool(
-                                forKey: DefaultsKey.windowLayoutShortcutsEnabled),
-                            showsSuperKeyAlternative: superKey.isRunning,
-                            superKeyModifiers: superKey.modifiers,
-                            text: text
-                        )
-                        .disclosureIndent()
+        } else {
+            let roles = availableRoles.filter { $0.group == group && $0.feature == feature }
+            let actions = feature == .windowLayout ? WindowLayoutAction.shortcutActions : []
+            let count = roles.count + actions.count
+            if count <= 1 {
+                if let role = roles.first { roleRow(role) }
+            } else {
+                featureHeader(feature, roles: roles, count: count, in: group)
+                if expandedFeatures[group]?.contains(feature) == true {
+                    if !actions.isEmpty {
+                        let enabled = UserDefaults.standard.bool(forKey: DefaultsKey.windowLayoutShortcutsEnabled)
+                        ForEach(actions) { action in
+                            CentralWindowLayoutShortcutRow(action: action, shortcutsEnabled: enabled,
+                                                           showsSuperKeyAlternative: superKey.isRunning,
+                                                           superKeyModifiers: superKey.modifiers, text: text)
+                                .disclosureIndent()
+                        }
+                    }
+                    if feature == .brightness {
+                        let keyboardCount = roles.filter(\.isKeyboardBrightness).count
+                        if keyboardCount == roles.count {
+                            KeyboardBrightnessShortcutToggle(isEnabled: $keyboardBrightnessShortcutsEnabled)
+                                .disclosureIndent()
+                        } else if keyboardCount == 0 {
+                            DisplayBrightnessShortcutControls(showsShortcutRows: false)
+                                .disclosureIndent()
+                        }
                     }
                     ForEach(roles) { role in
-                        roleRow(role, showsFeatureContext: false, reservesClearButtonSpace: true)
-                            .disclosureIndent()
-                    }
-                } else {
-                    if feature == .brightness, roles.allSatisfy(\.isKeyboardBrightness) {
-                        KeyboardBrightnessShortcutToggle(isEnabled: $keyboardBrightnessShortcutsEnabled)
-                            .disclosureIndent()
-                    }
-                    if feature == .brightness, !roles.contains(where: \.isKeyboardBrightness) {
-                        DisplayBrightnessShortcutControls(showsShortcutRows: false)
-                            .disclosureIndent()
-                    }
-                    ForEach(roles) { role in
-                        roleRow(role, showsFeatureContext: false)
+                        roleRow(role, showsFeatureContext: false, reservesClearButtonSpace: feature == .windowLayout)
                             .disclosureIndent()
                     }
                 }
             }
-        } else if let role = roles.first {
-            roleRow(role)
         }
     }
 
@@ -489,41 +484,67 @@ private struct CentralWindowLayoutShortcutRow: View {
     }
 
     private func clear() {
-        rawValue = WindowLayoutAction.clearedShortcutStorageValue
-        errorText = nil
-        pendingTakeOver = nil
+        SettingsShortcutEditor.clearLayout(action, value: $rawValue, error: $errorText, offer: $pendingTakeOver)
+    }
+
+    private func save(_ shortcut: GlobalShortcut) {
+        SettingsShortcutEditor.record(shortcut, for: .layout(action, includeInactive: true),
+                                      strings: l10n.s, value: $rawValue, error: $errorText, offer: $pendingTakeOver)
+    }
+}
+
+/// Both layout editors use the same recorder, but only the central editor
+/// reserves inactive combinations. Finder Rename excludes its own role.
+@MainActor
+enum SettingsShortcutEditor {
+    enum Target {
+        case layout(WindowLayoutAction, includeInactive: Bool)
+        case rename
+    }
+
+    static func clearLayout(_ action: WindowLayoutAction, value: Binding<String>,
+                            error: Binding<String?>, offer: Binding<GlobalShortcut?>) {
+        value.wrappedValue = WindowLayoutAction.clearedShortcutStorageValue
+        error.wrappedValue = nil
+        offer.wrappedValue = nil
         SystemShortcutTakeover.setTakeOver(action.shortcutKey, false)
         WindowLayoutService.shared.syncWithPreferences()
     }
 
-    private func save(_ shortcut: GlobalShortcut) {
-        if let conflict = GlobalShortcutRole.conflict(for: shortcut,
-                                                      excluding: nil,
-                                                      includeInactive: true) {
-            errorText = String(format: l10n.s.shortcutConflictFormat, conflict.title(l10n.s))
+    static func record(_ shortcut: GlobalShortcut, for target: Target, strings: Strings,
+                       value: Binding<String>, error: Binding<String?>, offer: Binding<GlobalShortcut?>) {
+        let key: String
+        let role: GlobalShortcutRole?
+        let excluded: WindowLayoutAction?
+        let checkInactive: Bool
+        switch target {
+        case .layout(let action, let includeInactive):
+            (key, role, excluded, checkInactive) = (action.shortcutKey, nil, action, includeInactive)
+        case .rename:
+            (key, role, excluded, checkInactive) = (DefaultsKey.finderRenameShortcut, .finderRename, nil, false)
+        }
+
+        let conflict = GlobalShortcutRole.conflict(for: shortcut, excluding: role, includeInactive: checkInactive)
+        if let title = conflict?.title(strings)
+            ?? WindowLayoutService.shared.shortcutConflictTitle(shortcut, excluding: excluded) {
+            error.wrappedValue = String(format: strings.shortcutConflictFormat, title)
             return
         }
-        if let conflict = WindowLayoutService.shared.shortcutConflictTitle(shortcut,
-                                                                           excluding: action) {
-            errorText = String(format: l10n.s.shortcutConflictFormat, conflict)
+
+        let decision = SystemShortcutTakeoverSupport.recorderDecision(
+            shortcut: shortcut, conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(shortcut, for: role),
+            takenOver: SystemShortcutTakeover.isTakenOver(key), current: GlobalShortcut(storageValue: value.wrappedValue))
+        guard case .save(let reset) = decision else {
+            offer.wrappedValue = shortcut
+            error.wrappedValue = nil
             return
         }
-        // The offer is the last word on a combination: every other check has
-        // already passed, so accepting it writes exactly what a save writes.
-        switch SystemShortcutTakeoverSupport.recorderDecision(
-            shortcut: shortcut,
-            conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(shortcut),
-            takenOver: SystemShortcutTakeover.isTakenOver(action.shortcutKey),
-            current: GlobalShortcut(storageValue: rawValue)) {
-        case .offer:
-            pendingTakeOver = shortcut
-            errorText = nil
-            return
-        case .save(let clearTakeOver):
-            rawValue = shortcut.storageValue
-            errorText = nil
-            if clearTakeOver { SystemShortcutTakeover.setTakeOver(action.shortcutKey, false) }
+        value.wrappedValue = shortcut.storageValue
+        error.wrappedValue = nil
+        if reset { SystemShortcutTakeover.setTakeOver(key, false) }
+        switch target {
+        case .rename: FinderRenameService.shared.syncWithPreferences()
+        case .layout: WindowLayoutService.shared.syncWithPreferences()
         }
-        WindowLayoutService.shared.syncWithPreferences()
     }
 }

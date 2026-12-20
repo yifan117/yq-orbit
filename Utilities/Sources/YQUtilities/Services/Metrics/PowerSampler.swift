@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: separate battery property decoding from sensor reads and health probing.
 
 import Foundation
 import IOKit
@@ -48,10 +49,11 @@ final class PowerSampler {
     }()
 
     private let smc: SMCClient?
-    private var systemKey: SMCClient.Key?
-    private var adapterKey: SMCClient.Key?
-    private var dcInRailKey: SMCClient.Key?
-    private var resolvedKeys = false
+    private lazy var sensors = (
+        system: smc?.key(named: Self.systemPowerKey),
+        adapter: smc?.key(named: Self.adapterPowerKey),
+        rail: Self.hasInternalBattery ? nil : smc?.key(named: Self.dcInRailPowerKey)
+    )
     private var batteryService: io_service_t = 0
 
     /// `PSTR` = System Total Power. `PDTR` = DC-In (adapter) Total Power.
@@ -73,85 +75,59 @@ final class PowerSampler {
     }
 
     func sample() -> PowerReading {
-        var reading = PowerReading()
-        var dcInRailWatts: Double?
-
-        if let smc {
-            if !resolvedKeys {
-                resolvedKeys = true
-                systemKey = smc.key(named: Self.systemPowerKey)
-                adapterKey = smc.key(named: Self.adapterPowerKey)
-                if !Self.hasInternalBattery {
-                    dcInRailKey = smc.key(named: Self.dcInRailPowerKey)
-                }
-            }
-            reading.systemWatts = plausibleWatts(systemKey)
-            reading.adapterWatts = plausibleWatts(adapterKey)
-            if reading.adapterWatts == nil {
-                dcInRailWatts = plausibleWatts(dcInRailKey)
-            }
-        }
-
-        let props = batteryProperties()
-        if let props {
-            reading.externalConnected = (props["ExternalConnected"] as? Bool) ?? false
-            if let adapter = props["AdapterDetails"] as? [String: Any],
-               let rated = adapter["Watts"] as? Int, rated > 0 {
-                reading.adapterMaxWatts = Double(rated)
-            }
-        }
-        if Self.hasInternalBattery, let props {
-            reading.hasBattery = true
-            reading.isCharging = (props["IsCharging"] as? Bool) ?? false
+        let system = plausibleWatts(sensors.system)
+        let adapter = plausibleWatts(sensors.adapter)
+        let rail = adapter == nil ? plausibleWatts(sensors.rail) : nil
+        let installed = Self.hasInternalBattery
+        var reading = Self.decode(batteryProperties(), installed: installed)
+        if reading.hasBattery {
             reading.timeRemainingSeconds = BatteryTimeSupport.remainingSeconds(
-                timeToEmptyMinutes: timeToEmptyMinutes(),
-                externalConnected: reading.externalConnected,
+                timeToEmptyMinutes: timeToEmptyMinutes(), externalConnected: reading.externalConnected,
                 isCharging: reading.isCharging)
-
-            let voltageMv = (props["Voltage"] as? Int) ?? 0
-            let amperageMa = (props["Amperage"] as? Int) ?? (props["InstantAmperage"] as? Int) ?? 0
-            if voltageMv > 0, amperageMa != 0 {
-                // Power = V x I, signed by the amperage (negative while discharging).
-                reading.batteryWatts = (Double(voltageMv) / 1000.0) * (Double(amperageMa) / 1000.0)
-            }
-
-            if let capacity = props["CurrentCapacity"] as? Int,
-               let maxCapacity = props["MaxCapacity"] as? Int, maxCapacity > 0 {
-                reading.chargePercent = Int((Double(capacity) / Double(maxCapacity) * 100).rounded())
-            }
-            if let cycles = props["CycleCount"] as? Int { reading.cycleCount = cycles }
-            if let design = batteryInt("DesignCapacity", in: props), design > 0 {
-                // Fallback estimate from IORegistry: a full-charge capacity over
-                // design. NominalChargeCapacity is the smoothed value (closest of
-                // the raw fields); fall back to AppleRawMaxCapacity when absent.
-                let fullCharge = batteryInt("NominalChargeCapacity", in: props)
-                    ?? batteryInt("FullChargeCapacity", in: props)
-                    ?? batteryInt("AppleRawMaxCapacity", in: props)
-                if let fullCharge, fullCharge > 0 {
-                    reading.healthPercent = min(100, Double(fullCharge) / Double(design) * 100)
-                }
-            }
-            // Prefer the exact "Maximum Capacity" macOS shows in System Information
-            // (a smoothed value no raw ratio reproduces). Cached + off the hot path;
-            // the ratio above stands in until the first reading lands or when macOS
-            // doesn't expose the field.
+            // Prefer the smoothed System Information value when the probe is ready.
             MaxCapacityProbe.shared.refreshIfStale()
-            if let exact = MaxCapacityProbe.shared.percent {
-                reading.healthPercent = Double(exact)
-            }
+            if let reported = MaxCapacityProbe.shared.percent { reading.healthPercent = Double(reported) }
         }
-
         reading.adapterWatts = MetricFormat.adapterPowerWatts(
-            measured: reading.adapterWatts,
-            dcInRailWatts: dcInRailWatts,
-            hasInternalBattery: Self.hasInternalBattery,
+            measured: adapter, dcInRailWatts: rail, hasInternalBattery: installed,
             externalConnected: reading.externalConnected)
         reading.systemWatts = MetricFormat.systemPowerWatts(
-            measured: reading.systemWatts,
-            batteryWatts: reading.batteryWatts,
-            externalConnected: reading.externalConnected)
-
+            measured: system, batteryWatts: reading.batteryWatts, externalConnected: reading.externalConnected)
         return reading
+    }
+
+    private static func decode(_ properties: [String: Any]?, installed: Bool) -> PowerReading {
+        var result = PowerReading()
+        guard let properties else { return result }
+        result.externalConnected = properties["ExternalConnected"] as? Bool ?? false
+        if let adapter = properties["AdapterDetails"] as? [String: Any],
+           let watts = adapter["Watts"] as? Int, watts > 0 {
+            result.adapterMaxWatts = Double(watts)
+        }
+        guard installed else { return result }
+        result.hasBattery = true
+        result.isCharging = properties["IsCharging"] as? Bool ?? false
+        result.cycleCount = properties["CycleCount"] as? Int
+        if let voltage = properties["Voltage"] as? Int, voltage > 0,
+           let current = properties["Amperage"] as? Int ?? properties["InstantAmperage"] as? Int,
+           current != 0 {
+            result.batteryWatts = (Double(voltage) / 1000) * (Double(current) / 1000)
+        }
+        if let current = properties["CurrentCapacity"] as? Int,
+           let maximum = properties["MaxCapacity"] as? Int, maximum > 0 {
+            result.chargePercent = Int((Double(current) / Double(maximum) * 100).rounded())
+        }
+
+        let nested = properties["BatteryData"] as? [String: Any]
+        func capacity(_ key: String) -> Int? {
+            intValue(properties[key]) ?? intValue(nested?[key])
+        }
+        let sources = ["NominalChargeCapacity", "FullChargeCapacity", "AppleRawMaxCapacity"]
+        if let design = capacity("DesignCapacity"), design > 0,
+           let full = sources.lazy.compactMap(capacity).first, full > 0 {
+            result.healthPercent = min(100, Double(full) / Double(design) * 100)
+        }
+        return result
     }
 
     private func plausibleWatts(_ key: SMCClient.Key?) -> Double? {
@@ -187,23 +163,13 @@ final class PowerSampler {
             guard let description = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue()
                     as? [String: Any],
                   description[kIOPSPowerSourceStateKey] as? String == kIOPSBatteryPowerValue,
-                  let minutes = intValue(description[kIOPSTimeToEmptyKey]) else { continue }
+                  let minutes = Self.intValue(description[kIOPSTimeToEmptyKey]) else { continue }
             return minutes
         }
         return nil
     }
 
-    private func batteryInt(_ key: String, in props: [String: Any]) -> Int? {
-        if let value = intValue(props[key]) {
-            return value
-        }
-        if let batteryData = props["BatteryData"] as? [String: Any] {
-            return intValue(batteryData[key])
-        }
-        return nil
-    }
-
-    private func intValue(_ value: Any?) -> Int? {
+    private static func intValue(_ value: Any?) -> Int? {
         switch value {
         case let value as Int:
             return value

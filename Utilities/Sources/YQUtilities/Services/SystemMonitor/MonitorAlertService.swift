@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share sustained checks and separate disk eligibility from priority.
 
 import Combine
 import Foundation
@@ -10,9 +11,7 @@ final class MonitorAlertService {
     static let shared = MonitorAlertService()
 
     private var cancellables = Set<AnyCancellable>()
-    private var cpuUsageGate = SustainedAlertGate()
-    private var cpuTemperatureGate = SustainedAlertGate()
-    private var batteryTemperatureGate = SustainedAlertGate()
+    private var sustained: [MonitorAlertKind: SustainedAlertGate] = [:]
     private var lastSent: [MonitorAlertKind: Date] = [:]
     private var diskAlertGate = DiskAlertGate()
 
@@ -57,17 +56,13 @@ final class MonitorAlertService {
 
     private func stopSink() {
         cancellables.removeAll()
-        cpuUsageGate.reset()
-        cpuTemperatureGate.reset()
-        batteryTemperatureGate.reset()
+        sustained.removeAll()
     }
 
     private func evaluate(_ snapshot: SystemSnapshot) {
         let defaults = UserDefaults.standard
         guard Self.anyEnabled(in: defaults) else {
-            cpuUsageGate.reset()
-            cpuTemperatureGate.reset()
-            batteryTemperatureGate.reset()
+            sustained.removeAll()
             return
         }
         let strings = FeatureStrings.monitorAlerts(L10n.shared.language)
@@ -78,22 +73,38 @@ final class MonitorAlertService {
                 && (feature != .monitorPower || PowerSampler.hasInternalBattery)
         }
 
-        if alertOn(DefaultsKey.monitorAlertCPU, .monitorCPU) {
-            evaluateCPU(snapshot, defaults: defaults, strings: strings)
-        } else {
-            cpuUsageGate.reset()
+        func check(_ kind: MonitorAlertKind, enabled: Bool, reading: Double?, at time: TimeInterval?,
+                   key: String, range: ClosedRange<Int>, fallback: Int, title: String,
+                   message: (Double, Int) -> String) {
+            guard enabled else {
+                sustained[kind] = nil
+                return
+            }
+            let limit = Defaults.sanitizedPercent(defaults.integer(forKey: key), fallback: fallback, range: range)
+            let threshold = kind == .cpu ? Double(limit) / 100 : Double(limit)
+            guard sustained[kind, default: SustainedAlertGate()].shouldAlert(
+                reading: reading, threshold: threshold, readAt: time
+            ), let reading else { return }
+            send(kind, title: title, body: message(reading, limit))
         }
 
-        if alertOn(DefaultsKey.monitorAlertCPUTemperature, .monitorCPU) {
-            evaluateCPUTemperature(snapshot, defaults: defaults, strings: strings)
-        } else {
-            cpuTemperatureGate.reset()
+        check(.cpu, enabled: alertOn(DefaultsKey.monitorAlertCPU, .monitorCPU),
+              reading: snapshot.cpuUsage, at: snapshot.cpuUsageReadAt,
+              key: DefaultsKey.monitorAlertCPUThreshold, range: 50...100, fallback: 90,
+              title: strings.cpuTitle) { _, limit in
+            String(format: strings.cpuBodyFormat, limit)
         }
-
-        if alertOn(DefaultsKey.monitorAlertBatteryTemperature, .monitorPower) {
-            evaluateBatteryTemperature(snapshot, defaults: defaults, strings: strings)
-        } else {
-            batteryTemperatureGate.reset()
+        check(.cpuTemperature, enabled: alertOn(DefaultsKey.monitorAlertCPUTemperature, .monitorCPU),
+              reading: snapshot.cpuTemperature, at: snapshot.cpuTemperatureReadAt,
+              key: DefaultsKey.monitorAlertCPUTemperatureThreshold, range: 70...105, fallback: 90,
+              title: strings.cpuTemperatureTitle) { value, _ in
+            String(format: strings.cpuTemperatureBodyFormat, Self.formattedTemperature(value, defaults: defaults))
+        }
+        check(.batteryTemperature, enabled: alertOn(DefaultsKey.monitorAlertBatteryTemperature, .monitorPower),
+              reading: snapshot.batteryTemperature, at: snapshot.batteryTemperatureReadAt,
+              key: DefaultsKey.monitorAlertBatteryTemperatureThreshold, range: 30...50, fallback: 40,
+              title: strings.batteryTemperatureTitle) { value, _ in
+            String(format: strings.batteryTemperatureBodyFormat, Self.formattedTemperature(value, defaults: defaults))
         }
 
         if alertOn(DefaultsKey.monitorAlertMemory, .monitorMemory),
@@ -112,20 +123,6 @@ final class MonitorAlertService {
         }
     }
 
-    private func evaluateCPU(_ snapshot: SystemSnapshot,
-                             defaults: UserDefaults,
-                             strings: MonitorAlertFeatureStrings) {
-        let threshold = Defaults.sanitizedPercent(defaults.integer(forKey: DefaultsKey.monitorAlertCPUThreshold),
-                                                  fallback: 90,
-                                                  range: 50...100)
-        guard cpuUsageGate.shouldAlert(reading: snapshot.cpuUsage,
-                                       threshold: Double(threshold) / 100.0,
-                                       readAt: snapshot.cpuUsageReadAt) else { return }
-        send(.cpu,
-             title: strings.cpuTitle,
-             body: String(format: strings.cpuBodyFormat, threshold))
-    }
-
     private func evaluateDisk(_ reading: DiskReading?, defaults: UserDefaults, strings: MonitorAlertFeatureStrings) {
         let threshold = Defaults.sanitizedPercent(defaults.integer(forKey: DefaultsKey.monitorAlertDiskFreePercent),
                                                   fallback: 10,
@@ -136,22 +133,6 @@ final class MonitorAlertService {
         Notifier.post(title: strings.diskTitle, body: body) { [weak self] accepted in
             self?.diskAlertGate.finish(alert, accepted: accepted, now: Date())
         }
-    }
-
-    private func evaluateCPUTemperature(_ snapshot: SystemSnapshot,
-                                        defaults: UserDefaults,
-                                        strings: MonitorAlertFeatureStrings) {
-        let threshold = Defaults.sanitizedPercent(defaults.integer(forKey: DefaultsKey.monitorAlertCPUTemperatureThreshold),
-                                                  fallback: 90,
-                                                  range: 70...105)
-        guard cpuTemperatureGate.shouldAlert(reading: snapshot.cpuTemperature,
-                                             threshold: Double(threshold),
-                                             readAt: snapshot.cpuTemperatureReadAt),
-              let temperature = snapshot.cpuTemperature else { return }
-        send(.cpuTemperature,
-             title: strings.cpuTemperatureTitle,
-             body: String(format: strings.cpuTemperatureBodyFormat,
-                          Self.formattedTemperature(temperature, defaults: defaults)))
     }
 
     private func lowBattery(from snapshot: SystemSnapshot,
@@ -165,24 +146,6 @@ final class MonitorAlertService {
               let charge = power.chargePercent,
               charge <= threshold else { return nil }
         return charge
-    }
-
-    private func evaluateBatteryTemperature(_ snapshot: SystemSnapshot,
-                                            defaults: UserDefaults,
-                                            strings: MonitorAlertFeatureStrings) {
-        let threshold = Defaults.sanitizedPercent(
-            defaults.integer(forKey: DefaultsKey.monitorAlertBatteryTemperatureThreshold),
-            fallback: 40,
-            range: 30...50
-        )
-        guard batteryTemperatureGate.shouldAlert(reading: snapshot.batteryTemperature,
-                                                 threshold: Double(threshold),
-                                                 readAt: snapshot.batteryTemperatureReadAt),
-              let temperature = snapshot.batteryTemperature else { return }
-        send(.batteryTemperature,
-             title: strings.batteryTemperatureTitle,
-             body: String(format: strings.batteryTemperatureBodyFormat,
-                          Self.formattedTemperature(temperature, defaults: defaults)))
     }
 
     private static func formattedTemperature(_ celsius: Double, defaults: UserDefaults) -> String {
@@ -228,42 +191,49 @@ struct DiskAlertGate {
     private var pending = Set<String>()
 
     mutating func next(from reading: DiskReading?, threshold: Int, now: Date) -> Alert? {
-        guard let reading else { return nil }
         let limit = Double(threshold)
-        var candidate: Alert?
-        for device in reading.devices where device.totalBytes >= 10_000_000_000 {
-            let freePercent = Double(device.freeBytes) / Double(device.totalBytes) * 100
-            guard freePercent < limit else { continue }
-            let uuid = device.volumeUUID ?? ""
-            let id = uuid.isEmpty ? device.mountPath : uuid
-            let critical = freePercent < limit / 2
-            guard !pending.contains(id) else { continue }
-            if let previous = history[id] {
-                guard now >= previous.retryAfter,
-                      now >= previous.repeatAfter || (critical && !previous.wasCritical) else { continue }
+        var firstWarning: Alert?
+        for disk in reading?.devices ?? [] {
+            guard disk.totalBytes >= 10_000_000_000 else { continue }
+            let available = Double(disk.freeBytes) / Double(disk.totalBytes) * 100
+            guard available < limit else { continue }
+            let urgent = available < limit / 2
+            if !urgent && firstWarning != nil { continue }
+            let id = disk.volumeUUID.flatMap { $0.isEmpty ? nil : $0 } ?? disk.mountPath
+            guard canNotify(id, urgent: urgent, now: now) else { continue }
+            let alert = Alert(volumeID: id, name: disk.name, isCritical: urgent,
+                              limitPercent: urgent ? limit / 2 : limit)
+            if urgent {
+                pending.insert(id)
+                return alert
             }
-
-            if candidate == nil || critical {
-                candidate = Alert(volumeID: id, name: device.name, isCritical: critical,
-                                  limitPercent: critical ? limit / 2 : limit)
-                if critical { break }
-            }
+            firstWarning = alert
         }
-        if let candidate { pending.insert(candidate.volumeID) }
-        return candidate
+        if let firstWarning { pending.insert(firstWarning.volumeID) }
+        return firstWarning
+    }
+
+    private func canNotify(_ id: String, urgent: Bool, now: Date) -> Bool {
+        guard !pending.contains(id) else { return false }
+        guard let record = history[id] else { return true }
+        if now < record.retryAfter { return false }
+        return now >= record.repeatAfter || (urgent && !record.wasCritical)
     }
 
     mutating func finish(_ alert: Alert, accepted: Bool, now: Date) {
-        guard pending.remove(alert.volumeID) != nil else { return }
-        // Keep cooldowns through a brief unmount without retaining every volume
-        // ever seen. Only notification attempts need to prune this history.
-        history = history.filter { $0.value.repeatAfter > now || $0.value.retryAfter > now }
+        guard let id = pending.remove(alert.volumeID) else { return }
+        // Retain active deadlines even across unmounts. Prune only at delivery time.
+        history = history.filter { max($0.value.repeatAfter, $0.value.retryAfter) > now }
+        history[id] = deliveryHistory(for: alert, accepted: accepted, now: now)
+    }
+
+    private func deliveryHistory(for alert: Alert, accepted: Bool, now: Date) -> History {
         if accepted {
-            history[alert.volumeID] = History(repeatAfter: now.addingTimeInterval(6 * 60 * 60),
-                                              wasCritical: alert.isCritical)
-        } else {
-            // Avoid polling denied permissions on every sampler tick.
-            history[alert.volumeID, default: History()].retryAfter = now.addingTimeInterval(60)
+            return History(repeatAfter: now.addingTimeInterval(6 * 60 * 60), wasCritical: alert.isCritical)
         }
+        // A denied escalation must not reset the earlier warning's cooldown.
+        var previous = history[alert.volumeID] ?? History()
+        previous.retryAfter = now.addingTimeInterval(60)
+        return previous
     }
 }

@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+
+import AudioToolbox
+import CoreMedia
+import Foundation
+
+enum AppFeature { case mixer, audioPriority, soundOutputSwitcher }
+
+let suite = TestSuite()
+OrbitVolumesRegressionTests.run(suite)
+MixerLevelCompensationContract.run(suite)
+SoundOutputSwitchContract.run(suite)
+
+final class DispatchQueue {
+    static let main = DispatchQueue()
+    var jobs: [() -> Void] = []
+    func async(_ work: @escaping () -> Void) { jobs.append(work) }
+    func asyncAfter(deadline: DispatchTime, execute work: @escaping () -> Void) { jobs.append(work) }
+    func addOperation(_ work: @escaping () -> Void) { jobs.append(work) }
+    func runNext() {
+        guard !jobs.isEmpty else { return suite.expect(false, "expected a scheduled operation") }
+        jobs.removeFirst()()
+    }
+    func run() { while !jobs.isEmpty { runNext() } }
+}
+
+final class AirPlayRouteManager {
+    static let shared = AirPlayRouteManager()
+    static let airPlaySentinelUID = "air"
+    var isConnected = false, isAvailable = true, canBind = true
+    var fallbackWindow: NSWindow?
+    weak var fallbackPicker: Picker?
+    enum NSEvent { static let mouseLocation = NSPoint(x: 32, y: 64) }
+    final class Picker {
+        var frame = NSRect.zero
+        var clicks = 0
+        func performClick(_ sender: Any?) { clicks += 1 }
+    }
+    final class NSWindow {
+        enum Style { case borderless, buffered, clear, popUpMenu, canJoinAllSpaces, fullScreenAuxiliary, stationary, ignoresCycle }
+        var isReleasedWhenClosed = true, isOpaque = true, hasShadow = true
+        var backgroundColor = Style.clear, level = Style.popUpMenu, collectionBehavior: [Style] = []
+        var alphaValue = 1.0
+        let frame: NSRect
+        var contentView: NSWindow? { self }
+        var bounds: NSRect { NSRect(origin: .zero, size: frame.size) }
+        var picker: Picker?
+        init(contentRect: NSRect, styleMask: Style, backing: Style, defer: Bool) { frame = contentRect }
+        func addSubview(_ view: Picker) { picker = view }
+        func orderFrontRegardless() {}
+    }
+    func closePickerWindow() { fallbackWindow = nil; fallbackPicker = nil }
+    func makeRoutePickerView() -> Picker? { canBind ? Picker() : nil }
+    func findButton(in picker: Picker) -> Picker? { picker }
+    // PICKER
+}
+
+struct MixerApp { var persistenceID: String?; var selectedOutputDeviceUID: String? }
+final class Mixer {
+    var visibleApps: [MixerApp] = []
+    var arrangement = MixerAppArrangement()
+    func updateArrangement(_ change: (inout MixerAppArrangement) -> Void) { change(&arrangement) }
+    // PANEL
+    var routes: [String] = []
+    func setOutputDeviceUID(_ uid: String, for app: MixerApp) { routes.append(uid) }
+    var monitorOutput: (volume: Double, muted: Bool?, canToggleMute: Bool)?
+    var systemOutputVolume: Double?, systemOutputMuted: Bool?, canToggleOutputMute = false
+    var coreAudioOutputVolume: Double? = 0.4, coreAudioOutputMuted: Bool? = true
+    var queuedOutputSteps: [OutputStep] = [], hasCurrentOutputAdjustment = false
+    var writes: [(Double?, Bool?)] = []
+    func enqueueOutputAdjustment(volume: Double? = nil, muted: Bool? = nil, step: OutputStep,
+                                 completion: (OutputKeyResult) -> Void) {
+        writes.append((volume, muted))
+        hasCurrentOutputAdjustment = true
+    }
+    // MIXER
+}
+
+let mixer = Mixer()
+mixer.monitorOutput = (0, nil, false)
+mixer.republishSystemOutput()
+suite.expect(mixer.systemOutputVolume == 0 && mixer.systemOutputMuted == nil && !mixer.canToggleOutputMute,
+             "monitor with unknown mute never borrows the default device's mute")
+mixer.monitorOutput = nil
+mixer.republishSystemOutput()
+suite.expect(mixer.systemOutputVolume == 0.4 && mixer.systemOutputMuted == true && mixer.canToggleOutputMute,
+             "leaving the monitor restores both system controls")
+var rejected: [Int] = []
+for i in 0..<256 {
+    mixer.queuedOutputSteps.append(.init(level: { _ in .nan }) { result in
+        if result == .fallback { rejected.append(i) }
+        if i == 1 { mixer.hasCurrentOutputAdjustment = true }
+    })
+}
+mixer.queuedOutputSteps += [.init(level: nil) { _ in }, .init(level: { $0 + 0.1 }) { _ in }]
+mixer.applyQueuedOutputSteps()
+suite.expect(rejected == [0, 1] && mixer.writes.isEmpty, "a fallback callback may start a competing write")
+mixer.hasCurrentOutputAdjustment = false
+mixer.applyQueuedOutputSteps()
+suite.expect(rejected == Array(0..<256) && mixer.writes.count == 1 && mixer.writes.first?.1 == false,
+             "invalid burst drains in order up to one mute write")
+mixer.coreAudioOutputVolume = 0.6
+mixer.hasCurrentOutputAdjustment = false
+mixer.applyQueuedOutputSteps()
+suite.expect(mixer.writes.last?.0 == 0.7, "next key starts at the accepted level")
+
+let a = MixerApp(persistenceID: "a"), b = MixerApp(persistenceID: "b"), c = MixerApp(persistenceID: "c")
+mixer.visibleApps = [a, b, c]
+let move = mixer.moveAction(for: a, offset: 1)
+mixer.visibleApps = [a, c]
+move?()
+suite.expect(mixer.arrangement.order == ["c", "a"], "movement uses the visible order at invocation")
+mixer.arrangement.togglePin("c")
+suite.expect(mixer.moveAction(for: a, offset: 1) == nil, "movement cannot cross the pin boundary")
+
+let air = AirPlayRouteManager.shared
+mixer.chooseAirPlaySpeaker(for: a)
+suite.expect(mixer.routes == ["air"] && DispatchQueue.main.jobs.isEmpty, "new offline route owns its prompt")
+air.isConnected = true
+mixer.chooseAirPlaySpeaker(for: b)
+mixer.chooseAirPlaySpeaker(for: MixerApp(selectedOutputDeviceUID: "air"))
+let main = DispatchQueue.main
+suite.expect(mixer.routes == ["air", "air"] && main.jobs.count == 2, "connected and routed choices defer one prompt each")
+main.runNext()
+let old = air.fallbackWindow
+main.runNext()
+main.runNext()
+suite.expect(air.fallbackWindow !== old && air.fallbackPicker?.clicks == 1
+             && air.fallbackWindow?.frame == NSRect(x: 22, y: 54, width: 20, height: 20),
+             "an old timeout cannot close the current picker centred at the pointer")
+main.run()
+suite.expect(air.fallbackWindow == nil, "the current timeout closes the picker")
+air.canBind = false
+air.presentPicker()
+suite.expect(air.fallbackWindow == nil && main.jobs.isEmpty, "unbound pickers cannot affect global routing")
+
+final class Renderer {
+    let framesPerChunk = 2048, sampleRate = 44100.0
+    var nextPTS = CMTime.zero
+    let formatDescription: CMAudioFormatDescription
+    var source: Renderer { self }
+    init() {
+        var pcm = AudioStreamBasicDescription(mSampleRate: 44100, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked, mBytesPerPacket: 4,
+            mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0)
+        var format: CMAudioFormatDescription?
+        precondition(CMAudioFormatDescriptionCreate(allocator: nil, asbd: &pcm, layoutSize: 0, layout: nil,
+            magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &format) == noErr)
+        formatDescription = format!
+    }
+    func readFrames(into buffer: UnsafeMutablePointer<Int16>, frameCount: Int) {
+        for i in 0..<frameCount { buffer[i * 2] = Int16(i); buffer[i * 2 + 1] = -Int16(i) }
+    }
+    // BUFFER
+}
+let renderer = Renderer()
+for i in 0..<2 {
+    guard let sample = renderer.makeSampleBuffer(), let data = sample.dataBuffer else {
+        suite.expect(false, "sample construction must succeed")
+        continue
+    }
+    var pair: [Int16] = [0, 0]
+    suite.expect(sample.numSamples == 2048 && sample.presentationTimeStamp == CMTime(value: Int64(2048 * i), timescale: 44100)
+                 && sample.duration == CMTime(value: 2048, timescale: 44100), "contiguous sample timing at 44.1 kHz")
+    suite.expect(CMBlockBufferCopyDataBytes(data, atOffset: 2047 * 4, dataLength: 4,
+                                            destination: &pair) == noErr && pair == [2047, -2047],
+                 "the final stereo frame survives temporary storage")
+}
+
+final class Inputs {
+    var inputDeviceBeforeOverride: String? = "original", appliedInputDeviceUID: String? = "chosen"
+    static var current = "chosen", restored: [Int] = []
+    static func defaultInputDeviceUID() -> String { current }
+    static func inputDevices(defaultUID: String?) -> [(uid: String, audioObjectID: Int)] {
+        [("original", 11), ("original", 12), ("chosen", 14)]
+    }
+    static func setDefaultInputDevice(_ id: Int) -> Int { restored.append(id); return -1 }
+    // INPUT
+    enum Warning { case manualRestore, other }
+    static var needsManualCheck = true, releasePending = false
+    var wantsMute = false, hasOutstandingClaims = false, retries = 0
+    var warning: Warning?
+    func reapplyIfNeeded() { retries += 1 }
+    // WARNING
+}
+let inputs = Inputs()
+inputs.appliedInputDeviceUID = nil
+inputs.restoreOriginalInputDevice()
+suite.expect(inputs.inputDeviceBeforeOverride == "original" && Inputs.restored.isEmpty,
+             "an incomplete override preserves the original device")
+inputs.appliedInputDeviceUID = "chosen"
+inputs.restoreOriginalInputDevice()
+inputs.restoreOriginalInputDevice()
+Inputs.current = "external"
+Inputs().restoreOriginalInputDevice()
+suite.expect(Inputs.restored == [11], "first matching input wins once, even on failure, without overriding external changes")
+inputs.refreshManualWarning()
+inputs.hasOutstandingClaims = true
+main.run()
+suite.expect(inputs.retries == 1 && inputs.warning == nil, "recovery takes precedence at delivery")
+inputs.hasOutstandingClaims = false
+inputs.refreshManualWarning()
+main.run()
+suite.expect(inputs.warning == .manualRestore, "manual warning appears after recovery")
+Inputs.needsManualCheck = false
+inputs.warning = .other
+inputs.refreshManualWarning()
+main.run()
+suite.expect(inputs.warning == .other, "manual acknowledgement leaves other warnings intact")
+
+enum Devices {
+    static var capacity: UInt32 = 12, returned: UInt32 = 8
+    static var queried: [UInt32] = []
+    static func AudioObjectGetPropertyDataSize(_ id: UInt32, _ property: inout AudioObjectPropertyAddress,
+        _ count: Int, _ qualifier: UnsafeRawPointer?, _ bytes: inout UInt32) -> OSStatus {
+        bytes = capacity
+        return noErr
+    }
+    static func AudioObjectHasProperty(_ id: UInt32, _ property: inout AudioObjectPropertyAddress) -> Bool {
+        queried.append(property.mElement)
+        return property.mElement != 0
+    }
+    static func AudioObjectGetPropertyData(_ id: UInt32, _ property: inout AudioObjectPropertyAddress,
+        _ count: Int, _ qualifier: UnsafeRawPointer?, _ bytes: inout UInt32, _ output: UnsafeMutableRawPointer) -> OSStatus {
+        switch property.mSelector {
+        case kAudioHardwarePropertyDevices:
+            output.storeBytes(of: UInt32(33), as: UInt32.self)
+            output.storeBytes(of: UInt32(22), toByteOffset: 4, as: UInt32.self)
+        case kAudioDevicePropertyStreamConfiguration:
+            let list = output.assumingMemoryBound(to: AudioBufferList.self)
+            list.pointee.mNumberBuffers = 2
+            let buffers = UnsafeMutableAudioBufferListPointer(list)
+            for i in 0...1 { buffers[i] = AudioBuffer(mNumberChannels: UInt32(i + 1), mDataByteSize: 0, mData: nil) }
+        case kAudioDevicePropertyMute:
+            if id == 1 && property.mElement == 1 { return -1 }
+            output.storeBytes(of: property.mElement - 1, as: UInt32.self)
+            return noErr
+        default: return -1
+        }
+        bytes = returned
+        return noErr
+    }
+    // DEVICES
+}
+suite.expect(Devices.audioDeviceIDs() == [33, 22], "a shortened inventory preserves order without phantom IDs")
+Devices.returned = 7
+suite.expect(Devices.audioDeviceIDs() == nil, "a partial ID cannot confirm device removal")
+Devices.capacity = 0
+suite.expect(Devices.audioDeviceIDs() == [], "empty inventory remains distinct from read failure")
+Devices.capacity = UInt32(MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.stride)
+Devices.returned = Devices.capacity
+suite.expect(Devices.outputStreamChannels(of: 1) == [1, 2], "stream order is preserved")
+Devices.returned -= 1
+suite.expect(Devices.outputStreamChannels(of: 1).isEmpty, "a truncated stream layout is unavailable")
+suite.expect(Devices.outputMuted(for: 1) == true && Devices.outputMuted(for: 2) == false
+             && Devices.queried == [0, 1, 2, 0, 1], "only unreadable controls fall through to another channel")
+
+final class TapGainEngine {
+    static let teardownQueue = DispatchQueue()
+    static var events: [String] = []
+    struct Watch {
+        let name: String
+        func stop() { events.append(name) }
+    }
+    var configuration: Watch? = Watch(name: "config"), levelWatch: Watch? = Watch(name: "level")
+    typealias AudioDeviceIOProcID = Int
+    var tapID: UInt32 = 9, aggregateID: UInt32 = 7, ioProc: Int? = 2
+    static func AudioDeviceStop(_ device: UInt32, _ proc: Int) { events.append("stop \(device) \(proc)") }
+    static func AudioDeviceDestroyIOProcID(_ device: UInt32, _ proc: Int) { events.append("proc \(device) \(proc)") }
+    static func AudioHardwareDestroyAggregateDevice(_ device: UInt32) { events.append("device \(device)") }
+    static func AudioHardwareDestroyProcessTap(_ tap: UInt32) { events.append("tap \(tap)") }
+    // TAP
+}
+let engine = TapGainEngine()
+engine.stop()
+engine.stop()
+suite.expect(TapGainEngine.events == ["config", "level", "stop 7 2"], "synchronous handback precedes destruction")
+engine.tapID = 88
+TapGainEngine.teardownQueue.run()
+suite.expect(TapGainEngine.events == ["config", "level", "stop 7 2", "proc 7 2", "device 7", "tap 9"],
+             "only detached resources are destroyed and only once")
+
+final class MixerTapConfiguration {
+    final class Flag { var value = 1 }
+    var client: UnsafeMutableRawPointer?
+    var stopped = false
+    let lock = NSLock(), rendering = Flag()
+    let registrations = [(1, 0), (2, 1)]
+    static let listener = 0
+    static var refused = false, attempts: [Int] = []
+    static func AudioObjectRemovePropertyListener(_ object: Int, _ address: inout Int, _ callback: Int,
+                                                   _ token: UnsafeMutableRawPointer) -> OSStatus {
+        Self.attempts.append(object)
+        return Self.refused && object == 1 ? -1 : kAudioHardwareBadObjectError
+    }
+    // CONFIG
+}
+for refused in [false, true] {
+    MixerTapConfiguration.refused = refused
+    MixerTapConfiguration.attempts = []
+    var config: MixerTapConfiguration? = MixerTapConfiguration()
+    weak var owner: MixerTapConfiguration?
+    owner = config
+    let token = Unmanaged.passRetained(config!).toOpaque()
+    config?.client = token
+    config?.stop()
+    config?.stop()
+    config = nil
+    suite.expect(owner?.rendering.value == 0 && owner?.client == nil, "rendering stops before detach")
+    TapGainEngine.teardownQueue.run()
+    suite.expect(MixerTapConfiguration.attempts == [1, 2] && (owner != nil) == refused,
+                 "every registration is visited and only an unsafe removal retains the callback owner")
+    if owner != nil { Unmanaged<MixerTapConfiguration>.fromOpaque(token).release() }
+}
+
+final class MusicLaunchBlocker {
+    class CFMachPort { var enabled = false, invalid = false }
+    enum CFRunLoopSource { case commonModes }
+    enum EventOption { case cgSessionEventTap, headInsertEventTap, listenOnly }
+    typealias CGEventMask = UInt64
+    typealias CGEventTapCallBack = (Int, Int, CGEvent, UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>?
+    final class CGEvent {
+        static var created: [CFMachPort] = []
+        static func tapCreate(tap: EventOption, place: EventOption, options: EventOption,
+                              eventsOfInterest: UInt64, callback: CGEventTapCallBack, userInfo: UnsafeMutableRawPointer) -> CFMachPort? {
+            let event = CGEvent()
+            suite.expect(eventsOfInterest == 1 << 14 && callback(0, 14, event, nil)?.takeUnretainedValue() === event
+                         && callback(0, 14, event, userInfo) == nil, "media-only mask and callback ownership")
+            let port = CFMachPort()
+            created.append(port)
+            return port
+        }
+        static func tapEnable(tap: CFMachPort, enable: Bool) { tap.enabled = enable }
+    }
+    var mediaKeyTap: CFMachPort?, mediaKeyTapSource: CFRunLoopSource?
+    func handleMediaKeyEvent(type: Int, event: CGEvent) -> Unmanaged<CGEvent>? { nil }
+    func CFMachPortInvalidate(_ port: CFMachPort) { port.invalid = true }
+    func CFMachPortCreateRunLoopSource(_ allocator: CFAllocator?, _ port: CFMachPort, _ order: Int) -> CFRunLoopSource? {
+        CGEvent.created.count == 1 ? nil : .commonModes
+    }
+    func CFRunLoopGetMain() -> Int { 0 }
+    func CFRunLoopAddSource(_ loop: Int, _ source: CFRunLoopSource, _ mode: CFRunLoopSource) {}
+    // MEDIA
+}
+let music = MusicLaunchBlocker()
+music.installMediaKeyTap()
+music.installMediaKeyTap()
+music.installMediaKeyTap()
+let ports = MusicLaunchBlocker.CGEvent.created
+suite.expect(ports.count == 2 && ports[0].invalid && !ports[0].enabled && ports[1].enabled,
+             "source failure invalidates the port, retry succeeds, repeat installation is inert")
+suite.finish()

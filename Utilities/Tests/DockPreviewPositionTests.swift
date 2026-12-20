@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Use the same callback label as the window preview provider.
 
 import AppKit
 import Foundation
@@ -125,7 +126,7 @@ enum DockPreviewPositionTests {
             return nil
         }
         func refreshPreviews(for list: [SwitcherItem], maxPixelSize: CGFloat, excludedAppsKey: String,
-                             completion: @escaping (CGWindowID, CGImage) -> Void) -> Task<Void, Never>? {
+                             onUpdate completion: @escaping (CGWindowID, CGImage) -> Void) -> Task<Void, Never>? {
             Self.keys.append(excludedAppsKey)
             Self.completion = completion
             Self.onCapture?()

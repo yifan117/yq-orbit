@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: build heatmap columns in place and calculate activity ranks from positive samples.
 
 import AppKit
 import SwiftUI
@@ -303,31 +304,37 @@ struct NotchAgentHeatmap: View {
 
     /// Days laid into weeks that start on the reader's first weekday.
     static func columns(_ days: [AgentBucket], calendar: Calendar) -> [[AgentBucket?]] {
-        var weeks: [[AgentBucket?]] = []
-        var current = [AgentBucket?](repeating: nil, count: 7)
-        for day in days {
-            let weekday = (calendar.component(.weekday, from: day.start) - calendar.firstWeekday + 7) % 7
-            if weekday == 0, current.contains(where: { $0 != nil }) {
-                weeks.append(current)
-                current = [AgentBucket?](repeating: nil, count: 7)
+        let first = calendar.firstWeekday
+        var result = [[AgentBucket?]]()
+        for bucket in days {
+            let relative = calendar.component(.weekday, from: bucket.start) - first
+            let row = relative < 0 ? relative + 7 : relative
+            // Only an actual first weekday starts a new column. Sparse
+            // histories may start part way down the first one.
+            if result.isEmpty || row == 0 {
+                result.append(Array(repeating: nil, count: 7))
             }
-            current[weekday] = day
+            result[result.count - 1][row] = bucket
         }
-        if current.contains(where: { $0 != nil }) { weeks.append(current) }
-        return weeks
+        return result
     }
 
-    /// Quartiles of the active days, so one heavy day does not wash out the rest.
     private var thresholds: [Double] {
-        let values = days.map { $0.total.weight(byCost: byCost) }.filter { $0 > 0 }.sorted()
-        guard !values.isEmpty else { return [] }
-        return [0.25, 0.5, 0.75].map { values[min(values.count - 1, Int(Double(values.count) * $0))] }
+        var active = days.compactMap { day -> Double? in
+            let weight = day.total.weight(byCost: byCost)
+            return weight > 0 ? weight : nil
+        }
+        guard !active.isEmpty else { return [] }
+        active.sort()
+        let n = active.count
+        return [active[n / 4], active[n / 2], active[3 * n / 4]]
     }
 
     private func opacity(_ value: Double, levels: [Double]) -> Double {
         guard value > 0 else { return 0.07 }
-        let level = levels.filter { value > $0 }.count
-        return [0.28, 0.45, 0.65, 0.9][min(3, level)]
+        // Equal values stay in the lower band, even at a repeated cut.
+        let rank = levels.prefix(while: { $0 < value }).count
+        return [0.28, 0.45, 0.65, 0.9][rank]
     }
 }
 
@@ -352,19 +359,16 @@ enum AgentMarks {
     }
 
     private static func lookUp(_ provider: AgentProvider) -> Mark? {
-        for identifier in provider.appIdentifiers {
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else { continue }
-            if let bundle = Bundle(url: url) {
-                for name in provider.menuBarImageNames {
-                    if let image = bundle.image(forResource: name) {
-                        image.isTemplate = true
-                        return .template(image)
-                    }
-                }
-            }
-            return .icon(NSWorkspace.shared.icon(forFile: url.path))
+        let workspace = NSWorkspace.shared
+        let installed = provider.appIdentifiers.lazy.compactMap {
+            workspace.urlForApplication(withBundleIdentifier: $0)
         }
-        return nil
+        guard let url = installed.first else { return nil }
+        let bundle = Bundle(url: url)
+        let marks = provider.menuBarImageNames.lazy.compactMap { bundle?.image(forResource: $0) }
+        guard let template = marks.first else { return .icon(workspace.icon(forFile: url.path)) }
+        template.isTemplate = true
+        return .template(template)
     }
 }
 

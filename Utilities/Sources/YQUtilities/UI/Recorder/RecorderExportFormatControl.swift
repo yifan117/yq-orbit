@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Unified GIF scale choices and draft submission across export controls.
 
 import SwiftUI
 
@@ -41,13 +42,23 @@ struct RecorderExportSizeControl: View {
     private var formatStrings: RecorderExportFormatStrings { FeatureStrings.recorderExportFormat(l10n.language) }
     private var isGIF: Bool { model.document.resolvedExportFormat == .gif }
 
+    private enum Scale: Int, CaseIterable {
+        case high = 100, balanced = 75, small = 50
+    }
+
     private func gifTitle(_ percent: Int) -> String {
-        switch percent {
-        case 100: return strings.qualityHigh
-        case 75: return strings.qualityBalanced
-        case 50: return strings.qualitySmall
-        default: return formatStrings.customSize
+        switch Scale(rawValue: percent) {
+        case .high: return strings.qualityHigh
+        case .balanced: return strings.qualityBalanced
+        case .small: return strings.qualitySmall
+        case nil: return formatStrings.customSize
         }
+    }
+
+    private var scaleChoices: [Int] {
+        let selected = model.document.resolvedGIFScalePercent
+        let presets = Scale.allCases.map(\.rawValue)
+        return Scale(rawValue: selected) == nil ? presets + [selected] : presets
     }
 
     private func dimensions(_ size: CGSize) -> String {
@@ -70,12 +81,8 @@ struct RecorderExportSizeControl: View {
                 Picker(formatStrings.gifSize, selection: Binding(
                     get: { model.document.resolvedGIFScalePercent },
                     set: { model.setGIFScalePercent($0) })) {
-                    ForEach([100, 75, 50], id: \.self) { percent in
+                    ForEach(scaleChoices, id: \.self) { percent in
                         Text(gifTitle(percent) + " (\(percent)%)").tag(percent)
-                    }
-                    if ![100, 75, 50].contains(model.document.resolvedGIFScalePercent) {
-                        Text(formatStrings.customSize + " (\(model.document.resolvedGIFScalePercent)%)")
-                            .tag(model.document.resolvedGIFScalePercent)
                     }
                 }
                 .pickerStyle(.inline)
@@ -89,9 +96,7 @@ struct RecorderExportSizeControl: View {
                     get: { model.document.quality },
                     set: { value in
                         guard !model.isExporting else { return }
-                        var next = model.document
-                        next.quality = value
-                        model.document = next
+                        model.document.quality = value
                     })) {
                     // Each preset says what it trades, since the choice is
                     // also one of how long saving takes.
@@ -137,14 +142,9 @@ struct RecorderExportSizeControl: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                HStack {
-                    Spacer()
-                    Button(strings.cancelButton, role: .cancel) { showsCustom = false }
-                    Button(FeatureStrings.screenshot(l10n.language).done) {
-                        model.setGIFScalePercent(Int(draftPercent))
-                        showsCustom = false
-                    }
-                    .keyboardShortcut(.defaultAction)
+                RecorderExportActions(presented: $showsCustom, cancel: strings.cancelButton,
+                                      done: FeatureStrings.screenshot(l10n.language).done) {
+                    model.setGIFScalePercent(Int(draftPercent))
                 }
             }
             .padding(18)
@@ -207,21 +207,35 @@ struct RecorderGIFFrameRateControl: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                HStack {
-                    Spacer()
-                    Button(FeatureStrings.recorder(l10n.language).cancelButton, role: .cancel) {
-                        isPresented = false
-                    }
-                    Button(FeatureStrings.screenshot(l10n.language).done) {
-                        model.setGIFFrameRate(Int(draftRate))
-                        isPresented = false
-                    }
-                    .keyboardShortcut(.defaultAction)
+                RecorderExportActions(presented: $isPresented,
+                                      cancel: FeatureStrings.recorder(l10n.language).cancelButton,
+                                      done: FeatureStrings.screenshot(l10n.language).done) {
+                    model.setGIFFrameRate(Int(draftRate))
                 }
             }
             .padding(18)
             .frame(width: 280)
             .disabled(model.isExporting)
+        }
+    }
+}
+
+/// Keep the draft local to each popover. Only Done submits an undoable change.
+struct RecorderExportActions: View {
+    @Binding var presented: Bool
+    let cancel: String
+    let done: String
+    let commit: () -> Void
+
+    var body: some View {
+        HStack {
+            Spacer()
+            Button(cancel, role: .cancel) { presented = false }
+            Button(done) {
+                commit()
+                presented = false
+            }
+            .keyboardShortcut(.defaultAction)
         }
     }
 }

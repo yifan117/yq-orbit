@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Separate release decoding, download staging and stream errors.
 
 import AppKit
 import Combine
@@ -119,9 +120,7 @@ final class UpdateService: ObservableObject {
             lastChecked = Date()
             return
         }
-        if case .checking = state { return }
-        if case .downloading = state { return }
-        if case .installing = state { return }
+        guard !busy else { return }
         state = .checking
 
         let endpoint = includeBetaUpdates
@@ -136,63 +135,43 @@ final class UpdateService: ObservableObject {
         URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
             guard let self else { return }
             DispatchQueue.main.async {
-                self.lastChecked = Date()
-                guard let data, error == nil else {
-                    self.availableNotes = nil
-                    self.state = .failed(error?.localizedDescription ?? "-")
-                    return
-                }
-
-                let releases: [GitHubRelease]
-                if self.includeBetaUpdates {
-                    releases = (try? JSONDecoder().decode([GitHubRelease].self, from: data)) ?? []
-                } else if let single = try? JSONDecoder().decode(GitHubRelease.self, from: data) {
-                    releases = [single]
-                } else {
-                    releases = []
-                }
-
-                guard !releases.isEmpty else {
-                    self.availableNotes = nil
-                    self.state = .failed(error?.localizedDescription ?? "-")
-                    return
-                }
-
-                let candidates = releases.map { rel -> UpdateServiceSupport.ReleaseCandidate in
-                    let asset = rel.assets.first { $0.name.hasSuffix(".dmg") }
-                    return UpdateServiceSupport.ReleaseCandidate(
-                        tagName: rel.tagName,
-                        isPrerelease: rel.prerelease ?? false,
-                        isDraft: rel.draft ?? false,
-                        dmgURL: asset?.browserDownloadURL,
-                        dmgExpectedBytes: asset?.size,
-                        body: rel.body
-                    )
-                }
-
-                if let chosen = UpdateServiceSupport.selectUpdate(
-                    from: candidates,
-                    currentVersion: AppInfo.version,
-                    includeBetas: self.includeBetaUpdates
-                ) {
-                    let versionClean = chosen.tagName.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
-                    self.downloadURL = chosen.dmgURL
-                    self.downloadExpectedBytes = chosen.dmgExpectedBytes
-                    self.availableNotes = ReleaseNotes.inAppUpdateNotes(from: chosen.body)
-                    self.state = .available(version: versionClean)
-                    // Notify once per distinct release, not on every hourly re-check.
-                    if !manual, versionClean != self.notifiedVersion {
-                        self.notifiedVersion = versionClean
-                        let s = L10n.shared.s
-                        Notifier.post(title: s.updateNotifyTitle,
-                                      body: "\(s.updateAvailablePrefix) \(versionClean)")
-                    }
-                } else {
-                    self.availableNotes = nil
-                    self.state = .upToDate
-                }
+                self.acceptReleaseResponse(data, error: error, manual: manual)
             }
         }.resume()
+    }
+
+    private var busy: Bool {
+        switch state {
+        case .checking, .downloading, .installing: return true
+        default: return false
+        }
+    }
+
+    private func acceptReleaseResponse(_ data: Data?, error: Error?, manual: Bool) {
+        lastChecked = Date()
+        guard let data, error == nil,
+              let releases = try? GitHubRelease.decode(data, multiple: includeBetaUpdates),
+              !releases.isEmpty else {
+            availableNotes = nil
+            state = .failed(error?.localizedDescription ?? "-")
+            return
+        }
+        let offers = releases.map(\.offer)
+        guard let next = UpdateServiceSupport.selectUpdate(from: offers, currentVersion: AppInfo.version,
+                                                          includeBetas: includeBetaUpdates) else {
+            availableNotes = nil
+            state = .upToDate
+            return
+        }
+        let version = next.tagName.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+        downloadURL = next.dmgURL
+        downloadExpectedBytes = next.dmgExpectedBytes
+        availableNotes = ReleaseNotes.inAppUpdateNotes(from: next.body)
+        state = .available(version: version)
+        guard !manual && version != notifiedVersion else { return }
+        notifiedVersion = version
+        let strings = L10n.shared.s
+        Notifier.post(title: strings.updateNotifyTitle, body: "\(strings.updateAvailablePrefix) \(version)")
     }
 
     /// Re-checks only if the last check is stale — called when the app reactivates
@@ -201,10 +180,7 @@ final class UpdateService: ObservableObject {
     func checkIfStale(maxAge: TimeInterval = 15 * 60) {
         if AppInfo.isDeveloperBuild { return }
         guard !AppInfo.managedByOrbit, autoCheckEnabled else { return }
-        switch state {
-        case .checking, .downloading, .installing: return
-        default: break
-        }
+        guard !busy else { return }
         if let last = lastChecked, Date().timeIntervalSince(last) < maxAge { return }
         check(manual: false)
     }
@@ -237,80 +213,62 @@ final class UpdateService: ObservableObject {
 
         let expectedBytes = downloadExpectedBytes
         let byteLimit = UpdateInstallerSupport.downloadByteLimit(expectedBytes: expectedBytes)
-        let delegate: BoundedUpdateDownloadDelegate
         do {
-            delegate = try BoundedUpdateDownloadDelegate(
+            let receiver = try BoundedUpdateDownloadDelegate(
                 byteLimit: byteLimit,
-                progress: { [weak self] receivedBytes, responseExpectedBytes in
-                    let totalBytes = expectedBytes ?? responseExpectedBytes
-                    guard let totalBytes, totalBytes > 0 else { return }
-                    let fraction = min(Double(receivedBytes) / Double(totalBytes), 1)
+                progress: { [weak self] received, advertised in
+                    guard let total = expectedBytes ?? advertised, total > 0 else { return }
+                    let percent = min(1, Double(received) / Double(total))
                     DispatchQueue.main.async {
-                        guard let self, case let .downloading(current) = self.state else { return }
-                        if UpdateInstallerSupport.progressStepAdvanced(from: current, to: fraction) {
-                            self.state = .downloading(progress: fraction)
-                        }
+                        guard let self, case .downloading(let previous) = self.state,
+                              UpdateInstallerSupport.progressStepAdvanced(from: previous, to: percent) else { return }
+                        self.state = .downloading(progress: percent)
                     }
                 },
-                completion: { [weak self] tempURL, response, error in
+                completion: { [weak self] location, response, error in
                     guard let self else { return }
                     self.downloadSession?.finishTasksAndInvalidate()
-                    DispatchQueue.main.async {
-                        self.downloadSession = nil
-                    }
-                    guard let tempURL, error == nil else {
-                        DispatchQueue.main.async {
-                            self.state = offered.map { State.available(version: $0) }
-                                ?? .failed(error?.localizedDescription ?? "-")
-                        }
+                    DispatchQueue.main.async { self.downloadSession = nil }
+                    guard let location, error == nil else {
+                        self.restoreOffer(offered, message: error?.localizedDescription ?? "-")
                         return
                     }
-                    // A response that cannot be the asset is dropped here, before it is
-                    // moved out of the scratch space and mounted. The installer still
-                    // verifies the signature; this only keeps a wrong body from getting
-                    // that far.
-                    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                    let received = (try? FileManager.default.attributesOfItem(atPath: tempURL.path))
-                        .flatMap { $0[.size] as? NSNumber }?.int64Value ?? 0
-                    guard UpdateInstallerSupport.downloadIsUsable(status: status,
-                                                                  receivedBytes: received,
-                                                                  expectedBytes: expectedBytes) else {
-                        try? FileManager.default.removeItem(at: tempURL)
-                        DispatchQueue.main.async {
-                            self.state = offered.map { State.available(version: $0) }
-                                ?? .failed("HTTP \(status)")
-                        }
-                        return
-                    }
-                    // Move out of the session's scratch space before handing off.
-                    let dmgURL = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("YQUtilities-update.dmg")
-                    try? FileManager.default.removeItem(at: dmgURL)
-                    do {
-                        try FileManager.default.moveItem(at: tempURL, to: dmgURL)
-                    } catch {
-                        DispatchQueue.main.async {
-                            self.state = offered.map { State.available(version: $0) }
-                                ?? .failed(error.localizedDescription)
-                        }
-                        return
-                    }
-                    DispatchQueue.main.async {
-                        self.state = .installing
-                        self.launchInstaller(dmgPath: dmgURL.path, offered: offered)
-                    }
+                    self.stageDownload(location, response: response, expected: expectedBytes, offered: offered)
                 })
-        } catch {
-            DispatchQueue.main.async {
-                self.state = offered.map { State.available(version: $0) }
-                    ?? .failed(error.localizedDescription)
-            }
+            let session = URLSession(configuration: .default, delegate: receiver, delegateQueue: nil)
+            downloadSession = session
+            session.dataTask(with: downloadURL).resume()
+        } catch { restoreOffer(offered, message: error.localizedDescription) }
+    }
+
+    private func restoreOffer(_ version: String?, message: String) {
+        DispatchQueue.main.async {
+            self.state = version.map { .available(version: $0) } ?? .failed(message)
+        }
+    }
+
+    private func stageDownload(_ file: URL, response: URLResponse?, expected: Int64?, offered: String?) {
+        let files = FileManager.default
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let attributes = try? files.attributesOfItem(atPath: file.path)
+        let length = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        guard UpdateInstallerSupport.downloadIsUsable(status: code, receivedBytes: length, expectedBytes: expected)
+        else {
+            try? files.removeItem(at: file)
+            restoreOffer(offered, message: "HTTP \(code)")
             return
         }
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
-        downloadSession = session
-        let task = session.dataTask(with: downloadURL)
-        task.resume()
+        let target = files.temporaryDirectory.appendingPathComponent("YQUtilities-update.dmg")
+        try? files.removeItem(at: target)
+        do { try files.moveItem(at: file, to: target) }
+        catch {
+            restoreOffer(offered, message: error.localizedDescription)
+            return
+        }
+        DispatchQueue.main.async {
+            self.state = .installing
+            self.launchInstaller(dmgPath: target.path, offered: offered)
+        }
     }
 
     /// Hands the swap to a detached shell script: it waits for this process to
@@ -320,32 +278,24 @@ final class UpdateService: ObservableObject {
     /// writable by this user (standard account with the app in /Applications),
     /// the script runs through an admin prompt instead of failing silently.
     private func launchInstaller(dmgPath: String, offered: String?) {
-        let appPath = Bundle.main.bundlePath
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let fm = FileManager.default
-
-        guard let resultURL = Self.installResultURL, let expectedVersion = offered else {
-            abortInstall(dmgPath: dmgPath, offered: offered)
-            return
+        guard let result = Self.installResultURL, let version = offered else {
+            return abortInstall(dmgPath: dmgPath, offered: offered)
         }
-        try? fm.createDirectory(at: resultURL.deletingLastPathComponent(),
-                                withIntermediateDirectories: true)
-        try? fm.removeItem(at: resultURL)
-        try? fm.removeItem(at: resultURL.appendingPathExtension("progress"))
-
-        let appDirectory = (appPath as NSString).deletingLastPathComponent
-        let lastFailure = UserDefaults.standard.string(forKey: DefaultsKey.updateLastInstallFailure)
-        if fm.isWritableFile(atPath: appDirectory),
-           !UpdateInstallerSupport.shouldForceAdminInstall(afterFailureCode: lastFailure) {
-            launchUserInstaller(appPath: appPath, dmgPath: dmgPath, pid: pid,
-                                resultPath: resultURL.path, expectedVersion: expectedVersion)
-        } else {
-            // Either the folder is not writable, or the last attempt died at
-            // the copy/swap step: retry with admin rights instead of failing
-            // the same way twice.
-            launchAdminInstaller(appPath: appPath, dmgPath: dmgPath, pid: pid,
-                                 resultPath: resultURL.path, expectedVersion: expectedVersion)
+        let files = FileManager.default
+        try? files.createDirectory(at: result.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for marker in [result, result.appendingPathExtension("progress")] {
+            try? files.removeItem(at: marker)
         }
+
+        // Only the launch mechanism differs. Both routes must verify the same
+        // offered version and write back to the same marker.
+        let app = Bundle.main.bundlePath
+        let directory = (app as NSString).deletingLastPathComponent
+        let failure = UserDefaults.standard.string(forKey: DefaultsKey.updateLastInstallFailure)
+        let needsAdmin = !files.isWritableFile(atPath: directory)
+            || UpdateInstallerSupport.shouldForceAdminInstall(afterFailureCode: failure)
+        let launch = needsAdmin ? launchAdminInstaller : launchUserInstaller
+        launch(app, dmgPath, ProcessInfo.processInfo.processIdentifier, result.path, version)
     }
 
     private func launchUserInstaller(appPath: String, dmgPath: String, pid: Int32,
@@ -455,29 +405,28 @@ final class UpdateService: ObservableObject {
 
     private func consumeInstallResult() {
         guard let url = Self.installResultURL else { return }
-        // A leftover progress file means an installer died mid-run (or is
-        // still running right now); it is never a finished verdict.
-        try? FileManager.default.removeItem(at: url.appendingPathExtension("progress"))
+        // Progress alone is inconclusive. Consume only a readable verdict.
+        let files = FileManager.default
+        try? files.removeItem(at: url.appendingPathExtension("progress"))
         guard let marker = try? String(contentsOf: url, encoding: .utf8) else { return }
-        try? FileManager.default.removeItem(at: url)
-        guard let code = UpdateInstallerSupport.installFailureCode(fromMarker: marker) else {
-            // The swap finished: this launch IS the new version, so any
-            // remembered failure no longer applies.
-            UserDefaults.standard.removeObject(forKey: DefaultsKey.updateLastInstallFailure)
-            return
+        try? files.removeItem(at: url)
+
+        let key = DefaultsKey.updateLastInstallFailure
+        if let code = UpdateInstallerSupport.installFailureCode(fromMarker: marker) {
+            UserDefaults.standard.set(code, forKey: key)
+            reportInstallFailure(code)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
         }
-        // Remember the failing step so the next attempt can route around it
-        // (copy/swap failures retry through the admin prompt), and check
-        // again soon so the update offer comes right back instead of
-        // looking silently dropped.
-        UserDefaults.standard.set(code, forKey: DefaultsKey.updateLastInstallFailure)
-        let s = L10n.shared.s
-        Notifier.post(title: s.updateNotifyTitle,
-                      body: "\(s.updateInstallFailedBody) (\(code))")
-        if !AppInfo.isDeveloperBuild {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                self?.check(manual: false)
-            }
+    }
+
+    private func reportInstallFailure(_ code: String) {
+        let strings = L10n.shared.s
+        Notifier.post(title: strings.updateNotifyTitle, body: "\(strings.updateInstallFailedBody) (\(code))")
+        guard !AppInfo.isDeveloperBuild else { return }
+        // Restore the offer after launch without keeping the service alive.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            self?.check(manual: false)
         }
     }
 
@@ -502,8 +451,7 @@ final class BoundedUpdateDownloadDelegate: NSObject, URLSessionDataDelegate {
     private var responseExpectedBytes: Int64?
     private var receivedBytes: Int64 = 0
     private var completed = false
-    private var exceededLimit = false
-    private var writeError: Error?
+    private var streamFailure: Error?
 
     init(byteLimit: Int64,
          progress: @escaping (Int64, Int64?) -> Void,
@@ -542,19 +490,15 @@ final class BoundedUpdateDownloadDelegate: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession,
                     dataTask: URLSessionDataTask,
                     didReceive data: Data) {
-        guard writeError == nil, !exceededLimit else { return }
-        let chunkBytes = Int64(data.count)
-        guard chunkBytes <= byteLimit - receivedBytes else {
-            exceededLimit = true
-            dataTask.cancel()
-            return
-        }
+        guard streamFailure == nil else { return }
         do {
+            let remaining = byteLimit - receivedBytes
+            guard data.count <= remaining else { throw POSIXError(.EFBIG) }
             try fileHandle.write(contentsOf: data)
-            receivedBytes += chunkBytes
+            receivedBytes += Int64(data.count)
             progress(receivedBytes, responseExpectedBytes)
         } catch {
-            writeError = error
+            streamFailure = error
             dataTask.cancel()
         }
     }
@@ -562,33 +506,13 @@ final class BoundedUpdateDownloadDelegate: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession,
                     task: URLSessionTask,
                     didCompleteWithError error: Error?) {
-        let closeError: Error?
-        do {
-            try fileHandle.close()
-            closeError = nil
-        } catch {
-            closeError = error
-        }
-        if let writeError {
-            complete(location: nil, response: response, error: writeError)
-        } else if exceededLimit {
-            complete(location: nil, response: response, error: POSIXError(.EFBIG))
-        } else if let error {
-            complete(location: nil, response: response, error: error)
-        } else if let closeError {
-            complete(location: nil, response: response, error: closeError)
-        } else {
-            complete(location: fileURL, response: response, error: nil)
-        }
-    }
-
-    private func complete(location: URL?, response: URLResponse?, error: Error?) {
+        var failure = streamFailure ?? error
+        do { try fileHandle.close() }
+        catch { if failure == nil { failure = error } }
         guard !completed else { return }
         completed = true
-        if location == nil {
-            try? FileManager.default.removeItem(at: fileURL)
-        }
-        completion(location, response, error)
+        if failure != nil { try? FileManager.default.removeItem(at: fileURL) }
+        completion(failure == nil ? fileURL : nil, response, failure)
     }
 }
 
@@ -601,6 +525,17 @@ private struct GitHubRelease: Decodable {
     let assets: [Asset]
     let body: String?
 
+    static func decode(_ metadata: Data, multiple: Bool) throws -> [Self] {
+        let decoder = JSONDecoder()
+        if multiple { return try decoder.decode([Self].self, from: metadata) }
+        return [try decoder.decode(Self.self, from: metadata)]
+    }
+
+    var offer: UpdateServiceSupport.ReleaseCandidate {
+        let image = assets.first { $0.name.hasSuffix(".dmg") }
+        return .init(tagName: tagName, isPrerelease: prerelease ?? false, isDraft: draft ?? false,
+                     dmgURL: image?.browserDownloadURL, dmgExpectedBytes: image?.size, body: body)
+    }
     enum CodingKeys: String, CodingKey {
         case tagName = "tag_name"
         case prerelease

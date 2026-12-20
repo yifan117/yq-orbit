@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Tie disabled tap recovery to its lifecycle snapshot and unwind resources before restarting.
 
 import AppKit
 import ApplicationServices
@@ -131,17 +132,12 @@ final class MouseClickDebounceService {
     private func runEventTap() {
         autoreleasepool {
             let runLoop = CFRunLoopGetCurrent()
-            lifecycleLock.withLock {
+            defer { finishEventTapThread() }
+            let cancelled = lifecycleLock.withLock {
                 tapRunLoop = runLoop
+                return shouldStopTapThread
             }
-            let shouldStopBeforeCreatingTap = lifecycleLock.withLock {
-                shouldStopTapThread
-            }
-            guard !shouldStopBeforeCreatingTap else {
-                finishEventTapThread()
-                return
-            }
-
+            guard !cancelled else { return }
             guard let tap = CGEvent.tapCreate(
                 tap: .cghidEventTap,
                 place: .headInsertEventTap,
@@ -154,32 +150,19 @@ final class MouseClickDebounceService {
                     return service.handle(type: type, event: event)
                 },
                 userInfo: Unmanaged.passUnretained(self).toOpaque()
-            ) else {
-                finishEventTapThread()
-                return
-            }
+            ) else { return }
 
             let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-            lifecycleLock.withLock {
-                self.tap = tap
-            }
+            lifecycleLock.withLock { self.tap = tap }
             CFRunLoopAddSource(runLoop, source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-
-            let shouldStop = lifecycleLock.withLock { shouldStopTapThread }
-            if shouldStop {
+            defer {
                 CGEvent.tapEnable(tap: tap, enable: false)
-            } else {
-                CFRunLoopRun()
+                CFRunLoopRemoveSource(runLoop, source, .commonModes)
+                CFMachPortInvalidate(tap)
+                eventLock.withLock { state.reset() }
             }
-
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFRunLoopRemoveSource(runLoop, source, .commonModes)
-            CFMachPortInvalidate(tap)
-            eventLock.withLock {
-                state.reset()
-            }
-            finishEventTapThread()
+            CGEvent.tapEnable(tap: tap, enable: true)
+            if !lifecycleLock.withLock({ shouldStopTapThread }) { CFRunLoopRun() }
         }
     }
 
@@ -237,36 +220,32 @@ final class MouseClickDebounceService {
         sleepObservers.removeAll()
     }
 
+    private func recoverDisabledTap(_ recoveryGeneration: UInt) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lifecycleLock.withLock({
+                recoveryGeneration == self.lifecycleGeneration
+            }) else { return }
+            self.stop()
+            self.syncWithPreferences()
+        }
+    }
+
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             eventLock.withLock {
                 state.reset()
             }
-            let stopping = lifecycleLock.withLock { shouldStopTapThread }
-            let shouldRearm = eventLock.withLock { config.enabled }
-                && SessionActivity.shared.isActive
-                && AXIsProcessTrusted()
-                && !stopping
-            let currentTap = lifecycleLock.withLock { tap }
-            if shouldRearm, let currentTap {
-                CGEvent.tapEnable(tap: currentTap, enable: true)
-            } else if !stopping {
-                // stop() switches the tap off itself, and that can still be
-                // reported here like a disable by the system. Its generation
-                // is already the current one, so the check below would let
-                // the recovery through and start the tap again under a
-                // suspend(), which Cleaning Mode counts on.
-                let recoveryGeneration = lifecycleLock.withLock { lifecycleGeneration }
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    let isCurrent = self.lifecycleLock.withLock {
-                        recoveryGeneration == self.lifecycleGeneration
-                    }
-                    guard isCurrent else { return }
-                    self.stop()
-                    self.syncWithPreferences()
-                }
+            let snapshot = lifecycleLock.withLock {
+                (stopping: shouldStopTapThread, port: tap, generation: lifecycleGeneration)
             }
+            let allowed = eventLock.withLock { config.enabled }
+                && SessionActivity.shared.isActive && AXIsProcessTrusted()
+            guard !snapshot.stopping else { return Unmanaged.passUnretained(event) }
+            guard let port = snapshot.port, allowed else {
+                recoverDisabledTap(snapshot.generation)
+                return Unmanaged.passUnretained(event)
+            }
+            CGEvent.tapEnable(tap: port, enable: true)
             return Unmanaged.passUnretained(event)
         }
 

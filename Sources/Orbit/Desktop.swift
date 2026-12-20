@@ -144,16 +144,56 @@ enum Tiling: String, CaseIterable {
     else { return nil }
     return point
   }
+  private static func size(_ window: AXUIElement) -> CGSize? {
+    var value: CFTypeRef?
+    var size = CGSize.zero
+    guard
+      AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &value) == .success,
+      let value, CFGetTypeID(value) == AXValueGetTypeID(),
+      AXValueGetValue(value as! AXValue, .cgSize, &size)
+    else { return nil }
+    return size
+  }
   @MainActor func apply(_ window: AXUIElement?, screen: NSScreen?) -> Bool {
-    guard let window, let screen, let main = NSScreen.screens.first else { return false }
-    var rect = frame(screen.visibleFrame, top: main.frame.maxY)
-    guard let size = AXValueCreate(.cgSize, &rect.size),
-      let point = AXValueCreate(.cgPoint, &rect.origin)
+    guard let window, let screen, let main = NSScreen.screens.first,
+      var original = Self.size(window), var origin = Self.position(window)
     else { return false }
-    _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, size)
-    let moved = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, point)
-    return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, size) == .success
-      && moved == .success
+    var rect = frame(screen.visibleFrame, top: main.frame.maxY)
+    let bounds = Self.fill.frame(screen.visibleFrame, top: main.frame.maxY)
+    guard let size = AXValueCreate(.cgSize, &rect.size),
+      let point = AXValueCreate(.cgPoint, &rect.origin),
+      AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, size) == .success
+    else { return false }
+
+    // AppKit can limit a resize to the remaining screen space, reserving a point at the Dock.
+    func fits(_ measured: CGSize, at position: CGPoint) -> Bool {
+      func fitsAxis(_ length: CGFloat, target: CGFloat, room: CGFloat) -> Bool {
+        length == target || (length < target && (0...1).contains(room - length))
+      }
+      return fitsAxis(measured.width, target: rect.width, room: bounds.maxX - position.x)
+        && fitsAxis(measured.height, target: rect.height, room: bounds.maxY - position.y)
+    }
+
+    let actual = Self.size(window)
+    if let actual {
+      let ready = fits(actual, at: rect.origin)
+      // Retry after positioning only when a real resize stopped at the screen edge.
+      if ready || (actual != original && fits(actual, at: origin)),
+        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, point) == .success
+      {
+        if ready { return true }
+        if AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, size) == .success,
+          let final = Self.size(window), fits(final, at: rect.origin)
+        { return true }
+        if let previous = AXValueCreate(.cgPoint, &origin) {
+          _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, previous)
+        }
+      }
+    }
+    if actual != original, let restore = AXValueCreate(.cgSize, &original) {
+      _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, restore)
+    }
+    return false
   }
 }
 
@@ -226,7 +266,7 @@ struct TileView: View {
       { _, _, context in
         guard let context else { return OSStatus(eventNotHandledErr) }
         let controller = Unmanaged<DesktopController>.fromOpaque(context).takeUnretainedValue()
-        DispatchQueue.main.async { controller.palette() }
+        DispatchQueue.main.async { controller.palette(deliberate: true) }
         return noErr
       }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &keyHandler)
     let key = EventHotKeyID(signature: 0x4F52_4254, id: 1)
@@ -250,7 +290,7 @@ struct TileView: View {
           if flags == [.control, .option], event.keyCode == kVK_ANSI_K,
             NSApp.modalWindow == nil, self?.unlockTime == nil
           {
-            if !event.isARepeat { self?.palette() }
+            if !event.isARepeat { self?.palette(deliberate: true) }
             return nil
           }
           return event
@@ -264,7 +304,7 @@ struct TileView: View {
     installAlerts()
   }
 
-  func palette(tool: Tool? = nil) {
+  func palette(tool: Tool? = nil, deliberate: Bool = false, tab: Tab = .tools) {
     guard NSApp.modalWindow == nil, unlockTime == nil else { return }
     // Keep the existing notch mounted when a menu selection opens a tool.
     app.pendingOpen?.cancel()
@@ -275,12 +315,13 @@ struct TileView: View {
     app.pinnedIsland = true
     state.search = ""
     state.tool = tool
-    state.select(.tools, reduceMotion: true)
+    if deliberate { state.prepareFirstOpen(hasCompanion: OrbitUtilities.shared.bundle != nil) }
+    state.select(tab, reduceMotion: true)
     state.expanded = true
     app.layout()
     app.notch.orderFrontRegardless()
     app.notch.makeKey()
-    guard tool == nil else { return }
+    guard tab == .tools, tool == nil else { return }
     // Mount the search field before requesting focus, including on a cold open.
     app.notch.contentView?.layoutSubtreeIfNeeded()
     DispatchQueue.main.async { [weak self] in

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Use the same event type for the test callback and the hotkey lookup.
 
 import AppKit
 import Carbon.HIToolbox
@@ -19,6 +20,7 @@ enum ShortcutClearingTests {
     }
 
     typealias EventHotKeyRef = Int
+    typealias EventRef = Int
     typealias EventHandlerRef = Int
 
     struct RegisteredKey: Equatable {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Check cancellation at GIF decode and publication.
 
 import AppKit
 import Carbon.HIToolbox
@@ -1246,8 +1247,9 @@ enum RecorderFeatureTests {
         let copyGIFSource = recorderControllerSource.components(separatedBy: "func copyGIF()").last?
             .components(separatedBy: "\n    func ").first ?? ""
         let clipboardLaneBody = copyGIFSource.components(separatedBy: "GeneralPasteboardAccess.shared.async({")
-            .dropFirst().first?.components(separatedBy: "}) {").first ?? ""
-        suite.expect(clipboardLaneBody.contains("RecorderGIFClipboard.publish(fileURL: url)"),
+            .dropFirst().first?.components(separatedBy: "}, then:").first ?? ""
+        suite.expect(copyGIFSource.contains("let allowed = { !publication.isCancelled }")
+                && clipboardLaneBody.contains("allowed() && RecorderGIFClipboard.publish(fileURL: url, shouldPublish: allowed)"),
                "Copy as GIF checks and publishes the file on the pasteboard lane, off the main thread")
         let blurredDocument = RecorderEditDocument.decoded(
             RecorderEditDocument(blurs: [blur]).encoded())

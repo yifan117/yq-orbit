@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Reconcile login registration results with pending approval and stored intent.
 
 import Foundation
 import ServiceManagement
@@ -57,11 +58,9 @@ enum LaunchAtLogin {
                            completion: @escaping (LaunchAtLoginSupport.Registration, Error?) -> Void) {
         operationQueue.async {
             let failure: Error?
-            do {
-                try setEnabledNow(enabled)
-                failure = nil
-            } catch {
-                failure = error
+            switch Result(catching: { try setEnabledNow(enabled) }) {
+            case .success: failure = nil
+            case .failure(let error): failure = error
             }
             let current = registration
             DispatchQueue.main.async { completion(current, failure) }
@@ -71,32 +70,16 @@ enum LaunchAtLogin {
     private static func setEnabledNow(_ enabled: Bool) throws {
         if enabled, locationIsUnstable { throw UnstableLocationError() }
         UserDefaults.standard.set(enabled, forKey: DefaultsKey.launchAtLoginWanted)
-        var failure: Error?
-        do {
-            if enabled {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
-            }
-        } catch {
-            failure = error
+        let result = Result {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
         }
-        // Registering over an item the user switched off in System Settings
-        // leaves the app closed at login whether or not the call reports an
-        // error. Only the user can approve it there, so the wish stays stored
-        // and the message says where to finish the job.
-        if enabled, registration == .needsApproval { throw NeedsApprovalError() }
-        // Only surface failures that leave the system out of step with the
-        // user's choice. Unregistering an item that was already gone reports
-        // an error even though the end state is exactly what the user asked
-        // for.
-        if let failure, isEnabled != enabled {
-            // The stored intent must match what the user actually got;
-            // keeping the failed wish would make the startup repair register
-            // an item the UI showed as off.
-            UserDefaults.standard.set(isEnabled, forKey: DefaultsKey.launchAtLoginWanted)
-            throw failure
-        }
+        // Approval takes precedence over the registration error and retains
+        // the requested preference even if the login item is still inactive.
+        if enabled && registration == .needsApproval { throw NeedsApprovalError() }
+        guard case .failure(let error) = result, isEnabled != enabled else { return }
+        UserDefaults.standard.set(isEnabled, forKey: DefaultsKey.launchAtLoginWanted)
+        throw error
     }
 
     /// Redoes a registration the system lost and adopts an enable made in

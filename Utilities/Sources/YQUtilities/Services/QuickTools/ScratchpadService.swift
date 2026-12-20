@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separated editor commands, tab persistence and panel event handling.
 
 import AppKit
 import Carbon.HIToolbox
@@ -43,8 +44,7 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
     private let hotkey = QuickToolHotkey(id: 18)
     private var panel: NSPanel?
     private var keyMonitor: Any?
-    private var localClickMonitor: Any?
-    private var outsideClickMonitor: Any?
+    private let clicks = QuickPanelClicks()
     private weak var textView: NSTextView?
     private var pendingSave: DispatchWorkItem?
     private var document: ScratchpadDocument?
@@ -88,13 +88,10 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
     /// always lands the caret in the text.
     func toggle() {
         guard !modalInteractionActive else { return }
-        if NotchService.shared.showScratchpad(toggle: true) {
-            if isVisible { hide() }
-            return
-        }
-        if isVisible, panel?.isKeyWindow == true {
+        let routedToIsland = NotchService.shared.showScratchpad(toggle: true)
+        if isVisible && (routedToIsland || panel?.isKeyWindow == true) {
             hide()
-        } else {
+        } else if !routedToIsland {
             show()
         }
     }
@@ -115,24 +112,24 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
         marksExpanded = false
         isPinned = !closesOnClickOutside
         guard loadApplyingRetention() else {
-            QuickToolHUD.show(
-                icon: "exclamationmark.triangle",
-                message: FeatureStrings.scratchpad(L10n.shared.language).loadFailed)
+            let strings = FeatureStrings.scratchpad(L10n.shared.language)
+            QuickToolHUD.show(icon: "exclamationmark.triangle", message: strings.loadFailed)
             return
         }
-        let panel = ensurePanel()
-        installMonitors(for: panel)
-        // The pad keeps the spot and size the user gave it while the app
-        // runs; it only re-centers when that spot is no longer on any screen.
-        if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(panel.frame) }) {
-            center(panel)
-        }
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
+        presentFloatingPad()
+    }
+
+    private func presentFloatingPad() {
+        let window = ensurePanel()
+        installMonitors(for: window)
+        let onScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(window.frame) }
+        if !onScreen { center(window) }
+        window.alphaValue = 0
+        window.orderFrontRegardless()
         focusText(requiresKeyWindow: false)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.13
-            panel.animator().alphaValue = 1
+            window.animator().alphaValue = 1
         }
     }
 
@@ -173,19 +170,15 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
             flushSave()
             return true
         }
-        let defaults = UserDefaults.standard
-        let defaultName = FeatureStrings.scratchpad(L10n.shared.language).pageTitle
-        let retention = ScratchpadRetention.sanitized(
-            defaults.string(forKey: DefaultsKey.scratchpadRetention))
-        do {
-            let loaded = try store.load(defaultName: defaultName, retention: retention, now: Date())
-            apply(loaded)
-            hasLoaded = true
-            return true
-        } catch {
+        let name = FeatureStrings.scratchpad(L10n.shared.language).pageTitle
+        let policy = UserDefaults.standard.string(forKey: DefaultsKey.scratchpadRetention)
+        guard let recovered = try? store.load(defaultName: name, retention: .sanitized(policy), now: Date()) else {
             hasLoaded = false
             return false
         }
+        apply(recovered)
+        hasLoaded = true
+        return true
     }
 
     private func scheduleSave() {
@@ -232,21 +225,24 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
         apply(next, focus: true)
     }
 
+    @discardableResult
+    private func commitTabChange(_ updated: ScratchpadDocument?, focus: Bool = true) -> Bool {
+        guard let updated, save(updated) else { return false }
+        apply(updated, focus: focus)
+        return true
+    }
+
     func selectPad(_ id: UUID) {
-        guard id != selectedPadID, let document, let next = document.selecting(id), save(next) else { return }
-        apply(next, focus: true)
+        if id != selectedPadID { commitTabChange(document?.selecting(id)) }
     }
 
     func renamePad(_ id: UUID, to name: String) {
-        guard let document, let next = document.renaming(id, to: name), save(next) else { return }
-        apply(next, focus: id == selectedPadID)
+        commitTabChange(document?.renaming(id, to: name), focus: id == selectedPadID)
     }
 
     @discardableResult
     func closePad(_ id: UUID) -> Bool {
-        guard let document, let next = document.removing(id), save(next) else { return false }
-        apply(next, focus: true)
-        return true
+        commitTabChange(document?.removing(id))
     }
 
     func setModalInteractionActive(_ active: Bool) {
@@ -284,15 +280,13 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
     /// editor for the same undo there.
     func clear(through editor: NSTextView? = nil) {
         guard !text.isEmpty else { return }
-        if let textView = editor ?? textView.flatMap({ $0.window === panel ? $0 : nil }) {
-            // A live input-method composition holds a marked range into the
-            // storage; replacing the whole text underneath it leaves that
-            // range pointing at nothing. Commit it first.
-            if textView.hasMarkedText() { textView.unmarkText() }
-            let full = NSRange(location: 0, length: (textView.string as NSString).length)
-            if textView.shouldChangeText(in: full, replacementString: "") {
-                textView.replaceCharacters(in: full, with: "")
-                textView.didChangeText()
+        let target = editor ?? (textView?.window === panel ? textView : nil)
+        if let target {
+            if target.hasMarkedText() { target.unmarkText() }
+            let range = NSRange(location: 0, length: target.string.utf16.count)
+            if target.shouldChangeText(in: range, replacementString: "") {
+                target.replaceCharacters(in: range, with: "")
+                target.didChangeText()
             }
         } else {
             text = ""
@@ -309,19 +303,17 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
     /// back and the history typed before it stays. The island passes its own
     /// editor for the same undo there.
     func toggleTask(box: Int, through editor: NSTextView? = nil) {
-        if let textView = editor ?? textView.flatMap({ $0.window === panel ? $0 : nil }) {
-            // A live input-method composition holds a marked range into the
-            // storage; editing around it leaves that range pointing at nothing.
-            if textView.hasMarkedText() { textView.unmarkText() }
-            guard let edit = ScratchpadSupport.taskToggleEdit(box: box, in: textView.string) else { return }
-            // Its own undo step, never folded into the typing before it.
-            textView.breakUndoCoalescing()
-            guard textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) else { return }
-            textView.replaceCharacters(in: edit.range, with: edit.replacement)
-            textView.didChangeText()
+        let target = editor ?? (textView?.window === panel ? textView : nil)
+        if let target, target.hasMarkedText() { target.unmarkText() }
+        let source = target?.string ?? text
+        guard let change = ScratchpadSupport.taskToggleEdit(box: box, in: source) else { return }
+        if let target {
+            target.breakUndoCoalescing()
+            guard target.shouldChangeText(in: change.range, replacementString: change.replacement) else { return }
+            target.replaceCharacters(in: change.range, with: change.replacement)
+            target.didChangeText()
         } else {
-            guard let edit = ScratchpadSupport.taskToggleEdit(box: box, in: text) else { return }
-            text = (text as NSString).replacingCharacters(in: edit.range, with: edit.replacement)
+            text = (source as NSString).replacingCharacters(in: change.range, with: change.replacement)
         }
         flushSave()
     }
@@ -330,24 +322,23 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
     /// text view so one Cmd+Z takes the whole mark back. The island passes its
     /// own editor for the same undo there.
     func apply(_ mark: ScratchpadMark, through editor: NSTextView? = nil) {
-        guard !isPreviewing else { return }
-        guard let textView = editor ?? textView.flatMap({ $0.window === panel ? $0 : nil }) else { return }
-        // A live input-method composition holds a marked range into the
-        // storage; editing around it leaves that range pointing at nothing.
-        if textView.hasMarkedText() { textView.unmarkText() }
-        // Clicking a button takes first responder away from the editor, and a
-        // selection set on a view that is not first responder does not show.
-        textView.window?.makeFirstResponder(textView)
-        let edit = ScratchpadSupport.edit(applying: mark,
-                                          to: textView.string,
-                                          selection: textView.selectedRange())
-        guard (textView.string as NSString).substring(with: edit.range) != edit.replacement else { return }
-        guard textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) else { return }
-        textView.replaceCharacters(in: edit.range, with: edit.replacement)
-        textView.didChangeText()
-        textView.setSelectedRange(edit.selection)
-        textView.scrollRangeToVisible(edit.selection)
+        guard !isPreviewing, let target = editor ?? floatingEditor else { return }
+        if target.hasMarkedText() { target.unmarkText() }
+        target.window?.makeFirstResponder(target)
+        let change = ScratchpadSupport.edit(applying: mark, to: target.string, selection: target.selectedRange())
+        let original = (target.string as NSString).substring(with: change.range)
+        guard change.replacement != original,
+              target.shouldChangeText(in: change.range, replacementString: change.replacement) else { return }
+        target.replaceCharacters(in: change.range, with: change.replacement)
+        target.didChangeText()
+        target.setSelectedRange(change.selection)
+        target.scrollRangeToVisible(change.selection)
         flushSave()
+    }
+
+    private var floatingEditor: NSTextView? {
+        guard let textView, textView.window === panel else { return nil }
+        return textView
     }
 
     func toggleMarks() {
@@ -357,13 +348,13 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
     func togglePreview() {
         guard !text.isEmpty else { return }
         isPreviewing.toggle()
-        if isPreviewing { marksExpanded = false }
-        if isPreviewing {
-            if let textView = textView, textView.window === panel { hideFindBar(in: textView) }
-            panel?.makeFirstResponder(nil)
-        } else {
+        guard isPreviewing else {
             focusText()
+            return
         }
+        marksExpanded = false
+        if let floatingEditor { hideFindBar(in: floatingEditor) }
+        panel?.makeFirstResponder(nil)
     }
 
     func togglePin() {
@@ -391,26 +382,21 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
         savePanel.nameFieldStringValue = suggestedName
         let complete: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             self?.modalInteractionActive = false
-            if response == .OK, let url = savePanel.url {
-                do {
-                    // The island's dialog leaves the pad editable, so the file
-                    // gets the pad as it is when the save is confirmed. A pad
-                    // closed meanwhile is reported like any failed write.
-                    guard let content = self?.document?.pads.first(where: { $0.id == padID })?.text else {
-                        throw CocoaError(.fileNoSuchFile)
-                    }
-                    try content.write(to: url, atomically: true, encoding: .utf8)
-                } catch {
-                    // A read-only volume or a full disk used to end here in
-                    // silence, with the save panel closed and nothing written.
-                    QuickToolHUD.show(
-                        icon: "exclamationmark.triangle",
-                        message: FeatureStrings.scratchpad(L10n.shared.language).exportFailed)
+            defer {
+                DispatchQueue.main.async {
+                    if sourceWindow.isVisible { sourceWindow.makeKey() }
                 }
             }
-            // Dismissal restores the previous key window after completion.
-            DispatchQueue.main.async {
-                if sourceWindow.isVisible { sourceWindow.makeKey() }
+            guard response == .OK, let destination = savePanel.url else { return }
+            // Resolve the original tab at confirmation time, including edits
+            // made while the independent island dialog remained open.
+            do {
+                let pads = self?.document?.pads ?? []
+                guard let tab = pads.first(where: { $0.id == padID }) else { throw CocoaError(.fileNoSuchFile) }
+                try tab.text.write(to: destination, atomically: true, encoding: .utf8)
+            } catch {
+                QuickToolHUD.show(icon: "exclamationmark.triangle",
+                                  message: FeatureStrings.scratchpad(L10n.shared.language).exportFailed)
             }
         }
         if sourceWindow === NotchService.shared.presentationWindow {
@@ -560,105 +546,62 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
     /// The text view runs the find itself; it only has to be told which of the
     /// finder's actions was asked for, and that arrives as a sender's tag.
     func performFind(_ action: NSTextFinder.Action, in editor: NSTextView? = nil) {
-        guard let textView = editor ?? textView.flatMap({ $0.window === panel ? $0 : nil }) else { return }
-        // Both hosts keep the editor at zero opacity while previewing. Finding
-        // there would open a bar or select a match nobody can see, over a
-        // source nobody is reading, so the pad comes back to the text first.
-        let leftPreview = isPreviewing
-        if isPreviewing {
-            isPreviewing = false
-        }
-        let sender = NSMenuItem()
-        sender.tag = action.rawValue
-        // Stepping through matches leaves the keyboard where it is, so
-        // Command-G from the search field keeps typing in the field. Preview
-        // took the keyboard from the text, so a step out of it gives it back.
-        if action == .showFindInterface || leftPreview {
-            textView.window?.makeFirstResponder(textView)
-        }
-        textView.performTextFinderAction(sender)
+        guard let target = editor ?? floatingEditor else { return }
+        let focus = action == .showFindInterface || isPreviewing
+        if isPreviewing { isPreviewing = false }
+        if focus { target.window?.makeFirstResponder(target) }
+        sendFind(action, to: target)
     }
 
-    /// Both hosts draw the editor at zero opacity in preview, and its find bar
-    /// with it, so the bar closes rather than keep a search nobody can see.
     func hideFindBar(in editor: NSTextView) {
-        guard editor.enclosingScrollView?.isFindBarVisible == true else { return }
-        let sender = NSMenuItem()
-        sender.tag = NSTextFinder.Action.hideFindInterface.rawValue
-        editor.performTextFinderAction(sender)
+        if editor.enclosingScrollView?.isFindBarVisible == true {
+            sendFind(.hideFindInterface, to: editor)
+        }
+    }
+
+    private func sendFind(_ action: NSTextFinder.Action, to editor: NSTextView) {
+        let item = NSMenuItem()
+        item.tag = action.rawValue
+        editor.performTextFinderAction(item)
+    }
+
+    private func consumeKey(_ event: NSEvent, in panel: NSPanel) -> Bool {
+        if Int(event.keyCode) == kVK_Escape {
+            guard textView?.hasMarkedText() != true, !PlainTextEditor.findBarHasKeyboard(in: panel) else {
+                return false
+            }
+            hide()
+            return true
+        }
+        guard !modalInteractionActive,
+              event.modifierFlags.intersection([.command, .option, .control]) == .command else { return false }
+        let key = event.charactersIgnoringModifiers
+        let shifted = event.modifierFlags.contains(.shift)
+        guard let command = ScratchpadFocusedShortcut.action(
+            charactersIgnoringModifiers: key, commandOnly: true, shift: shifted,
+            canCreatePad: canCreatePad, canClosePad: canClosePad
+        ) else {
+            // Reserve Command-T even when all tabs are occupied.
+            return !shifted && key?.lowercased() == "t"
+        }
+        performFocusedTabShortcut(command)
+        return true
     }
 
     private func installMonitors(for panel: NSPanel) {
         removeMonitors()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak panel] event in
-            guard let self, let panel, event.window === panel else { return event }
-            if event.keyCode == UInt16(kVK_Escape) {
-                // Mid-composition Esc belongs to the input method, not the pad.
-                if let textView = self.textView, textView.hasMarkedText() {
-                    return event
-                }
-                // The find bar puts itself away on Esc and hands the keyboard
-                // back to the text; the pad hides on the next one.
-                if PlainTextEditor.findBarHasKeyboard(in: panel) { return event }
-                self.hide()
-                return nil
-            }
-            guard !self.modalInteractionActive else { return event }
-            let commandOnly = event.modifierFlags
-                .intersection([.command, .option, .control]) == .command
-            let shift = event.modifierFlags.contains(.shift)
-            if let action = ScratchpadFocusedShortcut.action(
-                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
-                commandOnly: commandOnly,
-                shift: shift,
-                canCreatePad: self.canCreatePad,
-                canClosePad: self.canClosePad
-            ) {
-                self.performFocusedTabShortcut(action)
-                return nil
-            }
-            // At the tab limit Command-T still belongs to the pad, not the text.
-            if commandOnly, !shift, event.charactersIgnoringModifiers?.lowercased() == "t" {
-                return nil
-            }
-            return event
+            guard let panel, event.window === panel else { return event }
+            return self?.consumeKey(event, in: panel) == true ? nil : event
         }
-        let mouseEvents: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseEvents) { [weak self, weak panel] event in
-            guard let self, let panel, panel.isVisible, self.dismissesOnOutsideClick else { return event }
-            if event.window !== panel, !Self.mouseIsInside(panel) {
-                self.hide()
-            }
-            return event
-        }
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseEvents) { [weak self, weak panel] event in
-            guard let self, let panel, panel.isVisible, self.dismissesOnOutsideClick else { return }
-            if event.windowNumber != panel.windowNumber, !Self.mouseIsInside(panel),
-               // Every key on the Accessibility Keyboard is a click outside this
-               // panel. Dismissing on those makes the panel impossible to type into.
-               !AssistiveKeyboard.ownsCocoaPoint(NSEvent.mouseLocation) {
-                self.hide()
-            }
-        }
-    }
-
-    /// A click on the pad's own edge (its resize border) still belongs to it.
-    private static func mouseIsInside(_ panel: NSPanel) -> Bool {
-        panel.frame.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation)
+        clicks.install(on: panel, enabled: { [weak self] in
+            self?.dismissesOnOutsideClick == true
+        }, dismiss: { [weak self] in self?.hide() })
     }
 
     private func removeMonitors() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
-        if let localClickMonitor {
-            NSEvent.removeMonitor(localClickMonitor)
-            self.localClickMonitor = nil
-        }
-        if let outsideClickMonitor {
-            NSEvent.removeMonitor(outsideClickMonitor)
-            self.outsideClickMonitor = nil
-        }
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+        clicks.remove()
     }
 }

@@ -102,6 +102,8 @@ enum Placement: String, CaseIterable {
     self.defaults = defaults
     journal = VisibilityJournal(defaults)
     items += Shortcut.menuExtras.map(\.item).filter { journal.placements[$0.id] != nil }
+    // Discovery may be delayed or unavailable without Accessibility.
+    lockUnsupportedExtras(items)
     openOnHover = defaults.object(forKey: "openOnHover") as? Bool ?? true
     useStatusMenus = defaults.bool(forKey: "preferStatusMenus")
     let apps =
@@ -168,11 +170,7 @@ enum Placement: String, CaseIterable {
       item.url?.isFileURL != true || savedApps.contains(item.url?.path ?? "")
     } : items
     let nativeIDs = Set(discovered.map(\.id))
-    for item in discovered where item.url == MenuBarSettings.pane
-      && !MenuBarSettings.controlIDs.contains(item.id)
-    {
-      markUnavailable(item, true)
-    }
+    lockUnsupportedExtras(discovered)
     for item in discovered {
       if let index = updated.firstIndex(where: { $0.id == item.id && $0.url == item.url }) {
         updated[index] = item
@@ -184,6 +182,14 @@ enum Placement: String, CaseIterable {
     }.filter { seen.insert($0.id).inserted }
     if updated != items { items = updated }
     if journal.markNative(nativeIDs) { changed() }
+  }
+
+  private func lockUnsupportedExtras(_ candidates: [Shortcut]) {
+    for item in candidates where item.url == MenuBarSettings.pane
+      && !MenuBarSettings.controlIDs.contains(item.id)
+    {
+      markUnavailable(item, true)
+    }
   }
 
   func markUnavailable(_ item: Shortcut, _ unavailable: Bool) {

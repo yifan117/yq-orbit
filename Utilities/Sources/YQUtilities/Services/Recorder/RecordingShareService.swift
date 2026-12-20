@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Use shared file checks and reconcile the local link list before scheduling expiry.
+// Modified by YQ Software Solutions on 2026-12-20: Separate construction of deletion requests from response handling.
 
 import AppKit
 import Foundation
@@ -55,20 +57,12 @@ final class RecordingShareService: ObservableObject {
     }
 
     func refresh(now: Date = Date()) {
-        guard let stored = try? loadRecords() else {
-            records = normalizedRecords(records, now: now)
-            scheduleExpiryRefresh(now: now)
-            return
+        let stored = try? loadRecords()
+        let active = normalizedRecords((stored ?? []) + records, now: now)
+        // Keep deletion markers until the on-disk list reflects the change.
+        if let stored, active == stored || (try? saveRecords(active)) != nil {
+            removedRecordIDs.removeAll()
         }
-        let active = normalizedRecords(stored + records, now: now)
-        if active != stored {
-            guard (try? saveRecords(active)) != nil else {
-                records = active
-                scheduleExpiryRefresh(now: now)
-                return
-            }
-        }
-        removedRecordIDs.removeAll()
         records = active
         scheduleExpiryRefresh(now: now)
     }
@@ -81,13 +75,7 @@ final class RecordingShareService: ObservableObject {
             throw RecordingShareError.unavailable
         }
         let file = artifact.fileURL
-        guard let values = try? file.resourceValues(
-            forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-              values.isRegularFile == true,
-              values.isSymbolicLink != true,
-              let bytes = values.fileSize,
-              bytes > 0,
-              bytes <= RecordingSharingSupport.maximumUploadBytes
+        guard let bytes = RecordingSharingSupport.uploadSize(of: file)
         else { throw RecordingShareError.invalidArtifact }
 
         let serviceEndpoint = endpoint
@@ -148,14 +136,20 @@ final class RecordingShareService: ObservableObject {
         if record.expiresAt > Date() {
             try await deleteRemote(record)
         }
-        removedRecordIDs.insert(record.id)
+        removeLocalLink(id: record.id)
+    }
+
+    private func removeLocalLink(id: String) {
+        removedRecordIDs.insert(id)
         let stored = try? loadRecords()
         let remaining = normalizedRecords((stored ?? []) + records)
         records = remaining
         scheduleExpiryRefresh()
-        if stored != nil, (try? saveRecords(remaining)) != nil {
-            removedRecordIDs.remove(record.id)
-        }
+
+        // Never overwrite an unreadable index. Keep suppressing the deleted
+        // link until a successful write or a subsequent refresh reconciles it.
+        guard stored != nil, (try? saveRecords(remaining)) != nil else { return }
+        removedRecordIDs.remove(id)
     }
 
     @discardableResult
@@ -167,22 +161,24 @@ final class RecordingShareService: ObservableObject {
     }
 
     private func deleteRemote(_ record: RecordingShareRecord) async throws {
-        let url = record.endpoint.appendingPathComponent("v1", isDirectory: true)
+        let request = deletionRequest(for: record)
+        // An already absent recording satisfies the same postcondition as a deletion.
+        guard let (_, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else { throw RecordingShareError.unavailable }
+        switch http.statusCode {
+        case 204, 404: return
+        default: throw RecordingShareError.unavailable
+        }
+    }
+
+    private func deletionRequest(for record: RecordingShareRecord) -> URLRequest {
+        let collection = record.endpoint.appendingPathComponent("v1", isDirectory: true)
             .appendingPathComponent("recordings", isDirectory: true)
-            .appendingPathComponent(record.id, isDirectory: false)
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: collection.appendingPathComponent(record.id, isDirectory: false))
         request.httpMethod = "DELETE"
         request.setValue("Bearer \(record.deleteToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let response: URLResponse
-        do {
-            (_, response) = try await session.data(for: request)
-        } catch {
-            throw RecordingShareError.unavailable
-        }
-        guard let http = response as? HTTPURLResponse,
-              http.statusCode == 204 || http.statusCode == 404
-        else { throw RecordingShareError.unavailable }
+        return request
     }
 
     private var storageDirectory: URL? {
@@ -191,39 +187,42 @@ final class RecordingShareService: ObservableObject {
     }
 
     private func loadRecords() throws -> [RecordingShareRecord] {
-        guard let file = storageDirectory?.appendingPathComponent("records.json") else {
-            throw RecordingShareError.localStorage
-        }
-        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        guard let directory = storageDirectory else { throw RecordingShareError.localStorage }
+        let index = directory.appendingPathComponent("records.json")
+        let contents: Data
         do {
-            let data = try Data(contentsOf: file)
-            return try decoder.decode([RecordingShareRecord].self, from: data)
+            contents = try Data(contentsOf: index)
         } catch {
+            // First use has no index. Never treat a present but unreadable
+            // index as empty and overwrite the saved deletion tokens.
+            if FileManager.default.fileExists(atPath: index.path) {
+                throw RecordingShareError.localStorage
+            }
+            return []
+        }
+        guard let records = try? decoder.decode([RecordingShareRecord].self, from: contents)
+        else { throw RecordingShareError.localStorage }
+        return records
+    }
+
+    private func saveRecords(_ records: [RecordingShareRecord]) throws {
+        let index = try prepareRecordIndex()
+        guard let contents = try? encoder.encode(records),
+              PrivateFileStore.write(contents, to: index) else {
             throw RecordingShareError.localStorage
         }
     }
 
-    private func saveRecords(_ records: [RecordingShareRecord]) throws {
-        guard let directory = storageDirectory else {
+    private func prepareRecordIndex() throws -> URL {
+        guard let directory = storageDirectory, PrivateFileStore.createDirectory(at: directory) else {
             throw RecordingShareError.localStorage
         }
-        guard PrivateFileStore.createDirectory(at: directory),
-              let data = try? encoder.encode(records),
-              PrivateFileStore.write(data, to: directory.appendingPathComponent("records.json"))
-        else { throw RecordingShareError.localStorage }
+        return directory.appendingPathComponent("records.json")
     }
 
     private func normalizedRecords(_ candidates: [RecordingShareRecord],
                                    now: Date = Date()) -> [RecordingShareRecord] {
-        var byID: [String: RecordingShareRecord] = [:]
-        for record in candidates
-        where record.expiresAt > now && !removedRecordIDs.contains(record.id) {
-            if let existing = byID[record.id], existing.expiresAt >= record.expiresAt {
-                continue
-            }
-            byID[record.id] = record
-        }
-        return byID.values.sorted { $0.expiresAt < $1.expiresAt }
+        RecordingSharingSupport.activeRecords(candidates, excluding: removedRecordIDs, at: now)
     }
 
     private func scheduleExpiryRefresh(now: Date = Date()) {

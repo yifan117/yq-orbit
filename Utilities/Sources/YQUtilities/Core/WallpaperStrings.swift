@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Consolidated feature language selection.
 
 import Foundation
 
 /// Wallpaper panel strings.
-struct WallpaperFeatureStrings {
+struct WallpaperFeatureStrings: OrbitLanguageCatalog {
     let pageTitle: String
     let hubDescription: String
     /// Sentence form for the panel layout list, whose descriptions end in a stop.
@@ -33,26 +34,7 @@ struct WallpaperFeatureStrings {
 
 extension FeatureStrings {
     static func wallpaper(_ language: AppLanguage) -> WallpaperFeatureStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .uk: return .uk
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        }
+        WallpaperFeatureStrings.translation(for: language)
     }
 }
 

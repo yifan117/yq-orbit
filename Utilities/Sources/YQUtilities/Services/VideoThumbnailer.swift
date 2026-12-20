@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AVFoundation
 import AppKit
@@ -13,13 +14,14 @@ enum VideoThumbnailer {
     /// controls what's at the start of the file).
     static func thumbnail(for url: URL, pointSize: CGFloat = ImageThumbnailer.defaultPointSize) async -> NSImage? {
         let asset = AVURLAsset(url: url)
-        guard let duration = try? await asset.load(.duration),
-              duration.isValid, duration.seconds > 0 else {
-            return await frame(from: asset, at: .zero, pointSize: pointSize)
-        }
-        let offsetSeconds = min(1.0, duration.seconds * 0.1)
-        let time = CMTime(seconds: offsetSeconds, preferredTimescale: 600)
-        return await frame(from: asset, at: time, pointSize: pointSize)
+        let duration = try? await asset.load(.duration)
+        return await frame(from: asset, at: sampleTime(duration), pointSize: pointSize)
+    }
+
+    static func sampleTime(_ duration: CMTime?) -> CMTime {
+        guard let duration, duration.isValid, duration.seconds > 0 else { return .zero }
+        let seconds = duration.seconds >= 10 ? 1 : duration.seconds * 0.1
+        return CMTime(seconds: seconds, preferredTimescale: 600)
     }
 
     private static func frame(from asset: AVURLAsset, at time: CMTime, pointSize: CGFloat) async -> NSImage? {
@@ -39,7 +41,6 @@ enum VideoThumbnailer {
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
         guard let cgImage = try? await generator.image(at: time).image else { return nil }
-        let size = NSSize(width: CGFloat(cgImage.width) / scale, height: CGFloat(cgImage.height) / scale)
-        return NSImage(cgImage: cgImage, size: size)
+        return ImageThumbnailer.image(cgImage, scale: scale)
     }
 }

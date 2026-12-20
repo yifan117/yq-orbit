@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Model contact sequences independently of the event tap.
+// YQ Software Solutions, 2026-12-20. Evaluate tap eligibility separately from duration, motion and typing limits.
 
 import Foundation
 
@@ -86,14 +88,72 @@ enum MiddleClickSupport {
                               systemDragGestureEnabled: Bool,
                               tapFingers: Int,
                               secondsSinceLastKeyDown: TimeInterval = .infinity) -> Bool {
-        guard tapFingers == 3 || tapFingers == 4 else { return false }
-        guard !exceededFingerCount, !buttonPressedDuring, !positionUnavailable else { return false }
-        guard secondsSinceLastKeyDown >= tapKeyboardIdle else { return false }
-        guard duration > 0, duration <= tapMaxDuration else { return false }
-        guard maxMovement <= tapMovementLimit else { return false }
-        guard maxSpreadChange <= tapSpreadChangeLimit else { return false }
-        if tapFingers == 3, systemDragGestureEnabled { return false }
-        return true
+        let available = systemDragGestureEnabled ? 4...4 : 3...4
+        guard available.contains(tapFingers),
+              !exceededFingerCount && !buttonPressedDuring && !positionUnavailable else { return false }
+        let withinTime = duration > 0 && duration <= tapMaxDuration
+        let stationary = maxMovement <= tapMovementLimit && maxSpreadChange <= tapSpreadChangeLimit
+        return withinTime && stationary && secondsSinceLastKeyDown >= tapKeyboardIdle
+    }
+
+    struct TapSequence {
+        typealias Geometry = (center: (x: Float, y: Float), spread: Float)
+
+        private struct Candidate {
+            let fingers: Int
+            let began: TimeInterval
+            let origin: Geometry?
+            var movement: Float = 0
+            var spreadChange: Float = 0
+            var clicked = false
+            var missingFrame = false
+
+            mutating func measure(_ sample: Geometry?) {
+                guard let origin, let sample else {
+                    missingFrame = true
+                    return
+                }
+                let dx = abs(sample.center.x - origin.center.x)
+                let dy = abs(sample.center.y - origin.center.y)
+                movement = max(movement, max(dx, dy))
+                spreadChange = max(spreadChange, abs(sample.spread - origin.spread))
+            }
+        }
+
+        private var candidate: Candidate?
+        // Extra fingers veto even a later landing at a configured count.
+        private var overLimit = false
+
+        mutating func buttonDown() {
+            candidate?.clicked = true
+        }
+
+        mutating func update(count: Int, geometry: Geometry?, now: TimeInterval,
+                             middle: Int, radial: Int, systemDrag: Bool,
+                             keyboardIdle: @autoclosure () -> TimeInterval) -> Int? {
+            if count == 0 {
+                defer { self = Self() }
+                guard let tap = candidate else { return nil }
+                let accepted = MiddleClickSupport.tapShouldFire(
+                    duration: now - tap.began, maxMovement: tap.movement,
+                    maxSpreadChange: tap.spreadChange, exceededFingerCount: overLimit,
+                    buttonPressedDuring: tap.clicked, positionUnavailable: tap.origin == nil || tap.missingFrame,
+                    systemDragGestureEnabled: systemDrag, tapFingers: tap.fingers,
+                    secondsSinceLastKeyDown: keyboardIdle())
+                return accepted ? tap.fingers : nil
+            }
+
+            if count > max(middle, radial) { overLimit = true }
+            guard !overLimit, count == middle || count == radial else { return nil }
+            // Promotion starts a fresh measurement. A partial lift cannot
+            // demote the candidate or contribute to its travel.
+            if let current = candidate, current.fingers >= count {
+                if current.fingers == count { candidate?.measure(geometry) }
+            } else {
+                candidate = Candidate(fingers: count, began: now, origin: geometry)
+            }
+            return nil
+        }
     }
 
     /// The finger count whose tap opens the radial menu, or 0 for none. Only

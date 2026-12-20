@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import SwiftUI
 
@@ -114,28 +115,24 @@ struct WindowEdgeSnapZonePicker: View {
     /// One zone: a single area, or the areas of a split edge side by side
     /// along the top and bottom and stacked along the sides.
     private func zoneCell(_ zone: WindowEdgeSnapZone) -> some View {
-        let isOn = !disabledZones.contains(zone)
         let actions = layout.actions(for: zone)
         let place = zoneName(zone)
-        let areas = ForEach(actions.indices, id: \.self) { part in
-            WindowEdgeSnapAreaButton(action: actions[part],
-                                     isOn: isOn,
-                                     // Areas of a split edge also say which one they are.
-                                     place: actions.count > 1 ? "\(place) \(part + 1)/\(actions.count)" : place,
-                                     title: actions[part].title(text),
-                                     compact: compact) {
-                menu(for: zone, part: part)
-            }
-        }
-        return Group {
-            if zone.isVerticalEdge {
-                VStack(spacing: partSpacing) { areas }
-            } else {
-                HStack(spacing: partSpacing) { areas }
+        let enabled = !disabledZones.contains(zone)
+        let stack = zone.isVerticalEdge
+            ? AnyLayout(VStackLayout(spacing: partSpacing))
+            : AnyLayout(HStackLayout(spacing: partSpacing))
+        return stack {
+            ForEach(actions.indices, id: \.self) { part in
+                let action = actions[part]
+                WindowEdgeSnapAreaButton(action: action, isOn: enabled,
+                                         place: areaName(place, part: part, count: actions.count),
+                                         title: action.title(text), compact: compact) {
+                    menu(for: zone, part: part)
+                }
             }
         }
         .overlay(alignment: .topTrailing) {
-            if !isOn {
+            if !enabled {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: compact ? 7 : 9, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -144,6 +141,11 @@ struct WindowEdgeSnapZonePicker: View {
                     .accessibilityHidden(true)
             }
         }
+    }
+
+    private func areaName(_ place: String, part: Int, count: Int) -> String {
+        guard count > 1 else { return place }
+        return "\(place) \(part + 1)/\(count)"
     }
 
     /// Where the zone sits on the map, named like the same spot on the
@@ -164,52 +166,51 @@ struct WindowEdgeSnapZonePicker: View {
     }
 
     private func menu(for zone: WindowEdgeSnapZone, part: Int) -> [WindowEdgeSnapMenuEntry] {
-        let isOn = !disabledZones.contains(zone)
-        let actions = layout.actions(for: zone)
-        let current = actions[part]
-        // A split edge turns on and off as a whole, so the switch names the
-        // edge rather than the area that opened the menu.
-        let useTitle = zone.maximumParts > 1 ? text.edgeSnapUseEdge : text.edgeSnapUseCorner
-        var entries: [WindowEdgeSnapMenuEntry] = [
-            .item(useTitle, checked: isOn) { setZone(zone, on: !isOn) },
-            .separator,
-        ]
-        for group in WindowEdgeSnapPlacementGroup.allCases {
-            let items = group.actions.map { action in
-                WindowEdgeSnapMenuEntry.item(action.title(text), checked: action == current) {
+        let placements = layout.actions(for: zone)
+        let selected = placements[part]
+        let disabled = disabledZones.contains(zone)
+        let limit = zone.maximumParts
+        let toggle = WindowEdgeSnapMenuEntry.item(limit > 1 ? text.edgeSnapUseEdge : text.edgeSnapUseCorner,
+                                                  checked: !disabled) {
+            setZone(zone, on: disabled)
+        }
+
+        func section(_ group: WindowEdgeSnapPlacementGroup) -> [WindowEdgeSnapMenuEntry] {
+            let actions = group.actions
+            let choices = actions.map { action in
+                WindowEdgeSnapMenuEntry.item(action.title(text), checked: selected == action) {
                     choose(action, for: zone, part: part)
                 }
             }
-            if group == .other {
-                entries += items
-            } else {
-                entries.append(.submenu(group.title(text), checked: group.actions.contains(current), items))
+            switch group {
+            case .other: return choices
+            default: return [.submenu(group.title(text), checked: actions.contains(selected), choices)]
             }
         }
-        if zone.maximumParts > 1 {
-            entries.append(.separator)
-            let counts = (1...zone.maximumParts).map { count in
-                WindowEdgeSnapMenuEntry.item("\(count)", checked: count == actions.count) {
-                    split(zone, into: count)
-                }
+
+        let menu = [toggle, .separator] + WindowEdgeSnapPlacementGroup.allCases.flatMap(section)
+        guard limit > 1 else { return menu }
+        let counts = (1...limit).map { count in
+            WindowEdgeSnapMenuEntry.item(String(count), checked: placements.count == count) {
+                split(zone, into: count)
             }
-            entries.append(.submenu(text.edgeSnapAreasOnEdge, checked: false, counts))
         }
-        return entries
+        return menu + [.separator, .submenu(text.edgeSnapAreasOnEdge, checked: false, counts)]
     }
 
     /// Choosing a placement for an area that is off also turns it on.
     private func choose(_ action: WindowLayoutAction, for zone: WindowEdgeSnapZone, part: Int) {
-        var layout = layout
-        layout.setAction(action, for: zone, part: part)
-        zoneActionsStorage = layout.storageValue
-        setZone(zone, on: true)
+        update(zone) { $0.setAction(action, for: zone, part: part) }
     }
 
     private func split(_ zone: WindowEdgeSnapZone, into count: Int) {
-        var layout = layout
-        layout.setPartCount(count, for: zone)
-        zoneActionsStorage = layout.storageValue
+        update(zone) { $0.setPartCount(count, for: zone) }
+    }
+
+    private func update(_ zone: WindowEdgeSnapZone, change: (inout WindowEdgeSnapLayout) -> Void) {
+        var edited = layout
+        change(&edited)
+        zoneActionsStorage = edited.storageValue
         setZone(zone, on: true)
     }
 
@@ -307,11 +308,13 @@ private enum WindowEdgeSnapMenuEntry {
 /// area keeps its own drawing on every supported macOS.
 private final class WindowEdgeSnapMenuAnchor: NSObject {
     weak var view: NSView?
-    private var handlers: [() -> Void] = []
+    private final class Command {
+        let perform: () -> Void
+        init(_ perform: @escaping () -> Void) { self.perform = perform }
+    }
 
     func popUp(_ entries: [WindowEdgeSnapMenuEntry]) {
         guard let view else { return }
-        handlers = []
         makeMenu(entries).popUp(positioning: nil, at: .zero, in: view)
     }
 
@@ -325,9 +328,8 @@ private final class WindowEdgeSnapMenuAnchor: NSObject {
             case .item(let title, let checked, let perform):
                 let item = NSMenuItem(title: title, action: #selector(choose(_:)), keyEquivalent: "")
                 item.target = self
-                item.tag = handlers.count
+                item.representedObject = Command(perform)
                 item.state = checked ? .on : .off
-                handlers.append(perform)
                 menu.addItem(item)
             case .submenu(let title, let checked, let children):
                 let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
@@ -340,8 +342,7 @@ private final class WindowEdgeSnapMenuAnchor: NSObject {
     }
 
     @objc private func choose(_ sender: NSMenuItem) {
-        guard handlers.indices.contains(sender.tag) else { return }
-        handlers[sender.tag]()
+        (sender.representedObject as? Command)?.perform()
     }
 }
 
@@ -418,14 +419,8 @@ struct WindowGestureModifierPicker: View {
     }
 
     private func toggle(_ modifier: GlobalShortcutModifiers) {
-        var next = modifiers
-        if next.contains(modifier) {
-            next.remove(modifier)
-        } else {
-            next.insert(modifier)
-        }
-        // At least one deliberate modifier stays selected. Shift is reserved
-        // for the resize variant and is shown in the action hint below.
+        let current = modifiers
+        let next = current.contains(modifier) ? current.subtracting(modifier) : current.union(modifier)
         guard next.hasPrimaryModifier else { return }
         storageValue = WindowGestureSupport.storageValue(for: next)
     }

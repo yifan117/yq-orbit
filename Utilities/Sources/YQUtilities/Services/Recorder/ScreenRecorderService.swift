@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
+// YQ modification 2026-12-20 — Stage capture startup and unwind only the sources attempted by a session.
 
 import AVFoundation
 import AppKit
@@ -108,16 +110,9 @@ private final class RecorderSession: NSObject, RecorderCaptureEngineDelegate, @u
             }
             startGate.finish()
         }
-        if isAudioOnly {
-            audioDeviceWatch = RecorderAudioDeviceWatch.start(microphone: microphone != nil,
-                                                              systemAudio: capturesSystemAudio) { [weak self] in
-                guard let self, self.startGate.isAuthorized else { return }
-                self.onUnexpectedStop?(.audioDeviceChanged)
-            }
-            guard audioDeviceWatch != nil else {
-                _ = startGate.claimStartFailure()
-                return .streamFailed
-            }
+        guard !isAudioOnly || watchDevices(systemAudio: capturesSystemAudio) else {
+            _ = startGate.claimStartFailure()
+            return .streamFailed
         }
         guard writer.start() else {
             _ = startGate.claimStartFailure()
@@ -126,79 +121,22 @@ private final class RecorderSession: NSObject, RecorderCaptureEngineDelegate, @u
         if capturesSystemAudio {
             systemAudioTap = await RecorderSystemAudioTap.make(hearing: region.flatMap(Self.windowOwner))
         }
-        let tap = systemAudioTap
-        // A tap that has not yet heard sound on this Mac may be waiting on a
-        // permission, and it answers that with silence, not an error. The
-        // stream's sound is written until the tap has proven itself.
-        writesTapAudio = tap != nil
-            && UserDefaults.standard.bool(forKey: DefaultsKey.recorderSystemAudioTapVerified)
-        tap?.onSample = { [weak self] sampleBuffer in
-            self?.appendTapSample(sampleBuffer)
+        configureTap(systemAudioTap)
+        if let error = await beginStream(rate: frameRate, sound: capturesSystemAudio,
+                                         excluded: excludedWindowNumbers) {
+            // A rejected stream has already been drained by the engine.
+            await systemAudioTap?.stop()
+            cancelFailedStartIfEmpty()
+            return error
         }
-        tap?.onReaderLost = { [weak self] in self?.tapReaderLost.raise() }
-        if isAudioOnly {
-            tap?.onDeviceChange = { [weak self] in
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.startGate.isAuthorized else { return }
-                    self.onUnexpectedStop?(.audioDeviceChanged)
-                }
-            }
-        }
-        if region != nil || capturesSystemAudio {
-            if let failure = await engine.start(region: region,
-                                                frameRate: frameRate,
-                                                capturesSystemAudio: capturesSystemAudio,
-                                                excludedWindowNumbers: excludedWindowNumbers,
-                                                willStartCapture: { [writerQueue, writer] time in
-                                                    writerQueue.sync { writer.beginSession(at: time) }
-                                                },
-                                                isCancelled: { [weak self] in
-                                                    self?.startGate.isAuthorized != true
-                                                }) {
-                await tap?.stop()
-                cancelFailedStartIfEmpty()
-                return failure
-            }
-        } else {
-            writerQueue.sync { writer.beginSession(at: CMClockGetTime(CMClockGetHostTimeClock())) }
-        }
-        guard startGate.isAuthorized else {
-            await tap?.stop()
+
+        let failure = await beginAudio()
+        if let failure {
+            await systemAudioTap?.stop()
+            if failure.attemptedMicrophone { await microphone?.stop() }
             await engine.stop()
-            return .streamFailed
-        }
-        // The tap starts before the microphone so the Mac's sound has the
-        // shortest possible gap at the head of the file while it comes up.
-        let clock = CMClockGetHostTimeClock()
-        if let tap {
-            let started = await tap.start(synchronizingTo: clock)
-            // A trusted tap that could not build a reader this time (no output
-            // device, or a permission just revoked) would otherwise leave the
-            // file's sound silent, since the stream's copy is being dropped.
-            if writesTapAudio, !started { writesTapAudio = false }
-        }
-        guard startGate.isAuthorized else {
-            await tap?.stop()
-            await engine.stop()
-            return .streamFailed
-        }
-        if let microphone {
-            if await microphone.start(synchronizingTo: clock) == false {
-                if isAudioOnly {
-                    await tap?.stop()
-                    await microphone.stop()
-                    await engine.stop()
-                    cancelFailedStartIfEmpty()
-                    return .microphoneUnavailable
-                }
-                onMicrophoneUnavailable?()
-            }
-            guard startGate.isAuthorized else {
-                await tap?.stop()
-                await microphone.stop()
-                await engine.stop()
-                return .streamFailed
-            }
+            if failure.reason == .microphoneUnavailable { cancelFailedStartIfEmpty() }
+            return failure.reason
         }
         // This method is nonisolated and async, so its body runs on the
         // cooperative pool however main-actor the caller was (SE-0338). The
@@ -211,6 +149,58 @@ private final class RecorderSession: NSObject, RecorderCaptureEngineDelegate, @u
             }
         }
         started = true
+        return nil
+    }
+
+    private func watchDevices(systemAudio: Bool) -> Bool {
+        audioDeviceWatch = RecorderAudioDeviceWatch.start(microphone: microphone != nil,
+                                                          systemAudio: systemAudio) { [weak self] in
+            guard let self, self.startGate.isAuthorized else { return }
+            self.onUnexpectedStop?(.audioDeviceChanged)
+        }
+        return audioDeviceWatch != nil
+    }
+
+    private func configureTap(_ tap: RecorderSystemAudioTap?) {
+        writesTapAudio = tap != nil && UserDefaults.standard.bool(forKey: DefaultsKey.recorderSystemAudioTapVerified)
+        tap?.onSample = { [weak self] in self?.appendTapSample($0) }
+        tap?.onReaderLost = { [weak self] in self?.tapReaderLost.raise() }
+        guard isAudioOnly else { return }
+        tap?.onDeviceChange = { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.startGate.isAuthorized else { return }
+                self.onUnexpectedStop?(.audioDeviceChanged)
+            }
+        }
+    }
+
+    private func beginStream(rate: Int, sound: Bool, excluded: [Int]) async -> RecorderFailure? {
+        // Microphone-only takes have no stream to establish the writer origin.
+        if region == nil && !sound {
+            writerQueue.sync { writer.beginSession(at: CMClockGetTime(CMClockGetHostTimeClock())) }
+            return nil
+        }
+        return await engine.start(region: region, frameRate: rate, capturesSystemAudio: sound,
+                                  excludedWindowNumbers: excluded, willStartCapture: { [writerQueue, writer] time in
+            writerQueue.sync { writer.beginSession(at: time) }
+        }, isCancelled: { [weak self] in self?.startGate.isAuthorized != true })
+    }
+
+    private func beginAudio() async -> (reason: RecorderFailure, attemptedMicrophone: Bool)? {
+        guard startGate.isAuthorized else { return (.streamFailed, false) }
+        let clock = CMClockGetHostTimeClock()
+        // Start the tap first to minimise the gap at the head. A failed tap
+        // leaves the stream responsible for system audio.
+        if let tap = systemAudioTap, !(await tap.start(synchronizingTo: clock)), writesTapAudio {
+            writesTapAudio = false
+        }
+        guard startGate.isAuthorized else { return (.streamFailed, false) }
+        guard let microphone else { return nil }
+        if !(await microphone.start(synchronizingTo: clock)) {
+            if isAudioOnly { return (.microphoneUnavailable, true) }
+            onMicrophoneUnavailable?()
+        }
+        guard startGate.isAuthorized else { return (.streamFailed, true) }
         return nil
     }
 
@@ -283,15 +273,15 @@ private final class RecorderSession: NSObject, RecorderCaptureEngineDelegate, @u
         writerQueue.sync {}
         let hasMedia = writer.hasRequiredMedia
         let written = await writer.finish(at: end)
-        if written, isAudioOnly, !hasMedia {
-            finalizationFailure = .noMedia
-        } else if !written {
+        guard written else {
             finalizationFailure = isAudioOnly && !hasMedia && !writer.didFail ? .noMedia : .writerFailed
+            return false
         }
-        if written, let track, !track.isEmpty {
+        if isAudioOnly && !hasMedia { finalizationFailure = .noMedia }
+        if let track, !track.isEmpty {
             try? track.encoded().write(to: take.pointerURL, options: .atomic)
         }
-        if written, let typingTrack, !typingTrack.isEmpty, let data = typingTrack.encoded() {
+        if let typingTrack, !typingTrack.isEmpty, let data = typingTrack.encoded() {
             try? data.write(to: take.typingURL, options: .atomic)
         }
         return written
@@ -308,20 +298,21 @@ private final class RecorderSession: NSObject, RecorderCaptureEngineDelegate, @u
     func captureEngine(_ engine: RecorderCaptureEngine,
                        didOutput sampleBuffer: CMSampleBuffer,
                        of kind: RecorderCaptureEngine.Kind) {
+        func observeStreamSound() {
+            // Keep listening while the writer uses the tap. A tap that never ran
+            // needs the full history. For a running app tap, count only sound after settling.
+            guard !streamHeardSinceTap.value, RecorderAudioProbe.containsSound(sampleBuffer) else { return }
+            streamHeard.raise()
+            let tap = systemAudioTap
+            let counts = RecorderSupport.streamSoundCountsAgainstTap(
+                at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+                hearsOneApp: tap?.hearsOneApp == true,
+                pipelineStart: tap?.pipelineStart ?? 0)
+            if counts { streamHeardSinceTap.raise() }
+        }
+
         if kind == .systemAudio {
-            // The stream keeps listening even when the tap is written: a tap
-            // that stays silent through sound the stream heard has lost its
-            // permission, and the next recording goes back to the stream.
-            if !streamHeardSinceTap.value, RecorderAudioProbe.containsSound(sampleBuffer) {
-                streamHeard.raise()
-                let tap = systemAudioTap
-                let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                if RecorderSupport.streamSoundCountsAgainstTap(at: time,
-                                                               hearsOneApp: tap?.hearsOneApp == true,
-                                                               pipelineStart: tap?.pipelineStart ?? 0) {
-                    streamHeardSinceTap.raise()
-                }
-            }
+            observeStreamSound()
             if writesTapAudio, !tapReaderLost.value { return }
         }
         append(sampleBuffer, kind: kind)
@@ -450,59 +441,74 @@ final class ScreenRecorderService: ObservableObject {
     func recordAudio(systemAudio: Bool, microphone: Bool) {
         guard !isTerminating, AppFeature.screenRecorder.isAvailable, !hasActiveCapture,
               systemAudio || microphone else { return }
-        guard RecorderSupport.canStart(freeBytes: RecorderTakeStore.shared.freeBytes()) else {
+        let store = RecorderTakeStore.shared
+        guard RecorderSupport.canStart(freeBytes: store.freeBytes()) else {
             reportNoSpace()
             return
         }
+
         pendingStartGeneration &+= 1
         let generation = pendingStartGeneration
-        if microphone, Permissions.shared.microphone != .granted {
-            guard Permissions.shared.microphone == .undetermined else {
+        if microphone {
+            switch Permissions.shared.microphone {
+            case .granted:
+                break
+            case .undetermined:
+                isAwaitingMicrophone = true
+                isPendingAudioStart = true
+                Permissions.shared.requestMicrophone { [weak self] allowed in
+                    guard let self, self.pendingStartIsAuthorized(generation) else { return }
+                    self.isPendingAudioStart = false
+                    self.isAwaitingMicrophone = false
+                    guard allowed else {
+                        self.report(.microphoneUnavailable)
+                        return
+                    }
+                    // Disk space and capture availability can change during the prompt.
+                    self.recordAudio(systemAudio: systemAudio, microphone: microphone)
+                }
+                return
+            default:
                 report(.microphoneUnavailable)
                 return
             }
-            isAwaitingMicrophone = true
-            isPendingAudioStart = true
-            Permissions.shared.requestMicrophone { [weak self] granted in
-                guard let self, self.pendingStartIsAuthorized(generation) else { return }
-                self.isPendingAudioStart = false
-                self.isAwaitingMicrophone = false
-                if granted { self.recordAudio(systemAudio: systemAudio, microphone: microphone) }
-                else { self.report(.microphoneUnavailable) }
-            }
-            return
         }
-        let container = RecorderTakeStore.AudioContainer(systemAudio: systemAudio, microphone: microphone)
-        guard let take = RecorderTakeStore.shared.makeTake(audioContainer: container) else {
+
+        let format = RecorderTakeStore.AudioContainer(systemAudio: systemAudio, microphone: microphone)
+        guard let take = store.makeTake(audioContainer: format) else {
             report(.writerFailed)
             return
         }
+
         let clock = RecorderPauseClock()
-        let url = take.videoURL
-        isPreparingRecording = true
-        isPendingAudioStart = true
-        pendingAudioWork.enter()
-        RecorderWriter.prepare(url: url, pixelSize: .zero, audioOnly: true, frameRate: 1,
-            capturesSystemAudio: systemAudio, capturesMicrophone: microphone, pauseClock: clock) { [weak self, pendingAudioWork] writer in
+        let rate = 1
+        let prepared: (RecorderWriter?) -> Void = { [weak self, pendingAudioWork] writer in
             defer { pendingAudioWork.leave() }
-            guard let self, self.pendingStartIsAuthorized(generation), self.session == nil,
-                  !self.isFinishing else {
+            // Only the current reservation owns the pending flags.
+            guard let self, self.pendingStartIsAuthorized(generation),
+                  self.session == nil, !self.isFinishing else {
                 writer?.cancel()
-                RecorderTakeStore.shared.delete(take)
+                store.delete(take)
                 return
             }
             self.isPreparingRecording = false
             self.isPendingAudioStart = false
-            guard let writer else {
-                RecorderTakeStore.shared.delete(take)
+            if let writer {
+                let audio = RecorderSession(take: take, region: nil, writer: writer, pauseClock: clock,
+                                            capturesSystemAudio: systemAudio, capturesMicrophone: microphone)
+                self.startPreparedRecording(audio, frameRate: rate, capturesSystemAudio: systemAudio,
+                                            generation: generation)
+            } else {
+                store.delete(take)
                 self.report(.writerFailed)
-                return
             }
-            let session = RecorderSession(take: take, region: nil, writer: writer,
-                pauseClock: clock, capturesSystemAudio: systemAudio, capturesMicrophone: microphone)
-            self.startPreparedRecording(session, frameRate: 1, capturesSystemAudio: systemAudio,
-                                        generation: generation)
         }
+        isPreparingRecording = true
+        isPendingAudioStart = true
+        pendingAudioWork.enter()
+        RecorderWriter.prepare(url: take.videoURL, pixelSize: .zero, audioOnly: true, frameRate: rate,
+                               capturesSystemAudio: systemAudio, capturesMicrophone: microphone,
+                               pauseClock: clock, completion: prepared)
     }
 
     var hasActiveCapture: Bool {
@@ -532,22 +538,23 @@ final class ScreenRecorderService: ObservableObject {
     }
 
     func prepareForSelection() -> Bool {
-        guard !isTerminating, AppFeature.screenRecorder.isAvailable, !isFinishing,
-              session == nil, countdown == nil, !isAwaitingMicrophone,
-              !isPreparingRecording else { return false }
-        guard Permissions.shared.screenRecording else {
-            Permissions.shared.requestScreenRecording()
-            return false
-        }
-        guard Permissions.shared.accessibility else {
-            Permissions.shared.requestAccessibility()
-            return false
-        }
-        guard RecorderSupport.canStart(freeBytes: RecorderTakeStore.shared.freeBytes()) else {
+        guard !isTerminating, AppFeature.screenRecorder.isAvailable else { return false }
+        let busy = isFinishing || session != nil || countdown != nil
+            || isAwaitingMicrophone || isPreparingRecording
+        guard !busy else { return false }
+
+        // Ask for just the first missing permission before probing the take volume.
+        let permissions = Permissions.shared
+        if !permissions.screenRecording {
+            permissions.requestScreenRecording()
+        } else if !permissions.accessibility {
+            permissions.requestAccessibility()
+        } else if RecorderSupport.canStart(freeBytes: RecorderTakeStore.shared.freeBytes()) {
+            return true
+        } else {
             reportNoSpace()
-            return false
         }
-        return true
+        return false
     }
 
     func record(_ region: RecorderSupport.Region,
@@ -568,27 +575,27 @@ final class ScreenRecorderService: ObservableObject {
                                   wantsMicrophone: Bool,
                                   generation: Int) {
         guard pendingStartIsAuthorized(generation) else { return }
-        guard wantsMicrophone else {
-            startCountdown(for: region, generation: generation)
-            return
+
+        let proceed: (Bool) -> Void = { [weak self] unavailable in
+            guard let self else { return }
+            if unavailable {
+                QuickToolHUD.show(icon: "mic.slash", message: self.strings.microphoneUnavailableHUD)
+            }
+            self.startCountdown(for: region, generation: generation)
         }
-        switch Permissions.shared.microphone {
-        case .granted:
-            startCountdown(for: region, generation: generation)
+
+        switch wantsMicrophone ? Permissions.shared.microphone : nil {
+        case nil, .granted:
+            proceed(false)
+        case .denied, .unknown:
+            proceed(true)
         case .undetermined:
             isAwaitingMicrophone = true
             Permissions.shared.requestMicrophone { [weak self] granted in
                 guard let self, self.pendingStartIsAuthorized(generation) else { return }
                 self.isAwaitingMicrophone = false
-                if !granted {
-                    QuickToolHUD.show(icon: "mic.slash",
-                                      message: self.strings.microphoneUnavailableHUD)
-                }
-                self.startCountdown(for: region, generation: generation)
+                proceed(!granted)
             }
-        case .denied, .unknown:
-            QuickToolHUD.show(icon: "mic.slash", message: strings.microphoneUnavailableHUD)
-            startCountdown(for: region, generation: generation)
         }
     }
 
@@ -608,86 +615,92 @@ final class ScreenRecorderService: ObservableObject {
 
     private func tickCountdown(region: RecorderSupport.Region, generation: Int) {
         guard pendingStartIsAuthorized(generation) else { return }
-        guard countdownRemaining > 0 else {
+        if countdownRemaining <= 0 {
             countdown = nil
             QuickToolHUD.endCountdown(for: .recording)
             beginRecording(region: region, generation: generation)
             return
         }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.countdown != nil, self.pendingStartGeneration == generation else { return }
-            guard self.pendingStartIsAuthorized(generation) else {
+
+        // A timer and its HUD button own the same pending start. Neither
+        // may act on the recording itself or a later countdown.
+        enum Event { case tick, cancel }
+        let handle: (Event) -> Void = { [weak self] event in
+            guard let self, self.pendingStartGeneration == generation, self.countdown != nil else { return }
+            guard event == .tick, self.pendingStartIsAuthorized(generation) else {
                 self.invalidatePendingStart()
                 return
             }
             self.countdownRemaining -= 1
             self.tickCountdown(region: region, generation: generation)
         }
+        let work = DispatchWorkItem { handle(.tick) }
         countdown = work
-        QuickToolHUD.showCountdown(countdownRemaining, for: .recording) { [weak self] in
-            // Only this start's countdown: a late click must never stop the
-            // recording it was counting down to.
-            guard let self, self.countdown != nil, self.pendingStartGeneration == generation else { return }
-            self.invalidatePendingStart()
-        }
+        QuickToolHUD.showCountdown(countdownRemaining, for: .recording) { handle(.cancel) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
     // MARK: - Recording
 
     private func beginRecording(region: RecorderSupport.Region, generation: Int) {
-        guard pendingStartIsAuthorized(generation), session == nil,
-              !isFinishing, let take = RecorderTakeStore.shared.makeTake() else {
-            indicator?.hide()
-            indicator = nil
-            QuickToolHUD.show(icon: "record.circle", message: strings.recordFailed)
+        // Recheck the same reservation after asynchronous writer preparation.
+        let ownsStart = { [weak self] in
+            guard let self else { return false }
+            return self.pendingStartIsAuthorized(generation) && self.session == nil && !self.isFinishing
+        }
+
+        let fail = { [weak self] (take: RecorderTakeStore.Take?) in
+            guard let self else { return }
+            self.indicator?.hide()
+            self.indicator = nil
+            if let take { RecorderTakeStore.shared.delete(take) }
+            QuickToolHUD.show(icon: "record.circle", message: self.strings.recordFailed)
+        }
+
+        guard ownsStart(), let take = RecorderTakeStore.shared.makeTake() else {
+            fail(nil)
             return
         }
         let defaults = UserDefaults.standard
-        let frameRate = RecorderSupport.sanitizedFrameRate(
-            defaults.integer(forKey: DefaultsKey.recorderFrameRate))
-        let capturesSystemAudio = defaults.bool(forKey: DefaultsKey.recorderSystemAudio)
-        let capturesMicrophone = defaults.bool(forKey: DefaultsKey.recorderMicrophone)
+        let rate = RecorderSupport.sanitizedFrameRate(defaults.integer(forKey: DefaultsKey.recorderFrameRate))
+        let systemAudio = defaults.bool(forKey: DefaultsKey.recorderSystemAudio)
+        let microphone = defaults.bool(forKey: DefaultsKey.recorderMicrophone)
             && Permissions.shared.microphone == .granted
-        let pauseClock = RecorderPauseClock()
-        isPreparingRecording = true
-        RecorderWriter.prepare(url: take.videoURL, pixelSize: region.pixelSize, frameRate: frameRate,
-                               capturesSystemAudio: capturesSystemAudio,
-                               capturesMicrophone: capturesMicrophone, pauseClock: pauseClock) { [weak self] writer in
-            guard let self, self.pendingStartIsAuthorized(generation), self.session == nil,
-                  !self.isFinishing else {
+        let clock = RecorderPauseClock()
+
+        let prepared: (RecorderWriter?) -> Void = { [weak self] writer in
+            guard let self, ownsStart() else {
+                // The indicator and preparation flag may already belong to a newer take.
                 writer?.cancel()
                 RecorderTakeStore.shared.delete(take)
                 return
             }
             self.isPreparingRecording = false
             guard let writer else {
-                self.indicator?.hide()
-                self.indicator = nil
-                RecorderTakeStore.shared.delete(take)
-                QuickToolHUD.show(icon: "record.circle", message: self.strings.recordFailed)
+                fail(take)
                 return
             }
-            let session = RecorderSession(take: take, region: region, writer: writer,
-                                          pauseClock: pauseClock, capturesSystemAudio: capturesSystemAudio,
-                                          capturesMicrophone: capturesMicrophone)
-            self.startPreparedRecording(session, frameRate: frameRate,
-                                        capturesSystemAudio: capturesSystemAudio, generation: generation)
+            let video = RecorderSession(take: take, region: region, writer: writer, pauseClock: clock,
+                                        capturesSystemAudio: systemAudio, capturesMicrophone: microphone)
+            self.startPreparedRecording(video, frameRate: rate, capturesSystemAudio: systemAudio,
+                                        generation: generation)
         }
+        isPreparingRecording = true
+        RecorderWriter.prepare(url: take.videoURL, pixelSize: region.pixelSize, frameRate: rate,
+                               capturesSystemAudio: systemAudio, capturesMicrophone: microphone,
+                               pauseClock: clock, completion: prepared)
     }
 
     private func startPreparedRecording(_ session: RecorderSession, frameRate: Int,
                                         capturesSystemAudio: Bool, generation: Int) {
-        let take = session.take
-        let region = session.region
         session.onUnexpectedStop = { [weak self, weak session] failure in
             guard let self, let session, self.session === session, !self.isFinishing else { return }
-            if session.isAudioOnly { self.report(failure) }
-            // The stream ended without being asked to. Whatever was recorded
-            // is still worth keeping, so this closes the file rather than
-            // throwing the take away.
-            self.stop(reason: session.isAudioOnly && failure == .audioDeviceChanged
-                ? self.strings.audioDeviceChangedHUD : nil, interrupted: true)
+            var reason: String?
+            if session.isAudioOnly {
+                self.report(failure)
+                if failure == .audioDeviceChanged { reason = self.strings.audioDeviceChangedHUD }
+            }
+            self.stop(reason: reason, interrupted: true)
         }
         session.onMicrophoneUnavailable = { [weak self] in
             guard let self else { return }
@@ -695,55 +708,49 @@ final class ScreenRecorderService: ObservableObject {
         }
         self.session = session
 
-        // The indicator goes up BEFORE the stream is asked to start, because
-        // the capture filter names the windows it leaves out and can only name
-        // the ones that already exist. Everything else this app shows stays in
-        // the picture.
-        let indicator = indicator ?? RecorderIndicator(
+        // The indicator needs a window number before the capture filter is built.
+        let controls = indicator ?? RecorderIndicator(
             onPause: { [weak self] in self?.togglePause() },
             onStop: { [weak self] in self?.stop() })
-        indicator.show(on: region.flatMap { region in NSScreen.screens.first { $0.displayID == region.displayID } },
-                       tooltip: strings.indicatorTooltip,
-                       pauseTooltip: strings.pauseButton,
-                       resumeTooltip: strings.resumeButton,
-                       stopTooltip: strings.stopButton)
-        indicator.update(elapsed: RecorderSupport.elapsedLabel(seconds: 0))
-        self.indicator = indicator
+        let display = session.region.flatMap { selection in
+            NSScreen.screens.first { $0.displayID == selection.displayID }
+        }
+        controls.show(on: display, tooltip: strings.indicatorTooltip, pauseTooltip: strings.pauseButton,
+                      resumeTooltip: strings.resumeButton, stopTooltip: strings.stopButton)
+        controls.update(elapsed: RecorderSupport.elapsedLabel(seconds: 0))
+        indicator = controls
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            // The selection panels have just left the screen; the stream is
-            // told to start only once the window server has caught up, so the
-            // first frames are of the desktop and not of a fading overlay.
+            // Let the selection panels disappear before sampling the windows.
             try? await Task.sleep(nanoseconds: 120_000_000)
-            guard self.session === session,
-                  self.pendingStartIsAuthorized(generation) else { return }
-            // Recording is exempt from the screenshot visibility preference,
-            // so editors and pins stay out of the stream either way.
-            var chrome = Set(ScreenshotService.shared
-                .protectedWindowIDsForCapture(honoursVisibilityPreference: false)
-                .map(Int.init))
-            chrome.formUnion(indicator.excludedWindowNumbers)
-            if let number = QuickToolHUD.currentWindowNumber { chrome.insert(number) }
-            let failure = await session.start(frameRate: frameRate,
-                                              capturesSystemAudio: capturesSystemAudio,
-                                              excludedWindowNumbers: Array(chrome))
+            guard self.session === session, self.pendingStartIsAuthorized(generation) else { return }
+
+            let protected = ScreenshotService.shared.protectedWindowIDsForCapture(
+                honoursVisibilityPreference: false)
+            var excluded = Set(controls.excludedWindowNumbers)
+            excluded.formUnion(protected.map(Int.init))
+            if let hud = QuickToolHUD.currentWindowNumber { excluded.insert(hud) }
+
+            let result = await session.start(frameRate: frameRate, capturesSystemAudio: capturesSystemAudio,
+                                             excludedWindowNumbers: Array(excluded))
             guard self.session === session, !self.isFinishing,
                   self.pendingStartIsAuthorized(generation) else { return }
-            if let failure {
-                if session.hasCapturedAudio {
-                    self.report(failure)
-                    self.stop(interrupted: true)
-                    return
-                }
+
+            switch result {
+            case nil:
+                self.recordingDidStart()
+            case let failure? where session.hasCapturedAudio:
+                // Stop normally so the writer can finish any usable audio.
+                self.report(failure)
+                self.stop(interrupted: true)
+            case let failure?:
                 self.session = nil
                 self.indicator?.hide()
                 self.indicator = nil
-                RecorderTakeStore.shared.delete(take)
+                RecorderTakeStore.shared.delete(session.take)
                 self.report(failure)
-                return
             }
-            self.recordingDidStart()
         }
     }
 
@@ -795,13 +802,11 @@ final class ScreenRecorderService: ObservableObject {
     func togglePause() {
         guard isRecording, let session else { return }
         let now = CACurrentMediaTime()
-        if session.isPaused {
-            guard session.resume(at: now) else { return }
-            isPaused = false
-        } else {
-            guard session.pause(at: now) else { return }
-            isPaused = true
-        }
+        let pause = !session.isPaused
+        let changed = pause ? session.pause(at: now) : session.resume(at: now)
+        guard changed else { return }
+
+        isPaused = pause
         elapsedSeconds = Int(session.elapsed(at: now))
         indicator?.update(elapsed: RecorderSupport.elapsedLabel(seconds: elapsedSeconds))
         indicator?.update(paused: isPaused)
@@ -813,94 +818,99 @@ final class ScreenRecorderService: ObservableObject {
     /// makes it slow enough that it can never ride the main thread: only the
     /// decision to stop comes back.
     private func checkDiskSpace() {
-        guard !isCheckingDisk, let asked = session?.take.id else { return }
+        guard !isCheckingDisk, let takeID = session?.take.id else { return }
         isCheckingDisk = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let low = RecorderSupport.shouldStopForDisk(
-                freeBytes: RecorderTakeStore.shared.freeBytes())
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.isCheckingDisk = false
-                // The answer belongs to the recording that asked for it: one
-                // that lands late says nothing about the one running now.
-                guard low, self.isRecording, self.session?.take.id == asked else { return }
-                self.stop(reason: self.strings.stoppedNoSpaceHUD)
+            let bytes = RecorderTakeStore.shared.freeBytes()
+            let low = RecorderSupport.shouldStopForDisk(freeBytes: bytes)
+            DispatchQueue.main.async { [weak self] in
+                self?.finishDiskCheck(for: takeID, low: low)
             }
         }
+    }
+
+    private func finishDiskCheck(for takeID: UUID, low: Bool) {
+        // Even a stale result frees the slot for the next recording's check.
+        isCheckingDisk = false
+        guard low, isRecording, session?.take.id == takeID else { return }
+        stop(reason: strings.stoppedNoSpaceHUD)
     }
 
     // MARK: - Stopping
 
     func stop(reason: String? = nil, interrupted: Bool = false) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.stop(reason: reason, interrupted: interrupted) }
+            DispatchQueue.main.async { [weak self] in
+                self?.stop(reason: reason, interrupted: interrupted)
+            }
             return
         }
         guard let session, !isFinishing else {
             if isPreparingRecording { invalidatePendingStart() }
             return
         }
-        let cancelsAudioStartup = session.isAudioOnly && !isRecording && !interrupted
+
+        // Ending the surfaces clears recording state. Snapshot the user's intent first.
+        let cancelled = !interrupted && session.isAudioOnly && !isRecording
+        let complete: (Bool) -> Void = { [weak self] written in
+            self?.finishStop(session, written: written, cancelsAudioStartup: cancelled, reason: reason)
+        }
         isFinishing = true
         invalidatePendingStart()
         endRecordingSurfaces()
 
-        if session.isAudioOnly {
-            pendingAudioWork.enter()
-            // Quit may already be in an AppKit modal loop nested in a main-queue
-            // callback, including when the user pressed Stop just before Quit.
-            Task.detached(priority: .userInitiated) { [weak self, pendingAudioWork] in
-                let written = await session.stop()
-                RecorderWriter.onMainRunLoop {
-                    defer { pendingAudioWork.leave() }
-                    self?.finishStop(session, written: written, cancelsAudioStartup: cancelsAudioStartup, reason: reason)
-                }
-            }
-        } else {
-            Task { @MainActor [weak self] in
-                let written = await session.stop()
-                self?.finishStop(session, written: written, cancelsAudioStartup: false, reason: reason)
+        guard session.isAudioOnly else {
+            Task { @MainActor in complete(await session.stop()) }
+            return
+        }
+
+        // Quit can pump a modal run loop while the main queue is still occupied.
+        let pending = pendingAudioWork
+        pending.enter()
+        Task.detached(priority: .userInitiated) {
+            let written = await session.stop()
+            RecorderWriter.onMainRunLoop {
+                defer { pending.leave() }
+                complete(written)
             }
         }
     }
 
     private func finishStop(_ session: RecorderSession, written: Bool,
                             cancelsAudioStartup: Bool, reason: String?) {
-        func releaseSession() {
+        let audio = session.isAudioOnly
+        let store = RecorderTakeStore.shared
+        let take = session.take
+        if audio {
             self.session = nil
             isFinishing = false
-        }
-        if session.isAudioOnly { releaseSession() }
-        if isTerminating, session.isAudioOnly {
-            // A session may have received samples before its start callback
-            // reached the UI. Keep the finalized private master for recovery.
-            if !written, cancelsAudioStartup, session.finalizationFailure == .noMedia {
-                RecorderTakeStore.shared.delete(session.take)
-            } else {
-                RecorderTakeStore.shared.finishAudioCapture(session.take, written: written)
+            if isTerminating {
+                // Even a cancelled start can have received recoverable samples.
+                if !written && cancelsAudioStartup && session.finalizationFailure == .noMedia {
+                    store.delete(take)
+                } else {
+                    store.finishAudioCapture(take, written: written)
+                }
+                return
             }
-            return
         }
         if cancelsAudioStartup {
-            RecorderTakeStore.shared.delete(session.take)
-        } else if written {
-            if session.isAudioOnly { RecorderTakeStore.shared.finishAudioCapture(session.take, written: true) }
-            let warning = session.finalizationFailure == .noMedia ? strings.audioNoMedia : nil
-            deliver(session.take, audioOnly: session.isAudioOnly, reason: reason ?? warning)
+            store.delete(take)
         } else {
-            if session.isAudioOnly {
-                RecorderTakeStore.shared.finishAudioCapture(session.take, written: false)
-                refreshRecoverableAudio()
+            if audio { store.finishAudioCapture(take, written: written) }
+            if written {
+                let warning = session.finalizationFailure == .noMedia ? strings.audioNoMedia : nil
+                deliver(take, audioOnly: audio, reason: reason ?? warning)
             } else {
-                RecorderTakeStore.shared.delete(session.take)
+                if audio { refreshRecoverableAudio() } else { store.delete(take) }
+                report(session.finalizationFailure ?? .writerFailed)
             }
-            report(session.finalizationFailure ?? .writerFailed)
         }
-        // Keep video protected through delivery, including any synchronous
-        // callbacks from showing the editor or reporting a failed save.
-        if !session.isAudioOnly {
+        // Protect video through synchronous callbacks from delivery.
+        if !audio {
             videoQuitDeadline = nil
-            releaseSession()
+            self.session = nil
+            isFinishing = false
         }
         sweepTakes()
     }
@@ -1005,20 +1015,17 @@ final class ScreenRecorderService: ObservableObject {
                                  completion: @escaping (Bool) -> Void) {
         guard !isTerminating else { return }
         pendingAudioWork.enter()
-        Task.detached(priority: .utility) { [weak self, pendingAudioWork] in
-            let succeeded: Bool
-            do {
-                try await work()
-                succeeded = true
-            } catch {
-                succeeded = false
-            }
-            RecorderWriter.onMainRunLoop {
-                defer { pendingAudioWork.leave() }
-                guard let self, !self.isTerminating else { return }
-                completion(succeeded)
-                self.refreshRecoverableAudio()
-            }
+        // The lease outlives the service and includes the main-loop handoff,
+        // even when termination suppresses delivery of the result.
+        let finish: (Bool) -> Void = { [weak self, pendingAudioWork] succeeded in
+            defer { pendingAudioWork.leave() }
+            guard let self, !self.isTerminating else { return }
+            completion(succeeded)
+            self.refreshRecoverableAudio()
+        }
+        Task.detached(priority: .utility) {
+            let succeeded = (try? await work()) != nil
+            RecorderWriter.onMainRunLoop { finish(succeeded) }
         }
     }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Select menu commands without materialising every disabled match.
 
 import Foundation
 
@@ -108,14 +109,16 @@ enum MouseNavigationSupport {
     /// the second. An enabled item under any shortcut comes first.
     static func itemToPress<Item>(enabled: [Item?], disabled: [[Item]], searchedInFull: Bool)
         -> (item: Item, shortcut: Int, readEnabled: Bool)? {
-        if let index = enabled.firstIndex(where: { $0 != nil }), let item = enabled[index] {
-            return (item, index, true)
+        for (index, item) in enabled.enumerated() {
+            if let item { return (item, index, true) }
         }
-        let found = disabled.enumerated().flatMap { index, items in
-            items.map { (shortcut: index, item: $0) }
+        guard searchedInFull else { return nil }
+        var candidate: (item: Item, shortcut: Int, readEnabled: Bool)?
+        for (index, group) in disabled.enumerated() where !group.isEmpty {
+            guard candidate == nil, group.count == 1, let item = group.first else { return nil }
+            candidate = (item, index, false)
         }
-        guard searchedInFull, found.count == 1, let only = found.first else { return nil }
-        return (only.item, only.shortcut, false)
+        return candidate
     }
 
     /// Why a look through the menus that pressed nothing came up empty. An

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Use typed sprite variants and map the vector path with an affine transform.
 
 import AppKit
 import CoreGraphics
@@ -12,8 +13,12 @@ import CoreGraphics
 /// stop working. A vector arrow also stays crisp at any zoom.
 enum RecorderCursorSprite {
 
-    private static var cache: [String: CGImage] = [:]
-    private static let lock = NSLock()
+    private enum Sprite: Hashable {
+        case arrow(Int)
+        case ring(side: Int, quarterPoints: Int, percent: Int)
+    }
+
+    private static let cache = RecorderRasterCache<Sprite>(limit: 64)
 
     /// The last-resort pointer, for a recording where the system never gave
     /// up a real one. Black fill with a white outline and a soft shadow, which
@@ -27,10 +32,10 @@ enum RecorderCursorSprite {
 
     static func arrow(pixelSize: CGFloat) -> CGImage? {
         let width = max(8, pixelSize.rounded())
-        return cached("arrow-\(Int(width))") {
+        return cache.image(.arrow(Int(width))) {
             let pixels = Int(width)
             let height = Int((width * fallbackSize.height / fallbackSize.width).rounded())
-            guard let context = context(width: pixels, height: height) else { return nil }
+            guard let context = RecorderRaster.context(CGSize(width: pixels, height: height)) else { return nil }
             let unit = width / fallbackSize.width
 
             // The outline of the pointer in its own 28x40 box, measured down
@@ -46,11 +51,8 @@ enum RecorderCursorSprite {
                 CGPoint(x: 22.5, y: 23.5),
             ]
             let path = CGMutablePath()
-            for (index, point) in outline.enumerated() {
-                let mapped = CGPoint(x: point.x * unit,
-                                     y: CGFloat(height) - point.y * unit)
-                if index == 0 { path.move(to: mapped) } else { path.addLine(to: mapped) }
-            }
+            let transform = CGAffineTransform(a: unit, b: 0, c: 0, d: -unit, tx: 0, ty: CGFloat(height))
+            path.addLines(between: outline, transform: transform)
             path.closeSubpath()
 
             context.setShadow(offset: CGSize(width: 0, height: -unit * 0.8),
@@ -72,10 +74,9 @@ enum RecorderCursorSprite {
     /// One thin stroked circle, transparent everywhere else.
     static func ring(radius: CGFloat, lineWidth: CGFloat, alpha: Double) -> CGImage? {
         let side = max(4, ((radius + lineWidth) * 2).rounded())
-        let key = "ring-\(Int(side))-\(Int(lineWidth * 4))-\(Int(alpha * 100))"
-        return cached(key) {
-            let size = Int(side)
-            guard let context = context(width: size, height: size) else { return nil }
+        let key = Sprite.ring(side: Int(side), quarterPoints: Int(lineWidth * 4), percent: Int(alpha * 100))
+        return cache.image(key) {
+            guard let context = RecorderRaster.context(CGSize(width: side, height: side)) else { return nil }
             context.setStrokeColor(CGColor(gray: 1, alpha: alpha))
             context.setLineWidth(lineWidth)
             context.strokeEllipse(in: CGRect(x: lineWidth / 2 + (side / 2 - radius),
@@ -86,41 +87,5 @@ enum RecorderCursorSprite {
         }
     }
 
-    static func clearCache() {
-        lock.lock()
-        cache.removeAll()
-        lock.unlock()
-    }
-
-    private static func cached(_ key: String, _ make: () -> CGImage?) -> CGImage? {
-        lock.lock()
-        if let hit = cache[key] {
-            lock.unlock()
-            return hit
-        }
-        lock.unlock()
-        guard let image = make() else { return nil }
-        lock.lock()
-        // The cache exists to keep a per-frame draw from re-rasterizing the
-        // same sprite, not to grow forever: a handful of sizes is all a
-        // recording ever asks for.
-        if cache.count > 64 { cache.removeAll() }
-        cache[key] = image
-        lock.unlock()
-        return image
-    }
-
-    private static func context(width: Int, height: Int) -> CGContext? {
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        let context = CGContext(data: nil,
-                                width: max(1, width),
-                                height: max(1, height),
-                                bitsPerComponent: 8,
-                                bytesPerRow: 0,
-                                space: space,
-                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        context?.setAllowsAntialiasing(true)
-        context?.interpolationQuality = .high
-        return context
-    }
+    static func clearCache() { cache.clear() }
 }

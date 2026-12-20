@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Share transition application between live claims and startup recovery.
 
 import AppKit
 import Foundation
@@ -48,16 +49,15 @@ enum SystemShortcutTakeover {
 
     /// The recorder's choice, kept as a preference so it survives a relaunch.
     static func setTakeOver(_ storageKey: String, _ on: Bool, shortcut: GlobalShortcut? = nil) {
-        lock.lock()
-        if storageKey == DefaultsKey.commandBarEmojiShortcut {
-            // A declarative settings file can change the binding without the recorder.
-            // Only the combination shown in the accepted offer may take a key over.
-            UserDefaults.standard.set(on ? shortcut?.storageValue : nil, forKey: DefaultsKey.commandBarEmojiApprovedShortcut)
-        } else {
+        lock.withLock {
+            let defaults = UserDefaults.standard
+            if let key = approvedCombinationKey(for: storageKey) {
+                defaults.set(on ? shortcut?.storageValue : nil, forKey: key)
+                return
+            }
             if on { takeOverKeys.insert(storageKey) } else { takeOverKeys.remove(storageKey) }
-            UserDefaults.standard.set(takeOverKeys.sorted(), forKey: DefaultsKey.systemShortcutTakeOverKeys)
+            defaults.set(takeOverKeys.sorted(), forKey: DefaultsKey.systemShortcutTakeOverKeys)
         }
-        lock.unlock()
         refresh(storageKey)
     }
 
@@ -67,12 +67,18 @@ enum SystemShortcutTakeover {
         return hasAgreement(storageKey, for: shortcut)
     }
 
+    // The settings file can rebind emoji without a recorder prompt. Its
+    // approval follows only the exact combination the user accepted.
+    private static func approvedCombinationKey(for storageKey: String) -> String? {
+        storageKey == DefaultsKey.commandBarEmojiShortcut ? DefaultsKey.commandBarEmojiApprovedShortcut : nil
+    }
+
     private static func hasAgreement(_ storageKey: String, for shortcut: GlobalShortcut?) -> Bool {
-        if storageKey == DefaultsKey.commandBarEmojiShortcut {
-            guard let shortcut else { return false }
-            return UserDefaults.standard.string(forKey: DefaultsKey.commandBarEmojiApprovedShortcut) == shortcut.storageValue
+        guard let key = approvedCombinationKey(for: storageKey) else {
+            return takeOverKeys.contains(storageKey)
         }
-        return takeOverKeys.contains(storageKey)
+        guard let shortcut else { return false }
+        return UserDefaults.standard.string(forKey: key) == shortcut.storageValue
     }
 
     /// What a shortcut field must ask before it decides. A key this service is
@@ -102,18 +108,18 @@ enum SystemShortcutTakeover {
     }
 
     private static func refresh(_ storageKey: String) {
-        lock.lock()
-        let claimed = claims[storageKey]
-        let shortcut = hasAgreement(storageKey, for: claimed) ? claimed : nil
-        lock.unlock()
-        guard let shortcut else {
-            setWanted([], for: storageKey)
-            return
+        let approved = lock.withLock { () -> GlobalShortcut? in
+            guard let key = claims[storageKey], hasAgreement(storageKey, for: key) else { return nil }
+            return key
         }
-        // A nil table means the private calls are missing on this macOS, so
-        // nothing could have been taken over and nothing needs handing back.
-        guard let entries = SymbolicHotKeys.liveEntries() else { return }
-        setWanted(SystemShortcutTakeoverSupport.ids(matching: shortcut, in: entries), for: storageKey)
+        let requested: Set<Int32>
+        if let approved {
+            guard let table = SymbolicHotKeys.liveEntries() else { return }
+            requested = SystemShortcutTakeoverSupport.ids(matching: approved, in: table)
+        } else {
+            requested = []
+        }
+        setWanted(requested, for: storageKey)
     }
 
     /// Quit: every key a feature took over goes back, whichever feature held
@@ -136,10 +142,12 @@ enum SystemShortcutTakeover {
         let currentlyEnabled = candidates.filter { isEnabled($0) }
         let transition = SystemShortcutTakeoverSupport.transition(
             from: suppressed, to: desired, currentlyEnabled: currentlyEnabled)
-        suppressed = SystemShortcutTakeoverSupport.apply(
-            transition, owned: suppressed,
-            setEnabled: { setEnabled($0, $1) == .success },
-            persist: persist)
+        performLocked(transition) { setEnabled($0, $1) == .success }
+    }
+
+    private static func performLocked(_ change: SystemShortcutTransition, write: (Int32, Bool) -> Bool) {
+        suppressed = SystemShortcutTakeoverSupport.apply(change, owned: suppressed,
+                                                         setEnabled: write, persist: persist)
         observeWake(!suppressed.isEmpty)
     }
 
@@ -158,20 +166,8 @@ enum SystemShortcutTakeover {
         // first) is a source too; keeping only the switcher's ids would give
         // its key back and leave it off.
         let keep = desired.union(SystemShortcutTakeoverSupport.union(of: wanted))
-        suppressed = SystemShortcutTakeoverSupport.apply(
-            SystemShortcutTakeoverSupport.recoveryTransition(from: suppressed, keeping: keep),
-            owned: suppressed,
-            setEnabled: { setEnabled($0, $1) == .success },
-            persist: persist)
-        observeWake(!suppressed.isEmpty)
-        // What stayed off for the switcher is held on its behalf until its tap
-        // comes up and says so itself. Recorded as its source, or the first
-        // claim of the launch resolves what every source wants without those
-        // ids and hands them straight back — the flip the keeping exists to
-        // avoid. Only ids the marker already owned and that are still off are
-        // recorded, so this still takes nothing new — an owned id macOS has
-        // since re-enabled is left to the tap; if the tap never starts,
-        // `syncWithPreferences` clears the entry and the keys go back as before.
+        let cleanup = SystemShortcutTakeoverSupport.recoveryTransition(from: suppressed, keeping: keep)
+        performLocked(cleanup) { setEnabled($0, $1) == .success }
         let isEnabled = SymbolicHotKeys.isEnabled
         let held = desired.intersection(suppressed).filter { isEnabled?($0) != true }
         if !held.isEmpty { wanted[switcherSource] = held }

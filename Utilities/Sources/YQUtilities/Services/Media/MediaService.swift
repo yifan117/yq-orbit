@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Share staged movie processing, batch accounting and cancellation waits.
+// Modified by YQ Software Solutions on 2026-12-20: Share still encoding and scope export progress and cancellation to each job.
 
 import AppKit
 import AVFoundation
@@ -210,26 +212,34 @@ final class MediaService: ObservableObject {
     }
 
     private func stop(with state: MediaServiceState, for requester: MediaWorkspaceSelection?, immediately: Bool) {
-        lock.lock()
-        if let requester, requester !== workspace {
-            lock.unlock()
-            if state == .idle { requester.state = .idle }
-            return
+        let stopped: UUID? = lock.withLock {
+            if let requester, requester !== workspace { return nil }
+
+            token?.cancel()
+            if let process = activeProcess, process.isRunning {
+                if immediately {
+                    kill(process.processIdentifier, SIGKILL)
+                } else {
+                    process.terminate()
+                }
+            }
+            activeVisionRequest?.cancel()
+
+            // Retire queued progress and reserve the terminal update as one operation.
+            let terminalID = UUID()
+            operationID = terminalID
+            token = nil
+            activeProcess = nil
+            activeVisionRequest = nil
+            return terminalID
         }
-        token?.cancel()
-        if let activeProcess, activeProcess.isRunning {
-            if immediately { kill(activeProcess.processIdentifier, SIGKILL) }
-            else { activeProcess.terminate() }
+
+        // Both paths can notify observers that immediately start another job.
+        if let stopped {
+            publish(state, operationID: stopped)
+        } else if state == .idle {
+            requester?.state = .idle
         }
-        activeVisionRequest?.cancel()
-        // A queued progress update or stop must never replace a newer job.
-        let id = UUID()
-        operationID = id
-        token = nil
-        activeProcess = nil
-        activeVisionRequest = nil
-        lock.unlock()
-        publish(state, operationID: id)
     }
 
     func compressVideo(inputURL: URL, outputURL: URL, options: MediaVideoOptions,
@@ -282,78 +292,71 @@ final class MediaService: ObservableObject {
 
     private func run(_ tool: MediaTool, workspace: MediaWorkspaceSelection?,
                      _ work: @escaping (UUID, MediaCancellationToken) throws -> Void) {
-        let id = UUID()
-        let token = MediaCancellationToken()
-        lock.lock()
-        // The UI can deliver two actions before SwiftUI redraws its disabled buttons.
-        guard operationID == nil else {
-            lock.unlock()
-            return
+        // A second button press can arrive before SwiftUI displays the busy state.
+        let reservation: (UUID, MediaCancellationToken)? = lock.withLock {
+            guard operationID == nil else { return nil }
+            let id = UUID()
+            let token = MediaCancellationToken()
+            operationID = id
+            self.token = token
+            self.workspace = workspace
+            return (id, token)
         }
-        self.workspace = workspace
-        self.operationID = id
-        self.token = token
-        lock.unlock()
+        guard let (id, token) = reservation else { return }
         publish(.running(progress: 0, message: tool.rawValue), operationID: id)
 
         queue.async { [weak self] in
+            let outcome: MediaServiceState
             do {
                 try work(id, token)
-            } catch let failure as MediaFailureBox {
-                self?.publish(.failed(failure.failure), operationID: id)
+                return // Each tool publishes its own result.
+            } catch let error as MediaFailureBox {
+                outcome = .failed(error.failure)
             } catch {
-                if token.isCancelled {
-                    self?.publish(.cancelled, operationID: id)
-                } else {
-                    self?.publish(.failed(.failed(error.localizedDescription)), operationID: id)
-                }
+                outcome = token.isCancelled ? .cancelled : .failed(.failed(error.localizedDescription))
             }
+            self?.publish(outcome, operationID: id)
         }
     }
 
     private func compressVideoWork(inputURL: URL, outputURL: URL, options: MediaVideoOptions,
                                    operationID: UUID, token: MediaCancellationToken) throws {
-        let started = Date()
-        let stagedOutputURL = try stagedOutput(inputURL: inputURL, outputURL: outputURL)
-        defer { MediaSupport.discardStagedOutput(stagedOutputURL) }
-        let asset = AVURLAsset(url: inputURL)
-        let metadata = try loadVideoMetadata(from: asset, includeGeometry: true, token: token)
-        let trim = MediaSupport.sanitizedTrim(start: options.start,
-                                              end: options.end,
-                                              assetDuration: metadata.duration)
-        guard trim.duration > 0 else { throw MediaFailureBox(.unsupported) }
-
-        switch options.sizing {
-        case .resolution:
-            try convertVideo(inputURL: inputURL,
-                             stagedOutputURL: stagedOutputURL,
-                             trim: trim,
-                             options: options,
-                             displaySize: metadata.displaySize,
-                             started: started,
-                             operationID: operationID,
-                             token: token)
-        case .targetSize:
-            try encodeVideoToTargetSize(asset: asset,
-                                        geometry: metadata.geometry,
-                                        stagedOutputURL: stagedOutputURL,
-                                        trim: trim,
-                                        targetBytes: options.targetBytes,
-                                        operationID: operationID,
-                                        token: token)
+        try renderMovie(.videoCompressor, input: inputURL, output: outputURL,
+                        range: (options.start, options.end), geometry: true,
+                        id: operationID, token: token) { asset, metadata, trim, file, start in
+            switch options.sizing {
+            case .resolution:
+                try convertVideo(inputURL: inputURL, stagedOutputURL: file, trim: trim,
+                                 options: options, displaySize: metadata.displaySize, started: start,
+                                 operationID: operationID, token: token)
+            case .targetSize:
+                try encodeVideoToTargetSize(asset: asset, geometry: metadata.geometry,
+                                            stagedOutputURL: file, trim: trim, targetBytes: options.targetBytes,
+                                            operationID: operationID, token: token)
+            }
         }
+    }
 
-        try commit(stagedOutputURL, at: outputURL, operationID: operationID, token: token)
-        MediaSupport.makeVisibleIfNeeded(outputURL)
-        publish(.running(progress: 1, message: "video"), operationID: operationID)
-        let result = MediaResult(tool: .videoCompressor,
-                                 inputURL: inputURL,
-                                 outputURL: outputURL,
-                                 originalBytes: fileSize(inputURL),
-                                 outputBytes: fileSize(outputURL),
-                                 elapsed: Date().timeIntervalSince(started),
-                                 text: nil)
-        publish(.completed(result), operationID: operationID)
+    private func renderMovie(_ tool: MediaTool, input: URL, output: URL,
+                             range: (start: Double, end: Double), geometry: Bool,
+                             id: UUID, token: MediaCancellationToken,
+                             render: (AVURLAsset, VideoMetadata, MediaTrimRange, URL, Date) throws -> Void) throws {
+        let began = Date()
+        let file = try stagedOutput(inputURL: input, outputURL: output)
+        defer { MediaSupport.discardStagedOutput(file) }
+        let asset = AVURLAsset(url: input)
+        let info = try loadVideoMetadata(from: asset, includeGeometry: geometry, token: token)
+        let trim = MediaSupport.sanitizedTrim(start: range.start, end: range.end, assetDuration: info.duration)
+        guard trim.duration > 0 else { throw MediaFailureBox(.unsupported) }
+        try render(asset, info, trim, file, began)
+        try commit(file, at: output, operationID: id, token: token)
+        MediaSupport.makeVisibleIfNeeded(output)
+        if tool == .videoCompressor {
+            publish(.running(progress: 1, message: "video"), operationID: id)
+        }
+        publish(.completed(MediaResult(tool: tool, inputURL: input, outputURL: output,
+                                      originalBytes: fileSize(input), outputBytes: fileSize(output),
+                                      elapsed: Date().timeIntervalSince(began), text: nil)), operationID: id)
     }
 
     private func convertVideo(inputURL: URL,
@@ -364,61 +367,63 @@ final class MediaService: ObservableObject {
                               started: Date,
                               operationID: UUID,
                               token: MediaCancellationToken) throws {
-        let outSize = MediaSupport.scaledVideoSize(source: displaySize,
-                                                   maxDimension: options.maxDimension)
-        let preset = avconvertPreset(codec: options.codec,
-                                     maxDimension: max(Int(outSize.width), Int(outSize.height)),
+        func timestamp(_ seconds: Double) -> String {
+            // avconvert always expects a decimal point, regardless of region.
+            String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), seconds)
+        }
+
+        final class Diagnostics: @unchecked Sendable {
+            private let lock = NSLock()
+            private var tail = ""
+
+            func append(_ bytes: Data) {
+                guard !bytes.isEmpty, let text = String(data: bytes, encoding: .utf8) else { return }
+                lock.withLock {
+                    tail += text
+                    if tail.count > 8_000 { tail = String(tail.suffix(8_000)) }
+                }
+            }
+
+            var failure: String {
+                let snapshot = lock.withLock { tail }
+                let message = snapshot.trimmingCharacters(in: .whitespacesAndNewlines)
+                return message.isEmpty ? "avconvert failed." : message
+            }
+        }
+
+        let size = MediaSupport.scaledVideoSize(source: displaySize, maxDimension: options.maxDimension)
+        let preset = avconvertPreset(codec: options.codec, maxDimension: max(Int(size.width), Int(size.height)),
                                      quality: options.quality)
+        var arguments = ["--source", inputURL.path, "--preset", preset, "--output", stagedOutputURL.path,
+                         "--replace", "--progress", "--start", timestamp(trim.start),
+                         "--duration", timestamp(trim.duration)]
+        if options.quality >= 0.82 { arguments.append("--multiPass") }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/avconvert")
-        process.arguments = [
-            "--source", inputURL.path,
-            "--preset", preset,
-            "--output", stagedOutputURL.path,
-            "--replace",
-            "--progress",
-            // Deliberately not the reader's region: these are arguments for
-            // a tool that reads a decimal point, and a comma would break the
-            // trim in every country that writes numbers that way.
-            "--start", String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), trim.start),
-            "--duration", String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), trim.duration),
-        ]
-        if options.quality >= 0.82 {
-            process.arguments?.append("--multiPass")
-        }
+        process.arguments = arguments
+        let diagnostics = Diagnostics()
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
-        var log = ""
-        let logLock = NSLock()
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-            logLock.lock()
-            log.append(chunk)
-            if log.count > 8_000 { log.removeFirst(log.count - 8_000) }
-            logLock.unlock()
-        }
+        let reader = pipe.fileHandleForReading
+        reader.readabilityHandler = { diagnostics.append($0.availableData) }
         defer {
-            pipe.fileHandleForReading.readabilityHandler = nil
+            reader.readabilityHandler = nil
             if process.isRunning { process.terminate() }
         }
+
         try launch(process: process, operationID: operationID, token: token)
+        let estimate = max(1, trim.duration * 0.75)
         while process.isRunning {
             try checkCancellation(token)
-            let elapsed = Date().timeIntervalSince(started)
-            let estimate = max(1, trim.duration * 0.75)
-            publish(.running(progress: min(0.95, elapsed / estimate), message: "video"), operationID: operationID)
+            let fraction = Date().timeIntervalSince(started) / estimate
+            publish(.running(progress: min(0.95, fraction), message: "video"), operationID: operationID)
             Thread.sleep(forTimeInterval: 0.08)
         }
-        if token.isCancelled {
-            throw MediaFailureBox(.cancelled)
-        }
-        guard process.terminationStatus == 0 else {
-            logLock.lock()
-            let message = log.trimmingCharacters(in: .whitespacesAndNewlines)
-            logLock.unlock()
-            throw MediaFailureBox(.failed(message.isEmpty ? "avconvert failed." : message))
+        try checkCancellation(token)
+        if process.terminationStatus != 0 {
+            throw MediaFailureBox(.failed(diagnostics.failure))
         }
     }
 
@@ -430,31 +435,28 @@ final class MediaService: ObservableObject {
                                          operationID: UUID,
                                          token: MediaCancellationToken) throws {
         guard let geometry else { throw MediaFailureBox(.noVideoTrack) }
-        let source = MediaVideoTargetEncoder.Source(asset: asset,
-                                                    videoTrack: geometry.videoTrack,
-                                                    audioTracks: geometry.audioTracks,
-                                                    naturalSize: geometry.naturalSize,
-                                                    preferredTransform: geometry.preferredTransform,
-                                                    frameRate: geometry.frameRate)
-        var publishedPercent = -1
+        let source = MediaVideoTargetEncoder.Source(
+            asset: asset, videoTrack: geometry.videoTrack, audioTracks: geometry.audioTracks,
+            naturalSize: geometry.naturalSize, preferredTransform: geometry.preferredTransform,
+            frameRate: geometry.frameRate
+        )
+
+        // Suppress adjacent duplicates only. A tighter second pass starts back at zero.
+        var lastPercent = -1
+        func report(_ fraction: Double) {
+            let percent = Int(fraction * 100)
+            if percent == lastPercent { return }
+            lastPercent = percent
+            publish(.running(progress: fraction, message: "video"), operationID: operationID)
+        }
+
         do {
             _ = try MediaVideoTargetEncoder.encode(
-                source: source,
-                trim: trim,
-                targetBytes: targetBytes,
-                destination: stagedOutputURL,
-                isCancelled: { token.isCancelled },
-                progress: { value in
-                    // The encoder reports every frame, which would put thousands
-                    // of hops on the main queue for one conversion.
-                    let percent = Int(value * 100)
-                    guard percent != publishedPercent else { return }
-                    publishedPercent = percent
-                    self.publish(.running(progress: value, message: "video"),
-                                 operationID: operationID)
-                })
-        } catch let error as MediaVideoTargetEncoder.EncodeError {
-            throw MediaFailureBox(mediaFailure(for: error))
+                source: source, trim: trim, targetBytes: targetBytes, destination: stagedOutputURL,
+                isCancelled: { token.isCancelled }, progress: report
+            )
+        } catch let failure as MediaVideoTargetEncoder.EncodeError {
+            throw MediaFailureBox(mediaFailure(for: failure))
         }
     }
 
@@ -469,61 +471,29 @@ final class MediaService: ObservableObject {
 
     private func makeGIFWork(inputURL: URL, outputURL: URL, options: MediaGIFOptions,
                              operationID: UUID, token: MediaCancellationToken) throws {
-        let started = Date()
-        let stagedOutputURL = try stagedOutput(inputURL: inputURL, outputURL: outputURL)
-        defer { MediaSupport.discardStagedOutput(stagedOutputURL) }
-        let asset = AVURLAsset(url: inputURL)
         let targeted = options.sizing == .targetSize
-        let metadata = try loadVideoMetadata(from: asset, includeGeometry: targeted, token: token)
-        let trim = MediaSupport.sanitizedTrim(start: options.start,
-                                              end: options.end,
-                                              assetDuration: metadata.duration)
-        guard trim.duration > 0 else { throw MediaFailureBox(.unsupported) }
-
-        // A GIF has no bitrate to aim at, so a target size can only be reached
-        // by measuring what a pass produced and shrinking what feeds the next
-        // one. Aiming starts from the source itself rather than from the width
-        // the resolution mode last used, so the result is the largest GIF that
-        // fits instead of the one that happened to be configured.
-        var width = targeted
-            ? MediaSupport.targetGIFStartWidth(sourceWidth: metadata.displaySize.width)
-            : options.width
-        var fps = targeted
-            ? MediaSupport.targetGIFStartFPS(duration: trim.duration)
-            : MediaSupport.sanitizedFPS(options.fps, fallback: 12, maxFPS: 30)
-        var pass = 0
-
-        while true {
-            try writeGIF(asset: asset,
-                         stagedOutputURL: stagedOutputURL,
-                         trim: trim,
-                         width: width,
-                         fps: fps,
-                         options: options,
-                         operationID: operationID,
-                         token: token)
-            guard targeted, fileSize(stagedOutputURL) > options.targetBytes else { break }
-            pass += 1
-            guard pass < MediaSupport.maximumTargetGIFPasses,
-                  let plan = MediaSupport.gifSizePlan(width: width,
-                                                      fps: fps,
-                                                      actualBytes: fileSize(stagedOutputURL),
-                                                      targetBytes: options.targetBytes)
-            else { throw MediaFailureBox(.targetTooSmall) }
-            width = plan.width
-            fps = plan.fps
+        try renderMovie(.gifMaker, input: inputURL, output: outputURL,
+                        range: (options.start, options.end), geometry: targeted,
+                        id: operationID, token: token) { asset, metadata, trim, file, _ in
+            var plan = targeted
+                ? MediaGIFSizePlan(width: MediaSupport.targetGIFStartWidth(sourceWidth: metadata.displaySize.width),
+                                   fps: MediaSupport.targetGIFStartFPS(duration: trim.duration))
+                : MediaGIFSizePlan(width: options.width,
+                                   fps: MediaSupport.sanitizedFPS(options.fps, fallback: 12, maxFPS: 30))
+            for pass in 1...MediaSupport.maximumTargetGIFPasses {
+                try writeGIF(asset: asset, stagedOutputURL: file, trim: trim, width: plan.width,
+                             fps: plan.fps, options: options, operationID: operationID, token: token)
+                guard targeted else { return }
+                let bytes = fileSize(file)
+                guard bytes > options.targetBytes else { return }
+                guard pass < MediaSupport.maximumTargetGIFPasses,
+                      let smaller = MediaSupport.gifSizePlan(width: plan.width, fps: plan.fps,
+                                                             actualBytes: bytes, targetBytes: options.targetBytes)
+                else { break }
+                plan = smaller
+            }
+            throw MediaFailureBox(.targetTooSmall)
         }
-
-        try commit(stagedOutputURL, at: outputURL, operationID: operationID, token: token)
-        MediaSupport.makeVisibleIfNeeded(outputURL)
-        let result = MediaResult(tool: .gifMaker,
-                                 inputURL: inputURL,
-                                 outputURL: outputURL,
-                                 originalBytes: fileSize(inputURL),
-                                 outputBytes: fileSize(outputURL),
-                                 elapsed: Date().timeIntervalSince(started),
-                                 text: nil)
-        publish(.completed(result), operationID: operationID)
     }
 
     private func writeGIF(asset: AVAsset,
@@ -537,7 +507,10 @@ final class MediaService: ObservableObject {
         guard let frameCount = MediaSupport.safeGIFFrameCount(duration: trim.duration, fps: fps) else {
             throw MediaFailureBox(.gifTooLong(maxSeconds: MediaSupport.maximumGIFDuration(fps: fps)))
         }
-        let delay = 1 / fps
+        let properties = [
+            kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 1 / fps],
+            kCGImageDestinationLossyCompressionQuality: MediaSupport.sanitizedQuality(options.quality),
+        ] as CFDictionary
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = .zero
@@ -565,12 +538,7 @@ final class MediaService: ObservableObject {
             let second = min(trim.end, trim.start + Double(index) / fps)
             let image = try generateCGImage(from: generator, at: seconds(second), token: token)
             let resized = resize(image, maxDimension: width) ?? image
-            CGImageDestinationAddImage(destination, resized, [
-                kCGImagePropertyGIFDictionary: [
-                    kCGImagePropertyGIFDelayTime: delay,
-                ],
-                kCGImageDestinationLossyCompressionQuality: MediaSupport.sanitizedQuality(options.quality),
-            ] as CFDictionary)
+            CGImageDestinationAddImage(destination, resized, properties)
             publish(.running(progress: Double(index + 1) / Double(frameCount), message: "gif"),
                     operationID: operationID)
         }
@@ -591,86 +559,55 @@ final class MediaService: ObservableObject {
             try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
         }
 
-        var itemResults: [MediaImageBatchItemResult] = []
-        var outputURLs: [URL] = []
-        var reservedOutputPaths = Set<String>()
-        var originalBytes: Int64 = 0
-        var outputBytes: Int64 = 0
-        let watermarkLogo: CGImage?
-        if options.watermark.usesLogo {
-            guard let logo = MediaSupport.watermarkLogo(atPath: options.watermark.logoPath) else {
-                throw MediaFailureBox(.watermarkUnavailable)
-            }
-            watermarkLogo = logo
-        } else {
-            watermarkLogo = nil
+        let logo: CGImage? = options.watermark.usesLogo
+            ? MediaSupport.watermarkLogo(atPath: options.watermark.logoPath) : nil
+        guard logo != nil || !options.watermark.usesLogo else { throw MediaFailureBox(.watermarkUnavailable) }
+
+        // Reserve each final path as soon as its geometry is known. Failed
+        // writes still own their slot for the remainder of the batch.
+        var reserved = Set<String>()
+        func render(_ input: URL, index: Int) throws -> URL {
+            let prepared = try makeProcessedImage(inputURL: input, options: options,
+                                                  watermarkLogo: logo, token: token)
+            let output = explicitOutputURL ?? MediaSupport.imageOutputURL(
+                for: input, outputDirectory: outputDirectory, options: options, index: index,
+                outputSize: prepared.size, reservedPaths: reserved)
+            reserved.insert(output.standardizedFileURL.path)
+            let file = try stagedOutput(inputURL: input, outputURL: output)
+            defer { MediaSupport.discardStagedOutput(file) }
+            try writeImage(prepared.image, properties: prepared.properties, outputURL: file, options: options)
+            try commit(file, at: output, operationID: operationID, token: token)
+            MediaSupport.makeVisibleIfNeeded(output)
+            preserveModificationDateIfNeeded(from: input, to: output, options: options)
+            return output
         }
 
-        for (offset, inputURL) in inputs.enumerated() {
+        let rows = try inputs.enumerated().map { offset, input -> MediaImageBatchItemResult in
             try checkCancellation(token)
-            let inputBytes = fileSize(inputURL)
+            let size = fileSize(input)
+            let row: MediaImageBatchItemResult
             do {
-                let prepared = try makeProcessedImage(inputURL: inputURL,
-                                                      options: options,
-                                                      watermarkLogo: watermarkLogo,
-                                                      token: token)
-                let outputURL = explicitOutputURL ?? MediaSupport.imageOutputURL(for: inputURL,
-                                                                                 outputDirectory: outputDirectory,
-                                                                                 options: options,
-                                                                                 index: offset + 1,
-                                                                                 outputSize: prepared.size,
-                                                                                 reservedPaths: reservedOutputPaths)
-                reservedOutputPaths.insert(outputURL.standardizedFileURL.path)
-                let stagedOutputURL = try stagedOutput(inputURL: inputURL, outputURL: outputURL)
-                defer { MediaSupport.discardStagedOutput(stagedOutputURL) }
-                try writeImage(prepared.image,
-                               properties: prepared.properties,
-                               outputURL: stagedOutputURL,
-                               options: options)
-                try commit(stagedOutputURL, at: outputURL, operationID: operationID, token: token)
-                MediaSupport.makeVisibleIfNeeded(outputURL)
-                preserveModificationDateIfNeeded(from: inputURL, to: outputURL, options: options)
-                let itemOutputBytes = fileSize(outputURL)
-                originalBytes += inputBytes
-                outputBytes += itemOutputBytes
-                outputURLs.append(outputURL)
-                itemResults.append(MediaImageBatchItemResult(inputURL: inputURL,
-                                                             outputURL: outputURL,
-                                                             originalBytes: inputBytes,
-                                                             outputBytes: itemOutputBytes,
-                                                             failure: nil))
-            } catch let failure as MediaFailureBox {
-                if inputs.count == 1 { throw failure }
-                itemResults.append(MediaImageBatchItemResult(inputURL: inputURL,
-                                                             outputURL: nil,
-                                                             originalBytes: inputBytes,
-                                                             outputBytes: 0,
-                                                             failure: failure.failure))
+                let output = try render(input, index: offset + 1)
+                row = .init(inputURL: input, outputURL: output, originalBytes: size,
+                            outputBytes: fileSize(output), failure: nil)
             } catch {
-                if inputs.count == 1 { throw error }
-                itemResults.append(MediaImageBatchItemResult(inputURL: inputURL,
-                                                             outputURL: nil,
-                                                             originalBytes: inputBytes,
-                                                             outputBytes: 0,
-                                                             failure: .failed(error.localizedDescription)))
+                guard inputs.count > 1 else { throw error }
+                let failure = (error as? MediaFailureBox)?.failure ?? .failed(error.localizedDescription)
+                row = .init(inputURL: input, outputURL: nil, originalBytes: size, outputBytes: 0, failure: failure)
             }
-            publish(.running(progress: Double(offset + 1) / Double(inputs.count), message: "image"),
-                    operationID: operationID)
+            let progress = Double(offset + 1) / Double(inputs.count)
+            publish(.running(progress: progress, message: "image"), operationID: operationID)
+            return row
         }
-
-        guard !outputURLs.isEmpty else {
-            throw MediaFailureBox(itemResults.compactMap(\.failure).first ?? .unsupported)
+        let outputs = rows.compactMap(\.outputURL)
+        guard let first = outputs.first else {
+            throw MediaFailureBox(rows.lazy.compactMap(\.failure).first ?? .unsupported)
         }
-
-        let result = MediaResult(tool: .imageCompressor,
-                                 inputURL: inputs[0],
-                                 outputURL: outputURLs.first,
-                                 outputURLs: outputURLs,
-                                 originalBytes: originalBytes,
-                                 outputBytes: outputBytes,
-                                 elapsed: Date().timeIntervalSince(started),
-                                 text: nil,
-                                 imageBatchItems: itemResults)
+        let completed = rows.lazy.filter { $0.outputURL != nil }
+        let result = MediaResult(tool: .imageCompressor, inputURL: inputs[0], outputURL: first,
+                                 outputURLs: outputs, originalBytes: completed.reduce(0) { $0 + $1.originalBytes },
+                                 outputBytes: completed.reduce(0) { $0 + $1.outputBytes },
+                                 elapsed: Date().timeIntervalSince(started), text: nil, imageBatchItems: rows)
         publish(.completed(result), operationID: operationID)
     }
 
@@ -680,48 +617,52 @@ final class MediaService: ObservableObject {
         let size: CGSize
     }
 
+    private struct ImageInput {
+        let source: CGImageSource
+        let properties: [CFString: Any]
+
+        init(_ url: URL, options: CFDictionary?) throws {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+                  let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            else { throw MediaFailureBox(.unsupported) }
+            self.source = source
+            properties = metadata
+        }
+
+        func displaySize() throws -> CGSize {
+            guard let size = MediaSupport.imageDisplaySize(properties: properties)
+            else { throw MediaFailureBox(.unsupported) }
+            return size
+        }
+
+        func checkedSize(_ size: CGSize) throws -> CGSize {
+            guard MediaSupport.imageRenderSizeIsSafe(size) else { throw MediaFailureBox(.imageTooLarge) }
+            return size
+        }
+    }
+
     private func makeProcessedImage(inputURL: URL,
                                     options: MediaImageOptions,
                                     watermarkLogo: CGImage?,
                                     token: MediaCancellationToken) throws -> PreparedImage {
-        guard let source = CGImageSourceCreateWithURL(inputURL as CFURL,
-            [kCGImageSourceShouldCache: false] as CFDictionary),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
-            throw MediaFailureBox(.unsupported)
-        }
+        let input = try ImageInput(inputURL, options: [kCGImageSourceShouldCache: false] as CFDictionary)
         try checkCancellation(token)
-        guard let sourceSize = MediaSupport.imageDisplaySize(properties: properties) else {
-            throw MediaFailureBox(.unsupported)
-        }
-        let expectedSize = options.resizeMode.targetSize(for: sourceSize)
-        guard MediaSupport.imageRenderSizeIsSafe(expectedSize) else {
-            throw MediaFailureBox(.imageTooLarge)
-        }
-        guard let maxPixel = MediaSupport.imageDecodeMaxPixel(sourceSize: sourceSize,
-                                                              targetSize: expectedSize,
-                                                              resizeMode: options.resizeMode) else {
-            throw MediaFailureBox(.imageTooLarge)
-        }
-        guard let sourceImage = MediaImageProcessing.decode(source, maximumDimension: maxPixel) else {
-            throw MediaFailureBox(.unsupported)
-        }
-        let targetSize = options.resizeMode.targetSize(
-            for: CGSize(width: sourceImage.width, height: sourceImage.height)
-        )
-        guard MediaSupport.imageRenderSizeIsSafe(targetSize) else {
-            throw MediaFailureBox(.imageTooLarge)
-        }
-        guard let image = renderImage(sourceImage,
-                                      targetSize: targetSize,
-                                      resizeMode: options.resizeMode,
-                                      watermark: options.watermark,
-                                      watermarkLogo: watermarkLogo,
-                                      background: options.background,
-                                      forceOpaque: options.format == .jpeg || options.format == .pdf) else {
-            throw MediaFailureBox(.unsupported)
-        }
-        return PreparedImage(image: image,
-                             properties: properties,
+        let dimensions = try input.displaySize()
+        let mode = options.resizeMode
+        let expected = try input.checkedSize(mode.targetSize(for: dimensions))
+        guard let limit = MediaSupport.imageDecodeMaxPixel(sourceSize: dimensions, targetSize: expected,
+                                                            resizeMode: mode) else { throw MediaFailureBox(.imageTooLarge) }
+        guard let pixels = MediaImageProcessing.decode(input.source, maximumDimension: limit)
+        else { throw MediaFailureBox(.unsupported) }
+        // Thumbnail decoding can round either axis. Recheck allocation using
+        // actual pixels while retaining the original metadata for export.
+        let decoded = CGSize(width: pixels.width, height: pixels.height)
+        let size = try input.checkedSize(mode.targetSize(for: decoded))
+        let opaque = options.format == .jpeg || options.format == .pdf
+        guard let image = renderImage(pixels, targetSize: size, resizeMode: mode, watermark: options.watermark,
+                                      watermarkLogo: watermarkLogo, background: options.background,
+                                      forceOpaque: opaque) else { throw MediaFailureBox(.unsupported) }
+        return PreparedImage(image: image, properties: input.properties,
                              size: CGSize(width: image.width, height: image.height))
     }
 
@@ -729,72 +670,67 @@ final class MediaService: ObservableObject {
                             properties: [CFString: Any],
                             outputURL: URL,
                             options: MediaImageOptions) throws {
+        let quality = MediaSupport.sanitizedQuality(options.quality)
         if options.format == .pdf {
-            try writePDF(image: image, outputURL: outputURL,
-                         quality: MediaSupport.sanitizedQuality(options.quality))
-        } else {
-            let type = options.format.contentType.identifier
-            guard let destination = CGImageDestinationCreateWithURL(outputURL as CFURL, type as CFString, 1, nil) else {
-                throw MediaFailureBox(.unsupported)
-            }
-            var outputProperties: [CFString: Any] = [
-                kCGImageDestinationLossyCompressionQuality: MediaSupport.sanitizedQuality(options.quality),
-            ]
-            if !options.stripMetadata {
-                outputProperties.merge(sanitizedImageProperties(properties, image: image)) { current, _ in current }
-            }
-            CGImageDestinationAddImage(destination, image, outputProperties as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else { throw MediaFailureBox(.unsupported) }
+            return try writePDF(image: image, outputURL: outputURL, quality: quality)
         }
+
+        let type = options.format.contentType.identifier as CFString
+        let destination = CGImageDestinationCreateWithURL(outputURL as CFURL, type, 1, nil)
+        var metadata = options.stripMetadata ? [:] : sanitizedImageProperties(properties, image: image)
+        // Source metadata must never override the requested compression.
+        metadata[kCGImageDestinationLossyCompressionQuality] = quality
+        try encodeStill(image, to: destination, properties: metadata)
+    }
+
+    private func encodeStill(_ image: CGImage, to destination: CGImageDestination?,
+                             properties: [CFString: Any]) throws {
+        guard let destination else { throw MediaFailureBox(.unsupported) }
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw MediaFailureBox(.unsupported) }
     }
 
     private func extractTextWork(inputURL: URL, outputURL: URL?, options: MediaTextOptions,
                                  operationID: UUID, token: MediaCancellationToken) throws {
         let started = Date()
-        guard let source = CGImageSourceCreateWithURL(inputURL as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let sourceSize = MediaSupport.imageDisplaySize(properties: properties) else {
-            throw MediaFailureBox(.unsupported)
-        }
-        guard MediaSupport.imageRenderSizeIsSafe(sourceSize) else {
-            throw MediaFailureBox(.imageTooLarge)
-        }
-        guard let image = CGImageSourceCreateImageAtIndex(source, 0, [
-                  kCGImageSourceShouldCacheImmediately: true,
-              ] as CFDictionary) else {
-            throw MediaFailureBox(.unsupported)
-        }
+        let input = try ImageInput(inputURL, options: nil)
+        _ = try input.checkedSize(input.displaySize())
+        let decode = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        guard let image = CGImageSourceCreateImageAtIndex(input.source, 0, decode)
+        else { throw MediaFailureBox(.unsupported) }
         try checkCancellation(token)
         publish(.running(progress: 0.2, message: "ocr"), operationID: operationID)
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = options.accurate ? .accurate : .fast
-        request.usesLanguageCorrection = options.languageCorrection
-        if let supported = try? request.supportedRecognitionLanguages(), !supported.isEmpty {
-            let desired = options.recognitionLanguages.filter { supported.contains($0) }
-            if !desired.isEmpty { request.recognitionLanguages = desired }
+        let text = try recognize(image, options: options, id: operationID, token: token)
+        if let file = outputURL {
+            let scratch = try stagedOutput(inputURL: inputURL, outputURL: file)
+            defer { MediaSupport.discardStagedOutput(scratch) }
+            try text.write(to: scratch, atomically: true, encoding: .utf8)
+            try commit(scratch, at: file, operationID: operationID, token: token)
+            MediaSupport.makeVisibleIfNeeded(file)
         }
-        try setActiveVisionRequest(request, operationID: operationID, token: token)
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        try handler.perform([request])
-        try checkCancellation(token)
-        let text = (request.results ?? [])
-            .compactMap { $0.topCandidates(1).first?.string }
-            .joined(separator: "\n")
-        if let outputURL {
-            let stagedOutputURL = try stagedOutput(inputURL: inputURL, outputURL: outputURL)
-            defer { MediaSupport.discardStagedOutput(stagedOutputURL) }
-            try text.write(to: stagedOutputURL, atomically: true, encoding: .utf8)
-            try commit(stagedOutputURL, at: outputURL, operationID: operationID, token: token)
-            MediaSupport.makeVisibleIfNeeded(outputURL)
-        }
-        let result = MediaResult(tool: .textExtractor,
-                                 inputURL: inputURL,
-                                 outputURL: outputURL,
+        let result = MediaResult(tool: .textExtractor, inputURL: inputURL, outputURL: outputURL,
                                  originalBytes: fileSize(inputURL),
                                  outputBytes: outputURL.map(fileSize) ?? Int64(text.utf8.count),
-                                 elapsed: Date().timeIntervalSince(started),
-                                 text: text)
+                                 elapsed: Date().timeIntervalSince(started), text: text)
         publish(.completed(result), operationID: operationID)
+    }
+
+    private func recognize(_ image: CGImage, options: MediaTextOptions, id: UUID,
+                           token: MediaCancellationToken) throws -> String {
+        let task = VNRecognizeTextRequest()
+        task.recognitionLevel = options.accurate ? .accurate : .fast
+        task.usesLanguageCorrection = options.languageCorrection
+        let available = Set((try? task.supportedRecognitionLanguages()) ?? [])
+        let languages = options.recognitionLanguages.filter(available.contains)
+        if !languages.isEmpty { task.recognitionLanguages = languages }
+        try setActiveVisionRequest(task, operationID: id, token: token)
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([task])
+        try checkCancellation(token)
+        var lines = [String]()
+        for region in task.results ?? [] {
+            if let match = region.topCandidates(1).first { lines.append(match.string) }
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func stagedOutput(inputURL: URL, outputURL: URL) throws -> URL {
@@ -884,25 +820,16 @@ final class MediaService: ObservableObject {
     private func imageDrawRect(sourceSize: CGSize,
                                canvasSize: NSSize,
                                resizeMode: MediaImageResizeMode) -> NSRect {
-        let canvasRect = NSRect(origin: .zero, size: canvasSize)
-        guard resizeMode.kind == .exact, resizeMode.exactMode != .stretch else { return canvasRect }
-        let sourceWidth = max(1, sourceSize.width)
-        let sourceHeight = max(1, sourceSize.height)
-        let scale: CGFloat
-        switch resizeMode.exactMode {
-        case .stretch:
-            return canvasRect
-        case .fit:
-            scale = min(canvasSize.width / sourceWidth, canvasSize.height / sourceHeight)
-        case .fill:
-            scale = max(canvasSize.width / sourceWidth, canvasSize.height / sourceHeight)
-        }
-        let width = sourceWidth * scale
-        let height = sourceHeight * scale
-        return NSRect(x: (canvasSize.width - width) / 2,
-                      y: (canvasSize.height - height) / 2,
-                      width: width,
-                      height: height)
+        let canvas = NSRect(origin: .zero, size: canvasSize)
+        guard resizeMode.kind == .exact, resizeMode.exactMode != .stretch else { return canvas }
+        let width = max(1, sourceSize.width)
+        let height = max(1, sourceSize.height)
+        let x = canvasSize.width / width
+        let y = canvasSize.height / height
+        let scale = resizeMode.exactMode == .fit ? min(x, y) : max(x, y)
+        let size = NSSize(width: width * scale, height: height * scale)
+        let point = NSPoint(x: (canvasSize.width - size.width) / 2, y: (canvasSize.height - size.height) / 2)
+        return NSRect(origin: point, size: size)
     }
 
     private func backgroundColor(_ background: MediaImageBackground, forceOpaque: Bool) -> NSColor? {
@@ -923,77 +850,58 @@ final class MediaService: ObservableObject {
         let opacity = CGFloat(MediaSupport.sanitizedOpacity(watermark.opacity))
         let side = max(1, min(canvasSize.width, canvasSize.height))
         let margin = CGFloat(watermark.margin)
-        let gap = max(6, side * 0.015)
-        var logoImage: NSImage?
-        var logoSize = NSSize.zero
-        if watermark.usesLogo, let logo {
-            let image = NSImage(cgImage: logo,
-                                size: NSSize(width: logo.width, height: logo.height))
-            let maxLogoSide = max(12, side * CGFloat(watermark.scale))
-            let scale = min(maxLogoSide / image.size.width, maxLogoSide / image.size.height)
-            logoImage = image
-            logoSize = NSSize(width: image.size.width * scale, height: image.size.height * scale)
-        }
 
-        let text = watermark.usesText ? watermark.text.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        var attributedText: NSAttributedString?
-        var textSize = NSSize.zero
-        if !text.isEmpty {
-            let fontSize = max(12, min(96, side * 0.045))
+        func caption(_ text: String, points: CGFloat, minimumBlur: CGFloat) -> NSAttributedString {
             let shadow = NSShadow()
-            shadow.shadowBlurRadius = max(2, fontSize * 0.14)
+            shadow.shadowBlurRadius = max(minimumBlur, points * 0.14)
             shadow.shadowOffset = NSSize(width: 0, height: -1)
             shadow.shadowColor = NSColor.black.withAlphaComponent(0.45 * opacity)
-            attributedText = NSAttributedString(string: text, attributes: [
-                .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
+            return NSAttributedString(string: text, attributes: [
+                .font: NSFont.systemFont(ofSize: max(8, points), weight: .semibold),
                 .foregroundColor: NSColor.white.withAlphaComponent(opacity),
-                .shadow: shadow,
+                .shadow: shadow
             ])
-            textSize = attributedText?.size() ?? .zero
         }
 
-        guard logoImage != nil || attributedText != nil else { return }
-        let maxContentWidth = max(1, canvasSize.width - margin * 2)
-        let rawContentWidth = logoSize.width + (logoImage != nil && attributedText != nil ? gap : 0) + textSize.width
-        let shrink = rawContentWidth > maxContentWidth ? maxContentWidth / rawContentWidth : 1
-        var resolvedText = attributedText
-        if shrink < 1 {
-            logoSize = NSSize(width: logoSize.width * shrink, height: logoSize.height * shrink)
-            if let attributedText {
-                let fontSize = max(8, (attributedText.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize ?? 12)
-                let shadow = NSShadow()
-                shadow.shadowBlurRadius = max(1, fontSize * shrink * 0.14)
-                shadow.shadowOffset = NSSize(width: 0, height: -1)
-                shadow.shadowColor = NSColor.black.withAlphaComponent(0.45 * opacity)
-                let scaled = NSAttributedString(string: attributedText.string, attributes: [
-                    .font: NSFont.systemFont(ofSize: max(8, fontSize * shrink), weight: .semibold),
-                    .foregroundColor: NSColor.white.withAlphaComponent(opacity),
-                    .shadow: shadow,
-                ])
-                resolvedText = scaled
+        let image = watermark.usesLogo ? logo.map {
+            NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height))
+        } : nil
+        let text = watermark.usesText ? watermark.text.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        guard image != nil || !text.isEmpty else { return }
+        var imageSize = NSSize.zero
+        if let size = image?.size {
+            let limit = max(12, side * CGFloat(watermark.scale))
+            let ratio = min(limit / size.width, limit / size.height)
+            imageSize = NSSize(width: size.width * ratio, height: size.height * ratio)
+        }
+        let points = max(12, min(96, side * 0.045))
+        var label = text.isEmpty ? nil : caption(text, points: points, minimumBlur: 2)
+        let gap = image != nil && label != nil ? max(6, side * 0.015) : 0
+        let width = imageSize.width + gap + (label?.size().width ?? 0)
+        let available = max(1, canvasSize.width - 2 * margin)
+        let factor = width > available ? available / width : 1
+        if factor < 1 {
+            imageSize.width *= factor
+            imageSize.height *= factor
+            if let original = label {
+                let font = original.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+                label = caption(text, points: max(8, font?.pointSize ?? 12) * factor, minimumBlur: 1)
             }
         }
-        textSize = resolvedText?.size() ?? .zero
-        let contentWidth = logoSize.width + (logoImage != nil && resolvedText != nil ? gap : 0) + textSize.width
-        let contentHeight = max(logoSize.height, textSize.height)
-        let origin = watermarkOrigin(position: watermark.position,
-                                     contentSize: NSSize(width: contentWidth, height: contentHeight),
-                                     canvasSize: canvasSize,
-                                     margin: margin)
 
-        var cursorX = origin.x
-        if let logoImage {
-            let y = origin.y + (contentHeight - logoSize.height) / 2
-            logoImage.draw(in: NSRect(x: cursorX, y: y, width: logoSize.width, height: logoSize.height),
-                           from: .zero,
-                           operation: .sourceOver,
-                           fraction: opacity)
-            cursorX += logoSize.width + (resolvedText != nil ? gap : 0)
+        // The gap stays fixed. Measure again after applying the minimum font size.
+        let labelSize = label?.size() ?? .zero
+        let advance = imageSize.width + gap
+        let content = NSSize(width: advance + labelSize.width, height: max(imageSize.height, labelSize.height))
+        let origin = watermarkOrigin(position: watermark.position, contentSize: content,
+                                     canvasSize: canvasSize, margin: margin)
+        func centeredY(_ height: CGFloat) -> CGFloat { origin.y + (content.height - height) / 2 }
+        if let image {
+            let corner = NSPoint(x: origin.x, y: centeredY(imageSize.height))
+            image.draw(in: NSRect(origin: corner, size: imageSize), from: .zero,
+                       operation: .sourceOver, fraction: opacity)
         }
-        if let attributedText = resolvedText {
-            let y = origin.y + (contentHeight - textSize.height) / 2
-            attributedText.draw(at: NSPoint(x: cursorX, y: y))
-        }
+        label?.draw(at: NSPoint(x: origin.x + advance, y: centeredY(labelSize.height)))
     }
 
     private func watermarkOrigin(position: MediaImageWatermarkPosition,
@@ -1018,23 +926,19 @@ final class MediaService: ObservableObject {
     }
 
     private func avconvertPreset(codec: MediaVideoCodec, maxDimension: Int, quality: Double) -> String {
-        let quality = MediaSupport.sanitizedQuality(quality)
-        if quality < 0.4 {
-            return "PresetLowQuality"
-        }
+        let level = MediaSupport.sanitizedQuality(quality)
+        guard level >= 0.4 else { return "PresetLowQuality" }
+        let best = codec == .hevc ? "PresetHEVCHighestQuality" : "PresetHighestQuality"
+        guard level < 0.82 else { return best }
+        let ladder: [(edge: Int, name: String)]
         if codec == .hevc {
-            if quality >= 0.82 { return "PresetHEVCHighestQuality" }
-            if maxDimension <= 1920 { return "PresetHEVC1920x1080" }
-            if maxDimension <= 3840 { return "PresetHEVC3840x2160" }
-            return "PresetHEVCHighestQuality"
+            ladder = [(1920, "PresetHEVC1920x1080"), (3840, "PresetHEVC3840x2160")]
+        } else {
+            guard level >= 0.58 else { return "PresetMediumQuality" }
+            ladder = [(640, "Preset640x480"), (960, "Preset960x540"),
+                      (1280, "Preset1280x720"), (1920, "Preset1920x1080")]
         }
-        if quality >= 0.82 { return "PresetHighestQuality" }
-        if quality < 0.58 { return "PresetMediumQuality" }
-        if maxDimension <= 640 { return "Preset640x480" }
-        if maxDimension <= 960 { return "Preset960x540" }
-        if maxDimension <= 1280 { return "Preset1280x720" }
-        if maxDimension <= 1920 { return "Preset1920x1080" }
-        return "PresetHighestQuality"
+        return ladder.first { maxDimension <= $0.edge }?.name ?? best
     }
 
     private func seconds(_ value: Double) -> CMTime {
@@ -1059,82 +963,64 @@ final class MediaService: ObservableObject {
                                    includeGeometry: Bool,
                                    token: MediaCancellationToken) throws -> VideoMetadata {
         try runAsync(token: token) {
-            let tracks = try await asset.loadTracks(withMediaType: .video)
-            guard let track = tracks.first else { throw MediaFailureBox(.noVideoTrack) }
-
+            guard let video = try await asset.loadTracks(withMediaType: .video).first else {
+                throw MediaFailureBox(.noVideoTrack)
+            }
             let duration = try await asset.load(.duration).seconds
             guard includeGeometry else {
                 return VideoMetadata(duration: duration, displaySize: .zero, geometry: nil)
             }
 
-            let naturalSize = try await track.load(.naturalSize)
-            let preferredTransform = try await track.load(.preferredTransform)
-            let frameRate = Double(try await track.load(.nominalFrameRate))
-            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-            let transformed = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
-            let displaySize = CGSize(width: abs(transformed.width), height: abs(transformed.height))
-            return VideoMetadata(duration: duration,
-                                 displaySize: displaySize,
-                                 geometry: VideoGeometry(videoTrack: track,
-                                                         audioTracks: audioTracks,
-                                                         naturalSize: naturalSize,
-                                                         preferredTransform: preferredTransform,
-                                                         frameRate: frameRate))
+            let (size, transform, rate) = try await video.load(
+                .naturalSize, .preferredTransform, .nominalFrameRate)
+            let geometry = VideoGeometry(
+                videoTrack: video,
+                audioTracks: try await asset.loadTracks(withMediaType: .audio),
+                naturalSize: size, preferredTransform: transform, frameRate: Double(rate))
+            let bounds = CGRect(origin: .zero, size: size).applying(transform).standardized
+            return VideoMetadata(duration: duration, displaySize: bounds.size, geometry: geometry)
         }
     }
 
     private func generateCGImage(from generator: AVAssetImageGenerator,
                                  at time: CMTime,
                                  token: MediaCancellationToken) throws -> CGImage {
-        let semaphore = DispatchSemaphore(value: 0)
-        var result: Result<CGImage, Error>?
-
+        let response = AsyncResultBox<CGImage>()
+        let done = DispatchSemaphore(value: 0)
         generator.generateCGImageAsynchronously(for: time) { image, _, error in
-            if let image {
-                result = .success(image)
-            } else {
-                result = .failure(error ?? MediaFailureBox(.failed("Video frame unavailable.")))
-            }
-            semaphore.signal()
+            if let image { response.set(.success(image)) }
+            else { response.set(.failure(error ?? MediaFailureBox(.failed("Video frame unavailable.")))) }
+            done.signal()
         }
-
-        while semaphore.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
-            if token.isCancelled {
-                generator.cancelAllCGImageGeneration()
-                throw MediaFailureBox(.cancelled)
-            }
+        return try awaitResult(response, signal: done, token: token, missing: "Video frame unavailable.") {
+            generator.cancelAllCGImageGeneration()
         }
-        try checkCancellation(token)
-        guard let result else {
-            throw MediaFailureBox(.failed("Video frame unavailable."))
-        }
-        return try result.get()
     }
 
     private func runAsync<T>(token: MediaCancellationToken,
                              _ operation: @escaping () async throws -> T) throws -> T {
-        let semaphore = DispatchSemaphore(value: 0)
-        let resultBox = AsyncResultBox<T>()
-
+        let response = AsyncResultBox<T>()
+        let done = DispatchSemaphore(value: 0)
         let task = Task {
-            do {
-                resultBox.set(.success(try await operation()))
-            } catch {
-                resultBox.set(.failure(error))
-            }
-            semaphore.signal()
+            do { response.set(.success(try await operation())) }
+            catch { response.set(.failure(error)) }
+            done.signal()
         }
+        return try awaitResult(response, signal: done, token: token, missing: "Video metadata unavailable.") {
+            task.cancel()
+        }
+    }
 
-        while semaphore.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+    private func awaitResult<T>(_ response: AsyncResultBox<T>, signal: DispatchSemaphore,
+                                token: MediaCancellationToken, missing: String, cancel: () -> Void) throws -> T {
+        while signal.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
             if token.isCancelled {
-                task.cancel()
+                cancel()
                 throw MediaFailureBox(.cancelled)
             }
         }
         try checkCancellation(token)
-        guard let result = resultBox.get() else {
-            throw MediaFailureBox(.failed("Video metadata unavailable."))
-        }
+        guard let result = response.get() else { throw MediaFailureBox(.failed(missing)) }
         return try result.get()
     }
 
@@ -1151,26 +1037,22 @@ final class MediaService: ObservableObject {
     /// quality and drawing that image into a PDF context makes Quartz embed
     /// the JPEG stream as-is, so the quality slider keeps working for PDF.
     private func writePDF(image: CGImage, outputURL: URL, quality: Double) throws {
-        let jpegData = NSMutableData()
-        guard let encoder = CGImageDestinationCreateWithData(jpegData, UTType.jpeg.identifier as CFString, 1, nil) else {
+        let jpeg = NSMutableData()
+        let encoder = CGImageDestinationCreateWithData(jpeg, UTType.jpeg.identifier as CFString, 1, nil)
+        try encodeStill(image, to: encoder, properties: [kCGImageDestinationLossyCompressionQuality: quality])
+
+        guard let source = CGImageSourceCreateWithData(jpeg, nil),
+              let page = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw MediaFailureBox(.unsupported)
         }
-        CGImageDestinationAddImage(encoder, image, [
-            kCGImageDestinationLossyCompressionQuality: quality,
-        ] as CFDictionary)
-        guard CGImageDestinationFinalize(encoder),
-              let encodedSource = CGImageSourceCreateWithData(jpegData, nil),
-              let encoded = CGImageSourceCreateImageAtIndex(encodedSource, 0, nil) else {
+        var bounds = CGRect(origin: .zero, size: CGSize(width: page.width, height: page.height))
+        guard let document = CGContext(outputURL as CFURL, mediaBox: &bounds, nil) else {
             throw MediaFailureBox(.unsupported)
         }
-        var mediaBox = CGRect(x: 0, y: 0, width: CGFloat(encoded.width), height: CGFloat(encoded.height))
-        guard let pdf = CGContext(outputURL as CFURL, mediaBox: &mediaBox, nil) else {
-            throw MediaFailureBox(.unsupported)
-        }
-        pdf.beginPDFPage(nil)
-        pdf.draw(encoded, in: mediaBox)
-        pdf.endPDFPage()
-        pdf.closePDF()
+        defer { document.closePDF() }
+        document.beginPDFPage(nil)
+        document.draw(page, in: bounds)
+        document.endPDFPage()
     }
 
     private func fileSize(_ url: URL) -> Int64 {

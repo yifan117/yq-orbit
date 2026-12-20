@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Rebuild remembered window filtering.
 
 import AppKit
 
 enum SwitcherWindowSelection {
     static func contains(_ selected: SwitcherItem, in current: [SwitcherItem]) -> Bool {
-        current.contains { $0.id == selected.id || (selected.isAppEntry && $0.pid == selected.pid) }
+        if current.contains(where: { $0.id == selected.id }) { return true }
+        return selected.isAppEntry && current.contains { $0.pid == selected.pid }
     }
 
     static func excludesFrontmostApp(pid: pid_t, regularBundleIdentifier: String?,
@@ -33,16 +35,23 @@ enum SwitcherWindowSelection {
         let windowlessMode = SwitcherWindowlessApps.mode(
             storedValue: defaults.string(forKey: DefaultsKey.switcherWindowlessApps),
             takeOverSystemShortcuts: defaults.bool(forKey: DefaultsKey.switcherTakeOverSystemShortcuts))
-        let candidates = remembered.items.filter(\.isAppEntry).map {
-            SwitcherAppCandidate(pid: $0.pid, bundleIdentifier: remembered.bundleIdentifiers[$0.pid])
+        // A real window prevents a duplicate app entry even if subsequent
+        // Space or display filtering leaves that window out of this session.
+        var candidates: [SwitcherAppCandidate] = []
+        var windowOwners = Set<pid_t>()
+        for item in remembered.items {
+            if item.isAppEntry {
+                candidates.append(SwitcherAppCandidate(pid: item.pid,
+                                                       bundleIdentifier: remembered.bundleIdentifiers[item.pid]))
+            } else {
+                windowOwners.insert(item.pid)
+            }
         }
-        let windowlessPIDs = Set(SwitcherSupport.windowlessAppPIDs(
-            mode: windowlessMode,
-            candidates: candidates,
-            pidsWithWindows: Set(remembered.items.filter { !$0.isAppEntry }.map(\.pid)),
-            pidsWithWithheldWindows: [],
-            desktopAppBundleIdentifier: Defaults.finderBundleIdentifier,
-            appRules: rules))
+        let admitted = SwitcherSupport.windowlessAppPIDs(
+            mode: windowlessMode, candidates: candidates, pidsWithWindows: windowOwners,
+            pidsWithWithheldWindows: [], desktopAppBundleIdentifier: Defaults.finderBundleIdentifier,
+            appRules: rules)
+        let windowlessPIDs = Set(admitted)
         let currentSpaceOnly = defaults.bool(forKey: DefaultsKey.switcherCurrentSpaceOnly)
         let showFullscreen = defaults.object(forKey: DefaultsKey.switcherShowFullscreenWindows) as? Bool ?? true
         let minimizedPlacement = WindowSwitchMinimizedPlacement(
@@ -54,20 +63,26 @@ enum SwitcherWindowSelection {
             allApps: scope == .allApps,
             mergeWindowsByApp: mergeWindows,
             simpleMode: defaults.bool(forKey: DefaultsKey.switcherSimpleMode))
-        let filtered = remembered.items.filter { item in
-            if SwitcherSupport.hidesApp(bundleIdentifier: remembered.bundleIdentifiers[item.pid], appRules: rules) {
-                return false
+        var eligible: [SwitcherItem] = []
+        for item in remembered.items {
+            let bundle = remembered.bundleIdentifiers[item.pid]
+            if SwitcherSupport.hidesApp(bundleIdentifier: bundle, appRules: rules) { continue }
+            if item.isAppEntry && !windowlessPIDs.contains(item.pid) { continue }
+            if currentSpaceOnly && item.isOnHiddenSpace {
+                guard showFullscreen, let id = item.windowID,
+                      remembered.nativeFullscreenWindowIDs.contains(id) else { continue }
             }
-            if item.isAppEntry, !windowlessPIDs.contains(item.pid) { return false }
-            if currentSpaceOnly, item.isOnHiddenSpace,
-               !(showFullscreen && item.windowID.map { remembered.nativeFullscreenWindowIDs.contains($0) } == true) {
-                return false
-            }
-            return true
+            eligible.append(item)
         }
-        let sessionItems = SwitcherSupport.windowsForSession(filtered, scope: scope, frontmostPID: frontmostPID)
-        let hiddenSpaceIDs = Set(sessionItems.filter(\.isOnHiddenSpace).compactMap(\.windowID))
-        let frontToBack = WindowUseTracker.FrontToBack(windows: sessionItems.compactMap(\.windowID), apps: [])
+        let sessionItems = SwitcherSupport.windowsForSession(eligible, scope: scope, frontmostPID: frontmostPID)
+        var stack: [CGWindowID] = []
+        var hiddenSpaceIDs = Set<CGWindowID>()
+        for item in sessionItems {
+            guard let id = item.windowID else { continue }
+            stack.append(id)
+            if item.isOnHiddenSpace { hiddenSpaceIDs.insert(id) }
+        }
+        let frontToBack = WindowUseTracker.FrontToBack(windows: stack, apps: [])
         var list = WindowEnumerator.selectWindows(
             sessionItems,
             maximumCount: 48,

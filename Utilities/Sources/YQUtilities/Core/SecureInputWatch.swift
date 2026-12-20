@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import Carbon.HIToolbox
 import Foundation
@@ -17,46 +18,54 @@ import IOKit
 /// watched and the owner still reads the flag whenever it applies its state.
 final class SecureInputWatch {
     private let onChange: (Bool) -> Void
-    private var port: IONotificationPortRef?
-    private var notification: io_object_t = 0
+    private var subscription: Subscription?
     private var lastSeen = false
 
     init(onChange: @escaping (Bool) -> Void) {
         self.onChange = onChange
     }
 
-    deinit {
-        stop()
+    // Keep the registration and its port together. A failed registration
+    // owns no callback and leaves start() free to retry.
+    private final class Subscription {
+        let port: IONotificationPortRef
+        let token: io_object_t
+
+        init?(owner: SecureInputWatch) {
+            let service = IORegistryEntryFromPath(kIOMainPortDefault, "IOService:/IOResources")
+            guard service != MACH_PORT_NULL else { return nil }
+            defer { IOObjectRelease(service) }
+            guard let channel = IONotificationPortCreate(kIOMainPortDefault) else { return nil }
+            var interest: io_object_t = 0
+            let context = Unmanaged.passUnretained(owner).toOpaque()
+            let status = IOServiceAddInterestNotification(channel, service, kIOBusyInterest, { address, _, _, _ in
+                guard let address else { return }
+                let watch = Unmanaged<SecureInputWatch>.fromOpaque(address).takeUnretainedValue()
+                watch.recheck()
+            }, context, &interest)
+            guard status == KERN_SUCCESS else {
+                IONotificationPortDestroy(channel)
+                return nil
+            }
+            port = channel
+            token = interest
+        }
+
+        deinit {
+            if token != 0 { IOObjectRelease(token) }
+            IONotificationPortDestroy(port)
+        }
     }
 
-    /// Safe to call repeatedly; only the first call after a stop registers.
     func start() {
-        guard port == nil else { return }
-        let resources = IORegistryEntryFromPath(kIOMainPortDefault, "IOService:/IOResources")
-        guard resources != MACH_PORT_NULL else { return }
-        defer { IOObjectRelease(resources) }
-        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
-        let result = IOServiceAddInterestNotification(
-            port, resources, kIOBusyInterest, { context, _, _, _ in
-                guard let context else { return }
-                Unmanaged<SecureInputWatch>.fromOpaque(context).takeUnretainedValue().recheck()
-            }, Unmanaged.passUnretained(self).toOpaque(), &notification)
-        guard result == KERN_SUCCESS else {
-            IONotificationPortDestroy(port)
-            return
-        }
-        self.port = port
-        IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
-        // Read after registering, so a change in between still arrives as a
-        // message instead of falling into the gap.
+        guard subscription == nil, let active = Subscription(owner: self) else { return }
+        subscription = active
+        IONotificationPortSetDispatchQueue(active.port, DispatchQueue.main)
         lastSeen = IsSecureEventInputEnabled()
     }
 
     func stop() {
-        if notification != 0 { IOObjectRelease(notification) }
-        notification = 0
-        if let port { IONotificationPortDestroy(port) }
-        port = nil
+        subscription = nil
     }
 
     private func recheck() {

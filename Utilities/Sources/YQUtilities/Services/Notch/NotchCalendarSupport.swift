@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Rework calendar selection, countdown scheduling and clock formatting.
+// Modified by YQ Software Solutions on 2026-12-20. Route meeting links by host and path.
 
 import AppKit
 import Foundation
@@ -44,13 +46,21 @@ struct NotchCalendarCountdown: Equatable, Sendable {
     /// duration when Join is on, so the island keeps Join while you are late
     /// or need to rejoin.
     func isShown(at now: Date, leadTime: TimeInterval, joinsThroughEnd: Bool = false) -> Bool {
-        guard target > now else { return false }
-        if ongoing {
-            guard event.start <= now else { return false }
-            if joinsThroughEnd, event.meetingURL != nil { return true }
-            return target.timeIntervalSince(now) <= NotchCalendarSupport.timeLeftLeadTime
-        }
-        return target.timeIntervalSince(now) <= leadTime
+        let remaining = target.timeIntervalSince(now)
+        guard remaining > 0 else { return false }
+        guard ongoing else { return remaining <= leadTime }
+        return event.start <= now && (keepsJoin(joinsThroughEnd) || remaining <= NotchCalendarSupport.timeLeftLeadTime)
+    }
+
+    fileprivate func keepsJoin(_ joins: Bool) -> Bool {
+        ongoing && joins && event.meetingURL != nil
+    }
+
+    fileprivate func opens(leadTime: TimeInterval, joins: Bool) -> Date {
+        if !ongoing { return event.start.addingTimeInterval(-leadTime) }
+        if keepsJoin(joins) { return event.start }
+        let lastHour = event.end.addingTimeInterval(-NotchCalendarSupport.timeLeftLeadTime)
+        return max(event.start, lastHour)
     }
 }
 
@@ -82,20 +92,22 @@ enum NotchCalendarSupport {
         return TimeInterval(countdownLeadMinutes(stored ?? defaultCountdownLeadMinutes) * 60)
     }
 
-    static func monthDays(containing date: Date, calendar: Calendar = .current) -> [Date] {
-        guard let month = calendar.dateInterval(of: .month, for: date) else { return [] }
-        let offset = (calendar.component(.weekday, from: month.start) - calendar.firstWeekday + 7) % 7
-        guard let start = calendar.date(byAdding: .day, value: -offset, to: month.start) else { return [] }
-        return (0..<42).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
+    // Anchor both views to the same weekday. Adding civil days keeps the
+    // grid aligned across changes in the local UTC offset.
+    private static func grid(from day: Date, weeks: Int, calendar: Calendar) -> [Date] {
+        let weekday = calendar.component(.weekday, from: day)
+        let padding = (7 + weekday - calendar.firstWeekday) % 7
+        guard let first = calendar.date(byAdding: .day, value: -padding, to: day) else { return [] }
+        return (0..<(7 * weeks)).compactMap { calendar.date(byAdding: .day, value: $0, to: first) }
     }
 
-    /// The seven days around `date`, from the calendar's first weekday. Every
-    /// week lies inside the 42-day grid `monthDays` reads for any of its days.
+    static func monthDays(containing date: Date, calendar: Calendar = .current) -> [Date] {
+        guard let month = calendar.dateInterval(of: .month, for: date) else { return [] }
+        return grid(from: month.start, weeks: 6, calendar: calendar)
+    }
+
     static func weekDays(containing date: Date, calendar: Calendar = .current) -> [Date] {
-        let day = calendar.startOfDay(for: date)
-        let offset = (calendar.component(.weekday, from: day) - calendar.firstWeekday + 7) % 7
-        guard let start = calendar.date(byAdding: .day, value: -offset, to: day) else { return [] }
-        return (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
+        grid(from: calendar.startOfDay(for: date), weeks: 1, calendar: calendar)
     }
 
     static func readInterval(month: Date?, now: Date, calendar: Calendar = .current) -> DateInterval {
@@ -121,10 +133,13 @@ enum NotchCalendarSupport {
     static func events(_ events: [NotchCalendarEvent], on day: Date,
                        calendar: Calendar = .current) -> [NotchCalendarEvent] {
         guard let interval = calendar.dateInterval(of: .day, for: day) else { return [] }
-        return events.filter { $0.start < interval.end && $0.end > interval.start }.sorted {
-            if $0.allDay != $1.allDay { return $0.allDay }
-            if $0.start != $1.start { return $0.start < $1.start }
-            return $0.id < $1.id
+        let rows = events.filter { event in
+            event.end > interval.start && event.start < interval.end
+        }
+        // Day rows keep completed events and break simultaneous starts by ID.
+        return rows.sorted { lhs, rhs in
+            if lhs.allDay == rhs.allDay { return (lhs.start, lhs.id) < (rhs.start, rhs.id) }
+            return lhs.allDay
         }
     }
 
@@ -248,8 +263,8 @@ enum NotchCalendarSupport {
     /// not hand `[]` to EventKit, which treats it like nil.
     static func calendarsToRead<C>(_ calendars: [C], excluded: Set<String>,
                                    identifier: (C) -> String) -> [C]? {
-        guard calendars.contains(where: { excluded.contains(identifier($0)) }) else { return nil }
-        return calendars.filter { !excluded.contains(identifier($0)) }
+        let included = calendars.filter { !excluded.contains(identifier($0)) }
+        return included.count == calendars.count ? nil : included
     }
 
     /// Accounts in name order, each with its calendars in name order.
@@ -262,56 +277,68 @@ enum NotchCalendarSupport {
             }
     }
 
-    static func ordered(_ events: [NotchCalendarEvent]) -> [NotchCalendarEvent] {
-        var seen = Set<String>()
-        return events.filter {
-            $0.start.timeIntervalSinceReferenceDate.isFinite
-                && $0.end.timeIntervalSinceReferenceDate.isFinite
-                && $0.end > $0.start && seen.insert($0.id).inserted
-        }.sorted {
-            if $0.start != $1.start { return $0.start < $1.start }
-            if $0.end != $1.end { return $0.end < $1.end }
-            return $0.id < $1.id
+    // Claim each ID at the first valid occurrence, even if a particular
+    // view will hide it. A later duplicate cannot replace a finished event.
+    private static func uniqueEvents(_ events: [NotchCalendarEvent]) -> [NotchCalendarEvent] {
+        var seen: Set<String> = []
+        return events.filter { event in
+            guard event.start < event.end,
+                  event.start.timeIntervalSinceReferenceDate.isFinite,
+                  event.end.timeIntervalSinceReferenceDate.isFinite else { return false }
+            return seen.insert(event.id).inserted
         }
     }
 
+    private static func precedes(_ lhs: NotchCalendarEvent, _ rhs: NotchCalendarEvent) -> Bool {
+        (lhs.start, lhs.end, lhs.id) < (rhs.start, rhs.end, rhs.id)
+    }
+
+    static func ordered(_ events: [NotchCalendarEvent]) -> [NotchCalendarEvent] {
+        uniqueEvents(events).sorted(by: precedes)
+    }
+
     static func upcoming(_ events: [NotchCalendarEvent], now: Date) -> [NotchCalendarEvent] {
-        ordered(events).filter { $0.end > now }
+        uniqueEvents(events).filter { $0.end > now }.sorted(by: precedes)
     }
 
     static func next(_ events: [NotchCalendarEvent], now: Date) -> NotchCalendarEvent? {
-        upcoming(events, now: now).first { !$0.allDay }
+        uniqueEvents(events).lazy.filter { !$0.allDay && $0.end > now }.min(by: precedes)
     }
 
-    /// The compact island counts down to the nearer of the moments it follows:
-    /// a timed event's start, with the countdown on or for an event chosen
-    /// from its menu; with time left on, the end of one in progress; and with
-    /// Join on, a meeting under way that still has a call link, for its whole
-    /// duration ahead of a later start. A start that coincides with an end
-    /// leaves the event under way. Starts show within `leadTime`; see
-    /// `NotchCalendarCountdown.isShown`.
+    /// Visit the same targets for display and scheduling. Even a countdown
+    /// hidden by a higher priority call can have the next transition.
+    private static func forEachCountdown(_ events: [NotchCalendarEvent], starts: Bool, ends: Bool,
+                                         joins: Bool, chosen: Set<String>,
+                                         visit: (NotchCalendarCountdown) -> Void) {
+        for event in uniqueEvents(events) where !event.allDay {
+            if starts || isChosen(event, in: chosen) {
+                visit(NotchCalendarCountdown(event: event, ongoing: false))
+            }
+            if ends || (joins && event.meetingURL != nil) {
+                visit(NotchCalendarCountdown(event: event, ongoing: true))
+            }
+        }
+    }
+
+    /// Keep Join available during a live call. Otherwise prefer the nearest
+    /// target, keeping the current event when its end coincides with a start.
     static func countdown(_ events: [NotchCalendarEvent], now: Date, starts: Bool, ends: Bool,
                           joins: Bool = false, chosen: Set<String> = [],
                           leadTime: TimeInterval) -> NotchCalendarCountdown? {
-        ordered(events).filter { !$0.allDay }
-            .flatMap { event in
-                followedMoments(event, starts: starts, ends: ends, joins: joins, chosen: chosen)
-                    .map { NotchCalendarCountdown(event: event, ongoing: $0) }
-            }
-            .filter { $0.isShown(at: now, leadTime: leadTime, joinsThroughEnd: joins) }
-            .min { a, b in
-                let aJoin = joins && a.ongoing && a.event.meetingURL != nil
-                let bJoin = joins && b.ongoing && b.event.meetingURL != nil
-                if aJoin != bJoin { return aJoin }
-                return a.target != b.target ? a.target < b.target : a.ongoing && !b.ongoing
-            }
-    }
+        func preferred(_ lhs: NotchCalendarCountdown, over rhs: NotchCalendarCountdown) -> Bool {
+            if lhs.keepsJoin(joins) != rhs.keepsJoin(joins) { return lhs.keepsJoin(joins) }
+            if lhs.target != rhs.target { return lhs.target < rhs.target }
+            if lhs.ongoing != rhs.ongoing { return lhs.ongoing }
+            return precedes(lhs.event, rhs.event)
+        }
 
-    /// Whether the island follows the event's start (false) and its end (true).
-    private static func followedMoments(_ event: NotchCalendarEvent, starts: Bool, ends: Bool,
-                                        joins: Bool, chosen: Set<String>) -> [Bool] {
-        let followEnd = ends || (joins && event.meetingURL != nil)
-        return (starts || isChosen(event, in: chosen) ? [false] : []) + (followEnd ? [true] : [])
+        var best: NotchCalendarCountdown?
+        forEachCountdown(events, starts: starts, ends: ends, joins: joins, chosen: chosen) { candidate in
+            guard candidate.isShown(at: now, leadTime: leadTime, joinsThroughEnd: joins) else { return }
+            if let best, !preferred(candidate, over: best) { return }
+            best = candidate
+        }
+        return best
     }
 
     /// The Controls tile names the next start at any distance within the
@@ -322,18 +349,16 @@ enum NotchCalendarSupport {
     static func tileEvent(_ events: [NotchCalendarEvent], now: Date,
                           calendar: Calendar = .current) -> NotchCalendarEvent? {
         let week = readInterval(month: nil, now: now, calendar: calendar)
-        return ordered(events).first { !$0.allDay && $0.start > now && $0.start < week.end }
+        return uniqueEvents(events).lazy.filter { event in
+            !event.allDay && event.start > now && event.start < week.end
+        }.min(by: precedes)
     }
 
     /// A start later today reads as its time; a later day adds its weekday.
     static func tileStartText(_ start: Date, now: Date, locale: Locale, calendar: Calendar = .current) -> String {
-        var style = calendar.isDate(start, inSameDayAs: now)
-            ? Date.FormatStyle.dateTime.hour().minute()
-            : Date.FormatStyle.dateTime.weekday(.abbreviated).hour().minute()
-        style.locale = locale
-        style.calendar = calendar
-        style.timeZone = calendar.timeZone
-        return start.formatted(style)
+        let clock = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).hour().minute()
+        let today = calendar.isDate(start, inSameDayAs: now)
+        return start.formatted(today ? clock : clock.weekday(.abbreviated))
     }
 
     /// When the window before each moment followed opens and closes: the lead
@@ -342,17 +367,16 @@ enum NotchCalendarSupport {
     static func countdownTransition(_ events: [NotchCalendarEvent], now: Date, starts: Bool, ends: Bool,
                                     joins: Bool = false, chosen: Set<String> = [],
                                     leadTime: TimeInterval) -> Date? {
-        ordered(events).filter { !$0.allDay }
-            .flatMap { event in
-                followedMoments(event, starts: starts, ends: ends, joins: joins, chosen: chosen).flatMap { ongoing in
-                    guard ongoing else {
-                        return [event.start.addingTimeInterval(-leadTime), event.start]
-                    }
-                    if joins, event.meetingURL != nil { return [event.start, event.end] }
-                    return [max(event.start, event.end.addingTimeInterval(-timeLeftLeadTime)), event.end]
-                }
-            }
-            .filter { $0 > now }.min()
+        var next: Date?
+        func consider(_ date: Date) {
+            guard date > now else { return }
+            next = next.map { min($0, date) } ?? date
+        }
+        forEachCountdown(events, starts: starts, ends: ends, joins: joins, chosen: chosen) { countdown in
+            consider(countdown.opens(leadTime: leadTime, joins: joins))
+            consider(countdown.target)
+        }
+        return next
     }
 
     static let stripDotWidth: CGFloat = 6
@@ -383,79 +407,73 @@ enum NotchCalendarSupport {
 
     static func isMeetingURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
-        let web = scheme == "http" || scheme == "https"
         let host = url.host?.lowercased()
-        func hasDomain(_ domain: String) -> Bool {
-            host == domain || host?.hasSuffix("." + domain) == true
-        }
         let path = url.path.lowercased()
-        if hasDomain("zoom.us") || hasDomain("zoom.com") || hasDomain("zoomgov.com") {
-            if scheme == "zoommtg" || scheme == "zoomus" {
-                guard path == "/join",
-                      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
-                else { return false }
-                return items.contains { item in
-                    item.name.lowercased() == "confno"
-                        && item.value?.range(of: #"^[0-9]+$"#, options: .regularExpression) != nil
-                }
+        let web = ["http", "https"].contains(scheme)
+        func belongs(to domains: String...) -> Bool {
+            guard let host else { return false }
+            return domains.contains { host == $0 || host.hasSuffix("." + $0) }
+        }
+        func matches(_ pattern: String) -> Bool {
+            path.range(of: pattern, options: .regularExpression) != nil
+        }
+
+        switch scheme {
+        case "zoommtg", "zoomus":
+            guard belongs(to: "zoom.us", "zoom.com", "zoomgov.com"), path == "/join" else { return false }
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            return query.contains {
+                $0.name.lowercased() == "confno" && $0.value?.range(of: #"^[0-9]+$"#, options: .regularExpression) != nil
             }
-            guard web else { return false }
-            return path.range(of: #"^/(?:[jws]/[0-9]+|my/[a-z0-9._-]+|wc/(?:join/[0-9]+|[0-9]+/(?:join|start)))/?$"#,
-                              options: .regularExpression) != nil
+        case "http", "https", "msteams", "ms-teams", "googlemeet":
+            break
+        default: return false
         }
-        let nativeTeams = scheme == "msteams" || scheme == "ms-teams"
-        if hasDomain("teams.microsoft.com") || hasDomain("teams.live.com") || hasDomain("teams.office.com")
-            || (nativeTeams && host == nil) {
-            guard web || nativeTeams else { return false }
-            return path.range(of: #"^/(?:meet/[0-9]+|(?:l/)?meetup-join/[^/\s]+(?:/[0-9]+)?)/?$"#,
-                              options: .regularExpression) != nil
+
+        if web && belongs(to: "zoom.us", "zoom.com", "zoomgov.com") {
+            return matches(#"^/(?:[jws]/[0-9]+|my/[a-z0-9._-]+|wc/(?:join/[0-9]+|[0-9]+/(?:join|start)))/?$"#)
         }
-        if hasDomain("meet.google.com"), web || scheme == "googlemeet" {
-            return path.range(of: #"^/(?:[a-z]{3}-[a-z]{4}-[a-z]{3}|lookup/[^/\s]+)/?$"#,
-                              options: .regularExpression) != nil
+        if (web || scheme == "googlemeet") && belongs(to: "meet.google.com") {
+            return matches(#"^/(?:[a-z]{3}-[a-z]{4}-[a-z]{3}|lookup/[^/\s]+)/?$"#)
         }
-        return false
+        let teams = scheme == "msteams" || scheme == "ms-teams"
+        guard web || teams, (teams && host == nil) || belongs(to: "teams.microsoft.com", "teams.live.com", "teams.office.com")
+        else { return false }
+        return matches(#"^/(?:meet/[0-9]+|(?:l/)?meetup-join/[^/\s]+(?:/[0-9]+)?)/?$"#)
     }
 
     static func firstMeetingURL(in text: String) -> URL? {
-        let trimmed = decodeHTMLEntities(text.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard !trimmed.isEmpty else { return nil }
-        // Foundation can encode the remainder of an invitation into a URL.
-        // Let the detector find the link's end when the field contains prose.
-        if !trimmed.contains(where: \.isWhitespace) {
-            if let direct = URL(string: trimmed), isMeetingURL(direct) { return direct }
-            if !trimmed.contains("://"),
-               let https = URL(string: "https://" + trimmed), isMeetingURL(https) { return https }
+        let field = decodeHTMLEntities(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !field.isEmpty else { return nil }
+        return standaloneMeeting(in: field) ?? urls(in: field).first(where: isMeetingURL)
+    }
+
+    // Do not let URL encode the words following a link in an invitation.
+    // Preserve native meeting schemes and try HTTPS only for bare addresses.
+    private static func standaloneMeeting(in field: String) -> URL? {
+        guard !field.contains(where: \.isWhitespace) else { return nil }
+        func validated(_ address: String) -> URL? {
+            guard let link = URL(string: address), isMeetingURL(link) else { return nil }
+            return link
         }
-        for candidate in urls(in: trimmed) where isMeetingURL(candidate) { return candidate }
-        return nil
+        if let link = validated(field) { return link }
+        return field.contains("://") ? nil : validated("https://" + field)
     }
 
     /// Links found by the system detector, plus `href="…"` values Outlook
     /// HTML notes leave when the detector skips the markup.
     static func urls(in text: String) -> [URL] {
-        var found: [URL] = []
-        var seen = Set<String>()
-        func append(_ url: URL) {
-            let key = url.absoluteString.lowercased()
-            if seen.insert(key).inserted { found.append(url) }
-        }
-        if let detector = linkDetector {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            for match in detector.matches(in: text, options: [], range: range) {
-                if let url = match.url { append(url) }
-            }
-        }
+        let range = NSRange(text.startIndex..., in: text)
+        var candidates = linkDetector?.matches(in: text, range: range).compactMap { $0.url } ?? []
         if let hrefDetector {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            hrefDetector.enumerateMatches(in: text, options: [], range: range) { match, _, _ in
-                guard let match, match.numberOfRanges > 1,
-                      let hrefRange = Range(match.range(at: 1), in: text),
-                      let url = URL(string: String(text[hrefRange])) else { return }
-                append(url)
+            for match in hrefDetector.matches(in: text, range: range) where match.numberOfRanges > 1 {
+                guard let slice = Range(match.range(at: 1), in: text),
+                      let link = URL(string: String(text[slice])) else { continue }
+                candidates.append(link)
             }
         }
-        return found
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0.absoluteString.lowercased()).inserted }
     }
 
     private static func decodeHTMLEntities(_ text: String) -> String {
@@ -470,9 +488,8 @@ enum NotchCalendarSupport {
     /// Reserve one clock shape for the selected lead, including restored
     /// values, so counting through 100 minutes does not resize the island.
     static func countdownShape(leadTime: TimeInterval) -> String {
-        let minutes = leadTime.isFinite
-            ? min(Double(countdownLeadRange.upperBound), max(60, ceil(leadTime / 60))) : 60
-        return String(repeating: "0", count: max(2, String(Int(minutes)).count)) + ":00"
+        // Supported leads span at most 240 minutes. Partial minutes round up.
+        return leadTime.isFinite && leadTime > 99 * 60 ? "000:00" : "00:00"
     }
 
     /// The time beside the countdown clock in the closed island: when the
@@ -482,13 +499,20 @@ enum NotchCalendarSupport {
             + countdown.target.formatted(.dateTime.hour().minute().locale(locale))
     }
 
+    private static func secondsRemaining(until target: Date, now: Date) -> TimeInterval {
+        let interval = target.timeIntervalSince(now)
+        guard interval.isFinite, interval > 0, interval < Double(Int.max) else { return 0 }
+        return interval.rounded(.up)
+    }
+
     static func countdownText(until start: Date, now: Date) -> String {
-        let seconds = max(0, Int(ceil(start.timeIntervalSince(now))))
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+        let seconds = Int(secondsRemaining(until: start, now: now))
+        let parts = seconds.quotientAndRemainder(dividingBy: 60)
+        return String(format: "%d:%02d", parts.quotient, parts.remainder)
     }
 
     static func countdownAccessibilityText(until start: Date, now: Date, locale: Locale) -> String {
-        let seconds = max(0, ceil(start.timeIntervalSince(now)))
+        let seconds = secondsRemaining(until: start, now: now)
         return Duration.seconds(seconds).formatted(.units(
             allowed: [.minutes, .seconds], width: .wide,
             fractionalPart: .hide(rounded: .down)).locale(locale))
@@ -514,9 +538,15 @@ enum NotchCalendarSupport {
 
     static func nextRefresh(_ events: [NotchCalendarEvent], now: Date,
                             calendar: Calendar = .current) -> Date {
-        let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))
-            ?? now.addingTimeInterval(900)
-        return (upcoming(events, now: now).flatMap { [$0.start, $0.end] } + [midnight, now.addingTimeInterval(900)])
-            .filter { $0 > now }.min() ?? now.addingTimeInterval(900)
+        var refresh = now.addingTimeInterval(900)
+        let today = calendar.startOfDay(for: now)
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: today), tomorrow > now {
+            refresh = min(refresh, tomorrow)
+        }
+        for event in uniqueEvents(events) where event.end > now {
+            let boundary = event.start > now ? event.start : event.end
+            refresh = min(refresh, boundary)
+        }
+        return refresh
     }
 }

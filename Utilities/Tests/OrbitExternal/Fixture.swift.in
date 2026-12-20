@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+
+import Foundation
+
+// ASSERTIONS
+
+enum BrightnessSupport {
+    static let chipAddress: UInt32 = 0x37
+    static let hdmiConverterChipAddress: UInt32 = 0xB7
+    static let hdmiConverterProviderClass = "AppleDCPMCDP29XX"
+    // MODEL
+}
+
+typealias CGGammaValue = Float
+typealias CGDirectDisplayID = UInt32
+struct BrightnessDisplay {
+    let id: UInt32
+    let isActive: Bool
+}
+final class Queue {
+    var jobs: [() -> Void] = []
+    func async(_ job: @escaping () -> Void) { jobs.append(job) }
+    func drain() { while !jobs.isEmpty { jobs.removeFirst()() } }
+}
+enum DispatchQueue { static let main = Queue() }
+var events: [String] = []
+func CGSetDisplayTransferByTable(_ id: UInt32, _ count: UInt32, _ red: [Float],
+                                 _ green: [Float], _ blue: [Float]) {
+    events.append("gamma \(id) \(count) \(red) \(green) \(blue)")
+}
+
+final class Service {
+    // The registry is an ordered stream. Every successful acquisition has a
+    // release record, including entries which fail a subsequent property read.
+    typealias io_service_t = UInt32
+    typealias io_iterator_t = UInt32
+    typealias IOOptionBits = UInt32
+    static let kIOMainPortDefault = 0, kIORegistryIterateRecursively = 1, KERN_SUCCESS = 0
+    static let kIOServicePlane = "test"
+    static let IO_OBJECT_NULL: UInt32 = 0
+    static var entries: [UInt32] = []
+    static var releases: [UInt32] = []
+    static var creations: [UInt32] = []
+    static var canIterate = false
+    static func IORegistryGetRootEntry(_ port: Int) -> UInt32 { 100 }
+    static func IORegistryEntryCreateIterator(_ root: UInt32, _ plane: String, _ flags: UInt32,
+                                              _ iterator: inout UInt32) -> Int {
+        iterator = 101
+        return canIterate ? 0 : 1
+    }
+    static func IOIteratorNext(_ iterator: UInt32) -> UInt32 { entries.isEmpty ? 0 : entries.removeFirst() }
+    static func IOObjectRelease(_ entry: UInt32) { releases.append(entry) }
+    static func IORegistryEntryGetName(_ entry: UInt32, _ buffer: inout [CChar]) -> Int {
+        switch entry {
+        case 2: buffer = Array("AppleCLCD2@1".utf8CString)
+        case 3: return 1
+        case 7: buffer = Array("test-IOMobileFramebufferShim".utf8CString)
+        default: buffer = Array("DCPAVServiceProxy".utf8CString)
+        }
+        return 0
+    }
+    static func IORegistryEntryGetPath(_ entry: UInt32, _ plane: String, _ buffer: inout [CChar]) -> Int {
+        guard entry == 2 else { return 1 }
+        buffer = Array("panel".utf8CString)
+        return 0
+    }
+    static func IORegistryEntryGetRegistryEntryID(_ entry: UInt32, _ id: inout UInt64) -> Int {
+        id = UInt64(entry) + 1000
+        return entry == 6 ? 1 : 0
+    }
+    enum BrightnessBridge {
+        static var createWithService: ((CFAllocator?, UInt32) -> Unmanaged<CFTypeRef>?)?
+    }
+
+    // SERVICE
+
+    static func property(_ entry: UInt32, _ key: String) -> AnyObject? {
+        switch (entry, key) {
+        case (2, "EDID UUID"): return "uuid" as NSString
+        case (2, "DisplayAttributes"):
+            return ["ProductAttributes": ["ProductName": "Panel", "SerialNumber": 42]] as NSDictionary
+        case (_, "Location"): return (entry == 4 ? "Embedded" : "External") as NSString
+        default: return nil
+        }
+    }
+    static func ancestorProperty(_ entry: UInt32, _ key: String) -> AnyObject? {
+        entry == 6 && key == "EPICProviderClass" ? "AppleDCPMCDP29XX" as NSString : nil
+    }
+    static func checkDiscovery(_ suite: TestSuite) {
+        suite.expect(externalServices().isEmpty && releases.isEmpty, "missing bridge skips discovery")
+        BrightnessBridge.createWithService = { _, entry in
+            creations.append(entry)
+            return entry == 5 ? nil : Unmanaged.passRetained(NSNumber(value: entry))
+        }
+        suite.expect(externalServices().isEmpty && releases == [100], "iterator failure releases root")
+        releases = []
+        canIterate = true
+        entries = Array(1...9)
+        let expectedReleases = entries + [101, 100]
+        let found = externalServices()
+        suite.expect(releases == expectedReleases, "every visited object is released in order")
+        suite.expect(creations == [1, 5, 6, 8, 9], "embedded proxies never open")
+        suite.expect(found.map { $0.identity.ordinal } == [0, 1, 2, 2],
+                     "unpaired and repeated proxies retain their current framebuffer ordinal")
+        suite.expect(found.map(\.registryEntryID) == [1001, nil, 1008, 1009]
+                     && found.map(\.chipAddress) == [0x37, 0xB7, 0x37, 0x37],
+                     "failed ID lookup preserves the service and its provider-specific address")
+        suite.expect(found.map { $0.identity.edidUUID } == ["", "uuid", "", ""]
+                     && found.map { $0.identity.productName } == ["", "Panel", "", ""]
+                     && found.map { $0.identity.serialNumber } == [0, 42, 0, 0]
+                     && found.map { $0.identity.ioDisplayLocation } == ["", "panel", "", ""],
+                     "a framebuffer with missing fields cannot inherit the previous identity")
+    }
+
+    let workQueue = Queue()
+    let stateLock = NSLock()
+    var displaySwitchingAvailable = true
+    var displayControlFailure: DisplayControlFailure?
+    var pendingDisplayIDs = Set<UInt32>()
+    var knownTopology: Set<UInt32> = [1, 2]
+    var knownActiveTopology: Set<UInt32> = [1, 2]
+    var speakerReads: [UInt32: Int] = [1: 1, 2: 2]
+    private var gammaBaselines: [UInt32: GammaTable] = [:]
+    static var active: Set<UInt32> = [1, 2]
+    static func currentTopology() -> BrightnessSupport.DisplayTopology {
+        .init(online: [1, 2], active: active)
+    }
+    static func drawableDisplayIDs(online: Set<UInt32>, active: Set<UInt32>) -> Set<UInt32> {
+        BrightnessSupport.drawableDisplayIDs(onlineDisplayIDs: online, activeDisplayIDs: active,
+                                             virtualDisplayIDs: [])
+    }
+    static func displayFingerprint(_ id: UInt32) -> String { "original" }
+    func commitDisplayToggle(_ display: BrightnessDisplay, enabled: Bool) {
+        events.append("commit \(display.id) \(enabled)")
+    }
+    func finishDisplayToggle(id: UInt32, enabled: Bool, failure: DisplayControlFailure?) {
+        displayControlFailure = failure
+        events.append("finish \(id) \(enabled)")
+    }
+    static func checkToggle(_ suite: TestSuite) {
+        let row = BrightnessDisplay(id: 2, isActive: true)
+        let service = Service()
+        service.displaySwitchingAvailable = false
+        service.toggleDisplay(row)
+        suite.expect(service.displayControlFailure == .unavailable, "bridge is required")
+        service.displaySwitchingAvailable = true
+        service.knownActiveTopology = [2]
+        service.toggleDisplay(row)
+        suite.expect(service.displayControlFailure == .lastActive && service.workQueue.jobs.isEmpty
+                     && service.speakerReads[2] == 2, "cached safety refusal leaves reads alone")
+        service.knownActiveTopology = [1, 2]
+        service.toggleDisplay(row)
+        service.displaySwitchingAvailable = false
+        service.toggleDisplay(row)
+        suite.expect(service.workQueue.jobs.count == 1 && service.pendingDisplayIDs == [2]
+                     && service.speakerReads == [1: 1] && service.displayControlFailure == nil,
+                     "pending toggles take precedence and only the target loses its speaker read")
+        active = [2]
+        service.workQueue.drain()
+        suite.expect(events == ["finish 2 false"] && service.displayControlFailure == .lastActive
+                     && DispatchQueue.main.jobs.isEmpty, "a disconnect blocks the queued disable")
+
+        let worker: Queue
+        weak var owner: Service?
+        do {
+            let transient = Service()
+            worker = transient.workQueue
+            owner = transient
+            transient.toggleDisplay(row)
+        }
+        worker.drain()
+        suite.expect(owner == nil && DispatchQueue.main.jobs.isEmpty && events == ["finish 2 false"],
+                     "queued work neither retains a discarded service nor starts its transaction")
+
+        for (turnOn, verify, identity) in [(true, false, "original"), (false, false, "original"),
+                                          (false, true, "original"), (false, false, "replacement")] {
+            events = []
+            active = turnOn ? [] : [1, 2]
+            let target = Service()
+            target.knownActiveTopology = active
+            target.gammaBaselines[2] = GammaTable(red: [0], green: [0.5], blue: [1], count: 1,
+                                                 fingerprint: identity, needsVerification: verify)
+            target.toggleDisplay(BrightnessDisplay(id: 2, isActive: !turnOn))
+            target.workQueue.drain()
+            let gamma = !turnOn && !verify && identity == "original" ? ["gamma 2 1 [0.0] [0.5] [1.0]"] : []
+            suite.expect(events == gamma && DispatchQueue.main.jobs.count == 1,
+                         "only a verified matching curve is restored before dispatch")
+            DispatchQueue.main.drain()
+            suite.expect(events == gamma + ["commit 2 \(turnOn)"], "the main queue commits the requested state")
+        }
+    }
+}
+
+let suite = TestSuite()
+Service.checkDiscovery(suite)
+Service.checkToggle(suite)
+suite.finish()

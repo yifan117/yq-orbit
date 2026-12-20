@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: track speaker row visibility as one lifecycle.
 
 import SwiftUI
 
@@ -247,8 +248,8 @@ struct MonitorSpeakerVolumeRow: View {
     /// arrive after the window closes or the scroll view moves the row away.
     final class RowView: NSView {
         fileprivate var control: (audio: BrightnessDisplay.Audio, row: SpeakerSliderFeedback)?
-        private var visible: Bool?
-        private var requested = false
+        private enum Exposure { case initial, hidden, idle, requested }
+        private var exposure = Exposure.initial
         private var exposed: Bool {
             window?.isVisible == true && window?.occlusionState.contains(.visible) == true
                 && !isHiddenOrHasHiddenAncestor
@@ -283,28 +284,32 @@ struct MonitorSpeakerVolumeRow: View {
         override func mouseEntered(with event: NSEvent) { sample() }
 
         private func sample() {
-            guard let control, visible == true, exposed, bounds.intersects(visibleRect) else { return }
-            requested = true
+            guard exposure == .idle || exposure == .requested,
+                  let control, exposed, bounds.intersects(visibleRect) else { return }
+            exposure = .requested
             BrightnessService.shared.refreshSpeakerVolume(control.audio, row: control.row)
         }
 
         @objc private func visibilityChanged(_ notification: Notification? = nil) {
             guard exposed else { hide(); return }
-            let returning = visible == false
-            visible = true
-            if returning { sample() }
+            switch exposure {
+            case .initial: exposure = .idle
+            case .hidden:
+                exposure = .idle
+                sample()
+            case .idle, .requested: break
+            }
         }
 
         @objc private func clipChanged(_ notification: Notification) {
             // Scrolling can clip a slider while it still owns the drag.
-            guard requested, !bounds.intersects(visibleRect), let control else { return }
-            requested = false
+            guard exposure == .requested, !bounds.intersects(visibleRect), let control else { return }
+            exposure = .idle
             BrightnessService.shared.hideSpeakerRow(control.row, endingEdit: false)
         }
 
         @objc private func hide(_ notification: Notification? = nil) {
-            visible = false
-            requested = false
+            exposure = .hidden
             if let control { BrightnessService.shared.hideSpeakerRow(control.row) }
         }
 

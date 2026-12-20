@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026: refactored panel behaviour.
 
 import AppKit
 import Carbon.HIToolbox
@@ -113,19 +114,20 @@ final class RecorderButton: NSButton {
     override var acceptsFirstResponder: Bool { true }
 
     deinit {
-        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        let center = NotificationCenter.default
+        for observer in observers { center.removeObserver(observer) }
         guard isRecording else { return }
-        // Last resort. Leaving the app's shortcuts suspended, or the
-        // recording tap eating the keyboard, would be worse than the bug
-        // this fixes, so give both back even from here.
-        if Thread.isMainThread {
+
+        // Last resort if dismantling skipped stopRecording. Never carry the
+        // dying view onto the main queue or resume shortcuts before ending the tap.
+        let finish = {
             ShortcutRecordingTap.end()
             ShortcutCapture.end()
+        }
+        if Thread.isMainThread {
+            finish()
         } else {
-            DispatchQueue.main.async {
-                ShortcutRecordingTap.end()
-                ShortcutCapture.end()
-            }
+            DispatchQueue.main.async(execute: finish)
         }
     }
 
@@ -197,29 +199,29 @@ final class RecorderButton: NSButton {
             return
         }
         let modifiers = GlobalShortcutModifiers(eventFlags: event.modifierFlags)
-        if let captureModifiersAction {
-            let unsupported = event.modifierFlags.contains(.function)
-            let captured = modifierRecording.flagsChanged(modifiers, hasUnsupportedModifier: unsupported)
-            if unsupported {
-                invalidAction?()
-                return
-            }
-            if let captured {
-                guard captured.isValidWindowDirectionalTrigger else {
-                    invalidAction?()
-                    return
-                }
-                stopRecording()
-                captureModifiersAction(captured)
+        guard let accept = captureModifiersAction else {
+            // Ignore partial releases until the entire chord is up.
+            if modifiers.hasPrimaryModifier {
+                awaitingKeyForHeldModifiers = true
+            } else if awaitingKeyForHeldModifiers && modifiers.isEmpty {
+                awaitingKeyForHeldModifiers = false
+                notCapturedAction?()
             }
             return
         }
-        if modifiers.hasPrimaryModifier {
-            awaitingKeyForHeldModifiers = true
-        } else if modifiers.isEmpty, awaitingKeyForHeldModifiers {
-            awaitingKeyForHeldModifiers = false
-            notCapturedAction?()
+
+        let unsupported = event.modifierFlags.contains(.function)
+        let candidate = modifierRecording.flagsChanged(modifiers, hasUnsupportedModifier: unsupported)
+        guard let chord = candidate else {
+            if unsupported { invalidAction?() }
+            return
         }
+        guard !unsupported, chord.isValidWindowDirectionalTrigger else {
+            invalidAction?()
+            return
+        }
+        stopRecording()
+        accept(chord)
     }
 
     override func resignFirstResponder() -> Bool {
@@ -246,37 +248,37 @@ final class RecorderButton: NSButton {
         awaitingKeyForHeldModifiers = false
         modifierRecording.keyPressed()
 
-        if keyCode == Int64(kVK_Escape), !modifiers.hasPrimaryModifier {
-            stopRecording()
-            return
-        }
-        if GlobalShortcut.clearsShortcut(keyCode: keyCode, modifiers: modifiers) {
+        switch decision(for: keyCode, modifiers: modifiers, flags: flags) {
+        case .cancel: stopRecording()
+        case .clear:
             guard let clearAction else { return }
             stopRecording()
             clearAction()
-            return
-        }
-        let captured = GlobalShortcut(keyCode: keyCode, modifiers: modifiers)
-        // Fn on a letter cannot be represented by the saved shortcut. Do not
-        // silently record N when the user pressed Fn-N. Function/navigation
-        // keys carry this flag intrinsically and remain recordable.
-        if !requiresModifier, flags.contains(.maskSecondaryFn),
-           !captured.syntheticEventFlags.contains(.maskSecondaryFn) {
+        case .reject(let audible):
+            if audible { NSSound.beep() }
             invalidAction?()
-            return
+        case .record(let value):
+            shortcut = value
+            stopRecording()
+            if let report = captureWithFlagsAction { report(value, flags) }
+            else { captureAction?(value) }
         }
-        guard requiresModifier ? captured.isValid : captured.hasPrintableKey else {
-            NSSound.beep()
-            invalidAction?()
-            return
+    }
+
+    private enum Decision {
+        case cancel, clear, reject(audible: Bool), record(GlobalShortcut)
+    }
+
+    private func decision(for key: Int64, modifiers: GlobalShortcutModifiers, flags: CGEventFlags) -> Decision {
+        if !modifiers.hasPrimaryModifier && key == Int64(kVK_Escape) { return .cancel }
+        if GlobalShortcut.clearsShortcut(keyCode: key, modifiers: modifiers) { return .clear }
+        let value = GlobalShortcut(keyCode: key, modifiers: modifiers)
+        if requiresModifier { return value.isValid ? .record(value) : .reject(audible: true) }
+        // Fn may belong to the key itself, e.g. a navigation key.
+        if flags.contains(.maskSecondaryFn) && !value.syntheticEventFlags.contains(.maskSecondaryFn) {
+            return .reject(audible: false)
         }
-        shortcut = captured
-        stopRecording()
-        if let captureWithFlagsAction {
-            captureWithFlagsAction(captured, flags)
-        } else {
-            captureAction?(captured)
-        }
+        return value.hasPrintableKey ? .record(value) : .reject(audible: true)
     }
 
     /// Watchers that exist only while the field is listening. Each one is a
@@ -475,24 +477,18 @@ struct ShortcutPreferenceRow: View {
     }
 
     private func save(_ shortcut: GlobalShortcut) {
-        if let conflict = GlobalShortcutRole.conflict(for: shortcut,
-                                                      excluding: role,
-                                                      includeInactive: includeInactiveConflicts) {
-            errorText = String(format: l10n.s.shortcutConflictFormat, conflict.title(l10n.s))
-            return
+        func conflictTitle() -> String? {
+            if let other = GlobalShortcutRole.conflict(for: shortcut, excluding: role,
+                                                        includeInactive: includeInactiveConflicts) {
+                return other.title(l10n.s)
+            }
+            if let extra = additionalConflict(shortcut) { return extra }
+            // Roles without a takeover owner only consult the live table.
+            guard !role.supportsTakeOver, shortcut.conflictsWithSystemShortcut(for: role) else { return nil }
+            return "macOS"
         }
-        if let conflict = additionalConflict(shortcut) {
-            errorText = String(format: l10n.s.shortcutConflictFormat, conflict)
-            return
-        }
-        // Nothing claims this row's key, so accepting an offer would write an
-        // opt-in no feature ever resolves: refuse the combination the way the
-        // row did before the take-over existed. The live table alone is the
-        // right question here, and its blindness to a key already switched off
-        // is what still lets the switcher's rows record the ids its own
-        // take-over toggle is holding.
-        if !role.supportsTakeOver, shortcut.conflictsWithSystemShortcut(for: role) {
-            errorText = String(format: l10n.s.shortcutConflictFormat, "macOS")
+        if let title = conflictTitle() {
+            errorText = String(format: l10n.s.shortcutConflictFormat, title)
             return
         }
         // The offer is the last word on a combination: every other check has
