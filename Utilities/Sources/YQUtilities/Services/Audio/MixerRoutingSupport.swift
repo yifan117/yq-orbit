@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Model retry eligibility per route and resolve device and row order in one pass.
 
 import CoreAudio
 import Foundation
@@ -158,24 +159,21 @@ struct MixerEngineRecovery {
 
     private struct Failure {
         let configuration: Configuration
-        var count: Int
+        let exhausted: Bool
     }
 
     private var failures: [String: Failure] = [:]
 
     func allowsBuild(_ id: String, configuration: Configuration) -> Bool {
-        guard let failure = failures[id], failure.configuration == configuration else {
-            return true
-        }
-        return failure.count < 2
+        failures[id].map { !$0.exhausted || $0.configuration != configuration } ?? true
     }
 
     mutating func recordFailure(_ id: String, configuration: Configuration) -> Bool {
-        let count = failures[id]?.configuration == configuration
-            ? (failures[id]?.count ?? 0) + 1
-            : 1
-        failures[id] = Failure(configuration: configuration, count: count)
-        return count < 2
+        // The second consecutive failure latches this path off. A move
+        // starts its own retry budget without inheriting the old latch.
+        let repeated = failures[id]?.configuration == configuration
+        failures[id] = Failure(configuration: configuration, exhausted: repeated)
+        return !repeated
     }
 
     mutating func clear(_ id: String) {
@@ -372,8 +370,14 @@ enum MixerRoutingSupport {
     /// the others above their own level. An output that cannot be read (nil)
     /// counts as stereo, so it can only lower the correction, never lift it.
     static func tapLevelCompensation(streamChannels: [Int?]) -> Double {
-        guard let fewest = streamChannels.map({ $0 ?? 2 }).filter({ $0 > 0 }).min() else { return 1 }
-        return min(max(Double(fewest) / 2, 1), maximumTapLevelCompensation)
+        var correction: Double?
+        for width in streamChannels {
+            guard let width else { return 1 }
+            if width <= 0 { continue }
+            if width <= 2 { return 1 }
+            correction = min(correction ?? maximumTapLevelCompensation, Double(width) / 2)
+        }
+        return correction ?? 1
     }
 
     /// What a watch stores before it reads how wide the outputs of a tapped
@@ -441,12 +445,18 @@ enum MixerRoutingSupport {
                               subDeviceUIDs: (AudioObjectID) -> [String],
                               deviceForUID: (String) -> AudioObjectID?,
                               depth: Int = 0) -> Set<AudioObjectID> {
-        let inside = subDeviceUIDs(output).compactMap(deviceForUID)
-        guard !inside.isEmpty, depth < 4 else { return [output] }
-        return inside.reduce(into: Set<AudioObjectID>()) { devices, device in
-            devices.formUnion(outputDevices(of: device, subDeviceUIDs: subDeviceUIDs,
-                                            deviceForUID: deviceForUID, depth: depth + 1))
+        var leaves = Set<AudioObjectID>()
+        var pending = [(output, depth)]
+        while let (device, level) = pending.popLast() {
+            let children = subDeviceUIDs(device).compactMap(deviceForUID)
+            if level >= 4 || children.isEmpty {
+                leaves.insert(device)
+            } else {
+                // Preserve the HAL lookup order, including repeated subdevices.
+                for child in children.reversed() { pending.append((child, level + 1)) }
+            }
         }
+        return leaves
     }
 
     /// The engines to read again at once when the audio environment changes:
@@ -470,14 +480,15 @@ enum MixerRoutingSupport {
     /// output's preferred stereo pair, whose left channel counts from 1. A
     /// pair outside every stream falls back to the first stream.
     static func stereoStreamChannels(streamChannels: [Int], preferredLeftChannel: Int) -> Int? {
-        var firstChannel = 1
-        for channels in streamChannels where channels > 0 {
-            if preferredLeftChannel >= firstChannel, preferredLeftChannel < firstChannel + channels {
-                return channels
-            }
-            firstChannel += channels
+        var remaining = preferredLeftChannel
+        var fallback: Int?
+        for width in streamChannels where width > 0 {
+            if fallback == nil { fallback = width }
+            if remaining <= 0 { break }
+            if remaining <= width { return width }
+            remaining -= width
         }
-        return streamChannels.first { $0 > 0 }
+        return fallback
     }
 
     /// Whether a level asked of the output also throws its mute switch, the
@@ -527,23 +538,15 @@ enum MixerRoutingSupport {
     }
 
     static func sanitizedDeviceUID(_ value: Any?) -> String? {
-        guard let raw = value as? String else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 512 else { return nil }
-        guard !trimmed.unicodeScalars.contains(where: { forbiddenScalars.contains($0) }) else {
-            return nil
-        }
-        return trimmed
+        (value as? String).flatMap(sanitizedAppID)
     }
 
     static func sanitizedRouteMap(_ raw: [String: Any]) -> [String: String] {
-        var sanitized: [String: String] = [:]
-        for (rawID, rawUID) in raw {
-            guard let appID = sanitizedAppID(rawID),
-                  let deviceUID = sanitizedDeviceUID(rawUID) else { continue }
-            sanitized[appID] = deviceUID
+        raw.reduce(into: [:]) { routes, pair in
+            if let id = sanitizedAppID(pair.key), let uid = sanitizedDeviceUID(pair.value) {
+                routes[id] = uid
+            }
         }
-        return sanitized
     }
 
     static func effectiveDeviceUID(selectedUID: String?,
@@ -622,20 +625,19 @@ enum MixerRoutingSupport {
     static func nextSelectedOutputDeviceUID(currentUID: String?,
                                             selectedUIDs: [String],
                                             availableUIDs: Set<String>) -> String? {
-        var seen = Set<String>()
-        let candidates = selectedUIDs.compactMap { rawUID -> String? in
-            guard let uid = sanitizedDeviceUID(rawUID),
-                  availableUIDs.contains(uid),
-                  seen.insert(uid).inserted else { return nil }
-            return uid
+        // Keep the first choice for wraparound. Once we reach the
+        // current device, only a previously unseen UID can follow it.
+        var first: String?
+        var passedCurrent = false
+        var visited = Set<String>()
+        for selection in selectedUIDs {
+            guard let uid = sanitizedDeviceUID(selection), availableUIDs.contains(uid),
+                  visited.insert(uid).inserted else { continue }
+            if passedCurrent { return uid }
+            if first == nil { first = uid }
+            passedCurrent = uid == currentUID
         }
-        guard !candidates.isEmpty else { return nil }
-        guard let currentUID,
-              let index = candidates.firstIndex(of: currentUID) else {
-            return candidates[0]
-        }
-        guard candidates.count > 1 else { return nil }
-        return candidates[(index + 1) % candidates.count]
+        return first == currentUID ? nil : first
     }
 
     static func outputLooksLikeHeadphones(name: String,
@@ -814,16 +816,12 @@ enum MixerRoutingSupport {
                                     isPlaying: Bool,
                                     now: Double,
                                     window: Double = engineRenderStallWindow) -> EngineRenderVerdict? {
-        guard isPlaying else { return nil }
-        guard let previous else {
-            return .note(EngineRenderObservation(cycles: cycles, at: now), recheckAfter: window)
+        if !isPlaying { return nil }
+        if let sample = previous, sample.cycles == cycles {
+            let age = max(0, now - sample.at)
+            return age >= window ? .wedged : .stalled(recheckAfter: window - age)
         }
-        guard cycles == previous.cycles else {
-            return .note(EngineRenderObservation(cycles: cycles, at: now), recheckAfter: window)
-        }
-        let elapsed = max(0, now - previous.at)
-        guard elapsed >= window else { return .stalled(recheckAfter: window - elapsed) }
-        return .wedged
+        return .note(.init(cycles: cycles, at: now), recheckAfter: window)
     }
 
     /// What to put back as the system input device when the app stops steering
@@ -921,14 +919,15 @@ enum MixerRoutingSupport {
                                     isRegularApp: (pid_t) -> Bool,
                                     parentPid: (pid_t) -> pid_t) -> pid_t? {
         guard responsiblePid > 0 else { return nil }
-        if isRegularApp(responsiblePid) { return responsiblePid }
-        var current = responsiblePid
-        for _ in 0..<owningAppSearchDepth {
-            current = parentPid(current)
-            guard current > 1 else { return nil }
-            if isRegularApp(current) { return current }
+        var candidate = responsiblePid
+        var remaining = owningAppSearchDepth
+        while !isRegularApp(candidate) {
+            guard remaining > 0 else { return nil }
+            candidate = parentPid(candidate)
+            guard candidate > 1 else { return nil }
+            remaining -= 1
         }
-        return nil
+        return candidate
     }
 
     /// The pid of the regular app an audio process is billed to: the process
@@ -946,12 +945,12 @@ enum MixerRoutingSupport {
                                    parentPid: (pid_t) -> pid_t) -> pid_t? {
         guard pid > 0 else { return nil }
         if preferProcessItself && isRegularApp(pid) { return pid }
-        return owningRegularAppPid(responsiblePid: responsiblePid,
-                                   isRegularApp: isRegularApp,
-                                   parentPid: parentPid)
-            ?? (responsiblePid != pid ? owningRegularAppPid(responsiblePid: pid,
-                                                            isRegularApp: isRegularApp,
-                                                            parentPid: parentPid) : nil)
+        let roots = pid == responsiblePid ? [pid] : [responsiblePid, pid]
+        for root in roots {
+            if let owner = owningRegularAppPid(responsiblePid: root, isRegularApp: isRegularApp,
+                                               parentPid: parentPid) { return owner }
+        }
+        return nil
     }
 
     static func needsPersistentFinderRow(showFinder: Bool, hasFinderRow: Bool) -> Bool {
@@ -1027,14 +1026,7 @@ enum MixerRoutingSupport {
         orderedUIDs: [String],
         availableUIDs: Set<String>
     ) -> String? {
-        var seen = Set<String>()
-        for rawUID in orderedUIDs {
-            guard let uid = sanitizedDeviceUID(rawUID),
-                  seen.insert(uid).inserted,
-                  availableUIDs.contains(uid) else { continue }
-            return uid
-        }
-        return nil
+        orderedUIDs.lazy.compactMap(sanitizedDeviceUID).first(where: availableUIDs.contains)
     }
 
     /// Where a device goes in a priority list that has not ranked it yet.
@@ -1059,17 +1051,19 @@ enum MixerRoutingSupport {
     static func initialPriorityList(availableUIDs: [String],
                                     currentUID: String?,
                                     tier: (String) -> PriorityTier) -> [String] {
+        // Stable buckets avoid repeated lookups into the live device list.
         var seen = Set<String>()
-        let unique = availableUIDs.compactMap { sanitizedDeviceUID($0) }.filter { seen.insert($0).inserted }
-        let lead = unique.filter { $0 == currentUID }
-        let rest = unique.enumerated()
-            .filter { $0.element != currentUID }
-            .sorted { lhs, rhs in
-                let (a, b) = (tier(lhs.element).rawValue, tier(rhs.element).rawValue)
-                return a == b ? lhs.offset < rhs.offset : a < b
+        var lead: [String] = [], builtIn: [String] = [], hardware: [String] = [], virtual: [String] = []
+        for raw in availableUIDs {
+            guard let uid = sanitizedDeviceUID(raw), seen.insert(uid).inserted else { continue }
+            if uid == currentUID { lead.append(uid); continue }
+            switch tier(uid) {
+            case .builtIn: builtIn.append(uid)
+            case .hardware: hardware.append(uid)
+            case .virtual: virtual.append(uid)
             }
-            .map(\.element)
-        return lead + rest
+        }
+        return lead + builtIn + hardware + virtual
     }
 
     /// Where a device the list has never seen joins it once macOS has settled
@@ -1109,23 +1103,16 @@ enum MixerRoutingSupport {
     static func rebindingAirPlayOutputs(_ list: [String],
                                         connected: [(uid: String, name: String, isAirPlay: Bool)],
                                         storedNames: [String: String]) -> [String] {
-        var live: [UUID: (uid: String, name: String)] = [:]
-        var ambiguous = Set<UUID>()
-        for device in connected {
-            guard let receiver = airPlayReceiverID(in: device.uid) else { continue }
-            if !device.isAirPlay || device.name.isEmpty || live[receiver] != nil {
-                ambiguous.insert(receiver)
-            } else {
-                live[receiver] = (device.uid, device.name)
-            }
-        }
-        guard !live.isEmpty else { return list }
-        var placed = Set<UUID>()
-        return list.compactMap { uid in
-            guard let receiver = airPlayReceiverID(in: uid), !ambiguous.contains(receiver),
-                  let device = live[receiver], device.uid == uid || storedNames[uid] == device.name
-            else { return uid }
-            return placed.insert(receiver).inserted ? device.uid : nil
+        // Count every matching session, including non-AirPlay devices.
+        // Only singleton groups can safely replace a saved UID.
+        let sessions = Dictionary(grouping: connected) { airPlayReceiverID(in: $0.uid) }
+        var claimed = Set<String>()
+        return list.compactMap { saved in
+            guard let receiver = airPlayReceiverID(in: saved),
+                  let group = sessions[receiver], group.count == 1, let device = group.first,
+                  device.isAirPlay, !device.name.isEmpty,
+                  saved == device.uid || storedNames[saved] == device.name else { return saved }
+            return claimed.insert(device.uid).inserted ? device.uid : nil
         }
     }
 
@@ -1152,24 +1139,11 @@ enum MixerRoutingSupport {
                                    currentUID: String?,
                                    priorityIsActive: Bool = false,
                                    preferredInputIsActive: Bool = true) -> MixerInputRouteResolution {
-        if priorityIsActive || !preferredInputIsActive {
-            return MixerInputRouteResolution(effectiveUID: currentUID,
-                                             selectedUnavailable: false,
-                                             shouldApplyPreferred: false)
-        }
-        guard let preferredUID else {
-            return MixerInputRouteResolution(effectiveUID: currentUID,
-                                             selectedUnavailable: false,
-                                             shouldApplyPreferred: false)
-        }
-        guard availableUIDs.contains(preferredUID) else {
-            return MixerInputRouteResolution(effectiveUID: currentUID,
-                                             selectedUnavailable: true,
-                                             shouldApplyPreferred: false)
-        }
-        return MixerInputRouteResolution(effectiveUID: preferredUID,
-                                         selectedUnavailable: false,
-                                         shouldApplyPreferred: preferredUID != currentUID)
+        let choice = preferredInputIsActive && !priorityIsActive ? preferredUID : nil
+        let connected = choice.flatMap { availableUIDs.contains($0) ? $0 : nil }
+        return MixerInputRouteResolution(effectiveUID: connected ?? currentUID,
+                                         selectedUnavailable: choice != connected,
+                                         shouldApplyPreferred: connected != nil && connected != currentUID)
     }
 
     static func selectedInputDeviceUID(preferredUID: String?,
@@ -1211,14 +1185,24 @@ struct MixerAppArrangement: Codable, Equatable {
     }
 
     func ordered<T>(_ items: [T], identity: (T) -> String?) -> [T] {
-        let ranks = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element, $0.offset) })
-        return items.enumerated().sorted { lhs, rhs in
-            let left = identity(lhs.element), right = identity(rhs.element)
-            if isPinned(left) != isPinned(right) { return isPinned(left) }
-            let leftRank = left.flatMap { ranks[$0] } ?? Int.max
-            let rightRank = right.flatMap { ranks[$0] } ?? Int.max
-            return leftRank == rightRank ? lhs.offset < rhs.offset : leftRank < rightRank
-        }.map(\.element)
+        // Index rows once. Unknown identities retain their input order
+        // within their own pin group, including repeated and anonymous rows.
+        let pins = Set(pinned)
+        let ranked = Set(order)
+        var buckets: [String: [T]] = [:]
+        var extraPins: [T] = [], extraRows: [T] = []
+        for row in items {
+            guard let id = identity(row) else { extraRows.append(row); continue }
+            if ranked.contains(id) { buckets[id, default: []].append(row) }
+            else if pins.contains(id) { extraPins.append(row) }
+            else { extraRows.append(row) }
+        }
+        var result: [T] = []
+        result.reserveCapacity(items.count)
+        for id in order where pins.contains(id) { result += buckets[id] ?? [] }
+        result += extraPins
+        for id in order where !pins.contains(id) { result += buckets[id] ?? [] }
+        return result + extraRows
     }
 
     mutating func togglePin(_ id: String) {
@@ -1239,17 +1223,24 @@ struct MixerAppArrangement: Codable, Equatable {
     }
 
     mutating func move(_ id: String, to target: String, after: Bool, visibleIDs: [String]) {
-        guard id != target, visibleIDs.contains(id), visibleIDs.contains(target),
-              isPinned(id) == isPinned(target) else { return }
-        var group = Self.unique(visibleIDs.filter { isPinned($0) == isPinned(id) })
-        group.removeAll { $0 == id }
-        guard let index = group.firstIndex(of: target) else { return }
-        group.insert(id, at: index + (after ? 1 : 0))
-        let moving = Set(group)
-        var reordered = group.makeIterator()
-        // Replace only this group's visible slots. Closed and hidden apps,
-        // and the other pin group, keep their remembered positions.
-        order = Self.unique(order + visibleIDs).map { moving.contains($0) ? reordered.next()! : $0 }
+        let pins = Set(pinned)
+        let movingPins = pins.contains(id)
+        guard id != target, !id.isEmpty, !target.isEmpty,
+              pins.contains(target) == movingPins else { return }
+        let visible = Self.unique(visibleIDs)
+        guard visible.contains(id), visible.contains(target) else { return }
+
+        var replacement: [String] = []
+        for row in visible where row != id && pins.contains(row) == movingPins {
+            if row == target && !after { replacement.append(id) }
+            replacement.append(row)
+            if row == target && after { replacement.append(id) }
+        }
+        var updated = Self.unique(order + visible)
+        let affected = Set(replacement)
+        let slots = updated.indices.filter { affected.contains(updated[$0]) }
+        for (slot, row) in zip(slots, replacement) { updated[slot] = row }
+        order = updated
     }
 
     private static func unique(_ ids: [String]) -> [String] {

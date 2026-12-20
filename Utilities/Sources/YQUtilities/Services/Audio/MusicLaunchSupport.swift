@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Match media press flags as a masked event word.
+// Modified by YQ Software Solutions on 2026-12-20. Check launch chronology and distinguish expired keys from newer gestures.
 
 import Foundation
 
@@ -59,10 +60,10 @@ enum MusicLaunchSupport {
     static func shouldBlockLaunch(now: TimeInterval,
                                   lastTriggerAt: TimeInterval?,
                                   secondsSinceUserGesture: TimeInterval) -> Bool {
-        guard now.isFinite, now >= 0, let lastTriggerAt,
-              lastTriggerAt.isFinite, lastTriggerAt >= 0,
-              !secondsSinceUserGesture.isNaN, secondsSinceUserGesture >= 0 else { return false }
-        let elapsed = now - lastTriggerAt
-        return (0...launchArmWindow).contains(elapsed) && secondsSinceUserGesture > elapsed
+        guard let press = lastTriggerAt, press.isFinite, press >= 0,
+              now.isFinite, now >= press else { return false }
+        let age = now - press
+        // A strict comparison also rejects a tie, NaN or negative age.
+        return age <= launchArmWindow && age < secondsSinceUserGesture
     }
 }

@@ -116,6 +116,9 @@ struct MetricsTests {
                 MixerLimiterIdleTests.run(suite)
                 MixerFeatureTests.run(suite)
                 OrbitMusicRegressionTests.run(suite)
+                OrbitMixingRegressionTests.run(suite)
+                OrbitMicrophoneRegressionTests.run(suite)
+                OrbitFeedbacksRegressionTests.run(suite)
             }),
             ("audio-priority", { AudioPriorityTests.run(suite) }),
             ("shelf", {
@@ -195,6 +198,7 @@ struct MetricsTests {
                 OrbitIslandhostRegressionTests.run(suite)
                 OrbitIslandRegressionTests.run(suite)
                 OrbitLiveRegressionTests.run(suite)
+                OrbitBridgesRegressionTests.run(suite)
             }),
             ("switcher-model", { SwitcherModelFeatureTests.run(suite) }),
             ("notch-level", { NotchSliderEditingTests.run(suite) }),

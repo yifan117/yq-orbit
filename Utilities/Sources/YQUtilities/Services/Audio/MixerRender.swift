@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Share channel routing for constant and sliding gains.
+// Modified by YQ Software Solutions on 2026-12-20. Validate tap format flags together and clear output tails by byte range.
 
 import Accelerate
 import CoreAudio
@@ -15,21 +16,21 @@ struct MixerTapFormat: Equatable {
     let flags: AudioFormatFlags
 
     init?(_ format: AudioStreamBasicDescription, allowNonInterleaved: Bool = false) {
-        let channels = Int(format.mChannelsPerFrame)
-        let planar = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
-        guard format.mFormatID == kAudioFormatLinearPCM,
-              format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
-              format.mFormatFlags & kAudioFormatFlagIsPacked != 0,
-              allowNonInterleaved || !planar,
-              format.mFormatFlags & kAudioFormatFlagIsBigEndian == kAudioFormatFlagsNativeEndian,
-              format.mBitsPerChannel == 32, channels > 0,
-              UInt64(format.mBytesPerFrame) == UInt64(planar ? 1 : channels) * 4,
-              format.mFramesPerPacket == 1,
-              format.mBytesPerPacket == format.mBytesPerFrame,
-              format.mSampleRate.isFinite, format.mSampleRate > 0 else { return nil }
+        let flags = format.mFormatFlags
+        let required = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagsNativeEndian
+        let checked = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsBigEndian
+        guard format.mFormatID == kAudioFormatLinearPCM, flags & checked == required,
+              format.mSampleRate > 0, format.mSampleRate.isFinite,
+              format.mChannelsPerFrame > 0, format.mBitsPerChannel == 32 else { return nil }
+
+        let planar = flags & kAudioFormatFlagIsNonInterleaved != 0
+        let width = planar ? 1 : Int(format.mChannelsPerFrame)
+        guard allowNonInterleaved || !planar,
+              Int(format.mBytesPerFrame) == width * MemoryLayout<Float>.stride,
+              format.mFramesPerPacket == 1, format.mBytesPerPacket == format.mBytesPerFrame else { return nil }
+        self.flags = flags
+        channels = Int(format.mChannelsPerFrame)
         sampleRate = format.mSampleRate
-        self.channels = channels
-        flags = format.mFormatFlags
     }
 
     /// A direct tap avoids the system's stereo mixdown attenuation on wide
@@ -126,19 +127,18 @@ enum MixerRender {
     /// a frame with no samples behind it.
     static func silence(_ output: UnsafeMutableAudioBufferListPointer, from frame: Int = 0) {
         for buffer in output {
-            // A suspended callback may receive a new, unsupported format.
-            // Silence all bytes without interpreting them as Float32.
+            guard let bytes = buffer.mData else { continue }
+            let size = Int(buffer.mDataByteSize)
+            // No format assumptions for suspended callbacks. Partial
+            // clears cover complete Float frames only.
             if frame == 0 {
-                if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
-                continue
+                memset(bytes, 0, size)
+            } else {
+                let stride = Int(buffer.mNumberChannels) * MemoryLayout<Float>.stride
+                guard stride > 0, frame > 0, frame < size / stride else { continue }
+                let start = stride * frame
+                memset(bytes + start, 0, size - size % stride - start)
             }
-            let channels = Int(buffer.mNumberChannels)
-            guard channels > 0,
-                  let destination = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
-            let unwritten = frames(bytes: buffer.mDataByteSize,
-                                   channels: buffer.mNumberChannels) - frame
-            guard unwritten > 0 else { continue }
-            vDSP_vclr(destination + frame * channels, 1, vDSP_Length(unwritten * channels))
         }
     }
 

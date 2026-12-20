@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Model retry phases and input opening evidence.
 
 import Foundation
 
@@ -75,13 +76,19 @@ enum MicMuteSupport {
         var mutedElements: Set<UInt32> = []
 
         var isSilenced: Bool {
-            gain == .silent || (gain == .unavailable && muteSwitch == 1)
+            switch gain {
+            case .silent: return true
+            case .unavailable: return muteSwitch == 1
+            case .audible, .unreadable: return false
+            }
         }
 
         /// A driver losing a readable gain control does not establish that it opened.
         func opened(since previous: InputControls) -> Bool {
-            previous.isSilenced && ((previous.gain == .silent && gain == .audible)
-                || ((previous.muteSwitch == 1 || !previous.mutedElements.isEmpty) && muteSwitch == 0))
+            guard previous.isSilenced else { return false }
+            if previous.gain == .silent && gain == .audible { return true }
+            guard muteSwitch == 0 else { return false }
+            return previous.muteSwitch == 1 || !previous.mutedElements.isEmpty
         }
     }
 
@@ -116,71 +123,73 @@ enum MicMuteSupport {
         let attempts: Int
         let deadline: TimeInterval?
         let wasIdleVirtual: Bool
-        private let waitsForStableZero: Bool
-        private var zeroSince: TimeInterval?
+        private enum Observation {
+            case ordinary
+            case awaitingZero
+            case settling(until: TimeInterval)
+        }
+        private var observation: Observation
         private static let settlingInterval: TimeInterval = 0.25
-        private static let maximumAttempts = 10
+        // Slots one and two accept immediate callbacks. Only refusals
+        // need a timer in those slots. The last slot is callback-only.
+        private static let intervals: [TimeInterval] = [0.25, 0.25, 0.25, 0.5, 1, 2, 4, 8, 16, 30]
+        private let needsStableZero: Bool
 
-        /// After the timed attempts, hardware notices can still recheck the
-        /// control at the same capped cadence without polling indefinitely.
         var scheduledDeadline: TimeInterval? {
-            if let zeroSince, reason != .idleVirtual || deadline != nil { return zeroSince + Self.settlingInterval }
-            return attempts < Self.maximumAttempts ? deadline : nil
+            if case let .settling(until) = observation {
+                return reason == .idleVirtual && deadline == nil ? nil : until
+            }
+            return attempts == Self.intervals.count ? nil : deadline
         }
 
         init(reason: Reason, smallGain: Bool, idleVirtual: Bool, previous: Retry?, now: TimeInterval) {
             self.reason = reason
             wasIdleVirtual = idleVirtual
-            zeroSince = reason == .unconfirmed ? nil : now
-            // The address owns the burst. A different result of the next
-            // setter only changes how its next opening should be handled.
-            if let previous {
-                attempts = min(previous.attempts + 1, Self.maximumAttempts)
-                waitsForStableZero = previous.waitsForStableZero || smallGain || reason == .idleVirtual
+            let slot = min(previous?.attempts ?? 0, Self.intervals.count - 1)
+            attempts = slot + 1
+            deadline = slot < 2 && reason != .unconfirmed ? nil : now + Self.intervals[slot]
+            needsStableZero = smallGain || reason == .idleVirtual || previous?.needsStableZero == true
+            if reason == .unconfirmed {
+                observation = needsStableZero ? .awaitingZero : .ordinary
             } else {
-                attempts = 1
-                waitsForStableZero = smallGain || reason == .idleVirtual
-            }
-            // A driver can recover silently even after its very first refusal.
-            // Allow a short burst of callbacks before throttling this setter.
-            if reason == .unconfirmed || attempts >= 3 {
-                deadline = now + min(30, 0.25 * Double(1 << max(0, attempts - 3)))
-            } else {
-                deadline = nil
+                observation = .settling(until: now + Self.settlingInterval)
             }
         }
 
         func defers(_ value: Double, idle: Bool, now: TimeInterval) -> Bool {
-            guard attempts >= 3, let deadline, now < deadline, !wasIdleVirtual || idle else { return false }
+            guard attempts > 2, let deadline, now < deadline else { return false }
+            if wasIdleVirtual && !idle { return false }
             switch reason {
-            case .unconfirmed: return idle || zeroSince == nil || Self.isSmallGain(value)
-            case .smallRebound: return Self.isSmallGain(value)
             case .idleVirtual: return idle
+            case .smallRebound: return Self.isSmallGain(value)
+            case .unconfirmed:
+                if case .settling = observation { return idle || Self.isSmallGain(value) }
+                return true
             }
         }
 
         func observingZero(now: TimeInterval) -> Self? {
-            guard waitsForStableZero else { return nil }
-            // Repeated reads during one HAL sweep can all see the same brief
-            // zero. Clear the history only after a later observation agrees.
-            if let zeroSince, now >= zeroSince + Self.settlingInterval { return nil }
-            var retry = self
-            retry.zeroSince = zeroSince ?? now
-            return retry
+            guard needsStableZero else { return nil }
+            if case let .settling(until) = observation { return now >= until ? nil : self }
+            var next = self
+            next.observation = .settling(until: now + Self.settlingInterval)
+            return next
         }
 
         func observingOpen() -> Self {
-            var retry = self
-            retry.zeroSince = nil
-            return retry
+            var next = self
+            next.observation = needsStableZero ? .awaitingZero : .ordinary
+            return next
         }
 
         func waitingForReadableControl(now: TimeInterval) -> Self? {
-            if zeroSince == nil {
-                guard reason == .unconfirmed || waitsForStableZero else { return nil }
+            switch observation {
+            case .settling: break
+            case .ordinary where reason != .unconfirmed: return nil
+            default:
                 if let deadline, now < deadline { return self }
             }
-            return Self(reason: .unconfirmed, smallGain: false, idleVirtual: wasIdleVirtual, previous: self, now: now)
+            return Retry(reason: .unconfirmed, smallGain: false, idleVirtual: wasIdleVirtual, previous: self, now: now)
         }
 
         static func isSmallGain(_ value: Double) -> Bool {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Coordinate device changes with independent input and output state.
+// Modified by YQ Software Solutions on 2026-12-20. Rebuild remembered device names from ranked entries and connected devices.
 
 import Combine
 import Foundation
@@ -215,27 +216,20 @@ final class AudioPriorityService: ObservableObject {
     /// Updates the stored last-known-name map for UIDs that are currently in a
     /// priority list, using the names observed by the shared device services.
     private func updateDeviceNames() {
-        let allPriorityUIDs = Set(outputPriorityUIDs + inputPriorityUIDs)
-        guard !allPriorityUIDs.isEmpty else {
-            if !deviceNames.isEmpty {
-                deviceNames = [:]
-                UserDefaults.standard.removeObject(forKey: DefaultsKey.audioPriorityDeviceNames)
+        let ranked = Set(outputPriorityUIDs).union(inputPriorityUIDs)
+        var next = deviceNames.filter { ranked.contains($0.key) }
+        if !ranked.isEmpty {
+            func remember(_ uid: String, _ name: String) {
+                if ranked.contains(uid) { next[uid] = name }
             }
-            return
+            for output in AppVolumeMixer.shared.outputDevices { remember(output.uid, output.name) }
+            for input in AudioInputDeviceManager.shared.inputDevices { remember(input.uid, input.name) }
         }
-        var names = deviceNames
-        for device in AppVolumeMixer.shared.outputDevices where allPriorityUIDs.contains(device.uid) {
-            names[device.uid] = device.name
-        }
-        for device in AudioInputDeviceManager.shared.inputDevices where allPriorityUIDs.contains(device.uid) {
-            names[device.uid] = device.name
-        }
-        // Prune entries no longer in any list.
-        names = names.filter { allPriorityUIDs.contains($0.key) }
-        if names != deviceNames {
-            deviceNames = names
-            UserDefaults.standard.set(names, forKey: DefaultsKey.audioPriorityDeviceNames)
-        }
+        guard next != deviceNames else { return }
+        deviceNames = next
+        let key = DefaultsKey.audioPriorityDeviceNames
+        if ranked.isEmpty { UserDefaults.standard.removeObject(forKey: key) }
+        else { UserDefaults.standard.set(next, forKey: key) }
     }
 
     /// Keeps the editor as a complete ordered device list. Existing and

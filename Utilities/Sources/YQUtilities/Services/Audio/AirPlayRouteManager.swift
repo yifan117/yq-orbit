@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Index stream leases and process stereo ring spans and resampling carry in place.
 
 import AppKit
 import AVFoundation
@@ -244,35 +245,23 @@ final class AirPlayRouteManager: NSObject, ObservableObject {
         guard let context = routingContext, let sym = msgSendSym else { return }
         let msgObjReturn = unsafeBitCast(sym, to: MsgSendObjReturn.self)
 
-        var name: String? = nil
-        let outputDevicesSel = sel_registerName("outputDevices")
-        if context.responds(to: outputDevicesSel),
-           let devices = msgObjReturn(context, outputDevicesSel) as? [NSObject] {
-            let names = devices.compactMap { dev -> String? in
-                guard let n = AirPlayPrivateAPI.string(dev, "name"), !n.isEmpty, !n.hasPrefix("APEndpoint") else {
-                    return nil
-                }
-                return n
-            }
-            if !names.isEmpty {
-                // Sorted, so a group whose members come back in another order
-                // is not reported as a new speaker.
-                name = names.sorted().joined(separator: " + ")
-            }
+        func speakerName(_ object: NSObject) -> String? {
+            guard let label = AirPlayPrivateAPI.string(object, "name"),
+                  !label.isEmpty, !label.hasPrefix("APEndpoint") else { return nil }
+            return label
         }
-
-        if name == nil {
-            let outputDevSel = sel_registerName("outputDevice")
-            if context.responds(to: outputDevSel),
-               let dev = msgObjReturn(context, outputDevSel) as? NSObject,
-               let n = AirPlayPrivateAPI.string(dev, "name"),
-               !n.isEmpty, !n.hasPrefix("APEndpoint") {
-                name = n
-            }
+        let many = sel_registerName("outputDevices")
+        let single = sel_registerName("outputDevice")
+        let members = context.responds(to: many) ? msgObjReturn(context, many) as? [NSObject] : nil
+        let labels = (members ?? []).compactMap(speakerName).sorted()
+        let name: String?
+        if labels.isEmpty {
+            let device = context.responds(to: single) ? msgObjReturn(context, single) as? NSObject : nil
+            name = device.flatMap(speakerName)
+        } else {
+            name = labels.joined(separator: " + ")
         }
-
-        let outputDevSel = sel_registerName("outputDevice")
-        let hasDevice = context.responds(to: outputDevSel) && msgObjReturn(context, outputDevSel) != nil
+        let hasDevice = context.responds(to: single) && msgObjReturn(context, single) != nil
         let connected = AirPlayAvailability.isConnected(hasDevice: hasDevice, speakerName: name,
                                                         failedSpeakerName: streamingFailedFor)
 
@@ -357,25 +346,21 @@ final class AirPlayRouteManager: NSObject, ObservableObject {
     /// routed has played for a while, and starts again with the next sound.
     func routedAudioChanged(active: Bool) {
         dispatchPrecondition(condition: .onQueue(.main))
-        streamLock.lock()
-        // The time is read under the lock, where renderers start, so it and
-        // a renderer's start time compare in the order they happened.
-        let freshRenderer = idleTimer.update(active: active, now: ProcessInfo.processInfo.systemUptime,
-                                             rendererStartedAt: airPlayRenderer?.startedAt)
-        if freshRenderer {
-            // A session the speaker or macOS paused stays silent when the
-            // renderer that fed it simply carries on.
+        streamLock.withLock {
+            // Compare times under the lock that serialises renderer creation.
+            let restart = idleTimer.update(active: active, now: ProcessInfo.processInfo.systemUptime,
+                                           rendererStartedAt: airPlayRenderer?.startedAt)
+            guard restart else { return }
             stopRenderer()
             if !streams.isEmpty { startRendererIfNeeded() }
         }
-        streamLock.unlock()
-        guard active else {
+        if active {
+            idleCheck?.cancel()
+            idleCheck = nil
+            updateStreamCheck()
+        } else {
             scheduleIdleCheck()
-            return
         }
-        idleCheck?.cancel()
-        idleCheck = nil
-        updateStreamCheck()
     }
 
     private func scheduleIdleCheck() {
@@ -395,20 +380,18 @@ final class AirPlayRouteManager: NSObject, ObservableObject {
     }
 
     private func stopIfSilent() {
-        streamLock.lock()
-        let now = ProcessInfo.processInfo.systemUptime
-        let rendererStartedAt = airPlayRenderer?.startedAt
-        let remaining = idleTimer.secondsUntilStop(now: now, rendererStartedAt: rendererStartedAt)
-        if idleTimer.stopsForSilence(now: now, rendererStartedAt: rendererStartedAt) {
-            stopRenderer()
+        let remaining = streamLock.withLock { () -> TimeInterval? in
+            let now = ProcessInfo.processInfo.systemUptime
+            let start = airPlayRenderer?.startedAt
+            if idleTimer.stopsForSilence(now: now, rendererStartedAt: start) {
+                stopRenderer()
+                return 0
+            }
+            return idleTimer.secondsUntilStop(now: now, rendererStartedAt: start)
         }
-        streamLock.unlock()
         guard let remaining else { return }
-        guard remaining <= 0 else {
-            scheduleIdleCheck()
-            return
-        }
-        updateStreamCheck()
+        if remaining <= 0 { updateStreamCheck() }
+        else { scheduleIdleCheck() }
     }
 
     /// Runs the backup check exactly while the mixer is active and a renderer
@@ -633,16 +616,12 @@ struct AirPlayIdleTimer {
 /// registration removes only that registration, and if it was the one being
 /// heard (a discarded build) the lane falls back to the previous live one.
 final class AirPlayStreamRegistry: @unchecked Sendable {
-    private struct Entry {
-        let token: Int
-        let buffer: AudioRingBuffer
-    }
-
     private let mixer: MixingAudioSource
     private let lock = NSLock()
     private var nextToken = 0
-    /// Per app, oldest first; the last entry is the audible one.
-    private var lanes: [String: [Entry]] = [:]
+    private var streams: [Int: (app: String, buffer: AudioRingBuffer)] = [:]
+    // Newest token wins for each app. Keep predecessors for failed handoffs.
+    private var order: [String: [Int]] = [:]
 
     init(mixer: MixingAudioSource) {
         self.mixer = mixer
@@ -650,50 +629,43 @@ final class AirPlayStreamRegistry: @unchecked Sendable {
 
     func register(appID: String, buffer: AudioRingBuffer,
                   onEnd: @escaping (Int) -> Void) -> AirPlayStreamRegistration {
-        lock.lock()
-        defer { lock.unlock() }
-        nextToken += 1
-        let token = nextToken
-        lanes[appID, default: []].append(Entry(token: token, buffer: buffer))
-        // The mixer is updated under the same lock, so its lanes always match
-        // this bookkeeping even when registrations race. A buffer that becomes
-        // audible starts at its newest audio, never at a backlog; the feed
-        // queue skips there on the lane's first read, since only it reads rings.
-        mixer.setBuffer(buffer, forKey: appID, startingAt: buffer.writePosition)
+        let token = lock.withLock {
+            nextToken += 1
+            streams[nextToken] = (appID, buffer)
+            order[appID, default: []].append(nextToken)
+            activate(buffer, for: appID)
+            return nextToken
+        }
         return AirPlayStreamRegistration(token: token, onEnd: onEnd)
     }
 
+    private func activate(_ buffer: AudioRingBuffer, for app: String) {
+        // Record the cutover now. Only the feed queue may advance the reader.
+        mixer.setBuffer(buffer, forKey: app, startingAt: buffer.writePosition)
+    }
+
     var isEmpty: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return lanes.isEmpty
+        lock.withLock { streams.isEmpty }
     }
 
     /// Removes one registration; true when the mix has no lanes left.
     /// Removing a registration that is already gone changes nothing and
     /// reports false.
     func remove(_ token: Int) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let appID = lanes.first(where: { $0.value.contains { $0.token == token } })?.key,
-              var entries = lanes[appID],
-              let index = entries.firstIndex(where: { $0.token == token }) else { return false }
-        let wasAudible = index == entries.count - 1
-        entries.remove(at: index)
-        if let fallback = entries.last {
-            lanes[appID] = entries
-            if wasAudible {
-                // Nobody read the fallback while it was hidden, so it is full
-                // of old audio; playing that would delay the app for good. A
-                // feed step may still be reading it right now, so the skip is
-                // left to the lane's next read on the feed queue.
-                mixer.setBuffer(fallback.buffer, forKey: appID, startingAt: fallback.buffer.writePosition)
+        lock.withLock {
+            guard let app = streams.removeValue(forKey: token)?.app else { return false }
+            let audible = order[app]?.last == token
+            order[app]?.removeAll { $0 == token }
+            if audible {
+                if let previous = order[app]?.last, let fallback = streams[previous] {
+                    activate(fallback.buffer, for: app)
+                } else {
+                    order[app] = nil
+                    mixer.removeBuffer(forKey: app)
+                }
             }
-        } else {
-            lanes.removeValue(forKey: appID)
-            mixer.removeBuffer(forKey: appID)
+            return streams.isEmpty
         }
-        return lanes.isEmpty
     }
 }
 
@@ -832,26 +804,34 @@ final class AudioRingBuffer: @unchecked Sendable {
     /// `frames` holds `channels` interleaved samples per frame: a mono source
     /// plays on both sides, and only the first two of more channels are kept.
     func write(frames: UnsafePointer<Float>, frameCount: Int, channels: Int = 2, gain: Float) {
-        guard channels > 0 else { return }
-        let t = OSAtomicAdd64Barrier(0, tail)
-        let h = OSAtomicAdd64Barrier(0, head)
-        let used = min(capacityFrames, max(0, Int(t - h)))
-        let count = min(frameCount, capacityFrames - used)
-        guard count > 0 else { return }
+        guard channels > 0, frameCount > 0 else { return }
+        let start = writePosition
+        let occupied = max(0, Int(start - OSAtomicAdd64Barrier(0, head)))
+        let accepted = min(capacityFrames - occupied, frameCount)
+        guard accepted > 0 else { return }
 
-        let mask = Int64(capacityFrames - 1)
-        let right = min(1, channels - 1)
-        let start = previousGain ?? gain
-        previousGain = gain
-        let step = (gain - start) / Float(count)
-        for i in 0..<count {
-            let level = start + Float(i) * step
-            let slot = Int((t + Int64(i)) & mask) * 2
-            let frame = i * channels
-            storage[slot] = frames[frame] * level
-            storage[slot + 1] = frames[frame + right] * level
+        let initial = previousGain ?? gain
+        let slope = (gain - initial) / Float(accepted)
+        let right = channels == 1 ? 0 : 1
+        var slot = Int(start) & (capacityFrames - 1)
+        var offset = 0
+        // At most two contiguous runs. Keep the ramp index absolute
+        // across the wrap and publish only once both runs are complete.
+        while offset < accepted {
+            let limit = offset + min(accepted - offset, capacityFrames - slot)
+            var output = storage + slot * 2
+            while offset < limit {
+                let input = frames + offset * channels
+                let scale = initial + Float(offset) * slope
+                output[0] = input[0] * scale
+                output[1] = input[right] * scale
+                output += 2
+                offset += 1
+            }
+            slot = 0
         }
-        _ = OSAtomicAdd64Barrier(Int64(count), tail)
+        previousGain = gain
+        _ = OSAtomicAdd64Barrier(Int64(accepted), tail)
     }
 
     /// How far the producer has written. Safe to read from any thread: it
@@ -876,23 +856,20 @@ final class AudioRingBuffer: @unchecked Sendable {
     /// Consumer: Called from the AirPlay streaming feed queue.
     @discardableResult
     func read(into destination: UnsafeMutablePointer<Float>, frameCount: Int) -> Int {
-        let h = OSAtomicAdd64Barrier(0, head)
-        let t = OSAtomicAdd64Barrier(0, tail)
-        let count = min(frameCount, max(0, Int(t - h)))
-
-        let mask = Int64(capacityFrames - 1)
-        for i in 0..<count {
-            let slot = Int((h + Int64(i)) & mask) * 2
-            destination[i * 2] = storage[slot]
-            destination[i * 2 + 1] = storage[slot + 1]
+        guard frameCount > 0 else { return 0 }
+        let start = OSAtomicAdd64Barrier(0, head)
+        let ready = min(frameCount, max(0, Int(writePosition - start)))
+        let slot = Int(start) & (capacityFrames - 1)
+        let contiguous = min(ready, capacityFrames - slot)
+        destination.update(from: storage + 2 * slot, count: 2 * contiguous)
+        if ready > contiguous {
+            (destination + 2 * contiguous).update(from: storage, count: 2 * (ready - contiguous))
         }
-        if count < frameCount {
-            (destination + count * 2).update(repeating: 0, count: (frameCount - count) * 2)
+        if ready < frameCount {
+            (destination + ready * 2).update(repeating: 0, count: 2 * (frameCount - ready))
         }
-        if count > 0 {
-            _ = OSAtomicAdd64Barrier(Int64(count), head)
-        }
-        return count
+        if ready > 0 { _ = OSAtomicAdd64Barrier(Int64(ready), head) }
+        return ready
     }
 }
 
@@ -900,7 +877,8 @@ final class AudioRingBuffer: @unchecked Sendable {
 final class LinearResampler: @unchecked Sendable {
     private let buffer: AudioRingBuffer
     private var phase: Double = 0
-    private var carry: [Float] = []
+    // The unconsumed suffix stays in scratch between feed calls.
+    private var retainedFrames = 0
     private var scratch = [Float](repeating: 0, count: 8192 * 2)
 
     /// Where this lane starts reading, applied by its first read on the feed
@@ -931,7 +909,7 @@ final class LinearResampler: @unchecked Sendable {
         let rate = buffer.sampleRate
         if buffer.availableFrames > Int(rate * Self.maximumBacklog) {
             buffer.skip(to: buffer.writePosition - Int64(rate * Self.keptBacklog))
-            carry.removeAll(keepingCapacity: true)
+            retainedFrames = 0
             phase = 0
         }
         guard frameCount > 0 else { return }
@@ -940,47 +918,36 @@ final class LinearResampler: @unchecked Sendable {
 
         if abs(ratio - 1.0) < 0.0001 {
             buffer.read(into: destination, frameCount: frameCount)
-            carry.removeAll(keepingCapacity: true)
+            retainedFrames = 0
             phase = 0
             return
         }
 
-        let totalNeeded = Int(phase + Double(frameCount - 1) * ratio) + 2
-        let carryFrames = carry.count / 2
-        let freshNeeded = max(0, totalNeeded - carryFrames)
-
-        if scratch.count < totalNeeded * 2 {
-            scratch = [Float](repeating: 0, count: totalNeeded * 2)
+        let required = Int(phase + Double(frameCount - 1) * ratio) + 2
+        if scratch.count < required * 2 {
+            scratch.append(contentsOf: repeatElement(0, count: required * 2 - scratch.count))
         }
-
-        scratch.withUnsafeMutableBufferPointer { sourceBuffer in
-            guard let source = sourceBuffer.baseAddress else { return }
-            for (index, sample) in carry.enumerated() { source[index] = sample }
-            if freshNeeded > 0 {
-                buffer.read(into: source + carry.count, frameCount: freshNeeded)
+        scratch.withUnsafeMutableBufferPointer { samples in
+            guard let base = samples.baseAddress else { return }
+            if retainedFrames < required {
+                buffer.read(into: base + retainedFrames * 2, frameCount: required - retainedFrames)
             }
-
             for frame in 0..<frameCount {
                 let position = phase + Double(frame) * ratio
-                let index = min(Int(position), totalNeeded - 2)
-                let fraction = Float(position - Double(index))
-
-                let left0 = source[index * 2]
-                let right0 = source[index * 2 + 1]
-                let left1 = source[(index + 1) * 2]
-                let right1 = source[(index + 1) * 2 + 1]
-
-                destination[frame * 2] = left0 + (left1 - left0) * fraction
-                destination[frame * 2 + 1] = right0 + (right1 - right0) * fraction
+                let lower = Int(position)
+                let weight = Float(position - Double(lower))
+                let pair = base + lower * 2
+                for side in 0..<2 {
+                    let a = pair[side]
+                    destination[2 * frame + side] = a + (pair[side + 2] - a) * weight
+                }
             }
-
-            let endPosition = phase + Double(frameCount) * ratio
-            let consumed = min(Int(endPosition), totalNeeded)
-            phase = endPosition - Double(consumed)
-
-            carry.removeAll(keepingCapacity: true)
-            for index in (consumed * 2)..<(totalNeeded * 2) {
-                carry.append(source[index])
+            let next = phase + Double(frameCount) * ratio
+            let drop = min(required, Int(next))
+            phase = next - Double(drop)
+            retainedFrames = required - drop
+            if drop > 0 && retainedFrames > 0 {
+                memmove(base, base + drop * 2, retainedFrames * 2 * MemoryLayout<Float>.stride)
             }
         }
     }

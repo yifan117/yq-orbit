@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Unify linked gain and delay state across audio layouts.
+// Modified by YQ Software Solutions on 2026-12-20. Reuse the frame peak detector for the linked fallback limiter.
 
 import Accelerate
 import CoreAudio
@@ -292,21 +293,19 @@ struct BoostBufferListLimiter {
                           release: Float) {
         guard frames > 0 else { return }
         for frame in 0..<frames {
-            var peak: Float = 0
+            var loudest: Float = 0
             for buffer in buffers {
-                let channels = Int(buffer.mNumberChannels)
-                guard channels > 0,
-                      let samples = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
-                let base = frame * channels
-                for channel in 0..<channels { peak = max(peak, abs(samples[base + channel])) }
+                let width = Int(buffer.mNumberChannels)
+                guard width > 0, let data = buffer.mData else { continue }
+                let start = data.assumingMemoryBound(to: Float.self) + frame * width
+                loudest = max(loudest, framePeak(start, width: width))
             }
-            guard let gain = detector.scale(peak, release: release) else { continue }
+            guard let gain = detector.scale(loudest, release: release) else { continue }
             for buffer in buffers {
-                let channels = Int(buffer.mNumberChannels)
-                guard channels > 0,
-                      let samples = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
-                let base = frame * channels
-                for channel in 0..<channels { samples[base + channel] *= gain }
+                let width = Int(buffer.mNumberChannels)
+                guard width > 0, let data = buffer.mData else { continue }
+                let start = data.assumingMemoryBound(to: Float.self) + frame * width
+                for c in 0..<width { start[c] *= gain }
             }
         }
     }

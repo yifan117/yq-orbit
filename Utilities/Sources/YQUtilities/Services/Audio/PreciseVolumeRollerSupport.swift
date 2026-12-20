@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Represent a reversal as votes against the last accepted tick.
+// Modified by YQ Software Solutions on 2026-12-20. Decode native volume phases and build both halves of a fine step together.
 
 import AppKit
 
@@ -66,23 +67,21 @@ enum PreciseVolumeKeyEvents {
     }
 
     static func fineStep(_ keyCode: Int32, preserving flags: CGEventFlags = []) -> [CGEvent] {
-        let modifiers = UInt(flags.union([.maskAlternate, .maskShift]).rawValue)
-            & NSEvent.ModifierFlags.deviceIndependentFlagsMask.rawValue
-        func event(state: Int) -> CGEvent? {
-            let event = NSEvent.otherEvent(with: .systemDefined,
-                                           location: .zero,
-                                           modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(state << 8) | modifiers),
-                                           timestamp: 0,
-                                           windowNumber: 0,
-                                           context: nil,
-                                           subtype: 8,
-                                           data1: Int((keyCode << 16) | Int32(state << 8)),
-                                           data2: -1)?.cgEvent
-            event?.setIntegerValueField(.eventSourceUserData, value: postedMarker)
-            return event
+        let independent = NSEvent.ModifierFlags.deviceIndependentFlagsMask.rawValue
+        let modifiers = UInt(flags.rawValue) & independent
+        let fine = NSEvent.ModifierFlags(rawValue: modifiers).union([.option, .shift])
+        var pair = [CGEvent]()
+        for phase in [0x0a00, 0x0b00] {
+            let word = Int(keyCode << 16) | phase
+            guard let event = NSEvent.otherEvent(
+                with: .systemDefined, location: .zero,
+                modifierFlags: fine.union(.init(rawValue: UInt(phase))),
+                timestamp: 0, windowNumber: 0, context: nil,
+                subtype: 8, data1: word, data2: -1)?.cgEvent else { return [] }
+            event.setIntegerValueField(.eventSourceUserData, value: postedMarker)
+            pair.append(event)
         }
-        guard let down = event(state: 0x0a), let up = event(state: 0x0b) else { return [] }
-        return [down, up]
+        return pair
     }
 }
 
@@ -97,6 +96,19 @@ enum PreciseVolumeMediaKey: Int32 {
         case .volumeUp: return .up
         case .volumeDown: return .down
         case .mute, .play: return nil
+        }
+    }
+}
+
+enum NativeVolumePhase {
+    case initial, repeating, release
+
+    init?(word: Int) {
+        switch word & 0xff01 {
+        case 0x0a00: self = .initial
+        case 0x0a01: self = .repeating
+        case 0x0b00, 0x0b01: self = .release
+        default: return nil
         }
     }
 }

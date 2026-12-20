@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Collect native replies by callback and route commands through one validation path.
 
 // Reads the system Now Playing session and prints it as one JSON line.
 //
@@ -49,12 +50,14 @@ private let emissionLock = NSLock()
 /// which `try?` cannot catch. A player can report either for a live stream,
 /// so such a number is left out; any other invalid value reads as an error.
 func encodedReply(_ reply: [String: Any]) -> Data {
-    let finite = reply.filter { ($0.value as? Double)?.isFinite != false }
-    guard JSONSerialization.isValidJSONObject(finite),
-          let data = try? JSONSerialization.data(withJSONObject: finite) else {
-        return Data("{\"error\":\"json\"}".utf8)
+    var fields = reply
+    for (key, value) in reply where (value as? Double)?.isFinite == false {
+        fields.removeValue(forKey: key)
     }
-    return data
+    if JSONSerialization.isValidJSONObject(fields), let line = try? JSONSerialization.data(withJSONObject: fields) {
+        return line
+    }
+    return Data(#"{"error":"json"}"#.utf8)
 }
 
 /// Where a song sampled `age` seconds ago is now, and the rate the island
@@ -65,9 +68,11 @@ func encodedReply(_ reply: [String: Any]) -> Data {
 /// rate may be buffering, so it moves only once the player reports one.
 func playbackPosition(elapsed: Double, age: TimeInterval, rate: Double, isPlaying: Bool?,
                       continuing: Double? = nil) -> (elapsed: Double, rate: Double) {
-    let rate = max(0, rate)
-    guard let isPlaying, isPlaying != (rate > 0) else { return (elapsed + age * rate, rate) }
-    return (continuing ?? elapsed, 0)
+    let forward = max(0, rate)
+    switch isPlaying {
+    case true where forward == 0, false where forward > 0: return (continuing ?? elapsed, 0)
+    default: return (elapsed + age * forward, forward)
+    }
 }
 
 /// Writes where `sample` puts the song into the reply. Any player's change
@@ -75,26 +80,164 @@ func playbackPosition(elapsed: Double, age: TimeInterval, rate: Double, isPlayin
 /// send its song back to where that sample was taken.
 func settlePosition(_ reply: inout [String: Any], sample: (elapsed: Double, timestamp: Date?),
                     revision: UUID?, now: Date = Date()) {
-    let isPlaying = reply["isPlaying"] as? Bool
-    let continuing = lastPosition.flatMap { last -> Double? in
-        guard last.revision == revision, last.sample == sample.elapsed, last.timestamp == sample.timestamp else { return nil }
-        return last.elapsed + max(0, now.timeIntervalSince(last.at)) * last.rate
+    func age(_ date: Date) -> TimeInterval { max(0, now.timeIntervalSince(date)) }
+    let rateKey = "kMRMediaRemoteNowPlayingInfoPlaybackRate"
+    let state = reply["isPlaying"] as? Bool
+    var carry: Double?
+    if let previous = lastPosition, previous.revision == revision,
+       sample.timestamp == previous.timestamp && sample.elapsed == previous.sample {
+        carry = previous.elapsed + age(previous.at) * previous.rate
     }
-    let settled = playbackPosition(elapsed: sample.elapsed,
-                                   age: sample.timestamp.map { max(0, now.timeIntervalSince($0)) } ?? 0,
-                                   rate: reply["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? Double ?? 0,
-                                   isPlaying: isPlaying, continuing: continuing)
-    reply["kMRMediaRemoteNowPlayingInfoElapsedTime"] = settled.elapsed
-    if isPlaying != nil { reply["kMRMediaRemoteNowPlayingInfoPlaybackRate"] = settled.rate }
-    lastPosition = revision.map { ($0, sample.elapsed, sample.timestamp, settled.elapsed, settled.rate, now) }
+
+    let position = playbackPosition(elapsed: sample.elapsed, age: sample.timestamp.map(age) ?? 0,
+                                    rate: reply[rateKey] as? Double ?? 0, isPlaying: state, continuing: carry)
+    reply["kMRMediaRemoteNowPlayingInfoElapsedTime"] = position.elapsed
+    if state != nil { reply[rateKey] = position.rate }
+    lastPosition = revision.map { ($0, sample.elapsed, sample.timestamp, position.elapsed, position.rate, now) }
 }
 
 func emit(_ reply: [String: Any]) {
-    let data = encodedReply(reply)
-    emissionLock.lock()
-    defer { emissionLock.unlock() }
-    FileHandle.standardOutput.write(data)
-    FileHandle.standardOutput.write(Data("\n".utf8))
+    var line = encodedReply(reply)
+    line.append(0x0A)
+    emissionLock.withLock { FileHandle.standardOutput.write(line) }
+}
+
+private final class PlaybackRead {
+    typealias Sample = (elapsed: Double, timestamp: Date?)
+    private let lock = NSLock()
+    private var reply: [String: Any] = [:]
+    private var sample: Sample?
+    private let queue = DispatchQueue(label: "com.yqsoftware.utilities.now-playing-adapter")
+    private let metadata = DispatchGroup()
+    private let capabilities = DispatchGroup()
+    private let state = DispatchGroup()
+
+    private func record(_ key: String, _ value: Any?) {
+        if let value { lock.withLock { reply[key] = value } }
+    }
+
+    private func receive(_ info: NSDictionary?) {
+        defer { metadata.leave() }
+        let prefix = "kMRMediaRemoteNowPlayingInfo"
+        var fields = [String: Any]()
+        for property in ["Title", "Artist", "Album"] {
+            let key = prefix + property
+            fields[key] = info?[key] as? String
+        }
+        for property in ["Duration", "PlaybackRate"] {
+            let key = prefix + property
+            fields[key] = (info?[key] as? NSNumber)?.doubleValue
+        }
+        let artwork = info?[prefix + "ArtworkData"] as? Data
+        if watching {
+            fields["itemIdentifier"] = info?[prefix + "ContentItemIdentifier"] as? String
+        }
+        if watching && artwork != nil && artwork == previousArtwork {
+            fields["artworkUnchanged"] = true
+        } else if let artwork, (1...maximumArtworkBytes).contains(artwork.count) {
+            fields["artworkBase64"] = artwork.base64EncodedString()
+        }
+        if watching { previousArtwork = artwork }
+        let elapsed = (info?[prefix + "ElapsedTime"] as? NSNumber)?.doubleValue
+        lock.withLock {
+            reply.merge(fields) { _, incoming in incoming }
+            sample = elapsed.map { ($0, info?[prefix + "Timestamp"] as? Date) }
+        }
+    }
+
+    private func readGlobal(_ handle: UnsafeMutableRawPointer?, getInfo: InfoFunction) {
+        getInfo(queue, receive)
+        if let pid = function(handle, "MRMediaRemoteGetNowPlayingApplicationPID", as: PIDFunction.self) {
+            metadata.enter()
+            pid(queue) { [self] in record("pid", $0); metadata.leave() }
+        }
+        if let display = function(handle, "MRMediaRemoteGetNowPlayingApplicationDisplayID", as: DisplayIDFunction.self) {
+            metadata.enter()
+            display(queue) { [self] in record("displayID", $0 as String?); metadata.leave() }
+        }
+        if let playing = function(handle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying", as: IsPlayingFunction.self) {
+            metadata.enter()
+            playing(queue) { [self] in record("isPlaying", $0); metadata.leave() }
+        }
+    }
+
+    private func readCommands(_ handle: UnsafeMutableRawPointer?, for player: NotchNativePlayback.Target) {
+        typealias ID = @convention(c) (AnyObject) -> Int32
+        typealias Enabled = @convention(c) (AnyObject) -> Bool
+        guard let id = function(handle, "MRMediaRemoteCommandInfoGetCommand", as: ID.self),
+              let enabled = function(handle, "MRMediaRemoteCommandInfoGetEnabled", as: Enabled.self) else { return }
+        capabilities.enter()
+        NotchNativePlayback.supportedCommands(player, queue: queue) { [self] commands in
+            guard let commands else { capabilities.leave(); return }
+            let keys: [Int32: String] = [0: "canPlay", 1: "canPause", 24: "canSeek", 4: "canSkipNext", 5: "canSkipPrevious"]
+            let seek = NotchNativePlayback.stringConstant("kMRMediaRemoteOptionPlaybackPosition") != nil
+            var active = Set<Int32>()
+            for value in commands {
+                let code = id(value as AnyObject)
+                guard keys[code] != nil, code != 24 || seek else { continue }
+                if enabled(value as AnyObject) { active.insert(code) }
+            }
+            lock.withLock {
+                for (code, key) in keys { reply[key] = active.contains(code) }
+            }
+            capabilities.leave()
+            updateCommand(player)
+        }
+    }
+
+    private func updateCommand(_ player: NotchNativePlayback.Target) {
+        let latest = lock.withLock { reply }
+        NotchNativePlayback.updatePlayPauseCommand(for: player, info: latest)
+    }
+
+    func run(handle: UnsafeMutableRawPointer?, getInfo: InfoFunction, player: NotchNativePlayback.Target?) {
+        metadata.enter()
+        if let player {
+            NotchNativePlayback.readInfo(player, artwork: true, queue: queue, completion: receive)
+            record("pid", player.pid)
+            record("displayID", player.applicationBundleIdentifier ?? player.bundleIdentifier)
+            state.enter()
+            NotchNativePlayback.readPlaybackState(player, queue: queue) { [self] in
+                record("isPlaying", $0)
+                state.leave()
+            }
+            readCommands(handle, for: player)
+        } else {
+            readGlobal(handle, getInfo: getInfo)
+        }
+
+        if watching {
+            guard metadata.wait(timeout: .now() + 2) == .success else {
+                emit(["error": "metadata timeout"])
+                exit(1)
+            }
+            _ = capabilities.wait(timeout: .now() + 0.2)
+            _ = state.wait(timeout: .now() + 0.2)
+        } else {
+            metadata.wait()
+        }
+        let (fields, position) = lock.withLock { (reply, sample) }
+        var output = fields
+        let revision = watching ? NotchNativePlayback.publish(player, info: fields)?.revision : nil
+        if let revision {
+            output["playbackRevision"] = revision.uuidString
+            let target = NotchNativePlayback.target
+            output["canSendCommandsDirectly"] = target?.allowsDirectCommands == true
+                && (target?.itemIdentifier != nil || target?.requiresCurrentPlayer == true)
+        }
+        if let position {
+            settlePosition(&output, sample: position, revision: revision)
+        } else {
+            lastPosition = nil
+        }
+        if let player {
+            // A capability callback can finish between copying the fields and publishing.
+            updateCommand(player)
+            output.merge(NotchNativePlayback.sourceReply) { _, source in source }
+        }
+        emit(output)
+        if watching { NotchNativeQueue.observe(output) }
+    }
 }
 
 /// Entry point called from perl. Prints exactly one line and returns.
@@ -116,152 +259,7 @@ public func yqutilitiesNowPlayingGet() {
         NotchNativeQueue.observe([:])
         return
     }
-    let queue = DispatchQueue(label: "com.yqsoftware.utilities.now-playing-adapter")
-    let group = DispatchGroup()
-    let lock = NSLock()
-    var reply: [String: Any] = [:]
-    var sample: (elapsed: Double, timestamp: Date?)?
-    func set(_ key: String, _ value: Any?) {
-        guard let value else { return }
-        lock.lock()
-        reply[key] = value
-        lock.unlock()
-    }
-
-    group.enter()
-    let receiveInfo: InfoCallback = { info in
-        let info = (info as? [String: Any]) ?? [:]
-        if watching { set("itemIdentifier", info["kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] as? String) }
-        for key in ["kMRMediaRemoteNowPlayingInfoTitle",
-                    "kMRMediaRemoteNowPlayingInfoArtist",
-                    "kMRMediaRemoteNowPlayingInfoAlbum"] {
-            set(key, info[key] as? String)
-        }
-        set("kMRMediaRemoteNowPlayingInfoDuration",
-            (info["kMRMediaRemoteNowPlayingInfoDuration"] as? NSNumber)?.doubleValue)
-        if let elapsed = (info["kMRMediaRemoteNowPlayingInfoElapsedTime"] as? NSNumber)?.doubleValue {
-            lock.lock()
-            sample = (elapsed, info["kMRMediaRemoteNowPlayingInfoTimestamp"] as? Date)
-            lock.unlock()
-        }
-        set("kMRMediaRemoteNowPlayingInfoPlaybackRate",
-            (info["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber)?.doubleValue)
-        let artwork = info["kMRMediaRemoteNowPlayingInfoArtworkData"] as? Data
-        if watching, artwork != nil, artwork == previousArtwork {
-            set("artworkUnchanged", true)
-        } else if let artwork, !artwork.isEmpty, artwork.count <= maximumArtworkBytes {
-            set("artworkBase64", artwork.base64EncodedString())
-        }
-        if watching { previousArtwork = artwork }
-        group.leave()
-    }
-    // The followed player's own state, which the system's Now Playing shows.
-    // Some players update their rate a step late or never, so the rate alone
-    // can read a paused song as playing. A missing answer only falls back to
-    // the rate, so it gets its own short wait.
-    let state = DispatchGroup()
-    if let selected {
-        NotchNativePlayback.readInfo(selected, artwork: true, queue: queue, completion: receiveInfo)
-        set("pid", selected.pid)
-        set("displayID", selected.applicationBundleIdentifier ?? selected.bundleIdentifier)
-        state.enter()
-        NotchNativePlayback.readPlaybackState(selected, queue: queue) { isPlaying in
-            set("isPlaying", isPlaying)
-            state.leave()
-        }
-    } else { getInfo(queue, receiveInfo) }
-    if selected == nil, let getPID = function(handle, "MRMediaRemoteGetNowPlayingApplicationPID", as: PIDFunction.self) {
-        group.enter()
-        getPID(queue) { pid in
-            set("pid", pid)
-            group.leave()
-        }
-    }
-    if selected == nil, let getDisplayID = function(handle, "MRMediaRemoteGetNowPlayingApplicationDisplayID",
-                                   as: DisplayIDFunction.self) {
-        group.enter()
-        getDisplayID(queue) { identifier in
-            set("displayID", identifier as String?)
-            group.leave()
-        }
-    }
-    if selected == nil, let getIsPlaying = function(handle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying",
-                                   as: IsPlayingFunction.self) {
-        group.enter()
-        getIsPlaying(queue) { isPlaying in
-            set("isPlaying", isPlaying)
-            group.leave()
-        }
-    }
-    // Only expose seeking when the current player advertises that command.
-    // Missing symbols keep the timeline read-only without affecting playback.
-    // Track skipping is reported the same way, so a player without a next or
-    // previous command (a video, say) does not show buttons that do nothing.
-    typealias CommandID = @convention(c) (AnyObject) -> Int32
-    typealias CommandEnabled = @convention(c) (AnyObject) -> Bool
-    let capabilities = DispatchGroup()
-    if watching,
-       let selected,
-       let commandID = function(handle, "MRMediaRemoteCommandInfoGetCommand", as: CommandID.self),
-       let commandEnabled = function(handle, "MRMediaRemoteCommandInfoGetEnabled", as: CommandEnabled.self) {
-        capabilities.enter()
-        NotchNativePlayback.supportedCommands(selected, queue: queue) { commands in
-            func supports(_ command: Int32) -> Bool {
-                commands?.contains(where: {
-                    commandID($0 as AnyObject) == command && commandEnabled($0 as AnyObject)
-                }) == true
-            }
-            if commands != nil {
-                set("canPlay", supports(0))
-                set("canPause", supports(1))
-                set("canSeek", NotchNativePlayback.stringConstant("kMRMediaRemoteOptionPlaybackPosition") != nil && supports(24))
-                set("canSkipNext", supports(4))
-                set("canSkipPrevious", supports(5))
-            }
-            capabilities.leave()
-            if commands != nil {
-                lock.lock()
-                let latest = reply
-                lock.unlock()
-                NotchNativePlayback.updatePlayPauseCommand(for: selected, info: latest)
-            }
-        }
-    }
-
-    // One-shot callers already have an external deadline. A watched session
-    // also needs a bound: a missing callback must not leave stale playback
-    // visible indefinitely or accumulate further requests behind it.
-    if watching {
-        guard group.wait(timeout: .now() + 2) == .success else {
-            emit(["error": "metadata timeout"])
-            exit(1)
-        }
-    } else { group.wait() }
-    if watching { _ = capabilities.wait(timeout: .now() + 0.2) }
-    _ = state.wait(timeout: .now() + 0.2)
-    lock.lock()
-    var snapshot = reply
-    let position = sample
-    lock.unlock()
-    var revision: UUID?
-    if watching, let context = NotchNativePlayback.publish(selected, info: snapshot) {
-        revision = context.revision
-        snapshot["playbackRevision"] = context.revision.uuidString
-        snapshot["canSendCommandsDirectly"] = NotchNativePlayback.target.map {
-            $0.allowsDirectCommands && ($0.itemIdentifier != nil || $0.requiresCurrentPlayer)
-        } == true
-    }
-    if let position { settlePosition(&snapshot, sample: position, revision: revision) } else { lastPosition = nil }
-    // Cover a callback that completed after the snapshot copy but before publish.
-    if watching, let selected {
-        lock.lock()
-        let latest = reply
-        lock.unlock()
-        NotchNativePlayback.updatePlayPauseCommand(for: selected, info: latest)
-    }
-    if watching { snapshot.merge(NotchNativePlayback.sourceReply) { _, new in new } }
-    emit(snapshot)
-    if watching { NotchNativeQueue.observe(snapshot) }
+    PlaybackRead().run(handle: handle, getInfo: getInfo, player: selected)
 }
 
 /// One adapter process while a music surface is subscribed. Native change
@@ -282,8 +280,8 @@ public func yqutilitiesNowPlayingWatch() {
     }
     watching = true
     register(.main)
-    let reader = DispatchQueue(label: "com.yqsoftware.utilities.now-playing-watch")
-    var pending: DispatchWorkItem?
+    let pump = PlaybackWatch()
+
     let names = ["kMRMediaRemoteNowPlayingInfoDidChangeNotification",
                  "kMRMediaRemoteNowPlayingApplicationDidChangeNotification",
                  "kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification",
@@ -294,68 +292,87 @@ public func yqutilitiesNowPlayingWatch() {
                  "kMRMediaRemotePlayerIsPlayingDidChangeNotification"]
         // Its name differs from the symbol's (a leading underscore on 27.2).
         + [NotchNativePlayback.stringConstant("kMRMediaRemotePlayerPlaybackStateDidChangeNotification")].compactMap { $0 }
-    func refresh() {
-        pending?.cancel()
-        let work = DispatchWorkItem { yqutilitiesNowPlayingGet() }
-        pending = work
-        reader.asyncAfter(deadline: .now() + 0.12, execute: work)
+    readAt = pump.scheduleRelease
+    let registrations = names.map { (NotificationCenter.default, Notification.Name($0)) }
+        + [(NSWorkspace.shared.notificationCenter, NSWorkspace.didTerminateApplicationNotification)]
+    let observers = registrations.map { center, event in
+        center.addObserver(forName: event, object: nil, queue: .main) { _ in pump.refresh() }
     }
-    readAt = { uptime in
-        let delay = max(0, uptime - ProcessInfo.processInfo.systemUptime)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { refresh() }
-    }
-    let observers = names.map { name in
-        NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { _ in refresh() }
-    }
-    let termination = NSWorkspace.shared.notificationCenter.addObserver(
-        forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { _ in refresh() }
-    var commandFramer = NotchPlaybackCommandFramer()
     FileHandle.standardInput.readabilityHandler = { input in
-        let data = input.availableData
-        if data.isEmpty { exit(0) }
-        DispatchQueue.main.async {
-            for command in commandFramer.append(data) {
-                guard let command else { emit(["sent": false]); continue }
-                reader.async { sendPlaybackCommand(command) }
+        let bytes = input.availableData
+        guard !bytes.isEmpty else { exit(0) }
+        DispatchQueue.main.async { pump.receive(bytes) }
+    }
+    pump.start()
+    withExtendedLifetime(observers) { RunLoop.main.run() }
+}
+
+// Event coalescing and framing stay on main. Commands and reads share a
+// serial queue so a command always sees the result of the preceding read.
+private final class PlaybackWatch {
+    private let reader = DispatchQueue(label: "com.yqsoftware.utilities.now-playing-watch")
+    private var pending: DispatchWorkItem?
+    private var commands = NotchPlaybackCommandFramer()
+
+    func start() {
+        reader.async { yqutilitiesNowPlayingGet() }
+    }
+
+    func receive(_ bytes: Data) {
+        for frame in commands.append(bytes) {
+            if let request = frame {
+                reader.async { sendPlaybackCommand(request) }
+            } else {
+                emit(["sent": false])
             }
         }
     }
-    reader.async { yqutilitiesNowPlayingGet() }
-    withExtendedLifetime((observers, termination)) { RunLoop.main.run() }
+
+    func scheduleRelease(_ uptime: TimeInterval) {
+        let remaining = max(0, uptime - ProcessInfo.processInfo.systemUptime)
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining) { self.refresh() }
+    }
+
+    func refresh() {
+        pending?.cancel()
+        let next = DispatchWorkItem { yqutilitiesNowPlayingGet() }
+        pending = next
+        reader.asyncAfter(deadline: .now() + 0.12, execute: next)
+    }
 }
 
 private func sendPlaybackCommand(_ request: NotchPlaybackRequest) {
-    let command = request.command
-    switch command {
+    func transport(_ code: (NotchNativePlayback.Target) -> Int32, position: Double? = nil) {
+        guard let context = request.context, let route = NotchNativePlayback.validatedTarget(for: context) else {
+            emit(["sent": false])
+            return
+        }
+        var options: CFDictionary?
+        if let position {
+            guard let key = NotchNativePlayback.stringConstant("kMRMediaRemoteOptionPlaybackPosition") else {
+                emit(["sent": false])
+                return
+            }
+            options = [key: position] as CFDictionary
+        }
+        let delivered = NotchNativePlayback.send(code(route), options: options, to: route)
+        emit(["sent": delivered])
+    }
+
+    switch request.command {
+    case .toggle: transport { $0.playPauseCommand }
+    case .next: transport { _ in 4 }
+    case .previous: transport { _ in 5 }
+    case .seek(let seconds): transport({ _ in 24 }, position: seconds)
+    case .queue(let id): NotchNativeQueue.configure(id)
+    case .queueStop: NotchNativeQueue.configure(nil)
+    case .queuePlay(let item): NotchNativeQueue.play(item)
+    case .validate(let id, let context):
+        let valid = NotchNativePlayback.validatedTarget(for: context) != nil
+        emit(["validationRequest": id.uuidString, "validationOK": valid])
     case .source(let selection):
         NotchNativeQueue.configure(nil)
         NotchNativePlayback.choose(selection)
         yqutilitiesNowPlayingGet()
-        return
-    case .validate(let id, let context):
-        emit(["validationRequest": id.uuidString,
-              "validationOK": NotchNativePlayback.validatedTarget(for: context) != nil])
-        return
-    case .queue(let request): NotchNativeQueue.configure(request); return
-    case .queueStop: NotchNativeQueue.configure(nil); return
-    case .queuePlay(let selected): NotchNativeQueue.play(selected); return
-    default: break
     }
-    guard let context = request.context,
-          let target = NotchNativePlayback.validatedTarget(for: context) else { emit(["sent": false]); return }
-    let identifier: Int32
-    var options: CFDictionary?
-    switch command {
-    case .toggle: identifier = target.playPauseCommand
-    case .next: identifier = 4
-    case .previous: identifier = 5
-    case .seek(let position):
-        guard let key = NotchNativePlayback.stringConstant("kMRMediaRemoteOptionPlaybackPosition") else {
-            emit(["sent": false]); return
-        }
-        identifier = 24
-        options = [key: position] as CFDictionary
-    case .queue, .queueStop, .queuePlay, .validate, .source: return
-    }
-    emit(["sent": NotchNativePlayback.send(identifier, options: options, to: target)])
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Split mute planning, recovery, observation and publication.
 
 import AppKit
 import AudioToolbox
@@ -213,95 +214,90 @@ final class MicMuteService: ObservableObject {
         hotkey.onPress = { [weak self] in self?.toggle() }
     }
 
-    /// The smallest possible answer to a change: the system decides which
-    /// thread this arrives on, so it only asks the main thread to re-assert
-    /// the mute and returns. Handing a closure back to be removed never
-    /// matches the one that was registered, so the plain callback is what
-    /// makes stopping work.
+    /// A stable function pointer lets the HAL remove the exact registration.
     private static let listenerCallback: AudioObjectPropertyListenerProc = { object, count, addresses, client in
         guard let client else { return noErr }
-        // A retired token may still arrive. It can request enforcement of the
-        // current intent, but it cannot supply a gain, topology or reset event.
-        let service = AudioListenerClients.owner(of: client) as? MicMuteService ?? MicMuteService.shared
-        let changed = UnsafeBufferPointer(start: addresses, count: Int(count))
-        let restarted = service.callbackLock.withLock {
-            guard let binding = service.callbackBindings[client], binding.device == object else { return false }
-            let system = object == AudioObjectID(kAudioObjectSystemObject)
-            if system && changed.contains(where: { $0.mSelector == kAudioHardwarePropertyServiceRestarted }) {
-                service.audioGeneration &+= 1
-                service.lastConfirmedReset = service.audioGeneration
-                service.callbackBindings.removeAll()
-                return true
-            }
-            // Any structural change in the batch invalidates the old reading.
-            // Only the subscribed address can affirmatively report an opening.
-            if changed.contains(where: { system ? $0.mSelector == kAudioHardwarePropertyDevices
-                : MicMuteService.inputTopologySelectors.contains($0.mSelector) }) {
-                service.topologyRevision &+= 1
-                service.pendingNotices.topology.insert(object)
-            } else if service.confirmedControlClients.contains(client), changed.contains(where: binding.matches) {
-                service.pendingNotices.controls[binding] = client
-            }
-            return false
-        }
-        if restarted {
+        let owner = AudioListenerClients.owner(of: client) as? MicMuteService ?? MicMuteService.shared
+        let changes = UnsafeBufferPointer(start: addresses, count: Int(count))
+        if owner.recordChanges(changes, from: object, token: client) {
             DispatchQueue.main.async {
-                guard service.wantsMute || service.wantsSystemListeners || service.applyInFlight else { return }
-                service.reapplyIfNeeded()
-                service.syncSystemListeners(wanted: service.wantsMute || service.wantsSystemListeners)
+                guard owner.wantsMute || owner.wantsSystemListeners || owner.applyInFlight else { return }
+                owner.reapplyIfNeeded()
+                owner.syncSystemListeners(wanted: owner.wantsMute || owner.wantsSystemListeners)
             }
         } else {
-            service.scheduleReapply()
+            owner.scheduleReapply()
         }
         return noErr
     }
 
+    // Return true only for a server reset. Topology invalidates every gain
+    // notice in the batch. A retired token can only trigger a recheck.
+    private func recordChanges(_ changes: UnsafeBufferPointer<AudioObjectPropertyAddress>,
+                               from object: AudioObjectID, token: UnsafeMutableRawPointer) -> Bool {
+        callbackLock.withLock {
+            guard let binding = callbackBindings[token], binding.device == object else { return false }
+            let system = object == AudioObjectID(kAudioObjectSystemObject)
+            var structural = false
+            var matches = false
+            for property in changes {
+                let selector = property.mSelector
+                if system && selector == kAudioHardwarePropertyServiceRestarted {
+                    audioGeneration &+= 1
+                    lastConfirmedReset = audioGeneration
+                    callbackBindings = [:]
+                    return true
+                }
+                let topology = system ? selector == kAudioHardwarePropertyDevices : Self.inputTopologySelectors.contains(selector)
+                structural = structural || topology
+                matches = matches || binding.matches(property)
+            }
+            if structural {
+                topologyRevision &+= 1
+                pendingNotices.topology.insert(object)
+            } else if matches && confirmedControlClients.contains(token) {
+                pendingNotices.controls[binding] = token
+            }
+            return false
+        }
+    }
+
     private func scheduleReapply() {
-        let needsHandoff = callbackLock.withLock {
-            if callbackQueued || !wantsSystemListeners { return false }
+        let enqueue = callbackLock.withLock {
+            guard wantsSystemListeners && !callbackQueued else { return false }
             callbackQueued = true
             return true
         }
-        guard needsHandoff else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let pending = self.callbackLock.withLock {
-                let pending = self.callbackQueued
-                self.callbackQueued = false
-                return pending
-            }
-            // A Core Audio delivery can already be in flight while teardown
-            // unregisters the last listener, even if an unplugged device is
-            // still recorded for restoration on a later launch.
-            if pending && (self.wantsMute || self.wantsSystemListeners) {
-                self.reapplyIfNeeded()
-            }
+        if enqueue {
+            DispatchQueue.main.async { [weak self] in self?.consumeReapply() }
         }
+    }
+
+    private func consumeReapply() {
+        let queued = callbackLock.withLock {
+            defer { callbackQueued = false }
+            return callbackQueued
+        }
+        if queued && (wantsMute || wantsSystemListeners) { reapplyIfNeeded() }
     }
 
     func syncWithPreferences() {
         let available = AppFeature.micMute.isAvailable
-        let enabled = available
-            && UserDefaults.standard.bool(forKey: DefaultsKey.micMuteShortcutEnabled)
-        let shortcut = GlobalShortcut.saved(for: DefaultsKey.micMuteShortcut,
-                                            fallback: .micMuteDefault)
-        shortcutRegistrationFailed = !hotkey.sync(enabled: enabled, shortcut: shortcut,
-                                                  storageKey: DefaultsKey.micMuteShortcut)
+        let storage = DefaultsKey.micMuteShortcut
+        let defaults = UserDefaults.standard
+        let enabled = available && defaults.bool(forKey: DefaultsKey.micMuteShortcutEnabled)
+        shortcutRegistrationFailed = !hotkey.sync(enabled: enabled,
+            shortcut: .saved(for: storage, fallback: .micMuteDefault), storageKey: storage)
 
-        if available {
-            if !applyInFlight && wantsMute && !Self.releasePending && !isMuted
-                && UserDefaults.standard.bool(forKey: DefaultsKey.micMuteActive) {
-                // A persisted mute has no readings from this launch yet.
-                // A pending release stays visible until the sweep completes.
-                warning = .muteUnconfirmed
-                isMuted = true
-            }
-            reapplyIfNeeded()
-        } else {
-            // Switching the feature off must not strand a muted microphone
-            // with no control left to unmute it.
-            if wantsMute { apply(muted: false, announce: false) }
-            else { reapplyIfNeeded() }
+        if available, !applyInFlight, wantsMute, !Self.releasePending, !isMuted,
+           defaults.bool(forKey: DefaultsKey.micMuteActive) {
+            // A persisted request has no readings from this launch.
+            warning = .muteUnconfirmed
+            isMuted = true
+        }
+        if !available && wantsMute { apply(muted: false, announce: false) }
+        else { reapplyIfNeeded() }
+        if !available {
             isMuted = false
             if warning == .muteUnconfirmed { warning = nil }
         }
@@ -363,31 +359,27 @@ final class MicMuteService: ObservableObject {
     private static func recoverFirstCaptures() {
         let defaults = UserDefaults.standard
         guard !defaults.bool(forKey: DefaultsKey.micMuteActive) else { return }
-        let recorded = defaults.stringArray(forKey: DefaultsKey.micMuteMutedDevices)
-        var owners = Set(recorded ?? [])
+        let ownerKey = DefaultsKey.micMuteMutedDevices
+        let maps = [DefaultsKey.micMuteSavedVolumes, DefaultsKey.micMuteSavedChannelVolumes,
+                    DefaultsKey.micMuteSavedControls]
+        let recorded = defaults.stringArray(forKey: ownerKey)
+        var known = Set(recorded ?? [])
         if recorded == nil {
-            if let legacyUID = pendingLegacyRestore?.uid { owners.insert(legacyUID) }
-            // v3.4.4 wrote both gain maps, then its exact snapshots, after
-            // touching the HAL and before publishing the first list of UIDs.
-            if let gains = defaults.dictionary(forKey: DefaultsKey.micMuteSavedVolumes) {
-                owners.formUnion(gains.keys)
-                if let channels = defaults.dictionary(forKey: DefaultsKey.micMuteSavedChannelVolumes) {
-                    owners.formUnion(channels.keys)
-                    if let snapshots = defaults.dictionary(forKey: DefaultsKey.micMuteSavedControls) {
-                        owners.formUnion(snapshots.keys)
-                    }
-                }
-                if !owners.isEmpty { defaults.set(owners.sorted(), forKey: DefaultsKey.micMuteMutedDevices) }
+            if let uid = pendingLegacyRestore?.uid { known.insert(uid) }
+            // v3.4.4 wrote these maps in order. Only a contiguous prefix
+            // before the first missing map can establish ownership.
+            var started = false
+            for key in maps {
+                guard let values = defaults.dictionary(forKey: key) else { break }
+                known.formUnion(values.keys)
+                started = true
             }
+            if started && !known.isEmpty { defaults.set(known.sorted(), forKey: ownerKey) }
         }
-        // Modern preparation can straddle the HAL call. With no recorded
-        // result, keep the live settings and let a new mute capture them.
         for key in [DefaultsKey.micMuteSavedControls, DefaultsKey.micMuteSavedVolumes, DefaultsKey.micMuteSavedChannelVolumes] {
-            guard let records = defaults.dictionary(forKey: key) else { continue }
-            let committed = records.filter { owners.contains($0.key) }
-            guard committed.count != records.count else { continue }
+            guard let values = defaults.dictionary(forKey: key), !known.isSuperset(of: values.keys) else { continue }
             if !needsManualCheck { defaults.set(true, forKey: DefaultsKey.micMuteManualCheckNeeded) }
-            defaults.set(committed, forKey: key)
+            defaults.set(values.filter { known.contains($0.key) }, forKey: key)
         }
     }
 
@@ -436,60 +428,55 @@ final class MicMuteService: ObservableObject {
     }
 
     private static func recoverControlRecords() {
-        let defaults = UserDefaults.standard
+        let store = UserDefaults.standard
         setControlRecord(nil, for: callReleaseKey)
-        // Earlier versions kept mixer writes and confirmed releases in separate keys.
-        if let uid = defaults.string(forKey: DefaultsKey.micMuteMixerHandoffUID) {
+        let handoff = DefaultsKey.micMuteMixerHandoffUID
+        let released = DefaultsKey.micMuteReleasedUIDs
+        if let uid = store.string(forKey: handoff) {
             requireManualRestore(for: uid)
-            defaults.removeObject(forKey: DefaultsKey.micMuteMixerHandoffUID)
+            store.removeObject(forKey: handoff)
         }
-        if let released = defaults.stringArray(forKey: DefaultsKey.micMuteReleasedUIDs) {
-            if !released.isEmpty { removeRestoreRecords(for: Set(released)) }
-            defaults.removeObject(forKey: DefaultsKey.micMuteReleasedUIDs)
+        if let completed = store.stringArray(forKey: released) {
+            if !completed.isEmpty { removeRestoreRecords(for: Set(completed)) }
+            store.removeObject(forKey: released)
         }
-        for (uid, value) in defaults.dictionary(forKey: DefaultsKey.micMuteSavedControls) ?? [:] {
-            if let checkpoint = ReleaseCheckpoint.decode(value),
-               checkpoint.legacy == nil || checkpoint.legacy?.uid == uid {
-                recover(checkpoint, for: uid)
-            } else if !(value is [String: Double]) {
-                // The setter may already have opened this input before the process exited.
+        guard let entries = store.dictionary(forKey: DefaultsKey.micMuteSavedControls) else { return }
+        for (uid, item) in entries {
+            if item is Levels { continue }
+            guard let saved = ReleaseCheckpoint.decode(item), saved.legacy == nil || saved.legacy?.uid == uid else {
                 requireManualRestore(for: uid)
+                continue
             }
+            recover(saved, for: uid)
         }
     }
 
     private static func recover(_ checkpoint: ReleaseCheckpoint, for uid: String) {
-        let defaults = UserDefaults.standard
-        var controls = checkpoint.controls
-        if let unverified = checkpoint.unverified, !unverified.isEmpty {
-            defaults.set(true, forKey: DefaultsKey.micMuteManualCheckNeeded)
-            for key in unverified { controls.removeValue(forKey: key) }
+        let store = UserDefaults.standard
+        let uncertain = checkpoint.unverified ?? []
+        if !uncertain.isEmpty { store.set(true, forKey: DefaultsKey.micMuteManualCheckNeeded) }
+        let verified = checkpoint.controls.filter { !uncertain.contains($0.key) }
+        if verified.isEmpty && checkpoint.legacy == nil { return removeRestoreRecords(for: [uid]) }
+
+        let ownerKey = DefaultsKey.micMuteMutedDevices
+        let owners = store.stringArray(forKey: ownerKey) ?? []
+        if !owners.contains(uid) { store.set(owners + [uid], forKey: ownerKey) }
+        let key = DefaultsKey.micMuteProtectedChannels
+        var protection = store.dictionary(forKey: key) as? [String: [UInt32]] ?? [:]
+        let previous = protection[uid]
+        protection[uid] = checkpoint.protectedChannels.isEmpty ? nil : checkpoint.protectedChannels
+        if protection[uid] != previous { store.set(protection, forKey: key) }
+
+        let legacyKey = DefaultsKey.micMutePendingLegacyControls
+        switch checkpoint.legacy {
+        case let .some(value) where value != pendingLegacyRestore:
+            guard let bytes = try? JSONEncoder().encode(value) else { return requireManualRestore(for: uid) }
+            store.set(bytes, forKey: legacyKey)
+        case .none where pendingLegacyRestore?.uid == uid: store.removeObject(forKey: legacyKey)
+        default: break
         }
-        guard !controls.isEmpty || checkpoint.legacy != nil else {
-            removeRestoreRecords(for: [uid])
-            return
-        }
-        let recorded = defaults.stringArray(forKey: DefaultsKey.micMuteMutedDevices) ?? []
-        if !recorded.contains(uid) { defaults.set(recorded + [uid], forKey: DefaultsKey.micMuteMutedDevices) }
-        var protection = defaults.dictionary(forKey: DefaultsKey.micMuteProtectedChannels) as? [String: [UInt32]] ?? [:]
-        let channels = checkpoint.protectedChannels.isEmpty ? nil : checkpoint.protectedChannels
-        if protection[uid] != channels {
-            protection[uid] = channels
-            defaults.set(protection, forKey: DefaultsKey.micMuteProtectedChannels)
-        }
-        if let legacy = checkpoint.legacy {
-            if pendingLegacyRestore != legacy {
-                guard let data = try? JSONEncoder().encode(legacy) else {
-                    requireManualRestore(for: uid)
-                    return
-                }
-                defaults.set(data, forKey: DefaultsKey.micMutePendingLegacyControls)
-            }
-        } else if pendingLegacyRestore?.uid == uid {
-            defaults.removeObject(forKey: DefaultsKey.micMutePendingLegacyControls)
-        }
-        // Keep the checkpoint until the claim, protection and legacy controls agree with it.
-        setControlRecord(controls, for: uid)
+        // Only replace the checkpoint after the other maps agree.
+        setControlRecord(verified, for: uid)
     }
 
     /// Called from the input manager's audio queue, never the main thread.
@@ -505,23 +492,22 @@ final class MicMuteService: ObservableObject {
     /// Mixer writes share the serial mute queue, so at most one UID can be
     /// between a submitted edit and its result. After an exit, that result is unknown.
     func writeMixerGain(for uid: String, isCurrent: () -> Bool, write: () -> OSStatus) -> OSStatus? {
-        let defaults = UserDefaults.standard
-        let recorded = defaults.stringArray(forKey: DefaultsKey.micMuteMutedDevices)
-        guard recorded?.contains(uid) ?? (Self.pendingLegacyRestore?.uid == uid) else {
-            return isCurrent() ? write() : nil
-        }
-
+        let store = UserDefaults.standard
+        let owners = store.stringArray(forKey: DefaultsKey.micMuteMutedDevices)
+        let claimed = owners?.contains(uid) ?? (Self.pendingLegacyRestore?.uid == uid)
         guard isCurrent() else { return nil }
-        let previous = defaults.dictionary(forKey: DefaultsKey.micMuteSavedControls)?[uid]
+        if !claimed { return write() }
+
+        let saved = store.dictionary(forKey: DefaultsKey.micMuteSavedControls)?[uid]
         Self.setControlRecord(Self.changingControls, for: uid)
-        let status = isCurrent() ? write() : nil
-        if status == noErr {
-            Self.requireManualRestore(for: uid)
-            refreshManualWarning()
-        } else {
-            Self.setControlRecord(previous, for: uid)
+        let result = isCurrent() ? write() : nil
+        guard result == noErr else {
+            Self.setControlRecord(saved, for: uid)
+            return result
         }
-        return status
+        Self.requireManualRestore(for: uid)
+        refreshManualWarning()
+        return result
     }
 
     /// Replay the same cleanup on launch if any of these writes were interrupted.
@@ -549,63 +535,45 @@ final class MicMuteService: ObservableObject {
         }
     }
 
-    /// Unmute for a caller that is about to tear the app down. The queue that
-    /// carries a normal sweep may never be drained once the app is going away,
-    /// and a microphone left cut by an app that no longer exists is the one
-    /// failure this feature cannot afford, so this one waits.
+    private func stopAudioWork() {
+        updateRetries([:])
+        cancelInventoryRecovery()
+        syncDeviceListeners(.stopped)
+    }
+
+    /// Drain pending operations synchronously before the app can exit.
     func unmuteForTeardown() {
         pendingDiscovery = nil
-        let defaults = UserDefaults.standard
-        // A mute still being applied has not reached the flag yet, and a claim
-        // is a device this app owes its level back whatever the flag says.
-        let mustRestore = wantsMute || defaults.bool(forKey: DefaultsKey.micMuteActive) || hasOutstandingClaims
-        guard mustRestore || applyInFlight else {
-            halQueue.sync {
-                self.updateRetries([:])
-                self.cancelInventoryRecovery()
-                self.syncDeviceListeners(.stopped)
-            }
-            syncSystemListeners(wanted: false)
-            return
+        let owed = wantsMute || UserDefaults.standard.bool(forKey: DefaultsKey.micMuteActive) || hasOutstandingClaims
+        guard owed || applyInFlight else {
+            halQueue.sync { self.stopAudioWork() }
+            return syncSystemListeners(wanted: false)
         }
-        // Any sweep still in flight loses its right to publish, and this one
-        // runs behind it on the same serial queue.
         applyGeneration += 1
-        let generation = applyGeneration
+        let serial = applyGeneration
         applyInFlight = false
         reapplyPending = false
         wantsMute = false
-        let request = UUID()
-        inputVolumeLock.withLock {
-            inputVolumeBlocked = false
-            sweepRequest = request
-            inputVolumeLifetime = request
-        }
+        let id = UUID()
+        setVolumeGate(false, request: id, renew: true)
         Self.setReleasePending(true)
-        guard generation == applyGeneration else { return }
+        guard serial == applyGeneration else { return }
         halQueue.sync {
-            self.attemptedRestores.removeAll()
-            if mustRestore || self.hasOutstandingClaims {
-                _ = self.sweep(muted: false, audioGeneration: self.currentAudioGeneration, request: request)
+            self.attemptedRestores = [:]
+            if owed || self.hasOutstandingClaims {
+                _ = self.sweep(muted: false, audioGeneration: self.currentAudioGeneration, request: id)
             }
-            self.updateRetries([:])
-            self.cancelInventoryRecovery()
-            self.syncDeviceListeners(.stopped)
+            self.stopAudioWork()
         }
-        guard publishActive(false, generation: generation) else { return }
-        let stillOwed = hasOutstandingClaims
+        guard publishActive(false, generation: serial) else { return }
+        let outstanding = hasOutstandingClaims
         isMuted = false
-        var nextWarning: Warning? = stillOwed ? .restoreUnconfirmed : nil
-        if Self.needsManualCheck { nextWarning = .manualRestore }
-        if nextWarning != warning {
-            warning = nextWarning
-            nextWarning?.showHUD()
+        let notice: Warning? = Self.needsManualCheck ? .manualRestore : (outstanding ? .restoreUnconfirmed : nil)
+        if warning != notice {
+            warning = notice
+            notice?.showHUD()
         }
-        inputVolumeLock.withLock {
-            inputVolumeBlocked = false
-            inputVolumeLifetime = UUID()
-            sweepRequest = inputVolumeLifetime
-        }
+        setVolumeGate(false, request: UUID(), renew: true)
         syncSystemListeners(wanted: false)
         callbackLock.withLock { callbackQueued = false }
     }
@@ -629,43 +597,37 @@ final class MicMuteService: ObservableObject {
     private func callAppOpenings(in inventory: inout InputInventory?, owned: Set<String>,
                                  notices: ControlNotices, read: ControlReader,
                                  readings: inout [InputDevice: InputControls]) -> ControlNotices {
-        func openings(_ device: InputDevice, from delivered: ControlNotices) -> ControlNotices {
-            guard let previous = quietInputs[device], owned.contains(device.uid) else { return [:] }
-            let current = Self.inputControls(device.id, readSwitch: true, read: read)
-            readings[device] = current
-            guard current.opened(since: previous) else { return [:] }
-            return delivered.filter { listener, client in
-                guard listener.device == device.id, let registration = deviceListeners[listener],
-                      registration.uid == device.uid, registration.lifetime.client == client,
-                      registration.lifetime.isCurrent(observationGeneration), listener.wasClosed(in: previous),
-                      let value = read(device.id, listener.address) else { return false }
-                if listener.selector == kAudioDevicePropertyMute {
-                    return current.muteSwitch == 0 && value == 0
-                }
-                // A driver can notify a small positive residual after reading
-                // back zero. Reassert mute without releasing the other inputs.
-                return current.gain == .audible && value > Double(MicMuteSupport.residualGainLimit)
+        // Keep only openings seen on both sides of the process query.
+        // Even devices without an event supply a fresh baseline for mute.
+        func sample(_ device: InputDevice, events: ControlNotices) -> ControlNotices {
+            guard let baseline = quietInputs[device], owned.contains(device.uid) else { return [:] }
+            let state = Self.inputControls(device.id, readSwitch: true, read: read)
+            readings[device] = state
+            guard state.opened(since: baseline) else { return [:] }
+            var valid = ControlNotices()
+            for (key, token) in events where key.device == device.id {
+                guard let installed = deviceListeners[key], installed.uid == device.uid,
+                      installed.lifetime.client == token, installed.lifetime.isCurrent(observationGeneration),
+                      key.wasClosed(in: baseline), let value = read(device.id, key.address) else { continue }
+                let open = key.selector == kAudioDevicePropertyMute
+                    ? state.muteSwitch == 0 && value == 0
+                    : state.gain == .audible && value > Double(MicMuteSupport.residualGainLimit)
+                if open { valid[key] = token }
             }
+            return valid
         }
-        var candidates: [InputDevice: ControlNotices] = [:]
-        for device in inventory?.devices ?? [] {
-            let found = openings(device, from: notices)
-            if !found.isEmpty { candidates[device] = found }
+        var first = [InputDevice: ControlNotices]()
+        for input in inventory?.devices ?? [] {
+            let valid = sample(input, events: notices)
+            if !valid.isEmpty { first[input] = valid }
         }
-        guard !candidates.isEmpty else { return [:] }
-        let captured = Self.devicesCapturedByOtherProcesses()
-        // IDs can be reused while the audio server answers. Both the decision
-        // and the subsequent writes must address the devices that are here now.
+        guard !first.isEmpty else { return [:] }
+        let recording = Self.devicesCapturedByOtherProcesses()
         inventory = identifiedInventory()
-        var confirmed: ControlNotices = [:]
-        // Revalidate the same controls that opened before the process query.
-        // New deliveries during that query get their own read.
-        for device in inventory?.devices ?? [] where captured.contains(device.id) {
-            if let found = candidates[device] {
-                confirmed.merge(openings(device, from: found)) { current, _ in current }
-            }
+        return (inventory?.devices ?? []).reduce(into: ControlNotices()) { accepted, input in
+            guard recording.contains(input.id), let prior = first[input] else { return }
+            accepted.merge(sample(input, events: prior)) { original, _ in original }
         }
-        return confirmed
     }
 
     // MARK: - Applying
@@ -696,337 +658,487 @@ final class MicMuteService: ObservableObject {
         }
     }
 
-    /// Hands the sweep to the audio queue and keeps the published state, the
-    /// wanted state and the HUD on the main thread, where they belong.
-    private func apply(muted requestedMute: Bool, announce: Bool, followingCallApps: Bool = false,
-                       newMuteRequest: Bool = false, discovery: ReleaseDiscovery? = nil) {
-        let manualRelease = announce && !requestedMute && wantsMute && !Self.releasePending
-        applyInFlight = true
-        reapplyPending = false
-        let request = UUID()
-        let muted = requestedMute && (newMuteRequest || !Self.releasePending)
+    /// Main-thread intent captured before queueing any device work.
+    private struct SweepRequest {
+        let id: UUID
+        let generation: Int
+        let mute: Bool
+        let fresh: Bool
+        let manualRelease: Bool
+        let announce: Bool
+        let follow: Bool
+        let wasMuted: Bool
+        let discovery: ReleaseDiscovery?
+    }
+
+    private func setVolumeGate(_ blocked: Bool, request: UUID, renew: Bool) {
         inputVolumeLock.withLock {
-            inputVolumeBlocked = muted
-            if muted { inputVolumeLifetime = request }
             sweepRequest = request
-        }
-        wantsMute = muted
-        applyGeneration += 1
-        let generation = applyGeneration
-        if newMuteRequest { UserDefaults.standard.set(request.uuidString, forKey: DefaultsKey.micMuteReleasePending) }
-        if !requestedMute { Self.setReleasePending(true) }
-        guard applyGeneration == generation else { return }
-        let previouslyMuted = isMuted && AppFeature.micMute.isAvailable
-        // A reset between the first mute sweep and publication invalidates
-        // every device registration, even if the device IDs stay the same.
-        if !wantsSystemListeners && (muted || hasOutstandingClaims) { syncSystemListeners(wanted: true) }
-        halQueue.async { [weak self] in
-            guard let self else { return }
-            let connection = self.currentAudioGeneration
-            if let discovery, discovery.audioGeneration != connection {
-                // The server restarted between the main timer and this queue.
-                // Let the new connection rediscover claims without the old IDs.
-                DispatchQueue.main.async {
-                    guard self.applyGeneration == generation else { return }
-                    self.apply(muted: self.wantsMute, announce: false)
-                }
-                return
-            }
-            let enforceMute = muted && !Self.releasePending
-            if enforceMute && newMuteRequest && self.inputVolumeLock.withLock({ self.sweepRequest == request }) {
-                Self.recoverControlRecords()
-            }
-            if enforceMute || announce { self.attemptedRestores.removeAll() }
-            // Retiring the mute listeners also retires evidence of ignored writes.
-            let check = manualRelease
-                ? ReleaseDiscovery(inputs: self.claimedInputs, audioGeneration: connection, attempt: 0,
-                                   unconfirmed: Set(self.unverifiedWrites.values.map(\.uid))) : discovery
-            // Subscribe before checking an existing restore record. That
-            // check covers installation without another Set on a refusing driver.
-            if !enforceMute { self.syncDeviceListeners(.restoring) }
-            let keepRetriesIfUnmuteFails = enforceMute && previouslyMuted
-            let checkAfterRegistration = enforceMute && self.observedInputs == nil
-            var outcome = self.sweep(muted: enforceMute, audioGeneration: connection, request: request,
-                                     followingCallApps: followingCallApps,
-                                     keepRetriesIfUnmuteFails: keepRetriesIfUnmuteFails, discovery: check)
-            let effectiveMute = enforceMute && !outcome.followedCallApp
-            // Losing the last input can leave nothing to mute. Its old
-            // listeners still need to leave so a returning input is observed.
-            let monitorMute = outcome.applied ? effectiveMute : keepRetriesIfUnmuteFails
-            if self.syncDeviceListeners(monitorMute ? .muted : .restoring) { outcome.checkNewInputs = true }
-            // Before announcing the first mute, establish call-following baselines
-            // with listeners in place, or repair any reading invalidated before registration.
-            if checkAfterRegistration && effectiveMute && !Self.releasePending,
-               !outcome.quietInputs.isEmpty || !Self.readingsStillHold(outcome),
-               connection == self.currentAudioGeneration,
-               self.inputVolumeLock.withLock({ self.sweepRequest == request }) {
-                let checked = self.sweep(muted: true, audioGeneration: connection, request: request)
-                outcome.confirmedInputRevision = Self.readingsStillHold(checked) ? checked.confirmedInputRevision : nil
-                outcome.failed = checked.failed
-                outcome.checkNewInputs = outcome.checkNewInputs || checked.checkNewInputs
-            }
-            DispatchQueue.main.async { [outcome] in
-                self.finish(outcome, muted: effectiveMute, announce: announce,
-                            generation: generation, audioGeneration: connection)
-            }
+            inputVolumeBlocked = blocked
+            if renew { inputVolumeLifetime = request }
         }
     }
 
-    /// Runs on `halQueue`. The record of what this app silenced is read here
-    /// and written back here, so every sweep starts from what the one before
-    /// it recorded. Two sweeps back to back are the normal case, not the
-    /// exception: one headset connecting fires both listeners, and a quick
-    /// double press queues two. Read on the main thread when each was asked
-    /// for, both would start from the same record; the second would then find
-    /// the devices the first had just silenced already quiet and unclaimed,
-    /// leave them to "the user", and the unmute would never release them.
+    private func apply(muted requestedMute: Bool, announce: Bool, followingCallApps: Bool = false,
+                       newMuteRequest: Bool = false, discovery: ReleaseDiscovery? = nil) {
+        let manual = announce && !requestedMute && wantsMute && !Self.releasePending
+        applyInFlight = true
+        reapplyPending = false
+        let id = UUID()
+        let mute = requestedMute && (newMuteRequest || !Self.releasePending)
+        setVolumeGate(mute, request: id, renew: mute)
+        wantsMute = mute
+        applyGeneration += 1
+        let serial = applyGeneration
+        if newMuteRequest { UserDefaults.standard.set(id.uuidString, forKey: DefaultsKey.micMuteReleasePending) }
+        if !requestedMute { Self.setReleasePending(true) }
+        // Defaults observers can synchronously replace this request.
+        guard serial == applyGeneration else { return }
+        let job = SweepRequest(id: id, generation: serial, mute: mute, fresh: newMuteRequest,
+                               manualRelease: manual, announce: announce, follow: followingCallApps,
+                               wasMuted: isMuted && AppFeature.micMute.isAvailable, discovery: discovery)
+        if !wantsSystemListeners && (mute || hasOutstandingClaims) { syncSystemListeners(wanted: true) }
+        halQueue.async { [weak self] in self?.execute(job) }
+    }
+
+    private func execute(_ job: SweepRequest) {
+        let connection = currentAudioGeneration
+        var discovery = job.discovery
+        if let old = discovery, old.audioGeneration != connection {
+            DispatchQueue.main.async {
+                if self.applyGeneration == job.generation { self.apply(muted: self.wantsMute, announce: false) }
+            }
+            return
+        }
+        let enforcing = job.mute && !Self.releasePending
+        if enforcing && job.fresh && inputVolumeLock.withLock({ sweepRequest == job.id }) {
+            Self.recoverControlRecords()
+        }
+        if enforcing || job.announce { attemptedRestores = [:] }
+        if job.manualRelease {
+            // Keep identities before replacing subscriptions.
+            discovery = ReleaseDiscovery(inputs: claimedInputs, audioGeneration: connection, attempt: 0,
+                                         unconfirmed: Set(unverifiedWrites.values.map(\.uid)))
+        }
+        if !enforcing { syncDeviceListeners(.restoring) }
+        let retain = enforcing && job.wasMuted
+        let first = enforcing && observedInputs == nil
+        var result = sweep(muted: enforcing, audioGeneration: connection, request: job.id,
+                           followingCallApps: job.follow, keepRetriesIfUnmuteFails: retain, discovery: discovery)
+        let muted = enforcing && !result.followedCallApp
+        let observe = result.applied ? muted : retain
+        if syncDeviceListeners(observe ? .muted : .restoring) { result.checkNewInputs = true }
+        if first && muted { verifyRegistration(&result, connection: connection, request: job.id) }
+        DispatchQueue.main.async { [result] in
+            self.finish(result, muted: muted, announce: job.announce, generation: job.generation,
+                        audioGeneration: connection)
+        }
+    }
+
+    private func verifyRegistration(_ result: inout MuteOutcome, connection: UInt64, request: UUID) {
+        guard !Self.releasePending, !result.quietInputs.isEmpty || !Self.readingsStillHold(result),
+              connection == currentAudioGeneration, inputVolumeLock.withLock({ sweepRequest == request }) else { return }
+        let verified = sweep(muted: true, audioGeneration: connection, request: request)
+        result.confirmedInputRevision = Self.readingsStillHold(verified) ? verified.confirmedInputRevision : nil
+        result.failed = verified.failed
+        if verified.checkNewInputs { result.checkNewInputs = true }
+    }
+
+    private typealias Levels = [String: Double]
+    private typealias Snapshots = [String: Levels]
+
+    // One transaction per serial sweep. Keep the initial state separate from
+    // the journal that is updated around each potentially effective HAL write.
+    private final class RestoreJournal {
+        private let store = UserDefaults.standard
+        let volumes: Levels?
+        let channels: Snapshots?
+        let controls: Snapshots?
+        let protection: [String: [UInt32]]
+        let owners: [String]?
+        var checkpoints: [String: ReleaseCheckpoint]
+        private var tracked: [String]?
+        private var rollbackOwners: [String]?
+        private var snapshots: Snapshots?
+        private var checkpointed = false
+
+        init() {
+            volumes = store.dictionary(forKey: DefaultsKey.micMuteSavedVolumes) as? Levels
+            channels = store.dictionary(forKey: DefaultsKey.micMuteSavedChannelVolumes) as? Snapshots
+            let raw = store.dictionary(forKey: DefaultsKey.micMuteSavedControls)
+            var live = [String: ReleaseCheckpoint]()
+            controls = raw.map { records in
+                var targets = Snapshots()
+                for (uid, value) in records {
+                    if let saved = ReleaseCheckpoint.decode(value) {
+                        live[uid] = saved
+                        targets[uid] = saved.controls
+                    } else { targets[uid] = value as? Levels }
+                }
+                return targets
+            }
+            checkpoints = live
+            protection = store.dictionary(forKey: DefaultsKey.micMuteProtectedChannels) as? [String: [UInt32]] ?? [:]
+            owners = store.stringArray(forKey: DefaultsKey.micMuteMutedDevices)
+            tracked = owners
+            rollbackOwners = owners
+            snapshots = controls
+        }
+
+        func checkpoint(_ value: Any, for uid: String, releasing id: String? = nil) {
+            MicMuteService.setControlRecord(value, for: uid, releasing: id)
+            checkpointed = true
+        }
+
+        private func publishOwners(_ list: [String]?) {
+            // nil predates UID tracking. [] explicitly records no claims.
+            guard list != tracked else { return }
+            let key = DefaultsKey.micMuteMutedDevices
+            if let list { store.set(list, forKey: key) }
+            else { store.removeObject(forKey: key) }
+            tracked = list
+        }
+
+        private func publishControls(_ updated: Snapshots?, force: Bool = false) {
+            guard force || updated != snapshots else { return }
+            let key = DefaultsKey.micMuteSavedControls
+            let release = MicMuteService.releasedRequestID
+            defer { snapshots = updated }
+            guard updated != nil || release != nil else { return store.removeObject(forKey: key) }
+            var records: [String: Any] = updated ?? [:]
+            records[MicMuteService.callReleaseKey] = release
+            for (uid, var saved) in checkpoints {
+                guard let levels = updated?[uid], let pending = saved.unverified else { continue }
+                let outstanding = pending.intersection(levels.keys)
+                if outstanding.isEmpty { continue }
+                saved.controls = levels
+                saved.unverified = outstanding
+                records[uid] = saved.storedValue
+            }
+            store.set(records, forKey: key)
+        }
+
+        func claim(_ uid: String, startingWith initial: [String]) {
+            if tracked?.contains(uid) == true { return }
+            let list = tracked ?? initial
+            publishOwners(list.contains(uid) ? list : list + [uid])
+        }
+
+        func capture(_ device: InputDevice, levels: Levels, initial: [String], legacy: String?,
+                     active: Bool, isCurrent: (InputDevice) -> Bool) -> Bool {
+            let uid = device.uid
+            if snapshots?[uid] == levels && tracked?.contains(uid) == true { return true }
+            guard isCurrent(device) else { return false }
+            if tracked == nil {
+                rollbackOwners = initial
+                if let legacy, !initial.contains(legacy) { rollbackOwners?.append(legacy) }
+                publishOwners(rollbackOwners)
+            }
+            var next = snapshots ?? [:]
+            next[uid] = levels
+            publishControls(next)
+            if active { claim(uid, startingWith: initial) }
+            return true
+        }
+
+        func settle(_ result: MuteOutcome?, protection next: [String: [UInt32]]?,
+                    previous: LegacyDefaultRestore?, pending: LegacyDefaultRestore?) {
+            guard let result else {
+                publishOwners(rollbackOwners)
+                publishControls(controls, force: checkpointed)
+                return
+            }
+            // A UID without a snapshot once meant a closed native switch.
+            // Retire rejected provisional owners before removing snapshots.
+            if let tracked, tracked != rollbackOwners {
+                let keep = Set(rollbackOwners ?? []).union(result.mutedDevices)
+                publishOwners(tracked.filter(keep.contains))
+            }
+            if let next, next != protection { store.set(next, forKey: DefaultsKey.micMuteProtectedChannels) }
+            if !checkpointed { publishControls(result.savedControls) }
+            if previous != pending {
+                let key = DefaultsKey.micMutePendingLegacyControls
+                if let pending {
+                    if let data = try? JSONEncoder().encode(pending) { store.set(data, forKey: key) }
+                } else { store.removeObject(forKey: key) }
+            }
+            publishOwners(result.mutedDevices)
+            if volumes != result.savedVolumes { store.set(result.savedVolumes, forKey: DefaultsKey.micMuteSavedVolumes) }
+            if channels != result.savedChannelVolumes {
+                store.set(result.savedChannelVolumes, forKey: DefaultsKey.micMuteSavedChannelVolumes)
+            }
+            let obsolete = DefaultsKey.micMuteSavedVolume
+            if store.object(forKey: obsolete) != nil { store.removeObject(forKey: obsolete) }
+            // A restart before this point must still see the checkpoint.
+            if checkpointed { publishControls(result.savedControls, force: true) }
+        }
+
+        func recoverClaims() -> (claims: [String], controls: Snapshots, manual: Bool) {
+            var candidates = owners ?? []
+            if let owners, store.bool(forKey: DefaultsKey.micMuteActive) {
+                var known = Set((controls ?? [:]).keys)
+                known.formUnion((channels ?? [:]).keys)
+                known.formUnion((volumes ?? [:]).keys)
+                candidates += known.subtracting(owners).sorted()
+            }
+            var recovered = controls ?? [:]
+            var manual = false
+            let claims = candidates.filter { uid in
+                if var exact = controls?[uid] {
+                    // An unqualified zero cannot distinguish the two master gains.
+                    if exact.removeValue(forKey: "0") != nil {
+                        manual = true
+                        recovered[uid] = exact
+                    }
+                    return !exact.isEmpty
+                }
+                let scalar = volumes?[uid] != nil
+                guard scalar || channels?[uid] != nil else { return true }
+                if scalar { manual = true }
+                let valid = (channels?[uid] ?? [:]).filter { key, value in
+                    guard MicMuteService.legacyElement(key, level: value) != nil else {
+                        manual = true
+                        return false
+                    }
+                    return true
+                }
+                if valid.isEmpty { return false }
+                recovered[uid] = valid
+                return true
+            }
+            return (claims, recovered, manual)
+        }
+    }
+
+    private static func legacyElement(_ key: String, level: Double) -> UInt32? {
+        guard (0...1).contains(level), let element = UInt32(key), element != 0,
+              String(element) == key else { return nil }
+        return element
+    }
+
+    private func beginObservation(_ generation: UInt64, owners: [String]?) {
+        guard observationGeneration != generation else { return }
+        if callbackLock.withLock({ lastConfirmedReset }) > observationGeneration { attemptedRestores = [:] }
+        quietInputs = [:]
+        unverifiedWrites = [:]
+        observedInputs = []
+        claimedInputs = []
+        topologyGaps = []
+        observedDeviceListChange = nil
+        updateRetries([:])
+        observationGeneration = generation
+        cancelInventoryRecovery()
+        inventoryRetryIndex = 0
+        missingInputUIDs = Set(owners ?? [])
+        missingInputUIDs.formUnion(deviceListeners.values.map { $0.uid })
+    }
+
+    private func reconcileSilence(_ outcome: inout MuteOutcome, muted: Bool, retainOnFailure: Bool,
+                                  inventory: InputInventory?, devices: [InputDevice], revision: UInt64,
+                                  renewing: Bool) {
+        if muted {
+            if !outcome.applied && !outcome.mutedDevices.isEmpty {
+                outcome.applied = true
+                outcome.failed = true
+            }
+            if !outcome.failed, let inventory {
+                outcome.failed = !Self.coversInventory(inventory, confirmed: outcome.confirmedInputs)
+                if outcome.applied && !outcome.failed && inventory.unresolvedIDs.isEmpty {
+                    outcome.confirmedInputRevision = revision
+                }
+            }
+            outcome.checkNewInputs = renewing
+            quietInputs = outcome.quietInputs.filter { observedInputs?.contains($0.key) == true }
+            return
+        }
+        guard !outcome.applied && retainOnFailure else {
+            quietInputs = [:]
+            unverifiedWrites = [:]
+            observedInputs = nil
+            observedDeviceListChange = nil
+            return
+        }
+        // A rejected call release may still have opened one channel.
+        var silent = [InputDevice: InputControls]()
+        for device in devices {
+            let current = Self.inputControls(device.id, readSwitch: true)
+            if current.isSilenced { silent[device] = current }
+        }
+        quietInputs = silent.filter { quietInputs[$0.key] != nil }
+        guard let inventory, !devices.isEmpty, inventory.unresolvedIDs.isEmpty,
+              Self.coversInventory(inventory, confirmed: Set(silent.keys)) else { return }
+        outcome.confirmedInputRevision = revision
+    }
+
+    /// Always read preferences on the serial queue after earlier writes have settled.
     private func sweep(muted requestedMute: Bool, audioGeneration: UInt64, request: UUID,
                        followingCallApps: Bool = false, keepRetriesIfUnmuteFails: Bool = false,
                        discovery: ReleaseDiscovery? = nil,
                        canRescan: Bool = true) -> MuteOutcome {
-        let serviceRestarted = observationGeneration != audioGeneration
         let defaults = UserDefaults.standard
         let muteRequestID = followingCallApps ? Self.muteRequestID : nil
-        let savedVolumes = defaults.dictionary(forKey: DefaultsKey.micMuteSavedVolumes) as? [String: Double]
-        let savedChannelVolumes = defaults.dictionary(forKey: DefaultsKey.micMuteSavedChannelVolumes)
-            as? [String: [String: Double]]
-        let controlRecords = defaults.dictionary(forKey: DefaultsKey.micMuteSavedControls)
-        var liveCheckpoints = controlRecords?.compactMapValues(ReleaseCheckpoint.decode) ?? [:]
-        let savedControls = controlRecords.map {
-            $0.compactMapValues { $0 as? [String: Double] }.merging(liveCheckpoints.mapValues(\.controls)) { _, live in live }
-        }
-        let savedProtection = defaults.dictionary(forKey: DefaultsKey.micMuteProtectedChannels) as? [String: [UInt32]] ?? [:]
-        // Missing means never tracked; an empty list means tracked and
-        // owning nothing, and the sweep must keep those two apart.
-        let mutedDevices = defaults.stringArray(forKey: DefaultsKey.micMuteMutedDevices)
+        let journal = RestoreJournal()
+        let mutedDevices = journal.owners
         let owners = mutedDevices.map(Set.init)
-        if serviceRestarted {
-            if observationGeneration < callbackLock.withLock({ lastConfirmedReset }) { attemptedRestores.removeAll() }
-            quietInputs.removeAll()
-            unverifiedWrites.removeAll()
-            observedInputs = []
-            claimedInputs.removeAll()
-            topologyGaps.removeAll()
-            observedDeviceListChange = nil
-            updateRetries([:])
-            observationGeneration = audioGeneration
-            cancelInventoryRecovery()
-            inventoryRetryIndex = 0
-            missingInputUIDs = Set(deviceListeners.values.map { $0.uid }).union(mutedDevices ?? [])
-        }
+        let savedControls = journal.controls
+        beginObservation(audioGeneration, owners: mutedDevices)
         let (revision, notices) = callbackLock.withLock {
-            let notices = pendingNotices
-            pendingNotices.controls.removeAll()
-            if requestedMute { pendingNotices.topology.removeAll() }
-            return (topologyRevision, notices)
+            let batch = pendingNotices
+            pendingNotices = InputNotices(topology: requestedMute ? [] : batch.topology)
+            return (topologyRevision, batch)
         }
-        // A change delivered during enumeration invalidates its IDs too.
-        // An explicit release can target a known UID after launch. A deferred
-        // release has no fresh authorization to move it during partial discovery.
-        let deferred = !requestedMute && discovery?.attempt != 0
-        var inventory = identifiedInventory(deferredClaims: deferred ? owners ?? [] : [])
+        let protectClaims = !requestedMute && discovery?.attempt != 0
+        var inventory = identifiedInventory(deferredClaims: protectClaims ? owners ?? [] : [])
         let renewingListeners = requestedMute && observeTopology(revision: revision, objects: notices.topology)
+        // Re-evaluate after each process query, which can replace the inventory.
         var devices: [InputDevice] {
-            guard let inventory else { return [] }
-            guard let discovery, discovery.attempt > 0 else { return inventory.devices }
-            guard inventory.unresolvedIDs.isEmpty else { return [] }
-            return inventory.devices.filter { device in
-                discovery.inputs.contains(device)
-                    && owners?.contains(device.uid) == true && savedControls?[device.uid]?.isEmpty == false
+            let live = inventory?.devices ?? []
+            guard let discovery, discovery.attempt > 0 else { return live }
+            guard inventory?.unresolvedIDs.isEmpty == true else { return [] }
+            return live.filter {
+                owners?.contains($0.uid) == true && savedControls?[$0.uid]?.isEmpty == false
+                    && discovery.inputs.contains($0)
             }
         }
         let trackControls = requestedMute && defaults.bool(forKey: DefaultsKey.micMuteFollowCallApps)
             && canFollowCallApps(in: audioGeneration)
-        var initialClaims = mutedDevices ?? []
-        var recoveredControls: [String: [String: Double]] = [:]
-        var requiresManualCheck = false
-        // Older mute sweeps saved the new input's levels before appending its
-        // UID. An active, UID-tracked mute can recover those named records.
-        if let owners, defaults.bool(forKey: DefaultsKey.micMuteActive) {
-            let captures = Set((savedControls ?? [:]).keys).union((savedVolumes ?? [:]).keys)
-                .union((savedChannelVolumes ?? [:]).keys)
-            initialClaims += captures.subtracting(owners).sorted()
-        }
-        for uid in initialClaims {
-            if var snapshot = savedControls?[uid] {
-                // Earlier migrations could infer bare element 0 from the UID
-                // level. A selector-qualified master has its own provenance.
-                if snapshot.removeValue(forKey: "0") != nil {
-                    if !snapshot.isEmpty { recoveredControls[uid] = snapshot }
-                    requiresManualCheck = true
-                }
-                if snapshot.isEmpty { initialClaims.removeAll { $0 == uid } }
-                continue
-            }
-            let channels = savedChannelVolumes?[uid]
-            guard savedVolumes?[uid] != nil || channels != nil else { continue }
-            // The UID level was the first readable gain. Those reads could
-            // come from a virtual main, a scalar main, or any channel.
-            if savedVolumes?[uid] != nil { requiresManualCheck = true }
-            let named = channels?.filter { key, level in
-                guard let element = UInt32(key), element > 0 else { return false }
-                return String(element) == key && (0...1).contains(level)
-            } ?? [:]
-            if named.count != (channels?.count ?? 0) { requiresManualCheck = true }
-            if !named.isEmpty {
-                recoveredControls[uid] = named
-            } else {
-                initialClaims.removeAll { $0 == uid }
-            }
-        }
-        let claimsWithRecords = Set(initialClaims)
+        var (initialClaims, recovered, requiresManualCheck) = journal.recoverClaims()
+        let eligible = owners == nil ? nil : Set(initialClaims)
         func claimed<Value>(_ records: [String: Value]?) -> [String: Value] {
-            guard owners != nil else { return records ?? [:] }
-            return records?.filter { claimsWithRecords.contains($0.key) } ?? [:]
+            let entries = records ?? [:]
+            guard let eligible else { return entries }
+            return entries.filter { eligible.contains($0.key) }
         }
-        let initialVolumes = claimed(savedVolumes)
-        let initialChannelVolumes = claimed(savedChannelVolumes)
-        var protectedChannels = claimed(savedProtection)
-        var initialControls = claimed(savedControls).merging(recoveredControls) { _, recovered in recovered }
+        let initialVolumes = claimed(journal.volumes)
+        let initialChannelVolumes = claimed(journal.channels)
+        var protectedChannels = claimed(journal.protection)
+        var initialControls = claimed(recovered)
         let pending = Self.pendingLegacyRestore
-        // Before 3.2 the default input had no persisted identity. Even the
-        // first UID read after an upgrade could already belong to a replacement.
-        let unidentified = pending.map { $0.uid == nil }
-            ?? (mutedDevices == nil && defaults.bool(forKey: DefaultsKey.micMuteActive))
-        if unidentified { requiresManualCheck = true }
-        var remaining = unidentified ? nil : pending
-        if let uid = remaining?.uid, owners?.contains(uid) == false { remaining = nil }
-        if var legacy = remaining, let uid = legacy.uid, let device = devices.first(where: { $0.uid == uid }) {
-            let controls = legacy.resolve(on: device.id)
-            if Self.inputUID(of: device.id) == uid {
-                remaining = legacy.isPending ? legacy : nil
-                if !controls.isEmpty {
-                    initialControls[uid, default: [:]].merge(controls) { saved, _ in saved }
-                }
-                if remaining != nil || initialControls[uid] != nil {
-                    if !initialClaims.contains(uid) { initialClaims.append(uid) }
-                } else {
-                    initialClaims.removeAll { $0 == uid }
+        var remaining = pending
+        // Never associate a pre-UID default with the first device seen today.
+        if let uid = pending?.uid {
+            if owners?.contains(uid) == false {
+                remaining = nil
+            } else if var legacy = pending, let input = devices.first(where: { $0.uid == uid }) {
+                let resolved = legacy.resolve(on: input.id)
+                if Self.inputUID(of: input.id) == uid {
+                    remaining = legacy.isPending ? legacy : nil
+                    for (key, value) in resolved where initialControls[uid]?[key] == nil {
+                        initialControls[uid, default: [:]][key] = value
+                    }
+                    if remaining == nil && initialControls[uid] == nil { initialClaims.removeAll { $0 == uid } }
+                    else if !initialClaims.contains(uid) { initialClaims.append(uid) }
                 }
             }
+        } else if pending != nil || (owners == nil && defaults.bool(forKey: DefaultsKey.micMuteActive)) {
+            remaining = nil
+            requiresManualCheck = true
         }
         var evidence = notices.controls
         var checksLeft = trackControls && followingCallApps && observedInputs?.isEmpty == false ? 3 : 0
         var invalidated = false
         var follow = false
-        func sameConnection(_ device: InputDevice) -> Bool {
-            // An object ID can be recycled before the device-list notification arrives.
-            Self.inputUID(of: device.id) == device.uid && callbackLock.withLock {
-                self.audioGeneration == audioGeneration && topologyRevision == revision
-            }
+        func sameConnection(_ input: InputDevice) -> Bool {
+            guard Self.inputUID(of: input.id) == input.uid else { return false }
+            return callbackLock.withLock { self.audioGeneration == audioGeneration && topologyRevision == revision }
         }
-        func isCurrent(_ device: InputDevice) -> Bool {
-            guard !invalidated, (!requestedMute || follow || !Self.releasePending),
-                  sameConnection(device), inputVolumeLock.withLock({ sweepRequest == request })
-            else {
-                invalidated = true
-                return false
-            }
-            return true
+        func isCurrent(_ input: InputDevice) -> Bool {
+            if invalidated { return false }
+            let permitted = !requestedMute || follow || !Self.releasePending
+            let valid = permitted && sameConnection(input) && inputVolumeLock.withLock { sweepRequest == request }
+            invalidated = !valid
+            return valid
         }
-        // Only registrations suspended by our own writes can resume here.
-        // A new listener still needs its first silent baseline after installation.
-        var suspended: ControlNotices = [:]
+
+        // Paused tokens belong to this sweep only. Newly installed tokens
+        // must wait for their own verified read before supplying evidence.
+        var suspended = ControlNotices()
         var writeObservers: [InputDevice: Set<UnsafeMutableRawPointer>]?
         var checking = false
-        // Caller holds callbackLock. Only deliveries after this reading count.
-        func confirmSilence(_ listener: DeviceListener) {
-            guard self.audioGeneration == audioGeneration, topologyRevision == revision,
-                  listObservationGeneration == audioGeneration, !resetObservationMissing else { return }
-            unverifiedWrites[listener] = nil
-            guard checking, !unverifiedWrites.keys.contains(where: { $0.device == listener.device }),
-                  let token = suspended.removeValue(forKey: listener),
-                  callbackBindings[token] == listener else { return }
-            confirmedControlClients.insert(token)
-        }
-        func readForMute(_ device: AudioDeviceID, _ address: AudioObjectPropertyAddress) -> Double? {
-            let value = Self.controlValue(of: device, at: address)
-            guard (!suspended.isEmpty || !unverifiedWrites.isEmpty), let value else { return value }
-            let listener = DeviceListener(device: device, selector: address.mSelector,
-                                         scope: address.mScope, element: address.mElement)
-            if listener.isClosed(value) && (suspended[listener] != nil || unverifiedWrites[listener] != nil) {
-                callbackLock.withLock { confirmSilence(listener) }
-            }
-            return value
-        }
-        // Caller holds callbackLock. A master setter may also affect its aliases.
-        func suspendControls(on device: AudioDeviceID, keeping quiet: Set<DeviceListener>) {
-            confirmedControlClients = confirmedControlClients.filter { token in
-                guard let binding = callbackBindings[token] else { return false }
-                guard binding.device == device && !quiet.contains(binding) else { return true }
-                suspended[binding] = token
-                return false
-            }
-        }
-        func didWrite(_ listener: DeviceListener, matchedTarget: Bool) {
-            guard !matchedTarget || suspended[listener] != nil || unverifiedWrites[listener] != nil else { return }
-            if !matchedTarget, let device = devices.first(where: { $0.id == listener.device }) {
-                if writeObservers == nil { writeObservers = installedControlClients() }
-                unverifiedWrites[listener] = UnverifiedWrite(uid: device.uid, observers: writeObservers?[device] ?? [])
-            }
+        func confirmSilence(_ key: DeviceListener) {
             callbackLock.withLock {
-                if matchedTarget {
-                    confirmSilence(listener)
-                } else {
-                    // A driver can echo an ignored setter through any alias.
-                    suspendControls(on: listener.device, keeping: [])
-                    pendingNotices.controls = pendingNotices.controls.filter { $0.key.device != listener.device }
+                guard audioGeneration == self.audioGeneration, topologyRevision == revision,
+                      audioGeneration == listObservationGeneration, !resetObservationMissing else { return }
+                unverifiedWrites[key] = nil
+                if !checking || unverifiedWrites.keys.contains(where: { $0.device == key.device }) { return }
+                if let token = suspended.removeValue(forKey: key), callbackBindings[token] == key {
+                    confirmedControlClients.insert(token)
                 }
             }
         }
-        func verifiedQuiet(_ device: InputDevice, _ quiet: InputControls) -> Bool {
-            // The aggregate reading can skip a channel switch when the main
-            // switch is engaged. Recheck any outstanding address directly.
-            for (listener, write) in unverifiedWrites where listener.device == device.id && write.uid == device.uid {
-                _ = readForMute(device.id, listener.address)
-                if unverifiedWrites[listener] != nil { return false }
+        func readForMute(_ id: AudioDeviceID, _ address: AudioObjectPropertyAddress) -> Double? {
+            guard let value = Self.controlValue(of: id, at: address) else { return nil }
+            if !suspended.isEmpty || !unverifiedWrites.isEmpty {
+                let key = Self.listener(id, address)
+                if key.isClosed(value), suspended[key] != nil || unverifiedWrites[key] != nil { confirmSilence(key) }
             }
-            if observedInputs?.contains(device) == true && (quietInputs[device] == nil || !checking) {
-                // A recovered input can receive a click while the HAL is
-                // still preparing the mute of another input.
-                quietInputs[device] = quiet
-                confirmQuietControls(revision: revision, adding: device)
+            return value
+        }
+        // Caller holds callbackLock. A master setter can affect every alias.
+        func pause(_ id: AudioDeviceID, except quiet: Set<DeviceListener>) {
+            for token in confirmedControlClients {
+                guard let key = callbackBindings[token] else {
+                    confirmedControlClients.remove(token)
+                    continue
+                }
+                if key.device == id && !quiet.contains(key) {
+                    suspended[key] = token
+                    confirmedControlClients.remove(token)
+                }
             }
+        }
+        func didWrite(_ key: DeviceListener, matchedTarget: Bool) {
+            if matchedTarget {
+                if suspended[key] != nil || unverifiedWrites[key] != nil { confirmSilence(key) }
+                return
+            }
+            if let input = devices.first(where: { $0.id == key.device }) {
+                if writeObservers == nil { writeObservers = installedControlClients() }
+                unverifiedWrites[key] = UnverifiedWrite(uid: input.uid, observers: writeObservers?[input] ?? [])
+            }
+            callbackLock.withLock {
+                pause(key.device, except: [])
+                pendingNotices.controls = pendingNotices.controls.filter { $0.key.device != key.device }
+            }
+        }
+        func verifiedQuiet(_ input: InputDevice, _ state: InputControls) -> Bool {
+            // A closed master can short-circuit the normal channel read.
+            for (key, pending) in unverifiedWrites where key.device == input.id && pending.uid == input.uid {
+                _ = readForMute(input.id, key.address)
+                guard unverifiedWrites[key] == nil else { return false }
+            }
+            guard observedInputs?.contains(input) == true, quietInputs[input] == nil || !checking else { return true }
+            quietInputs[input] = state
+            confirmQuietControls(revision: revision, adding: input)
             return true
         }
-        // One budget covers both detection and the preparation of every HAL
-        // write. At the limit enforce mute from a fresh read and re-arm only
-        // after silence has been verified.
-        func takeLateNotices(beforeWriting control: DeviceListener? = nil,
-                             quiet: Set<DeviceListener>? = nil, checking: Bool = true) -> ControlNotices {
-            let client = control.flatMap { deviceListeners[$0]?.lifetime.client }
+        func takeLateNotices(beforeWriting key: DeviceListener? = nil, quiet: Set<DeviceListener>? = nil,
+                             checking: Bool = true) -> ControlNotices {
+            let token = key.flatMap { deviceListeners[$0]?.lifetime.client }
             return callbackLock.withLock {
-                // A structural delivery wins over a control delivery even after the UID read.
-                if control != nil && (audioGeneration != self.audioGeneration || revision != topologyRevision) {
+                if key != nil && (self.audioGeneration != audioGeneration || topologyRevision != revision) {
                     invalidated = true
                     return [:]
                 }
                 guard checking else { return [:] }
-                let late = pendingNotices.controls
-                pendingNotices.controls.removeAll()
-                if late.isEmpty {
-                    // A notification from our setter is not a call's unmute.
-                    // A master or switch can also notify its channel aliases.
-                    if let control, let quiet {
-                        suspendControls(on: control.device, keeping: quiet)
-                    }
-                    if let control, let client, confirmedControlClients.remove(client) != nil {
-                        suspended[control] = client
-                    }
-                } else if checksLeft == 0 {
-                    confirmedControlClients.removeAll()
+                let events = pendingNotices.controls
+                pendingNotices.controls = [:]
+                if !events.isEmpty {
+                    // At the budget limit, re-establish silence from fresh readings.
+                    if checksLeft == 0 { confirmedControlClients.removeAll() }
+                    return events
                 }
-                return late
+                if let key {
+                    if let quiet { pause(key.device, except: quiet) }
+                    if let token, confirmedControlClients.remove(token) != nil { suspended[key] = token }
+                }
+                return [:]
             }
         }
         var partial: MuteOutcome?
         var callOpenings: Set<DeviceListener> = []
         var committedCallRelease = false
-        var checkpointedRelease = false
-        func recordRelease(_ value: Any, for uid: String, releasing id: String? = nil) {
-            Self.setControlRecord(value, for: uid, releasing: id)
-            checkpointedRelease = true
-        }
+
         func acceptCallRelease() -> String? {
             guard follow && !committedCallRelease, let muteRequestID else { return nil }
             return inputVolumeLock.withLock {
@@ -1039,164 +1151,106 @@ final class MicMuteService: ObservableObject {
         func recordReleaseProgress(_ uid: String, _ residual: [String: Double], _ protection: [UInt32]?,
                                    _ unverified: Set<String>, _ wrote: Bool, _ opened: Bool) {
             let released = opened ? acceptCallRelease() : nil
-            guard released != nil || wrote || residual != savedControls?[uid] || protection != savedProtection[uid]
-                    || unverified != (liveCheckpoints[uid]?.unverified ?? [])
-                    || (pending?.uid == uid && remaining != pending) else { return }
-            let checkpoint = ReleaseCheckpoint(controls: residual, protectedChannels: protection ?? [],
-                                               legacy: remaining?.uid == uid ? remaining : nil,
-                                               unverified: unverified.isEmpty ? nil : unverified)
-            liveCheckpoints[uid] = unverified.isEmpty ? nil : checkpoint
-            recordRelease(checkpoint.storedValue, for: uid, releasing: released)
+            let changed = residual != savedControls?[uid] || protection != journal.protection[uid]
+                || unverified != (journal.checkpoints[uid]?.unverified ?? [])
+                || (pending?.uid == uid && remaining != pending)
+            guard wrote || changed || released != nil else { return }
+            let entry = ReleaseCheckpoint(controls: residual, protectedChannels: protection ?? [],
+                                          legacy: remaining?.uid == uid ? remaining : nil,
+                                          unverified: unverified.isEmpty ? nil : unverified)
+            journal.checkpoints[uid] = unverified.isEmpty ? nil : entry
+            journal.checkpoint(entry.storedValue, for: uid, releasing: released)
         }
         var outcome: MuteOutcome
-        var persistedControls = savedControls
-        var persistedClaims = mutedDevices
-        var claimsBeforeCapture = mutedDevices
-        func persistClaims(_ owners: [String]?) {
-            guard owners != persistedClaims else { return }
-            if let owners { defaults.set(owners, forKey: DefaultsKey.micMuteMutedDevices) }
-            else { defaults.removeObject(forKey: DefaultsKey.micMuteMutedDevices) }
-            persistedClaims = owners
-        }
-        func persistControls(_ targets: [String: [String: Double]]?, replacingCheckpoint: Bool = false) {
-            guard replacingCheckpoint || targets != persistedControls else { return }
-            let released = Self.releasedRequestID
-            if targets != nil || released != nil {
-                var records: [String: Any] = targets ?? [:]
-                records[Self.callReleaseKey] = released
-                for (uid, var checkpoint) in liveCheckpoints {
-                    guard let current = targets?[uid] else { continue }
-                    guard let uncertain = checkpoint.unverified?.intersection(current.keys), !uncertain.isEmpty else { continue }
-                    checkpoint.unverified = uncertain
-                    checkpoint.controls = current
-                    records[uid] = checkpoint.storedValue
-                }
-                defaults.set(records, forKey: DefaultsKey.micMuteSavedControls)
-            } else { defaults.removeObject(forKey: DefaultsKey.micMuteSavedControls) }
-            persistedControls = targets
-        }
         let continuingMute = defaults.bool(forKey: DefaultsKey.micMuteActive)
         func claimCapture(_ device: InputDevice) {
-            guard persistedClaims?.contains(device.uid) != true else { return }
-            var owners = persistedClaims ?? initialClaims
-            if !owners.contains(device.uid) { owners.append(device.uid) }
-            persistClaims(owners)
+            journal.claim(device.uid, startingWith: initialClaims)
         }
-        func captureControls(_ device: InputDevice, _ snapshot: [String: Double]) -> Bool {
-            guard persistedControls?[device.uid] != snapshot || persistedClaims?.contains(device.uid) != true else { return true }
-            guard isCurrent(device) else { return false }
-            // Start tracking before any modern snapshot can reach preferences.
-            if persistedClaims == nil {
-                var owners = initialClaims
-                if let uid = remaining?.uid, !owners.contains(uid) { owners.append(uid) }
-                claimsBeforeCapture = owners
-                persistClaims(owners)
-            }
-            var captures = persistedControls ?? [:]
-            captures[device.uid] = snapshot
-            persistControls(captures)
-            // Hot-plugged inputs join an active mute. On first activation a new
-            // input joins only after a setter returns a possible change.
-            if continuingMute { claimCapture(device) }
-            return true
+        func captureControls(_ device: InputDevice, _ snapshot: Levels) -> Bool {
+            journal.capture(device, levels: snapshot, initial: initialClaims, legacy: remaining?.uid,
+                            active: continuingMute, isCurrent: isCurrent)
         }
+        let initial = MuteOutcome(applied: false, savedVolumes: initialVolumes,
+                                  savedChannelVolumes: initialChannelVolumes, savedControls: initialControls,
+                                  mutedDevices: initialClaims)
+        let authorization = MuteAuthorization(
+            isCurrent: isCurrent, capture: captureControls, claim: claimCapture,
+            beforeWrite: { property, quiet in
+                evidence = takeLateNotices(beforeWriting: property, quiet: quiet, checking: checking)
+                return evidence.isEmpty && !invalidated
+            }, didWrite: didWrite, verifiedQuiet: verifiedQuiet
+        )
+
+        // One budget covers both detection and deliveries racing a setter.
+        // With the budget exhausted a final pass enforces mute unconditionally.
         while true {
-            let levels = partial?.savedVolumes ?? initialVolumes
-            let channels = partial?.savedChannelVolumes ?? initialChannelVolumes
-            var controls = partial?.savedControls ?? initialControls
-            var claims = partial?.mutedDevices ?? initialClaims
+            var readings = [InputDevice: InputControls]()
             checking = checksLeft > 0
-            var readings: [InputDevice: InputControls] = [:]
             if checking {
                 checksLeft -= 1
-                let opened = callAppOpenings(in: &inventory, owned: Set(mutedDevices ?? []), notices: evidence, read: readForMute,
-                                             readings: &readings)
+                let candidates = callAppOpenings(in: &inventory, owned: owners ?? [], notices: evidence,
+                                                 read: readForMute, readings: &readings)
                 evidence = takeLateNotices()
-                if !evidence.isEmpty {
-                    evidence.merge(opened) { delivered, _ in delivered }
+                guard evidence.isEmpty else {
+                    evidence.merge(candidates) { newer, _ in newer }
                     continue
                 }
-                follow = !opened.isEmpty && defaults.bool(forKey: DefaultsKey.micMuteFollowCallApps)
-                    && inputVolumeLock.withLock { sweepRequest == request }
-                    && canFollowCallApps(in: audioGeneration, revision: revision)
-                if follow { callOpenings = Set(opened.keys) }
-            }
-            // Call detection may refresh the inventory. Resolve the old
-            // records against the devices present before either path writes.
-            for device in devices where claims.contains(device.uid) {
-                if let stereo = Self.classifyLegacyChannels(controls[device.uid], on: device.id) {
-                    guard isCurrent(device) else { break }
-                    controls[device.uid] = stereo.controls
-                    if stereo.needsManualCheck { requiresManualCheck = true }
-                    continue
-                }
-                // v3.4.3 could record only a UID after closing its master
-                // switch. A gain cannot verify that switch's release.
-                guard device.uid != remaining?.uid, controls[device.uid] == nil,
-                      levels[device.uid] == nil, channels[device.uid] == nil else { continue }
-                let native = Self.legacySwitchSnapshot(device)
-                guard isCurrent(device) else { break }
-                if let native {
-                    controls[device.uid] = native
-                } else {
-                    claims.removeAll { $0 == device.uid }
-                    requiresManualCheck = true
+                if !candidates.isEmpty, defaults.bool(forKey: DefaultsKey.micMuteFollowCallApps),
+                   inputVolumeLock.withLock({ sweepRequest == request }),
+                   canFollowCallApps(in: audioGeneration, revision: revision) {
+                    follow = true
+                    callOpenings = Set(candidates.keys)
                 }
             }
-            // Keep the reminder before a verified release can retire its legacy evidence.
+            var source = partial ?? initial
+            let currentDevices = devices
+            if source.classify(currentDevices, pendingUID: remaining?.uid, isCurrent: isCurrent) {
+                requiresManualCheck = true
+            }
             if requiresManualCheck && defaults.object(forKey: DefaultsKey.micMuteManualCheckNeeded) as? Bool != true {
                 defaults.set(true, forKey: DefaultsKey.micMuteManualCheckNeeded)
             }
-            if !requestedMute || follow {
-                // Known controls can be released even while another legacy
-                // reading is pending. Never run a fallback for that unknown.
-                let targets = remaining.map { pending in
-                    devices.filter { $0.uid != pending.uid || controls[$0.uid] != nil }
-                } ?? devices
-                if let inventory {
-                    // A global list echo can renew subscriptions on the same
-                    // input. Only confirmed removal retires its write budget.
-                    let connected = Set(inventory.devices)
-                    attemptedRestores = attemptedRestores.filter { connected.contains($0.key) || inventory.unresolvedIDs.contains($0.key.id) }
+
+            if requestedMute && !follow {
+                // A pending legacy master may still alias the modern gains.
+                let inputs = currentDevices.filter { $0.uid != remaining?.uid }
+                outcome = Self.mute(inputs, retries: partial?.retries ?? retries, now: uptime(),
+                                    savedVolumes: source.savedVolumes, savedChannelVolumes: source.savedChannelVolumes,
+                                    savedControls: source.savedControls, mutedDevices: source.mutedDevices,
+                                    trackControls: trackControls, readings: readings,
+                                    read: readForMute, authorize: authorization)
+                if invalidated {
+                    partial = outcome
+                    break
                 }
-                outcome = Self.unmute(targets, savedVolumes: levels, savedChannelVolumes: channels, savedControls: controls,
-                                      mutedDevices: claims, protectedChannels: &protectedChannels, attempts: &attemptedRestores,
-                                      now: uptime(), callOpenings: callOpenings,
-                                      unverifiedControls: liveCheckpoints.compactMapValues(\.unverified),
-                                      willWrite: { recordRelease(Self.changingControls, for: $0) },
-                                      didCheck: recordReleaseProgress,
-                                      isCurrent: isCurrent, canVerify: sameConnection)
-                if follow && !outcome.applied && inputVolumeLock.withLock({ sweepRequest == request }) {
-                    // A rejected automatic release keeps mute active. A
-                    // pending reapply still needs the complete pre-mute mix.
-                    outcome.savedControls.merge(controls) { _, original in original }
-                }
-                outcome.followedCallApp = follow
-                break
-            }
-            let authorize = MuteAuthorization(isCurrent: isCurrent, capture: captureControls, claim: claimCapture, beforeWrite: { listener, quiet in
-                evidence = takeLateNotices(beforeWriting: listener, quiet: quiet, checking: checking)
-                return !invalidated && evidence.isEmpty
-            }, didWrite: didWrite, verifiedQuiet: verifiedQuiet)
-            // Modern setters can move aliases on the same mic. Wait until
-            // its legacy readings are resolved before making those writes.
-            let targets = devices.filter { $0.uid != remaining?.uid }
-            outcome = Self.mute(targets, retries: partial?.retries ?? retries, now: uptime(), savedVolumes: levels,
-                                savedChannelVolumes: channels, savedControls: controls, mutedDevices: claims,
-                                trackControls: trackControls, readings: readings,
-                                read: readForMute, authorize: authorize)
-            if invalidated {
-                // The queued request must enumerate the new connection before
-                // applying a saved level or closing another control.
+                guard checking else { break }
+                if evidence.isEmpty { evidence = takeLateNotices() }
+                guard !evidence.isEmpty else { break }
                 partial = outcome
-                break
+                continue
             }
-            if !checking { break }
-            // A control read as quiet needs no setter. A click delivered after
-            // that read still belongs to the existing baseline until publication.
-            if evidence.isEmpty { evidence = takeLateNotices() }
-            if evidence.isEmpty { break }
-            partial = outcome
+
+            // Drop budgets only for confirmed removals.
+            if let inventory {
+                let connected = Set(inventory.devices)
+                attemptedRestores = attemptedRestores.filter { device, _ in
+                    inventory.unresolvedIDs.contains(device.id) || connected.contains(device)
+                }
+            }
+            let inputs = currentDevices.filter { $0.uid != remaining?.uid || source.savedControls[$0.uid] != nil }
+            outcome = Self.unmute(inputs, savedVolumes: source.savedVolumes,
+                                  savedChannelVolumes: source.savedChannelVolumes, savedControls: source.savedControls,
+                                  mutedDevices: source.mutedDevices, protectedChannels: &protectedChannels,
+                                  attempts: &attemptedRestores, now: uptime(), callOpenings: callOpenings,
+                                  unverifiedControls: journal.checkpoints.compactMapValues(\.unverified),
+                                  willWrite: { journal.checkpoint(Self.changingControls, for: $0) },
+                                  didCheck: recordReleaseProgress, isCurrent: isCurrent, canVerify: sameConnection)
+            if follow && !outcome.applied && inputVolumeLock.withLock({ sweepRequest == request }) {
+                // Keep the pre-mute mix for a rejected call release.
+                outcome.savedControls.merge(source.savedControls) { _, saved in saved }
+            }
+            outcome.followedCallApp = follow
+            break
         }
         let muted = requestedMute && !follow
         outcome.requiresManualLegacyRestore = requiresManualCheck
@@ -1205,112 +1259,28 @@ final class MicMuteService: ObservableObject {
             outcome.failed = true
             if muted { outcome.applied = true }
         }
-        if muted {
-            // A peer refusing mute cannot authorize an older release when
-            // an input we still owe returns.
-            if !outcome.applied && !outcome.mutedDevices.isEmpty {
-                outcome.applied = true
-                outcome.failed = true
-            }
-            if !outcome.failed, let inventory, !Self.coversInventory(inventory, confirmed: outcome.confirmedInputs) {
-                outcome.failed = true
-            }
-            if outcome.applied && !outcome.failed && inventory?.unresolvedIDs.isEmpty == true {
-                outcome.confirmedInputRevision = revision
-            }
-            // A control can open between the mute and its listener's installation
-            // or renewal. Recheck once after subscribing to cover that interval.
-            outcome.checkNewInputs = renewingListeners
-            quietInputs = outcome.quietInputs.filter { observedInputs?.contains($0.key) == true }
-        } else {
-            if outcome.applied || !keepRetriesIfUnmuteFails {
-                quietInputs.removeAll()
-                unverifiedWrites.removeAll()
-                observedInputs = nil
-                observedDeviceListChange = nil
-            } else {
-                // A refused restore can still release a switch or change one
-                // channel. Check what remains closed before showing active mute.
-                var confirmedInputs: Set<InputDevice> = []
-                quietInputs = devices.reduce(into: [:]) { result, device in
-                    let current = Self.inputControls(device.id, readSwitch: true)
-                    if current.isSilenced {
-                        confirmedInputs.insert(device)
-                        if quietInputs[device] != nil { result[device] = current }
-                    }
-                }
-                if let inventory, !devices.isEmpty, inventory.unresolvedIDs.isEmpty,
-                   Self.coversInventory(inventory, confirmed: confirmedInputs) {
-                    outcome.confirmedInputRevision = revision
-                }
-            }
-        }
-        // A sweep that reached nothing leaves the record alone: it is what a
-        // later unmute needs to put every level back. A record that did not
-        // change is not written again: every write tells the whole app that
-        // preferences changed, and a re-assert usually changes nothing.
-        // An automatic release interrupted by a reset must not discard the
-        // saved levels needed to reassert the user's original mute.
+        reconcileSilence(&outcome, muted: muted, retainOnFailure: keepRetriesIfUnmuteFails,
+                         inventory: inventory, devices: devices, revision: revision, renewing: renewingListeners)
         if outcome.applied && !invalidated && audioGeneration == currentAudioGeneration, let id = acceptCallRelease() {
-            recordRelease(id, for: Self.callReleaseKey)
+            journal.checkpoint(id, for: Self.callReleaseKey)
         }
         let releaseInterrupted = follow && !committedCallRelease && !outcome.applied
             && (invalidated || audioGeneration != currentAudioGeneration) && inputVolumeLock.withLock({ sweepRequest == request })
-        var record = partial
-        let restoredControls = !muted && (outcome.savedControls != (savedControls ?? [:]) || protectedChannels != savedProtection)
-        let migrationChanged = remaining != pending || requiresManualCheck
-        if !releaseInterrupted && (outcome.applied || partial != nil || migrationChanged || restoredControls) {
-            record = outcome
-        }
+        let restored = !muted && (outcome.savedControls != (savedControls ?? [:]) || protectedChannels != journal.protection)
+        let keep = outcome.applied || partial != nil || remaining != pending || requiresManualCheck || restored
+        let record = !releaseInterrupted && keep ? outcome : partial
         if let record {
             let owed = Set(record.mutedDevices)
-            claimedInputs = claimedInputs.filter { owed.contains($0.uid) }
-            if let inventory, muted {
-                claimedInputs = claimedInputs.filter { inventory.unresolvedIDs.contains($0.id) || inventory.inactiveIDs.contains($0.id) }
+            if muted, let inventory {
+                let uncertain = inventory.unresolvedIDs.union(inventory.inactiveIDs)
+                claimedInputs = claimedInputs.filter { uncertain.contains($0.id) && owed.contains($0.uid) }
                 claimedInputs.formUnion(inventory.devices.filter { owed.contains($0.uid) })
+            } else {
+                claimedInputs = claimedInputs.filter { owed.contains($0.uid) }
             }
-            if let submitted = persistedClaims, submitted != claimsBeforeCapture {
-                // Retire rejected captures before deleting their exact snapshot.
-                // A bare UID was the old format for a native switch we closed.
-                let keep = Set(record.mutedDevices).union(claimsBeforeCapture ?? [])
-                persistClaims(submitted.filter { keep.contains($0) })
-            }
-            if !releaseInterrupted && protectedChannels != savedProtection {
-                defaults.set(protectedChannels, forKey: DefaultsKey.micMuteProtectedChannels)
-            }
-            if !checkpointedRelease {
-                persistControls(record.savedControls)
-            }
-            if remaining != pending {
-                if let remaining {
-                    if let data = try? JSONEncoder().encode(remaining) {
-                        defaults.set(data, forKey: DefaultsKey.micMutePendingLegacyControls)
-                    }
-                } else {
-                    defaults.removeObject(forKey: DefaultsKey.micMutePendingLegacyControls)
-                }
-            }
-            persistClaims(record.mutedDevices)
-            // Retire a UID before clearing the old gain maps. A UID alone
-            // was also the on-disk record of a successful native switch mute.
-            if savedVolumes != record.savedVolumes {
-                defaults.set(record.savedVolumes, forKey: DefaultsKey.micMuteSavedVolumes)
-            }
-            if savedChannelVolumes != record.savedChannelVolumes {
-                defaults.set(record.savedChannelVolumes, forKey: DefaultsKey.micMuteSavedChannelVolumes)
-            }
-            // The global level has no UID. Future devices must only use
-            // their own saved controls and levels.
-            if defaults.object(forKey: DefaultsKey.micMuteSavedVolume) != nil {
-                defaults.removeObject(forKey: DefaultsKey.micMuteSavedVolume)
-            }
-            // Keep each UID's checkpoint until every map that could reconstruct its old claim is settled.
-            if checkpointedRelease { persistControls(record.savedControls, replacingCheckpoint: true) }
-        } else {
-            // A completely rejected or superseded setter leaves no new claim.
-            persistClaims(claimsBeforeCapture)
-            persistControls(savedControls, replacingCheckpoint: checkpointedRelease)
         }
+        journal.settle(record, protection: releaseInterrupted ? nil : protectedChannels,
+                       previous: pending, pending: remaining)
         // The old UID's snapshot is durable before the replacement is enumerated.
         // Limit this immediate retry even when a driver keeps changing its identity.
         if invalidated, canRescan, audioGeneration == currentAudioGeneration,
@@ -1332,65 +1302,55 @@ final class MicMuteService: ObservableObject {
             outcome.followedCallApp = false
             return outcome
         }
-        // A missing input may come back by notification alone. The user may
-        // have closed a control the driver ignored, so retire the whole claim
-        // before a later sweep can reopen that control or a linked one.
-        if let discovery, !discovery.unconfirmed.isEmpty {
-            let absent = discovery.unconfirmed.intersection(outcome.mutedDevices).subtracting(devices.map(\.uid))
-            for uid in absent { Self.requireManualRestore(for: uid) }
-            outcome.mutedDevices.removeAll { absent.contains($0) }
-            claimedInputs = claimedInputs.filter { !absent.contains($0.uid) }
+        if let discovery {
+            reconcileDiscovery(discovery, present: devices, outcome: &outcome)
         }
-        // This check only visited inputs missing from the original release.
-        // A different input can still be waiting on the existing control timer.
-        if let discovery, discovery.attempt > 0, let deadline = retryDeadline, !attemptedRestores.isEmpty {
-            outcome.restoreRetryDeadline = min(outcome.restoreRetryDeadline ?? deadline, deadline)
+        let rejected = !muted && !outcome.applied && keepRetriesIfUnmuteFails
+        if rejected {
+            if follow { scheduleReapply() }
+        } else {
+            let retry = outcome.applied || keepRetriesIfUnmuteFails
+            updateRetries(retry ? outcome.retries : [:], restoreDeadline: outcome.restoreRetryDeadline)
         }
-        // Only a wholly rejected call release can retain the active mute's retry.
-        if muted || outcome.applied || !keepRetriesIfUnmuteFails {
-            updateRetries(outcome.applied || keepRetriesIfUnmuteFails ? outcome.retries : [:],
-                          restoreDeadline: outcome.restoreRetryDeadline)
-        } else if follow {
-            // A retry may have fired to discover this opening. Reassert the
-            // still-active mute and let the refusing driver resume its backoff.
-            scheduleReapply()
-        }
-        if audioGeneration == currentAudioGeneration {
-            updateInventoryRecovery(inventory, wanted: muted || !outcome.mutedDevices.isEmpty,
-                                    generation: audioGeneration)
-            if inventoryRetryWork == nil {
-                outcome.discovery = discovery?.retry(in: inventory, claims: outcome.mutedDevices, controls: savedControls)
-            }
+        guard audioGeneration == currentAudioGeneration else { return outcome }
+        let wanted = muted || !outcome.mutedDevices.isEmpty
+        updateInventoryRecovery(inventory, wanted: wanted, generation: audioGeneration)
+        if inventoryRetryWork == nil {
+            outcome.discovery = discovery?.retry(in: inventory, claims: outcome.mutedDevices, controls: savedControls)
         }
         return outcome
     }
 
+    private func reconcileDiscovery(_ discovery: ReleaseDiscovery, present: [InputDevice],
+                                    outcome: inout MuteOutcome) {
+        // An ignored setter and a user-closed control look identical after
+        // a disconnect. Require a manual check instead of opening either.
+        let missing = discovery.unconfirmed.subtracting(present.map(\.uid)).intersection(outcome.mutedDevices)
+        if !missing.isEmpty {
+            missing.forEach { Self.requireManualRestore(for: $0) }
+            outcome.mutedDevices.removeAll(where: missing.contains)
+            claimedInputs = claimedInputs.filter { !missing.contains($0.uid) }
+        }
+        guard discovery.attempt > 0, let pending = retryDeadline, !attemptedRestores.isEmpty else { return }
+        outcome.restoreRetryDeadline = min(pending, outcome.restoreRetryDeadline ?? pending)
+    }
+
     private func updateInventoryRecovery(_ inventory: InputInventory?, wanted: Bool, generation: UInt64) {
         guard let index = inventoryRetryIndex else { return }
-        if let inventory {
-            missingInputUIDs.subtract(inventory.devices.map(\.uid))
-            if !inventory.devices.isEmpty && inventory.unresolvedIDs.isEmpty && missingInputUIDs.isEmpty {
-                cancelInventoryRecovery()
-                return
-            }
-        }
-        guard wanted else {
-            cancelInventoryRecovery()
-            return
-        }
-        guard inventoryRetryWork == nil else { return }
-        guard index < Self.recoveryDelays.count else {
-            cancelInventoryRecovery()
-            return
-        }
-        let work = DispatchWorkItem { [weak self] in
+        if let inventory { missingInputUIDs.subtract(inventory.devices.map(\.uid)) }
+        let complete = inventory?.devices.isEmpty == false && inventory?.unresolvedIDs.isEmpty == true
+            && missingInputUIDs.isEmpty
+        if complete || !wanted { return cancelInventoryRecovery() }
+        if inventoryRetryWork != nil { return }
+        guard Self.recoveryDelays.indices.contains(index) else { return cancelInventoryRecovery() }
+        let timer = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.inventoryRetryWork = nil
-            if self.currentAudioGeneration == generation { self.scheduleReapply() }
+            if generation == self.currentAudioGeneration { self.scheduleReapply() }
         }
         inventoryRetryIndex = index + 1
-        inventoryRetryWork = work
-        halQueue.asyncAfter(deadline: .now() + Self.recoveryDelays[index], execute: work)
+        inventoryRetryWork = timer
+        halQueue.asyncAfter(deadline: .now() + Self.recoveryDelays[index], execute: timer)
     }
 
     private func cancelInventoryRecovery() {
@@ -1404,127 +1364,113 @@ final class MicMuteService: ObservableObject {
     /// the audio queue, keeping a single timer for the earliest due device.
     private func updateRetries(_ updated: ControlRetries, restoreDeadline: TimeInterval? = nil) {
         retries = updated
-        let next = restoreDeadline ?? updated.values.compactMap { $0.values.compactMap(\.scheduledDeadline).min() }.min()
-        guard next != retryDeadline else { return }
+        let earliest = restoreDeadline ?? updated.values.lazy.flatMap { $0.values }.compactMap(\.scheduledDeadline).min()
+        if retryDeadline == earliest { return }
         retryWork?.cancel()
-        retryWork = nil
-        retryDeadline = next
-        guard let next else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.retryDeadline = nil
-            self.retryWork = nil
-            self.scheduleReapply()
+        retryDeadline = earliest
+        retryWork = earliest.map { _ in
+            DispatchWorkItem { [weak self] in
+                self?.retryDeadline = nil
+                self?.retryWork = nil
+                self?.scheduleReapply()
+            }
         }
-        retryWork = work
-        halQueue.asyncAfter(deadline: .now() + max(0, next - uptime()), execute: work)
+        if let earliest, let retryWork {
+            halQueue.asyncAfter(deadline: .now() + max(0, earliest - uptime()), execute: retryWork)
+        }
     }
 
-    /// Main thread. Publishes one sweep.
+    private func scheduleDiscovery(_ check: ReleaseDiscovery, connection: UInt64) {
+        guard let lifetime = inputVolumeAdjustmentLifetime else { return }
+        let delay = Self.recoveryDelays[check.attempt - 1]
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let retry = { [weak self] in
+                guard let self, !self.wantsMute, Self.releasePending, self.hasOutstandingClaims,
+                      connection == self.currentAudioGeneration, lifetime == self.inputVolumeAdjustmentLifetime else { return }
+                self.apply(muted: false, announce: false, discovery: check)
+            }
+            if self.applyInFlight { self.pendingDiscovery = retry }
+            else { retry() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func publish(_ outcome: MuteOutcome, muted: Bool, generation: Int, connection: UInt64) -> Bool {
+        let accepted = outcome.applied || (!muted && !outcome.followedCallApp)
+        let active = accepted ? muted : isMuted
+        wantsMute = active
+        inputVolumeLock.withLock { inputVolumeBlocked = active }
+        if !accepted {
+            if active { return true }
+            guard publishActive(false, generation: generation) else { return false }
+            if hasOutstandingClaims { reapplyPending = true }
+            else { syncSystemListeners(wanted: false) }
+            return true
+        }
+        if active != isMuted { isMuted = active }
+        guard publishActive(active, generation: generation) else { return false }
+        if outcome.followedCallApp { halQueue.async { Self.setControlRecord(nil, for: Self.callReleaseKey) } }
+        syncListeners()
+        if let check = outcome.discovery { scheduleDiscovery(check, connection: connection) }
+        return true
+    }
+
+    private func warningFor(_ outcome: MuteOutcome, muted: Bool, confirmed: Bool) -> Warning? {
+        if isMuted { return confirmed ? nil : .muteUnconfirmed }
+        if outcome.requiresManualLegacyRestore || Self.needsManualCheck { return .manualRestore }
+        if outcome.restoreAttemptsExhausted { return .restoreExhausted }
+        return (!muted && outcome.failed) || hasOutstandingClaims ? .restoreUnconfirmed : nil
+    }
+
+    private func report(_ outcome: MuteOutcome, muted: Bool, confirmed: Bool, announce: Bool) {
+        let failed = outcome.failed || (muted && !confirmed)
+        let next = warningFor(outcome, muted: muted, confirmed: confirmed)
+        let changed = warning != next
+        if changed { warning = next }
+        if (changed && warning != nil) || (failed && announce) { NotchService.shared.retractMicrophoneNotice() }
+        let actionable = warning == .restoreExhausted || warning == .manualRestore
+        guard announce || (changed && actionable) else { return }
+        if failed || warning != nil {
+            let releaseWarning = actionable ? warning : nil
+            let notice: Warning = muted ? .muteUnconfirmed : (releaseWarning ?? .restoreUnconfirmed)
+            notice.showHUD()
+        } else if outcome.applied {
+            let notch = NotchService.shared
+            let displayed = notch.showMicrophone(muted: muted)
+            notch.reactMascot(muted ? .hush : .perk)
+            if !displayed {
+                QuickToolHUD.show(icon: muted ? "mic.slash.fill" : "mic.fill",
+                                  message: muted ? L10n.shared.s.micMutedHUD : L10n.shared.s.micUnmutedHUD)
+            }
+        }
+    }
+
     private func finish(_ outcome: MuteOutcome, muted: Bool, announce: Bool, generation: Int,
                         audioGeneration: UInt64) {
         guard generation == applyGeneration else { return }
-        if muted && Self.releasePending {
-            apply(muted: false, announce: announce)
-            return
-        }
-        if audioGeneration != currentAudioGeneration {
-            // Publish a manual request that already reached the hardware, or
-            // a call unmute that already restored it. Recheck with this intent
-            // even if the restarted server temporarily lists no inputs.
-            guard outcome.applied && (announce || outcome.followedCallApp) else {
-                apply(muted: wantsMute, announce: announce)
-                return
-            }
+        if muted && Self.releasePending { return apply(muted: false, announce: announce) }
+        let notify = announce || outcome.followedCallApp
+        if currentAudioGeneration != audioGeneration {
+            // Publish completed user actions even if the server restarted.
+            guard outcome.applied && notify else { return apply(muted: wantsMute, announce: announce) }
             reapplyPending = true
         }
         applyInFlight = false
-        // A listener cannot supersede a manual action or swallow its warning.
-        // Publish the result first, then recheck the latest desired state.
-        defer {
-            if generation == applyGeneration && (reapplyPending || outcome.checkNewInputs) {
-                reapplyPending = false
-                reapplyIfNeeded()
-            }
-            if !applyInFlight, let check = pendingDiscovery {
-                pendingDiscovery = nil
-                check()
-            }
+        let confirmed = callbackLock.withLock {
+            self.audioGeneration == audioGeneration && topologyRevision == outcome.confirmedInputRevision
         }
-        let controlsConfirmed = callbackLock.withLock {
-            audioGeneration == self.audioGeneration && outcome.confirmedInputRevision == topologyRevision
+        if publish(outcome, muted: muted, generation: generation, connection: audioGeneration) {
+            report(outcome, muted: muted, confirmed: confirmed, announce: notify)
         }
-        let failure = outcome.failed || (muted && !controlsConfirmed)
-        if outcome.applied || (!muted && !outcome.followedCallApp) {
-            wantsMute = muted
-            inputVolumeLock.withLock { inputVolumeBlocked = muted }
-            if isMuted != muted { isMuted = muted }
-            guard publishActive(muted, generation: generation) else { return }
-            if outcome.followedCallApp {
-                halQueue.async { Self.setControlRecord(nil, for: Self.callReleaseKey) }
-            }
-            syncListeners()
-            if let check = outcome.discovery, let lifetime = inputVolumeAdjustmentLifetime {
-                // Ordinary reads share the release lifetime. A new mute or
-                // teardown invalidates it, even before the next HAL sweep.
-                let retry = { [weak self] in
-                    guard let self, !self.wantsMute, Self.releasePending, self.hasOutstandingClaims,
-                          self.currentAudioGeneration == audioGeneration,
-                          self.inputVolumeAdjustmentLifetime == lifetime else { return }
-                    self.apply(muted: false, announce: false, discovery: check)
-                }
-                // A list callback may be publishing its own failed read.
-                // Finish that sweep before spending this attempt.
-                let work = DispatchWorkItem { [weak self] in
-                    if self?.applyInFlight == true { self?.pendingDiscovery = retry }
-                    else { retry() }
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.recoveryDelays[check.attempt - 1], execute: work)
-            }
-        } else {
-            // A failed reassertion or rejected call release keeps the published mute.
-            wantsMute = isMuted
-            inputVolumeLock.withLock { inputVolumeBlocked = isMuted }
-            if !isMuted {
-                guard publishActive(false, generation: generation) else { return }
-                if hasOutstandingClaims { reapplyPending = true }
-                else { syncSystemListeners(wanted: false) }
-            }
+        if generation == applyGeneration && (reapplyPending || outcome.checkNewInputs) {
+            reapplyPending = false
+            reapplyIfNeeded()
         }
-        let nextWarning: Warning?
-        if isMuted {
-            nextWarning = controlsConfirmed ? nil : .muteUnconfirmed
-        } else if outcome.requiresManualLegacyRestore || Self.needsManualCheck {
-            nextWarning = .manualRestore
-        } else if outcome.restoreAttemptsExhausted {
-            nextWarning = .restoreExhausted
-        } else if (!muted && outcome.failed) || hasOutstandingClaims {
-            nextWarning = .restoreUnconfirmed
-        } else {
-            nextWarning = nil
+        if !applyInFlight, let next = pendingDiscovery {
+            pendingDiscovery = nil
+            next()
         }
-        let changedWarning = warning != nextWarning
-        if changedWarning { warning = nextWarning }
-        if (changedWarning && warning != nil) || (failure && (announce || outcome.followedCallApp)) {
-            NotchService.shared.retractMicrophoneNotice()
-        }
-        let manualNotice = warning == .manualRestore || warning == .restoreExhausted ? warning : nil
-        guard announce || outcome.followedCallApp || (changedWarning && manualNotice != nil) else { return }
-        // Report a known failure even when no device could be changed. The
-        // whole sentence matters, and it is longer than the island's wings.
-        if failure || warning != nil {
-            let notice: Warning = muted ? .muteUnconfirmed : (manualNotice ?? .restoreUnconfirmed)
-            notice.showHUD()
-            return
-        }
-        guard outcome.applied else { return }
-        // With Dynamic Island on, the switch reports there like the volume,
-        // and the companion hushes or perks up, in its notice or where it is.
-        let shownInIsland = NotchService.shared.showMicrophone(muted: muted)
-        NotchService.shared.reactMascot(muted ? .hush : .perk)
-        guard !shownInIsland else { return }
-        QuickToolHUD.show(icon: muted ? "mic.slash.fill" : "mic.fill",
-                          message: muted ? L10n.shared.s.micMutedHUD : L10n.shared.s.micUnmutedHUD)
     }
 
     // MARK: - CoreAudio
@@ -1556,8 +1502,64 @@ final class MicMuteService: ObservableObject {
         var confirmedInputRevision: UInt64?
         var followedCallApp = false
         var checkNewInputs = false
+
+        // Reconcile legacy channel and switch claims after call detection
+        // has finished refreshing device identities for this pass.
+        mutating func classify(_ inputs: [InputDevice], pendingUID: String?,
+                               isCurrent: (InputDevice) -> Bool) -> Bool {
+            var manual = false
+            for input in inputs {
+                let uid = input.uid
+                guard mutedDevices.contains(uid) else { continue }
+                if let channels = MicMuteService.classifyLegacyChannels(savedControls[uid], on: input.id) {
+                    if !isCurrent(input) { break }
+                    savedControls[uid] = channels.controls
+                    manual = manual || channels.needsManualCheck
+                } else if uid != pendingUID && savedControls[uid] == nil
+                            && savedVolumes[uid] == nil && savedChannelVolumes[uid] == nil {
+                    // A UID alone can represent an old master switch mute.
+                    let native = MicMuteService.legacySwitchSnapshot(input)
+                    if !isCurrent(input) { break }
+                    savedControls[uid] = native
+                    if native == nil {
+                        mutedDevices.removeAll { $0 == uid }
+                        manual = true
+                    }
+                }
+            }
+            return manual
+        }
+
         var quietInputs: [InputDevice: InputControls] = [:]
         var retries: ControlRetries = [:]
+
+        mutating func discardSnapshot(_ uid: String) {
+            savedVolumes[uid] = nil
+            savedChannelVolumes[uid] = nil
+            savedControls[uid] = nil
+        }
+
+        mutating func remember(_ plan: MutePlan) {
+            let uid = plan.input.uid
+            applied = true
+            mutedDevices.append(uid)
+            if let volume = plan.volume,
+               MicMuteSupport.shouldReplaceSavedVolume(existing: savedVolumes[uid], current: volume) {
+                savedVolumes[uid] = Double(volume)
+            }
+            if !plan.channels.isEmpty && savedChannelVolumes[uid] == nil { savedChannelVolumes[uid] = plan.channels }
+            if !plan.original.isEmpty { savedControls[uid] = plan.original }
+        }
+
+        mutating func scheduleRestores(_ outstanding: [String: RestoreAttempt], now: TimeInterval) {
+            for retry in outstanding.values {
+                guard let date = retry.deadline else {
+                    restoreAttemptsExhausted = true
+                    continue
+                }
+                if date > now { restoreRetryDeadline = min(date, restoreRetryDeadline ?? date) }
+            }
+        }
     }
 
     private struct DeviceListener: Hashable {
@@ -1593,6 +1595,114 @@ final class MicMuteService: ObservableObject {
         let verifiedQuiet: (InputDevice, InputControls) -> Bool
     }
 
+    private static func listener(_ id: AudioDeviceID, _ property: AudioObjectPropertyAddress) -> DeviceListener {
+        DeviceListener(device: id, selector: property.mSelector, scope: property.mScope, element: property.mElement)
+    }
+
+    // Build the entire write list before changing an aliased gain. The
+    // original values survive reapplication and partial interruption.
+    private struct MutePlan {
+        let input: InputDevice
+        let idle: Bool
+        let volume: Float?
+        let channels: Levels
+        var original: Levels
+        var writes: [AudioObjectPropertyAddress] = []
+        var quiet: Set<DeviceListener>?
+        var pending: [String: MicMuteSupport.Retry] = [:]
+        var submitted: [String: (address: AudioObjectPropertyAddress, small: Bool)] = [:]
+        var changed = false
+
+        init(_ device: InputDevice, snapshot: Levels, tracking: Bool, read: ControlReader) {
+            input = device
+            idle = isVirtualInput(device) && isIdleInput(device.id)
+            volume = inputVolume(of: device.id, read: read)
+            channels = channelVolumes(of: device.id, read: read)
+            original = snapshot
+            quiet = tracking ? [] : nil
+        }
+
+        mutating func inspect(_ previous: [String: MicMuteSupport.Retry], now: TimeInterval, read: ControlReader) {
+            let id = input.id
+            for var address in muteAddresses(of: id) + volumeAddresses(of: id) {
+                guard AudioObjectHasProperty(id, &address) else { continue }
+                let writable = controlAccess(id, at: address) == .writable
+                let key = controlKey(address)
+                let history = previous[key]
+                guard writable || quiet != nil, let level = read(id, address) else {
+                    pending[key] = history?.waitingForReadableControl(now: now)
+                    continue
+                }
+                let binding = listener(id, address)
+                let closed = binding.isClosed(level)
+                if closed {
+                    quiet?.insert(binding)
+                    pending[key] = history?.observingZero(now: now)
+                } else if !writable {
+                    pending[key] = history?.waitingForReadableControl(now: now)
+                }
+                if !writable { continue }
+                if original[key] == nil { original[key] = level }
+                if !closed, let history, history.defers(level, idle: idle, now: now) {
+                    pending[key] = history.observingOpen()
+                    continue
+                }
+                writes.append(address)
+            }
+        }
+
+        mutating func submit(read: ControlReader, authorization: MuteAuthorization) -> Bool {
+            var captured = false
+            for address in writes {
+                let target: Double = address.mSelector == kAudioDevicePropertyMute ? 1 : 0
+                let result = writeControl(target, of: input, at: address, isCurrent: authorization.isCurrent,
+                                          prepare: {
+                    captured = captured || authorization.capture(input, original)
+                    return captured ? nil : .interrupted
+                }, quietBeforeWrite: quiet, read: read, authorize: authorization)
+                switch result {
+                case .interrupted: return false
+                case let .submitted(affected, small):
+                    if affected && !changed {
+                        authorization.claim(input)
+                        changed = true
+                    }
+                    quiet = nil
+                    submitted[controlKey(address)] = (address, small)
+                default: continue
+                }
+            }
+            return true
+        }
+
+        mutating func verify(_ previous: [String: MicMuteSupport.Retry], now: TimeInterval, track: Bool,
+                             read: ControlReader, record: (InputControls) -> Void) {
+            // The final channel write may have changed earlier controls.
+            var closed = [String: Bool]()
+            func sample(_ id: AudioDeviceID, _ address: AudioObjectPropertyAddress) -> Double? {
+                let level = read(id, address)
+                closed[controlKey(address)] = level.map { listener(id, address).isClosed($0) } ?? false
+                return level
+            }
+            let state = inputControls(input.id, readSwitch: track, read: sample)
+            record(state)
+            for (key, write) in submitted {
+                if closed[key] == nil { _ = sample(input.id, write.address) }
+                let reason: MicMuteSupport.Retry.Reason
+                switch (state.isSilenced, closed[key] == true, write.small) {
+                case (false, false, _): reason = .unconfirmed
+                case (_, _, true): reason = .smallRebound
+                case (true, _, _) where idle: reason = .idleVirtual
+                default:
+                    pending[key] = nil
+                    continue
+                }
+                pending[key] = .init(reason: reason, smallGain: write.small, idleVirtual: idle,
+                                     previous: previous[key], now: now)
+            }
+        }
+    }
+
     private static func mute(_ devices: [InputDevice],
                              retries: ControlRetries, now: TimeInterval,
                              savedVolumes: [String: Double],
@@ -1602,160 +1712,53 @@ final class MicMuteService: ObservableObject {
                              trackControls: Bool,
                              readings: [InputDevice: InputControls],
                              read: ControlReader, authorize: MuteAuthorization) -> MuteOutcome {
-        var outcome = MuteOutcome(applied: false,
-                                  savedVolumes: savedVolumes,
-                                  savedChannelVolumes: savedChannelVolumes,
-                                  savedControls: savedControls,
-                                  mutedDevices: MicMuteSupport.absentClaims(recorded: mutedDevices,
-                                                                            present: devices.map(\.uid)))
-        let owned = Set(mutedDevices ?? [])
-        for (index, device) in devices.enumerated() {
-            let previousRetries = retries[device] ?? [:]
-            let initial = readings[device] ?? inputControls(device.id, readSwitch: trackControls, read: read)
-            let silenced = initial.isSilenced
-            if silenced { outcome.confirmedInputs.insert(device) }
-            // Already quiet and not ours: a microphone the user muted
-            // themselves is left alone, so unmuting later never opens
-            // something this app did not close.
-            if MicMuteSupport.shouldLeaveUntouched(owned: owned.contains(device.uid),
-                                                   captureSilenced: silenced) {
-                outcome.applied = true
+        let claims = mutedDevices ?? []
+        let owned = Set(claims)
+        var result = MuteOutcome(applied: false, savedVolumes: savedVolumes, savedChannelVolumes: savedChannelVolumes,
+                                 savedControls: savedControls,
+                                 mutedDevices: MicMuteSupport.absentClaims(recorded: claims, present: devices.map(\.uid)))
+        for (offset, device) in devices.enumerated() {
+            let history = retries[device] ?? [:]
+            let known = owned.contains(device.uid)
+            let state = readings[device] ?? inputControls(device.id, readSwitch: trackControls, read: read)
+            if state.isSilenced {
+                result.confirmedInputs.insert(device)
+                result.applied = true
+                guard known else { continue } // Never take ownership of a user's silence.
+                let settling = history.compactMapValues { $0.observingZero(now: now) }
+                if !settling.isEmpty { result.retries[device] = settling }
+                if trackControls && authorize.verifiedQuiet(device, state) { result.quietInputs[device] = state }
+                result.mutedDevices.append(device.uid)
                 continue
             }
-            if silenced {
-                // A correcting Set may read zero twice before its delayed
-                // rebound. Keep the burst history across those quiet reads.
-                let recent = previousRetries.compactMapValues { $0.observingZero(now: now) }
-                if !recent.isEmpty { outcome.retries[device] = recent }
-                if trackControls && authorize.verifiedQuiet(device, initial) { outcome.quietInputs[device] = initial }
-                outcome.applied = true
-                outcome.mutedDevices.append(device.uid)
-                continue
+
+            var plan = MutePlan(device, snapshot: savedControls[device.uid] ?? [:],
+                                tracking: readings[device] != nil, read: read)
+            plan.inspect(history, now: now, read: read)
+            guard plan.submit(read: read, authorization: authorize) else {
+                if plan.changed { result.remember(plan) }
+                let retained = Set(result.mutedDevices)
+                result.mutedDevices.append(contentsOf: claims.filter { !retained.contains($0) })
+                for untouched in devices[offset...] { result.retries[untouched] = retries[untouched] }
+                return result
             }
-            // Another microphone's gain change must not keep writing an
-            // unresponsive control during its cooldown.
-            let idleVirtual = isVirtualInput(device) && isIdleInput(device.id)
-            let volume = inputVolume(of: device.id, read: read)
-            let channels = channelVolumes(of: device.id, read: read)
-            // Snapshot every writable control before any write: a virtual
-            // main volume can also change its channel controls. Reapplying
-            // keeps the first snapshot, including a user's mute or zero gain.
-            let addresses = muteAddresses(of: device.id) + volumeAddresses(of: device.id)
-            var snapshot = savedControls[device.uid] ?? [:]
-            var writable: [AudioObjectPropertyAddress] = []
-            var nextRetries: [String: MicMuteSupport.Retry] = [:]
-            var quietBeforeWrite: Set<DeviceListener>? = readings[device] == nil ? nil : []
-            for var address in addresses {
-                var settable = DarwinBoolean(false)
-                guard AudioObjectHasProperty(device.id, &address) else { continue }
-                let canWrite = AudioObjectIsPropertySettable(device.id, &address, &settable) == noErr && settable.boolValue
-                let key = controlKey(address)
-                guard canWrite || quietBeforeWrite != nil, let current = read(device.id, address) else {
-                    nextRetries[key] = previousRetries[key]?.waitingForReadableControl(now: now)
-                    continue
+            let claimed = plan.changed || known
+            if claimed { result.remember(plan) }
+            else { result.discardSnapshot(device.uid) }
+            plan.verify(history, now: now, track: trackControls, read: read) { final in
+                guard final.isSilenced else {
+                    if claimed { result.failed = true }
+                    return
                 }
-                let closed = address.mSelector == kAudioDevicePropertyMute ? current == 1 : current == 0
-                if closed {
-                    quietBeforeWrite?.insert(DeviceListener(device: device.id, selector: address.mSelector,
-                                                            scope: address.mScope, element: address.mElement))
-                    nextRetries[key] = previousRetries[key]?.observingZero(now: now)
-                }
-                guard canWrite else {
-                    if !closed { nextRetries[key] = previousRetries[key]?.waitingForReadableControl(now: now) }
-                    continue
-                }
-                if snapshot[key] == nil {
-                    snapshot[key] = current
-                }
-                if !closed, let retry = previousRetries[key], retry.defers(current, idle: idleVirtual, now: now) {
-                    nextRetries[key] = retry.observingOpen()
-                } else {
-                    writable.append(address)
+                result.applied = true
+                result.confirmedInputs.insert(device)
+                if claimed && trackControls && authorize.verifiedQuiet(device, final) {
+                    result.quietInputs[device] = final
                 }
             }
-            func recordClaim() {
-                outcome.applied = true
-                outcome.mutedDevices.append(device.uid)
-                if MicMuteSupport.shouldReplaceSavedVolume(existing: outcome.savedVolumes[device.uid], current: volume),
-                   let volume { outcome.savedVolumes[device.uid] = Double(volume) }
-                if outcome.savedChannelVolumes[device.uid] == nil, !channels.isEmpty {
-                    outcome.savedChannelVolumes[device.uid] = channels
-                }
-                if !snapshot.isEmpty { outcome.savedControls[device.uid] = snapshot }
-            }
-            var changed = false
-            var captured = false
-            var submitted: [String: (address: AudioObjectPropertyAddress, correctedSmallGain: Bool)] = [:]
-            for address in writable {
-                let target: Double = address.mSelector == kAudioDevicePropertyMute ? 1 : 0
-                switch writeControl(target, of: device, at: address, isCurrent: authorize.isCurrent,
-                                    prepare: {
-                                        if !captured { captured = authorize.capture(device, snapshot) }
-                                        return captured ? nil : .interrupted
-                                    },
-                                    quietBeforeWrite: quietBeforeWrite, read: read, authorize: authorize) {
-                case .submitted(let possiblyChanged, let correctedSmallGain):
-                    if possiblyChanged && !changed { authorize.claim(device) }
-                    changed = changed || possiblyChanged
-                    submitted[controlKey(address)] = (address, correctedSmallGain)
-                    quietBeforeWrite = nil
-                case .unchanged, .unavailable, .unclassifiedChannels: break
-                case .interrupted:
-                    // Earlier writes may already have changed this input or
-                    // its aliases. Keep their original snapshot, along with
-                    // claims and retries that this pass has not reached.
-                    if changed { recordClaim() }
-                    let recorded = Set(outcome.mutedDevices)
-                    outcome.mutedDevices += (mutedDevices ?? []).filter { !recorded.contains($0) }
-                    for remaining in devices[index...] { outcome.retries[remaining] = retries[remaining] }
-                    return outcome
-                }
-            }
-            // A driver may report the target to the setter and revert while
-            // the other channels are being written. Use each address's final
-            // reading for its retry, including addresses the device-level
-            // check skips after finding a live channel or a master switch.
-            var verifiedControls: [String: Bool] = [:]
-            func verify(_ id: AudioDeviceID, _ address: AudioObjectPropertyAddress) -> Double? {
-                let value = read(id, address)
-                verifiedControls[controlKey(address)] = value == (address.mSelector == kAudioDevicePropertyMute ? 1 : 0)
-                return value
-            }
-            let verified = inputControls(device.id, readSwitch: trackControls, read: verify)
-            let quiet = verified.isSilenced
-            if quiet { outcome.confirmedInputs.insert(device) }
-            if changed || owned.contains(device.uid) {
-                // A partially applied mute still owes its changes back.
-                // Keep it operable and report the partial result, rather than
-                // abandoning the microphone after one control refused a write.
-                recordClaim()
-                if quiet && trackControls && authorize.verifiedQuiet(device, verified) { outcome.quietInputs[device] = verified }
-                if !quiet { outcome.failed = true }
-            } else {
-                if quiet { outcome.applied = true }
-                outcome.savedVolumes.removeValue(forKey: device.uid)
-                outcome.savedChannelVolumes.removeValue(forKey: device.uid)
-                outcome.savedControls.removeValue(forKey: device.uid)
-            }
-            for (key, attempt) in submitted {
-                if verifiedControls[key] == nil { _ = verify(device.id, attempt.address) }
-                let reason: MicMuteSupport.Retry.Reason
-                if verifiedControls[key] != true && !quiet {
-                    reason = .unconfirmed
-                } else if attempt.correctedSmallGain {
-                    reason = .smallRebound
-                } else if idleVirtual && quiet {
-                    reason = .idleVirtual
-                } else {
-                    nextRetries[key] = nil
-                    continue
-                }
-                nextRetries[key] = MicMuteSupport.Retry(reason: reason, smallGain: attempt.correctedSmallGain,
-                                                       idleVirtual: idleVirtual, previous: previousRetries[key], now: now)
-            }
-            if !nextRetries.isEmpty { outcome.retries[device] = nextRetries }
+            if !plan.pending.isEmpty { result.retries[device] = plan.pending }
         }
-        return outcome
+        return result
     }
 
     private static func unmute(_ devices: [InputDevice],
@@ -1768,116 +1771,101 @@ final class MicMuteService: ObservableObject {
                                willWrite: (String) -> Void,
                                didCheck: (String, [String: Double], [UInt32]?, Set<String>, Bool, Bool) -> Void,
                                isCurrent: (InputDevice) -> Bool, canVerify: (InputDevice) -> Bool) -> MuteOutcome {
-        let present = devices.map(\.uid)
-        var outcome = MuteOutcome(applied: false,
-                                  savedVolumes: savedVolumes,
-                                  savedChannelVolumes: savedChannelVolumes,
-                                  savedControls: savedControls,
-                                  mutedDevices: MicMuteSupport.absentClaims(recorded: mutedDevices,
-                                                                            present: present))
-        let targets = Set(MicMuteSupport.restoreTargets(recorded: mutedDevices, present: present))
-        attempts = attempts.filter { mutedDevices.contains($0.key.uid) }
-        var attempted = false
-        for device in devices where targets.contains(device.uid) {
-            guard let saved = savedControls[device.uid] else {
-                // A reset interrupted migration before this UID was resolved.
-                outcome.mutedDevices.append(device.uid)
+        let owned = Set(mutedDevices)
+        let targets = devices.filter { owned.contains($0.uid) }
+        var result = MuteOutcome(applied: false, savedVolumes: savedVolumes, savedChannelVolumes: savedChannelVolumes,
+                                 savedControls: savedControls,
+                                 mutedDevices: MicMuteSupport.absentClaims(recorded: mutedDevices, present: devices.map(\.uid)))
+        attempts = attempts.filter { owned.contains($0.key.uid) }
+        let byDevice = Dictionary(grouping: callOpenings, by: \.device)
+        var checked = 0
+        for device in targets {
+            let uid = device.uid
+            guard let snapshot = savedControls[uid] else {
+                result.mutedDevices.append(uid)
                 continue
             }
-            var channels = Set(protectedChannels[device.uid] ?? [])
-            attempted = true
-            var openings = Set(callOpenings.filter { $0.device == device.id }.map { controlKey($0.address) })
-            var attemptedTargets = attempts[device] ?? [:]
-            var writing = false
-            var unverified = unverifiedControls[device.uid] ?? []
-            func markBeforeFirstWrite() {
-                guard !writing else { return }
-                willWrite(device.uid)
-                writing = true
+            checked += 1
+            var protected = Set(protectedChannels[uid] ?? [])
+            var opened = Set((byDevice[device.id] ?? []).map { controlKey($0.address) })
+            var pending = attempts[device] ?? [:]
+            var uncertain = unverifiedControls[uid] ?? []
+            var wrote = false
+            let (residual, current) = restoreControls(
+                snapshot, on: device, protecting: &protected, openings: &opened, unverified: &uncertain,
+                attempts: &pending, now: now, recordedLevels: savedChannelVolumes[uid],
+                willWrite: {
+                    if !wrote { willWrite(uid) }
+                    wrote = true
+                }, isCurrent: isCurrent, canVerify: canVerify)
+            pending = pending.filter { residual[$0.key] == $0.value.target }
+            attempts[device] = pending.isEmpty ? nil : pending
+            result.scheduleRestores(pending, now: now)
+            let masterPending = residual.keys.contains { key in
+                key == "0" || controlAddress(key).map(isMasterGain) == true
             }
-            let (outstanding, sameInput) = restoreControls(
-                saved, on: device, protecting: &channels, openings: &openings, unverified: &unverified,
-                attempts: &attemptedTargets, now: now, recordedLevels: savedChannelVolumes[device.uid],
-                willWrite: markBeforeFirstWrite, isCurrent: isCurrent, canVerify: canVerify)
-            attemptedTargets = attemptedTargets.filter { outstanding[$0.key] == $0.value.target }
-            attempts[device] = attemptedTargets.isEmpty ? nil : attemptedTargets
-            for attempt in attemptedTargets.values {
-                if let deadline = attempt.deadline {
-                    // If a due setter couldn't run (e.g. a missing sibling),
-                    // its next topology event can retry without a timer loop.
-                    if deadline > now {
-                        outcome.restoreRetryDeadline = min(outcome.restoreRetryDeadline ?? deadline, deadline)
-                    }
-                } else {
-                    outcome.restoreAttemptsExhausted = true
-                }
-            }
-            let needsMaster = outstanding["0"] != nil || outstanding.keys.compactMap(controlAddress).contains(where: isMasterGain)
-            protectedChannels[device.uid] = needsMaster && !channels.isEmpty ? channels.sorted() : nil
-            let complete = outstanding.isEmpty && sameInput
-            // One verified open control is progress even if another is still owed.
-            let opened = complete || openings.contains { key in
-                guard outstanding[key] == nil, let target = saved[key], let address = controlAddress(key) else { return false }
+            protectedChannels[uid] = masterPending && !protected.isEmpty ? protected.sorted() : nil
+
+            let complete = current && residual.isEmpty
+            let released = complete || opened.contains { key in
+                guard residual[key] == nil, let target = snapshot[key], let address = controlAddress(key) else { return false }
                 return address.mSelector == kAudioDevicePropertyMute ? target == 0 : target > 0
             }
-            if sameInput || writing {
-                didCheck(device.uid, outstanding, protectedChannels[device.uid], unverified, writing, opened)
-            }
-            if opened { outcome.applied = true }
+            if current || wrote { didCheck(uid, residual, protectedChannels[uid], uncertain, wrote, released) }
+            result.applied = result.applied || released
             if complete {
-                outcome.savedControls.removeValue(forKey: device.uid)
-                outcome.savedVolumes.removeValue(forKey: device.uid)
-                outcome.savedChannelVolumes.removeValue(forKey: device.uid)
+                result.discardSnapshot(uid)
             } else {
-                outcome.failed = true
-                outcome.mutedDevices.append(device.uid)
-                outcome.savedControls[device.uid] = outstanding
+                result.failed = true
+                result.mutedDevices.append(uid)
+                result.savedControls[uid] = residual
             }
         }
-        // Nothing left silenced is a finished unmute; the user must never be
-        // left holding a mute the app refuses to release.
-        if !attempted { outcome.applied = true }
-        return outcome
+        if checked == 0 { result.applied = true }
+        return result
     }
 
     private static func inputControls(_ device: AudioDeviceID, readSwitch: Bool = false,
                                       read: ControlReader = MicMuteService.controlValue) -> InputControls {
-        var gain: InputControls.Gain = .unavailable
-        var silentGains: Set<String> = []
-        var zeroElements: Set<UInt32> = []
         let count = readInputChannelCount(of: device)
-        let addresses = volumeAddresses(of: device, channelCount: count ?? MicMuteSupport.minimumChannelCount)
-        for var address in addresses where AudioObjectHasProperty(device, &address) {
-            guard let value = read(device, address) else {
-                gain = .unreadable
+        var zeros = Set<UInt32>()
+        var keys = Set<String>()
+        var unknown = (count ?? 0) == 0
+        var audible = false
+        for var gain in volumeAddresses(of: device, channelCount: count ?? MicMuteSupport.minimumChannelCount) {
+            guard AudioObjectHasProperty(device, &gain) else { continue }
+            guard let level = read(device, gain) else {
+                unknown = true
                 continue
             }
-            if !MicMuteSupport.isCaptureSilenced(muteSwitch: nil, volume: Float(value)) {
-                gain = .audible
+            guard Float(level) == 0 else {
+                audible = true
                 break
             }
-            if gain == .unavailable { gain = .silent }
-            zeroElements.insert(address.mElement)
-            if readSwitch { silentGains.insert(controlKey(address)) }
+            zeros.insert(gain.mElement)
+            if readSwitch { keys.insert(controlKey(gain)) }
         }
-        // A layout read failure can hide contradictory channel gains even
-        // when the master reads zero. Keep trying the known controls.
-        if (count ?? 0) == 0 && gain != .audible { gain = .unreadable }
-        // A channel gain reaches only its own channel. A missing gain can
-        // be covered by its native switch, but an exposed gain must read zero.
-        var uncovered: Set<UInt32> = []
-        if gain == .silent, !zeroElements.contains(kAudioObjectPropertyElementMain), let count, count > 0 {
-            uncovered = Set(1...UInt32(count)).subtracting(zeroElements)
+        // A live gain overrides any other evidence. Silence requires full
+        // gain coverage or switches for the remaining channels.
+        var status: InputControls.Gain
+        var missing = Set<UInt32>()
+        if audible { status = .audible }
+        else if unknown { status = .unreadable }
+        else if zeros.isEmpty { status = .unavailable }
+        else {
+            status = .silent
+            if !zeros.contains(kAudioObjectPropertyElementMain), let count, count > 0 {
+                missing = Set(1...UInt32(count)).subtracting(zeros)
+            }
         }
-        let muteSwitch = readSwitch || gain == .unavailable || !uncovered.isEmpty
-            ? readMuteSwitch(of: device, channelCount: count, read: read) : nil
-        let engaged = muteSwitch?.mutedElements ?? []
-        if muteSwitch?.value != 1 && !uncovered.isSubset(of: engaged) {
-            gain = .unreadable
+        guard readSwitch || status == .unavailable || !missing.isEmpty else {
+            return InputControls(gain: status, muteSwitch: nil, silentGains: keys)
         }
-        let mutedElements = muteSwitch?.value == 1 ? engaged : uncovered.intersection(engaged)
-        return InputControls(gain: gain, muteSwitch: muteSwitch?.value, silentGains: silentGains,
-                             mutedElements: mutedElements)
+        let switches = readMuteSwitch(of: device, channelCount: count, read: read)
+        let complete = switches.value == 1
+        let covered = complete || missing.isSubset(of: switches.mutedElements)
+        return InputControls(gain: covered ? status : .unreadable, muteSwitch: switches.value, silentGains: keys,
+                             mutedElements: complete ? switches.mutedElements : missing.intersection(switches.mutedElements))
     }
 
     private static func isVirtualInput(_ device: InputDevice) -> Bool {
@@ -1921,27 +1909,31 @@ final class MicMuteService: ObservableObject {
     private static func aggregate(_ device: AudioDeviceID, isCoveredBy inputs: Set<InputDevice>,
                                   inactiveIDs: Set<AudioDeviceID>) -> Bool {
         var transport: UInt32 = 0
-        guard read(device, kAudioDevicePropertyTransportType, &transport), transport == kAudioDeviceTransportTypeAggregate,
+        guard read(device, kAudioDevicePropertyTransportType, &transport),
+              transport == kAudioDeviceTransportTypeAggregate,
               let count = readInputChannelCount(of: device), count > 0 else { return false }
-        for var address in muteAddresses(of: device, channelCount: count) + volumeAddresses(of: device, channelCount: count) {
-            if AudioObjectHasProperty(device, &address) { return false }
-        }
+        let properties = muteAddresses(of: device, channelCount: count) + volumeAddresses(of: device, channelCount: count)
+        guard !properties.contains(where: { property in
+            var address = property
+            return AudioObjectHasProperty(device, &address)
+        }) else { return false }
+
+        // Aggregate subdevices and active HAL inputs can have different IDs.
+        let live = Dictionary(grouping: inputs, by: \.uid)
         let members = objectIDs(of: device, selector: kAudioAggregateDevicePropertyActiveSubDeviceList,
                                 scope: kAudioObjectPropertyScopeGlobal)
-        var channels = 0
-        var seen: Set<String> = []
+        var seen = Set<String>()
+        var remaining = count
         for member in members {
-            // The aggregate's sub-device objects may differ from the live
-            // AudioDevices. Their UIDs identify the devices with the streams.
             guard let uid = inputUID(of: member), seen.insert(uid).inserted else { return false }
-            if let input = inputs.first(where: { $0.uid == uid }),
-               let memberChannels = readInputChannelCount(of: input.id), memberChannels > 0 {
-                channels += memberChannels
-            } else if !inactiveIDs.contains(where: { inputUID(of: $0) == uid && hasInputStreams($0) == false }) {
-                return false
+            if let id = live[uid]?.first?.id, let width = readInputChannelCount(of: id), width > 0 {
+                remaining -= width
+                continue
             }
+            let outputOnly = inactiveIDs.contains { inputUID(of: $0) == uid && hasInputStreams($0) == false }
+            if !outputOnly { return false }
         }
-        return channels == count
+        return remaining == 0
     }
 
     private struct InputInventory {
@@ -1953,23 +1945,20 @@ final class MicMuteService: ObservableObject {
     /// Mute, manual release and both reads around call detection must agree
     /// on identity. A partial list cannot transfer a claim to a new object.
     private func identifiedInventory(deferredClaims: Set<String> = []) -> InputInventory? {
-        guard var inventory = Self.inputInventory() else { return nil }
-        let byUID = Dictionary(grouping: inventory.devices, by: \.uid)
-        let partial = !inventory.unresolvedIDs.isEmpty
-        let reserved = Set(claimedInputs.filter {
-            inventory.unresolvedIDs.contains($0.id) || inventory.inactiveIDs.contains($0.id)
-        }.map(\.uid))
-        var identified: [InputDevice] = []
-        for device in inventory.devices {
-            if byUID[device.uid]?.count != 1 || reserved.contains(device.uid)
-                || (partial && deferredClaims.contains(device.uid) && !claimedInputs.contains(device)) {
-                inventory.unresolvedIDs.insert(device.id)
-            } else {
-                identified.append(device)
-            }
+        guard let original = Self.inputInventory() else { return nil }
+        var excluded = Set<String>()
+        var seen = Set<String>()
+        for input in original.devices where !seen.insert(input.uid).inserted { excluded.insert(input.uid) }
+        let reserved = original.inactiveIDs.union(original.unresolvedIDs)
+        for claim in claimedInputs where reserved.contains(claim.id) { excluded.insert(claim.uid) }
+        let deferred = original.unresolvedIDs.isEmpty ? [] : deferredClaims
+        var result = InputInventory(unresolvedIDs: original.unresolvedIDs, inactiveIDs: original.inactiveIDs)
+        for input in original.devices {
+            let moved = deferred.contains(input.uid) && !claimedInputs.contains(input)
+            if moved || excluded.contains(input.uid) { result.unresolvedIDs.insert(input.id) }
+            else { result.devices.append(input) }
         }
-        inventory.devices = identified
-        return inventory
+        return result
     }
 
     private static func audioDeviceIDs() -> [AudioDeviceID]? {
@@ -1990,31 +1979,25 @@ final class MicMuteService: ObservableObject {
     }
 
     private static func inputInventory() -> InputInventory? {
-        guard let deviceIDs = audioDeviceIDs() else { return nil }
-        var inventory = InputInventory()
-        for deviceID in deviceIDs {
-            guard let hasStreams = hasInputStreams(deviceID) else {
-                inventory.unresolvedIDs.insert(deviceID)
-                continue
+        guard let ids = audioDeviceIDs() else { return nil }
+        return ids.reduce(into: InputInventory()) { inventory, id in
+            guard let streams = hasInputStreams(id) else {
+                inventory.unresolvedIDs.insert(id)
+                return
             }
-            var isAlive: UInt32 = 1
-            if !hasStreams || (read(deviceID, kAudioDevicePropertyDeviceIsAlive, &isAlive) && isAlive == 0) {
-                inventory.inactiveIDs.insert(deviceID)
-                continue
+            var alive: UInt32 = 1
+            guard streams, !read(id, kAudioDevicePropertyDeviceIsAlive, &alive) || alive != 0 else {
+                inventory.inactiveIDs.insert(id)
+                return
             }
-
-            guard let uid = inputUID(of: deviceID) else {
-                inventory.unresolvedIDs.insert(deviceID)
-                continue
+            guard let uid = inputUID(of: id) else {
+                inventory.unresolvedIDs.insert(id)
+                return
             }
-
-            var nameRef: CFString = "" as CFString
-            let name = read(deviceID, kAudioObjectPropertyName, &nameRef) ? nameRef as String : uid
-            guard !MicMuteSupport.isOwnDevice(name: name) else { continue }
-
-            inventory.devices.append(InputDevice(id: deviceID, uid: uid))
+            var label = "" as CFString
+            let name = read(id, kAudioObjectPropertyName, &label) ? label as String : uid
+            if !MicMuteSupport.isOwnDevice(name: name) { inventory.devices.append(InputDevice(id: id, uid: uid)) }
         }
-        return inventory
     }
 
     private static func inputUID(of device: AudioDeviceID) -> String? {
@@ -2106,39 +2089,29 @@ final class MicMuteService: ObservableObject {
     private static func readMuteSwitch(of device: AudioDeviceID, channelCount: Int?,
                                        read: ControlReader = MicMuteService.controlValue)
         -> (value: UInt32?, mutedElements: Set<UInt32>) {
-        var main = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute,
-                                               mScope: kAudioDevicePropertyScopeInput,
-                                               mElement: kAudioObjectPropertyElementMain)
-        var sawOpenSwitch = false
-        var unreadable = false
-        if AudioObjectHasProperty(device, &main) {
-            if let value = read(device, main) {
-                if value == 1 { return (1, [main.mElement]) }
-                sawOpenSwitch = true
-            } else {
-                unreadable = true
-            }
-        }
-        // A channel switch only silences that channel. Without an engaged
-        // main switch, every input channel needs a readable, engaged switch.
-        var mutedChannels: Set<UInt32> = []
-        guard let channelCount, channelCount > 0 else { return (sawOpenSwitch ? 0 : nil, []) }
-        for channel in 1...UInt32(clamping: channelCount) {
-            var address = main
-            address.mElement = AudioObjectPropertyElement(channel)
+        var open = false
+        var uncertain = false
+        var muted = Set<UInt32>()
+        let last = UInt32(clamping: channelCount ?? 0)
+        for element in 0...last {
+            var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute,
+                                                     mScope: kAudioDevicePropertyScopeInput, mElement: element)
             guard AudioObjectHasProperty(device, &address) else { continue }
             guard let value = read(device, address) else {
-                unreadable = true
+                uncertain = true
                 continue
             }
-            if value == 0 {
-                sawOpenSwitch = true
+            if element == kAudioObjectPropertyElementMain {
+                if value == 1 { return (1, [element]) }
+                open = true
+            } else if value != 0 {
+                muted.insert(element)
             } else {
-                mutedChannels.insert(channel)
+                open = true
             }
         }
-        if mutedChannels.count == channelCount { return (1, mutedChannels) }
-        return (sawOpenSwitch && !unreadable ? 0 : nil, mutedChannels)
+        if last > 0 && muted.count == channelCount { return (1, muted) }
+        return (open && !uncertain ? 0 : nil, muted)
     }
 
     private static func volumeAddresses(of device: AudioDeviceID, channelCount: Int? = nil) -> [AudioObjectPropertyAddress] {
@@ -2192,31 +2165,36 @@ final class MicMuteService: ObservableObject {
     /// Keep a missing channel by its element until it can be classified.
     private static func classifyLegacyChannels(_ existing: [String: Double]?, on device: AudioDeviceID)
         -> (controls: [String: Double], needsManualCheck: Bool)? {
-        guard var controls = existing, controls.keys.contains(where: { UInt32($0) != nil }) else { return nil }
+        guard let existing else { return nil }
+        var converted = existing
+        var found = false
         var manual = false
-        for (key, target) in controls {
-            guard let element = UInt32(key) else { continue }
-            guard element > 0 && String(element) == key && (0...1).contains(target) else {
-                controls.removeValue(forKey: key)
+        for (key, level) in existing where UInt32(key) != nil {
+            found = true
+            converted[key] = nil
+            guard let channel = legacyElement(key, level: level) else {
                 manual = true
                 continue
             }
-            var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
-                                                     mScope: kAudioObjectPropertyScopeInput, mElement: element)
-            let qualified = controlKey(address)
-            if controls[qualified] != nil {
-                controls.removeValue(forKey: key)
+            var address = scalarAddress(channel)
+            let exact = controlKey(address)
+            guard existing[exact] == nil else { continue }
+            guard AudioObjectHasProperty(device, &address) else {
+                converted[key] = level
                 continue
             }
-            guard AudioObjectHasProperty(device, &address) else { continue }
-            controls.removeValue(forKey: key)
             switch controlAccess(device, at: address) {
-            case .writable: controls[qualified] = target
+            case .writable: converted[exact] = level
+            case .readOnly: continue
             case .unknown: manual = true
-            case .readOnly: break
             }
         }
-        return (controls, manual)
+        return found ? (converted, manual) : nil
+    }
+
+    private static func scalarAddress(_ element: UInt32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+                                   mScope: kAudioDevicePropertyScopeInput, mElement: element)
     }
 
     private static func controlKey(_ address: AudioObjectPropertyAddress) -> String {
@@ -2246,21 +2224,119 @@ final class MicMuteService: ObservableObject {
     /// query needs another check while that property is still present.
     private static func observeWritableChannels(on device: AudioDeviceID, into channels: inout Set<UInt32>,
                                                 excluding known: Set<UInt32> = []) -> Set<UInt32> {
-        var unclassified: Set<UInt32> = []
-        for var address in volumeAddresses(of: device) where address.mElement != 0
-            && !known.contains(address.mElement) && AudioObjectHasProperty(device, &address) {
-            var settable = DarwinBoolean(false)
-            if AudioObjectIsPropertySettable(device, &address, &settable) != noErr {
-                unclassified.insert(address.mElement)
-            } else if settable.boolValue {
-                channels.insert(address.mElement)
+        var unknown: Set<UInt32> = []
+        for var address in volumeAddresses(of: device) {
+            let element = address.mElement
+            guard element != 0, !known.contains(element), AudioObjectHasProperty(device, &address) else { continue }
+            switch controlAccess(device, at: address) {
+            case .writable: channels.insert(element)
+            case .unknown: unknown.insert(element)
+            case .readOnly: continue
             }
         }
-        return unclassified
+        return unknown
     }
 
-    /// A released channel belongs to the user again. Remember its address
-    /// across attempts, and capture its live value only when writing a master.
+    /// A master write can move other controls. Only adopt compensating
+    /// targets if the write was actually submitted.
+    private struct MasterEffects {
+        var compensation: Levels = [:]
+        var previous: [String: Double?] = [:]
+        var exposed: Set<String> = []
+
+        mutating func measure(on id: AudioDeviceID, master: String, targets: Levels,
+                              candidates: Set<UInt32>, knownWritable: Set<UInt32>,
+                              retrying: Set<String>, channels: inout Set<UInt32>,
+                              unknown: inout Set<UInt32>) -> ControlWrite? {
+            for channel in candidates where channel != 0 {
+                var gain = scalarAddress(channel)
+                let key = controlKey(gain)
+                if targets[key] != nil {
+                    if retrying.contains(key) { previous.updateValue(controlValue(of: id, at: gain), forKey: key) }
+                    continue
+                }
+                let access: ControlAccess
+                if !AudioObjectHasProperty(id, &gain) {
+                    access = .readOnly
+                } else if unknown.contains(channel) {
+                    return .unclassifiedChannels(unknown)
+                } else {
+                    access = knownWritable.contains(channel) ? .writable : controlAccess(id, at: gain)
+                }
+                switch access {
+                case .unknown:
+                    unknown.insert(channel)
+                    return .unclassifiedChannels(unknown)
+                case .readOnly:
+                    if channels.contains(channel) { return .interrupted }
+                case .writable:
+                    channels.insert(channel)
+                    guard let level = controlValue(of: id, at: gain) else { return .unavailable(.writable) }
+                    compensation[key] = level
+                }
+            }
+            exposed = Set(targets.keys.filter { key in
+                guard key != master, var gain = UInt32(key).map(scalarAddress) ?? controlAddress(key),
+                      gain.mSelector != kAudioDevicePropertyMute else { return false }
+                return AudioObjectHasProperty(id, &gain)
+            })
+            exposed.formUnion(compensation.keys)
+            return nil
+        }
+    }
+
+    private static func restoreOrder(_ targets: Levels) -> [AudioObjectPropertyAddress] {
+        targets.keys.compactMap(controlAddress).sorted {
+            (controlRestoreOrder($0), $0.mElement) < (controlRestoreOrder($1), $1.mElement)
+        }
+    }
+
+    /// Each control spends its own attempts. A disappearing property or
+    /// confirmed read-only meter must not spend a retry.
+    private static func restoreStep(_ address: AudioObjectPropertyAddress, target: Double, on device: InputDevice,
+                                    now: TimeInterval, attempts: inout [String: RestoreAttempt],
+                                    isCurrent: (InputDevice) -> Bool, prepare: () -> ControlWrite?) -> Bool? {
+        let key = controlKey(address)
+        var property = address
+        guard AudioObjectHasProperty(device.id, &property) else {
+            attempts[key] = nil
+            return nil
+        }
+        let prior = attempts[key].flatMap { $0.target == target ? $0 : nil }
+        let cooling = prior?.defersWrite(at: now) == true
+        if cooling && prior?.unknownAccessElements.isEmpty == false { return nil }
+        let response = writeControl(target, of: device, at: address, isCurrent: isCurrent,
+                                    prepare: prepare, deferRestore: cooling)
+        var unknown: Set<UInt32> = []
+        var submitted: Bool?
+        var due = prior?.deadline.map { now >= $0 } ?? false
+        switch response {
+        case .interrupted: return nil
+        case .unchanged: break
+        case let .submitted(affected, _):
+            submitted = affected
+        case .unclassifiedChannels(let channels):
+            unknown = channels
+            if prior == nil { due = isCurrent(device) }
+        case .unavailable(let status):
+            switch status ?? controlAccess(device.id, at: address) {
+            case .readOnly:
+                attempts[key] = nil
+                return nil
+            case .unknown: unknown.insert(address.mElement)
+            case .writable: break
+            }
+            if prior == nil { due = isCurrent(device) }
+        }
+        if submitted != nil || due {
+            attempts[key] = RestoreAttempt(target: target, previous: prior, submitted: submitted != nil, now: now)
+        }
+        if !unknown.isEmpty { attempts[key]?.unknownAccessElements = unknown }
+        // nil means no submission. A submitted setter may report no change.
+        return submitted
+    }
+
+    /// Capture live channel values only immediately before writing a master.
     private static func restoreControls(_ saved: [String: Double], on device: InputDevice,
                                         protecting channels: inout Set<UInt32>, openings: inout Set<String>,
                                         unverified: inout Set<String>,
@@ -2268,181 +2344,94 @@ final class MicMuteService: ObservableObject {
                                         recordedLevels: [String: Double]?,
                                         willWrite: () -> Void, isCurrent: (InputDevice) -> Bool,
                                         canVerify: (InputDevice) -> Bool) -> (outstanding: [String: Double], sameInput: Bool) {
-        var submittedKeys: Set<String> = []
-        func restore(_ target: Double, at address: AudioObjectPropertyAddress, prepare: () -> ControlWrite? = { nil }) -> Bool {
-            let key = controlKey(address)
-            let previous = attempts[key].flatMap { $0.target == target ? $0 : nil }
-            var property = address
-            guard AudioObjectHasProperty(device.id, &property) else {
-                attempts[key] = nil
-                return false
-            }
-            if let previous, !previous.unknownAccessElements.isEmpty && previous.defersWrite(at: now) { return false }
-            var submitted = false
-            var unknownAccessElements: Set<UInt32> = []
-            var checkDue = previous?.deadline.map { $0 <= now } ?? false
-            switch writeControl(target, of: device, at: address, isCurrent: isCurrent, prepare: {
-                if let failure = prepare() { return failure }
+        let originalProtection = channels
+        var targets = saved
+        var submitted = Set<String>()
+        var priorLevels = [String: Double?]()
+        var movedMaster = false
+
+        func send(_ address: AudioObjectPropertyAddress, value: Double, prepare: () -> ControlWrite? = { nil }) -> Bool {
+            let affected = restoreStep(address, target: value, on: device, now: now,
+                                       attempts: &attempts, isCurrent: isCurrent) {
+                if let error = prepare() { return error }
                 guard isCurrent(device) else { return .interrupted }
                 willWrite()
                 return nil
-            },
-                                deferRestore: previous?.defersWrite(at: now) == true) {
-            case .submitted(let possiblyChanged, _):
-                openings.insert(key)
-                submittedKeys.insert(key)
-                if possiblyChanged { unverified.insert(key) }
-                submitted = true
-            case .unavailable(let checkedAccess):
-                let access = checkedAccess ?? controlAccess(device.id, at: address)
-                if access == .readOnly {
-                    attempts[key] = nil
-                    return false
-                }
-                if access == .unknown { unknownAccessElements.insert(address.mElement) }
-                if previous == nil { checkDue = isCurrent(device) }
-            case .unclassifiedChannels(let elements):
-                unknownAccessElements = elements
-                if previous == nil { checkDue = isCurrent(device) }
-            case .unchanged: break
-            case .interrupted: return false
             }
-            // A due check can fail before Set, or its final read can still
-            // disagree. Each uses one opportunity on this present control.
-            if submitted || checkDue {
-                attempts[key] = RestoreAttempt(target: target, previous: previous, submitted: submitted, now: now)
-            }
-            if !unknownAccessElements.isEmpty { attempts[key]?.unknownAccessElements = unknownAccessElements }
-            return submitted
+            guard let affected else { return false }
+            let key = controlKey(address)
+            submitted.insert(key)
+            openings.insert(key)
+            if affected { unverified.insert(key) }
+            return true
         }
-        var targets = saved
-        let savedAddresses = saved.keys.compactMap(controlAddress)
-        let masters = savedAddresses.filter(isMasterGain).sorted { controlRestoreOrder($0) < controlRestoreOrder($1) }
-        let previousChannels = channels
-        var wroteMaster = false
-        // A sampled channel may be unreadable until the master setter runs.
-        var beforeMaster: [String: Double?] = [:]
-        if !masters.isEmpty || saved["0"] != nil {
-            for address in savedAddresses where address.mElement != 0 && address.mSelector == kAudioDevicePropertyVolumeScalar {
-                channels.insert(address.mElement)
+
+        let ordered = restoreOrder(saved)
+        let masters = ordered.filter(isMasterGain)
+        if saved["0"] != nil || !masters.isEmpty {
+            for gain in ordered where gain.mSelector == kAudioDevicePropertyVolumeScalar && gain.mElement > 0 {
+                channels.insert(gain.mElement)
             }
-            // Keep discovering new writable siblings while a master waits.
-            // Recheck previously indeterminate access only when a master can run.
-            let deferred = masters.reduce(into: Set<UInt32>()) { result, master in
-                let key = controlKey(master)
-                if let retry = attempts[key], retry.target == saved[key], retry.defersWrite(at: now) {
-                    result.formUnion(retry.unknownAccessElements)
-                }
-            }
-            let known = channels.union(deferred)
-            var unclassified = observeWritableChannels(on: device.id, into: &channels, excluding: known)
-            // Earlier records included read-only meters among their levels.
-            // Only an independently writable channel needs compensation.
-            let newlyWritable = channels.subtracting(known)
-            let candidates = channels.union(unclassified).union(deferred)
-                .union(recordedLevels?.keys.compactMap { UInt32($0) } ?? [])
-            func captureLiveChannels(into live: inout [String: Double], beforeWrite: inout [String: Double?]) -> ControlWrite? {
-                for element in candidates where element != 0 {
-                    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
-                                                             mScope: kAudioDevicePropertyScopeInput, mElement: element)
-                    let key = controlKey(address)
-                    if targets[key] != nil {
-                        if attempts[key] != nil && !beforeMaster.keys.contains(key) {
-                            beforeWrite.updateValue(controlValue(of: device.id, at: address), forKey: key)
-                        }
-                        continue
-                    }
-                    guard AudioObjectHasProperty(device.id, &address) else {
-                        if channels.contains(element) { return .interrupted }
-                        continue
-                    }
-                    if unclassified.contains(element) { return .unclassifiedChannels(unclassified) }
-                    let access = !wroteMaster && newlyWritable.contains(element) ? .writable : controlAccess(device.id, at: address)
-                    if access == .unknown {
-                        unclassified.insert(element)
-                        return .unclassifiedChannels(unclassified)
-                    }
-                    if access == .readOnly {
-                        if channels.contains(element) { return .interrupted }
-                        continue
-                    }
-                    channels.insert(element)
-                    guard let current = controlValue(of: device.id, at: address) else { return .unavailable(.writable) }
-                    live[key] = current
-                }
-                return nil
-            }
+            var skip = channels
             for master in masters {
                 let key = controlKey(master)
-                guard let value = saved[key] else { continue }
-                var live: [String: Double] = [:]
-                var beforeWrite: [String: Double?] = [:]
-                var exposedGains: Set<String> = []
-                let submitted = restore(value, at: master) {
-                    if let failure = captureLiveChannels(into: &live, beforeWrite: &beforeWrite) { return failure }
-                    // Only gains exposed at the setter can move with this master.
-                    for sibling in targets.keys where sibling != key {
-                        var gain = controlAddress(sibling)
-                        if let element = UInt32(sibling) {
-                            gain = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
-                                                              mScope: kAudioObjectPropertyScopeInput, mElement: element)
-                        }
-                        if var gain, gain.mSelector != kAudioDevicePropertyMute && AudioObjectHasProperty(device.id, &gain) {
-                            exposedGains.insert(sibling)
-                        }
-                    }
-                    return nil
+                guard let retry = attempts[key], retry.target == saved[key], retry.defersWrite(at: now) else { continue }
+                skip.formUnion(retry.unknownAccessElements)
+            }
+            var unknown = observeWritableChannels(on: device.id, into: &channels, excluding: skip)
+            let fresh = channels.subtracting(skip)
+            let candidates = channels.union(unknown).union(skip).union(recordedLevels?.keys.compactMap(UInt32.init) ?? [])
+            for master in masters {
+                let key = controlKey(master)
+                guard let level = saved[key] else { continue }
+                let retrying = Set(attempts.keys).subtracting(priorLevels.keys)
+                var effects = MasterEffects()
+                let sent = send(master, value: level) {
+                    effects.measure(on: device.id, master: key, targets: targets, candidates: candidates,
+                                    knownWritable: movedMaster ? [] : fresh, retrying: retrying,
+                                    channels: &channels, unknown: &unknown)
                 }
-                if submitted {
-                    wroteMaster = true
-                    beforeMaster.merge(beforeWrite) { first, _ in first }
-                    targets.merge(live) { saved, _ in saved }
-                    unverified.formUnion(exposedGains)
-                    unverified.formUnion(live.keys)
+                if sent {
+                    movedMaster = true
+                    priorLevels.merge(effects.previous) { first, _ in first }
+                    targets.merge(effects.compensation) { original, _ in original }
+                    unverified.formUnion(effects.exposed)
                 }
-                // The master's access check can stop before prepare records
-                // the channels whose access also failed in this sweep.
                 if attempts[key]?.unknownAccessElements.isEmpty == false {
-                    attempts[key]?.unknownAccessElements.formUnion(unclassified)
+                    attempts[key]?.unknownAccessElements.formUnion(unknown)
                 }
             }
         }
-        let addresses = targets.keys.compactMap(controlAddress).sorted {
-            let left = controlRestoreOrder($0)
-            let right = controlRestoreOrder($1)
-            return left == right ? $0.mElement < $1.mElement : left < right
-        }
-        for address in addresses where !isMasterGain(address) {
-            let key = controlKey(address)
-            if let value = targets[key] {
-                // A changed gain or a newly readable channel after a submitted
-                // master can need compensation even after an earlier refusal.
-                if let before = beforeMaster[key], let current = controlValue(of: device.id, at: address),
-                   current != before {
-                    attempts[key] = nil
-                }
-                _ = restore(value, at: address)
+
+        let orderedTargets = restoreOrder(targets)
+        for property in orderedTargets where !isMasterGain(property) {
+            let key = controlKey(property)
+            guard let level = targets[key] else { continue }
+            if let prior = priorLevels[key], let live = controlValue(of: device.id, at: property), live != prior {
+                // A master moved the channel, so its old cooldown no longer applies.
+                attempts[key] = nil
             }
+            _ = send(property, value: level)
         }
-        var outstanding = targets
+
+        var residual = targets
+        var readable = Set<String>()
+        for property in orderedTargets {
+            let key = controlKey(property)
+            guard let expected = targets[key], let actual = controlValue(of: device.id, at: property) else { continue }
+            readable.insert(key)
+            if controlValuesMatch(actual, expected) { residual[key] = nil }
+        }
         unverified.formIntersection(targets.keys)
-        var unread = unverified
-        for address in addresses {
-            let key = controlKey(address)
-            if let expected = targets[key], let current = controlValue(of: device.id, at: address) {
-                unread.remove(key)
-                if controlValuesMatch(current, expected) { outstanding.removeValue(forKey: key) }
-            }
+        if isCurrent(device) || canVerify(device) {
+            unverified.subtract(readable)
+            return (residual, true)
         }
-        // A replacement cannot discharge this UID's obligations. Only a
-        // submitted master could also have changed its channels before unplug.
-        guard isCurrent(device) || canVerify(device) else {
-            unverified.formUnion(submittedKeys)
-            if !wroteMaster { channels = previousChannels }
-            return (wroteMaster ? targets : saved, false)
-        }
-        unverified = unread
-        return (outstanding, true)
+        // A replacement's readings cannot retire the disconnected input.
+        unverified.formUnion(submitted)
+        if movedMaster { return (targets, false) }
+        channels = originalProtection
+        return (saved, false)
     }
 
     private static func controlValuesMatch(_ left: Double, _ right: Double) -> Bool {
@@ -2457,20 +2446,21 @@ final class MicMuteService: ObservableObject {
 
     private static func controlValue(of device: AudioDeviceID,
                                      at address: AudioObjectPropertyAddress) -> Double? {
-        var address = address
-        guard AudioObjectHasProperty(device, &address) else { return nil }
-        if address.mSelector == kAudioDevicePropertyMute {
-            var value: UInt32 = 0
-            var size = UInt32(MemoryLayout<UInt32>.size)
-            guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr,
-                  size == MemoryLayout<UInt32>.size, value <= 1 else { return nil }
-            return Double(value)
+        var property = address
+        guard AudioObjectHasProperty(device, &property) else { return nil }
+        func fetch<T>(_ initial: T) -> T? {
+            var payload = initial
+            let expected = UInt32(MemoryLayout<T>.size)
+            var size = expected
+            let status = withUnsafeMutablePointer(to: &payload) { pointer in
+                AudioObjectGetPropertyData(device, &property, 0, nil, &size, UnsafeMutableRawPointer(pointer))
+            }
+            return status == noErr && size == expected ? payload : nil
         }
-        var value: Float = 0
-        var size = UInt32(MemoryLayout<Float>.size)
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr,
-              size == MemoryLayout<Float>.size, value.isFinite, value >= 0, value <= 1 else { return nil }
-        return Double(value)
+        let value = address.mSelector == kAudioDevicePropertyMute
+            ? fetch(UInt32.zero).map(Double.init) : fetch(Float.zero).map(Double.init)
+        guard let value, (0...1).contains(value) else { return nil }
+        return value
     }
 
     private enum ControlAccess { case writable, readOnly, unknown }
@@ -2499,42 +2489,34 @@ final class MicMuteService: ObservableObject {
                                       quietBeforeWrite: Set<DeviceListener>? = nil,
                                       read: ControlReader = MicMuteService.controlValue,
                                       authorize: MuteAuthorization? = nil) -> ControlWrite {
-        let device = input.id
-        guard value.isFinite, value >= 0, value <= 1,
-              address.mSelector != kAudioDevicePropertyMute || value == 0 || value == 1,
-              let current = read(device, address) else { return .unavailable(nil) }
-        if current == Double(Float(value)) { return .unchanged }
-        var address = address
-        let access = controlAccess(device, at: address)
+        let isSwitch = address.mSelector == kAudioDevicePropertyMute
+        guard (0...1).contains(value), !isSwitch || value == 0 || value == 1,
+              let before = read(input.id, address) else { return .unavailable(nil) }
+        if before == Double(Float(value)) { return .unchanged }
+        let access = controlAccess(input.id, at: address)
         guard access == .writable else { return .unavailable(access) }
-        // A ControlList echo wakes verification. The same writable address
-        // still owes the same target, even if its driver varies the readback.
         if deferRestore { return .unchanged }
-        // This is the last software decision before either HAL setter. The
-        // callback lock is released before calling a potentially reentrant driver.
-        let listener = DeviceListener(device: device, selector: address.mSelector, scope: address.mScope, element: address.mElement)
-        let preparationFailure = prepare()
+
+        // Preparation may synchronously replace the input. Revalidate even
+        // when preparation failed, before processing any further controls.
+        let failure = prepare()
         guard isCurrent(input) else { return .interrupted }
-        if let preparationFailure { return preparationFailure }
-        guard authorize?.beforeWrite(listener, quietBeforeWrite) != false else { return .interrupted }
-        let status: OSStatus
-        if address.mSelector == kAudioDevicePropertyMute {
-            var target = UInt32(value)
-            status = AudioObjectSetPropertyData(device, &address, 0, nil,
-                                                UInt32(MemoryLayout<UInt32>.size), &target)
-        } else {
-            var target = Float(value)
-            status = AudioObjectSetPropertyData(device, &address, 0, nil,
-                                                UInt32(MemoryLayout<Float>.size), &target)
+        if let failure { return failure }
+        let binding = listener(input.id, address)
+        if authorize?.beforeWrite(binding, quietBeforeWrite) == false { return .interrupted }
+
+        var property = address
+        func submit<T>(_ target: T) -> OSStatus {
+            withUnsafePointer(to: target) { pointer in
+                AudioObjectSetPropertyData(input.id, &property, 0, nil, UInt32(MemoryLayout<T>.size),
+                                           UnsafeRawPointer(pointer))
+            }
         }
-        let readBack = controlValue(of: device, at: address)
-        let matched = readBack.map { controlValuesMatch($0, value) } == true
-        authorize?.didWrite(listener, matched)
-        // Once submitted, an unreadable result cannot release our obligation
-        // to restore the value saved before the call.
-        let correctedSmallGain = address.mSelector != kAudioDevicePropertyMute && value == 0
-            && MicMuteSupport.Retry.isSmallGain(current)
-        return .submitted(possiblyChanged: status == noErr || readBack != current, correctedSmallGain: correctedSmallGain)
+        let result = isSwitch ? submit(UInt32(value)) : submit(Float(value))
+        let actual = controlValue(of: input.id, at: property)
+        authorize?.didWrite(binding, actual.map { controlValuesMatch($0, value) } ?? false)
+        let correction = !isSwitch && value == 0 && MicMuteSupport.Retry.isSmallGain(before)
+        return .submitted(possiblyChanged: result == noErr || before != actual, correctedSmallGain: correction)
     }
 
     private static var pendingLegacyRestore: LegacyDefaultRestore? {
@@ -2559,51 +2541,51 @@ final class MicMuteService: ObservableObject {
         var isPending: Bool { checkSwitch || firstScalar != nil || !unreadScalars.isEmpty }
 
         mutating func resolve(on device: AudioDeviceID) -> [String: Double] {
-            var main = Self.mainSwitch
-            var settable = DarwinBoolean(false)
-            if checkSwitch, AudioObjectHasProperty(device, &main),
-               AudioObjectIsPropertySettable(device, &main, &settable) == noErr {
-                if !settable.boolValue {
-                    checkSwitch = false
-                } else if let value = controlValue(of: device, at: main) {
-                    checkSwitch = false
-                    if value == 1 || gain == nil {
-                        clear()
-                        return value == 1 ? [controlKey(main): 0] : [:]
-                    }
-                }
-            }
-
+            if let result = resolveSwitch(on: device) { return result }
             let limit = gain == nil ? 0 : Double(MicMuteSupport.residualGainLimit)
             for var address in legacyGainAddresses {
                 let element = address.mElement
-                guard unreadScalars.contains(element) || residualScalars.contains(element) || firstScalar == element,
+                let first = firstScalar == element
+                guard first || unreadScalars.contains(element) || residualScalars.contains(element),
                       AudioObjectHasProperty(device, &address),
-                      let current = controlValue(of: device, at: address) else { continue }
-                if firstScalar == element {
+                      let level = controlValue(of: device, at: address) else { continue }
+                if first {
                     firstScalar = nil
-                    // The old gain came from the first scalar. A live master
-                    // with a zero channel cannot authenticate the gain path.
-                    if current > limit {
-                        unreadScalars.removeAll()
-                        residualScalars.removeAll()
+                    if level > limit {
+                        unreadScalars = []
+                        residualScalars = []
                         break
                     }
                 }
-                guard AudioObjectIsPropertySettable(device, &address, &settable) == noErr else { continue }
+                let access = controlAccess(device, at: address)
+                if access == .unknown { continue }
                 unreadScalars.remove(element)
-                if settable.boolValue && current <= limit { residualScalars.insert(element) }
-                else { residualScalars.remove(element) }
+                residualScalars.remove(element)
+                if access == .writable && level <= limit { residualScalars.insert(element) }
             }
-            guard !checkSwitch, firstScalar == nil else { return [:] }
-            // Turn confirmed controls into individual obligations immediately.
-            // Unreadable siblings remain bound to this UID on the next launch.
-            var snapshot: [String: Double] = [:]
-            for address in legacyGainAddresses where residualScalars.contains(address.mElement) {
-                snapshot[controlKey(address)] = gain ?? Double(MicMuteSupport.fallbackVolume)
+            guard firstScalar == nil, !checkSwitch else { return [:] }
+            let target = gain ?? Double(MicMuteSupport.fallbackVolume)
+            defer { residualScalars.removeAll() }
+            return legacyGainAddresses.reduce(into: Levels()) { result, address in
+                if residualScalars.contains(address.mElement) { result[controlKey(address)] = target }
             }
-            residualScalars.removeAll()
-            return snapshot
+        }
+
+        private mutating func resolveSwitch(on device: AudioDeviceID) -> Levels? {
+            var address = Self.mainSwitch
+            guard checkSwitch, AudioObjectHasProperty(device, &address) else { return nil }
+            switch controlAccess(device, at: address) {
+            case .unknown: return nil
+            case .readOnly:
+                checkSwitch = false
+                return nil
+            case .writable:
+                guard let level = controlValue(of: device, at: address) else { return nil }
+                checkSwitch = false
+                guard level == 1 || gain == nil else { return nil }
+                clear()
+                return level == 1 ? [controlKey(address): 0] : [:]
+            }
         }
 
         private mutating func clear() {
@@ -2683,7 +2665,7 @@ final class MicMuteService: ObservableObject {
     private func addListener(_ object: AudioObjectID, _ address: inout AudioObjectPropertyAddress,
                              generation: UInt64) -> ListenerLifetime? {
         let lifetime = ListenerLifetime(owner: self, generation: generation)
-        let binding = DeviceListener(device: object, selector: address.mSelector, scope: address.mScope, element: address.mElement)
+        let binding = Self.listener(object, address)
         // A restart may already be delivered from inside the HAL's add.
         let current = callbackLock.withLock {
             guard generation == audioGeneration else { return false }
@@ -2720,35 +2702,37 @@ final class MicMuteService: ObservableObject {
     }
 
     private func syncSystemListeners(wanted: Bool) {
-        let wasWanted = wantsSystemListeners
-        callbackLock.withLock { wantsSystemListeners = wanted }
+        let previous = callbackLock.withLock {
+            defer { wantsSystemListeners = wanted }
+            return wantsSystemListeners
+        }
         var generation = currentAudioGeneration
         for selector in Self.watchedSelectors {
             syncSystemListener(selector, wanted: wanted, generation: generation)
-            if wanted, selector == kAudioHardwarePropertyServiceRestarted,
-               let recovered = recoverResetObservation(in: generation) {
-                // This listener is the first one known to exist after the gap.
-                installedListeners[selector]?.start = recovered
-                installedListeners[selector]?.end = recovered
-                generation = recovered
-                scheduleReapply()
-            }
+            guard wanted, selector == kAudioHardwarePropertyServiceRestarted,
+                  let next = recoverResetObservation(in: generation) else { continue }
+            // This registration belongs to the new observation period.
+            let token = installedListeners[selector]
+            token?.start = next
+            token?.end = next
+            generation = next
+            scheduleReapply()
         }
-        let hasList = installedListeners[kAudioHardwarePropertyDevices]?.isCurrent(generation) == true
-        let recoveredList = callbackLock.withLock {
-            let observing = wanted && hasList && generation == audioGeneration
-            let recovered = observing && listObservationGeneration != generation
-            listObservationGeneration = observing ? generation : nil
-            if recovered {
-                // The list can be unchanged after a gap that lost every
-                // listener on one headset. Reconcile it as a new connection.
-                topologyRevision &+= 1
-                pendingNotices.topology.insert(AudioObjectID(kAudioObjectSystemObject))
+        let subscribed = wanted && installedListeners[kAudioHardwarePropertyDevices]?.isCurrent(generation) == true
+        let resumed = callbackLock.withLock {
+            guard subscribed && generation == audioGeneration else {
+                listObservationGeneration = nil
+                return false
             }
-            return recovered
+            guard listObservationGeneration != generation else { return false }
+            listObservationGeneration = generation
+            topologyRevision &+= 1
+            pendingNotices.topology.insert(AudioObjectID(kAudioObjectSystemObject))
+            return true
         }
-        if wasWanted && recoveredList { scheduleReapply() }
-        updateSystemListenerRetry(generation: wanted && !canFollowCallApps(in: generation) ? generation : nil)
+        if previous && resumed { scheduleReapply() }
+        let needsRetry = wanted && !canFollowCallApps(in: generation)
+        updateSystemListenerRetry(generation: needsRetry ? generation : nil)
     }
 
     /// Retry only during an observation gap. After the bounded attempts,
@@ -2819,228 +2803,221 @@ final class MicMuteService: ObservableObject {
     /// A list change can hide a same-ID reconnect anywhere. An input's own
     /// structural notification only invalidates observations on that device.
     private func observeTopology(revision: UInt64, objects: Set<AudioObjectID>) -> Bool {
-        defer { observedDeviceListChange = revision }
-        guard let previous = observedDeviceListChange, revision != previous else { return false }
-        if objects.contains(AudioObjectID(kAudioObjectSystemObject)) {
-            listenersToRenew.formUnion(deviceListeners.keys)
-            observedInputs = []
-            quietInputs.removeAll()
-        } else {
-            listenersToRenew.formUnion(deviceListeners.keys.filter { objects.contains($0.device) })
-            observedInputs = observedInputs?.filter { !objects.contains($0.id) }
-            quietInputs = quietInputs.filter { !objects.contains($0.key.id) }
-        }
+        let previous = observedDeviceListChange
+        observedDeviceListChange = revision
+        guard let previous, previous != revision else { return false }
+        let all = objects.contains(AudioObjectID(kAudioObjectSystemObject))
+        func affected(_ id: AudioObjectID) -> Bool { all || objects.contains(id) }
+        listenersToRenew.formUnion(deviceListeners.keys.filter { affected($0.device) })
+        if all { observedInputs = [] }
+        else { observedInputs = observedInputs?.filter { !affected($0.id) } }
+        quietInputs = quietInputs.filter { !affected($0.key.id) }
         return true
     }
 
     private enum DeviceObservation { case muted, restoring, stopped }
 
-    private func pendingControlListListeners(generation: UInt64) -> [DeviceListener: String] {
-        let selector = kAudioObjectPropertyControlList
-        let system = AudioObjectID(kAudioObjectSystemObject)
-        if callbackLock.withLock({ pendingNotices.topology.remove(system) != nil }) {
-            // A coalesced reconnect can drop an existing registration. Newly
-            // installed ones already belong to the updated list.
-            listenersToRenew.formUnion(deviceListeners.keys.filter { $0.selector == selector })
+    private typealias Subscriptions = [DeviceListener: String]
+
+    private func pendingControlListListeners(generation: UInt64) -> Subscriptions {
+        let previous = deviceListeners.filter { $0.key.selector == kAudioObjectPropertyControlList }
+        let changed = callbackLock.withLock {
+            pendingNotices.topology.remove(AudioObjectID(kAudioObjectSystemObject)) != nil
         }
+        if changed { listenersToRenew.formUnion(previous.keys) }
         let defaults = UserDefaults.standard
-        guard let claims = defaults.stringArray(forKey: DefaultsKey.micMuteMutedDevices), !claims.isEmpty else { return [:] }
-        let controls = defaults.dictionary(forKey: DefaultsKey.micMuteSavedControls)
-        let channels = defaults.dictionary(forKey: DefaultsKey.micMuteSavedChannelVolumes) as? [String: [String: Double]]
+        let claims = defaults.stringArray(forKey: DefaultsKey.micMuteMutedDevices) ?? []
+        guard !claims.isEmpty else { return [:] }
+        let snapshots = defaults.dictionary(forKey: DefaultsKey.micMuteSavedControls)
+        let channels = defaults.dictionary(forKey: DefaultsKey.micMuteSavedChannelVolumes) as? Snapshots
         let owed = Set(claims.filter { uid in
-            if let value = controls?[uid],
-               let snapshot = value as? [String: Double] ?? ReleaseCheckpoint.decode(value)?.controls {
-                return !snapshot.isEmpty
-            }
-            return channels?[uid]?.isEmpty == false
+            let exact = snapshots?[uid].flatMap { ($0 as? Levels) ?? ReleaseCheckpoint.decode($0)?.controls }
+            return (exact ?? channels?[uid])?.isEmpty == false
         })
         guard !owed.isEmpty else { return [:] }
-        let ids = Self.audioDeviceIDs() ?? deviceListeners.keys.filter { $0.selector == selector }.map(\.device)
-        var wanted: [DeviceListener: String] = [:]
-        for id in ids {
-            let listener = DeviceListener(device: id, selector: selector, scope: kAudioObjectPropertyScopeGlobal,
-                                          element: kAudioObjectPropertyElementMain)
-            if let uid = Self.inputUID(of: id) {
-                var address = listener.address
-                if owed.contains(uid) && AudioObjectHasProperty(id, &address) { wanted[listener] = uid }
-            } else if let previous = deviceListeners[listener], previous.lifetime.isCurrent(generation), owed.contains(previous.uid) {
-                wanted[listener] = previous.uid
+
+        let ids = Self.audioDeviceIDs() ?? previous.keys.map(\.device)
+        return ids.reduce(into: Subscriptions()) { result, id in
+            let key = DeviceListener(device: id, selector: kAudioObjectPropertyControlList,
+                                     scope: kAudioObjectPropertyScopeGlobal, element: kAudioObjectPropertyElementMain)
+            guard let uid = Self.inputUID(of: id) else {
+                if let old = previous[key], old.lifetime.isCurrent(generation), owed.contains(old.uid) {
+                    result[key] = old.uid
+                }
+                return
+            }
+            var property = key.address
+            if owed.contains(uid), AudioObjectHasProperty(id, &property) { result[key] = uid }
+        }
+    }
+
+    private func muteSubscriptions(_ inventory: InputInventory, generation: UInt64) -> Subscriptions {
+        var wanted = Subscriptions()
+        var lastUID = [AudioDeviceID: String]()
+        for (key, registration) in deviceListeners {
+            if inventory.inactiveIDs.contains(key.device) { lastUID[key.device] = registration.uid }
+            if inventory.unresolvedIDs.contains(key.device) && registration.lifetime.isCurrent(generation) {
+                wanted[key] = registration.uid
+            }
+        }
+        // An offline device may regain streams without being removed and re-added.
+        let offline = inventory.inactiveIDs.compactMap { id -> InputDevice? in
+            let prior = lastUID[id]
+            guard prior != nil || !missingInputUIDs.isEmpty, let uid = Self.inputUID(of: id) ?? prior,
+                  prior == uid || missingInputUIDs.contains(uid) else { return nil }
+            return InputDevice(id: id, uid: uid)
+        }
+        for device in inventory.devices + offline {
+            let inactive = inventory.inactiveIDs.contains(device.id)
+            func include(_ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope,
+                         element: UInt32 = kAudioObjectPropertyElementMain) {
+                let key = DeviceListener(device: device.id, selector: selector, scope: scope, element: element)
+                let retained = inactive && deviceListeners[key]?.uid == device.uid
+                    && deviceListeners[key]?.lifetime.isCurrent(generation) == true
+                var property = key.address
+                if retained || AudioObjectHasProperty(device.id, &property) { wanted[key] = device.uid }
+            }
+            for selector in [kAudioObjectPropertyControlList, kAudioAggregateDevicePropertyActiveSubDeviceList,
+                             kAudioDevicePropertyDeviceHasChanged, kAudioDevicePropertyDeviceIsAlive] {
+                include(selector, kAudioObjectPropertyScopeGlobal)
+            }
+            include(kAudioDevicePropertyStreams, kAudioDevicePropertyScopeInput)
+            include(kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeInput)
+            guard !inactive else { continue }
+            let count = Self.readInputChannelCount(of: device.id)
+            if count == nil {
+                // A failed layout read cannot prove an existing channel disappeared.
+                for (key, old) in deviceListeners where key.device == device.id && key.element != 0
+                    && old.uid == device.uid && old.lifetime.isCurrent(generation) {
+                    wanted[key] = device.uid
+                }
+            }
+            let elements = MicMuteSupport.inputChannelElements(channelCount: count ?? 0)
+            for selector in Self.watchedDeviceSelectors {
+                if selector == kAudioHardwareServiceDeviceProperty_VirtualMainVolume {
+                    include(selector, kAudioDevicePropertyScopeInput)
+                } else {
+                    for element in elements { include(selector, kAudioDevicePropertyScopeInput, element: element) }
+                }
+            }
+            if retries[device]?.values.contains(where: \.wasIdleVirtual) == true {
+                include(kAudioDevicePropertyDeviceIsRunningSomewhere, kAudioObjectPropertyScopeGlobal)
             }
         }
         return wanted
     }
 
-    /// Runs on `halQueue`. A new restore listener needs one read after
-    /// registration in case the missing control returned during installation.
-    @discardableResult
-    private func syncDeviceListeners(_ mode: DeviceObservation) -> Bool {
-        let generation = currentAudioGeneration
-        let muted = mode == .muted
-        defer { confirmQuietControls() }
-        // Keep existing registrations on a failed read. A later successful
-        // reconciliation and quiet reading must precede any automatic unmute.
-        guard let inventory = muted ? Self.inputInventory() : InputInventory() else {
-            observedInputs = []
-            quietInputs.removeAll()
-            return false
+    private func registered(_ key: DeviceListener, uid: String, generation: UInt64) -> Bool {
+        guard let old = deviceListeners[key], old.uid == uid, !listenersToRenew.contains(key) else { return false }
+        return old.lifetime.isCurrent(generation)
+    }
+
+    private func updateSubscriptions(_ wanted: Subscriptions, unresolved: Set<AudioDeviceID>,
+                                     restoring: Bool, generation: UInt64) -> (Bool, Set<DeviceListener>) {
+        for (key, old) in deviceListeners {
+            if unresolved.contains(key.device) && old.lifetime.belongsTo(generation) { continue }
+            if wanted[key] == old.uid && registered(key, uid: old.uid, generation: generation) { continue }
+            var address = key.address
+            guard retireListener(old.lifetime, on: key.device, at: &address) else { continue }
+            deviceListeners[key] = nil
+            listenersToRenew.remove(key)
         }
-        var wanted = mode == .restoring ? pendingControlListListeners(generation: generation) : [:]
-        // A listed object whose input streams or identity cannot be read may
-        // still be our microphone. Its next callback can complete discovery.
-        if !inventory.unresolvedIDs.isEmpty {
-            for (listener, registration) in deviceListeners where inventory.unresolvedIDs.contains(listener.device)
-                && registration.lifetime.isCurrent(generation) {
-                wanted[listener] = registration.uid
-            }
-        }
-        var devicesToWatch = inventory.devices
-        if !inventory.inactiveIDs.isEmpty {
-            // An input can stop offering streams or go offline without leaving
-            // the system device list. Keep a way to hear it become usable.
-            var priorUIDs: [AudioDeviceID: String] = [:]
-            for (listener, registration) in deviceListeners where inventory.inactiveIDs.contains(listener.device) {
-                priorUIDs[listener.device] = registration.uid
-            }
-            for id in inventory.inactiveIDs where priorUIDs[id] != nil || !missingInputUIDs.isEmpty {
-                let priorUID = priorUIDs[id]
-                guard let uid = Self.inputUID(of: id) ?? priorUID,
-                      uid == priorUID || missingInputUIDs.contains(uid) else { continue }
-                devicesToWatch.append(InputDevice(id: id, uid: uid))
+        let survivors = Set(deviceListeners.keys.filter { topologyGaps.contains($0.device) })
+        var added = false
+        for (key, uid) in wanted where deviceListeners[key] == nil {
+            guard !restoring || Self.inputUID(of: key.device) == uid else { continue }
+            var address = key.address
+            guard let token = addListener(key.device, &address, generation: generation) else { continue }
+            deviceListeners[key] = (uid, token)
+            added = true
+            if Self.watchedDeviceSelectors.contains(key.selector) {
+                let input = InputDevice(id: key.device, uid: uid)
+                observedInputs?.remove(input)
+                quietInputs[input] = nil
             }
         }
-        for device in devicesToWatch {
-            let inactive = inventory.inactiveIDs.contains(device.id)
-            func watch(_ selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope,
-                       element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) {
-                let listener = DeviceListener(device: device.id, selector: selector, scope: scope, element: element)
-                if inactive, let previous = deviceListeners[listener], previous.uid == device.uid,
-                   previous.lifetime.isCurrent(generation) {
-                    wanted[listener] = device.uid
-                    return
-                }
-                var address = listener.address
-                if AudioObjectHasProperty(device.id, &address) { wanted[listener] = device.uid }
-            }
-            // A route can expose a different set of controls or channels on
-            // the same device. Listen for those changes even while gain is zero.
-            watch(kAudioObjectPropertyControlList, scope: kAudioObjectPropertyScopeGlobal)
-            watch(kAudioAggregateDevicePropertyActiveSubDeviceList, scope: kAudioObjectPropertyScopeGlobal)
-            watch(kAudioDevicePropertyDeviceHasChanged, scope: kAudioObjectPropertyScopeGlobal)
-            watch(kAudioDevicePropertyDeviceIsAlive, scope: kAudioObjectPropertyScopeGlobal)
-            watch(kAudioDevicePropertyStreams, scope: kAudioDevicePropertyScopeInput)
-            watch(kAudioDevicePropertyStreamConfiguration, scope: kAudioDevicePropertyScopeInput)
-            if inactive { continue }
-            let channelCount = Self.readInputChannelCount(of: device.id)
-            if channelCount == nil {
-                // A temporarily unreadable layout does not retire channels
-                // already observed on this connection.
-                for (listener, registration) in deviceListeners where listener.device == device.id
-                    && registration.uid == device.uid && registration.lifetime.isCurrent(generation)
-                    && listener.element != kAudioObjectPropertyElementMain {
-                    wanted[listener] = device.uid
-                }
-            }
-            let elements = MicMuteSupport.inputChannelElements(
-                channelCount: channelCount ?? MicMuteSupport.minimumChannelCount)
-            for selector in Self.watchedDeviceSelectors {
-                let watchElements: [AudioObjectPropertyElement]
-                if selector == kAudioHardwareServiceDeviceProperty_VirtualMainVolume {
-                    watchElements = [kAudioObjectPropertyElementMain]
-                } else {
-                    watchElements = elements
-                }
-                for element in watchElements {
-                    watch(selector, scope: kAudioDevicePropertyScopeInput, element: element)
-                }
-            }
-            if retries[device]?.values.contains(where: \.wasIdleVirtual) == true {
-                // A previously idle virtual input may now feed a call. Its
-                // start must bypass the cooldown even if gain hasn't moved.
-                watch(kAudioDevicePropertyDeviceIsRunningSomewhere, scope: kAudioObjectPropertyScopeGlobal)
+        return (restoring && added, survivors)
+    }
+
+    private func readyInputs(_ inventory: InputInventory, wanted: Subscriptions,
+                             survivors: Set<DeviceListener>, generation: UInt64) -> Set<InputDevice> {
+        // Every requested property must have a current subscription and
+        // at least one of those subscriptions must observe a control.
+        var complete = Set<AudioDeviceID>()
+        var blocked = Set<AudioDeviceID>()
+        var gaps = Set<AudioDeviceID>()
+        for (key, uid) in wanted {
+            if registered(key, uid: uid, generation: generation) {
+                if Self.watchedDeviceSelectors.contains(key.selector) { complete.insert(key.device) }
+            } else {
+                blocked.insert(key.device)
+                if Self.inputTopologySelectors.contains(key.selector) { gaps.insert(key.device) }
             }
         }
-        // Keep a listed but unreadable device's current listener until its
-        // identity is known and its replacement can be registered.
-        for (listener, registration) in deviceListeners {
-            if inventory.unresolvedIDs.contains(listener.device) && registration.lifetime.belongsTo(generation) { continue }
-            guard wanted[listener] != registration.uid || !registration.lifetime.isCurrent(generation)
-                || listenersToRenew.contains(listener) else { continue }
-            var address = listener.address
-            if retireListener(registration.lifetime, on: listener.device, at: &address) {
-                deviceListeners.removeValue(forKey: listener)
-                listenersToRenew.remove(listener)
-            }
-        }
-        // Keep a newly repaired topology listener in place. Only registrations
-        // that survived the observation gap could belong to the old connection.
-        let survivors = topologyGaps.isEmpty ? [] : deviceListeners.keys.filter { topologyGaps.contains($0.device) }
-        var addedRestoreListener = false
-        for (listener, uid) in wanted where deviceListeners[listener] == nil {
-            if mode == .restoring && Self.inputUID(of: listener.device) != uid { continue }
-            var address = listener.address
-            if let lifetime = addListener(listener.device, &address, generation: generation) {
-                deviceListeners[listener] = (uid, lifetime)
-                if mode == .restoring { addedRestoreListener = true }
-                // Even on an otherwise unchanged input, a gain read before this
-                // registration cannot establish silence for its first callback.
-                if Self.watchedDeviceSelectors.contains(listener.selector) {
-                    let device = InputDevice(id: listener.device, uid: uid)
-                    observedInputs?.remove(device)
-                    quietInputs.removeValue(forKey: device)
-                }
-            }
-        }
-        // A missed registration, including a renewal whose removal failed,
-        // cannot establish a connection for call following. After a repair,
-        // read the gain again with the new listeners already installed.
-        var observed = Set<AudioDeviceID>()
-        var incomplete = Set<AudioDeviceID>()
-        var missingTopology = Set<AudioDeviceID>()
-        for (listener, uid) in wanted {
-            guard let registration = deviceListeners[listener], registration.uid == uid,
-                  registration.lifetime.isCurrent(generation), !listenersToRenew.contains(listener) else {
-                incomplete.insert(listener.device)
-                if Self.inputTopologySelectors.contains(listener.selector) { missingTopology.insert(listener.device) }
-                continue
-            }
-            if Self.watchedDeviceSelectors.contains(listener.selector) {
-                observed.insert(listener.device)
-            }
-        }
-        let repaired = topologyGaps.intersection(inventory.devices.map(\.id)).subtracting(missingTopology)
-        topologyGaps.formIntersection(inventory.unresolvedIDs.union(inventory.inactiveIDs))
-        topologyGaps.formUnion(missingTopology)
+        let repaired = topologyGaps.subtracting(gaps).intersection(inventory.devices.map(\.id))
+        topologyGaps = gaps.union(topologyGaps.intersection(inventory.inactiveIDs.union(inventory.unresolvedIDs)))
         let stale = survivors.filter { repaired.contains($0.device) }
         if !stale.isEmpty {
             listenersToRenew.formUnion(stale)
-            incomplete.formUnion(stale.map(\.device))
+            blocked.formUnion(stale.map(\.device))
             scheduleReapply()
         }
-        let ready = Set(inventory.devices.filter { observed.contains($0.id) && !incomplete.contains($0.id) })
-        if !unverifiedWrites.isEmpty {
-            // Losing just the refused property cannot retire a delayed echo
-            // on a surviving gain listener. A wholly new set of observers can
-            // establish its own baseline without the vanished control.
-            let currentClients = installedControlClients()
-            for (listener, write) in unverifiedWrites {
-                let device = InputDevice(id: listener.device, uid: write.uid)
-                if inventory.unresolvedIDs.contains(device.id) || inventory.inactiveIDs.contains(device.id) { continue }
-                // A disconnect can be delivered before the user asks to release.
-                if muted && !inventory.devices.contains(where: { $0.id == device.id }) { continue }
-                let observers = currentClients[device] ?? []
-                if wanted[listener] == device.uid {
-                    // The first mute may have preceded listener installation.
-                    unverifiedWrites[listener]?.observers = observers
-                } else if !inventory.devices.contains(device) || ready.contains(device) && write.observers.isDisjoint(with: observers) {
-                    unverifiedWrites[listener] = nil
-                }
+        complete.subtract(blocked)
+        return Set(inventory.devices.filter { complete.contains($0.id) })
+    }
+
+    private func refreshWriteObservers(_ wanted: Subscriptions, inventory: InputInventory,
+                                       muted: Bool, ready: Set<InputDevice>) {
+        guard !unverifiedWrites.isEmpty else { return }
+        let clients = installedControlClients()
+        let present = Set(inventory.devices)
+        let ids = Set(present.map(\.id))
+        for (key, write) in unverifiedWrites {
+            guard !inventory.inactiveIDs.contains(key.device), !inventory.unresolvedIDs.contains(key.device),
+                  !muted || ids.contains(key.device) else { continue }
+            let device = InputDevice(id: key.device, uid: write.uid)
+            let active = clients[device] ?? []
+            if wanted[key] == write.uid {
+                unverifiedWrites[key]?.observers = active
+            } else if !present.contains(device) || (ready.contains(device) && active.isDisjoint(with: write.observers)) {
+                unverifiedWrites[key] = nil
             }
         }
-        let needsCheck = observedInputs.map { !ready.isSubset(of: $0) } ?? false
-        observedInputs = muted ? ready : nil
+    }
+
+    /// A new restore listener needs a read to cover a change during installation.
+    @discardableResult
+    private func syncDeviceListeners(_ mode: DeviceObservation) -> Bool {
+        let generation = currentAudioGeneration
+        defer { confirmQuietControls() }
+        let inventory: InputInventory
+        let wanted: Subscriptions
+        switch mode {
+        case .muted:
+            guard let current = Self.inputInventory() else {
+                // Keep subscriptions, but require fresh proof of silence.
+                observedInputs = []
+                quietInputs = [:]
+                return false
+            }
+            inventory = current
+            wanted = muteSubscriptions(current, generation: generation)
+        case .restoring:
+            inventory = InputInventory()
+            wanted = pendingControlListListeners(generation: generation)
+        case .stopped:
+            inventory = InputInventory()
+            wanted = [:]
+        }
+        let (check, survivors) = updateSubscriptions(wanted, unresolved: inventory.unresolvedIDs,
+                                                     restoring: mode == .restoring, generation: generation)
+        let ready = readyInputs(inventory, wanted: wanted, survivors: survivors, generation: generation)
+        refreshWriteObservers(wanted, inventory: inventory, muted: mode == .muted, ready: ready)
+        let newlyObserved = observedInputs.map { !ready.isSubset(of: $0) } ?? false
+        observedInputs = mode == .muted ? ready : nil
         quietInputs = quietInputs.filter { ready.contains($0.key) }
-        if needsCheck { scheduleReapply() }
-        return addedRestoreListener
+        if newlyObserved { scheduleReapply() }
+        return check
     }
 
     private func installedControlClients() -> [InputDevice: Set<UnsafeMutableRawPointer>] {
@@ -3056,26 +3033,26 @@ final class MicMuteService: ObservableObject {
     /// A callback may supply evidence only after its own registration was in
     /// place for a silent reading. Forget queued evidence when that proof lapses.
     private func confirmQuietControls(revision: UInt64? = nil, adding input: InputDevice? = nil) {
-        var confirmed: Set<UnsafeMutableRawPointer> = []
+        var tokens = Set<UnsafeMutableRawPointer>()
         if !quietInputs.isEmpty {
-            for (listener, registration) in deviceListeners where Self.watchedDeviceSelectors.contains(listener.selector) {
-                let device = InputDevice(id: listener.device, uid: registration.uid)
-                if (input == nil || device == input), let quiet = quietInputs[device],
-                   registration.lifetime.isCurrent(observationGeneration), listener.wasClosed(in: quiet) {
-                    confirmed.insert(registration.lifetime.client)
-                }
+            for (key, registration) in deviceListeners {
+                let device = InputDevice(id: key.device, uid: registration.uid)
+                guard Self.watchedDeviceSelectors.contains(key.selector), input == nil || device == input,
+                      registration.lifetime.isCurrent(observationGeneration),
+                      let state = quietInputs[device], key.wasClosed(in: state) else { continue }
+                tokens.insert(registration.lifetime.client)
             }
         }
         callbackLock.withLock {
-            if let revision, revision != topologyRevision || observationGeneration != audioGeneration
-                || listObservationGeneration != audioGeneration || resetObservationMissing { return }
-            if input != nil {
-                confirmedControlClients.formUnion(confirmed)
-                return
+            if let revision {
+                guard revision == topologyRevision, observationGeneration == audioGeneration,
+                      listObservationGeneration == audioGeneration, !resetObservationMissing else { return }
             }
-            guard confirmedControlClients != confirmed else { return }
-            confirmedControlClients = confirmed
-            pendingNotices.controls = pendingNotices.controls.filter { confirmed.contains($0.value) }
+            if input != nil { confirmedControlClients.formUnion(tokens) }
+            else if tokens != confirmedControlClients {
+                confirmedControlClients = tokens
+                pendingNotices.controls = pendingNotices.controls.filter { tokens.contains($0.value) }
+            }
         }
     }
 }
