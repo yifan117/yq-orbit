@@ -61,11 +61,10 @@ struct CopilotReader: AgentHarnessReader {
             if type == "session.model_change" {
                 state.model = nonempty(data.string("newModel")) ?? state.model
             } else if let context = type == "session.start" ? data.object("context") : data {
-                for key in ["gitRoot", "cwd", "repository"] {
-                    guard let path = nonempty(context.string(key)) else { continue }
-                    state.project = AgentLogParser.projectName(path)
-                    break
-                }
+                let location = nonempty(context.string("gitRoot"))
+                    ?? nonempty(context.string("cwd"))
+                    ?? nonempty(context.string("repository"))
+                if let location { state.project = AgentLogParser.projectName(location) }
             }
             guard type != "session.start", state.turnOpen else { return [] }
             return [.turnContext(model: state.model, project: state.project)]
