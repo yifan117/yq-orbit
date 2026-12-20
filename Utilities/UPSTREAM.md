@@ -46,6 +46,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Updated usage readers, summaries and pricing. Added tests for parsing, aggregation and price selection.
 
+**20 December 2026 · YQ Software Solutions.** Reworked lifecycle, power, input and window targeting helpers. Added tests for appearance changes, battery estimates, cleaning mode and capture decisions.
+
 **20 December 2026 · YQ Software Solutions.** Reimplemented Finder transfer
 progress, move reconciliation, shortcut handling, rename focus checks and
 image paste delivery. Updated clipboard history writes and automatic clearing.

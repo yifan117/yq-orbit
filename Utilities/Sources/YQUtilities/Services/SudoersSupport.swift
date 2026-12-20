@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 to parse pmset fields and build the UID rule.
 
 import Foundation
 
 enum SudoersSupport {
-    /// True when a `pmset -g` report lists lid sleep as disabled.
     static func sleepDisabled(inPmsetOutput output: String) -> Bool {
-        output.range(of: #"SleepDisabled\s+1"#, options: .regularExpression) != nil
+        // Preserve the substring match across whitespace, including line breaks.
+        let fields = output.split(whereSeparator: \.isWhitespace)
+        return zip(fields, fields.dropFirst()).contains { name, value in
+            value.first == "1" && name.hasSuffix("SleepDisabled")
+        }
     }
 
-    /// The closed-lid NOPASSWD rule, granted by uid (`#uid` user spec). A
-    /// username would have to be sanitized against sudoers *and* shell
-    /// metacharacters — short names on SSO-enrolled Macs can be full email
-    /// addresses (#915) — while a uid interpolates as bare digits, which
-    /// neither interpreter can read as anything else.
+    // Numeric IDs also cover SSO accounts with email-style short names (#915).
     static func clamshellRule(uid: uid_t) -> String {
-        "#\(uid) ALL=(root) NOPASSWD: /usr/bin/pmset disablesleep 1, /usr/bin/pmset disablesleep 0"
+        let command = "/usr/bin/pmset disablesleep"
+        return "#\(uid) ALL=(root) NOPASSWD: \(command) 1, \(command) 0"
     }
 }

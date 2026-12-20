@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Share the unlock condition across requests, releases and timeouts.
 
 import Foundation
 
@@ -18,6 +19,12 @@ struct CleaningMouseReleaseGate {
     private(set) var pressedButtons: Set<Int64> = []
     private(set) var deactivationPending = false
 
+    // Readiness is transient. A press can arrive between queuing the
+    // unlock and executing it, so only the request itself is latched.
+    private var readyToUnlock: Bool {
+        deactivationPending && pressedButtons.isEmpty
+    }
+
     mutating func buttonDown(_ button: Int64) {
         pressedButtons.insert(button)
     }
@@ -25,14 +32,14 @@ struct CleaningMouseReleaseGate {
     /// Returns true when this release completes a pending deactivation.
     @discardableResult
     mutating func buttonUp(_ button: Int64) -> Bool {
-        let wasTracked = pressedButtons.remove(button) != nil
-        return wasTracked && deactivationPending && pressedButtons.isEmpty
+        guard pressedButtons.remove(button) != nil else { return false }
+        return readyToUnlock
     }
 
     /// Returns true when teardown may be scheduled immediately.
     mutating func requestDeactivation() -> Bool {
         deactivationPending = true
-        return pressedButtons.isEmpty
+        return readyToUnlock
     }
 
     /// A disabled tap may have missed releases, but the user's request survives.
@@ -44,12 +51,11 @@ struct CleaningMouseReleaseGate {
     /// presses without inventing their releases. False when nothing was asked.
     mutating func releaseWaitExpired() -> Bool {
         guard deactivationPending else { return false }
-        pressedButtons.removeAll()
-        return true
+        invalidateTrackedPresses()
+        return readyToUnlock
     }
 
     mutating func reset() {
-        pressedButtons.removeAll()
-        deactivationPending = false
+        self = Self()
     }
 }

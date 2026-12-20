@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Isolate main-thread delivery from notification registration.
 
 import Foundation
 
@@ -22,12 +23,27 @@ enum DefaultsChangeObserver {
     /// returned token from `center` to stop.
     static func observe(center: NotificationCenter = .default,
                         _ handler: @escaping () -> Void) -> NSObjectProtocol {
-        center.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { _ in
-            if Thread.isMainThread {
-                handler()
-            } else {
-                DispatchQueue.main.async(execute: handler)
+        let delivery = MainThreadDelivery(handler)
+        return center.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { _ in
+            delivery.request()
+        }
+    }
+
+    // The notification centre may share this immutable request target across
+    // writers. Only the main thread can invoke the enclosed UI callback.
+    private struct MainThreadDelivery: @unchecked Sendable {
+        private let callback: () -> Void
+
+        init(_ callback: @escaping () -> Void) {
+            self.callback = callback
+        }
+
+        func request() {
+            guard Thread.isMainThread else {
+                DispatchQueue.main.async { self.callback() }
+                return
             }
+            callback()
         }
     }
 }

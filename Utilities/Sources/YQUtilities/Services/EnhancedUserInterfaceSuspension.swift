@@ -1,39 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import ApplicationServices
 
-/// Apps that switch into an assistive mode through the application-level
-/// AXEnhancedUserInterface attribute mishandle window frame changes while that
-/// mode is on: the position lands but the new size is ignored, leaving the
-/// window parked at a screen edge instead of taking its new frame. The
-/// established fix in mature window managers is to switch the flag off around
-/// the frame change and put it back afterwards, which is what this does.
+/// Some apps ignore resize requests while enhanced accessibility is on.
+/// Keep the original owner for restoration even if focus changes mid-drag.
 struct EnhancedUserInterfaceSuspension {
-    private static let attribute = "AXEnhancedUserInterface" as CFString
     private let application: AXUIElement
+    private static let attribute = "AXEnhancedUserInterface" as CFString
 
     static func suspend(forAppOf window: AXUIElement) -> EnhancedUserInterfaceSuspension? {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(window, &pid) == .success, pid != 0 else { return nil }
-        let application = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application, 0.35)
-        guard isEnabled(on: application) else { return nil }
-        // Setting this attribute reports cannotComplete even when it takes
-        // effect (measured on macOS 27), so trust the read-back, never the
-        // return code.
-        _ = AXUIElementSetAttributeValue(application, Self.attribute, kCFBooleanFalse)
-        guard !isEnabled(on: application) else { return nil }
-        return EnhancedUserInterfaceSuspension(application: application)
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(window, &owner) == .success, owner != 0 else { return nil }
+        return Self(owner: owner)
     }
 
-    private static func isEnabled(on application: AXUIElement) -> Bool {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(application, Self.attribute, &value) == .success else { return false }
-        return (value as? Bool) == true
+    private init?(owner: pid_t) {
+        application = AXUIElementCreateApplication(owner)
+        AXUIElementSetMessagingTimeout(application, 0.35)
+        guard enhanced else { return nil }
+        enhanced = false
+        // On macOS 27 the write can report cannotComplete even when applied.
+        // Only an affirmative read-back means the flag is still on.
+        if enhanced { return nil }
     }
 
     func resume() {
-        _ = AXUIElementSetAttributeValue(application, Self.attribute, kCFBooleanTrue)
+        enhanced = true
+    }
+
+    private var enhanced: Bool {
+        get {
+            var current: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(application, Self.attribute, &current)
+            return status == .success && (current as? Bool) == true
+        }
+        nonmutating set {
+            let flag: CFBoolean = newValue ? kCFBooleanTrue : kCFBooleanFalse
+            _ = AXUIElementSetAttributeValue(application, Self.attribute, flag)
+        }
     }
 }

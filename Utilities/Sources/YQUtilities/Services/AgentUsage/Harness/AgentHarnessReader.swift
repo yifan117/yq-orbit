@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 
+// Updated 20 December 2026 by YQ Software Solutions. Select the history strategy once per read.
 import Foundation
 
 /// One harness's log line parser, chosen by `AgentProvider.reader`. What it
@@ -17,6 +18,12 @@ protocol AgentHarnessReader {
 
 extension AgentHarnessReader {
     var readsFullHistoryFirst: Bool { false }
+
+    /// A provider may need historical context on first use. On subsequent
+    /// passes, respect the cursor and the common trailing time window.
+    func needsHistory(at byteOffset: UInt64) -> Bool {
+        byteOffset == 0 && readsFullHistoryFirst
+    }
 }
 
 extension AgentProvider {

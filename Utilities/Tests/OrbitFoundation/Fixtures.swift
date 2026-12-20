@@ -46,11 +46,6 @@ enum NotchSupport {
         !externalConnected && (percent ?? 100) <= 10 ? .low : .none
     }
 }
-enum BatteryPowerSupport {
-    static func menuBarSymbol(percent: Int, isCharging: Bool, externalConnected: Bool) -> String {
-        preconditionFailure("No symbol drawing in the segment tests")
-    }
-}
 enum FanControlPolicy {
     static func menuBarValue(for speeds: [Double]) -> String? { speeds.isEmpty ? nil : "1200/1400" }
     static func menuBarWidthUnits(fanCount: Int) -> Int { 17 }

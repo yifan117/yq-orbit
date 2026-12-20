@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Centralise preference writes and resolve the selected window style.
 
 import AppKit
 import Combine
@@ -17,32 +18,38 @@ final class AppAppearanceController: ObservableObject {
 
     @Published var appearance: AppAppearance {
         didSet {
-            guard appearance != oldValue else { return }
-            UserDefaults.standard.set(appearance.rawValue, forKey: DefaultsKey.appearance)
-            apply()
+            persist(appearance.rawValue, replacing: oldValue.rawValue, key: DefaultsKey.appearance) {
+                apply()
+            }
         }
     }
 
     @Published var liquidGlassEnabled: Bool {
         didSet {
-            guard liquidGlassEnabled != oldValue else { return }
-            UserDefaults.standard.set(liquidGlassEnabled, forKey: DefaultsKey.liquidGlassEnabled)
+            persist(liquidGlassEnabled, replacing: oldValue, key: DefaultsKey.liquidGlassEnabled)
         }
     }
 
     @Published var notchLiquidGlassEnabled: Bool {
         didSet {
-            guard notchLiquidGlassEnabled != oldValue else { return }
-            UserDefaults.standard.set(notchLiquidGlassEnabled, forKey: DefaultsKey.notchLiquidGlassEnabled)
+            persist(notchLiquidGlassEnabled, replacing: oldValue, key: DefaultsKey.notchLiquidGlassEnabled)
         }
     }
 
     private init() {
-        appearance = AppAppearance.sanitized(
-            UserDefaults.standard.string(forKey: DefaultsKey.appearance)
-        )
-        liquidGlassEnabled = UserDefaults.standard.bool(forKey: DefaultsKey.liquidGlassEnabled)
-        notchLiquidGlassEnabled = UserDefaults.standard.bool(forKey: DefaultsKey.notchLiquidGlassEnabled)
+        let preferences = UserDefaults.standard
+        appearance = .sanitized(preferences.string(forKey: DefaultsKey.appearance))
+        liquidGlassEnabled = preferences.bool(forKey: DefaultsKey.liquidGlassEnabled)
+        notchLiquidGlassEnabled = preferences.bool(forKey: DefaultsKey.notchLiquidGlassEnabled)
+    }
+
+    // Compare against the published value so assigning an unchanged setting
+    // never writes back a fallback read from an unrecognised preference.
+    private func persist<Value: Equatable>(_ value: Value, replacing previous: Value,
+                                           key: String, onChange: () -> Void = {}) {
+        guard value != previous else { return }
+        UserDefaults.standard.set(value, forKey: key)
+        onChange()
     }
 
     /// The panel is a popover anchored to the menu bar item, so it takes its
@@ -64,10 +71,7 @@ final class AppAppearanceController: ObservableObject {
     }
 
     private var nsAppearance: NSAppearance? {
-        switch appearance {
-        case .system: return nil
-        case .light: return NSAppearance(named: .aqua)
-        case .dark: return NSAppearance(named: .darkAqua)
-        }
+        let name: NSAppearance.Name? = appearance.select(system: nil, light: .aqua, dark: .darkAqua)
+        return name.flatMap { NSAppearance(named: $0) }
     }
 }

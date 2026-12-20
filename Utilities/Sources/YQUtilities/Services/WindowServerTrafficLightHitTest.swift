@@ -1,33 +1,46 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 
+// Updated 20 December 2026 by YQ Software Solutions. Validate pointer coordinates before reading windows.
 import CoreGraphics
 import Darwin
 import Foundation
 
-/// Cheap front-to-back WindowServer lookup used before asking another app
-/// about its Accessibility tree. This keeps ordinary mouse clicks away from
-/// cross-process waits while still pinning a later drag to the same window.
+/// One front-to-back snapshot for the pointer event. A display transition can
+/// leave the pointer without usable coordinates. Skip the system query then.
+struct PointerWindowSnapshot {
+    let point: CGPoint
+    let windows: [[String: Any]]
+    let ownPID: pid_t
+
+    init?(_ location: CGPoint, fetch: () -> [[String: Any]] = WindowServerSupport.onScreenWindowInfo) {
+        guard location.x.isFinite && location.y.isFinite else { return nil }
+        point = location
+        ownPID = getpid()
+        windows = fetch()
+    }
+
+    func window(allow: (pid_t) -> Bool) -> WindowServerWindowCandidate? {
+        WindowServerSupport.windowCandidate(in: windows, at: point, ownProcessID: ownPID, pidIsEligible: allow)
+    }
+
+    func control(_ button: TrafficLightButton, allow: (pid_t) -> Bool) -> TrafficLightCandidate? {
+        WindowServerSupport.trafficLightCandidate(in: windows, at: point, button: button,
+                                                 ownProcessID: ownPID, pidIsEligible: allow)
+    }
+}
+
 enum WindowServerWindowHitTest {
     static func candidate(at point: CGPoint,
                           pidIsEligible: (pid_t) -> Bool = { _ in true }) -> WindowServerWindowCandidate? {
-        WindowServerSupport.windowCandidate(in: WindowServerSupport.onScreenWindowInfo(),
-                                            at: point,
-                                            ownProcessID: getpid(),
-                                            pidIsEligible: pidIsEligible)
+        PointerWindowSnapshot(point)?.window(allow: pidIsEligible)
     }
 }
 
 enum WindowServerTrafficLightHitTest {
-    // Cheap WindowServer gate before AX hit-testing. Some apps can stall when
-    // queried through Accessibility in the middle of ordinary mouse clicks.
     static func candidate(at point: CGPoint,
                           button: TrafficLightButton,
                           pidIsEligible: (pid_t) -> Bool = { _ in true }) -> TrafficLightCandidate? {
-        WindowServerSupport.trafficLightCandidate(in: WindowServerSupport.onScreenWindowInfo(),
-                                                  at: point,
-                                                  button: button,
-                                                  ownProcessID: getpid(),
-                                                  pidIsEligible: pidIsEligible)
+        PointerWindowSnapshot(point)?.control(button, allow: pidIsEligible)
     }
 }

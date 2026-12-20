@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Skip reading event metadata when the sender already identifies Orbit.
 
 import CoreGraphics
 import Darwin
@@ -19,14 +20,19 @@ enum OwnKeyEvent {
     private static let ownProcessID = Int64(getpid())
 
     static func isPosted(sourceProcessID: Int64, userData: Int64, ownProcessID: Int64) -> Bool {
-        sourceProcessID == ownProcessID
-            || userData == quitProtectionMarker
-            || userData == textSnippetMarker
+        matches(sender: sourceProcessID, owner: ownProcessID, marker: userData)
     }
 
     static func isPosted(_ event: CGEvent) -> Bool {
-        isPosted(sourceProcessID: event.getIntegerValueField(.eventSourceUnixProcessID),
-                 userData: event.getIntegerValueField(.eventSourceUserData),
-                 ownProcessID: ownProcessID)
+        matches(sender: event.getIntegerValueField(.eventSourceUnixProcessID),
+                owner: ownProcessID, marker: event.getIntegerValueField(.eventSourceUserData))
+    }
+
+    private static func matches(sender: Int64, owner: Int64, marker: @autoclosure () -> Int64) -> Bool {
+        if sender == owner { return true }
+        switch marker() {
+        case quitProtectionMarker, textSnippetMarker: return true
+        default: return false
+        }
     }
 }

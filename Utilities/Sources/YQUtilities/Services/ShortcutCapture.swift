@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Coordinate both recording transitions through one state change.
 
 import Foundation
 
@@ -20,26 +21,30 @@ enum ShortcutCapture {
     /// Releases every global key the app holds. Main thread only, like the
     /// services it drives.
     static func begin() {
-        guard !isCapturing else { return }
-        isCapturing = true
-        // A flag inside the routing, not a teardown: rebuilding the tap per
-        // recording would churn the system keyboard path (issue #275).
-        AppSwitcher.shared.setCapturingShortcut(true)
+        setRecording(true)
+    }
+
+    /// Re-read preferences on exit so features disabled during capture stay off.
+    static func end() {
+        setRecording(false)
+    }
+
+    private static func setRecording(_ recording: Bool) {
+        guard recording != isCapturing else { return }
+        // Publish first. A service can consult this flag during suspension or sync.
+        isCapturing = recording
+        // Keep the switcher tap installed throughout recording (issue #275).
+        AppSwitcher.shared.setCapturingShortcut(recording)
+        guard recording else {
+            FeatureRuntime.shared.sync(GlobalShortcutRole.featuresToSilenceWhileRecording)
+            return
+        }
+
         HotkeyManager.shared.setEnabled(false)
         ShelfService.shared.suspendShortcut()
         ClipboardHistoryService.shared.suspendShortcut()
         SoundOutputSwitcher.shared.suspendShortcut()
         WindowLayoutService.shared.suspendShortcuts()
         QuickToolHotkey.unregisterAll()
-    }
-
-    /// Gives every key back. Safe to call when nothing was suspended, and safe
-    /// to call twice; the features re-read their own preferences, so a feature
-    /// switched off in the meantime simply stays off.
-    static func end() {
-        guard isCapturing else { return }
-        isCapturing = false
-        AppSwitcher.shared.setCapturingShortcut(false)
-        FeatureRuntime.shared.sync(GlobalShortcutRole.featuresToSilenceWhileRecording)
     }
 }

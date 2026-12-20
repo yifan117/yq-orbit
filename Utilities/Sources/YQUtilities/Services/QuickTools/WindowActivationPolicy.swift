@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 
@@ -18,23 +19,29 @@ struct WindowActivationRetention {
     }
 }
 
-/// The app is normally accessory only, with no Dock icon and no place in
-/// Command Tab. While a user-facing window needs to remain reachable it becomes
-/// a regular app, then returns to its normal policy after the last one closes.
+/// A visible window needs a Dock and Command-Tab entry. Only undo a
+/// promotion made here, since another feature can already be regular.
 enum WindowActivationPolicy {
     private static var retention = WindowActivationRetention()
-    private static var promoted = false
+    private static var ownsPromotion = false
 
     static func retain() {
         _ = retention.retain()
-        guard !promoted, NSApp.activationPolicy() != .regular else { return }
-        promoted = NSApp.setActivationPolicy(.regular)
+        reconcile()
     }
 
     static func release() {
-        guard retention.release(), promoted else { return }
-        if NSApp.setActivationPolicy(.accessory) {
-            promoted = false
+        if retention.release() { reconcile() }
+    }
+
+    // Every retain can retry a failed promotion. After a failed demotion
+    // we still own the change and can retry when the next interval ends.
+    private static func reconcile() {
+        let needsEntry = retention.count > 0
+        guard needsEntry != ownsPromotion else { return }
+        if needsEntry && NSApp.activationPolicy() == .regular { return }
+        if NSApp.setActivationPolicy(needsEntry ? .regular : .accessory) {
+            ownsPromotion = needsEntry
         }
     }
 }

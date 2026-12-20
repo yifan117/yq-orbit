@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Decode bridged session values and map disabled tap states.
 
 import CoreGraphics
 import Foundation
@@ -17,10 +18,9 @@ enum SessionActivitySupport {
     /// become-active notification. A mistaken on state is bounded by the
     /// next switch, when the resign notification arrives.
     static func isOnConsole(_ session: [String: Any]?) -> Bool {
-        guard let value = session?[kCGSessionOnConsoleKey as String] else { return true }
-        if let flag = value as? Bool { return flag }
-        if let number = value as? NSNumber { return number.boolValue }
-        return true
+        // Bool bridges to NSNumber too. Strings such as "0" are not flags.
+        let flag = session?[kCGSessionOnConsoleKey as String] as? NSNumber
+        return flag?.boolValue ?? true
     }
 
     /// Whether an event tap should be in the event chain at all.
@@ -57,7 +57,10 @@ enum SessionActivitySupport {
     /// (Cleaning Mode, quit, a permission reset): syncing from preferences
     /// there would start the feature again under that suspension.
     static func disabledTapRecovery(tapHeld: Bool, tapShouldRun: Bool) -> DisabledTapRecovery {
-        guard tapHeld else { return .leaveStopped }
-        return tapShouldRun ? .rearm : .tearDown
+        switch (tapHeld, tapShouldRun) {
+        case (false, _): return .leaveStopped
+        case (true, false): return .tearDown
+        case (true, true): return .rearm
+        }
     }
 }

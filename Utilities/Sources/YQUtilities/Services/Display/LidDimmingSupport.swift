@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 to separate new readings from pending restores.
 
 import Foundation
 
@@ -16,21 +17,16 @@ enum LidDimmingSupport {
         case none
     }
 
-    /// The lid just closed while the option is armed. A reading of nil or
-    /// zero means the panel already reads asleep — `BrightnessService` keeps
-    /// such a reading out of its own remembered level for the same reason
-    /// (issue #370): trusting it here would save "0" and later restore the
-    /// panel to black instead of leaving it alone.
+    // A sleeping panel can report zero (#370). Only save a level that can light it again.
     static func lidClosed(currentBrightness: Double?) -> Action {
-        guard let currentBrightness, currentBrightness > 0 else { return .none }
-        return .dim(save: currentBrightness)
+        switch currentBrightness {
+        case let level? where level > 0: return .dim(save: level)
+        default: return .none
+        }
     }
 
-    /// The lid opened, the option was switched off while dimmed, the
-    /// closed-lid session ended, or a value survived from a launch that
-    /// never got to restore it. `saved` is nil when nothing is owed.
+    // A persisted value is already owed, including during recovery after a restart.
     static func restoring(saved: Double?) -> Action {
-        guard let saved else { return .none }
-        return .restore(saved)
+        saved.map(Action.restore) ?? .none
     }
 }

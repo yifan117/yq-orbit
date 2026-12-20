@@ -34,6 +34,7 @@ struct MetricsTests {
                 SystemMonitorPlanTests.run(suite)
                 SystemSectionBreakdownTests.run(suite)
                 OrbitMetricsRegressionTests.run(suite)
+                OrbitPowerRegressionTests.run(suite)
             }),
             ("clipboard", {
                 ClipboardFeatureTests.run(suite)
@@ -58,6 +59,7 @@ struct MetricsTests {
                 SuperKeyTapContract.run(suite)
                 PointerScreenContract.run(suite)
                 OrbitInputRegressionTests.run(suite)
+                OrbitEventsRegressionTests.run(suite)
             }),
             ("scroll-modifier", {
                 ScrollHorizontalModifierTests.run(suite)
@@ -81,6 +83,7 @@ struct MetricsTests {
                 WindowLayoutFeatureTests.run(suite)
                 OrbitWindowsRefactorTests.run(suite)
                 OrbitLayoutRegressionTests.run(suite)
+                OrbitRoutingRegressionTests.run(suite)
             }),
             ("media", { MediaFeatureTests.run(suite) }),
             ("media-layout", { MediaWorkspaceLayoutTests.run(suite) }),
@@ -212,6 +215,7 @@ struct MetricsTests {
                 PortManagerRefreshTests.run(suite)
                 OrbitFoundationRegressionTests.run(suite)
                 OrbitSystemRegressionTests.run(suite)
+                OrbitAppearanceRegressionTests.run(suite)
             }),
             ("settings", {
                 SettingsFeatureTests.run(suite)

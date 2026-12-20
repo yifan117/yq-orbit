@@ -1,45 +1,54 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import CoreGraphics
 import Vision
 
-/// Offline 2D code detection shared by the screen text tool and the
-/// screenshot preview. Restricted to matrix symbologies (QR and its
-/// relatives): 1D barcodes false fire on any striped area of a normal
-/// screen, and the useful case here is scanning a QR shown on screen.
+/// Screen captures often contain stripes. Only look for the supported
+/// two-dimensional formats before the more expensive text pass.
 enum BarcodeDetector {
-    /// Matrix codes only. Kept as a fast, lightweight pass that runs before
-    /// the heavier text recognition.
     static let symbologies: [VNBarcodeSymbology] = [.qr, .microQR, .aztec, .dataMatrix, .pdf417]
 
     static func decode(_ image: CGImage) -> [QuickToolsSupport.DecodedBarcode] {
-        let request = VNDetectBarcodesRequest()
-        request.symbologies = symbologies
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        try? handler.perform([request])
-        return (request.results ?? []).compactMap { observation in
-            guard let payload = observation.payloadStringValue, !payload.isEmpty else { return nil }
-            let box = observation.boundingBox
-            return QuickToolsSupport.DecodedBarcode(payload: payload,
-                                                    x: Double(box.minX),
-                                                    y: Double(box.midY))
-        }
+        let scan = VNDetectBarcodesRequest()
+        scan.symbologies = symbologies
+        try? VNImageRequestHandler(cgImage: image, options: [:]).perform([scan])
+        return scan.results?.compactMap(QuickToolsSupport.DecodedBarcode.init(observation:)) ?? []
     }
 
-    /// A finished read of an image: the joined payload, and an openable link
-    /// only when a single code carries a plain web address. Nil when nothing
-    /// was found. Shared by the screenshot preview and the annotation editor.
     struct Reading: Equatable {
         let payload: String
         let url: URL?
     }
 
     static func read(_ image: CGImage) -> Reading? {
-        let codes = decode(image)
-        let payload = QuickToolsSupport.joinedBarcodePayloads(codes)
-        guard !payload.isEmpty else { return nil }
-        let url = codes.count == 1 ? QuickToolsSupport.openableURL(from: payload) : nil
-        return Reading(payload: payload, url: url)
+        Reading(codes: decode(image))
+    }
+}
+
+private extension QuickToolsSupport.DecodedBarcode {
+    init?(observation: VNBarcodeObservation) {
+        guard let text = observation.payloadStringValue, !text.isEmpty else { return nil }
+        let bounds = observation.boundingBox
+        self.init(payload: text, x: Double(bounds.minX), y: Double(bounds.midY))
+    }
+}
+
+private extension BarcodeDetector.Reading {
+    init?(codes: [QuickToolsSupport.DecodedBarcode]) {
+        guard let first = codes.first else { return nil }
+        // A single web address needs no sorting. Keep the exact scanned
+        // spelling for copying, even when the link itself is trimmed.
+        if codes.count == 1, let link = QuickToolsSupport.openableURL(from: first.payload) {
+            self.init(payload: first.payload, url: link)
+            return
+        }
+
+        // Joining can discard blank lines. Never infer a single symbol
+        // from the resulting text.
+        let text = QuickToolsSupport.joinedBarcodePayloads(codes)
+        guard !text.isEmpty else { return nil }
+        self.init(payload: text, url: nil)
     }
 }

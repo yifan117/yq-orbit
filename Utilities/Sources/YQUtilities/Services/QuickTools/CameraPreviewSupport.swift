@@ -1,38 +1,46 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
+import os
 
 enum CameraPreviewLayout {
     static let cornerRadius: CGFloat = 14
     static let borderWidth: CGFloat = 1
 
-    /// Keep the corners of the rectangular video inside the rounded inner border.
+    /// Each edge needs half a corner radius plus the stroke. During
+    /// collapse, one dimension can run out of space before the other.
     static func videoSize(in surface: CGSize) -> CGSize {
-        let inset = cornerRadius / 2 + borderWidth
-        return CGSize(width: max(0, surface.width - 2 * inset),
-                      height: max(0, surface.height - 2 * inset))
+        func interior(_ span: CGFloat) -> CGFloat {
+            max(0, span - (cornerRadius + 2 * borderWidth))
+        }
+        return CGSize(width: interior(surface.width), height: interior(surface.height))
     }
 }
 
-/// Queued capture configuration can be cancelled before it touches a device.
-/// The serial capture queue still owns every actual session mutation.
-final class CameraPreviewRequest: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelled = false
-    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
-    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+/// Only the cancellation flag crosses queues. Session changes still run
+/// serially on the capture queue.
+final class CameraPreviewRequest: Sendable {
+    private let cancellation = OSAllocatedUnfairLock(initialState: false)
+
+    var isCancelled: Bool { cancellation.withLock { $0 } }
+
+    func cancel() {
+        cancellation.withLock { $0 = true }
+    }
 }
 
 enum NotchCameraSupport {
     static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
-        NotchSupport.isEnabled(in: defaults) && AppFeature.cameraPreview.isAvailable(in: defaults)
-            && defaults.bool(forKey: DefaultsKey.notchCameraEnabled)
-            && NotchSupport.modules(in: defaults).contains(.camera)
+        // The module list already enforces feature availability, visibility
+        // and the camera switch, including when the saved order is partial.
+        NotchSupport.isEnabled(in: defaults) && NotchSupport.modules(in: defaults).contains(.camera)
     }
 
     static func canPresent(expanded: Bool, selected: NotchModule, appPanel: Bool,
                            captureControls: Bool, in defaults: UserDefaults = .standard) -> Bool {
-        isEnabled(in: defaults) && expanded && selected == .camera && !appPanel && !captureControls
+        guard expanded, selected == .camera, !appPanel, !captureControls else { return false }
+        return isEnabled(in: defaults)
     }
 }

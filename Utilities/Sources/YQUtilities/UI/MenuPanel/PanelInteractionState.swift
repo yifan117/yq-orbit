@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Separate presentation holds from active service work.
 
 import AppKit
 
@@ -25,25 +26,24 @@ final class PanelInteractionState {
     /// here so the generic popover host does not know about individual tools,
     /// and operations stay protected even after the user switches panel tabs.
     var preventsPopoverDismissal: Bool {
-        viewKeepsPopoverOpen
-            || isPresentingPopoverModal
-            || AirPlayRouteManager.isPresentingPicker
-            || HomebrewManager.shared.operationStatus?.isActive == true
-            || cleanerIsRunning
-            || uninstallerIsRunning
+        if viewKeepsPopoverOpen || isPresentingPopoverModal { return true }
+        if AirPlayRouteManager.isPresentingPicker { return true }
+        return hasActiveOperation
     }
 
-    private var cleanerIsRunning: Bool {
+    // Read only as far as the first busy service. Accessing a shared
+    // instance can start it, even when the user has never opened its tool.
+    private var hasActiveOperation: Bool {
+        if let operation = HomebrewManager.shared.operationStatus, operation.isActive { return true }
+
         switch JunkCleaner.shared.phase {
+        case .idle, .results, .done: break
         case .scanning, .cleaning: return true
-        case .idle, .results, .done: return false
         }
-    }
 
-    private var uninstallerIsRunning: Bool {
         switch AppUninstaller.shared.phase {
-        case .scanning, .removing: return true
         case .empty, .results, .done: return false
+        case .scanning, .removing: return true
         }
     }
 

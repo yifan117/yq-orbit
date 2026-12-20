@@ -41,6 +41,6 @@ Path(sys.argv[1]).write_text("".join(parts))
 PY
 swiftc -j 1 -target arm64-apple-macosx14.0 -module-cache-path "$scratch/modules" \
     "$scratch/Renderer.swift" Tests/OrbitFoundation/{Fixtures,main}.swift \
-    Sources/YQUtilities/Services/Metrics/{MetricFormat,PeripheralBatterySupport,BatteryTimeSupport}.swift \
+    Sources/YQUtilities/Services/Metrics/{MetricFormat,PeripheralBatterySupport,BatteryPowerSupport,BatteryTimeSupport}.swift \
     -o "$scratch/renderer"
 "$scratch/renderer"

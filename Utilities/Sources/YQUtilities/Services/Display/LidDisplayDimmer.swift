@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 to scope display discovery and bridge calls.
 
 import CoreGraphics
 
@@ -8,31 +9,31 @@ import CoreGraphics
 /// resolves for `BrightnessService`. Only the built-in panel: an attached
 /// external display is not under the lid and is left exactly as it was.
 enum LidDisplayDimmer {
-    /// `CGGetOnlineDisplayList` still reports the built-in panel once the lid
-    /// closes and it drops out of the active list, which is what lets it be
-    /// found and written at all while the lid is shut.
+    // An inactive panel may still be online with the lid closed. Refresh the list
+    // on every operation because docking can change the display ID before restore.
     static func builtInDisplayID() -> CGDirectDisplayID? {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(16, &ids, &count) == .success else { return nil }
-        return ids.prefix(Int(count)).first { CGDisplayIsBuiltin($0) != 0 }
+        withUnsafeTemporaryAllocation(of: CGDirectDisplayID.self, capacity: 16) { ids in
+            var count: UInt32 = 0
+            let result = CGGetOnlineDisplayList(UInt32(ids.count), ids.baseAddress, &count)
+            guard result == .success else { return nil }
+            for id in ids.prefix(Int(count)) where CGDisplayIsBuiltin(id) != 0 {
+                return id
+            }
+            return nil
+        }
     }
 
-    /// Nil when the panel cannot be identified or its reading failed — never
-    /// a stand-in zero, which `LidDimmingSupport` would take as a literal
-    /// (and wrong) brightness to save.
     static func currentBrightness() -> Double? {
-        guard let id = builtInDisplayID(), let getBrightness = BrightnessBridge.getBrightness else { return nil }
-        var value: Float = 0
-        guard getBrightness(id, &value) == 0 else { return nil }
-        return Double(value)
+        builtInDisplayID().flatMap { panel in
+            var reading: Float = 0
+            let status = BrightnessBridge.getBrightness?(panel, &reading)
+            return status == 0 ? Double(reading) : nil
+        }
     }
 
-    /// True only when the panel was found in the online list and the write
-    /// itself reported success — never assumed from having merely asked.
     @discardableResult
     static func setBrightness(_ value: Double) -> Bool {
-        guard let id = builtInDisplayID(), let setBrightness = BrightnessBridge.setBrightness else { return false }
-        return setBrightness(id, Float(value)) == 0
+        guard let panel = builtInDisplayID() else { return false }
+        return BrightnessBridge.setBrightness?(panel, Float(value)) == 0
     }
 }
