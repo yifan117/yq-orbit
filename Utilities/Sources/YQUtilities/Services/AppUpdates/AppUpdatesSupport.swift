@@ -703,34 +703,33 @@ enum AppUpdatesSupport {
     static func installedNumber(_ app: InstalledApp, against release: String,
                                 allowCatalogHeuristics: Bool = true) -> String {
         let shown = versionCore(app.version)
-        let build = app.buildVersion.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let shownParts = numericParts(shown), let buildParts = numericParts(build),
-              let releaseParts = numericParts(release, maxSplits: shownParts.count),
-              releaseParts.count == shownParts.count + 1,
-              zip(shownParts, releaseParts).allSatisfy({ compareDigits($0, $1) == .orderedSame })
-        else { return app.version }
+        guard let fields = numericParts(shown) else { return app.version }
+        let normalized = fields.map(stripLeadingZeros)
+        func extendsShownVersion(_ parts: [String]) -> Bool {
+            parts.dropLast().elementsEqual(normalized) { stripLeadingZeros($0) == $1 }
+        }
 
-        // A bundle can show 26.218.1108 and use 26218.1108.0006 as its build.
-        // Check both fields of the five-digit prefix and the remaining public
-        // component before comparing the installed build with the release.
-        if shownParts.count == 3, buildParts.count == 3 {
-            let prefix = stripLeadingZeros(buildParts[0])
-            if prefix.count == 5,
-               compareDigits(String(prefix.prefix(2)), shownParts[0]) == .orderedSame,
-               compareDigits(String(prefix.suffix(3)), shownParts[1]) == .orderedSame,
-               compareDigits(buildParts[1], shownParts[2]) == .orderedSame {
-                return "\(shown).\(buildParts[2])"
+        guard let releaseParts = numericParts(release, maxSplits: fields.count),
+              extendsShownVersion(releaseParts) else { return app.version }
+        let build = app.buildVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let buildParts = numericParts(build) else { return app.version }
+
+        // A packed build like 26084.504.6 encodes 26.084.504 plus a counter.
+        // Expand it before matching so the same numeric rules apply to manifests.
+        if fields.count == 3, buildParts.count == 3 {
+            let packed = stripLeadingZeros(buildParts[0])
+            if packed.count == 5 {
+                let expanded = [String(packed.prefix(2)), String(packed.suffix(3))] + buildParts.dropFirst()
+                if extendsShownVersion(expanded) { return "\(shown).\(buildParts[2])" }
             }
         }
 
-        // Catalogs also append counters such as 2258 in 2.19.0.2258.
-        // A counter of the same length cannot identify a manifest release.
+        // Only catalogs can infer a counter from its significant digit count.
         guard let catalogBuild = releaseParts.last, stripLeadingZeros(catalogBuild).count >= 3,
               allowCatalogHeuristics else { return app.version }
         if buildParts.count == releaseParts.count,
-           zip(shownParts, buildParts).allSatisfy({ compareDigits($0, $1) == .orderedSame }),
-           let ownBuild = buildParts.last,
-           stripLeadingZeros(ownBuild).count == stripLeadingZeros(catalogBuild).count {
+           extendsShownVersion(buildParts), let counter = buildParts.last,
+           stripLeadingZeros(counter).count == stripLeadingZeros(catalogBuild).count {
             return build
         }
         guard buildParts.count == 1,

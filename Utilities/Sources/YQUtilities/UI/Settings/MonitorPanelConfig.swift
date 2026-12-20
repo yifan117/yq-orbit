@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -116,69 +117,90 @@ struct MonitorPanelConfig: View {
     /// The block's items as tiles, greyed while the whole block is hidden.
     @ViewBuilder
     private func itemTiles(for block: PanelConfigBlock) -> some View {
-        let available = master(block).wrappedValue
+        let enabled = master(block).wrappedValue
+        ForEach(panelItems(for: block)) { item in
+            let value = self[keyPath: item.id]
+            if let graph = item.graph {
+                if let cores = item.cores {
+                    let perCore = FeatureStrings.cpuCores(l10n.language).perCore
+                    let options = VStack(spacing: 10) {
+                        chartOption(graph)
+                        MonitorTokenOption(symbol: "square.grid.3x2", title: perCore, isOn: cores)
+                    }
+                    itemTile(item.title, symbol: item.symbol, value: value, available: enabled,
+                             options: AnyView(options),
+                             summary: summary([(l10n.s.monitorGraphsSection, graph.wrappedValue),
+                                               (perCore, cores.wrappedValue)]))
+                } else {
+                    itemTile(item.title, symbol: item.symbol, value: value, available: enabled,
+                             options: AnyView(chartOption(graph)), summary: chartSummary(graph.wrappedValue))
+                }
+            } else {
+                itemTile(item.title, symbol: item.symbol, value: value, available: enabled)
+            }
+        }
+    }
+
+    // A switch keeps its identity across language changes and feature installs.
+    private struct PanelItem: Identifiable {
+        let id: KeyPath<MonitorPanelConfig, Binding<Bool>>
+        let title: String
+        let symbol: String
+        var graph: Binding<Bool>?
+        var cores: Binding<Bool>?
+        var inMoreOptions = false
+    }
+
+    private func panelItems(for block: PanelConfigBlock) -> [PanelItem] {
+        let s = l10n.s
+        var items: [PanelItem] = []
+        func add(_ key: KeyPath<MonitorPanelConfig, Binding<Bool>>, _ title: String, _ symbol: String,
+                 graph: Binding<Bool>? = nil, cores: Binding<Bool>? = nil, more: Bool = false) {
+            items.append(PanelItem(id: key, title: title, symbol: symbol, graph: graph,
+                                   cores: cores, inMoreOptions: more))
+        }
+
         switch block {
         case .system:
-            if AppFeature.monitorCPU.isAvailable || AppFeature.monitorGPU.isAvailable {
-                itemTile(l10n.s.temperatures, symbol: "thermometer.medium", value: $sysTemps, available: available)
-            }
-            if AppFeature.monitorCPU.isAvailable {
-                itemTile(l10n.s.cpuLabel, symbol: MenuBarMetric.cpu.symbolName, value: $sysCPU, available: available,
-                         options: AnyView(VStack(spacing: 10) {
-                             chartOption($graphCPU)
-                             MonitorTokenOption(symbol: "square.grid.3x2",
-                                                title: FeatureStrings.cpuCores(l10n.language).perCore,
-                                                isOn: $sysCPUCores)
-                         }),
-                         summary: summary([(l10n.s.monitorGraphsSection, graphCPU),
-                                           (FeatureStrings.cpuCores(l10n.language).perCore, sysCPUCores)]))
-            }
-            if AppFeature.monitorGPU.isAvailable {
-                itemTile(l10n.s.gpuLabel, symbol: MenuBarMetric.gpu.symbolName, value: $sysGPU, available: available,
-                         options: AnyView(chartOption($graphGPU)), summary: chartSummary(graphGPU))
-            }
+            let cpu = AppFeature.monitorCPU.isAvailable
+            let gpu = AppFeature.monitorGPU.isAvailable
+            if cpu || gpu { add(\.$sysTemps, s.temperatures, "thermometer.medium") }
+            if cpu { add(\.$sysCPU, s.cpuLabel, MenuBarMetric.cpu.symbolName, graph: $graphCPU, cores: $sysCPUCores) }
+            if gpu { add(\.$sysGPU, s.gpuLabel, MenuBarMetric.gpu.symbolName, graph: $graphGPU) }
             if AppFeature.monitorMemory.isAvailable {
-                itemTile(l10n.s.memorySection, symbol: MenuBarMetric.memory.symbolName, value: $sysMemory, available: available,
-                         options: AnyView(chartOption($graphMemory)), summary: chartSummary(graphMemory))
+                add(\.$sysMemory, s.memorySection, MenuBarMetric.memory.symbolName, graph: $graphMemory)
             }
-            itemTile(l10n.s.monitorItemUptime, symbol: "clock", value: $sysUptime, available: available)
+            add(\.$sysUptime, s.monitorItemUptime, "clock")
             if AppFeature.connectedDevices.isAvailable {
-                itemTile(FeatureStrings.connectedDevices(l10n.language).title, symbol: "cable.connector",
-                         value: $sysConnectedDevices, available: available)
+                add(\.$sysConnectedDevices, FeatureStrings.connectedDevices(l10n.language).title, "cable.connector")
             }
         case .network:
-            itemTile(l10n.s.monitorItemNetSpeed, symbol: "speedometer", value: $netSpeed, available: available,
-                     options: AnyView(chartOption($graphNetwork)), summary: chartSummary(graphNetwork))
-            itemTile(l10n.s.networkApps, symbol: "app.badge", value: $netApps, available: available)
-            itemTile(l10n.s.monitorItemNetTotals, symbol: "sum", value: $netTotals, available: available)
-            itemTile(l10n.s.networkIPAddresses, symbol: "network", value: $netAddresses, available: available)
-            itemTile(l10n.s.monitorItemNetTest, symbol: "gauge.with.needle", value: $netTest, available: available)
+            add(\.$netSpeed, s.monitorItemNetSpeed, "speedometer", graph: $graphNetwork)
+            add(\.$netApps, s.networkApps, "app.badge")
+            add(\.$netTotals, s.monitorItemNetTotals, "sum")
+            add(\.$netAddresses, s.networkIPAddresses, "network")
+            add(\.$netTest, s.monitorItemNetTest, "gauge.with.needle")
         case .disk:
-            itemTile(l10n.s.monitorItemDiskUsage, symbol: "internaldrive", value: $diskUsage, available: available)
-            itemTile(l10n.s.monitorItemDiskActivity, symbol: "arrow.up.arrow.down", value: $diskActivity, available: available,
-                     options: AnyView(chartOption($graphDisk)), summary: chartSummary(graphDisk))
-            itemTile(l10n.s.monitorItemDiskSMART, symbol: "heart.text.square", value: $diskSMART, available: available)
-            itemTile(l10n.s.monitorItemDiskProtection, symbol: "shield", value: $diskProtection, available: available)
-            itemTile(l10n.s.monitorItemDiskTools, symbol: "wrench.and.screwdriver", value: $diskTools, available: available)
+            add(\.$diskUsage, s.monitorItemDiskUsage, "internaldrive")
+            add(\.$diskActivity, s.monitorItemDiskActivity, "arrow.up.arrow.down", graph: $graphDisk)
+            add(\.$diskSMART, s.monitorItemDiskSMART, "heart.text.square")
+            add(\.$diskProtection, s.monitorItemDiskProtection, "shield")
+            add(\.$diskTools, s.monitorItemDiskTools, "wrench.and.screwdriver")
         case .power:
-            itemTile(l10n.s.powerSystem, symbol: "bolt", value: $pwrSystem, available: available,
-                     options: AnyView(chartOption($graphPower)), summary: chartSummary(graphPower))
-            itemTile(l10n.s.powerAdapter, symbol: "powerplug", value: $pwrAdapter, available: available)
+            add(\.$pwrSystem, s.powerSystem, "bolt", graph: $graphPower)
+            add(\.$pwrAdapter, s.powerAdapter, "powerplug")
             if PowerSampler.hasInternalBattery {
-                itemTile(l10n.s.batteryCharge, symbol: "battery.75percent", value: $sysBattery, available: available,
-                         options: AnyView(chartOption($graphBattery)), summary: chartSummary(graphBattery))
-                itemTile(l10n.s.powerBattery, symbol: "battery.100percent.bolt", value: $pwrBattery, available: available)
-                itemTile(FeatureStrings.batteryTime(l10n.language).title, symbol: "clock", value: $pwrTimeRemaining,
-                         available: available)
-                itemTile(l10n.s.monitorShowBatteryTemperature, symbol: "thermometer.medium", value: $pwrTemperature,
-                         available: available)
-                itemTile(l10n.s.powerHealth, symbol: "heart", value: $pwrHealth, available: available)
+                add(\.$sysBattery, s.batteryCharge, "battery.75percent", graph: $graphBattery)
+                add(\.$pwrBattery, s.powerBattery, "battery.100percent.bolt")
+                add(\.$pwrTimeRemaining, FeatureStrings.batteryTime(l10n.language).title, "clock")
+                add(\.$pwrTemperature, s.monitorShowBatteryTemperature, "thermometer.medium", more: true)
+                add(\.$pwrHealth, s.powerHealth, "heart", more: true)
             }
-            itemTile(l10n.s.monitorShowPeripheralBattery, symbol: MenuBarMetric.peripheralBattery.symbolName,
-                     value: $pwrPeripherals, available: available)
+            add(\.$pwrPeripherals, s.monitorShowPeripheralBattery, MenuBarMetric.peripheralBattery.symbolName)
         case .mixer:
-            EmptyView()
+            break
         }
+        return items
     }
 
     private func itemTile(_ title: String, symbol: String, value: Binding<Bool>, available: Bool,
@@ -205,63 +227,32 @@ struct MonitorPanelConfig: View {
 
     @ViewBuilder
     private var rowLayout: some View {
-        if PanelSectionID.system.isAvailable {
-            block(.system, title: l10n.s.systemSection, master: $showSystem) {
-                if AppFeature.monitorCPU.isAvailable || AppFeature.monitorGPU.isAvailable {
-                    Toggle(l10n.s.temperatures, isOn: $sysTemps)
+        ForEach(availableBlocks, id: \.self) { id in
+            let title = id.section.title(l10n.s)
+            let enabled = master(id)
+            if id == .mixer {
+                // Audio Priority alone can expose the panel section, but it
+                // doesn't install the mixer switch in onboarding.
+                if AppFeature.mixer.isAvailable {
+                    Toggle(title, isOn: enabled)
                 }
-                if AppFeature.monitorCPU.isAvailable {
-                    Toggle(l10n.s.cpuLabel, isOn: $sysCPU)
-                }
-                if AppFeature.monitorGPU.isAvailable {
-                    Toggle(l10n.s.gpuLabel, isOn: $sysGPU)
-                }
-                if AppFeature.monitorMemory.isAvailable {
-                    Toggle(l10n.s.memorySection, isOn: $sysMemory)
-                }
-                Toggle(l10n.s.monitorItemUptime, isOn: $sysUptime)
-                if AppFeature.connectedDevices.isAvailable {
-                    Toggle(FeatureStrings.connectedDevices(l10n.language).title, isOn: $sysConnectedDevices)
-                }
-            }
-        }
-        if AppFeature.monitorNetwork.isAvailable {
-            block(.network, title: l10n.s.networkSection, master: $showNetwork) {
-                Toggle(l10n.s.monitorItemNetSpeed, isOn: $netSpeed)
-                Toggle(l10n.s.networkApps, isOn: $netApps)
-                Toggle(l10n.s.monitorItemNetTotals, isOn: $netTotals)
-                Toggle(l10n.s.networkIPAddresses, isOn: $netAddresses)
-                Toggle(l10n.s.monitorItemNetTest, isOn: $netTest)
-            }
-        }
-        if AppFeature.monitorDisk.isAvailable {
-            block(.disk, title: l10n.s.diskSection, master: $showDisk) {
-                Toggle(l10n.s.monitorItemDiskUsage, isOn: $diskUsage)
-                Toggle(l10n.s.monitorItemDiskActivity, isOn: $diskActivity)
-                Toggle(l10n.s.monitorItemDiskSMART, isOn: $diskSMART)
-                Toggle(l10n.s.monitorItemDiskProtection, isOn: $diskProtection)
-                Toggle(l10n.s.monitorItemDiskTools, isOn: $diskTools)
-            }
-        }
-        if AppFeature.monitorPower.isAvailable {
-            block(.power, title: l10n.s.powerSection, master: $showPower) {
-                Toggle(l10n.s.powerSystem, isOn: $pwrSystem)
-                Toggle(l10n.s.powerAdapter, isOn: $pwrAdapter)
-                if PowerSampler.hasInternalBattery {
-                    Toggle(l10n.s.batteryCharge, isOn: $sysBattery)
-                    Toggle(l10n.s.powerBattery, isOn: $pwrBattery)
-                    Toggle(FeatureStrings.batteryTime(l10n.language).title, isOn: $pwrTimeRemaining)
-                    DisclosureGroup(FeatureStrings.mouseClickDebounce(l10n.language).moreOptions) {
-                        Toggle(l10n.s.monitorShowBatteryTemperature, isOn: $pwrTemperature)
-                        Toggle(l10n.s.powerHealth, isOn: $pwrHealth)
+            } else {
+                block(id, title: title, master: enabled) {
+                    let items = panelItems(for: id)
+                    let details = items.filter(\.inMoreOptions)
+                    ForEach(items) { item in
+                        if !item.inMoreOptions {
+                            Toggle(item.title, isOn: self[keyPath: item.id])
+                        } else if item.id == details.first?.id {
+                            DisclosureGroup(FeatureStrings.mouseClickDebounce(l10n.language).moreOptions) {
+                                ForEach(details) { detail in
+                                    Toggle(detail.title, isOn: self[keyPath: detail.id])
+                                }
+                            }
+                        }
                     }
                 }
-                Toggle(l10n.s.monitorShowPeripheralBattery, isOn: $pwrPeripherals)
             }
-        }
-        // The mixer is a per-app list, so it has no sub-items — just show/hide.
-        if AppFeature.mixer.isAvailable {
-            Toggle(l10n.s.mixerSection, isOn: $showMixer)
         }
     }
 

@@ -536,7 +536,39 @@ struct HomebrewSettings: View {
     }
 
     private func packageDetail(_ package: HomebrewPackage) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let s = l10n.s
+        let installedText = package.update?.installedText
+        let version = installedText.flatMap { $0.isEmpty ? nil : $0 } ?? package.versionText ?? "-"
+
+        func propose(_ action: HomebrewOperation.Action) {
+            pendingAction = HomebrewPendingAction(action: action, package: package)
+        }
+
+        @ViewBuilder
+        func actions() -> some View {
+            if let status = activeStatus(for: package) {
+                Label(activeActionTitle(for: status), systemImage: "hourglass")
+                    .foregroundStyle(.secondary)
+            } else {
+                let installed = package.isInstalled
+                if !installed || package.hasUpdateAvailable {
+                    Button {
+                        propose(installed ? .upgrade : .install)
+                    } label: {
+                        Label(installed ? s.homebrewUpgrade : s.homebrewInstall,
+                              systemImage: installed ? "arrow.up.circle" : "arrow.down.circle")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                if installed {
+                    Button(role: .destructive) { propose(.uninstall) } label: {
+                        Label(s.homebrewUninstall, systemImage: "trash")
+                    }
+                }
+            }
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(package.displayName)
                     .font(.system(size: 18, weight: .semibold))
@@ -547,60 +579,27 @@ struct HomebrewSettings: View {
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
-
-            if let desc = package.desc, !desc.isEmpty {
-                Text(desc)
+            if let description = package.desc, !description.isEmpty {
+                Text(description)
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
             }
-
             VStack(alignment: .leading, spacing: 6) {
-                detailRow(l10n.s.homebrewVersion,
-                          package.update?.installedText.isEmpty == false
-                            ? package.update?.installedText ?? "-"
-                            : package.versionText ?? "-")
-                if let update = package.update {
-                    detailRow(l10n.s.homebrewLatestVersion, update.currentVersion)
+                detailRow(s.homebrewVersion, version)
+                if let latest = package.update?.currentVersion {
+                    detailRow(s.homebrewLatestVersion, latest)
                 }
-                detailRow(l10n.s.homebrewDescription, packageKindLabel(package.kind))
+                detailRow(s.homebrewDescription, packageKindLabel(package.kind))
                 if let popularity = package.popularity {
-                    detailRow(l10n.s.homebrewPopularity, popularityDescription(popularity))
+                    detailRow(s.homebrewPopularity, popularityDescription(popularity))
                 }
-                if let homepage = package.homepage,
-                   let url = URL(string: homepage) {
-                    Link(l10n.s.homebrewHomepage, destination: url)
+                if let url = package.homepage.flatMap({ URL(string: $0) }) {
+                    Link(s.homebrewHomepage, destination: url)
                 }
             }
             .font(.caption)
-
-            HStack(spacing: 8) {
-                if let status = activeStatus(for: package) {
-                    Label(activeActionTitle(for: status), systemImage: "hourglass")
-                        .foregroundStyle(.secondary)
-                } else if package.isInstalled {
-                    if package.update != nil {
-                        Button {
-                            pendingAction = HomebrewPendingAction(action: .upgrade, package: package)
-                        } label: {
-                            Label(l10n.s.homebrewUpgrade, systemImage: "arrow.up.circle")
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    Button(role: .destructive) {
-                        pendingAction = HomebrewPendingAction(action: .uninstall, package: package)
-                    } label: {
-                        Label(l10n.s.homebrewUninstall, systemImage: "trash")
-                    }
-                } else {
-                    Button {
-                        pendingAction = HomebrewPendingAction(action: .install, package: package)
-                    } label: {
-                        Label(l10n.s.homebrewInstall, systemImage: "arrow.down.circle")
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-            .disabled(homebrew.isBusy)
+            HStack(spacing: 8) { actions() }
+                .disabled(homebrew.isBusy)
         }
     }
 

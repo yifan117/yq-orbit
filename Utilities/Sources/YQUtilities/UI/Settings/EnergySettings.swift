@@ -302,107 +302,97 @@ struct EnergySettings: View {
 
     private var displaysCard: some View {
         let strings = FeatureStrings.brightness(l10n.language)
-        return SettingsCard {
-            SettingsRow(symbol: "display.2", title: strings.enable, caption: strings.enableCaption) {
-                Toggle(strings.enable, isOn: $brightnessEnabled)
+
+        func control(_ value: Binding<Bool>, symbol: String, title: String, caption: String,
+                     needsAccessibility: Bool = false) -> some View {
+            SettingsRow(symbol: symbol, title: title, caption: caption) {
+                Toggle(title, isOn: value)
                     .labelsHidden()
-                    .onChange(of: brightnessEnabled) { _, _ in
-                        BrightnessService.shared.syncWithPreferences()
+                    .onChange(of: value.wrappedValue) { _, enabled in
+                        if enabled && needsAccessibility { permissions.requestAccessibility() }
+                        brightness.syncWithPreferences()
                     }
             }
-            if brightnessEnabled {
-                Divider()
-                if brightness.displays.isEmpty {
-                    Text(strings.noDisplays)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(brightness.displays) { display in
-                        VStack(alignment: .leading, spacing: 6) {
-                            displayRow(display)
-                            if display.isActive, let audio = display.audio {
-                                MonitorSpeakerVolumeRow(displayName: display.label, audio: audio,
-                                                        strings: strings, compact: false)
-                                    .padding(.leading, 38)
-                            }
-                        }
+        }
+
+        @ViewBuilder
+        func monitors() -> some View {
+            let displays = brightness.displays
+            if displays.isEmpty {
+                Text(strings.noDisplays).font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(displays) { display in
+                VStack(alignment: .leading, spacing: 6) {
+                    displayRow(display)
+                    if display.isActive, let audio = display.audio {
+                        MonitorSpeakerVolumeRow(displayName: display.label, audio: audio,
+                                                strings: strings, compact: false)
+                            .padding(.leading, settingsRowTextInset)
                     }
                 }
-                if let failure = brightness.displayControlFailure {
-                    Text(displayControlFailureText(failure, strings: strings))
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
+            }
+            if let failure = brightness.displayControlFailure {
+                Text(displayControlFailureText(failure, strings: strings))
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        func options() -> some View {
+            let steps: [(BrightnessSupport.KeyStep, String)] = [
+                (.standard, strings.keyStepStandard), (.half, strings.keyStepHalf), (.quarter, strings.keyStepQuarter)
+            ]
+            let handlesBrightness = brightnessKeysEnabled || brightnessOSDEnabled
+                || brightnessKeyStepBinding.wrappedValue != .standard
+            let handlesVolume = displayVolume && displayVolumeKeys
+            return VStack(alignment: .leading, spacing: 13) {
+                control($brightnessKeysEnabled, symbol: "cursorarrow.rays", title: strings.keysToggle,
+                        caption: strings.keysCaption, needsAccessibility: true)
+                SettingsRow(symbol: "sun.min", title: strings.keyStep, caption: strings.keyStepCaption) {
+                    Picker(strings.keyStep, selection: brightnessKeyStepBinding) {
+                        ForEach(steps, id: \.0) { step, label in
+                            Text(label).tag(step)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
                 }
+                DisplayBrightnessShortcutControls(showsSettingsRow: true)
+                if brightness.brightnessOSDSupported {
+                    control($brightnessOSDEnabled, symbol: "sun.max", title: strings.osdToggle,
+                            caption: strings.osdCaption, needsAccessibility: true)
+                }
+                control($displayVolume, symbol: "speaker.wave.2", title: strings.volumeToggle,
+                        caption: strings.volumeCaption)
+                if displayVolume {
+                    control($displayVolumeKeys, symbol: "keyboard", title: strings.volumeKeysToggle,
+                            caption: strings.volumeKeysCaption, needsAccessibility: true)
+                }
+                if handlesVolume {
+                    MonitorVolumeKeyControls(strings: strings)
+                }
+                if (handlesBrightness || handlesVolume) && !permissions.accessibility {
+                    PermissionRow(kind: .accessibility)
+                }
+                Text(strings.externalCaption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        return SettingsCard {
+            control($brightnessEnabled, symbol: "display.2", title: strings.enable, caption: strings.enableCaption)
+            if brightnessEnabled {
+                Divider()
+                monitors()
                 DisclosureHeaderRow(isExpanded: $brightnessOptionsExpanded) {
                     Text(FeatureStrings.recorder(l10n.language).moreOptions)
                         .font(.subheadline.weight(.medium))
                     Spacer()
                 }
-                if brightnessOptionsExpanded {
-                    VStack(alignment: .leading, spacing: 13) {
-                        SettingsRow(symbol: "cursorarrow.rays", title: strings.keysToggle,
-                                    caption: strings.keysCaption) {
-                            Toggle(strings.keysToggle, isOn: $brightnessKeysEnabled)
-                                .labelsHidden()
-                                .onChange(of: brightnessKeysEnabled) { _, isOn in
-                                    if isOn { Permissions.shared.requestAccessibility() }
-                                    BrightnessService.shared.syncWithPreferences()
-                                }
-                        }
-                        SettingsRow(symbol: "sun.min", title: strings.keyStep, caption: strings.keyStepCaption) {
-                            Picker(strings.keyStep, selection: brightnessKeyStepBinding) {
-                                Text(strings.keyStepStandard).tag(BrightnessSupport.KeyStep.standard)
-                                Text(strings.keyStepHalf).tag(BrightnessSupport.KeyStep.half)
-                                Text(strings.keyStepQuarter).tag(BrightnessSupport.KeyStep.quarter)
-                            }
-                            .pickerStyle(.menu)
-                            .labelsHidden()
-                        }
-                        DisplayBrightnessShortcutControls(showsSettingsRow: true)
-                        if brightness.brightnessOSDSupported {
-                            SettingsRow(symbol: "sun.max", title: strings.osdToggle, caption: strings.osdCaption) {
-                                Toggle(strings.osdToggle, isOn: $brightnessOSDEnabled)
-                                    .labelsHidden()
-                                    .onChange(of: brightnessOSDEnabled) { _, isOn in
-                                        if isOn { Permissions.shared.requestAccessibility() }
-                                        BrightnessService.shared.syncWithPreferences()
-                                    }
-                            }
-                        }
-                        SettingsRow(symbol: "speaker.wave.2", title: strings.volumeToggle,
-                                    caption: strings.volumeCaption) {
-                            Toggle(strings.volumeToggle, isOn: $displayVolume)
-                                .labelsHidden()
-                                .onChange(of: displayVolume) { _, _ in
-                                    BrightnessService.shared.syncWithPreferences()
-                                }
-                        }
-                        if displayVolume {
-                            SettingsRow(symbol: "keyboard", title: strings.volumeKeysToggle,
-                                        caption: strings.volumeKeysCaption) {
-                                Toggle(strings.volumeKeysToggle, isOn: $displayVolumeKeys)
-                                    .labelsHidden()
-                                    .onChange(of: displayVolumeKeys) { _, isOn in
-                                        if isOn { Permissions.shared.requestAccessibility() }
-                                        BrightnessService.shared.syncWithPreferences()
-                                    }
-                            }
-                            if displayVolumeKeys {
-                                MonitorVolumeKeyControls(strings: strings)
-                            }
-                        }
-                        if brightnessKeysEnabled || brightnessOSDEnabled || (displayVolume && displayVolumeKeys)
-                            || BrightnessSupport.KeyStep.sanitized(brightnessKeyStep) != .standard,
-                           !permissions.accessibility {
-                            PermissionRow(kind: .accessibility)
-                        }
-                        Text(strings.externalCaption)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                if brightnessOptionsExpanded { options() }
             }
         }
     }

@@ -115,48 +115,42 @@ struct ShortcutsSettings: View {
 
     @ViewBuilder
     private func featureRows(_ feature: AppFeature, in group: FeatureGroup) -> some View {
-        let roles = availableRoles.filter { $0.feature == feature && $0.group == group }
-        let count = feature == .windowLayout
-            ? WindowLayoutAction.shortcutActions.count + roles.count
-            : roles.count
         if feature == .radialMenu {
             RadialMenuShortcutsRow(text: text)
-        } else if count > 1 {
-            featureHeader(feature, roles: roles, count: count, in: group)
-            if expandedFeatures[group, default: []].contains(feature) {
-                if feature == .windowLayout {
-                    ForEach(WindowLayoutAction.shortcutActions) { action in
-                        CentralWindowLayoutShortcutRow(
-                            action: action,
-                            shortcutsEnabled: UserDefaults.standard.bool(
-                                forKey: DefaultsKey.windowLayoutShortcutsEnabled),
-                            showsSuperKeyAlternative: superKey.isRunning,
-                            superKeyModifiers: superKey.modifiers,
-                            text: text
-                        )
-                        .disclosureIndent()
+        } else {
+            let roles = availableRoles.filter { $0.group == group && $0.feature == feature }
+            let actions = feature == .windowLayout ? WindowLayoutAction.shortcutActions : []
+            let count = roles.count + actions.count
+            if count <= 1 {
+                if let role = roles.first { roleRow(role) }
+            } else {
+                featureHeader(feature, roles: roles, count: count, in: group)
+                if expandedFeatures[group]?.contains(feature) == true {
+                    if !actions.isEmpty {
+                        let enabled = UserDefaults.standard.bool(forKey: DefaultsKey.windowLayoutShortcutsEnabled)
+                        ForEach(actions) { action in
+                            CentralWindowLayoutShortcutRow(action: action, shortcutsEnabled: enabled,
+                                                           showsSuperKeyAlternative: superKey.isRunning,
+                                                           superKeyModifiers: superKey.modifiers, text: text)
+                                .disclosureIndent()
+                        }
+                    }
+                    if feature == .brightness {
+                        let keyboardCount = roles.filter(\.isKeyboardBrightness).count
+                        if keyboardCount == roles.count {
+                            KeyboardBrightnessShortcutToggle(isEnabled: $keyboardBrightnessShortcutsEnabled)
+                                .disclosureIndent()
+                        } else if keyboardCount == 0 {
+                            DisplayBrightnessShortcutControls(showsShortcutRows: false)
+                                .disclosureIndent()
+                        }
                     }
                     ForEach(roles) { role in
-                        roleRow(role, showsFeatureContext: false, reservesClearButtonSpace: true)
-                            .disclosureIndent()
-                    }
-                } else {
-                    if feature == .brightness, roles.allSatisfy(\.isKeyboardBrightness) {
-                        KeyboardBrightnessShortcutToggle(isEnabled: $keyboardBrightnessShortcutsEnabled)
-                            .disclosureIndent()
-                    }
-                    if feature == .brightness, !roles.contains(where: \.isKeyboardBrightness) {
-                        DisplayBrightnessShortcutControls(showsShortcutRows: false)
-                            .disclosureIndent()
-                    }
-                    ForEach(roles) { role in
-                        roleRow(role, showsFeatureContext: false)
+                        roleRow(role, showsFeatureContext: false, reservesClearButtonSpace: feature == .windowLayout)
                             .disclosureIndent()
                     }
                 }
             }
-        } else if let role = roles.first {
-            roleRow(role)
         }
     }
 

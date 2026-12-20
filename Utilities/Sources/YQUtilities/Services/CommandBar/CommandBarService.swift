@@ -430,20 +430,22 @@ final class CommandBarService: ObservableObject {
 
     private func show(promptingFor stableKey: String?) {
         guard AppFeature.commandBar.isAvailable else { return }
-        // A shortcut that opens the bar or the grid over an uninstall review
-        // would strand the selected app and its checklist in the shared
-        // uninstaller, the way hide() once skipped the same exit. Leaving the
-        // review first is the one cleanup every opening owes it.
-        exitUninstallReviewIfNeeded()
-        let panel = ensurePanel()
-        // The window that shows the bar takes the keyboard before anything is
-        // prepared, so keys typed right after the shortcut wait in this app
-        // for the field instead of reaching the app in front.
-        let reopening = isVisible
-        if !reopening { claimKeyboard(with: panel) }
+
+        // Claiming the keyboard can change isVisible. Carry the original
+        // opening mode with the panel through setup and into the animation.
+        func acquirePanel() -> (panel: NSPanel, reopening: Bool) {
+            exitUninstallReviewIfNeeded()
+            let panel = ensurePanel()
+            if isVisible { return (panel, true) }
+            claimKeyboard(with: panel)
+            return (panel, false)
+        }
+
+        let target = acquirePanel()
         if AppFeature.textSnippets.isAvailable {
             TextSnippetService.shared.setCommandBarVisible(true)
         }
+
         let id = beginPresentation()
         if let stableKey { deferredRowShortcut.schedule(stableKey, for: id) }
         reloadPreferenceCaches()
@@ -451,16 +453,15 @@ final class CommandBarService: ObservableObject {
         query = ""
         refreshResults()
         adoptASCIIInputSource()
-        present(panel, reopening: reopening)
-        // Ordering the prepared panel is the keystroke path. Home is filled on
-        // the next main-loop turn, when a close or newer opening can supersede it.
+        present(target.panel, reopening: target.reopening)
+
+        // Only the opening that still owns the field may populate Home or run a prompt.
         DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  self.presentationLifecycle.completeHomeHydration(
-                    id, isVisible: self.isVisible) else { return }
-            self.prepareHomeForCurrentPresentation()
-            self.refreshResults()
-            self.runDeferredRowShortcutIfReady(for: id)
+            guard let bar = self, bar.presentationLifecycle.completeHomeHydration(id, isVisible: bar.isVisible)
+            else { return }
+            bar.prepareHomeForCurrentPresentation()
+            bar.refreshResults()
+            bar.runDeferredRowShortcutIfReady(for: id)
         }
     }
 
@@ -552,48 +553,46 @@ final class CommandBarService: ObservableObject {
     }
 
     private func present(_ panel: NSPanel, reopening: Bool) {
-        if presentation == .island, let host = islandHost {
+        switch (presentation, islandHost, dropSource) {
+        case (.island, let host?, _):
             installMonitors(for: host)
-            // SwiftUI draws the bar into the island on its next pass, and
-            // its field takes the keyboard when it appears.
             focusField(in: host)
-            return
-        }
-        if presentation == .droplet, let island = dropSource {
+
+        case (.droplet, _, let island?):
             installMonitors(for: panel)
-            guard !reopening else { focusField(in: panel); return }
-            hang(panel, below: island)
+            // Accept typing during the fall. Reopening keeps the existing flight.
+            if !reopening { hang(panel, below: island) }
             focusField(in: panel)
-            // Still unseen: what is typed while the drop falls lands in the field.
+            guard !reopening else { return }
+
             CommandBarDroplet.shared.drop(from: island, into: panel.frame, look: NotchMascotSupport.look()) {
                 [weak self, weak panel] fade in
-                guard let self, let panel, self.presentation == .droplet, panel.isVisible else { return }
-                // Landed, the bar takes the drop's place as is. Typed into
-                // before that, it shows at once over the drop and fades in
-                // through Core Animation, which a busy main thread cannot hold
-                // back the way it holds a window's own alpha steps.
+                guard let panel, panel.isVisible, let self, self.presentation == .droplet else { return }
                 panel.alphaValue = 1
-                // Seen now, it takes the keyboard again as the window bar does
-                // once it shows, in case anything took it while the drop fell.
                 panel.makeKey()
                 self.focusField(in: panel)
-                guard fade > 0, let layer = panel.contentView?.layer else { return }
-                let appear = CABasicAnimation(keyPath: "opacity")
-                appear.fromValue = 0
-                appear.toValue = 1
-                appear.duration = fade
-                appear.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                layer.add(appear, forKey: "appear")
+
+                // A hurried landing animates the content after the window is already key.
+                if fade > 0, let layer = panel.contentView?.layer {
+                    let appear = CABasicAnimation(keyPath: "opacity")
+                    appear.duration = fade
+                    appear.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    appear.fromValue = 0
+                    appear.toValue = 1
+                    layer.add(appear, forKey: "appear")
+                }
             }
-            return
+
+        default:
+            // Missing island geometry or a released host falls back to a normal window.
+            presentation = .window
+            position(panel)
+            installMonitors(for: panel)
+            panel.alphaValue = 1
+            panel.orderFrontRegardless()
+            panel.makeKey()
+            focusField(in: panel)
         }
-        presentation = .window
-        position(panel)
-        installMonitors(for: panel)
-        panel.alphaValue = 1
-        panel.orderFrontRegardless()
-        panel.makeKey()
-        focusField(in: panel)
     }
 
     /// Below the island, centred on it, where the drop lands.
@@ -968,47 +967,40 @@ final class CommandBarService: ObservableObject {
     /// closures are rebuilt from current state before the shortcut uses them.
     private func runRow(withStableKey key: String, refreshAppsIfMissing: Bool = true) {
         pendingAppShortcut.cancel()
-        guard AppFeature.commandBar.isAvailable, rowShortcuts[key] != nil else { return }
+        guard AppFeature.commandBar.isAvailable else { return }
+        let bindings = rowShortcuts
+        guard bindings[key] != nil else { return }
+
         guard let entry = freshFullEntry(forStableKey: key) else {
-            // An app shortcut also works before the bar has ever opened this
-            // session. Scan on demand, then retry once without presenting it.
-            if refreshAppsIfMissing, CommandBarPreferences.source(ofRowID: key) == .apps {
-                pendingAppShortcut.schedule(key, in: rowShortcuts)
+            switch CommandBarPreferences.source(ofRowID: key) {
+            case .apps where refreshAppsIfMissing:
+                // Keep the original binding for the single retry after enumeration.
+                pendingAppShortcut.schedule(key, in: bindings)
                 loadAppsIfNeeded(for: presentationID)
-                return
-            }
-            if CommandBarPreferences.source(ofRowID: key) == .macSettings {
+            case .macSettings:
                 show(promptingFor: key)
-                return
+            default:
+                NSSound.beep()
             }
-            NSSound.beep()
             return
         }
-        // A script marked to run directly does its work at once, with no
-        // argument and nothing on screen. Direct execution bypasses result
-        // filtering. Do nothing when the row is hidden or Links is disabled.
-        if let link = CommandBarLinks.directRunScript(forStableKey: key, in: CommandBarLinks.decode(
-            UserDefaults.standard.data(forKey: DefaultsKey.commandBarLinks))) {
-            guard !hiddenCache.contains(key), isEnabled(.links) else { return }
-            CommandBarCatalog.runScriptDirectly(link)
+
+        // Direct scripts bypass filtering, so apply both visibility rules here.
+        let links = CommandBarLinks.decode(UserDefaults.standard.data(forKey: DefaultsKey.commandBarLinks))
+        if let script = CommandBarLinks.directRunScript(forStableKey: key, in: links) {
+            if !hiddenCache.contains(key), isEnabled(.links) {
+                CommandBarCatalog.runScriptDirectly(script)
+            }
             return
         }
-        // A row that would confirm, ask for input, or keep the field visible
-        // needs a real presentation just as it does when chosen from the bar.
-        // Emptying the Trash on one keypress with nothing asked is not a
-        // shortcut, it is an accident with a name.
-        guard !entry.needsPrompt, !entry.keepsBarOpen else {
+
+        if entry.needsPrompt || entry.keepsBarOpen {
             show(promptingFor: key)
             return
         }
-        // An app already in front hides on its own combination, so one key
-        // brings it forward and puts it away. With the bar open, the key
-        // opens the app instead: the panel never takes focus, so the app
-        // underneath is still active. The result of hide() is not a verdict:
-        // macOS can return false while the app goes on to hide, and opening
-        // it on that answer would bring it straight back. Launcher-style apps
-        // can misreport isActive, so the workspace's frontmost app is the
-        // tiebreaker, as for the Dock.
+
+        // The nonactivating panel leaves the previous app in front. Only a
+        // shortcut pressed outside the bar should toggle that app away.
         if !isVisible, let app = installedApp(for: entry), let running = runningApplication(for: app),
            CommandBarRowShortcuts.hidesAppInFront(
                isFrontmost: running.isActive
@@ -1016,6 +1008,7 @@ final class CommandBarService: ObservableObject {
                isHidden: running.isHidden,
                ownsFrontWindow: WindowServerSupport.frontWindowOwner(
                    in: WindowServerSupport.onScreenWindowInfo()) == running.processIdentifier) {
+            // A false result can still mean a hide is underway.
             running.hide()
             return
         }
@@ -2993,39 +2986,39 @@ final class CommandBarService: ObservableObject {
     private func loadAppsIfNeeded(for id: UUID) {
         guard AppFeature.commandBar.isAvailable, !appsLoading else { return }
         appsLoading = true
-        let listsUninstallable = AppFeature.uninstaller.isAvailable
+        let checkUninstall = AppFeature.uninstaller.isAvailable
             && UserDefaults.standard.bool(forKey: DefaultsKey.uninstallerCommandBarEnabled)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let apps = SpotlightNames.enriching(InstalledApps.installedApplications(
-                includeSystemApplications: true,
-                includeBundledApplications: true,
-                spotlightPaths: Self.spotlightApplicationPaths()))
-            // The uninstall browse offers only what the uninstaller will
-            // take, and its check reads the disk for every app.
-            let uninstallable = listsUninstallable
-                ? UninstallerSupport.acceptedApplicationIDs(apps) : []
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.appsLoading = false
-                guard AppFeature.commandBar.isAvailable else { return }
-                // Each open rescans the disk, and the answer is nearly always
-                // the list the bar is already showing. Rebuilding and ranking
-                // it again lands half a second in, mid-typing, for nothing.
-                let unchanged = apps == self.cachedApps
-                    && uninstallable == self.uninstallableAppIDs
-                self.cachedApps = apps
-                self.uninstallableAppIDs = uninstallable
-                if !unchanged { self.rebuildRunningEntries() }
-                if let key = self.pendingAppShortcut.take(in: self.rowShortcuts,
-                                                          isAvailable: AppFeature.commandBar.isAvailable) {
-                    self.runRow(withStableKey: key, refreshAppsIfMissing: false)
-                }
-                guard !unchanged,
-                      self.presentationLifecycle.acceptsSharedCacheCompletion(
-                    startedBy: id, currentID: self.presentationID,
-                    isVisible: self.isVisible) else { return }
+
+        // App data belongs to the service. Only the final redraw belongs to Home.
+        let publish: ([InstalledApps.InstalledApp], Set<String>) -> Void = { [weak self] apps, accepted in
+            guard let self else { return }
+            self.appsLoading = false
+            guard AppFeature.commandBar.isAvailable else { return }
+
+            let changed = self.cachedApps != apps || self.uninstallableAppIDs != accepted
+            self.cachedApps = apps
+            self.uninstallableAppIDs = accepted
+            if changed { self.rebuildRunningEntries() }
+
+            // Even an unchanged scan must resolve a waiting key. Running it
+            // can close the panel, so evaluate visibility afterwards.
+            if let key = self.pendingAppShortcut.take(in: self.rowShortcuts,
+                                                       isAvailable: AppFeature.commandBar.isAvailable) {
+                self.runRow(withStableKey: key, refreshAppsIfMissing: false)
+            }
+            if changed, self.presentationLifecycle.acceptsSharedCacheCompletion(
+                startedBy: id, currentID: self.presentationID, isVisible: self.isVisible) {
                 self.refreshResults()
             }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let installed = InstalledApps.installedApplications(
+                includeSystemApplications: true, includeBundledApplications: true,
+                spotlightPaths: Self.spotlightApplicationPaths())
+            let apps = SpotlightNames.enriching(installed)
+            let accepted = checkUninstall ? UninstallerSupport.acceptedApplicationIDs(apps) : []
+            DispatchQueue.main.async { publish(apps, accepted) }
         }
     }
 
@@ -3034,27 +3027,32 @@ final class CommandBarService: ObservableObject {
     /// switch is honoured here rather than only in the ranking, so a source
     /// nobody wants costs no scan at all.
     private func loadMacSettingsIfNeeded(for id: UUID) {
-        let pendingShortcut = deferredRowShortcut.key(for: id)
-            .map { CommandBarPreferences.source(ofRowID: $0) == .macSettings } == true
-        guard (isEnabled(.macSettings) || pendingShortcut), !macSettingsLoading,
-              macSettingsLanguage != L10n.shared.language
-        else { return }
-        macSettingsLoading = true
+        guard !macSettingsLoading else { return }
+        if !isEnabled(.macSettings) {
+            guard let key = deferredRowShortcut.key(for: id),
+                  CommandBarPreferences.source(ofRowID: key) == .macSettings else { return }
+        }
         let language = L10n.shared.language
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        guard macSettingsLanguage != language else { return }
+        macSettingsLoading = true
+
+        let publish: ([CommandBarSystemSettings.Pane]) -> Void = { [weak self] panes in
+            guard let self else { return }
+            self.macSettingsLoading = false
+            self.macSettingsLanguage = language
+            let strings = FeatureStrings.commandBar(language)
+            self.macSettingsEntries = CommandBarCatalog.macSettingsEntries(panes, bar: strings)
+            self.indexEntries()
+
+            // A later Home can use these panes, but cannot inherit this shortcut.
+            guard self.presentationLifecycle.acceptsSharedCacheCompletion(
+                startedBy: id, currentID: self.presentationID, isVisible: self.isVisible),
+                !self.runDeferredRowShortcutIfReady(for: id) else { return }
+            self.refreshResults()
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
             let panes = CommandBarSystemSettings.panes(language: language)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.macSettingsLoading = false
-                self.macSettingsLanguage = language
-                self.macSettingsEntries = CommandBarCatalog.macSettingsEntries(
-                    panes, bar: FeatureStrings.commandBar(language))
-                self.indexEntries()
-                guard self.presentationLifecycle.acceptsSharedCacheCompletion(
-                    startedBy: id, currentID: self.presentationID,
-                    isVisible: self.isVisible) else { return }
-                if !self.runDeferredRowShortcutIfReady(for: id) { self.refreshResults() }
-            }
+            DispatchQueue.main.async { publish(panes) }
         }
     }
 
@@ -3169,25 +3167,26 @@ final class CommandBarService: ObservableObject {
     /// while the bar is open, same lifetime and guard shape as
     /// `loadSelection(for:)`.
     private func loadKillProcessEntries(for id: UUID) {
-        guard AppFeature.killProcess.isAvailable,
+        guard !killProcessEntriesLoading, AppFeature.killProcess.isAvailable,
               UserDefaults.standard.bool(forKey: DefaultsKey.killProcessCommandBarEnabled) else { return }
-        guard !killProcessEntriesLoading else { return }
+
+        let processes = KillProcessService.shared
         killProcessEntriesLoading = true
-        KillProcessService.shared.refresh { [weak self] in
+        processes.refresh { [weak self] in
             guard let self else { return }
+            // A cache hit can complete synchronously, including on a retry.
             self.killProcessEntriesLoading = false
-            guard self.presentationLifecycle.acceptsHomeUpdates(id, isVisible: self.isVisible) else {
-                let current = self.presentationID
-                if self.presentationLifecycle.acceptsHomeUpdates(current, isVisible: self.isVisible) {
-                    self.loadKillProcessEntries(for: current)
-                }
-                return
+            let lifecycle = self.presentationLifecycle
+            let visible = self.isVisible
+            if lifecycle.acceptsHomeUpdates(id, isVisible: visible) {
+                let strings = FeatureStrings.killProcess(L10n.shared.language)
+                self.killProcessEntries = CommandBarCatalog.killProcessEntries(
+                    processes.sortedEntries, killStrings: strings)
+                self.indexEntries()
+                self.refreshResults()
+            } else if lifecycle.acceptsHomeUpdates(self.presentationID, isVisible: visible) {
+                self.loadKillProcessEntries(for: self.presentationID)
             }
-            let killStrings = FeatureStrings.killProcess(L10n.shared.language)
-            self.killProcessEntries = CommandBarCatalog.killProcessEntries(
-                KillProcessService.shared.sortedEntries, killStrings: killStrings)
-            self.indexEntries()
-            self.refreshResults()
         }
     }
 

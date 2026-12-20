@@ -184,32 +184,43 @@ struct CommandBarAppShortcutsView: View {
     }
 
     private func shortcutField(for entry: CommandBarEntry, shortcut: GlobalShortcut?) -> some View {
-        HStack(spacing: 4) {
-            ShortcutRecorderButton(
-                shortcut: shortcut ?? .commandBarDefault,
-                isEnabled: AppFeature.commandBar.isAvailable,
-                waitingTitle: l10n.s.shortcutPressKeys,
-                emptyTitle: shortcut == nil ? text.appShortcutRecord : nil,
-                clearAction: { report(service.setRowShortcut(nil, for: entry), for: entry) },
-                notCapturedAction: { report(l10n.s.shortcutNotCaptured, for: entry) },
-                recordingChanged: { if $0 { message = nil; pendingTakeOver = nil } },
-                invalidAction: { report(l10n.s.shortcutInvalid, for: entry) },
-                captureAction: { record($0, for: entry) })
-                .frame(width: 140)
+        func clear() {
+            let error = service.setRowShortcut(nil, for: entry)
+            report(error, for: entry)
+        }
+
+        func recordingChanged(_ listening: Bool) {
+            guard listening else { return }
+            message = nil
+            pendingTakeOver = nil
+        }
+
+        let recorder = ShortcutRecorderButton(
+            shortcut: shortcut ?? .commandBarDefault,
+            isEnabled: AppFeature.commandBar.isAvailable,
+            waitingTitle: l10n.s.shortcutPressKeys,
+            emptyTitle: shortcut == nil ? text.appShortcutRecord : nil,
+            clearAction: clear,
+            notCapturedAction: { report(l10n.s.shortcutNotCaptured, for: entry) },
+            recordingChanged: recordingChanged,
+            invalidAction: { report(l10n.s.shortcutInvalid, for: entry) },
+            captureAction: { record($0, for: entry) }
+        )
+        return HStack(spacing: 4) {
+            recorder.frame(width: 140)
                 .accessibilityLabel("\(entry.title): \(text.appShortcutLabel)")
             if service.refusedRowShortcutKeys.contains(entry.stableKey) {
+                let warning = l10n.s.shortcutUnavailable
                 Image(systemName: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
-                    .help(l10n.s.shortcutUnavailable)
-                    .accessibilityLabel(l10n.s.shortcutUnavailable)
+                    .help(warning)
+                    .accessibilityLabel(warning)
             }
             if shortcut != nil {
-                Button { report(service.setRowShortcut(nil, for: entry), for: entry) } label: {
-                    Image(systemName: "xmark.circle")
-                }
-                .buttonStyle(.borderless)
-                .help(text.actionShortcutRemove)
-                .accessibilityLabel("\(entry.title): \(text.actionShortcutRemove)")
+                Button(action: clear) { Image(systemName: "xmark.circle") }
+                    .buttonStyle(.borderless)
+                    .help(text.actionShortcutRemove)
+                    .accessibilityLabel("\(entry.title): \(text.actionShortcutRemove)")
             }
         }
     }

@@ -322,30 +322,42 @@ struct MenuPanelView: View {
     /// whether or not a section is currently populated.
     @ViewBuilder
     private func section(for id: PanelSectionID, collapsible: Bool = true) -> some View {
-        switch id {
-        case .keepAwake: KeepAwakeCard(collapsible: collapsible)
-        case .brightness: if showBrightness { BrightnessSection(collapsible: collapsible) }
-        case .mixer: if showMixer { mixerOrPrioritySection(collapsible: collapsible) }
-        case .system:
-            if showSystem {
+        // Navigation already filters the tabs. Only mount content that can run
+        // in this host, even when it retains the last selection after closing.
+        let shouldMount: Bool = switch id {
+        case .keepAwake, .utilities, .controls, .toggles: true
+        case .brightness: showBrightness
+        case .mixer: showMixer
+        case .system: showSystem
+        case .network: showNetwork
+        case .disk: showDisk
+        case .power: showPower
+        case .wallpaper: showWallpaper
+        case .fanControl:
+            // Detach the curve editor while the retained popover is off screen.
+            showFanControl && (notchSize != nil || panelFocus.popoverIsVisible)
+        }
+
+        if shouldMount {
+            switch id {
+            case .keepAwake: KeepAwakeCard(collapsible: collapsible)
+            case .brightness: BrightnessSection(collapsible: collapsible)
+            case .mixer: mixerOrPrioritySection(collapsible: collapsible)
+            case .system:
                 SystemSection(collapsible: collapsible) {
                     focusedSection = nil
                     selectedMetric = .connectedDevices
                 }
+            case .network: NetworkSection(collapsible: collapsible)
+            case .disk: DiskSection(collapsible: collapsible)
+            case .power: PowerSection(collapsible: collapsible)
+            case .fanControl: FanControlSection(collapsible: collapsible)
+            case .utilities:
+                UtilitiesSection(mediaHost: mediaHost, collapsible: collapsible, startCleaning: startCleaning)
+            case .controls: QuickControlsSection(collapsible: collapsible)
+            case .toggles: QuickTogglesSection(collapsible: collapsible)
+            case .wallpaper: WallpaperSection(collapsible: collapsible)
             }
-        case .network: if showNetwork { NetworkSection(collapsible: collapsible) }
-        case .disk: if showDisk { DiskSection(collapsible: collapsible) }
-        case .power: if showPower { PowerSection(collapsible: collapsible) }
-        case .fanControl:
-            // The popover retains its host after closing; detach the curve editor
-            // so cooling heartbeats cannot keep laying out an unseen panel.
-            if showFanControl, notchSize != nil || panelFocus.popoverIsVisible {
-                FanControlSection(collapsible: collapsible)
-            }
-        case .utilities: UtilitiesSection(mediaHost: mediaHost, collapsible: collapsible, startCleaning: startCleaning)
-        case .controls: QuickControlsSection(collapsible: collapsible)
-        case .toggles: QuickTogglesSection(collapsible: collapsible)
-        case .wallpaper: if showWallpaper { WallpaperSection(collapsible: collapsible) }
         }
     }
 
@@ -648,17 +660,20 @@ struct UtilitiesSection: View {
     /// hosted tool is covered by the one list. Mirrored by the `onChange`
     /// beside it, and cleared only where this section leaves the screen.
     private var hostedSettingsPage: SettingsPage? {
-        if showUninstaller { return .uninstaller }
-        if showCleanerPanel { return .cleaner }
-        if showURLCleaner { return .urlCleaner }
-        if showHomebrewPanel { return .homebrew }
-        if showMediaPanel { return .media }
-        if showClipboardPanel { return .clipboard }
-        if showRecentCapturesPanel { return .screenshot }
-        if showWindowLayoutPanel { return .windowLayout }
-        if showAppUpdatesPanel { return .appUpdates }
-        if showPortManagerPanel { return .portManager }
-        return nil
+        // Match the panel's presentation order if two tools overlap during a handoff.
+        let routes: [(presented: KeyPath<Self, Bool>, page: SettingsPage)] = [
+            (\.showUninstaller, .uninstaller),
+            (\.showCleanerPanel, .cleaner),
+            (\.showURLCleaner, .urlCleaner),
+            (\.showHomebrewPanel, .homebrew),
+            (\.showMediaPanel, .media),
+            (\.showClipboardPanel, .clipboard),
+            (\.showRecentCapturesPanel, .screenshot),
+            (\.showWindowLayoutPanel, .windowLayout),
+            (\.showAppUpdatesPanel, .appUpdates),
+            (\.showPortManagerPanel, .portManager)
+        ]
+        return routes.first { self[keyPath: $0.presented] }?.page
     }
 
     /// True while the section is showing one of the tools instead of its own
@@ -2083,56 +2098,59 @@ struct UtilityActionButton: View {
     }
 
     private func rowContent(showChevron: Bool) -> some View {
-        HStack(spacing: PanelRowMetrics.iconSpacing) {
-            if isEditing && showsDragHandle {
-                PanelDragHandle()
+        // A row without a visibility binding keeps its shortcuts even in edit mode.
+        let editorVisibility = isEditing ? visibility : nil
+        let titleColor: Color = isHiddenInEditor ? .secondary : .primary
+
+        @ViewBuilder var label: some View {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                badge.map { PanelBetaBadge(text: $0) }
             }
+            if showsCaption {
+                Text(caption)
+                    .font(.system(size: 10))
+                    .foregroundStyle(captionColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        @ViewBuilder var accessories: some View {
+            if let editorVisibility {
+                if !editorVisibility.wrappedValue { PanelHiddenBadge() }
+                PanelInlineHideButton(isVisible: editorVisibility)
+            } else {
+                Group {
+                    shortcutHint.map { keys in
+                        Text(keys)
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    if showChevron {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                }
+                .foregroundStyle(.tertiary)
+            }
+        }
+
+        return HStack(spacing: PanelRowMetrics.iconSpacing) {
+            if isEditing && showsDragHandle { PanelDragHandle() }
             Image(systemName: systemImage)
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(iconColor)
                 .frame(width: PanelRowMetrics.iconWidth)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isHiddenInEditor ? Color.secondary : Color.primary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let badge {
-                        PanelBetaBadge(text: badge)
-                    }
-                }
-                if showsCaption {
-                    Text(caption)
-                        .font(.system(size: 10))
-                        .foregroundStyle(captionColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            VStack(alignment: .leading, spacing: 1) { label }
             Spacer(minLength: 0)
-            if isEditing, let visibility {
-                if !visibility.wrappedValue {
-                    PanelHiddenBadge()
-                }
-                PanelInlineHideButton(isVisible: visibility)
-            } else {
-                if let shortcutHint {
-                    Text(shortcutHint)
-                        .font(.system(size: 9, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Color.primary.opacity(0.06))
-                        )
-                }
-                if showChevron {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-            }
+            accessories
         }
     }
 
