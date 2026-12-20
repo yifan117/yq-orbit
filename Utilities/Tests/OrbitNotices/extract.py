@@ -36,7 +36,8 @@ reach, = [line for line in Path(services + "Support.swift").read_text().splitlin
           if line.startswith("    static let statusItemReach:")]
 source = source.replace("    // Insert Support", reach + "\n    // Insert Support")
 for name, prefixes in {
-    "LyricsSupport": ["static func lookupURL(", "static func searchURLs(", "private static func folded(",
+    "LyricsSupport": ["static func lookupURL(", "private static func validatedAlbum(", "private static func lyricsURL(",
+                      "static func searchURLs(", "private static func folded(",
                       "private static func searchText(", "private static func artistNames(", "static func catalogAlbum("],
     "Support": ["static func yieldsToStatusItem("],
     "BrowserArtwork": ["private func youTubeTabs(", "private func download("],

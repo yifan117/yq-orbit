@@ -127,21 +127,33 @@ enum NotchLyricsSupport {
     }
 
     static func lookupURL(for track: NotchMusicIdentity) -> URL? {
+        guard let album = validatedAlbum(for: track) else { return nil }
+        var fields = [URLQueryItem(name: "track_name", value: track.title),
+                      URLQueryItem(name: "artist_name", value: track.artist)]
+        if !album.isEmpty { fields.append(URLQueryItem(name: "album_name", value: album)) }
+        fields.append(URLQueryItem(name: "duration", value: String(track.duration)))
+        return lyricsURL(path: "/api/get", fields: fields)
+    }
+
+    // An empty release is valid. A nil result rejects the entire request,
+    // including discovery queries that would omit the release or shorten the title.
+    private static func validatedAlbum(for track: NotchMusicIdentity) -> String? {
+        guard track.duration.isFinite, (1...3600).contains(track.duration) else { return nil }
+        for field in [track.title, track.artist] {
+            guard field.utf8.count <= 1024,
+                  !field.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        }
         let album = catalogAlbum(track.album)
-        guard [track.title, track.artist].allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.utf8.count <= 1024 }),
-              album.isEmpty || album.utf8.count <= 1024,
-              track.duration.isFinite, (1...3600).contains(track.duration) else { return nil }
-        var url = URLComponents(string: "https://lrclib.net/api/get")!
-        // The release only separates two recordings of one song, and a player
-        // that reports none has nothing to send: the request leaves the field
-        // out rather than naming a release the service has no record of. A
-        // reported album stays inside the same byte bound as the other fields.
-        var items = [URLQueryItem(name: "track_name", value: track.title),
-                     URLQueryItem(name: "artist_name", value: track.artist)]
-        if !album.isEmpty { items.append(URLQueryItem(name: "album_name", value: album)) }
-        items.append(URLQueryItem(name: "duration", value: String(track.duration)))
-        url.queryItems = items
-        return url.url
+        return album.utf8.count <= 1024 ? album : nil
+    }
+
+    private static func lyricsURL(path: String, fields: [URLQueryItem]) -> URL? {
+        var request = URLComponents()
+        request.scheme = "https"
+        request.host = "lrclib.net"
+        request.path = path
+        request.queryItems = fields
+        return request.url
     }
 
     static func decode(_ data: Data, for track: NotchMusicIdentity) -> NotchLyrics? {
@@ -388,17 +400,27 @@ enum NotchLyricsSupport {
     }
 
     static func discoveryURLs(for track: NotchMusicIdentity) -> [URL] {
-        let primary = artistNames(track.artist).first ?? track.artist
-        guard !key(primary).isEmpty, lookupURL(for: track) != nil else { return [] }
-        let base = catalogTitle(track.title).replacingOccurrences(
-            of: #"\s*[\(\[][^\)\]]*(?:mix|edit|version|live|acoustic|instrumental|karaoke)[^\)\]]*[\)\]]"#,
-            with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines)
-        // An artist-only full-text query can discover word-boundary variants
-        // without a language-specific word splitter or song-name mapping.
-        var url = URLComponents(string: "https://lrclib.net/api/search")!
-        url.queryItems = base == track.title ? [URLQueryItem(name: "q", value: primary)]
-            : [URLQueryItem(name: "track_name", value: base), URLQueryItem(name: "artist_name", value: primary)]
-        return url.url.map { [$0] } ?? []
+        guard validatedAlbum(for: track) != nil else { return [] }
+        let lead = artistNames(track.artist).first ?? track.artist
+        guard !key(lead).isEmpty else { return [] }
+        let title = discoveryTitle(track.title)
+        let fields: [URLQueryItem]
+        if title == track.title {
+            // Full-text search can recover word-boundary variants without splitting the title.
+            fields = [URLQueryItem(name: "q", value: lead)]
+        } else {
+            fields = [URLQueryItem(name: "track_name", value: title),
+                      URLQueryItem(name: "artist_name", value: lead)]
+        }
+        guard let url = lyricsURL(path: "/api/search", fields: fields) else { return [] }
+        return [url]
+    }
+
+    private static func discoveryTitle(_ title: String) -> String {
+        let qualifier = #"\s*[\(\[][^\)\]]*(?:mix|edit|version|live|acoustic|instrumental|karaoke)[^\)\]]*[\)\]]"#
+        return catalogTitle(title)
+            .replacingOccurrences(of: qualifier, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func folded(_ text: String) -> String {

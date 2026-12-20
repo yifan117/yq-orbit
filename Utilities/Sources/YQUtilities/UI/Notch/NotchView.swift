@@ -473,19 +473,15 @@ struct NotchView: View {
 
     private var headerFeedback: NotchNotice? {
         guard let notice = service.notice, notice.level != nil,
-              [.volume, .brightness, .keyboardLight].contains(notice.event) else { return nil }
-        // The home page shows its levels in the top row, or just below it,
-        // where they already move with the key; a reading over one would only
-        // repeat it. A level key's event shares its name with the level it moves.
-        // Brightness moves there only while its slider shows the display the
-        // key moved.
-        if service.selected == .controls, !showsDetail, !service.showingSections, !service.modules.isEmpty,
-           let level = NotchControlItem(rawValue: notice.event.rawValue),
-           NotchSupport.controls().contains(level),
-           level != .brightness || BrightnessService.shared.islandSliderShowsFocusedDisplay {
-            return nil
+              let control = NotchControlItem(rawValue: notice.event.rawValue), control.isLevel else { return nil }
+
+        // Only a visible control showing this very reading can replace header feedback.
+        guard service.selected == .controls, !showsDetail, !service.showingSections,
+              !service.modules.isEmpty, NotchSupport.controls().contains(control) else { return notice }
+        if control == .brightness && !BrightnessService.shared.islandSliderShowsFocusedDisplay {
+            return notice
         }
-        return notice
+        return nil
     }
 
     private var navigationTitle: String {

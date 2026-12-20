@@ -896,10 +896,8 @@ private struct NotchAgentActivityCard: View {
     /// The total for the whole map, its active days and its busiest day; a
     /// hovered day takes the place of the busiest one.
     private func figures(total: AgentTotals, byCost: Bool) -> some View {
-        let activeDays = snapshot.days.lazy.filter(hasActivity).count
-        let busiest = snapshot.days.lazy.filter { $0.total.requests > 0 }
-            .max { $0.total.weight(byCost: byCost) < $1.total.weight(byCost: byCost) }
-        let pointed = hovered.flatMap { date in snapshot.days.first { $0.start == date } }
+        let selection = hovered
+        let summary = activitySummary(byCost: byCost, selection: selection)
         let partial = byCost && total.hasPartialCost
         let amount = value(total, byCost: byCost, partial: partial)
         return VStack(alignment: .leading, spacing: 2) {
@@ -912,14 +910,38 @@ private struct NotchAgentActivityCard: View {
             Text(AgentFormat.span(days: snapshot.days.count, locale: locale))
                 .font(.system(size: 9.5)).foregroundStyle(.secondary).lineLimit(1)
             Spacer(minLength: 4)
-            figure(text.activeDays, "\(activeDays)")
-            if let day = pointed ?? busiest {
-                let dayPartial = byCost && day.total.hasPartialCost
+            figure(text.activeDays, String(summary.active))
+            if let day = summary.day {
+                let label = day.start == selection
+                    ? day.start.formatted(.dateTime.weekday(.wide).locale(locale)) : text.busiestDay
                 let date = day.start.formatted(.dateTime.day().month(.abbreviated).locale(locale))
-                figure(pointed == nil ? text.busiestDay : day.start.formatted(.dateTime.weekday(.wide).locale(locale)),
-                       date + " · " + value(day.total, byCost: byCost, partial: dayPartial), partial: dayPartial)
+                let incomplete = byCost && day.total.hasPartialCost
+                let amount = value(day.total, byCost: byCost, partial: incomplete)
+                figure(label, date + " · " + amount, partial: incomplete)
             }
         }
+    }
+
+    /// Cursor-only days count as active. Only measured requests compete for the peak.
+    private func activitySummary(byCost: Bool, selection: Date?) -> (active: Int, day: (start: Date, total: AgentTotals)?) {
+        var active = 0
+        var pointed: (start: Date, total: AgentTotals)?
+        var busiest: (start: Date, total: AgentTotals)?
+        for bucket in snapshot.days {
+            if hasActivity(bucket) { active += 1 }
+            // After finding the first hovered date, only the count remains.
+            guard pointed == nil else { continue }
+            let total = bucket.total
+            if bucket.start == selection {
+                pointed = (bucket.start, total)
+            } else if total.requests > 0 {
+                if let previous = busiest {
+                    guard previous.total.weight(byCost: byCost) < total.weight(byCost: byCost) else { continue }
+                }
+                busiest = (bucket.start, total)
+            }
+        }
+        return (active, pointed ?? busiest)
     }
 
     private func figure(_ label: String, _ value: String, partial: Bool = false) -> some View {

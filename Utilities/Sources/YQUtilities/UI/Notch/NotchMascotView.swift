@@ -171,18 +171,20 @@ final class NotchMascotRig: NSObject {
         let previous = self.mood
         self.mood = mood
         dozed = false
-        if mood != .sleepy { blinks = 0 }
-        apply(mood.expression, animated: animated && !reduceMotion)
-        lightBulb(mood != .sleepy, animated: animated && !reduceMotion)
-        guard animated, !reduceMotion, size > 0 else { syncBlinking(); return }
-        switch mood {
-        case .surprised: pop()
-        case .confused: wobble()
-        case .love: heartbeat()
-        case .idle where previous == .sleepy: pop()
+        let awake = mood != .sleepy
+        if awake { blinks = 0 }
+
+        let animateFace = animated && !reduceMotion
+        apply(mood.expression, animated: animateFace)
+        lightBulb(awake, animated: animateFace)
+        defer { syncBlinking() }
+        guard animateFace, size > 0 else { return }
+        switch (previous, mood) {
+        case (_, .surprised), (.sleepy, .idle): pop()
+        case (_, .confused): wobble()
+        case (_, .love): heartbeat()
         default: break
         }
-        syncBlinking()
     }
 
     private func eyePath(_ eye: NotchMascotEye, right: Bool) -> CGPath {

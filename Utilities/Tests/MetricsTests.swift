@@ -260,6 +260,8 @@ struct MetricsTests {
                 OrbitTracksRegressionTests.run(suite)
                 OrbitBannersRegressionTests.run(suite)
                 OrbitCutoutRegressionTests.run(suite)
+                OrbitLyricsRegressionTests.run(suite)
+                OrbitWidgetsRegressionTests.run(suite)
             }),
             ("switcher-model", { SwitcherModelFeatureTests.run(suite) }),
             ("notch-level", { NotchSliderEditingTests.run(suite) }),
