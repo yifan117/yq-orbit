@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Decode desktop samples by schema and resolve window expiry by kind.
+// YQ Software Solutions modification 2026-12-20 — Advance through chronological observations when testing scheduled renewals.
 
 import Darwin
 import Foundation
@@ -248,13 +249,32 @@ enum AgentClaudeAppUsage {
     /// schedule once it shows; until then the last drop stands.
     private static func missed(_ moment: Date, history: [Sample], drops: [Drop], key: String,
                                length: TimeInterval, until reading: Date) -> Bool {
+        // Both lists follow the desktop history's chronological order. Once
+        // an observation or drop falls behind the hour, no later week needs it.
+        var samples = history[...]
+        var changes = drops[...]
         var next = moment.addingTimeInterval(length)
         while next <= reading {
-            let start = next.addingTimeInterval(-3_600), end = next.addingTimeInterval(3_600)
-            if let before = history.last(where: { $0.date >= start && $0.date < next && $0.used[key] != nil })?.used[key],
-               let after = history.first(where: { $0.date > next && $0.date <= end && $0.used[key] != nil })?.used[key],
-               before >= 10, after + 1 >= before,
-               !drops.contains(where: { $0.latest >= start && $0.earliest <= end }) { return true }
+            let start = next.addingTimeInterval(-3_600)
+            let end = next.addingTimeInterval(3_600)
+            samples = samples.drop(while: { $0.date < start })
+            changes = changes.drop(while: { $0.latest < start })
+
+            // Only the nearest readings for this allowance count. A sample
+            // exactly at renewal cannot establish usage on either side.
+            var before: Double?
+            var after: Double?
+            for sample in samples {
+                if sample.date > end { break }
+                guard let usage = sample.used[key] else { continue }
+                if sample.date < next { before = usage }
+                if sample.date > next {
+                    after = usage
+                    break
+                }
+            }
+            let sawDrop = changes.first.map { $0.earliest <= end } ?? false
+            if let before, let after, before >= 10, after + 1 >= before, !sawDrop { return true }
             next.addTimeInterval(length)
         }
         return false

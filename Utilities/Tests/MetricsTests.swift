@@ -262,6 +262,7 @@ struct MetricsTests {
                 OrbitProfilesRegressionTests.run(suite)
                 OrbitAccountsRegressionTests.run(suite)
                 OrbitProvidersRegressionTests.run(suite)
+                OrbitArchivesRegressionTests.run(suite)
             }),
             ("features", {
                 FeatureCatalogTests.run(suite)

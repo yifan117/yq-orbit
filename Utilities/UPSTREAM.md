@@ -86,6 +86,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Reworked panel switching, launcher sizing, automatic quit checks, lid policy and app selection.
 
+**20 December 2026 · YQ Software Solutions.** Updated weekly usage renewal checks to advance through ordered readings and recorded drops.
+
 **20 December 2026 · YQ Software Solutions.** Reworked launch behaviour, popover placement, Awake controls, keyboard services and scratchpad storage.
 
 **20 December 2026 · YQ Software Solutions.** Updated local usage tracking, provider preferences, account discovery and refresh handling.
