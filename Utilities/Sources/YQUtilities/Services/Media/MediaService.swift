@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Share staged movie processing, batch accounting and cancellation waits.
+// Modified by YQ Software Solutions on 2026-12-20: Share still encoding and scope export progress and cancellation to each job.
 
 import AppKit
 import AVFoundation
@@ -211,26 +212,34 @@ final class MediaService: ObservableObject {
     }
 
     private func stop(with state: MediaServiceState, for requester: MediaWorkspaceSelection?, immediately: Bool) {
-        lock.lock()
-        if let requester, requester !== workspace {
-            lock.unlock()
-            if state == .idle { requester.state = .idle }
-            return
+        let stopped: UUID? = lock.withLock {
+            if let requester, requester !== workspace { return nil }
+
+            token?.cancel()
+            if let process = activeProcess, process.isRunning {
+                if immediately {
+                    kill(process.processIdentifier, SIGKILL)
+                } else {
+                    process.terminate()
+                }
+            }
+            activeVisionRequest?.cancel()
+
+            // Retire queued progress and reserve the terminal update as one operation.
+            let terminalID = UUID()
+            operationID = terminalID
+            token = nil
+            activeProcess = nil
+            activeVisionRequest = nil
+            return terminalID
         }
-        token?.cancel()
-        if let activeProcess, activeProcess.isRunning {
-            if immediately { kill(activeProcess.processIdentifier, SIGKILL) }
-            else { activeProcess.terminate() }
+
+        // Both paths can notify observers that immediately start another job.
+        if let stopped {
+            publish(state, operationID: stopped)
+        } else if state == .idle {
+            requester?.state = .idle
         }
-        activeVisionRequest?.cancel()
-        // A queued progress update or stop must never replace a newer job.
-        let id = UUID()
-        operationID = id
-        token = nil
-        activeProcess = nil
-        activeVisionRequest = nil
-        lock.unlock()
-        publish(state, operationID: id)
     }
 
     func compressVideo(inputURL: URL, outputURL: URL, options: MediaVideoOptions,
@@ -426,31 +435,28 @@ final class MediaService: ObservableObject {
                                          operationID: UUID,
                                          token: MediaCancellationToken) throws {
         guard let geometry else { throw MediaFailureBox(.noVideoTrack) }
-        let source = MediaVideoTargetEncoder.Source(asset: asset,
-                                                    videoTrack: geometry.videoTrack,
-                                                    audioTracks: geometry.audioTracks,
-                                                    naturalSize: geometry.naturalSize,
-                                                    preferredTransform: geometry.preferredTransform,
-                                                    frameRate: geometry.frameRate)
-        var publishedPercent = -1
+        let source = MediaVideoTargetEncoder.Source(
+            asset: asset, videoTrack: geometry.videoTrack, audioTracks: geometry.audioTracks,
+            naturalSize: geometry.naturalSize, preferredTransform: geometry.preferredTransform,
+            frameRate: geometry.frameRate
+        )
+
+        // Suppress adjacent duplicates only. A tighter second pass starts back at zero.
+        var lastPercent = -1
+        func report(_ fraction: Double) {
+            let percent = Int(fraction * 100)
+            if percent == lastPercent { return }
+            lastPercent = percent
+            publish(.running(progress: fraction, message: "video"), operationID: operationID)
+        }
+
         do {
             _ = try MediaVideoTargetEncoder.encode(
-                source: source,
-                trim: trim,
-                targetBytes: targetBytes,
-                destination: stagedOutputURL,
-                isCancelled: { token.isCancelled },
-                progress: { value in
-                    // The encoder reports every frame, which would put thousands
-                    // of hops on the main queue for one conversion.
-                    let percent = Int(value * 100)
-                    guard percent != publishedPercent else { return }
-                    publishedPercent = percent
-                    self.publish(.running(progress: value, message: "video"),
-                                 operationID: operationID)
-                })
-        } catch let error as MediaVideoTargetEncoder.EncodeError {
-            throw MediaFailureBox(mediaFailure(for: error))
+                source: source, trim: trim, targetBytes: targetBytes, destination: stagedOutputURL,
+                isCancelled: { token.isCancelled }, progress: report
+            )
+        } catch let failure as MediaVideoTargetEncoder.EncodeError {
+            throw MediaFailureBox(mediaFailure(for: failure))
         }
     }
 
@@ -664,23 +670,24 @@ final class MediaService: ObservableObject {
                             properties: [CFString: Any],
                             outputURL: URL,
                             options: MediaImageOptions) throws {
+        let quality = MediaSupport.sanitizedQuality(options.quality)
         if options.format == .pdf {
-            try writePDF(image: image, outputURL: outputURL,
-                         quality: MediaSupport.sanitizedQuality(options.quality))
-        } else {
-            let type = options.format.contentType.identifier
-            guard let destination = CGImageDestinationCreateWithURL(outputURL as CFURL, type as CFString, 1, nil) else {
-                throw MediaFailureBox(.unsupported)
-            }
-            var outputProperties: [CFString: Any] = [
-                kCGImageDestinationLossyCompressionQuality: MediaSupport.sanitizedQuality(options.quality),
-            ]
-            if !options.stripMetadata {
-                outputProperties.merge(sanitizedImageProperties(properties, image: image)) { current, _ in current }
-            }
-            CGImageDestinationAddImage(destination, image, outputProperties as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else { throw MediaFailureBox(.unsupported) }
+            return try writePDF(image: image, outputURL: outputURL, quality: quality)
         }
+
+        let type = options.format.contentType.identifier as CFString
+        let destination = CGImageDestinationCreateWithURL(outputURL as CFURL, type, 1, nil)
+        var metadata = options.stripMetadata ? [:] : sanitizedImageProperties(properties, image: image)
+        // Source metadata must never override the requested compression.
+        metadata[kCGImageDestinationLossyCompressionQuality] = quality
+        try encodeStill(image, to: destination, properties: metadata)
+    }
+
+    private func encodeStill(_ image: CGImage, to destination: CGImageDestination?,
+                             properties: [CFString: Any]) throws {
+        guard let destination else { throw MediaFailureBox(.unsupported) }
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw MediaFailureBox(.unsupported) }
     }
 
     private func extractTextWork(inputURL: URL, outputURL: URL?, options: MediaTextOptions,
@@ -1030,26 +1037,22 @@ final class MediaService: ObservableObject {
     /// quality and drawing that image into a PDF context makes Quartz embed
     /// the JPEG stream as-is, so the quality slider keeps working for PDF.
     private func writePDF(image: CGImage, outputURL: URL, quality: Double) throws {
-        let jpegData = NSMutableData()
-        guard let encoder = CGImageDestinationCreateWithData(jpegData, UTType.jpeg.identifier as CFString, 1, nil) else {
+        let jpeg = NSMutableData()
+        let encoder = CGImageDestinationCreateWithData(jpeg, UTType.jpeg.identifier as CFString, 1, nil)
+        try encodeStill(image, to: encoder, properties: [kCGImageDestinationLossyCompressionQuality: quality])
+
+        guard let source = CGImageSourceCreateWithData(jpeg, nil),
+              let page = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw MediaFailureBox(.unsupported)
         }
-        CGImageDestinationAddImage(encoder, image, [
-            kCGImageDestinationLossyCompressionQuality: quality,
-        ] as CFDictionary)
-        guard CGImageDestinationFinalize(encoder),
-              let encodedSource = CGImageSourceCreateWithData(jpegData, nil),
-              let encoded = CGImageSourceCreateImageAtIndex(encodedSource, 0, nil) else {
+        var bounds = CGRect(origin: .zero, size: CGSize(width: page.width, height: page.height))
+        guard let document = CGContext(outputURL as CFURL, mediaBox: &bounds, nil) else {
             throw MediaFailureBox(.unsupported)
         }
-        var mediaBox = CGRect(x: 0, y: 0, width: CGFloat(encoded.width), height: CGFloat(encoded.height))
-        guard let pdf = CGContext(outputURL as CFURL, mediaBox: &mediaBox, nil) else {
-            throw MediaFailureBox(.unsupported)
-        }
-        pdf.beginPDFPage(nil)
-        pdf.draw(encoded, in: mediaBox)
-        pdf.endPDFPage()
-        pdf.closePDF()
+        defer { document.closePDF() }
+        document.beginPDFPage(nil)
+        document.draw(page, in: bounds)
+        document.endPDFPage()
     }
 
     private func fileSize(_ url: URL) -> Int64 {

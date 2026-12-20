@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20: Parse GIF records in place and track the active frame source.
+// Modified by YQ Software Solutions on 2026-12-20: Parse each encoded GIF chunk directly from ImageIO storage.
 
 import CoreGraphics
 import Foundation
@@ -229,17 +230,20 @@ final class RecorderGIFWriter {
     }
 
     private static func encode(_ images: [CGImage]) throws -> Chunk {
-        let data = NSMutableData()
-        guard let encoder = CGImageDestinationCreateWithData(
-            data as CFMutableData, UTType.gif.identifier as CFString, images.count, nil) else {
-            throw Failure.invalidFrame
+        let storage = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            storage, UTType.gif.identifier as CFString, images.count, nil
+        ) else { throw Failure.invalidFrame }
+        for frame in images {
+            CGImageDestinationAddImage(destination, frame, nil)
         }
-        for image in images { CGImageDestinationAddImage(encoder, image, nil) }
-        guard CGImageDestinationFinalize(encoder) else { throw Failure.invalidFrame }
-        // Bridging NSMutableData to Data would copy the whole chunk once more.
-        return try withExtendedLifetime(data) {
-            try chunk(from: Data(bytesNoCopy: data.mutableBytes, count: data.length,
-                                 deallocator: .none))
+        guard CGImageDestinationFinalize(destination) else { throw Failure.invalidFrame }
+
+        // Read ImageIO's buffer directly. GIFReader copies the fields retained by Chunk.
+        return try withExtendedLifetime(storage) {
+            let bytes = UnsafeRawBufferPointer(start: storage.bytes, count: storage.length)
+            var reader = GIFReader(bytes: bytes)
+            return try reader.read()
         }
     }
 

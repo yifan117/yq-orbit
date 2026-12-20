@@ -438,82 +438,87 @@ struct MediaWorkspaceView: View {
 
     @ViewBuilder
     private var optionsCard: some View {
-        switch selectedTool {
-        case .videoCompressor:
-            VStack(alignment: .leading, spacing: 10) {
-                timeRangeRow(start: $workspace.trimStart, end: $workspace.trimEnd)
-                sizingPicker(selection: $videoSizingRaw)
-                if videoSizing == .resolution {
+        VStack(alignment: .leading, spacing: 10) {
+            switch selectedTool {
+            case .videoCompressor:
+                movieSizing(selection: $videoSizingRaw, target: $videoTargetMegabytes) {
                     compressionRow(value: $videoQuality)
-                    stepperInt(l10n.s.mediaMaxSize, value: $videoMaxDimension, range: 640...3840, step: 320, suffix: "px")
-                } else {
-                    targetSizeRow(value: $videoTargetMegabytes)
+                    stepperInt(l10n.s.mediaMaxSize, value: $videoMaxDimension,
+                               range: 640...3840, step: 320, suffix: "px")
                 }
-            }
-            .panelCard()
-        case .gifMaker:
-            VStack(alignment: .leading, spacing: 10) {
-                timeRangeRow(start: $workspace.trimStart, end: $workspace.trimEnd)
-                sizingPicker(selection: $gifSizingRaw)
-                if gifSizing == .resolution {
+            case .gifMaker:
+                movieSizing(selection: $gifSizingRaw, target: $gifTargetMegabytes) {
                     fpsSliderRow(value: $gifFPS, range: 1...30)
                     HStack(spacing: 10) {
-                        stepperInt(l10n.s.mediaWidth, value: $gifWidth, range: 160...1600, step: 80, suffix: "px")
+                        stepperInt(l10n.s.mediaWidth, value: $gifWidth,
+                                   range: 160...1600, step: 80, suffix: "px")
                     }
-                } else {
-                    targetSizeRow(value: $gifTargetMegabytes)
                 }
                 Toggle(l10n.s.mediaLoopGIF, isOn: $gifLoops)
                     .toggleStyle(.checkbox)
-            }
-            .panelCard()
-        case .imageCompressor:
-            VStack(alignment: .leading, spacing: 10) {
-                imageQuickPresetsRow
-                imagePreviewSection
-                Picker(l10n.s.mediaFormat, selection: $imageFormatRaw) {
-                    Text("JPEG").tag(MediaImageFormat.jpeg.rawValue)
-                    Text("PNG").tag(MediaImageFormat.png.rawValue)
-                    Text("HEIC").tag(MediaImageFormat.heic.rawValue)
-                    Text("PDF").tag(MediaImageFormat.pdf.rawValue)
-                }
-                .pickerStyle(.segmented)
-                compressionRow(value: $imageQuality)
-                imageResizeSection
-                DisclosureHeaderRow(isExpanded: $imageMoreOptionsExpanded) {
-                    Text(imageText.moreOptions)
-                    Spacer()
-                }
-                if imageMoreOptionsExpanded {
-                    VStack(alignment: .leading, spacing: 10) {
-                        imageProfileRow
-                        // PDF output never carries EXIF (the image is re-encoded
-                        // into the document), so the toggle would be a dead control.
-                        if MediaImageFormat.sanitized(imageFormatRaw) != .pdf {
-                            Toggle(l10n.s.mediaStripMetadata, isOn: $imageStripMetadata)
-                                .toggleStyle(.checkbox)
-                        }
-                        imageBackgroundSection
-                        imageWatermarkSection
-                        imageRenameSection
-                        Toggle(imageText.preserveDate, isOn: $imagePreserveModificationDate)
-                            .toggleStyle(.checkbox)
-                    }
-                    .padding(.top, 6)
-                    .disclosureIndent()
-                }
-            }
-            .panelCard()
-        case .textExtractor:
-            VStack(alignment: .leading, spacing: 10) {
+            case .imageCompressor:
+                imageControls
+            case .textExtractor:
                 Picker(l10n.s.mediaOCRMode, selection: $textAccurate) {
                     Text(l10n.s.mediaOCRAccurate).tag(true)
                     Text(l10n.s.mediaOCRFast).tag(false)
                 }
                 .pickerStyle(.segmented)
             }
-            .panelCard()
         }
+        .panelCard()
+    }
+
+    @ViewBuilder private func movieSizing<Controls: View>(
+        selection: Binding<String>, target: Binding<Int>, @ViewBuilder resolution: () -> Controls
+    ) -> some View {
+        timeRangeRow(start: $workspace.trimStart, end: $workspace.trimEnd)
+        sizingPicker(selection: selection)
+        if MediaSizingMode.sanitized(selection.wrappedValue) == .resolution {
+            resolution()
+        } else {
+            targetSizeRow(value: target)
+        }
+    }
+
+    @ViewBuilder
+    private var imageControls: some View {
+        imageQuickPresetsRow
+        imagePreviewSection
+        Picker(l10n.s.mediaFormat, selection: $imageFormatRaw) {
+            Text("JPEG").tag(MediaImageFormat.jpeg.rawValue)
+            Text("PNG").tag(MediaImageFormat.png.rawValue)
+            Text("HEIC").tag(MediaImageFormat.heic.rawValue)
+            Text("PDF").tag(MediaImageFormat.pdf.rawValue)
+        }
+        .pickerStyle(.segmented)
+        compressionRow(value: $imageQuality)
+        imageResizeSection
+        DisclosureHeaderRow(isExpanded: $imageMoreOptionsExpanded) {
+            Text(imageText.moreOptions)
+            Spacer()
+        }
+        if imageMoreOptionsExpanded {
+            advancedImageControls
+        }
+    }
+
+    private var advancedImageControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            imageProfileRow
+            // The JPEG embedded in a PDF never includes source metadata.
+            if MediaImageFormat.sanitized(imageFormatRaw) != .pdf {
+                Toggle(l10n.s.mediaStripMetadata, isOn: $imageStripMetadata)
+                    .toggleStyle(.checkbox)
+            }
+            imageBackgroundSection
+            imageWatermarkSection
+            imageRenameSection
+            Toggle(imageText.preserveDate, isOn: $imagePreserveModificationDate)
+                .toggleStyle(.checkbox)
+        }
+        .padding(.top, 6)
+        .disclosureIndent()
     }
 
     private var actionRow: some View {

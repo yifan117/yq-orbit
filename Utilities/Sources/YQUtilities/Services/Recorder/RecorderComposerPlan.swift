@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Project the source tracks onto a shared edit clock and solve camera motion separately.
+// Modified by YQ Software Solutions on 2026-12-20: Share colour handling and isolate aspect-fill placement.
 
 import AppKit
 import CoreImage
@@ -268,41 +269,37 @@ extension RecorderComposer {
                                  in context: CGContext,
                                  canvas: CGSize) {
         let bounds = CGRect(origin: .zero, size: canvas)
+        func rgb(_ components: [Double]) -> (red: Double, green: Double, blue: Double)? {
+            guard components.count == 3 else { return nil }
+            return (components[0], components[1], components[2])
+        }
+
         switch style.kind {
         case .none:
             context.setFillColor(CGColor(gray: 0, alpha: 1))
             context.fill(bounds)
         case .preset:
-            let stops = ScreenshotSupport.BackdropID(rawValue: style.presetID ?? "")?.stops ?? []
-            drawGradient(stops, in: context, bounds: bounds)
+            guard let id = style.presetID, let preset = ScreenshotSupport.BackdropID(rawValue: id) else { return }
+            drawGradient(preset.stops, in: context, bounds: bounds)
         case .solid:
-            guard let components = style.colors?.first, components.count == 3 else { return }
-            context.setFillColor(CGColor(srgbRed: components[0],
-                                         green: components[1],
-                                         blue: components[2],
-                                         alpha: 1))
-            context.fill(bounds)
+            // A solid uses only the first swatch, even when later swatches are valid.
+            guard let first = style.colors?.first, let color = rgb(first) else { return }
+            drawGradient([color], in: context, bounds: bounds)
         case .gradient:
-            let stops = (style.colors ?? []).compactMap { component -> (Double, Double, Double)? in
-                guard component.count == 3 else { return nil }
-                return (component[0], component[1], component[2])
-            }
-            drawGradient(stops.map { (red: $0.0, green: $0.1, blue: $0.2) },
-                         in: context, bounds: bounds)
+            drawGradient((style.colors ?? []).compactMap(rgb), in: context, bounds: bounds)
         case .image:
-            guard let path = style.imagePath,
-                  let image = loadImage(path)
-            else { return }
-            // Fill the canvas without distorting the picture.
-            let factor = max(canvas.width / CGFloat(image.width),
-                             canvas.height / CGFloat(image.height))
-            let size = CGSize(width: CGFloat(image.width) * factor,
-                              height: CGFloat(image.height) * factor)
-            context.draw(image, in: CGRect(x: (canvas.width - size.width) / 2,
-                                           y: (canvas.height - size.height) / 2,
-                                           width: size.width,
-                                           height: size.height))
+            guard let path = style.imagePath, let image = loadImage(path) else { return }
+            context.draw(image, in: aspectFillRect(for: image, in: bounds))
         }
+    }
+
+    private static func aspectFillRect(for image: CGImage, in bounds: CGRect) -> CGRect {
+        let source = CGSize(width: image.width, height: image.height)
+        let scale = max(bounds.width / source.width, bounds.height / source.height)
+        let width = source.width * scale
+        let height = source.height * scale
+        return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2,
+                      width: width, height: height)
     }
 
     private static func drawGradient(_ stops: [(red: Double, green: Double, blue: Double)],

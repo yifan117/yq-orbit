@@ -225,28 +225,34 @@ enum ScreenshotCaptureEngine {
     /// sits. Watch reads a window through this as well, in its capture turn.
     static func captureIndependentWindow(_ windowID: CGWindowID, scale: CGFloat,
                                          requireFullFrame: Bool = false) async -> CGImage? {
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(
-            false, onScreenWindowsOnly: true),
-            let window = content.windows.first(where: { $0.windowID == windowID })
-        else { return nil }
-        let configuration = SCStreamConfiguration()
-        configuration.width = max(1, Int((window.frame.width * scale).rounded()))
-        configuration.height = max(1, Int((window.frame.height * scale).rounded()))
-        // The resolution choice only exists for an independent window, and
-        // its automatic setting may render below the window's own scale and
-        // stretch the result to the size asked for. The recorder already asks
-        // for the best one; this is the only window stream here.
-        configuration.captureResolution = .best
-        if requireFullFrame { configuration.ignoreGlobalClipSingleWindow = true }
-        configuration.showsCursor = false
-        configuration.colorSpaceName = CGColorSpace.sRGB
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter,
-                                                                      configuration: configuration),
-              !requireFullFrame || ScreenshotCapturePolicy.layerCoversFrame(
-                imageWidth: image.width, imageHeight: image.height, frame: window.frame, scale: scale)
-        else { return nil }
-        return image
+        func configuration(for frame: CGRect) -> SCStreamConfiguration {
+            func pixels(_ points: CGFloat) -> Int {
+                max(1, Int((points * scale).rounded()))
+            }
+            let stream = SCStreamConfiguration()
+            stream.width = pixels(frame.width)
+            stream.height = pixels(frame.height)
+            // Automatic resolution can upscale a lower-resolution window buffer.
+            stream.captureResolution = .best
+            stream.colorSpaceName = CGColorSpace.sRGB
+            stream.showsCursor = false
+            if requireFullFrame { stream.ignoreGlobalClipSingleWindow = true }
+            return stream
+        }
+
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let target = content.windows.first(where: { $0.windowID == windowID }) else { return nil }
+            let stream = configuration(for: target.frame)
+            let image = try await SCScreenshotManager.captureImage(
+                contentFilter: SCContentFilter(desktopIndependentWindow: target), configuration: stream)
+            guard requireFullFrame else { return image }
+            let complete = ScreenshotCapturePolicy.layerCoversFrame(
+                imageWidth: image.width, imageHeight: image.height, frame: target.frame, scale: scale)
+            return complete ? image : nil
+        } catch {
+            return nil
+        }
     }
 
     /// On-screen windows front to back, as the attached-window decision needs

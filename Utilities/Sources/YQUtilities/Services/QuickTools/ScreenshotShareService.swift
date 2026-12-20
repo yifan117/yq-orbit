@@ -160,22 +160,23 @@ final class ScreenshotShareService: ObservableObject {
     }
 
     private func deleteRemote(_ record: ScreenshotShareRecord) async throws {
-        let url = record.endpoint.appendingPathComponent("v1", isDirectory: true)
+        let request = deletionRequest(for: record)
+        let result = try? await session.data(for: request)
+        // A missing link is already gone. All other failures must allow retry.
+        switch (result?.1 as? HTTPURLResponse)?.statusCode {
+        case 204, 404: return
+        default: throw ScreenshotShareError.unavailable
+        }
+    }
+
+    private func deletionRequest(for record: ScreenshotShareRecord) -> URLRequest {
+        let collection = record.endpoint.appendingPathComponent("v1", isDirectory: true)
             .appendingPathComponent("screenshots", isDirectory: true)
-            .appendingPathComponent(record.id, isDirectory: false)
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: collection.appendingPathComponent(record.id, isDirectory: false))
         request.httpMethod = "DELETE"
         request.setValue("Bearer \(record.deleteToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let response: URLResponse
-        do {
-            (_, response) = try await session.data(for: request)
-        } catch {
-            throw ScreenshotShareError.unavailable
-        }
-        guard let http = response as? HTTPURLResponse,
-              http.statusCode == 204 || http.statusCode == 404
-        else { throw ScreenshotShareError.unavailable }
+        return request
     }
 
     private var storageDirectory: URL? {

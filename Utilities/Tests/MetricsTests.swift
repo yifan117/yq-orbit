@@ -91,7 +91,10 @@ struct MetricsTests {
                 OrbitRoutingRegressionTests.run(suite)
                 OrbitArrangeRegressionTests.run(suite)
             }),
-            ("media", { MediaFeatureTests.run(suite) }),
+            ("media", {
+                MediaFeatureTests.run(suite)
+                OrbitStreamRegressionTests.run(suite)
+            }),
             ("media-layout", { MediaWorkspaceLayoutTests.run(suite) }),
             ("mixer", {
                 MixerRenderContinuityTests.run(suite)
@@ -172,6 +175,7 @@ struct MetricsTests {
                 OrbitPixelsRegressionTests.run(suite)
                 OrbitHandoffRegressionTests.run(suite)
                 OrbitSelectionRegressionTests.run(suite)
+                OrbitSnapshotsRegressionTests.run(suite)
             }),
             ("recorder", {
                 RecorderGIFWriterTests.run(suite)

@@ -1936,45 +1936,49 @@ private struct UnifiedCaptureGuideContent: View {
     }
 
     private var contextualGuide: some View {
-        HStack(spacing: 7) {
+        let capsule = Capsule(style: .continuous)
+        return HStack(spacing: 7) {
             Text(subtitle)
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
                 .minimumScaleFactor(0.8)
-                .help(options.selectedTool == .text ? l10n.s.ocrCaption
-                      : options.selectedTool == .qr ? l10n.s.qrScanCaption
-                      : subtitle)
-            if options.showsCaptureMenu, options.availableTools.count > 1 {
-                CaptureKeyHint(key: options.availableTools.map(\.shortcutKey).joined(separator: " "), icon: "keyboard")
-            }
-            if options.selectedTool != .color {
-                if !scrollingCaptureEnabled || options.selectedTool == .scrolling {
-                    CaptureKeyHint(key: "↩", icon: "rectangle.inset.filled")
-                }
-                if offersScrollingCapture {
-                    CaptureKeyHint(key: scrollingCaptureEnabled ? "S on" : "S",
-                                   icon: "rectangle.stack")
-                }
-                CaptureKeyHint(key: loupeEnabled ? "Z on" : "Z",
-                               icon: "plus.magnifyingglass")
-                if loupeEnabled {
-                    CaptureKeyHint(key: "C", icon: "doc.on.doc")
-                }
-                if offersRepeatLastRegion {
-                    CaptureKeyHint(key: "R", icon: "rectangle.dashed")
-                }
-            }
+                .help(guideHelp)
+            ForEach(guideHints, id: \.icon) { hint in hint }
         }
         .padding(.horizontal, 10)
         .frame(height: 30)
-        .background(CaptureChromeBackdrop(material: .ultraThinMaterial,
-                                          shape: Capsule(style: .continuous)))
-        .overlay {
-            Capsule(style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
-        }
+        .background(CaptureChromeBackdrop(material: .ultraThinMaterial, shape: capsule))
+        .overlay { capsule.strokeBorder(Color.primary.opacity(0.10), lineWidth: 1) }
         .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
+    }
+
+    private var guideHelp: String {
+        switch options.selectedTool {
+        case .text: return l10n.s.ocrCaption
+        case .qr: return l10n.s.qrScanCaption
+        default: return subtitle
+        }
+    }
+
+    private var guideHints: [CaptureKeyHint] {
+        var hints: [CaptureKeyHint] = []
+        if options.showsCaptureMenu, options.availableTools.count > 1 {
+            let shortcuts = options.availableTools.map(\.shortcutKey).joined(separator: " ")
+            hints.append(CaptureKeyHint(key: shortcuts, icon: "keyboard"))
+        }
+        let tool = options.selectedTool
+        guard tool != .color else { return hints }
+        if tool == .scrolling || !scrollingCaptureEnabled {
+            hints.append(CaptureKeyHint(key: "↩", icon: "rectangle.inset.filled"))
+        }
+        if offersScrollingCapture {
+            hints.append(CaptureKeyHint(key: scrollingCaptureEnabled ? "S on" : "S", icon: "rectangle.stack"))
+        }
+        hints.append(CaptureKeyHint(key: loupeEnabled ? "Z on" : "Z", icon: "plus.magnifyingglass"))
+        if loupeEnabled { hints.append(CaptureKeyHint(key: "C", icon: "doc.on.doc")) }
+        if offersRepeatLastRegion { hints.append(CaptureKeyHint(key: "R", icon: "rectangle.dashed")) }
+        return hints
     }
 
     private var escapeHint: some View {

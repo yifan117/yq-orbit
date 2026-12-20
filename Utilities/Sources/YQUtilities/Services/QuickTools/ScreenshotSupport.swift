@@ -1477,21 +1477,20 @@ enum ScreenshotSupport {
         directory: URL = FileManager.default.temporaryDirectory
     ) {
         let manager = FileManager.default
-        guard let children = try? manager.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-        let prefix = "ScreenshotDrag-"
-        for child in children {
-            let name = child.lastPathComponent
-            guard name.hasPrefix(prefix),
-                  UUID(uuidString: String(name.dropFirst(prefix.count))) != nil,
-                  let values = try? child.resourceValues(
-                    forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-                  values.isDirectory == true,
-                  values.isSymbolicLink != true else { continue }
-            try? manager.removeItem(at: child)
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        func isDragFolder(_ url: URL) -> Bool {
+            let name = url.lastPathComponent
+            let prefix = "ScreenshotDrag-"
+            guard name.hasPrefix(prefix), UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
+            else { return false }
+            guard let metadata = try? url.resourceValues(forKeys: keys) else { return false }
+            return metadata.isDirectory == true && metadata.isSymbolicLink != true
+        }
+
+        let entries = try? manager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
+        for entry in entries ?? [] where isDragFolder(entry) {
+            try? manager.removeItem(at: entry)
         }
     }
 
@@ -2886,16 +2885,8 @@ enum ScreenshotSupport {
             }
         }
 
-        func encode(to encoder: Encoder) throws {
-            var values = encoder.container(keyedBy: CodingKeys.self)
-            try values.encode(kind, forKey: .kind)
-            try values.encodeIfPresent(presetID, forKey: .presetID)
-            try values.encodeIfPresent(colors, forKey: .colors)
-            try values.encodeIfPresent(imagePath, forKey: .imagePath)
-            try values.encode(padding, forKey: .padding)
-            try values.encode(cornerRadius, forKey: .cornerRadius)
-            try values.encode(blur, forKey: .blur)
-        }
+        // CodingKeys lets Swift synthesise encode(to:), omitting absent metadata.
+        // Only decoding needs special handling for presets saved before blur.
 
         /// Clamps sliders, validates colors and drops broken configurations
         /// back to .none, so a damaged persisted value can never wedge the

@@ -887,29 +887,24 @@ final class ScreenshotService: ObservableObject {
                              completion: @escaping @MainActor (ScreenshotShareRecord?) -> Void) {
         let downscale = UserDefaults.standard.bool(forKey: DefaultsKey.screenshotDownscale)
         Task { @MainActor [weak self] in
-            guard let self else {
-                completion(nil)
-                return
-            }
-            let data = await Task.detached(priority: .userInitiated) {
-                guard let export = Self.flatten(capture, downscaleTo1x: downscale) else {
-                    return nil as Data?
+            var link: ScreenshotShareRecord?
+            defer { completion(link) }
+            guard let self else { return }
+
+            let png = await Task.detached(priority: .userInitiated) {
+                Self.flatten(capture, downscaleTo1x: downscale).flatMap { export in
+                    ScreenshotRenderer.pngData(from: export.image, scale: export.scale)
                 }
-                return ScreenshotRenderer.pngData(from: export.image, scale: export.scale)
             }.value
-            guard let data else {
+            guard let png else {
                 QuickToolHUD.show(icon: "link", message: self.strings.shareFailedHUD)
-                completion(nil)
                 return
             }
             do {
-                let record = try await ScreenshotShareService.shared.createLink(
-                    pngData: data, duration: duration)
-                completion(record)
+                link = try await ScreenshotShareService.shared.createLink(pngData: png, duration: duration)
             } catch {
                 QuickToolHUD.show(icon: "link", message: self.strings.shareFailedHUD)
                 NSSound.beep()
-                completion(nil)
             }
         }
     }

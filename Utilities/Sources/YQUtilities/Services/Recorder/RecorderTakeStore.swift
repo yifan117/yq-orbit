@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Share metadata checks and classify private takes before recovery.
+// Modified by YQ Software Solutions on 2026-12-20: Limit rollback to copied files and validate leased masters before removal.
 
 import AVFoundation
 import Darwin
@@ -253,13 +254,14 @@ final class RecorderTakeStore: @unchecked Sendable {
     /// Turns a finished take into the file the person keeps. The take stays
     /// intact if either step fails, so the editor can still recover it.
     func saveDirectly(_ take: Take, to destination: URL) throws {
+        // Only a successful copy gives us a destination we may roll back.
         try manager.copyItem(at: take.videoURL, to: destination)
-        do {
-            try manager.removeItem(at: take.folder)
-        } catch {
-            try? manager.removeItem(at: destination)
-            throw error
+        var committed = false
+        defer {
+            if !committed { try? manager.removeItem(at: destination) }
         }
+        try manager.removeItem(at: take.folder)
+        committed = true
     }
 
     /// A completed audio file is its own recovery record. This also finds
@@ -317,10 +319,15 @@ final class RecorderTakeStore: @unchecked Sendable {
     func discardAudio(_ take: Take) async throws {
         let descriptor = try lease(take)
         defer { close(descriptor) }
-        guard await audioStatus(take) == .audio, owns(take) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
+        let status = await audioStatus(take)
+        try removeAudioMaster(take, status: status)
+    }
+
+    private func removeAudioMaster(_ take: Take, status: AudioStatus) throws {
+        // Status can suspend. Check ownership immediately before removal while still leased.
+        guard status == .audio, owns(take) else { throw CocoaError(.fileReadCorruptFile) }
         try manager.removeItem(at: take.videoURL)
+        // Once the master is gone, an empty folder must not make discard fail.
         try? manager.removeItem(at: take.folder)
     }
 

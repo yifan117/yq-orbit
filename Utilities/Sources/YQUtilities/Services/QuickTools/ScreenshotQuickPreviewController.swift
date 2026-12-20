@@ -395,30 +395,33 @@ final class ScreenshotQuickPreviewController {
     }
 
     private func deleteSharedLink() {
-        guard let record = model.sharedRecord, !model.deletingShare else { return }
+        guard !model.deletingShare, let record = model.sharedRecord else { return }
         dismissWork?.cancel()
         dismissWork = nil
         model.deletingShare = true
         Task { @MainActor [weak self] in
             guard let self else { return }
-            do {
-                try await ScreenshotShareService.shared.delete(record)
-                guard !self.closed else { return }
-                withAnimation(.easeOut(duration: 0.2)) {
-                    self.model.sharedRecord = nil
-                    self.model.deletingShare = false
-                }
-                QuickToolHUD.show(icon: "link", message: self.strings.linkDeletedHUD)
-                self.autoDismissDuration = self.baseDismissDuration
-                self.resizePanel(showingLink: false)
-            } catch {
-                guard !self.closed else { return }
+            let deleted = (try? await ScreenshotShareService.shared.delete(record)) != nil
+            guard !self.closed else { return }
+            defer { self.scheduleAutoDismiss() }
+            guard deleted else {
                 self.model.deletingShare = false
                 QuickToolHUD.show(icon: "link", message: self.strings.deleteFailedHUD)
                 NSSound.beep()
+                return
             }
-            self.scheduleAutoDismiss()
+            self.clearDeletedLink()
         }
+    }
+
+    @MainActor private func clearDeletedLink() {
+        withAnimation(.easeOut(duration: 0.2)) {
+            model.sharedRecord = nil
+            model.deletingShare = false
+        }
+        QuickToolHUD.show(icon: "link", message: strings.linkDeletedHUD)
+        autoDismissDuration = baseDismissDuration
+        resizePanel(showingLink: false)
     }
 
     fileprivate static func size(showingLink: Bool) -> CGSize {
@@ -682,60 +685,53 @@ private struct ScreenshotQuickPreviewView: View {
     }
 
     private var preview: some View {
-        VStack(spacing: 10) {
-            Button {
-                perform(.edit)
-            } label: {
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .frame(maxWidth: 320, maxHeight: 138)
-                    .frame(width: embedded ? nil : 320, height: 138)
-                    .background(Color.black.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                    )
-            }
-            .buttonStyle(.plain)
-            .onDrag(dragItem)
-            .screenshotSafeHelp(strings.editButton)
-            .accessibilityLabel(strings.editButton)
-            .overlay(alignment: .topLeading) {
-                if showsDismissButton { thumbnailDismissButton }
-            }
-            .overlay(alignment: .topTrailing) {
-                // The floating action row already fills its fixed width in
-                // longer languages, so Copy text, share and pin ride on the
-                // thumbnail there instead of squeezing Save, Copy and Edit.
-                if !embedded { thumbnailButtons }
-            }
-
+        let panelSize = embedded ? nil : ScreenshotQuickPreviewController.size(showingLink: model.sharedRecord != nil)
+        let panel = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return VStack(spacing: 10) {
+            thumbnail
             if let record = model.sharedRecord {
                 sharedLinkRow(record)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
-
             if !embedded { actionBar }
         }
         .padding(10)
-        .frame(width: embedded ? nil : ScreenshotQuickPreviewController.size(showingLink: false).width,
-               height: embedded ? nil : ScreenshotQuickPreviewController.size(
-                   showingLink: model.sharedRecord != nil).height)
+        .frame(width: panelSize?.width, height: panelSize?.height)
         .background {
-            if !embedded {
-                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.regularMaterial)
-            }
+            if !embedded { panel.fill(.regularMaterial) }
         }
         .overlay {
-            if !embedded {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
-            }
+            if !embedded { panel.strokeBorder(Color.primary.opacity(0.10), lineWidth: 1) }
         }
         .onHover(perform: previewHoverChanged)
+    }
+
+    private var thumbnail: some View {
+        let outline = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return Button {
+            perform(.edit)
+        } label: {
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(maxWidth: 320, maxHeight: 138)
+                .frame(width: embedded ? nil : 320, height: 138)
+                .background(Color.black.opacity(0.12))
+                .clipShape(outline)
+                .overlay(outline.strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .onDrag(dragItem)
+        .screenshotSafeHelp(strings.editButton)
+        .accessibilityLabel(strings.editButton)
+        .overlay(alignment: .topLeading) {
+            if showsDismissButton { thumbnailDismissButton }
+        }
+        .overlay(alignment: .topTrailing) {
+            // Leave the floating row enough room for translated button titles.
+            if !embedded { thumbnailButtons }
+        }
     }
 
     private func previewHoverChanged(_ inside: Bool) {

@@ -143,14 +143,19 @@ struct MediaImageResizeMode: Codable, Equatable {
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let kindRaw = try container.decodeIfPresent(String.self, forKey: .kind) ?? MediaImageResizeKind.maxDimension.rawValue
-        let exactModeRaw = try container.decodeIfPresent(String.self, forKey: .exactMode) ?? MediaImageExactResizeMode.stretch.rawValue
-        self.init(kind: MediaImageResizeKind.sanitized(kindRaw),
-                  maxDimension: try container.decodeIfPresent(Int.self, forKey: .maxDimension) ?? 1600,
-                  width: try container.decodeIfPresent(Int.self, forKey: .width) ?? 1600,
-                  height: try container.decodeIfPresent(Int.self, forKey: .height) ?? 1200,
-                  exactMode: MediaImageExactResizeMode.sanitized(exactModeRaw))
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = Self()
+        let kind = try fields.decodeIfPresent(String.self, forKey: .kind)
+        let mode = try fields.decodeIfPresent(String.self, forKey: .exactMode)
+        // Legacy profiles may omit individual fields. Leave dimension validation
+        // to the same initializer used for a newly configured resize.
+        try self.init(
+            kind: kind.map(MediaImageResizeKind.sanitized) ?? defaults.kind,
+            maxDimension: fields.decodeIfPresent(Int.self, forKey: .maxDimension) ?? defaults.maxDimension,
+            width: fields.decodeIfPresent(Int.self, forKey: .width) ?? defaults.width,
+            height: fields.decodeIfPresent(Int.self, forKey: .height) ?? defaults.height,
+            exactMode: mode.map(MediaImageExactResizeMode.sanitized) ?? defaults.exactMode
+        )
     }
 
     func encode(to encoder: Encoder) throws {

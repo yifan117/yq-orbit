@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Validate one export source, unify writer completion and stream gap frames on demand.
+// Modified by YQ Software Solutions on 2026-12-20: Check GIF raster geometry separately from colour support.
 
 import AVFoundation
 import CoreGraphics
@@ -807,30 +808,38 @@ final class RecorderExporter {
     }
 
     static func supportsFastGIF(_ formats: [CMFormatDescription]) -> Bool {
-        !formats.isEmpty && formats.allSatisfy { format in
-            let codec = CMFormatDescriptionGetMediaSubType(format)
-            guard codec == kCMVideoCodecType_H264 || codec == kCMVideoCodecType_HEVC else { return false }
-            let extensions = CMFormatDescriptionGetExtensions(format).map { $0 as NSDictionary } ?? [:]
-            // HEVC with alpha also identifies itself as hvc1. NV12 drops the
-            // alpha plane before any shader could inspect it.
-            guard (extensions[kCMFormatDescriptionExtension_ContainsAlphaChannel] as? NSNumber)?.boolValue != true,
-                  extensions[kCMFormatDescriptionExtension_AlphaChannelMode] == nil else { return false }
-            let dimensions = CMVideoFormatDescriptionGetDimensions(format)
-            let encoded = CGSize(width: Int(dimensions.width), height: Int(dimensions.height))
-            // The generator applies clean aperture and pixel aspect ratio.
-            // A direct pixel buffer only has the encoded raster.
-            guard CMVideoFormatDescriptionGetPresentationDimensions(format, usePixelAspectRatio: true,
-                      useCleanAperture: false) == encoded,
-                  CMVideoFormatDescriptionGetCleanAperture(format, originIsAtTopLeft: true)
-                    == CGRect(origin: .zero, size: encoded) else { return false }
-            let transfer = extensions[kCMFormatDescriptionExtension_TransferFunction] as? String
-            let primaries = extensions[kCMFormatDescriptionExtension_ColorPrimaries] as? String
-            // Unknown HEVC can be untagged HDR. Do not force it through 8-bit NV12.
-            if transfer == nil && codec == kCMVideoCodecType_HEVC { return false }
-            return (transfer == nil || transfer == (kCMFormatDescriptionTransferFunction_ITU_R_709_2 as String)
-                    || transfer == (kCMFormatDescriptionTransferFunction_sRGB as String))
-                && (primaries == nil || primaries == (kCMFormatDescriptionColorPrimaries_ITU_R_709_2 as String))
+        !formats.isEmpty && formats.allSatisfy(canDecodeGIFRaster)
+    }
+
+    private static func canDecodeGIFRaster(_ format: CMFormatDescription) -> Bool {
+        let codec = CMFormatDescriptionGetMediaSubType(format)
+        guard codec == kCMVideoCodecType_H264 || codec == kCMVideoCodecType_HEVC else { return false }
+
+        // An hvc1 stream can still carry alpha, which NV12 would silently lose.
+        let tags = CMFormatDescriptionGetExtensions(format).map { $0 as NSDictionary } ?? [:]
+        let alpha = tags[kCMFormatDescriptionExtension_ContainsAlphaChannel] as? NSNumber
+        guard alpha?.boolValue != true, tags[kCMFormatDescriptionExtension_AlphaChannelMode] == nil,
+              presentsFullRaster(format) else { return false }
+
+        if let primaries = tags[kCMFormatDescriptionExtension_ColorPrimaries] as? String,
+           primaries != kCMFormatDescriptionColorPrimaries_ITU_R_709_2 as String { return false }
+        guard let transfer = tags[kCMFormatDescriptionExtension_TransferFunction] as? String else {
+            // Untagged HEVC could be HDR.
+            return codec == kCMVideoCodecType_H264
         }
+        return transfer == kCMFormatDescriptionTransferFunction_ITU_R_709_2 as String
+            || transfer == kCMFormatDescriptionTransferFunction_sRGB as String
+    }
+
+    private static func presentsFullRaster(_ format: CMFormatDescription) -> Bool {
+        // Direct decoding skips both adjustments made by the image generator.
+        let pixels = CMVideoFormatDescriptionGetDimensions(format)
+        let raster = CGSize(width: Int(pixels.width), height: Int(pixels.height))
+        let display = CMVideoFormatDescriptionGetPresentationDimensions(
+            format, usePixelAspectRatio: true, useCleanAperture: false
+        )
+        return display == raster && CMVideoFormatDescriptionGetCleanAperture(format, originIsAtTopLeft: true)
+            == CGRect(origin: .zero, size: raster)
     }
 }
 

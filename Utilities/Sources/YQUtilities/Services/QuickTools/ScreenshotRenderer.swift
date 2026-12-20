@@ -359,66 +359,55 @@ enum ScreenshotRenderer {
                               scale: CGFloat,
                               shadowsEnabled: Bool,
                               cornerRadius: CGFloat = 0) {
-        let style = style.sanitized()
-        let contentSize: CGSize
-        let draw: (CGRect) -> Void
-        switch style.kind {
+        let mark = style.sanitized()
+
+        // Both painters work around a local origin at the centre of the mark.
+        func paint(size: CGSize, content: (CGRect) -> Void) {
+            guard let placement = ScreenshotSupport.watermarkPlacement(
+                contentSize: size, rotation: mark.rotation, anchor: mark.anchor,
+                in: imageSize, cornerRadius: cornerRadius) else { return }
+
+            context.saveGState()
+            defer { context.restoreGState() }
+            applyShadow(context, scale: scale, enabled: shadowsEnabled)
+            context.setAlpha(CGFloat(mark.opacity))
+            // Composite once so overlapping glyphs share one shadow and opacity.
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            defer { context.endTransparencyLayer() }
+            context.translateBy(x: placement.center.x, y: placement.center.y)
+            context.rotate(by: -CGFloat(mark.rotation) * .pi / 180)
+            context.scaleBy(x: placement.fit, y: placement.fit)
+            let origin = CGPoint(x: -size.width / 2, y: -size.height / 2)
+            content(CGRect(origin: origin, size: size))
+        }
+
+        let factor = CGFloat(mark.size)
+        switch mark.kind {
         case .none:
             return
-        case .text:
-            let font = NSFont.systemFont(
-                ofSize: ScreenshotSupport.watermarkFontSize(for: imageSize,
-                                                            factor: CGFloat(style.size)),
-                weight: .semibold)
-            let color = ScreenshotSupport.ColorID(rawValue: style.color) ?? .white
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: nsColor(color),
-            ]
-            let measured = style.text.size(withAttributes: attributes)
-            contentSize = CGSize(width: ceil(measured.width), height: ceil(measured.height))
-            draw = { rect in
-                // NSAttributedString draws in an unflipped space; flip locally.
-                let previous = NSGraphicsContext.current
-                NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-                style.text.draw(at: rect.origin, withAttributes: attributes)
-                NSGraphicsContext.current = previous
-            }
         case .image:
             guard let image, image.width > 0, image.height > 0 else { return }
-            let width = ScreenshotSupport.watermarkImageWidth(for: imageSize,
-                                                              factor: CGFloat(style.size))
-            contentSize = CGSize(width: width,
-                                 height: width * CGFloat(image.height) / CGFloat(image.width))
-            draw = { rect in
-                // CGContext.draw expects an unflipped space; flip around the
-                // mark's center, which is the origin by now.
+            let width = ScreenshotSupport.watermarkImageWidth(for: imageSize, factor: factor)
+            let height = width * CGFloat(image.height) / CGFloat(image.width)
+            paint(size: CGSize(width: width, height: height)) { bounds in
                 context.scaleBy(x: 1, y: -1)
                 context.interpolationQuality = .high
-                context.draw(image, in: rect)
+                context.draw(image, in: bounds)
+            }
+        case .text:
+            let points = ScreenshotSupport.watermarkFontSize(for: imageSize, factor: factor)
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: points, weight: .semibold),
+                .foregroundColor: nsColor(ScreenshotSupport.ColorID(rawValue: mark.color) ?? .white)
+            ]
+            let measured = mark.text.size(withAttributes: attributes)
+            paint(size: CGSize(width: ceil(measured.width), height: ceil(measured.height))) { bounds in
+                let previous = NSGraphicsContext.current
+                defer { NSGraphicsContext.current = previous }
+                NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+                mark.text.draw(at: bounds.origin, withAttributes: attributes)
             }
         }
-        guard let placement = ScreenshotSupport.watermarkPlacement(contentSize: contentSize,
-                                                                   rotation: style.rotation,
-                                                                   anchor: style.anchor,
-                                                                   in: imageSize,
-                                                                   cornerRadius: cornerRadius)
-        else { return }
-
-        context.saveGState()
-        // One layer for the whole mark: its opacity and shadow then apply to
-        // the composite rather than to every glyph on its own.
-        applyShadow(context, scale: scale, enabled: shadowsEnabled)
-        context.setAlpha(CGFloat(style.opacity))
-        context.beginTransparencyLayer(auxiliaryInfo: nil)
-        context.translateBy(x: placement.center.x, y: placement.center.y)
-        // The context is flipped, where a positive angle turns clockwise.
-        context.rotate(by: -CGFloat(style.rotation) * .pi / 180)
-        context.scaleBy(x: placement.fit, y: placement.fit)
-        draw(CGRect(x: -contentSize.width / 2, y: -contentSize.height / 2,
-                    width: contentSize.width, height: contentSize.height))
-        context.endTransparencyLayer()
-        context.restoreGState()
     }
 
     // MARK: - Blur samples
@@ -925,42 +914,41 @@ enum ScreenshotRenderer {
     }
 
     private static func drawFill(_ fill: BackdropFill, in context: CGContext, size: CGSize) {
+        let bounds = CGRect(origin: .zero, size: size)
         switch fill {
         case .none:
-            break
+            return
+        case .image(let image):
+            drawCoverImage(image, in: context, bounds: bounds)
         case .colors(let components):
-            if components.count == 1, let single = components.first {
-                context.setFillColor(CGColor(srgbRed: single.red, green: single.green,
-                                             blue: single.blue, alpha: 1))
-                context.fill(CGRect(origin: .zero, size: size))
-            } else if components.count >= 2 {
-                let colors = components.map {
-                    CGColor(srgbRed: $0.red, green: $0.green, blue: $0.blue, alpha: 1)
-                } as CFArray
-                if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                             colors: colors,
-                                             locations: [0, 1]) {
-                    context.drawLinearGradient(gradient,
-                                               start: CGPoint(x: 0, y: size.height),
-                                               end: CGPoint(x: size.width, y: 0),
-                                               options: [])
-                }
+            let stops = components.map { CGColor(srgbRed: $0.red, green: $0.green, blue: $0.blue, alpha: 1) }
+            guard let first = stops.first else { return }
+            if stops.count == 1 {
+                context.setFillColor(first)
+                context.fill(bounds)
+                return
             }
-        case .image(let backdropImage):
-            // Aspect fill, centered, like a wallpaper on a desktop.
-            let imageWidth = CGFloat(backdropImage.width)
-            let imageHeight = CGFloat(backdropImage.height)
-            guard imageWidth > 0, imageHeight > 0 else { break }
-            let scale = max(size.width / imageWidth, size.height / imageHeight)
-            let drawSize = CGSize(width: imageWidth * scale, height: imageHeight * scale)
-            let origin = CGPoint(x: (size.width - drawSize.width) / 2,
-                                 y: (size.height - drawSize.height) / 2)
-            context.saveGState()
-            context.clip(to: CGRect(origin: .zero, size: size))
-            context.interpolationQuality = .high
-            context.draw(backdropImage, in: CGRect(origin: origin, size: drawSize))
-            context.restoreGState()
+            // Even spacing gives the two preset colours stops at 0 and 1.
+            guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                            colors: stops as CFArray, locations: nil) else { return }
+            context.drawLinearGradient(gradient, start: CGPoint(x: 0, y: size.height),
+                                       end: CGPoint(x: size.width, y: 0), options: [])
         }
+    }
+
+    private static func drawCoverImage(_ image: CGImage, in context: CGContext, bounds: CGRect) {
+        guard image.width > 0, image.height > 0 else { return }
+        let source = CGSize(width: image.width, height: image.height)
+        let zoom = max(bounds.width / source.width, bounds.height / source.height)
+        let width = source.width * zoom
+        let height = source.height * zoom
+        let target = CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2,
+                            width: width, height: height)
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.clip(to: bounds)
+        context.interpolationQuality = .high
+        context.draw(image, in: target)
     }
 
     private static func resized(_ image: CGImage, to size: CGSize) -> CGImage? {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Separate source and canvas layers, share cursor placement and frame timing.
+// Modified by YQ Software Solutions on 2026-12-20: Finish requests after rendering a complete frame.
 
 import AVFoundation
 import AppKit
@@ -423,36 +424,37 @@ private final class RecorderVideoCompositor: NSObject, AVVideoCompositing, @unch
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
 
     func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
-        guard let instruction = request.videoCompositionInstruction as? RecorderCompositionInstruction,
-              let output = request.renderContext.newPixelBuffer() else {
-            request.finish(with: NSError(domain: AVFoundationErrorDomain,
-                                         code: AVError.Code.unknown.rawValue))
-            return
-        }
-        // Audio can run a little past the last video frame. There the frame
-        // is drawn on nothing, as the Core Image handler drew it, rather than
-        // failing the whole export.
-        let source = request.sourceFrame(byTrackID: instruction.trackID)
-            .map { CIImage(cvPixelBuffer: $0).transformed(by: instruction.sourceTransform) }
-            ?? CIImage.empty()
-        // Plans are built on the edited, unscaled clock. Map back before
-        // looking up zooms, cursor shapes, captions and privacy blurs,
-        // including frames on either side of a cut.
-        let seconds = instruction.timing.sourceTime(
-            forOutputTime: CMTimeGetSeconds(request.compositionTime))
-        // Over black, as the Core Image handler drew it: a buffer from the
-        // pool still holds an earlier frame wherever this one draws nothing.
-        let frame = instruction.composer.render(source, at: seconds)
-            .composited(over: CIImage(color: .black)
-                .cropped(to: CGRect(origin: .zero, size: instruction.composer.canvasSize)))
-        // Handed on only once the GPU has drawn it.
         do {
-            try Self.context.startTask(toRender: frame, to: CIRenderDestination(pixelBuffer: output))
-                .waitUntilCompleted()
+            let output = try renderFrame(for: request)
+            request.finish(withComposedVideoFrame: output)
         } catch {
             request.finish(with: error)
-            return
         }
-        request.finish(withComposedVideoFrame: output)
+    }
+
+    private func renderFrame(for request: AVAsynchronousVideoCompositionRequest) throws -> CVPixelBuffer {
+        guard let plan = request.videoCompositionInstruction as? RecorderCompositionInstruction,
+              let buffer = request.renderContext.newPixelBuffer() else {
+            throw NSError(domain: AVFoundationErrorDomain, code: AVError.Code.unknown.rawValue)
+        }
+
+        // Audio may extend beyond the last video sample. Still render overlays.
+        let input: CIImage
+        if let sample = request.sourceFrame(byTrackID: plan.trackID) {
+            input = CIImage(cvPixelBuffer: sample).transformed(by: plan.sourceTransform)
+        } else {
+            input = .empty()
+        }
+        let outputTime = CMTimeGetSeconds(request.compositionTime)
+        let editTime = plan.timing.sourceTime(forOutputTime: outputTime)
+        let picture = plan.composer.render(input, at: editTime)
+
+        // Cover stale pixels in the pooled buffer and complete GPU work before delivery.
+        let bounds = CGRect(origin: .zero, size: plan.composer.canvasSize)
+        let frame = picture.composited(over: CIImage(color: .black).cropped(to: bounds))
+        let destination = CIRenderDestination(pixelBuffer: buffer)
+        let task = try Self.context.startTask(toRender: frame, to: destination)
+        try task.waitUntilCompleted()
+        return buffer
     }
 }

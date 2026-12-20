@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Use shared file checks and reconcile the local link list before scheduling expiry.
+// Modified by YQ Software Solutions on 2026-12-20: Separate construction of deletion requests from response handling.
 
 import AppKit
 import Foundation
@@ -154,22 +155,24 @@ final class RecordingShareService: ObservableObject {
     }
 
     private func deleteRemote(_ record: RecordingShareRecord) async throws {
-        let url = record.endpoint.appendingPathComponent("v1", isDirectory: true)
+        let request = deletionRequest(for: record)
+        // An already absent recording satisfies the same postcondition as a deletion.
+        guard let (_, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse else { throw RecordingShareError.unavailable }
+        switch http.statusCode {
+        case 204, 404: return
+        default: throw RecordingShareError.unavailable
+        }
+    }
+
+    private func deletionRequest(for record: RecordingShareRecord) -> URLRequest {
+        let collection = record.endpoint.appendingPathComponent("v1", isDirectory: true)
             .appendingPathComponent("recordings", isDirectory: true)
-            .appendingPathComponent(record.id, isDirectory: false)
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: collection.appendingPathComponent(record.id, isDirectory: false))
         request.httpMethod = "DELETE"
         request.setValue("Bearer \(record.deleteToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let response: URLResponse
-        do {
-            (_, response) = try await session.data(for: request)
-        } catch {
-            throw RecordingShareError.unavailable
-        }
-        guard let http = response as? HTTPURLResponse,
-              http.statusCode == 204 || http.statusCode == 404
-        else { throw RecordingShareError.unavailable }
+        return request
     }
 
     private var storageDirectory: URL? {
