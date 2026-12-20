@@ -197,33 +197,36 @@ struct NotchFilesView: View {
     }
 
     private var shelfActions: some View {
-        HStack(spacing: 6) {
-            if AppFeature.mediaTools.isAvailable {
-                NotchIconButton(symbol: "wand.and.stars", title: l10n.s.mediaName) {
-                    // Resolution touches the disk; ask the shelf for it off
-                    // the main thread and ignore a second click meanwhile.
-                    guard let origin = shareAnchor.origin else { return }
-                    shelf.resolveActionFiles(.mediaTools, from: origin) { urls in
-                        guard AppFeature.mediaTools.isAvailable, archives.canAcceptMediaDrop else { return }
-                        actionInputs = urls
-                        supportedTools = MediaTool.allCases.filter { $0.acceptsInputs(urls) }
-                        showingActions = !urls.isEmpty
-                    }
-                }
-                .disabled(!shelf.hasFilesForActions || !archives.canAcceptMediaDrop)
-                .popover(isPresented: $showingActions) { fileActions.padding(14).frame(width: 270) }
-            }
-            NotchIconButton(symbol: "square.and.arrow.up", title: l10n.s.shelfActionShare) {
+        let hasFiles = shelf.hasFilesForActions
+        // The shelf coalesces duplicate requests by presentation and verifies the
+        // originating window before delivering files back on the main queue.
+        func fileButton(_ presentation: ShelfActionPresentation, symbol: String, title: String,
+                        perform: @escaping ([URL]) -> Void) -> some View {
+            NotchIconButton(symbol: symbol, title: title) {
                 guard let origin = shareAnchor.origin else { return }
-                shelf.resolveActionFiles(.shareSheet, from: origin) { urls in
-                    guard !urls.isEmpty else { return }
-                    shareAnchor.present(urls)
-                }
+                shelf.resolveActionFiles(presentation, from: origin, completion: perform)
+            }
+        }
+
+        func offerTools(_ urls: [URL]) {
+            guard AppFeature.mediaTools.isAvailable, archives.canAcceptMediaDrop else { return }
+            actionInputs = urls
+            supportedTools = MediaTool.allCases.filter { $0.acceptsInputs(urls) }
+            showingActions = !urls.isEmpty
+        }
+
+        return HStack(spacing: 6) {
+            if AppFeature.mediaTools.isAvailable {
+                fileButton(.mediaTools, symbol: "wand.and.stars", title: l10n.s.mediaName, perform: offerTools)
+                    .disabled(!hasFiles || !archives.canAcceptMediaDrop)
+                    .popover(isPresented: $showingActions) { fileActions.padding(14).frame(width: 270) }
+            }
+            fileButton(.shareSheet, symbol: "square.and.arrow.up", title: l10n.s.shelfActionShare) { urls in
+                if !urls.isEmpty { shareAnchor.present(urls) }
             }
             .background(ShelfSharePickerAnchor(anchor: shareAnchor))
-            .disabled(!shelf.hasFilesForActions)
-            // The shelf's trash takes the selection first, the whole
-            // shelf only when nothing is selected.
+            .disabled(!hasFiles)
+
             if shelf.selection.isEmpty {
                 clearMenu
             } else {

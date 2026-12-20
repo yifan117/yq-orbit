@@ -649,24 +649,25 @@ final class NotchMusicService: ObservableObject {
     /// Consent never queues the old gesture. The next press supplies a fresh
     /// recording context, which is re-read again before any Apple Event is sent.
     func requestAutomationAccess() {
-        guard !requestingAutomation, let available = automationAvailability,
-              available.access == .consent, available.target.isCurrent else { return }
+        guard !requestingAutomation, let available = automationAvailability, available.access == .consent else { return }
+        let target = available.target
+        guard target.isCurrent else { return }
+
         requestingAutomation = true
-        let requested = generation
-        let context = playback?.commandContext
         let cancellation = DispatchWorkItem {}
         automationConsentCancellation = cancellation
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            if !cancellation.isCancelled, available.target.isCurrent {
-                _ = AppleScriptRunner.consentToAutomate(bundleID: available.target.bundleIdentifier)
-            }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.requestingAutomation = false
-                guard !cancellation.isCancelled, self.generation == requested, self.playback?.commandContext == context,
-                      self.automationTarget == available.target else { return }
-                self.refreshAutomation()
-            }
+        let finish = { [weak self, generation, context = playback?.commandContext] in
+            guard let self else { return }
+            self.requestingAutomation = false
+            guard !cancellation.isCancelled, generation == self.generation,
+                  context == self.playback?.commandContext, target == self.automationTarget else { return }
+            self.refreshAutomation()
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            // A cancelled or vanished player still needs to release the pending UI.
+            defer { DispatchQueue.main.async { finish() } }
+            guard !cancellation.isCancelled, target.isCurrent else { return }
+            _ = AppleScriptRunner.consentToAutomate(bundleID: target.bundleIdentifier)
         }
     }
 

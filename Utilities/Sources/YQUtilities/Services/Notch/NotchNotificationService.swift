@@ -261,30 +261,42 @@ final class NotchNotificationService: ObservableObject {
     /// Runs once the current pass is over, when the island has already taken
     /// or passed over every banner that just arrived.
     private func placeNative() {
-        guard monitoring, !placing, hidesNative || !shownIDs.isEmpty else { return }
+        guard monitoring, hidesNative || !shownIDs.isEmpty, !placing else { return }
         placing = true
-        let requested = generation
+        let session = generation
+
+        // The reader runs serially. Only its immutable result crosses back to the inbox.
+        let finish: (Set<UUID>, Bool, TimeInterval?) -> Void = { [weak self] failed, hidden, retry in
+            guard let self, self.generation == session else { return }
+            self.hidesNative = hidden
+            self.scheduleNativeRestore(after: retry)
+            self.shownIDs.subtract(failed)
+            let newlyClosing = failed.subtracting(self.closingIDs)
+            self.closingIDs.formUnion(newlyClosing)
+            for id in newlyClosing { self.closeNative(id) }
+        }
+
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.generation == requested else { return }
+            guard let self, self.generation == session else { return }
             self.placing = false
             guard let reader = self.reader else { return }
-            let replacesNative = NotchNotificationSupport.dismissesNative()
-            let shown = replacesNative ? self.shownIDs : []
-            let held = replacesNative ? Set(self.inbox.pendingItems.map(\.id)) : []
-            // Counted as hidden while the move is on its way, so stopping waits for it.
-            self.hidesNative = self.hidesNative || !shown.isEmpty
-            self.queue.async { [weak self] in
+
+            // Snapshot after this turn's arrivals. Empty sets also let the reader
+            // put windows back when replacement was disabled in the meantime.
+            let shown, held: Set<UUID>
+            if NotchNotificationSupport.dismissesNative() {
+                shown = self.shownIDs
+                held = Set(self.inbox.pendingItems.lazy.map(\.id))
+                if !shown.isEmpty { self.hidesNative = true } // Shutdown must drain the move.
+            } else {
+                shown = []
+                held = []
+            }
+            self.queue.async {
                 let failed = reader.hideNative(shown, holding: held)
                 let hidden = reader.hidesWindows
-                let retryDelay = reader.prehideRetryDelay
-                DispatchQueue.main.async {
-                    guard let self, self.generation == requested else { return }
-                    self.hidesNative = hidden
-                    self.scheduleNativeRestore(after: retryDelay)
-                    // Closed instead, so later passes do not move its window again.
-                    self.shownIDs.subtract(failed)
-                    for id in failed where self.closingIDs.insert(id).inserted { self.closeNative(id) }
-                }
+                let retry = reader.prehideRetryDelay
+                DispatchQueue.main.async { finish(failed, hidden, retry) }
             }
         }
     }

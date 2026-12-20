@@ -515,20 +515,20 @@ struct NotchView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if service.showingAppPanel {
+        // Panel and detail routes stay available even when every module is hidden.
+        switch (service.showingAppPanel, service.selectedMetric, service.modules.isEmpty) {
+        case (true, _, _):
             MenuPanelView(notchSize: pageSize)
-        } else if let metric = service.selectedMetric {
-            if metric == .fan {
-                NotchFanControlView()
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { service.updateFanDetailHeight($0) }
-            } else {
-                MetricDetailView(kind: metric)
-            }
-        } else if service.modules.isEmpty {
+        case (_, .fan?, _):
+            NotchFanControlView()
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { service.updateFanDetailHeight($0) }
+        case (_, let metric?, _):
+            MetricDetailView(kind: metric)
+        case (_, nil, true):
             NotchEmptyView(symbol: "slider.horizontal.3", message: text.empty) {
                 NotchPillButton(title: l10n.s.menuSettings, prominent: true, action: service.openSettings)
             }
-        } else {
+        case (_, nil, false):
             switch service.selected {
             case .timer: NotchTimerView(size: pageSize)
             case .camera:
@@ -544,14 +544,19 @@ struct NotchView: View {
             case .music: NotchMusicView(size: pageSize, extrasHeight: service.geometry.musicExtrasHeight)
             case .clipboard: NotchClipboardView(service: service, size: pageSize)
             case .captures:
-                if let capture = service.captureContent {
-                    // The capture's own toolbar takes a full row, below a camera.
-                    capture.frame(maxWidth: .infinity)
-                        .notchBand(trailing: { service.captureActions?.fixedSize() })
-                } else {
-                    RecentCapturesView(onClose: nil, notchSize: pageSize)
-                        .notchBand(trailing: { NotchClearCapturesButton() })
+                // Bind the page and its top row to the same capture snapshot.
+                let preview = service.captureContent
+                Group {
+                    if let preview {
+                        preview.frame(maxWidth: .infinity)
+                    } else {
+                        RecentCapturesView(onClose: nil, notchSize: pageSize)
+                    }
                 }
+                .notchBand(trailing: {
+                    if preview == nil { NotchClearCapturesButton() }
+                    else { service.captureActions?.fixedSize() }
+                })
             case .files: NotchFilesView(service: service)
             case .system:
                 NotchSystemView(size: pageSize) { service.showMetric($0) }

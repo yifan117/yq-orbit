@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vorssaint
 // Modified 20 December 2026 by YQ Software Solutions. Reworked presentation, display handoff and event routing.
 
+// YQ Software Solutions, 20 December 2026. Updated activity visibility, menu spacing and gesture handling.
 import AppKit
 import Combine
 import IOKit.ps
@@ -1179,58 +1180,62 @@ final class NotchService: ObservableObject {
     /// on the island's display unless `geometry` is another display's.
     private func capsuleStripSize(for activity: NotchCompactActivity, companion: NotchCompactActivity?,
                                   geometry: NotchGeometry? = nil) -> CGSize {
-        // Only the island's own capsule is under the pointer. Its copies name a song as it starts.
-        let ownDisplay = geometry == nil
-        let named = capsuleMusicTitleShown || ownDisplay && musicStripNamesSong
-        let geometry = geometry ?? self.geometry
+        let display = geometry ?? self.geometry
         let layout = NotchCapsuleLayout.self
         let language = L10n.shared.language
         let download = NotchDownloadService.shared.items.first { $0.active && !$0.completed }
         let working = Set(AgentUsageService.shared.snapshot.live.map(\.provider)).count
         switch activity {
         case .music:
+            // Only the interactive strip can name a song on hover or stand
+            // in for an unnamed reading. A held transition spans all copies.
+            guard capsuleMusicTitleShown || (geometry == nil && musicStripNamesSong) else {
+                return layout.musicSurface(title: nil, geometry: display)
+            }
             let live = NotchMusicService.shared.playback
-            let shown = heldMusic ?? (ownDisplay ? musicStripStandIn(for: live) : nil)
-            let playback = shown?.playback ?? live
-            return layout.musicSurface(title: named
-                                        ? playback?.track.title ?? FeatureStrings.radialMenu(language).mediaNowPlaying : nil,
-                                       geometry: geometry)
+            let snapshot = heldMusic ?? (geometry == nil ? musicStripStandIn(for: live) : nil)
+            let title = (snapshot?.playback ?? live)?.track.title ?? FeatureStrings.radialMenu(language).mediaNowPlaying
+            return layout.musicSurface(title: title, geometry: display)
         case .timer:
-            let timer = NotchTimerService.shared
-            return layout.timerSurface(reading: NotchTimerSupport.compactText(for: timer.session, at: timer.now,
-                                                                              locale: Locale(identifier: language.rawValue)),
-                                       companion: companion, workingAgents: working,
-                                       downloadPercent: download?.fraction != nil, geometry: geometry, language: language,
+            let clock = NotchTimerService.shared
+            let reading = NotchTimerSupport.compactText(for: clock.session, at: clock.now,
+                                                       locale: Locale(identifier: language.rawValue))
+            return layout.timerSurface(reading: reading, companion: companion, workingAgents: working,
+                                       downloadPercent: download?.fraction != nil, geometry: display, language: language,
                                        calendarLeadTime: NotchCalendarService.shared.countdownLeadTime)
-        case .downloads:
-            return layout.downloadSurface(name: download?.name ?? FeatureStrings.notchFiles(language).downloadsTitle,
-                                          hasProgress: download?.fraction != nil, geometry: geometry, language: language)
-        case .agents:
-            let reading = NotchAgentSupport.stripReading(AgentUsageService.shared.snapshot, readout: NotchAgentSupport.readout(),
-                                                         display: NotchAgentSupport.limitDisplay(),
-                                                         focus: NotchAgentSupport.limitFocus(), now: Date())
-            return layout.agentSurface(reading: reading, working: working, geometry: geometry)
         case .calendar:
-            guard let countdown = NotchCalendarService.shared.countdown else { return geometry.restingSize(showsContent: false) }
-            let showsJoin = NotchCalendarSupport.showsJoinButton(for: countdown)
-            if let companion {
-                return layout.calendarPairSurface(companion: companion, workingAgents: working,
-                                                  downloadPercent: download?.fraction != nil, geometry: geometry,
-                                                  language: language, calendarLeadTime: NotchCalendarService.shared.countdownLeadTime,
-                                                  showsJoin: showsJoin)
+            let calendar = NotchCalendarService.shared
+            guard let event = calendar.countdown else { return display.restingSize(showsContent: false) }
+            let join = NotchCalendarSupport.showsJoinButton(for: event)
+            let lead = calendar.countdownLeadTime
+            guard let companion else {
+                let title = layout.calendarTitle(event, language: language)
+                let time = NotchCalendarSupport.timeText(event, locale: language.formattingLocale())
+                return layout.calendarSurface(title: title, time: time, geometry: display,
+                                              calendarLeadTime: lead, showsJoin: join)
             }
-            return layout.calendarSurface(title: layout.calendarTitle(countdown, language: language),
-                                          time: NotchCalendarSupport.timeText(countdown, locale: language.formattingLocale()),
-                                          geometry: geometry, calendarLeadTime: NotchCalendarService.shared.countdownLeadTime,
-                                          showsJoin: showsJoin)
+            return layout.calendarPairSurface(companion: companion, workingAgents: working,
+                                              downloadPercent: download?.fraction != nil, geometry: display,
+                                              language: language, calendarLeadTime: lead, showsJoin: join)
+        case .downloads:
+            let name = download?.name ?? FeatureStrings.notchFiles(language).downloadsTitle
+            return layout.downloadSurface(name: name, hasProgress: download?.fraction != nil,
+                                          geometry: display, language: language)
+        case .agents:
+            let agents = NotchAgentSupport.self
+            let reading = agents.stripReading(AgentUsageService.shared.snapshot, readout: agents.readout(),
+                                              display: agents.limitDisplay(), focus: agents.limitFocus(), now: Date())
+            return layout.agentSurface(reading: reading, working: working, geometry: display)
         case .watch:
-            let watch = NotchWatchService.shared
-            return layout.watchSurface(reading: watch.headline, thumbnail: watch.showsThumbnail, geometry: geometry)
+            let feed = NotchWatchService.shared
+            return layout.watchSurface(reading: feed.headline, thumbnail: feed.showsThumbnail, geometry: display)
         case .keepAwake:
-            let reading = KeepAwakeManager.shared.endDate.map {
-                NotchKeepAwakeSupport.compactText(until: $0, now: Date(), locale: Locale(identifier: language.rawValue))
+            guard let end = KeepAwakeManager.shared.endDate else {
+                return layout.keepAwakeSurface(reading: nil, geometry: display)
             }
-            return layout.keepAwakeSurface(reading: reading, geometry: geometry)
+            let remaining = NotchKeepAwakeSupport.compactText(until: end, now: Date(),
+                                                             locale: Locale(identifier: language.rawValue))
+            return layout.keepAwakeSurface(reading: remaining, geometry: display)
         }
     }
 
@@ -2010,40 +2015,40 @@ final class NotchService: ObservableObject {
     func scrollSections(by rows: Int) { showSectionRow(sectionRow + rows) }
 
     private func handleSectionKey(_ event: NSEvent) -> Bool {
-        guard showingSections,
-              (panel?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
-        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-        if event.keyCode == 48, modifiers.isEmpty || modifiers == .shift {
-            highlightedSection = NotchSupport.adjacentModule(to: highlightedSection, modules: filteredSections,
-                                                             backwards: modifiers == .shift)
+        guard showingSections, (panel?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let key = event.keyCode
+        guard flags.isEmpty || (key == 48 && flags == .shift) else { return false }
+
+        // Tab always wraps. A search turns the vertical arrows into the same
+        // navigation, leaving horizontal movement to the text field.
+        if key == 48 || (!sectionQuery.isEmpty && (key == 125 || key == 126)) {
+            let matches = filteredSections
+            if key == 48 || !matches.isEmpty {
+                highlightedSection = NotchSupport.adjacentModule(to: highlightedSection, modules: matches,
+                                                                 backwards: flags == .shift || key == 126)
+            }
             return true
         }
-        guard modifiers.isEmpty else { return false }
-        if event.keyCode == 36 || event.keyCode == 76 {
+        if key == 36 || key == 76 {
             if let target = highlightedSection, filteredSections.contains(target) { select(target) }
             return true
         }
+        guard sectionQuery.isEmpty else { return false }
         let direction: QuickToolsSupport.GridDirection
-        switch event.keyCode {
-        case 123 where sectionQuery.isEmpty: direction = .left
-        case 124 where sectionQuery.isEmpty: direction = .right
+        switch key {
+        case 123: direction = .left
+        case 124: direction = .right
         case 125: direction = .down
         case 126: direction = .up
         default: return false
         }
-        let sections = filteredSections
-        guard !sections.isEmpty else { return true }
-        // While typing, the side arrows keep editing the query and the
-        // vertical pair steps through the matches in order.
-        guard sectionQuery.isEmpty else {
-            highlightedSection = NotchSupport.adjacentModule(to: highlightedSection, modules: sections,
-                                                             backwards: direction == .up)
-            return true
-        }
-        let index = highlightedSection.flatMap { sections.firstIndex(of: $0) } ?? 0
-        highlightedSection = sections[QuickToolsSupport.gridIndex(after: index, count: sections.count,
-                                                                   flow: .rows(columns: geometry.sectionColumns),
-                                                                   direction: direction)]
+        let grid = filteredSections
+        guard !grid.isEmpty else { return true }
+        let origin = highlightedSection.flatMap { grid.firstIndex(of: $0) } ?? 0
+        let destination = QuickToolsSupport.gridIndex(after: origin, count: grid.count,
+                                                     columns: geometry.sectionColumns, direction: direction)
+        highlightedSection = grid[destination]
         return true
     }
 
@@ -2215,24 +2220,28 @@ final class NotchService: ObservableObject {
 
     func fileDragChanged(_ active: Bool, internalDrag: Bool = false) {
         guard running, !suspended, internalDrag || NotchSupport.routesShelf() else { return }
-        // A drag that began in the island counts as a visit even when AppKit
-        // last reported an exit while the drag still held the page open.
-        let finishedIslandDrag = heldDrag && internalDrag && !active
-        heldDrag = active && internalDrag
-        if !heldDrag { shelfDragExitWork?.cancel(); shelfDragExitWork = nil }
-        if active, !internalDrag, NotchSupport.revealsShelfDrag(), !expanded {
-            if !dragPlaceholder || peeking {
-                mutatePresentation { dragPlaceholder = true; peeking = false }
-            }
-        } else if !active {
-            if dragPlaceholder {
-                mutatePresentation { dragPlaceholder = false }
-            }
-            inside = windowHost?.containsHover(NSEvent.mouseLocation) == true
-            if !inside, !pinned { hover(false, afterIslandDrag: finishedIslandDrag) }
+        let wasHeld = heldDrag
+        heldDrag = internalDrag && active
+        if !heldDrag {
+            shelfDragExitWork?.cancel()
+            shelfDragExitWork = nil
         }
-        // The companion in the drop hint watches the file come.
-        if active, dragPlaceholder, NotchMascotSupport.isEnabled() {
+
+        guard active else {
+            if dragPlaceholder { mutatePresentation { dragPlaceholder = false } }
+            inside = windowHost?.containsHover(NSEvent.mouseLocation) == true
+            // An exit reported during our own drag was deferred until the drop.
+            if !pinned && !inside { hover(false, afterIslandDrag: internalDrag && wasHeld) }
+            return
+        }
+
+        if !internalDrag, NotchSupport.revealsShelfDrag(), !expanded, peeking || !dragPlaceholder {
+            mutatePresentation {
+                dragPlaceholder = true
+                peeking = false
+            }
+        }
+        if dragPlaceholder, NotchMascotSupport.isEnabled() {
             NotificationCenter.default.post(name: .notchMascotDragMoved, object: nil)
         }
     }
@@ -2361,31 +2370,33 @@ final class NotchService: ObservableObject {
     }
 
     private func updateCaptureControlsHover(wasInside: Bool) {
-        guard let options = captureControls, !captureSelectionInProgress else { return }
-        if !captureControlsCollapsed {
-            if inside {
-                captureControlsWork?.cancel(); captureControlsWork = nil
-            } else if wasInside {
-                // Leaving closes them, as it closes an island opened by hover.
-                scheduleCaptureControlsCollapse(after: NotchQuickAccessLayout.hoverExitDelay)
-            } else if captureControlsWork == nil {
-                scheduleCaptureControlsCollapse()
-            }
+        guard !captureSelectionInProgress, let options = captureControls else { return }
+        switch (captureControlsCollapsed, inside) {
+        case (false, true):
+            captureControlsWork?.cancel()
+            captureControlsWork = nil
+        case (false, false) where wasInside:
+            scheduleCaptureControlsCollapse(after: NotchQuickAccessLayout.hoverExitDelay)
+        case (false, false):
+            if captureControlsWork == nil { scheduleCaptureControlsCollapse() }
+        case (true, _) where wasInside == inside && hoverWork?.isCancelled == false:
+            // Repeated samples must not restart the dwell timer.
             return
+        case (true, _):
+            hoverWork?.cancel()
+            hoverWork = nil
+            guard inside, !hoverState.suppressed else { return }
+
+            let expand = DispatchWorkItem { [weak self, weak options] in
+                guard let self, let options, self.captureControls === options else { return }
+                self.hoverWork = nil
+                guard self.captureControlsCollapsed, !self.captureSelectionInProgress, !self.hoverState.suppressed,
+                      self.windowHost?.containsHover(NSEvent.mouseLocation) == true else { return }
+                self.expandCaptureControls()
+            }
+            hoverWork = expand
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: expand)
         }
-        if inside == wasInside, let hoverWork, !hoverWork.isCancelled { return }
-        hoverWork?.cancel(); hoverWork = nil
-        guard inside, !hoverState.suppressed else { return }
-        let work = DispatchWorkItem { [weak self, weak options] in
-            guard let self, let options, self.captureControls === options else { return }
-            self.hoverWork = nil
-            guard self.captureControlsCollapsed, !self.captureSelectionInProgress,
-                  !self.hoverState.suppressed,
-                  self.windowHost?.containsHover(NSEvent.mouseLocation) == true else { return }
-            self.expandCaptureControls()
-        }
-        hoverWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     /// The capture-controls window covers the top center of the screen, over
@@ -2533,44 +2544,54 @@ final class NotchService: ObservableObject {
 
     @discardableResult
     func show(_ incoming: NotchNotice) -> Bool {
-        guard showsSystemFeedback, NotchSupport.routes(incoming.event),
-              NotchSupport.shouldReplace(notice?.event, with: incoming.event, held: noticeExpanded) else { return false }
-        // A replacement can see the pointer outside before the old banner's
-        // tracking exit. Its pending opening must not restart the new timer.
-        if inside, holdsNotification, !noticeExpanded {
-            hoverWork?.cancel(); hoverWork = nil
+        guard showsSystemFeedback, NotchSupport.routes(incoming.event) else { return false }
+        let previous = notice
+        guard NotchSupport.shouldReplace(previous?.event, with: incoming.event, held: noticeExpanded) else { return false }
+
+        func cancelPendingHover() {
+            hoverWork?.cancel()
+            hoverWork = nil
         }
-        noticeWork?.cancel(); noticeWork = nil
-        var incoming = incoming
-        if incoming.notification != nil, let shown = notice, shown.notification != nil, noticeCanPresent, !noticeExpanded {
-            incoming.minimumWings = shown.wings(in: geometry)
-        }
-        let keepsPreview = noticeExpanded && incoming.notificationID != nil
+        // An old tracking exit may still be in transit when the banner changes.
+        if inside && holdsNotification && !noticeExpanded { cancelPendingHover() }
+        noticeWork?.cancel()
+        noticeWork = nil
+
+        var next = incoming
+        let visible = noticeCanPresent
+        let preview = noticeExpanded && incoming.notificationID != nil
             && windowHost?.containsHover(NSEvent.mouseLocation) == true
-        if keepsPreview, let shown = notice { incoming.minimumPreviewWidth = shown.minimumPreviewWidth }
-        // Slider and key bursts only replace the displayed value. They never
-        // restart a window resize or enqueue another layout animation.
-        let transition: NotchContentTransition = !noticeCanPresent ? .none
-            : notice == nil ? .reveal : notice?.event != incoming.event || noticeExpanded ? .replace : .none
-        let mascotFrom = mascotNoticeBridgeStart(for: incoming)
-        // The same notice with a new reading only fits its width, steadily.
-        noticeFitsInPlace = noticeCanPresent && !noticeExpanded && !keepsPreview && notice?.event == incoming.event
+        if let previous {
+            if preview {
+                next.minimumPreviewWidth = previous.minimumPreviewWidth
+            } else if visible && !noticeExpanded && previous.notification != nil && next.notification != nil {
+                next.minimumWings = previous.wings(in: geometry)
+            }
+        }
+
+        // Repeated readings resize in place. A covered notice has no visible transition.
+        let repeats = visible && !noticeExpanded && previous?.event == next.event
+        let transition: NotchContentTransition
+        switch (visible, previous, repeats) {
+        case (false, _, _), (_, _, true): transition = .none
+        case (_, nil, _): transition = .reveal
+        default: transition = .replace
+        }
+        let bridge = mascotNoticeBridgeStart(for: next)
+        noticeFitsInPlace = repeats
         mutatePresentation(transitionContent: transition) {
-            notice = incoming
-            noticeExpanded = keepsPreview
+            notice = next
+            noticeExpanded = preview
         }
-        if let mascotFrom { bridgeMascotIntoNotice(incoming, from: mascotFrom) }
-        // A banner arriving under the pointer is held at once, whether the
-        // pointer was already inside or an opening was pending. A hold that
-        // cannot take it, as with "Open on hover" off or a suppressed hover,
-        // leaves it its timer.
-        if let id = incoming.notificationID, holdsNotification, windowHost?.containsHover(NSEvent.mouseLocation) == true {
-            hoverWork?.cancel(); hoverWork = nil
+        if let bridge { bridgeMascotIntoNotice(next, from: bridge) }
+
+        // Hit-test again against the new bounds. Only a successful hold owns dismissal.
+        if let id = next.notificationID, holdsNotification, windowHost?.containsHover(NSEvent.mouseLocation) == true {
+            cancelPendingHover()
             inside = true
-            if !holdNotification(id) { scheduleNoticeDismissal(after: incoming.event.duration) }
-        } else {
-            scheduleNoticeDismissal(after: incoming.event.duration)
+            if holdNotification(id) { return true }
         }
+        scheduleNoticeDismissal(after: next.event.duration)
         return true
     }
 
@@ -2581,29 +2602,44 @@ final class NotchService: ObservableObject {
 
     func activateNotice(_ selectedNotice: NotchNotice, fromEdgePress: Bool = false) {
         guard acceptsSystemFeedback, noticeCanPresent, NotchSupport.routes(selectedNotice.event) else { return }
-        let shown = stripNotice
-        guard shown?.clickTarget == selectedNotice.clickTarget
-            || (fromEdgePress && shown == nil) else { return }
+        let target = selectedNotice.clickTarget
+        if let visible = stripNotice {
+            guard visible.clickTarget == target else { return }
+        } else if !fromEdgePress {
+            return
+        }
+
         if let id = selectedNotice.notificationID {
-            guard NotchNotificationService.shared.openingID == nil else { return }
-            // The pointer stays where the banner was; like a click on the
-            // island itself, this must not turn into a hover opening.
+            let notifications = NotchNotificationService.shared
+            guard notifications.openingID == nil else { return }
+            // Keep the pointer left over the banner from opening the island.
             settleNotificationHover()
-            NotchNotificationService.shared.open(id) { [weak self] result in
-                guard let self, self.acceptsSystemFeedback, self.noticeCanPresent, NotchSupport.routes(selectedNotice.event),
-                      self.stripNotice == nil || self.stripNotice?.notificationID == id else { return }
+            notifications.open(id) { [weak self] result in
+                guard let self, self.acceptsSystemFeedback, self.noticeCanPresent,
+                      NotchSupport.routes(selectedNotice.event) else { return }
+                if let visible = self.stripNotice, visible.notificationID != id { return }
                 if self.notice?.notificationID == id { self.dismissNotice() }
                 if result == .unavailable || result == .uncertain { self.open(.notifications) }
             }
             return
         }
-        open(selectedNotice.event == .download ? .downloads : selectedNotice.event == .timer ? .timer
-             : selectedNotice.event == .accessory ? .system : selectedNotice.event == .systemNotification ? .notifications
-             : selectedNotice.event == .clipboard ? .clipboard : selectedNotice.event == .agents ? .agents
-             : selectedNotice.event == .track ? .music : selectedNotice.event == .microphone ? .mixer
-             : selectedNotice.event == .watch ? .watch : .controls)
-        // The notice grows into the page it led to, and stays gone after it closes.
-        if expanded, (notice ?? departingNotice)?.clickTarget == selectedNotice.clickTarget { dismissNotice() }
+
+        let destination: NotchModule
+        switch selectedNotice.event {
+        case .download: destination = .downloads
+        case .timer: destination = .timer
+        case .accessory: destination = .system
+        case .systemNotification: destination = .notifications
+        case .clipboard: destination = .clipboard
+        case .agents: destination = .agents
+        case .track: destination = .music
+        case .microphone: destination = .mixer
+        case .watch: destination = .watch
+        case .volume, .brightness, .battery, .capture, .keyboardLight, .inputSource: destination = .controls
+        }
+        open(destination)
+        // Opening may already have replaced the banner.
+        if expanded, (notice ?? departingNotice)?.clickTarget == target { dismissNotice() }
     }
 
     /// Skipping through songs, or a title that lands before its artist, shows
@@ -3325,25 +3361,38 @@ final class NotchService: ObservableObject {
     /// The strip reports the pointer resting on its cover or its bars, or
     /// leaving them. A rest on the cover names the song after a moment.
     func hoverMusicStrip(_ part: NotchMusicStripPart, entered: Bool) {
-        guard entered else {
-            if musicStripPointer == part { musicStripPointer = nil }
-            if part == .cover { musicNamingWork?.cancel(); musicNamingWork = nil }
+        guard !entered || musicStripAnswers(part) else { return }
+        // An exit can arrive after the other part has already taken the pointer.
+        let wasOverPart = musicStripPointer == part
+        if wasOverPart != entered { musicStripPointer = entered ? part : nil }
+
+        switch (part, entered) {
+        case (.bars, _):
             return
+        case (.cover, false):
+            musicNamingWork?.cancel()
+            musicNamingWork = nil
+            return
+        case (.cover, true):
+            guard musicNamingWork == nil, !musicStripNamed else { return }
         }
-        guard musicStripAnswers(part) else { return }
-        if musicStripPointer != part { musicStripPointer = part }
-        guard part == .cover, !musicStripNamed, musicNamingWork == nil else { return }
-        let work = DispatchWorkItem { [weak self] in
+
+        let reveal = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.musicNamingWork = nil
             guard self.inside, self.musicStripPointer == .cover, self.musicStripAnswers(.cover) else { return }
+
             self.musicStripNamed = true
             self.musicStripFitsInPlace = true
-            if self.geometry.floats { self.refreshCapsuleMusic() } else { self.refreshPresentation() }
+            if self.geometry.floats {
+                self.refreshCapsuleMusic()
+            } else {
+                self.refreshPresentation()
+            }
             self.syncHoverExitMonitoring(entered: true, point: NSEvent.mouseLocation)
         }
-        musicNamingWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + NotchMusicStripLayout.namingDelay, execute: work)
+        musicNamingWork = reveal
+        DispatchQueue.main.asyncAfter(deadline: .now() + NotchMusicStripLayout.namingDelay, execute: reveal)
     }
 
     /// Leaving the island, or the strip giving way while the pointer is off
@@ -3796,38 +3845,47 @@ final class NotchService: ObservableObject {
     }
 
     private func readMenuSpace() {
-        // The displayed menus belong to the menu bar's owner, which is not the
-        // frontmost application while an accessory app such as a launcher has
-        // focus; that app's own menu geometry was never laid out. When our own
-        // Settings has focus, the menu owner can briefly be nil.
         guard menuSpaceTimer != nil, !menuSpaceReading else { return }
-        guard let pid = NSWorkspace.shared.menuBarOwningApplication?.processIdentifier
-            ?? (NSApp.isActive ? getpid() : nil) else { applyMenuSpace(nil); return }
-        menuSpaceReading = true
+
+        // An accessory can take focus without taking over the menus. Only
+        // fall back to our own process while Orbit itself is active.
+        func menuOwner() -> pid_t? {
+            if let owner = NSWorkspace.shared.menuBarOwningApplication { return owner.processIdentifier }
+            return NSApp.isActive ? getpid() : nil
+        }
+        guard let owner = menuOwner() else {
+            applyMenuSpace(nil)
+            return
+        }
+
         let generation = menuSpaceGeneration
-        let geometry = geometry
-        let primaryTop = NSScreen.screens.first?.frame.maxY ?? geometry.screen.maxY
-        let window = panel?.windowNumber ?? -1
+        let display = geometry
+        let top = NSScreen.screens.first?.frame.maxY ?? display.screen.maxY
+        let excludedWindow = panel?.windowNumber ?? -1
+        menuSpaceReading = true
+
+        // Withdraw stale clearance on timeout, but keep the read in flight.
+        // A late, still-current measurement can restore it.
         let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.menuSpaceTimer != nil, self.menuSpaceReading, self.menuSpaceGeneration == generation else { return }
+            guard let self, self.menuSpaceReading, self.menuSpaceTimer != nil,
+                  generation == self.menuSpaceGeneration else { return }
             self.applyMenuSpace(nil)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: timeout)
-        menuSpaceQueue.async { [weak self] in
-            let room = NotchMenuBarSpace.measure(pid: pid, geometry: geometry,
-                                                primaryTop: primaryTop, ownWindow: window)
-            DispatchQueue.main.async {
-                timeout.cancel()
-                guard let self else { return }
-                self.menuSpaceReading = false
-                guard self.menuSpaceTimer != nil else { return }
-                guard self.menuSpaceGeneration == generation,
-                      (NSWorkspace.shared.menuBarOwningApplication?.processIdentifier
-                        ?? (NSApp.isActive ? getpid() : nil)) == pid else {
-                    self.readMenuSpace(); return
-                }
+        let finish: (CGFloat?) -> Void = { [weak self] room in
+            timeout.cancel()
+            guard let self else { return }
+            self.menuSpaceReading = false
+            guard self.menuSpaceTimer != nil else { return }
+            if generation == self.menuSpaceGeneration && owner == menuOwner() {
                 self.applyMenuSpace(room)
+            } else {
+                self.readMenuSpace()
             }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: timeout)
+        menuSpaceQueue.async {
+            let room = NotchMenuBarSpace.measure(pid: owner, geometry: display, primaryTop: top, ownWindow: excludedWindow)
+            DispatchQueue.main.async { finish(room) }
         }
     }
 
@@ -3913,26 +3971,39 @@ final class NotchService: ObservableObject {
     }
 
     private func readHostedStatusItems() {
-        guard hostedStatusTimer != nil, !readingHostedStatusItems else { return }
-        guard AXIsProcessTrusted() else { syncHostedStatusMonitoring(); return }
+        guard !readingHostedStatusItems, hostedStatusTimer != nil else { return }
+        guard AXIsProcessTrusted() else {
+            syncHostedStatusMonitoring()
+            return
+        }
+
         let bars = hostedMenuBars
-        guard !bars.isEmpty, let primaryTop = NSScreen.screens.first?.frame.maxY else { applyHostedStatusItems([:]); return }
-        // The pointer approaching any menu bar, including a copy's display,
-        // can need a fresh slot now. Away from the menus, keep the host quiet.
-        let nearMenus = bars.values.contains { $0.insetBy(dx: 0, dy: -8).contains(NSEvent.mouseLocation) }
+        guard !bars.isEmpty, let primaryTop = NSScreen.screens.first?.frame.maxY else {
+            applyHostedStatusItems([:])
+            return
+        }
+
+        // Only the interval between the fast and idle deadlines depends on the pointer.
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastHostedStatusRead >= (nearMenus ? 0.25 : 5) else { return }
+        let elapsed = now - lastHostedStatusRead
+        guard elapsed >= 0.25 else { return }
+        if elapsed < 5 {
+            let pointer = NSEvent.mouseLocation
+            guard bars.values.contains(where: { $0.insetBy(dx: 0, dy: -8).contains(pointer) }) else { return }
+        }
+
         lastHostedStatusRead = now
-        let generation = hostedStatusGeneration
         readingHostedStatusItems = true
-        menuSpaceQueue.async { [weak self] in
-            let frames = NotchMenuBarSpace.hostedStatusItems(bars: bars, primaryTop: primaryTop)
+        menuSpaceQueue.async { [weak self, generation = hostedStatusGeneration] in
+            let items = NotchMenuBarSpace.hostedStatusItems(bars: bars, primaryTop: primaryTop)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.readingHostedStatusItems = false
-                guard self.hostedStatusTimer != nil, self.hostedStatusGeneration == generation,
-                      self.hostedMenuBars == bars else { return }
-                self.applyHostedStatusItems(frames)
+                // A stopped monitor or a changed display layout invalidates the entire sample.
+                if self.hostedStatusTimer != nil, self.hostedStatusGeneration == generation,
+                   self.hostedMenuBars == bars {
+                    self.applyHostedStatusItems(items)
+                }
             }
         }
     }
@@ -4136,29 +4207,23 @@ final class NotchService: ObservableObject {
     }
 
     private func setStatusItemOverlap(_ overlapping: Bool) {
-        guard statusItemOverlap != overlapping else { return }
+        guard overlapping != statusItemOverlap else { return }
         statusItemOverlap = overlapping
-        // The window hands its clicks over only while the island is aside,
-        // and not every change of room below refreshes it.
-        defer { syncRestingMousePolicy() }
-        if overlapping {
-            if geometry.compactSideRoom == nil { refreshPresentation(animated: false) }
-            else { applyEffectiveMenuSpace(nil) }
-            return
-        }
-        // The pointer left the item, or the item is gone. Keep watching
-        // while the pointer still rests on the island: an item can arrive
-        // under it before the next menu measurement, and the next click would
-        // open the island again. The check can stop once the pointer rests
-        // elsewhere too.
-        if !inside || restingMenuSpaceFrame == nil {
+
+        // Keep monitoring a stationary pointer in case a different item moves under it.
+        if !overlapping && (!inside || restingMenuSpaceFrame == nil) {
             stopStatusItemOverlapMonitoring()
         }
-        if geometry.compactSideRoom == menuSpaceRoom { refreshPresentation(animated: false) }
-        else { applyEffectiveMenuSpace(menuSpaceRoom) }
-        // The measurement that ran while the island was aside may describe
-        // a bar with no room left. Refresh it now that the island is back.
-        readMenuSpace()
+
+        let targetRoom = overlapping ? nil : menuSpaceRoom
+        if targetRoom != geometry.compactSideRoom {
+            applyEffectiveMenuSpace(targetRoom)
+        } else {
+            // The overlap itself changes visibility even when the width is unchanged.
+            refreshPresentation(animated: false)
+        }
+        if !overlapping { readMenuSpace() }
+        syncRestingMousePolicy()
     }
 
     private func resetStatusItemOverlap() {
@@ -4519,45 +4584,45 @@ final class NotchService: ObservableObject {
 
     private func updateSession(_ change: (inout NotchSessionState) -> Void) {
         guard running else { return }
-        let couldPresent = session.canPresent
-        let timerCouldRun = session.canRunTimer
-        let wasLocked = session.locked
+        let previous = session
         change(&session)
-        // An unlock is someone at the Mac, even when the display's wake is
-        // announced after it.
-        if session.locked != wasLocked, session.locked ? session.hearsLockChange : session.onConsole,
-           NotchLockScreenSupport.playsSounds() {
-            NotchLockScreenService.shared.playSound(locking: session.locked)
-        }
-        // The lock screen starts leaving before the island comes back, since
-        // rebuilding the island holds the main thread for a moment. It stops
-        // none of the sources an island that returns takes back.
-        if wasLocked, !session.locked { NotchLockScreenService.shared.sync(session) }
-        if couldPresent != session.canPresent {
-            if session.canPresent {
-                syncWithPreferences()
-            } else {
-                let cancel = captureControlsCancel
-                endCaptureControls()
-                cancel?()
-                captureClose?()
-                clearCapture()
-                tearDownPresentation()
-                // The keys go back to the system while nothing can show them.
-                if AppFeature.mixer.isAvailable { PreciseVolumeRollerService.shared.syncWithPreferences() }
-                if AppFeature.brightness.isAvailable { BrightnessService.shared.syncWithPreferences() }
+
+        if session.locked != previous.locked {
+            // An unlock can arrive before the display wakes.
+            let audible = session.locked ? session.hearsLockChange : session.onConsole
+            if audible && NotchLockScreenSupport.playsSounds() {
+                NotchLockScreenService.shared.playSound(locking: session.locked)
             }
+            // Start dismissing the lock screen before rebuilding the island.
+            if !session.locked { NotchLockScreenService.shared.sync(session) }
         }
-        // After the island's own teardown or return: what the lock screen
-        // starts is not stopped under it, and what the island takes back is
-        // not stopped as the lock screen leaves.
+
+        switch (previous.canPresent, session.canPresent) {
+        case (false, true):
+            syncWithPreferences()
+        case (true, false):
+            let cancel = captureControlsCancel
+            endCaptureControls()
+            cancel?()
+            captureClose?()
+            clearCapture()
+            tearDownPresentation()
+            if AppFeature.mixer.isAvailable { PreciseVolumeRollerService.shared.syncWithPreferences() }
+            if AppFeature.brightness.isAvailable { BrightnessService.shared.syncWithPreferences() }
+        default:
+            break
+        }
+
+        // Reconcile shared sources after either window has given them up.
         NotchLockScreenService.shared.sync(session)
-        // A dark display does not stop an alarm while the same user and Mac
-        // remain awake. Privacy changes still apply when presentation is
-        // already suspended by the display.
-        guard timerCouldRun != session.canRunTimer, !session.canPresent else { return }
-        if session.canRunTimer { NotchTimerService.shared.syncWithPreferences() }
-        else { NotchTimerService.shared.suspend() }
+        // While the display is dark the timer follows console and sleep changes
+        // separately. A visible island already reconciles it with preferences.
+        guard !session.canPresent else { return }
+        switch (previous.canRunTimer, session.canRunTimer) {
+        case (true, false): NotchTimerService.shared.suspend()
+        case (false, true): NotchTimerService.shared.syncWithPreferences()
+        default: break
+        }
     }
 
     private func installEventMonitors() {
@@ -4684,55 +4749,59 @@ final class NotchService: ObservableObject {
     }
 
     private func handleGesture(_ event: NSEvent) -> Bool {
-        guard running, !suspended, NotchGestureSupport.isEnabled(), let panel,
-              !trackingMenu, captureControls == nil, !heldDrag,
-              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else {
+        func abandon() -> Bool {
             gesture = NotchGestureSupport()
             return false
         }
-        let screenPoint = panel.convertPoint(toScreen: event.locationInWindow)
-        guard windowHost?.contains(screenPoint) == true else { gesture = NotchGestureSupport(); return false }
-        let fromTop = panel.frame.maxY - screenPoint.y
-        // A page with no top row keeps the strip above it for the gesture.
-        let page = expandedGeometry
-        let row = page.headerRowHeight > 0
-        let inHeader = NotchSupport.gestureIsOverHeader(expanded: expanded, peeking: peeking, fromTop: fromTop,
-                                                       safeTop: expanded ? (row ? page.headerTopInset : 0) : geometry.safeContentTop,
-                                                       height: expanded ? (row ? page.headerRowHeight : page.pageTopInset)
-                                                           : NotchLayout.headerHeight)
-        let interaction = NotchGestureSupport.nativeInteraction(at: panel.contentView?.hitTest(event.locationInWindow))
-        let musicSurface = modules.contains(.music)
-            && (compactMusicIsVisible || (expanded && selected == .music && !showingAppPanel && !showingSections
-                                          && !showingCommandBar))
+        guard running, !suspended, NotchGestureSupport.isEnabled(), let panel,
+              !trackingMenu, captureControls == nil, !heldDrag,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else {
+            return abandon()
+        }
+        let location = event.locationInWindow
+        let point = panel.convertPoint(toScreen: location)
+        guard windowHost?.contains(point) == true else { return abandon() }
+
+        // Pages without a header reserve their top padding for swipes.
+        let header: (top: CGFloat, height: CGFloat)
+        if expanded {
+            let page = expandedGeometry
+            header = page.headerRowHeight > 0 ? (page.headerTopInset, page.headerRowHeight) : (0, page.pageTopInset)
+        } else {
+            header = (geometry.safeContentTop, NotchLayout.headerHeight)
+        }
+        let inHeader = NotchSupport.gestureIsOverHeader(expanded: expanded, peeking: peeking,
+                                                       fromTop: panel.frame.maxY - point.y,
+                                                       safeTop: header.top, height: header.height)
+        let hit = NotchGestureSupport.nativeInteraction(at: panel.contentView?.hitTest(location))
+        let pageVisible = expanded && !showingAppPanel && !showingSections && !showingCommandBar
+        let player = modules.contains(.music) && (compactMusicIsVisible || (pageVisible && selected == .music))
+        let canPage = pageVisible && !peeking && selectedMetric == nil && modules.count > 1
+        let tracks = player && !inHeader
+        let panels = canPage && !tracks
         let vertical = NotchGestureSupport.allowsVertical(expanded: expanded, inHeader: inHeader,
-                                                          musicSurface: musicSurface,
-                                                          control: interaction.control, scroll: interaction.scroll)
-        // An open page with neighbours swipes sideways to them, as Spaces do,
-        // from its top row or anywhere on a page that is not the player.
-        let panelSurface = expanded && !peeking && modules.count > 1 && !showingAppPanel && selectedMetric == nil
-            && !showingSections && !showingCommandBar
-        let panels = panelSurface && (inHeader || !musicSurface)
-        let horizontal = !interaction.control && !interaction.scroll && (panels || (!inHeader && musicSurface))
-        let x = NotchGestureSupport.movement(Double(event.scrollingDeltaX), precise: event.hasPreciseScrollingDeltas,
-                                             inverted: event.isDirectionInvertedFromDevice)
-        let y = NotchGestureSupport.movement(Double(event.scrollingDeltaY), precise: event.hasPreciseScrollingDeltas,
-                                             inverted: event.isDirectionInvertedFromDevice)
-        guard let action = gesture.handle(x: x, y: y, timestamp: event.timestamp,
-                                          began: event.phase.contains(.began),
-                                          ended: !event.phase.intersection([.ended, .cancelled]).isEmpty,
-                                          momentum: !event.momentumPhase.isEmpty,
-                                          precise: event.hasPreciseScrollingDeltas,
-                                          hasPhase: !event.phase.isEmpty,
-                                          allowVertical: vertical, allowHorizontal: horizontal, panels: panels,
-                                          expanded: expanded) else { return false }
+                                                          musicSurface: player, control: hit.control, scroll: hit.scroll)
+        let precise = event.hasPreciseScrollingDeltas
+        func movement(_ delta: CGFloat) -> Double {
+            NotchGestureSupport.movement(Double(delta), precise: precise, inverted: event.isDirectionInvertedFromDevice)
+        }
+        let phase = event.phase
+        let action = gesture.handle(x: movement(event.scrollingDeltaX), y: movement(event.scrollingDeltaY),
+                                    timestamp: event.timestamp, began: phase.contains(.began),
+                                    ended: !phase.intersection([.ended, .cancelled]).isEmpty,
+                                    momentum: !event.momentumPhase.isEmpty, precise: precise, hasPhase: !phase.isEmpty,
+                                    allowVertical: vertical, allowHorizontal: (tracks || panels) && !hit.control && !hit.scroll,
+                                    panels: panels, expanded: expanded)
+        // A phased gesture retains its initial target even when the pointer moves.
         switch action {
+        case nil: return false
         case .open: open()
         case .close: collapse()
         case .nextTrack, .previousTrack:
-            guard musicSurface else { gesture = NotchGestureSupport(); return false }
+            guard player else { return abandon() }
             NotchMusicService.shared.skipFromGesture(forward: action == .nextTrack)
         case .nextPanel, .previousPanel:
-            guard panelSurface else { gesture = NotchGestureSupport(); return false }
+            guard canPage else { return abandon() }
             stepPanel(backwards: action == .previousPanel)
         }
         return true
@@ -5092,37 +5161,32 @@ final class NotchService: ObservableObject {
     }
 
     private func volumeChanged(_ volume: Double?, muted: Bool?) {
-        defer { volumeBaseline = volume; muteBaseline = muted }
-        guard volumeDeviceUID != nil, let volume, let baseline = volumeBaseline else {
+        // Even a reading claimed by another HUD becomes the next reference.
+        defer { (volumeBaseline, muteBaseline) = (volume, muted) }
+        guard let previous = volumeBaseline, let current = volume, volumeDeviceUID != nil else {
             pendingNativeVolumeKey = nil
             return
         }
-        guard volume != baseline || (muteBaseline != nil && muted != muteBaseline) else { return }
-        // The level this press moved is already on screen in macOS's own HUD,
-        // and a level the island was showing before it is now out of date.
+
+        // Learning the initial mute flag is silent. Losing a known flag is a change.
+        let changedMute = muteBaseline.map { $0 != muted } ?? false
+        guard changedMute || current != previous else { return }
         if followsNativeVolumeKey() {
             if notice?.event == .volume { dismissNotice() }
             return
         }
         guard !ownsLevelAdjustment(.volume) else { return }
-        // A level the output set on its own carries no news: adaptive volume
-        // rides the level for as long as the room is noisy, and each step
-        // used to reschedule the indicator's dismissal, so it never left the
-        // screen. Those steps move the state quietly, the way an automatic
-        // brightness change raises no notice of its own. Muting always
-        // reports, and so does a key step.
-        let muteChanged = muteBaseline != nil && muted != muteBaseline
-        if !muteChanged {
-            let origin = NotchSupport.volumeChangeOrigin(
-                from: baseline, to: volume,
-                sinceRide: ProcessInfo.processInfo.systemUptime - lastVolumeRide)
-            guard origin == .announces else {
-                lastVolumeRide = ProcessInfo.processInfo.systemUptime
-                return
-            }
+
+        // Mute transitions interrupt even a continuous adaptive volume ramp.
+        let origin = changedMute ? .announces : NotchSupport.volumeChangeOrigin(
+            from: previous, to: current, sinceRide: ProcessInfo.processInfo.systemUptime - lastVolumeRide)
+        switch origin {
+        case .rides:
+            lastVolumeRide = ProcessInfo.processInfo.systemUptime
+        case .announces:
+            lastVolumeRide = -.infinity
+            showVolume(current, muted: muted)
         }
-        lastVolumeRide = -.infinity
-        showVolume(volume, muted: muted)
     }
 
     /// Levels set outside the island, like Command Bar's, report here
@@ -5216,35 +5280,50 @@ final class NotchService: ObservableObject {
 
     private func syncVisibleConsumers() {
         syncMenuSpaceMonitoring()
-        guard running, !suspended else { releaseMonitor(); return }
-        if fullscreenCompact {
-            CameraPreviewService.shared.hideEmbedded()
-            // A copy on another display still shows the song playing.
-            let copiesShowMusic = showsCopies && NotchSupport.watchesMusicActivity()
-            if copiesShowMusic { NotchMusicService.shared.start() } else { NotchMusicService.shared.stop() }
+        guard running, !suspended else {
             releaseMonitor()
             return
         }
-        if !NotchCameraSupport.canPresent(expanded: expanded && !showingSections && !showingCommandBar, selected: selected,
-            appPanel: showingAppPanel, captureControls: captureControls != nil) {
+
+        // The main display can be reduced to its cutout while a copy still plays music.
+        let compact = fullscreenCompact
+        let page = expanded && !showingSections && !showingCommandBar
+        if compact || !NotchCameraSupport.canPresent(expanded: page, selected: selected,
+                                                      appPanel: showingAppPanel, captureControls: captureControls != nil) {
             CameraPreviewService.shared.hideEmbedded()
         }
-        let musicWanted = modules.contains(.music) && ((expanded && (selected == .music || (selected == .controls && NotchSupport.controls().contains(.music)))
-            && !showingAppPanel && !showingSections && !showingCommandBar)
-            || ((!hiddenUntilHover || NotchSupport.hiddenShowsActivity())
-                && (NotchSupport.watchesMusicActivity() || NotchSupport.routes(.track))))
-        if musicWanted { NotchMusicService.shared.start() } else { NotchMusicService.shared.stop() }
-        let needs = expanded && selected == .system && selectedMetric == nil && modules.contains(.system) && !showingAppPanel
-            && !showingSections && !showingCommandBar
-        var detailNeeds = expanded && !showingSections ? selectedMetric?.monitorNeeds ?? .none : .none
-        if needs, AppFeature.monitorDisk.isAvailable { detailNeeds.disk = true }
-        if needs, AppFeature.fanControl.isAvailable { detailNeeds.fanSpeed = true }
-        if needs, AppFeature.connectedDevices.isAvailable { detailNeeds.connectedDevices = true }
-        SystemMonitor.shared.setNotchDetailNeeds(detailNeeds)
-        if needs != notchNeedsMonitor {
-            notchNeedsMonitor = needs
-            SystemMonitor.shared.setNotchVisible(needs)
+
+        var playerOnPage: Bool {
+            guard page, !showingAppPanel else { return false }
+            switch selected {
+            case .music: return true
+            case .controls: return NotchSupport.controls().contains(.music)
+            default: return false
+            }
         }
+        let wantsPlayback = compact ? showsCopies && NotchSupport.watchesMusicActivity()
+            : modules.contains(.music) && (playerOnPage
+                || ((!hiddenUntilHover || NotchSupport.hiddenShowsActivity())
+                    && (NotchSupport.watchesMusicActivity() || NotchSupport.routes(.track))))
+        if wantsPlayback { NotchMusicService.shared.start() } else { NotchMusicService.shared.stop() }
+
+        // Detail pages request their own samples independently of the System overview.
+        guard !compact, expanded, !showingSections else {
+            releaseMonitor()
+            return
+        }
+        let overview = selectedMetric == nil && selected == .system && modules.contains(.system)
+            && !showingAppPanel && !showingCommandBar
+        var samples = selectedMetric?.monitorNeeds ?? .none
+        if overview {
+            samples.disk = AppFeature.monitorDisk.isAvailable
+            samples.fanSpeed = AppFeature.fanControl.isAvailable
+            samples.connectedDevices = AppFeature.connectedDevices.isAvailable
+        }
+        SystemMonitor.shared.setNotchDetailNeeds(samples)
+        guard notchNeedsMonitor != overview else { return }
+        notchNeedsMonitor = overview
+        SystemMonitor.shared.setNotchVisible(overview)
     }
 
     private func releaseMonitor() {

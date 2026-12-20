@@ -290,33 +290,37 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
     /// False when the window cannot be moved. A pass that ran out of time
     /// tries again on the next one instead of closing the banner.
     private func hide(_ window: Access.Element) -> Bool? {
-        guard !hiddenWindows.contains(where: { $0.restoring && access.same($0.window, window) }) else { return nil }
+        // Each window owns one origin. A pending return must finish before
+        // we can replace that origin with a new one from Notification Center.
+        let previous = hiddenWindows.firstIndex { access.same($0.window, window) }
+        if let previous, hiddenWindows[previous].restoring { return nil }
+
         let screens = displays()
-        guard !screens.isEmpty, let read = fetch({ try access.frame(window) }), usable else { return nil }
-        guard let frame = read else { return false }
-        // Already out of sight.
-        guard isVisible(frame, on: screens) else { return true }
+        guard !screens.isEmpty, let reading = fetch({ try access.frame(window) }), usable else { return nil }
+        guard let frame = reading else { return false }
+        if !isVisible(frame, on: screens) { return true }
+
         let bounds = screens.reduce(CGRect.null) { $0.union($1) }
-        let away = CGPoint(x: bounds.minX - frame.width - 1_000, y: bounds.minY - frame.height - 1_000)
-        guard access.move(window, to: away) else { return false }
-        // The move already happened. Keep its origin before any fallible
-        // confirmation, so an unsuccessful rollback cannot lose the window.
-        hiddenWindows.removeAll { access.same($0.window, window) }
+        let destination = CGPoint(x: bounds.minX - frame.width - 1_000, y: bounds.minY - frame.height - 1_000)
+        guard access.move(window, to: destination) else { return false }
+
+        if let previous { hiddenWindows.remove(at: previous) }
+        let index = hiddenWindows.endIndex
         hiddenWindows.append((window, frame.origin, restoring: true))
-        // A window that ignores the move, or lands on a display anyway, goes
-        // back to where it was, and its banners are closed instead.
-        let moved = fetch({ try access.frame(window) }) ?? nil
-        guard let moved, !isVisible(moved, on: screens) else {
+
+        // Both a missing frame and an interrupted read leave the result
+        // unknown. Only a confirmed visible landing permits closing instead.
+        let hidden = fetch { try access.frame(window) }?.map { !isVisible($0, on: screens) }
+        if hidden == true {
+            hiddenWindows[index].restoring = false
+        } else {
             _ = access.move(window, to: frame.origin)
-            if [.onScreen, .gone].contains(placement(of: window)) {
-                hiddenWindows.removeAll { access.same($0.window, window) }
+            switch placement(of: window) {
+            case .onScreen, .gone: hiddenWindows.remove(at: index)
+            case .offScreen, .unknown: break // Retry outside the read budget.
             }
-            // A failed confirmation cannot authorize closing a banner. Its
-            // pending restoration is retried outside the traversal budget.
-            return moved == nil ? nil : false
         }
-        hiddenWindows[hiddenWindows.count - 1].restoring = false
-        return true
+        return hidden
     }
 
     /// Only windows this reader moved come back, and only while the center

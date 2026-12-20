@@ -89,29 +89,38 @@ final class NotchLyricsService: ObservableObject {
     /// A hidden view supplies no such evidence and must not discard an import.
     func playbackChanged(_ playback: NotchPlayback?) {
         guard NotchLyricsSupport.isEnabled() else { stop(); return }
-        let next = playback.map(NotchMusicIdentity.init)
-        if isShortened(next, playback: playback) { return }
+        let incoming = playback.map(NotchMusicIdentity.init)
+        guard !isShortened(incoming, playback: playback) else { return }
+
+        // Only uninterrupted playback can extend an unconfirmed Spotify start.
         let sample = playback.flatMap(SpotifyStart.init)
-        // Only a continuous series of adapter samples can establish a fade.
-        // Keep one exact alternative length, never a chain of reductions.
-        if let start = spotifyStart, start.shortened == nil, let sample, start.continues(with: sample) {
-            if next == track { spotifyStart = sample; return }
-            if let next, let track, next.itemIdentifier == track.itemIdentifier,
-               next.title == track.title, next.artist == track.artist, next.album == track.album,
-               next.duration < track.duration, start.duration - sample.duration <= SpotifyStart.maximumFade {
-                spotifyStart?.shortened = next
-                return
-            }
+        let continuing = spotifyStart.flatMap { start -> SpotifyStart? in
+            guard start.shortened == nil, let sample, start.continues(with: sample) else { return nil }
+            return start
         }
-        guard next != track else { spotifyStart = nil; return }
-        let wasVisible = visible
+        if incoming == track {
+            spotifyStart = continuing == nil ? nil : sample
+            return
+        }
+
+        // Compare rounded identities, but measure the fade using the two raw samples.
+        if var start = continuing, let sample, let current = track, let incoming,
+           incoming.duration < current.duration, start.duration - sample.duration <= SpotifyStart.maximumFade,
+           (incoming.itemIdentifier, incoming.title, incoming.artist, incoming.album)
+            == (current.itemIdentifier, current.title, current.artist, current.album) {
+            start.shortened = incoming
+            spotifyStart = start
+            return
+        }
+
+        let reopen = visible
         cancel()
         spotifyStart = sample
-        memory.select(next)
+        memory.select(incoming)
         settledAttempt = nil
         visible = false
         state = .idle
-        if let playback { update(playback: playback, visible: wasVisible) }
+        if let playback { update(playback: playback, visible: reopen) }
     }
 
     func retry() {

@@ -46,6 +46,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Updated usage readers, summaries and pricing. Added tests for parsing, aggregation and price selection.
 
+**20 December 2026 · YQ Software Solutions.** Updated Notch visibility, sizing, playback, notifications, gestures and file controls.
+
 **20 December 2026 · YQ Software Solutions.** Reworked lifecycle, power, input and window targeting helpers. Added tests for appearance changes, battery estimates, cleaning mode and capture decisions.
 
 **20 December 2026 · YQ Software Solutions.** Updated language selection, settings and support routines. Added regression checks for capture labels and preferences.
