@@ -65,29 +65,39 @@ class AgentCLIConversation {
           cancellation: BoundedProcessCancellation? = nil) {
         self.cancellation = cancellation
         deadline = .now() + timeout
+
+        // A broken input pipe must fail the write without signalling the app.
+        let descriptor = input.fileHandleForWriting.fileDescriptor
+        guard fcntl(descriptor, F_SETNOSIGPIPE, 1) != -1 else { return nil }
+        configureServer(executable, arguments: arguments, environment: environment)
+        do {
+            // The ticket must own the launch itself to close the cancellation race.
+            if let cancellation {
+                try cancellation.launch(process)
+            } else {
+                try process.run()
+            }
+        } catch {
+            output.fileHandleForReading.readabilityHandler = nil
+            process.terminationHandler = nil
+            return nil
+        }
+    }
+
+    private func configureServer(_ executable: URL, arguments: [String], environment: [String: String]) {
         process.executableURL = executable
         process.arguments = arguments
         process.environment = environment
-        // Nothing here needs a folder; the root keeps a project's files, or
-        // a protected folder the app was opened from, out of the server's way.
+        // Do not inherit a project or protected working directory.
         process.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        // A server that exits early fails a write instead of ending the app.
-        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { return nil }
+        process.terminationHandler = { [exited] _ in exited.signal() }
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
             if chunk.isEmpty { handle.readabilityHandler = nil }
             self?.receive(chunk)
-        }
-        process.terminationHandler = { [exited] _ in exited.signal() }
-        do {
-            // The cancellation holds the server, so cancelling stops it too.
-            if let cancellation { try cancellation.launch(process) } else { try process.run() }
-        } catch {
-            output.fileHandleForReading.readabilityHandler = nil
-            return nil
         }
     }
 

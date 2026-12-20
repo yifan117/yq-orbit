@@ -137,17 +137,26 @@ final class CodexProfileLimitsService: ObservableObject {
     /// home. One already waiting or under way is not asked twice.
     func refresh(id: String? = nil, force: Bool = false, now: Date = Date()) {
         guard isEnabled, visible || force else { return }
-        for index in states.indices where id == nil || states[index].id == id {
+        for index in states.indices {
             let state = states[index]
-            if state.checking {
-                if force, let place = waiting.firstIndex(where: { $0.id == state.id }) { waiting[place].asked = true }
+            if let id, state.id != id { continue }
+            guard !state.checking else {
+                if force { promoteWaitingCheck(for: state.id) }
                 continue
             }
-            guard force || state.isDue(at: now) else { continue }
-            states[index].checking = true
-            waiting.append((state.id, force))
+            if force || state.isDue(at: now) {
+                states[index].checking = true
+                waiting.append((state.id, force))
+            }
         }
         startNext()
+    }
+
+    // A manual request survives page dismissal without moving ahead of other
+    // homes. A check already running needs no change.
+    private func promoteWaitingCheck(for id: String) {
+        guard let index = waiting.firstIndex(where: { $0.id == id }) else { return }
+        waiting[index].asked = true
     }
 
     private func startNext() {

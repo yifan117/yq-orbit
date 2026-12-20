@@ -125,30 +125,37 @@ final class AgentUsageService: ObservableObject {
 
     func syncWithPreferences() {
         CodexProfileLimitsService.shared.synchronize()
-        guard NotchAgentSupport.isEnabled() else { stop(); return }
-        let wanted = NotchAgentSupport.providers()
+        guard NotchAgentSupport.isEnabled() else {
+            stop()
+            return
+        }
+
+        let requested = NotchAgentSupport.providers()
         let profile = ClaudeAccountProfile.selected()
         let showingPage = pageVisible
-        // An agent turned off is no longer read at all, and one turned on is
-        // read from its start: both take a fresh reading, which would not
-        // resume progress saved for the old set, so it goes at once. Codex
-        // accounts keep their checks: they read no log.
-        if running, wanted != providers || profile != claudeProfile {
+        if running && (providers != requested || claudeProfile != profile) {
+            // The archive belongs to the old log selection. Independent Codex
+            // checks and the page's refresh cadence survive the restart.
             stop(keepingProgress: false, pausingAccounts: false)
         }
         if claudeProfile != profile { claudeProfile = profile }
         pageVisible = showingPage
-        if !running {
-            running = true
-            session += 1
-            cancellation = Cancellation()
-            providers = wanted
-            start(session: session, providers: Set(wanted), cancellation: cancellation, claudeProfile: profile)
-        } else if paused {
-            resume()
+
+        if running {
+            if paused { resume() }
+        } else {
+            beginReading(requested, profile: profile)
         }
         syncPrices()
         refreshClaudeLimits()
+    }
+
+    private func beginReading(_ selection: [AgentProvider], profile: ClaudeAccountProfile) {
+        running = true
+        session += 1
+        cancellation = Cancellation()
+        providers = selection
+        start(session: session, providers: Set(selection), cancellation: cancellation, claudeProfile: profile)
     }
 
     /// Stops reading while the island is away, as with the display asleep or
@@ -442,14 +449,22 @@ final class AgentUsageService: ObservableObject {
     /// Never create a timer here: late work after pause or stop must stay idle.
     private func syncPolling(now: Date = Date()) {
         guard let poller else { return }
-        let wanted = !store.turns.isEmpty || !store.waiting.isEmpty
-            || cursors.values.contains { $0.cursorPrefix.needsVerification || now.timeIntervalSince($0.modified) < Self.pollWindow }
-        guard wanted != polling else { return }
-        polling = wanted
-        if wanted {
+        var needsPolling: Bool {
+            if !store.turns.isEmpty || !store.waiting.isEmpty { return true }
+            return cursors.values.contains { log in
+                log.cursorPrefix.needsVerification || now.timeIntervalSince(log.modified) < Self.pollWindow
+            }
+        }
+        // Re-arming an active timer on each write would starve the next tick.
+        switch (polling, needsPolling) {
+        case (false, true):
+            polling = true
             poller.schedule(deadline: .now() + Self.poll, repeating: Self.poll, leeway: .milliseconds(500))
-        } else {
+        case (true, false):
+            polling = false
             poller.schedule(deadline: .distantFuture)
+        default:
+            break
         }
     }
 
@@ -600,20 +615,27 @@ final class AgentUsageService: ObservableObject {
     }
 
     private func watch(_ roots: [AgentLogRoot]) {
-        let existing = roots.filter(\.exists)
-        let cursorRoot = existing.first { $0.provider == .cursor }?.url
-        for (path, cursor) in cursors where cursor.provider == .cursor && cursor.cursorAccess?.root.path != cursorRoot?.path {
-            cursors[path] = nil
-            store.forget(files: [path])
+        let available = roots.filter(\.exists)
+        let cursorPath = available.first { $0.provider == .cursor }?.url.path
+        // Remove every obsolete copy together so the store scans its records
+        // only once and selects surviving copies from the final set.
+        var obsolete = Set<String>()
+        for (path, log) in cursors where log.provider == .cursor && log.cursorAccess?.root.path != cursorPath {
+            obsolete.insert(path)
         }
-        watchedRoots = existing
+        if !obsolete.isEmpty {
+            for path in obsolete { cursors.removeValue(forKey: path) }
+            store.forget(files: obsolete)
+        }
+
+        watchedRoots = available
         lastRootCheck = Date()
-        if watcher == nil {
-            watcher = AgentLogWatcher(queue: queue) { [weak self] paths, rescan in
-                self?.filesChanged(paths, rescan: rescan)
-            }
+        let active = watcher ?? AgentLogWatcher(queue: queue) { [weak self] paths, rescan in
+            self?.filesChanged(paths, rescan: rescan)
         }
-        if existing.isEmpty { watcher?.stop() } else { watcher?.start(existing.map(\.url.path)) }
+        watcher = active
+        guard !available.isEmpty else { active.stop(); return }
+        active.start(available.map(\.url.path))
     }
 
     private func filesChanged(_ paths: [String], rescan: Bool) {
@@ -827,18 +849,25 @@ final class AgentUsageService: ObservableObject {
     /// fields are discarded, and the identity stays out of the usage archive.
     private func readClaudePlan() {
         guard enabled.contains(.claude) else { return }
-        let reading = readerClaudeProfile.read(home: home, reusing: claudeProfileReading)
-        guard reading != claudeProfileReading else { return }
-        if reading.identity != claudeIdentity || reading.rejected {
+        let previous = claudeProfileReading
+        let next = readerClaudeProfile.read(home: home, reusing: previous)
+        guard next != previous else { return }
+
+        // Desktop history may remain anonymous. Account limits require a
+        // positively identified, unchanged account even on a plan-only edit.
+        let sameIdentity = previous.identity == next.identity
+        let keepHistory = sameIdentity && !next.rejected
+        let keepAccount = sameIdentity && next.identity != nil
+        if !keepHistory {
             claudeAppHistory = nil
-            previousLimits[.claude] = nil
+            previousLimits.removeValue(forKey: .claude)
             warned = warned.filter { $0.value.provider != .claude }
         }
-        if reading.identity != claudeIdentity || reading.identity == nil {
+        if !keepAccount {
             claudeAccountLimits = nil
             store.clearLimits(.claude)
         }
-        claudeProfileReading = reading
+        claudeProfileReading = next
     }
 
     /// Reads the limits the Claude app saved when the file changes, and

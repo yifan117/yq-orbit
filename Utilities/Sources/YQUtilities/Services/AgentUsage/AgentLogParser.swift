@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Search ambiguous project slugs iteratively with longest existing components first.
 // YQ modification 2026-12-20: Rework coverage tracking, allowance decoding and ISO date arithmetic.
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Darwin
 import Foundation
@@ -114,23 +115,24 @@ struct AgentLogState: Equatable {
 
     @discardableResult
     mutating func dropCursorCoverage(before horizon: Date) -> Bool {
-        var changed = false
-        let cutoff = Int((horizon.timeIntervalSince1970 / 60).rounded(.down))
-        if let first = cursorUnmeteredMinutes.first, first < cutoff {
-            cursorUnmeteredMinutes.remove(integersIn: 0..<cutoff)
-            cursorUnmeteredModelMinutes = cursorUnmeteredModelMinutes.filter { $0.value >= cutoff }
-            changed = true
+        // Keep the whole chart minute containing the horizon. Only an undated
+        // bound outside the chart can expire at the exact instant.
+        let minute = Int(floor(horizon.timeIntervalSince1970 / 60))
+        let boundary = Date(timeIntervalSince1970: Double(minute) * 60)
+        let trimMinutes = cursorUnmeteredMinutes.first.map { $0 < minute } ?? false
+        let trimResponses = cursorEarliestUnmeteredResponse.map { $0 < boundary } ?? false
+        let clearBound = cursorUndatedResponseThrough.map { $0 < horizon } ?? false
+
+        if trimMinutes {
+            cursorUnmeteredMinutes.remove(integersIn: 0..<minute)
+            cursorUnmeteredModelMinutes = cursorUnmeteredModelMinutes.filter { $0.value >= minute }
         }
-        let firstMinute = Date(timeIntervalSince1970: Double(cutoff) * 60)
-        if let earliest = cursorEarliestUnmeteredResponse, earliest < firstMinute {
-            restoreUnmeteredResponses(cursorUnmeteredResponses.filter { $0.value.observation >= firstMinute })
-            changed = true
+        if trimResponses {
+            let retained = cursorUnmeteredResponses.filter { $0.value.observation >= boundary }
+            restoreUnmeteredResponses(retained)
         }
-        if let through = cursorUndatedResponseThrough, through < horizon {
-            cursorUndatedResponseThrough = nil
-            return true
-        }
-        return changed
+        if clearBound { cursorUndatedResponseThrough = nil }
+        return trimMinutes || trimResponses || clearBound
     }
 }
 
@@ -267,27 +269,28 @@ enum AgentLogParser {
     /// The workspace folder Cursor encodes in
     /// `~/.cursor/projects/<slug>/agent-transcripts/…`.
     static func cursorProject(from path: String) -> String {
-        let transcript = CursorTranscriptFiles(path: path)
-        let directory = transcript.flat.deletingLastPathComponent()
-        guard directory.lastPathComponent == "agent-transcripts" else { return "" }
-        let project = directory.deletingLastPathComponent()
+        let folder = CursorTranscriptFiles(path: path).flat.deletingLastPathComponent()
+        guard folder.lastPathComponent == "agent-transcripts" else { return "" }
+        let project = folder.deletingLastPathComponent()
         let slug = project.lastPathComponent
-        // Home is taken from the transcript path, not this Mac's account, so
-        // fixtures and other users' copied logs still name the project.
+        guard let home = cursorHome(containing: project) else { return native(slug) }
+
+        let prefix = home.split(separator: "/").joined(separator: "-")
+        if slug == prefix { return projectName(home) }
+        guard !prefix.isEmpty, slug.hasPrefix(prefix + "-") else { return native(slug) }
+
+        // If a copied workspace no longer exists, keep its entire relative slug.
+        let relative = String(slug.dropFirst(prefix.count + 1))
+        return resolveHyphenatedPath(base: home, encoded: relative).map(projectName) ?? native(relative)
+    }
+
+    /// Derive the home from the transcript tree, including copied logs.
+    private static func cursorHome(containing project: URL) -> String? {
         let projects = project.deletingLastPathComponent()
+        guard projects.lastPathComponent == "projects" else { return nil }
         let cursor = projects.deletingLastPathComponent()
-        guard projects.lastPathComponent == "projects", cursor.lastPathComponent == ".cursor" else { return native(slug) }
-        let homePath = cursor.deletingLastPathComponent().path
-        let encodedHome = homePath.split(separator: "/").joined(separator: "-")
-        if slug == encodedHome { return projectName(homePath) }
-        if !encodedHome.isEmpty, slug.hasPrefix(encodedHome + "-") {
-            let rest = String(slug.dropFirst(encodedHome.count + 1))
-            if let resolved = resolveHyphenatedPath(base: homePath, encoded: rest) {
-                return projectName(resolved)
-            }
-            return native(rest)
-        }
-        return native(slug)
+        guard cursor.lastPathComponent == ".cursor" else { return nil }
+        return cursor.deletingLastPathComponent().path
     }
 
     /// Cursor replaces both separators and literal hyphens with the same

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Share profile metadata checks and keep cancellation separate from account decoding.
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Darwin
 import Foundation
@@ -61,15 +62,24 @@ struct CodexAccountProfile: Codable, Equatable, Identifiable {
     /// `~/.codex` and the `~/.codex-<name>` homes beside it. The usual one is
     /// named `defaultName`, so it can have a card beside the others.
     static func discover(home: URL = FileManager.default.homeDirectoryForCurrentUser, defaultName: String) -> [Self] {
-        let folders = (try? FileManager.default.contentsOfDirectory(at: home, includingPropertiesForKeys: nil)) ?? []
-        var paths = Set<String>()
-        return folders.filter { $0.lastPathComponent == ".codex" || $0.lastPathComponent.hasPrefix(".codex-") }
-            .sorted { $0.path < $1.path }.compactMap { folder in
-                let profile = Self(id: UUID().uuidString, name: name(for: folder, defaultName: defaultName),
-                                   directory: folder.path)
-                guard let canonical = profile.canonicalDirectory, paths.insert(canonical.path).inserted else { return nil }
-                return Self(id: profile.id, name: profile.name, directory: canonical.path)
-            }
+        let manager = FileManager.default
+        guard let entries = try? manager.contentsOfDirectory(at: home, includingPropertiesForKeys: nil) else { return [] }
+        let candidates = entries.filter { entry in
+            let name = entry.lastPathComponent
+            return name == ".codex" || name.hasPrefix(".codex-")
+        }
+
+        // Choose the first spelling before resolving aliases. Its label belongs
+        // on the card, but checks must use the verified canonical directory.
+        var seen = Set<String>()
+        var profiles: [Self] = []
+        for folder in candidates.sorted(by: { $0.path < $1.path }) {
+            let candidate = Self(id: UUID().uuidString, name: name(for: folder, defaultName: defaultName),
+                                 directory: folder.path)
+            guard let path = candidate.canonicalDirectory?.path, seen.insert(path).inserted else { continue }
+            profiles.append(Self(id: candidate.id, name: candidate.name, directory: path))
+        }
+        return profiles
     }
 
     /// `.codex-work` is Work; the usual `.codex` takes `defaultName`.

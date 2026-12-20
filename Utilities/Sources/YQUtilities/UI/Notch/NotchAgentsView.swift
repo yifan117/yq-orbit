@@ -142,27 +142,30 @@ struct NotchAgentsView: View {
     }
 
     private func account(_ tile: NotchAgentTile, now: Date) -> NotchAgentAccount? {
-        if tile.provider == .claude, tile.accountID != nil {
-            let strings = FeatureStrings.codexAccounts(l10n.language)
-            return NotchAgentAccount(name: claudeAccountName, limits: usage.snapshot.limits[.claude],
-                plan: usage.snapshot.plans[.claude]?.name, checking: usage.claudeAccountChecking,
+        guard let id = tile.accountID else { return nil }
+        let strings = FeatureStrings.codexAccounts(l10n.language)
+        if tile.provider == .claude {
+            let snapshot = usage.snapshot
+            return NotchAgentAccount(name: claudeAccountName, limits: snapshot.limits[.claude],
+                plan: snapshot.plans[.claude]?.name, checking: usage.claudeAccountChecking,
                 failure: usage.claudeAccountFailure.map(text.claudeCode), refreshHint: strings.refreshHint,
                 checkLabel: strings.check, refresh: usage.checkClaudeAccount)
         }
-        guard let id = tile.accountID, let state = codexAccounts.first(where: { $0.id == id }) else { return nil }
-        let strings = FeatureStrings.codexAccounts(l10n.language)
-        let failure = state.failure.map { failure -> String in
-            switch failure {
-            case .missingCLI: return text.resetsNeedCodex
-            case .invalidProfile: return strings.folderProblem
-            case .needsSignIn: return strings.signIn
-            case .outdated: return strings.update
-            case .unavailable, .cancelled: return strings.failed
-            }
-        }
+
+        guard let state = codexAccounts.first(where: { $0.id == id }) else { return nil }
         return NotchAgentAccount(name: state.profile.name, limits: state.currentLimits(at: now), plan: state.plan,
-                                 checking: state.checking, failure: failure, refreshHint: strings.refreshHint,
-                                 checkLabel: strings.check) { accounts.refresh(id: id, force: true) }
+            checking: state.checking, failure: state.failure.map { codexFailure($0, strings: strings) },
+            refreshHint: strings.refreshHint, checkLabel: strings.check) { accounts.refresh(id: id, force: true) }
+    }
+
+    private func codexFailure(_ failure: CodexAccountUsageError, strings: CodexAccountStrings) -> String {
+        switch failure {
+        case .missingCLI: return text.resetsNeedCodex
+        case .invalidProfile: return strings.folderProblem
+        case .needsSignIn: return strings.signIn
+        case .outdated: return strings.update
+        case .unavailable, .cancelled: return strings.failed
+        }
     }
 
     private var claudeAccountName: String {
