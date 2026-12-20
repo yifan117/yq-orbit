@@ -36,25 +36,36 @@ enum AgentClaudeAppUsage {
     /// Keep the allowance and its displayed date scoped to the same login.
     static func history(home: URL, profile: ClaudeAccountProfile.Reading, reusing cached: History? = nil) -> History? {
         guard !profile.rejected else { return nil }
+        func admissible(_ file: stat) -> Bool {
+            file.st_mode & S_IFMT == S_IFREG && (0...maximumSize).contains(Int(file.st_size))
+        }
         let path = historyURL(home: home).path
-        var info = stat()
-        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maximumSize else { return nil }
+        var candidate = stat()
+        guard lstat(path, &candidate) == 0, admissible(candidate) else { return nil }
+
+        // Only the open file can supply the cache key and expected byte count.
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maximumSize else { return nil }
-        let version = ClaudeAccountProfile.FileVersion(info)
-        if let cached, cached.version == version { return cached }
-        // Retry I/O failures. A malformed file only needs decoding once.
-        guard let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: maximumSize + 1),
-              data.count == info.st_size, data.count <= maximumSize else { return nil }
-        let samples = Self.samples(from: data) ?? []
-        // A partial login cannot identify a tagged organization. Older
-        // Desktop files without organization tags still work.
-        if let identity = profile.identity, identity.organization == nil, samples.contains(where: { $0.organization != nil }) {
-            return History(version: version, samples: [])
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, admissible(opened) else { return nil }
+        let version = ClaudeAccountProfile.FileVersion(opened)
+        if let cached, version == cached.version { return cached }
+
+        // Read one extra byte to detect growth. Retry short reads but cache invalid JSON.
+        guard let data = try? handle.read(upToCount: Int(opened.st_size) + 1),
+              data.count == opened.st_size else { return nil }
+        let decoded = samples(from: data) ?? []
+        let selected: [Sample]
+        switch profile.identity {
+        case nil: selected = decoded
+        case let identity? where identity.organization == nil:
+            // A partial login can only use history without any organisation tags.
+            selected = decoded.allSatisfy { $0.organization == nil } ? decoded : []
+        case let identity?: selected = readings(decoded, organization: identity.organization)
         }
-        return History(version: version, samples: readings(samples, organization: profile.identity?.organization))
+        return History(version: version, samples: selected)
     }
 
     struct Sample: Equatable {

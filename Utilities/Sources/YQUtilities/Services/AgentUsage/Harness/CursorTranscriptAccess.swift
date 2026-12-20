@@ -30,22 +30,27 @@ struct CursorTranscriptAccess {
     }
 
     func entries(at components: [String]) -> [String] {
-        for name in components {
-            guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/"), !name.utf8.contains(0) else { return [] }
-        }
-        let fd = descriptor(for: components.joined(separator: "/"), flags: O_RDONLY | O_DIRECTORY)
+        guard components.allSatisfy({ part in
+            !part.isEmpty && !part.hasPrefix(".") && !part.contains("/") && !part.utf8.contains(0)
+        }) else { return [] }
+
+        let relative = components.joined(separator: "/")
+        let fd = descriptor(for: relative, flags: O_RDONLY | O_DIRECTORY)
         guard fd >= 0 else { return [] }
         guard let stream = fdopendir(fd) else { close(fd); return [] }
         defer { closedir(stream) }
-        var names: [String] = []
-        while let entry = readdir(stream) {
-            let length = Int(entry.pointee.d_namlen)
-            let name = withUnsafeBytes(of: &entry.pointee.d_name) { bytes in
-                String(bytes: bytes.prefix(length), encoding: .utf8)
+
+        // Decode each name while readdir still owns its buffer. Invalid UTF-8
+        // must never produce a replacement spelling for a later lookup.
+        let records = AnyIterator { readdir(stream) }
+        return records.compactMap { record in
+            let count = Int(record.pointee.d_namlen)
+            return withUnsafeBytes(of: &record.pointee.d_name) { bytes -> String? in
+                guard let name = String(bytes: bytes.prefix(count), encoding: .utf8),
+                      !name.hasPrefix(".") else { return nil }
+                return name
             }
-            if let name, !name.hasPrefix(".") { names.append(name) }
         }
-        return names
     }
 
     struct File {

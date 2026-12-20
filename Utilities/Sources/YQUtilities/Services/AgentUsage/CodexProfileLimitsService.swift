@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Track retained checks while matching saved profiles.
 
 import AppKit
 import Combine
@@ -77,17 +78,17 @@ final class CodexProfileLimitsService: ObservableObject {
     /// due, and only while the page shows.
     func synchronize() {
         if !isEnabled { cancelChecks() }
-        let wanted = CodexAccountProfile.decode(defaults.string(forKey: DefaultsKey.notchAgentsCodexProfiles) ?? "")
-        if states.map(\.profile) != wanted {
-            let previous = states
-            states = wanted.map { profile in
-                // A renamed home keeps its reading and its check.
-                guard var state = previous.first(where: { $0.id == profile.id && $0.profile.directory == profile.directory })
-                else { return CodexProfileLimitsState(profile: profile) }
-                state.profile = profile
-                return state
-            }
-            let kept = Set(states.filter(\.checking).map(\.id))
+        defer {
+            syncTimer()
+            if visible { refresh() }
+        }
+
+        let saved = defaults.string(forKey: DefaultsKey.notchAgentsCodexProfiles) ?? ""
+        let profiles = CodexAccountProfile.decode(saved)
+        guard !states.elementsEqual(profiles, by: { $0.profile == $1 }) else { return }
+
+        // Reconcile the queue against the checks carried over to the new list.
+        func reconcileChecks(_ kept: Set<String>) {
             waiting.removeAll { !kept.contains($0.id) }
             if let running, !kept.contains(running.id) {
                 running.cancellation.cancel()
@@ -95,8 +96,16 @@ final class CodexProfileLimitsService: ObservableObject {
                 startNext()
             }
         }
-        syncTimer()
-        if visible { refresh() }
+        let previous = states
+        var kept = Set<String>()
+        states = profiles.map { profile in
+            guard var state = previous.first(where: { $0.id == profile.id && $0.profile.directory == profile.directory })
+            else { return CodexProfileLimitsState(profile: profile) }
+            if state.checking { kept.insert(state.id) }
+            state.profile = profile
+            return state
+        }
+        reconcileChecks(kept)
     }
 
     /// A Settings preview shows what is known without asking.

@@ -1391,43 +1391,42 @@ final class AgentLogWatcher {
     func start(_ paths: [String]) -> Bool {
         stop()
         guard !paths.isEmpty else { return false }
-        // The stream holds the watcher until it is released, so a callback
-        // already queued can never outlive it.
-        var context = FSEventStreamContext(
-            version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: { info in
-                guard let info else { return nil }
-                _ = Unmanaged<AgentLogWatcher>.fromOpaque(info).retain()
-                return info
-            },
-            release: { info in
-                guard let info else { return }
-                Unmanaged<AgentLogWatcher>.fromOpaque(info).release()
-            },
-            copyDescription: nil)
-        let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
-            guard let info else { return }
-            let watcher = Unmanaged<AgentLogWatcher>.fromOpaque(info).takeUnretainedValue()
-            let changed = (unsafeBitCast(paths, to: NSArray.self) as? [String]) ?? []
-            let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
-                                                | kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped)
-            let rescan = (0..<count).contains { flags[$0] & lost != 0 }
-            watcher.handler(changed, rescan)
+
+        // FSEvents owns a reference until the last queued delivery is done.
+        typealias Owner = Unmanaged<AgentLogWatcher>
+        var context = FSEventStreamContext()
+        context.info = Owner.passUnretained(self).toOpaque()
+        context.retain = { pointer in
+            guard let pointer else { return nil }
+            return UnsafeRawPointer(Owner.fromOpaque(pointer).retain().toOpaque())
         }
-        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes
-                                             | kFSEventStreamCreateFlagWatchRoot)
-        guard let created = FSEventStreamCreate(kCFAllocatorDefault, callback, &context, paths as CFArray,
-                                                FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 1.0, flags) else {
-            return false
+        context.release = { pointer in
+            if let pointer { Owner.fromOpaque(pointer).release() }
         }
-        FSEventStreamSetDispatchQueue(created, queue)
-        guard FSEventStreamStart(created) else {
-            FSEventStreamInvalidate(created)
-            FSEventStreamRelease(created)
-            return false
+
+        let deliver: FSEventStreamCallback = { _, pointer, count, rawPaths, events, _ in
+            guard let pointer else { return }
+            let owner = Owner.fromOpaque(pointer).takeUnretainedValue()
+            let batch = Unmanaged<CFArray>.fromOpaque(rawPaths).takeUnretainedValue()
+            let invalidating = FSEventStreamEventFlags(
+                kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
+                | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagUserDropped)
+            let flags = UnsafeBufferPointer(start: events, count: count)
+            owner.handler(batch as? [String] ?? [], flags.contains { $0 & invalidating != 0 })
         }
-        stream = created
-        return true
+
+        let options = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes
+            | kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagFileEvents)
+        guard let candidate = FSEventStreamCreate(kCFAllocatorDefault, deliver, &context, paths as CFArray,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 1, options) else { return false }
+        FSEventStreamSetDispatchQueue(candidate, queue)
+        if FSEventStreamStart(candidate) {
+            stream = candidate
+            return true
+        }
+        FSEventStreamInvalidate(candidate)
+        FSEventStreamRelease(candidate)
+        return false
     }
 
     func stop() {

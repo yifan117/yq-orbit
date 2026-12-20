@@ -226,6 +226,7 @@ struct MetricsTests {
                 NotchAgentTests.run(suite)
                 OrbitReadersRegressionTests.run(suite)
                 OrbitUsageRegressionTests.run(suite)
+                OrbitProfilesRegressionTests.run(suite)
             }),
             ("features", {
                 FeatureCatalogTests.run(suite)

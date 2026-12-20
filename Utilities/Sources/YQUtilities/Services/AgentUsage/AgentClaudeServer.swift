@@ -116,27 +116,28 @@ enum AgentClaudeServer {
     /// settings apply as in their own sessions. The profile owns the sign-in.
     static func environment(_ base: [String: String], home: URL,
                             profile: ClaudeAccountProfile = ClaudeAccountProfile()) -> [String: String] {
-        // The app may itself have been launched by another agent or account.
-        // Its tokens, provider routing and config overrides must not replace
-        // the chosen profile's own sign-in. Network settings still apply.
-        var environment = base.filter {
-            optOuts.contains($0.key) || (!$0.key.hasPrefix("CLAUDE_") && !$0.key.hasPrefix("ANTHROPIC_"))
+        // Keep ordinary process settings, but never inherit a different login or routing.
+        var environment = base
+        for key in base.keys where key == "CLAUDECODE" || key.hasPrefix("CLAUDE_") || key.hasPrefix("ANTHROPIC_") {
+            if !optOuts.contains(key) { environment[key] = nil }
         }
-        environment.removeValue(forKey: "CLAUDECODE")
-        if !profile.isDefault { environment["CLAUDE_CONFIG_DIR"] = profile.directory }
+        environment["CLAUDE_CONFIG_DIR"] = profile.isDefault ? nil : profile.directory
         environment["DISABLE_AUTOUPDATER"] = "1"
-        guard let data = try? Data(contentsOf: profile.configurationURL(home: home).appending(path: "settings.json")),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let settings = json["env"] as? [String: Any] else { return environment }
-        // Claude Code lets its settings override the environment, and reads
-        // a number or a switch there as text.
+
+        func overrides() -> [String: Any] {
+            let file = profile.configurationURL(home: home).appending(path: "settings.json")
+            guard let data = try? Data(contentsOf: file),
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+            return root["env"] as? [String: Any] ?? [:]
+        }
+        let settings = overrides()
         for key in optOuts + networkSettings {
             switch settings[key] {
             case let text as String: environment[key] = text
-            case let number as NSNumber:
-                environment[key] = CFGetTypeID(number) == CFBooleanGetTypeID()
-                    ? (number.boolValue ? "true" : "false") : number.stringValue
-            default: break
+            case let value as NSNumber where CFGetTypeID(value) == CFBooleanGetTypeID():
+                environment[key] = String(value.boolValue)
+            case let value as NSNumber: environment[key] = value.stringValue
+            default: continue
             }
         }
         return environment

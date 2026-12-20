@@ -94,26 +94,35 @@ class AgentCLIConversation {
     func end() {
         try? input.fileHandleForWriting.close()
         let child = process
-        if let cancellation {
-            // Whoever holds the cancellation starts its servers one after
-            // another, so this one is gone before the next can start.
-            let leaves = ProcessInfo.processInfo.systemUptime + 0.3
-            while child.isRunning, ProcessInfo.processInfo.systemUptime < leaves { usleep(10_000) }
-            if child.isRunning { child.terminate() }
-            let stops = ProcessInfo.processInfo.systemUptime + 0.5
-            while child.isRunning, ProcessInfo.processInfo.systemUptime < stops { usleep(10_000) }
+        @Sendable func forceStop() {
             if child.isRunning { kill(child.processIdentifier, SIGKILL) }
-            output.fileHandleForReading.readabilityHandler = nil
-            cancellation.release(child)
+        }
+
+        guard let cancellation else {
+            // Leave room for the CLI to save metadata without blocking its caller.
+            let queue = DispatchQueue.global(qos: .utility)
+            queue.asyncAfter(deadline: .now() + 2) {
+                guard child.isRunning else { return }
+                child.terminate()
+                queue.asyncAfter(deadline: .now() + 1, execute: forceStop)
+            }
             return
         }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
-            guard child.isRunning else { return }
-            child.terminate()
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
-                if child.isRunning { kill(child.processIdentifier, SIGKILL) }
-            }
+
+        // Keep the cancellation slot until shutdown. The exit semaphore belongs
+        // to waitForExit, so observing the process here must not consume it.
+        defer {
+            output.fileHandleForReading.readabilityHandler = nil
+            cancellation.release(child)
         }
+        func stillRunning(after grace: DispatchTimeInterval) -> Bool {
+            let deadline = DispatchTime.now() + grace
+            while child.isRunning && DispatchTime.now() < deadline { usleep(10_000) }
+            return child.isRunning
+        }
+        guard stillRunning(after: .milliseconds(300)) else { return }
+        child.terminate()
+        if stillRunning(after: .milliseconds(500)) { forceStop() }
     }
 
     /// After `end()`: waits for the server to exit, so what it saves on its

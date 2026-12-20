@@ -83,19 +83,32 @@ struct ClaudeAccountProfile: Equatable, Identifiable {
 
     private func openMetadataDirectory(home: URL) -> Int32? {
         if isDefault { return Self.openDirectory(home.resolvingSymlinksInPath().path) }
-        guard directory.hasPrefix("/"), directory.utf8.count <= 4_096, !directory.utf8.contains(0) else { return nil }
-        guard !directory.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+
+        // Reject traversal before URL processing can normalise it away.
+        let bytes = directory.utf8
+        guard directory.hasPrefix("/"), bytes.count <= 4_096, !bytes.contains(0),
+              directory.split(separator: "/").allSatisfy({ $0 != "." && $0 != ".." }) else { return nil }
         let folder = configurationURL(home: home)
         let parent = folder.deletingLastPathComponent()
-        // A saved selection can outlive its group. Recheck the parent on
-        // every use, including when the picker hasn't run since launch.
-        if parent.lastPathComponent.hasPrefix(".claude-"), parent.deletingLastPathComponent().path == home.path {
-            guard let group = Self.openGroup(parent.lastPathComponent, home: home, listing: false) else { return nil }
-            defer { close(group) }
-            return Self.openDirectory(folder.lastPathComponent, in: group)
+        let groupName = parent.lastPathComponent
+        let base: Int32
+        let name: String
+        if groupName.hasPrefix(".claude-"), parent.deletingLastPathComponent().path == home.path {
+            // Reopen the group under the trusted home even without picker discovery.
+            guard let group = Self.openGroup(groupName, home: home, listing: false) else { return nil }
+            base = group
+            name = folder.lastPathComponent
+        } else {
+            guard folder.path != "/" else { return nil }
+            base = AT_FDCWD
+            name = folder.path
         }
-        guard folder.path != "/", let fd = Self.openDirectory(folder.path) else { return nil }
-        guard folder.resolvingSymlinksInPath() != home.resolvingSymlinksInPath() else { close(fd); return nil }
+        defer { if base != AT_FDCWD { close(base) } }
+        guard let fd = Self.openDirectory(name, in: base) else { return nil }
+        if base == AT_FDCWD, folder.resolvingSymlinksInPath() == home.resolvingSymlinksInPath() {
+            close(fd)
+            return nil
+        }
         return fd
     }
 
