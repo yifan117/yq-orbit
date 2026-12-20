@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Separate transcript turn transitions from prompt time bounds.
 // YQ modification 2026-12-20: Distinguish dated and undated reply gaps and validate wall clock offsets.
+// YQ Software Solutions modification 2026-12-20 — Decode bounded prompt metadata with its timestamp precision.
 
 import Foundation
 
@@ -182,15 +183,16 @@ struct CursorReader: AgentHarnessReader {
     /// Cursor prefixes the first user text block with metadata. Tags quoted
     /// in the query, replies and tool inputs do not describe the turn.
     private static func promptTimestamp(_ envelope: AgentLogObject) -> (date: Date, latest: Date)? {
-        guard let first = envelope.object("message")?.firstObject(inArray: "content"),
-              first.string("type") == "text", let prefix = first.stringPrefix("text", maxBytes: 160),
-              prefix.starts(with: tag) else { return nil }
-        let body = prefix.dropFirst(tag.count)
-        guard let close = body.firstIndex(of: 0x3C),
-              body[close...].starts(with: endTag) || body[close...].starts(with: escapedEndTag) else { return nil }
-        let text = String(decoding: body[..<close], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let date = AgentTimestamp.parseCursor(text) else { return nil }
-        return (date, text.first?.isNumber == true ? date : date.addingTimeInterval(60))
+        guard let block = envelope.object("message")?.firstObject(inArray: "content"),
+              block.string("type") == "text",
+              let bytes = block.stringPrefix("text", maxBytes: 160), bytes.starts(with: tag) else { return nil }
+
+        // Stop at the first markup even if a later closing tag would match.
+        let body = bytes.dropFirst(tag.count)
+        let value = body.prefix { $0 != UInt8(ascii: "<") }
+        let closing = body.dropFirst(value.count)
+        guard closing.starts(with: endTag) || closing.starts(with: escapedEndTag) else { return nil }
+        return AgentTimestamp.cursorTime(String(decoding: value, as: UTF8.self))
     }
 }
 
@@ -205,18 +207,26 @@ extension AgentTimestamp {
 
     /// Cursor writes local time like `Wednesday, Nov 18, 2026, 6:09 PM (UTC+8)`.
     static func parseCursor(_ text: String) -> Date? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.first?.isNumber == true {
-            guard validCursorISODay(trimmed),
-                  trimmed.hasSuffix("Z") || (trimmed.count >= 6 && cursorOffset(trimmed.suffix(6)) != nil)
-            else { return nil }
-            return parse(trimmed)
+        cursorTime(text)?.date
+    }
+
+    /// ISO values are exact. A displayed wall time identifies a whole minute.
+    fileprivate static func cursorTime(_ text: String) -> (date: Date, latest: Date)? {
+        let stamp = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if stamp.first?.isNumber == true {
+            guard validCursorISODay(stamp) else { return nil }
+            if !stamp.hasSuffix("Z") {
+                guard stamp.count >= 6, cursorOffset(stamp.suffix(6)) != nil else { return nil }
+            }
+            guard let instant = parse(stamp) else { return nil }
+            return (instant, instant)
         }
-        guard trimmed.hasSuffix(")"), let open = trimmed.range(of: " (UTC", options: .backwards),
-              let date = cursorWallClock.date(from: String(trimmed[..<open.lowerBound])) else { return nil }
-        let zone = trimmed[open.upperBound...].dropLast()
-        guard let offset = cursorOffset(zone) else { return nil }
-        return date.addingTimeInterval(-TimeInterval(offset))
+
+        guard stamp.hasSuffix(")"), let marker = stamp.range(of: " (UTC", options: .backwards),
+              let east = cursorOffset(stamp[marker.upperBound...].dropLast()),
+              let local = cursorWallClock.date(from: String(stamp[..<marker.lowerBound])) else { return nil }
+        let start = local.addingTimeInterval(-TimeInterval(east))
+        return (start, start.addingTimeInterval(60))
     }
 
     /// The shared ISO reader converts days arithmetically, so an impossible

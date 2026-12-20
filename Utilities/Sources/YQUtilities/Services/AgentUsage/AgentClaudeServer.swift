@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20: Pair window identifiers with scopes and validate cached usage after CLI shutdown.
+// YQ Software Solutions modification 2026-12-20 — Parse version components once and separate control replies from protocol traffic.
 
 import Foundation
 
@@ -85,14 +86,22 @@ enum AgentClaudeServer {
     /// The folders in `folder` named for a version, as `v22.11.0` or
     /// `22.11.0`, newest first.
     private static func newest(in folder: String) -> [String] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
-        return names.compactMap { name -> (version: [Int], path: String)? in
-            let parts = (name.hasPrefix("v") ? String(name.dropFirst()) : name).split(separator: ".").map { Int($0) }
-            guard !parts.isEmpty, !parts.contains(nil) else { return nil }
-            return (parts.compactMap { $0 }, folder + "/" + name)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return [] }
+        func version(of name: String) -> [Int]? {
+            let number = name.dropFirst(name.hasPrefix("v") ? 1 : 0)
+            var components = [Int]()
+            for field in number.split(separator: ".") {
+                guard let value = Int(field) else { return nil }
+                components.append(value)
+            }
+            return components.isEmpty ? nil : components
         }
-        .sorted { $1.version.lexicographicallyPrecedes($0.version) }
-        .map(\.path)
+
+        var installs: [(version: [Int], path: String)] = []
+        for name in names {
+            if let parts = version(of: name) { installs.append((parts, folder + "/" + name)) }
+        }
+        return installs.sorted { $1.version.lexicographicallyPrecedes($0.version) }.map(\.path)
     }
 
     /// The PATH a check gives Claude Code: `path`, the one the app gives
@@ -249,20 +258,29 @@ enum AgentClaudeServer {
 
         private func ask(_ channel: AgentCLIConversation, id: String,
                          request: [String: Any]) -> Result<[String: Any], Failure> {
-            guard channel.send(["type": "control_request", "request_id": id, "request": request]) else { return .failure(.unreachable) }
-            while let message = channel.next() {
-                guard message["type"] as? String == "control_response",
-                      let response = message["response"] as? [String: Any], response["request_id"] as? String == id else { continue }
-                guard response["subtype"] as? String == "success" else {
-                    let error = (response["error"] as? String ?? "").lowercased()
-                    // A CLI from before the request answers "Unsupported control request subtype".
-                    if error.contains("supported") || error.contains("unknown") { return .failure(.outdated) }
-                    if error.contains("auth") || error.contains("login") || error.contains("sign in") { return .failure(.needsSignIn) }
-                    return .failure(.unreachable)
+            let envelope: [String: Any] = ["type": "control_request", "request_id": id, "request": request]
+            guard channel.send(envelope) else { return .failure(.unreachable) }
+
+            // Other traffic, including replies to earlier requests, can precede our answer.
+            func matchingReply() -> [String: Any]? {
+                while let message = channel.next() {
+                    guard message["type"] as? String == "control_response",
+                          let reply = message["response"] as? [String: Any],
+                          reply["request_id"] as? String == id else { continue }
+                    return reply
                 }
-                return .success(response["response"] as? [String: Any] ?? [:])
+                return nil
             }
-            return .failure(.unreachable)
+
+            guard let reply = matchingReply() else { return .failure(.unreachable) }
+            if reply["subtype"] as? String == "success" {
+                return .success(reply["response"] as? [String: Any] ?? [:])
+            }
+            let error = (reply["error"] as? String ?? "").lowercased()
+            // Older versions report "Unsupported control request subtype".
+            if error.contains("supported") || error.contains("unknown") { return .failure(.outdated) }
+            let requiresLogin = ["auth", "login", "sign in"].contains { error.contains($0) }
+            return .failure(requiresLogin ? .needsSignIn : .unreachable)
         }
     }
 }

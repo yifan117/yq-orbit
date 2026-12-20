@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Unify log refresh decisions, watcher updates and queue teardown.
+// YQ Software Solutions modification 2026-12-20 — Separate archive preparation, network transitions and alert decisions.
 
 import Combine
 import Foundation
@@ -361,25 +362,25 @@ final class AgentUsageService: ObservableObject {
     /// Saves what was read, when reading moved on since the last save. Runs
     /// on `queue`.
     private func saveProgress(now: Date = Date()) {
-        // Restored copies have no individual readings until replay. A stop
-        // between them must keep the archive that still contains their total.
+        // Until every restored copy is replayed the previous archive owns its totals.
         guard readerSession >= 0, !cursors.values.contains(where: \.needsUsageReplay) else { return }
-        // Quiet transcripts can age out without another read.
-        let horizon = now.addingTimeInterval(-AgentUsageSnapshot.historyDuration)
-        for cursor in cursors.values where cursor.provider == .cursor {
-            cursor.dropCursorCoverage(before: horizon)
+
+        func archiveContents() -> AgentUsageArchive.Contents {
+            // Cursor can retract old readings on replay. Other restarted logs
+            // must be recognised as rewrites, and OpenCode stays in memory.
+            let kept = cursors.values.filter { $0.provider == .cursor || (!$0.restarted && $0.provider != .opencode) }
+            return AgentUsageArchive.Contents(providers: enabled, store: store.saved, cursors: kept.map(\.saved))
+        }
+
+        // Expiry alone can change the mark, even for a quiet transcript.
+        let cutoff = now.addingTimeInterval(-AgentUsageSnapshot.historyDuration)
+        for log in cursors.values where log.provider == .cursor {
+            log.dropCursorCoverage(before: cutoff)
         }
         let mark = progressMark
         lastSave = now
-        guard mark != savedMark else { return }
-        // A log that started over while running still counts what its old
-        // contents gave. Left out, the next launch reads it as rewritten.
-        // Cursor retracts the old readings when it replays a transcript.
-        // Nothing from OpenCode's database is saved. Its open replies and
-        // sessions live only in memory, so each launch reads it again.
-        let kept = cursors.values.filter { $0.provider == .cursor || (!$0.restarted && $0.provider != .opencode) }
-        let contents = AgentUsageArchive.Contents(providers: enabled, store: store.saved, cursors: kept.map(\.saved))
-        if AgentUsageArchive.save(contents) { savedMark = mark }
+        guard savedMark != mark, AgentUsageArchive.save(archiveContents()) else { return }
+        savedMark = mark
     }
 
     /// Changes whenever a log is read further, replaced or let go. OpenCode,
@@ -506,21 +507,21 @@ final class AgentUsageService: ObservableObject {
         guard network == nil else { return }
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            guard let self, self.readerSession >= 0 else { return }
-            let online = path.status == .satisfied
-            if online {
-                self.offlineSince = nil
-            } else if self.offlineSince == nil {
-                self.offlineSince = (Date(), ProcessInfo.processInfo.systemUptime)
-            }
-            let session = self.readerSession
-            DispatchQueue.main.async {
-                guard self.running, self.session == session else { return }
-                self.networkChanged(online: online)
-            }
+            self?.recordConnectivity(online: path.status == .satisfied)
         }
         monitor.start(queue: queue)
         network = monitor
+    }
+
+    private func recordConnectivity(online: Bool) {
+        let reading = readerSession
+        guard reading >= 0 else { return }
+        // Repeated loss reports must not restart the offline grace period.
+        offlineSince = online ? nil : offlineSince ?? (Date(), ProcessInfo.processInfo.systemUptime)
+        DispatchQueue.main.async {
+            guard self.running, self.session == reading else { return }
+            self.networkChanged(online: online)
+        }
     }
 
     /// The logs whose turn waits on a shell command of its own; a subagent's
@@ -754,19 +755,21 @@ final class AgentUsageService: ObservableObject {
 
     /// Filters by the person's choices on the main thread, where they live.
     private func report(_ event: AgentUsageEvent) {
-        let session = readerSession
+        let reading = readerSession
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.running, self.session == session else { return }
+            guard let self, self.running, self.session == reading else { return }
+            // Preferences can change while an event is waiting for the main thread.
+            let enabled: Bool
             switch event {
-            case .finished(let provider, let duration, _, _, _):
-                guard self.providers.contains(provider), let minimum = NotchAgentSupport.finishMinimum(),
-                      duration >= minimum else { return }
-            case .limitWarning(let provider, _), .limitReset(let provider, _):
-                guard self.providers.contains(provider), NotchAgentSupport.limitThreshold() != nil else { return }
             case .budgetReached:
-                guard NotchAgentSupport.dailyBudget() != nil else { return }
+                enabled = NotchAgentSupport.dailyBudget() != nil
+            case .limitReset(let provider, _), .limitWarning(let provider, _):
+                enabled = self.providers.contains(provider) && NotchAgentSupport.limitThreshold() != nil
+            case .finished(let provider, let duration, _, _, _):
+                enabled = self.providers.contains(provider)
+                    && (NotchAgentSupport.finishMinimum().map { duration >= $0 } ?? false)
             }
-            self.events.send(event)
+            if enabled { self.events.send(event) }
         }
     }
 
@@ -774,24 +777,30 @@ final class AgentUsageService: ObservableObject {
     private func checkLimits() {
         guard store.reportsTransitions else { return }
         let threshold = NotchAgentSupport.limitThreshold() ?? NotchAgentSupport.defaultLimitThreshold
-        for (provider, limits) in store.limits {
-            for window in AgentLimitSupport.crossings(previous: previousLimits[provider], current: limits,
-                                                      threshold: threshold) {
+        let readings = store.limits
+        for (provider, reading) in readings {
+            let crossings = AgentLimitSupport.crossings(previous: previousLimits[provider], current: reading,
+                                                        threshold: threshold)
+            for window in crossings {
                 warned[window.id] = (provider, window)
                 report(.limitWarning(provider: provider, window: window))
             }
         }
-        // A banked reset renews a warned window before its time, which is
-        // news now rather than at the renewal it replaced or, as a Claude
-        // week keeps its renewal, at that one.
-        for (id, entry) in warned {
-            guard let reading = store.limits[entry.provider],
-                  let window = reading.windows.first(where: { $0.id == id }), window.usedPercent < threshold,
-                  AgentLimitSupport.renewed(entry.window, to: window, observedAt: reading.observedAt) else { continue }
-            warned[id] = nil
-            report(.limitReset(provider: entry.provider, window: window))
+
+        // A banked reset can restore a warned allowance before its scheduled renewal.
+        func renewal(of previous: AgentLimitWindow, id: String, in reading: AgentLimits) -> AgentLimitWindow? {
+            guard let current = reading.windows.first(where: { $0.id == id }),
+                  current.usedPercent < threshold,
+                  AgentLimitSupport.renewed(previous, to: current, observedAt: reading.observedAt) else { return nil }
+            return current
         }
-        previousLimits = store.limits
+        for (id, entry) in warned {
+            guard let reading = readings[entry.provider],
+                  let restored = renewal(of: entry.window, id: id, in: reading) else { continue }
+            warned.removeValue(forKey: id)
+            report(.limitReset(provider: entry.provider, window: restored))
+        }
+        previousLimits = readings
     }
 
     /// A warned window that renews brings its agent back: worth a word.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20: Scan incoming CLI lines incrementally and compact consumed storage on writes.
+// YQ Software Solutions modification 2026-12-20 — Frame CLI requests in one throwing write path.
 
 import Darwin
 import Foundation
@@ -132,13 +133,16 @@ class AgentCLIConversation {
     }
 
     func send(_ message: [String: Any]) -> Bool {
-        if let cancellation, cancellation.isCancelled || DispatchTime.now() >= deadline { return false }
-        guard JSONSerialization.isValidJSONObject(message),
-              var line = try? JSONSerialization.data(withJSONObject: message, options: .withoutEscapingSlashes)
-        else { return false }
-        line.append(0x0A)
+        // Only cancellable conversations enforce the deadline before writing.
+        if let cancellation {
+            guard !cancellation.isCancelled, DispatchTime.now() < deadline else { return false }
+        }
+        // Reject non-JSON objects before Foundation can raise an exception.
+        guard JSONSerialization.isValidJSONObject(message) else { return false }
         do {
-            try input.fileHandleForWriting.write(contentsOf: line)
+            var frame = try JSONSerialization.data(withJSONObject: message, options: .withoutEscapingSlashes)
+            frame.append(UInt8(ascii: "\n"))
+            try input.fileHandleForWriting.write(contentsOf: frame)
             return true
         } catch {
             return false

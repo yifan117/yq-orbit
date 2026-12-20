@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Share CLI conversation lifetime and preserve the post-redemption summary on errors.
+// YQ Software Solutions modification 2026-12-20 — Distinguish unsupported resets from empty balances and order usable credits.
 
 import Darwin
 import Foundation
@@ -149,19 +150,22 @@ enum AgentCodexServer {
     /// Nil for a Codex that does not report resets at all; one that reports
     /// none leaves the count at zero.
     static func summary(_ result: [String: Any], now: Date) -> AgentCodexResetSummary? {
-        guard result.keys.contains("rateLimitResetCredits") else { return nil }
-        let credits = result["rateLimitResetCredits"] as? [String: Any]
-        let listed = (credits?["credits"] as? [[String: Any]] ?? []).compactMap { credit -> AgentCodexReset? in
-            guard let id = credit["id"] as? String, !id.isEmpty,
-                  (credit["status"] as? String ?? "available") == "available" else { return nil }
-            let expires = AgentLogParser.seconds(credit["expiresAt"])
-            if let expires, expires <= now { return nil }
-            return AgentCodexReset(id: id, expiresAt: expires)
+        guard let payload = result["rateLimitResetCredits"] else { return nil }
+        let balance = payload as? [String: Any] ?? [:]
+        var resets = [AgentCodexReset]()
+        for credit in balance["credits"] as? [[String: Any]] ?? [] {
+            if let status = credit["status"] as? String, status != "available" { continue }
+            guard let id = credit["id"] as? String, !id.isEmpty else { continue }
+            let expiry = AgentLogParser.seconds(credit["expiresAt"])
+            if let expiry, expiry <= now { continue }
+            resets.append(AgentCodexReset(id: id, expiresAt: expiry))
         }
-        let resets = listed.sorted { ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture) }
-        let count = max(resets.count, AgentLogParser.int(credits?["availableCount"]))
-        return AgentCodexResetSummary(available: count, resets: resets, limits: limits(result, observed: now),
-                                      checkedAt: now)
+        resets.sort { ($0.expiresAt ?? .distantFuture) < ($1.expiresAt ?? .distantFuture) }
+
+        // A count can include additional credits that the server did not enumerate.
+        let reported = AgentLogParser.int(balance["availableCount"])
+        return AgentCodexResetSummary(available: max(reported, resets.count), resets: resets,
+                                      limits: limits(result, observed: now), checkedAt: now)
     }
 
     /// The main allowance's windows, as a log names them.

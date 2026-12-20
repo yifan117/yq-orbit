@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Track retained checks while matching saved profiles.
+// YQ Software Solutions modification 2026-12-20 — Skip removed homes iteratively and isolate profile check dispatch.
 
 import AppKit
 import Combine
@@ -150,21 +151,29 @@ final class CodexProfileLimitsService: ObservableObject {
     }
 
     private func startNext() {
-        guard running == nil, !waiting.isEmpty else { return }
-        let next = waiting.removeFirst()
-        guard let index = states.firstIndex(where: { $0.id == next.id }) else { return startNext() }
+        guard running == nil else { return }
+        while !waiting.isEmpty {
+            let next = waiting.removeFirst()
+            guard let index = states.firstIndex(where: { $0.id == next.id }) else { continue }
+            let searching = next.asked && states[index].failure == .missingCLI && shellPath == nil
+            startCheck(at: index, searching: searching)
+            return
+        }
+    }
+
+    private func startCheck(at index: Int, searching: Bool) {
         let profile = states[index].profile
-        let searching = next.asked && states[index].failure == .missingCLI && shellPath == nil
         states[index].attempted = Date()
-        let cancellation = BoundedProcessCancellation()
-        running = (next.id, cancellation)
+        let ticket = BoundedProcessCancellation()
+        running = (profile.id, ticket)
         let known = shellPath, shell = loginShellPath
         let read = reader ?? Self.reader(apps: Self.apps())
         queue.async { [weak self] in
             let path = searching ? shell() : known
-            let result = read(profile, path, cancellation)
-            DispatchQueue.main.async {
-                guard let self, self.running?.cancellation === cancellation else { return }
+            let result = read(profile, path, ticket)
+            DispatchQueue.main.async { [weak self] in
+                // The same home may have been queued again after cancellation.
+                guard let self, self.running?.cancellation === ticket else { return }
                 self.running = nil
                 if let path { self.shellPath = path }
                 self.finish(profile, result)

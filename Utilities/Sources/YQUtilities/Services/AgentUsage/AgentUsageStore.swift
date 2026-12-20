@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Separate log validation from bounded streaming and batch turn expiry.
 // YQ modification 2026-12-20 — Reconcile streamed readings and isolate log and turn transitions.
+// YQ Software Solutions modification 2026-12-20 — Merge unresolved response coverage with anonymous transcript activity.
 
 import CoreServices
 import Darwin
@@ -55,21 +56,25 @@ final class AgentUsageStore {
 
     /// Any copy with counters resolves the missing usage for that response ID.
     func transcriptActivity(for state: AgentLogState) -> CursorTranscriptActivity {
-        var activity = CursorTranscriptActivity(project: state.project, minutes: state.cursorUnmeteredMinutes,
-                                               modelMinutes: state.cursorUnmeteredModelMinutes,
-                                               undatedThrough: state.cursorUndatedResponseThrough)
+        var minutes = state.cursorUnmeteredMinutes
+        var latest = state.cursorUnmeteredModelMinutes
+        var bound = state.cursorUndatedResponseThrough
         for (id, response) in state.cursorUnmeteredResponses {
-            guard index[CursorReader.usageKey(session: state.session, id: id)] == nil else { continue }
-            if let minute = response.minute {
-                activity.minutes.insert(minute)
-                if !response.model.isEmpty {
-                    activity.modelMinutes[response.model] = max(activity.modelMinutes[response.model] ?? minute, minute)
-                }
-            } else if let through = response.undatedThrough {
-                activity.undatedThrough = max(activity.undatedThrough ?? .distantPast, through)
+            let key = CursorReader.usageKey(session: state.session, id: id)
+            guard index[key] == nil else { continue }
+            switch (response.minute, response.undatedThrough) {
+            case (let minute?, _):
+                minutes.insert(minute)
+                let model = response.model
+                if !model.isEmpty { latest[model] = max(minute, latest[model] ?? minute) }
+            case (nil, let through?):
+                bound = max(bound ?? .distantPast, through)
+            case (nil, nil):
+                continue
             }
         }
-        return activity
+        return CursorTranscriptActivity(project: state.project, minutes: minutes,
+                                        modelMinutes: latest, undatedThrough: bound)
     }
 
     func cursorUsageRevision(for session: String) -> UInt64 { cursorUsageRevisions[session]?.revision ?? 0 }
