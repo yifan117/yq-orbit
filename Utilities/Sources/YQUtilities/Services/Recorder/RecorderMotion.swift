@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Unify sampling and click envelopes, process motion in runs.
+// Modified by YQ Software Solutions on 2026-12-20 — Resolve the latest live click before computing ring progress.
 
 import CoreGraphics
 import Foundation
@@ -569,19 +570,18 @@ enum RecorderMotion {
     /// Requires `clicks` in ascending time order and, when `cursor` is
     /// carried across calls, ascending `time` too.
     static func ringProgress(at time: Double, clicks: [Click], cursor: inout Int) -> Double? {
-        var best: Double?
-        var index = cursor
-        while index < clicks.count {
-            let click = clicks[index]
-            let elapsed = time - click.time
-            if elapsed < 0 { break }
-            index += 1
-            if elapsed > ringDuration { cursor = index; continue }
-            guard click.isDown else { continue }
-            let progress = elapsed / ringDuration
-            // A burst of clicks restarts the same ring instead of stacking.
-            best = min(best ?? progress, progress)
+        // Retire releases as well as presses, but keep the exact last frame.
+        // A burst restarts one ring. Resolve its start before normalising once.
+        var latestPress: Double?
+        for i in clicks.indices.dropFirst(cursor) {
+            let event = clicks[i]
+            if event.time > time { break }
+            if time - event.time > ringDuration {
+                cursor = i + 1
+            } else if event.isDown {
+                latestPress = max(latestPress ?? event.time, event.time)
+            }
         }
-        return best
+        return latestPress.map { (time - $0) / ringDuration }
     }
 }

@@ -220,6 +220,8 @@ struct MetricsTests {
                 OrbitRecordRegressionTests.run(suite)
                 OrbitEncodingRegressionTests.run(suite)
                 OrbitStreamsRegressionTests.run(suite)
+                OrbitCompositionRegressionTests.run(suite)
+                OrbitTapsRegressionTests.run(suite)
             }),
             ("command-bar", {
                 CommandBarFeatureTests.run(suite)

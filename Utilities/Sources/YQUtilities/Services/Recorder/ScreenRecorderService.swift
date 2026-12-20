@@ -298,20 +298,21 @@ private final class RecorderSession: NSObject, RecorderCaptureEngineDelegate, @u
     func captureEngine(_ engine: RecorderCaptureEngine,
                        didOutput sampleBuffer: CMSampleBuffer,
                        of kind: RecorderCaptureEngine.Kind) {
+        func observeStreamSound() {
+            // Keep listening while the writer uses the tap. A tap that never ran
+            // needs the full history. For a running app tap, count only sound after settling.
+            guard !streamHeardSinceTap.value, RecorderAudioProbe.containsSound(sampleBuffer) else { return }
+            streamHeard.raise()
+            let tap = systemAudioTap
+            let counts = RecorderSupport.streamSoundCountsAgainstTap(
+                at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer),
+                hearsOneApp: tap?.hearsOneApp == true,
+                pipelineStart: tap?.pipelineStart ?? 0)
+            if counts { streamHeardSinceTap.raise() }
+        }
+
         if kind == .systemAudio {
-            // The stream keeps listening even when the tap is written: a tap
-            // that stays silent through sound the stream heard has lost its
-            // permission, and the next recording goes back to the stream.
-            if !streamHeardSinceTap.value, RecorderAudioProbe.containsSound(sampleBuffer) {
-                streamHeard.raise()
-                let tap = systemAudioTap
-                let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-                if RecorderSupport.streamSoundCountsAgainstTap(at: time,
-                                                               hearsOneApp: tap?.hearsOneApp == true,
-                                                               pipelineStart: tap?.pipelineStart ?? 0) {
-                    streamHeardSinceTap.raise()
-                }
-            }
+            observeStreamSound()
             if writesTapAudio, !tapReaderLost.value { return }
         }
         append(sampleBuffer, kind: kind)
