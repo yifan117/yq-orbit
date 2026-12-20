@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Rework clipboard matching, cache reuse and edit storage limits.
 
 import AppKit
 import Carbon.HIToolbox
@@ -509,29 +510,31 @@ enum ClipboardHistoryEditing {
                                 ageExemptIDs: Set<UUID> = [],
                                 now: Date = Date(),
                                 textByteLimit: Int = maxStoredTextUTF8Bytes) -> [ClipboardHistoryEntry] {
-        var remainingBytes = max(0, textByteLimit)
-        func retained(_ candidates: [ClipboardHistoryEntry], limit: Int?) -> [ClipboardHistoryEntry] {
-            var result: [ClipboardHistoryEntry] = []
-            for entry in candidates {
-                if let limit, result.count >= limit { break }
-                let byteCount = entry.kind == .text ? entry.text.utf8.count : 0
-                guard byteCount <= remainingBytes else { continue }
-                remainingBytes -= byteCount
-                result.append(entry)
-            }
-            return result
+        let cutoff = retentionDays > 0 ? now.addingTimeInterval(-86_400 * Double(retentionDays)) : nil
+        var kept: [ClipboardHistoryEntry] = []
+        var available = max(0, textByteLimit)
+
+        func keepIfItFits(_ entry: ClipboardHistoryEntry) {
+            let cost = entry.kind == .text ? entry.text.utf8.count : 0
+            guard cost <= available else { return }
+            available -= cost
+            kept.append(entry)
         }
-        let pinned = retained(entries.filter(\.isPinned), limit: nil)
-        let recentLimitOrNil = recentLimit <= 0 ? nil : recentLimit
-        let cutoff = retentionDays > 0
-            ? now.addingTimeInterval(-Double(retentionDays) * 86_400)
-            : nil
-        let recent = retained(entries.filter { entry in
-            guard !entry.isPinned else { return false }
-            guard let cutoff, !ageExemptIDs.contains(entry.id) else { return true }
-            return entry.copiedAt >= cutoff
-        }, limit: recentLimitOrNil)
-        return pinned + recent
+
+        // Walk the original list twice so neither group needs a temporary
+        // array. Rejected entries consume neither a recent slot nor bytes.
+        for entry in entries where entry.isPinned {
+            keepIfItFits(entry)
+        }
+        let pinCount = kept.count
+        for entry in entries where !entry.isPinned {
+            if recentLimit > 0 && kept.count - pinCount == recentLimit { break }
+            if let cutoff, !ageExemptIDs.contains(entry.id) {
+                guard entry.copiedAt >= cutoff else { continue }
+            }
+            keepIfItFits(entry)
+        }
+        return kept
     }
 
     static func preservesPinnedEntries(from original: [ClipboardHistoryEntry],
@@ -550,7 +553,7 @@ enum ClipboardHistoryEditing {
     /// a pin or an edit that fails this check would lose a pinned entry.
     static func pinnedEntriesFit(_ entries: [ClipboardHistoryEntry],
                                  byteLimit: Int = maxEncodedHistoryBytes) -> Bool {
-        entriesFit(entries.filter(\.isPinned), byteLimit: byteLimit)
+        entriesFit(entries.lazy.filter(\.isPinned), byteLimit: byteLimit)
     }
 
     /// Earlier oversized entries are skipped, just as they are when saving.
@@ -558,42 +561,56 @@ enum ClipboardHistoryEditing {
                                 byteLimit: Int = maxEncodedHistoryBytes) -> Bool {
         let ordered = entries.filter(\.isPinned) + entries.filter { !$0.isPinned }
         guard let index = ordered.firstIndex(where: { $0.id == id }) else { return false }
-        return entriesFit(Array(ordered[...index]), byteLimit: byteLimit, requiringOnly: id)
+        return entriesFit(ordered[...index], byteLimit: byteLimit, requiringOnly: id)
     }
 
-    private struct EncodingBudget {
-        let limit: Int
-        private(set) var size = 2 // Opening and closing brackets.
+    // Preflight and persistence must make the same decision for each row.
+    // Nil means skip this row. An encoder error invalidates the whole attempt.
+    private struct HistoryEncoder {
+        private let encoder = JSONEncoder()
+        private var remaining: Int
+        private var separatorBytes = 0
 
-        mutating func reserve(_ bytes: Int) -> Bool {
-            let additional = bytes + (size == 2 ? 0 : 1)
-            guard additional <= limit - size else { return false }
-            size += additional
-            return true
+        init(byteLimit: Int) {
+            remaining = byteLimit - 2 // Reserve both array brackets.
+        }
+
+        mutating func admit(_ entry: ClipboardHistoryEntry) throws -> Data? {
+            let bytes = try encoder.encode(entry)
+            guard bytes.count <= remaining - separatorBytes else { return nil }
+            remaining -= bytes.count + separatorBytes
+            separatorBytes = 1
+            return bytes
         }
     }
 
-    private static func entriesFit(_ entries: [ClipboardHistoryEntry], byteLimit: Int,
-                                   requiringOnly id: UUID? = nil) -> Bool {
+    private static func entriesFit(_ entries: some Collection<ClipboardHistoryEntry>,
+                                   byteLimit: Int, requiringOnly id: UUID? = nil) -> Bool {
         guard byteLimit >= 2 else { return false }
-        // JSON escaping turns one UTF-8 byte into at most six, and an entry's
-        // other fields stay well under 512 bytes, so a small set is
-        // never encoded on the main thread just to be measured.
-        let rawBound = entries.reduce(0) { (total: Int, entry: ClipboardHistoryEntry) -> Int in
-            let paths = entry.filePaths.reduce(0) { $0 + $1.utf8.count + 3 }
-            let optional = (entry.imageFile?.utf8.count ?? 0) + (entry.note?.utf8.count ?? 0)
-            let source = entry.sourceBundleID?.utf8.count ?? 0
-            let hash = entry.imageHash?.utf8.count ?? 0
-            return total + 512 + entry.text.utf8.count + optional + paths + source + hash
-        }
-        guard rawBound > (byteLimit - 2) / 6 else { return true }
-        let encoder = JSONEncoder()
-        var budget = EncodingBudget(limit: byteLimit)
+        // Allow six bytes per input byte for JSON escapes and ample room for
+        // fixed fields. Only histories near the limit need exact encoding.
+        var allowance = (byteLimit - 2) / 6
         for entry in entries {
-            guard let encoded = try? encoder.encode(entry) else { return false }
-            if !budget.reserve(encoded.count), id == nil || entry.id == id { return false }
+            allowance -= 512 + entry.text.utf8.count
+            allowance -= entry.imageFile?.utf8.count ?? 0
+            allowance -= entry.imageHash?.utf8.count ?? 0
+            allowance -= entry.sourceBundleID?.utf8.count ?? 0
+            allowance -= entry.note?.utf8.count ?? 0
+            for path in entry.filePaths { allowance -= path.utf8.count + 3 }
+            if allowance < 0 { break }
         }
-        return true
+        if allowance >= 0 { return true }
+
+        var encoder = HistoryEncoder(byteLimit: byteLimit)
+        do {
+            for entry in entries {
+                let fits = try encoder.admit(entry) != nil
+                if !fits && (id == nil || entry.id == id) { return false }
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// Encodes a readable snapshot without ever writing a file the next
@@ -603,24 +620,22 @@ enum ClipboardHistoryEditing {
     static func encodedHistory(_ entries: [ClipboardHistoryEntry],
                                byteLimit: Int = maxEncodedHistoryBytes) -> EncodedHistory? {
         guard byteLimit >= 2 else { return nil }
-        let encoder = JSONEncoder()
-        let ordered = entries.filter(\.isPinned) + entries.filter { !$0.isPinned }
+        var encoder = HistoryEncoder(byteLimit: byteLimit)
         var retained: [ClipboardHistoryEntry] = []
-        var encodedEntries: [Data] = []
-        var budget = EncodingBudget(limit: byteLimit)
-
-        for entry in ordered {
-            guard let encoded = try? encoder.encode(entry) else { return nil }
-            guard budget.reserve(encoded.count) else { continue }
-            retained.append(entry)
-            encodedEntries.append(encoded)
-        }
-
-        var data = Data(capacity: budget.size)
-        data.append(0x5B)
-        for (index, encoded) in encodedEntries.enumerated() {
-            if index > 0 { data.append(0x2C) }
-            data.append(encoded)
+        var data = Data([0x5B])
+        do {
+            // Append each accepted row immediately instead of retaining all
+            // its encoded bytes alongside the finished snapshot.
+            for pinned in [true, false] {
+                for entry in entries where entry.isPinned == pinned {
+                    guard let bytes = try encoder.admit(entry) else { continue }
+                    if !retained.isEmpty { data.append(0x2C) }
+                    data.append(bytes)
+                    retained.append(entry)
+                }
+            }
+        } catch {
+            return nil
         }
         data.append(0x5D)
         return EncodedHistory(entries: retained, data: data)
@@ -795,85 +810,82 @@ struct ClipboardHistorySearchCandidate: Equatable {
 }
 
 struct ClipboardHistorySearchCache {
-    private var foldedEntries: [UUID: ClipboardHistorySearchFolded] = [:]
-    private var cachedCandidates: [ClipboardHistorySearchCandidate] = []
-    private var cachedStamp: Int?
-    private var cachedImageLabel: String?
+    // Row positions and pin flags expire together. Folds can outlive those
+    // rows, but only while the full searchable source for the ID still agrees.
+    private struct Rows {
+        let stamp: Int
+        let candidates: [ClipboardHistorySearchCandidate]
+    }
 
-    var cachedEntryCount: Int { foldedEntries.count }
-    var candidateCount: Int { cachedCandidates.count }
+    private var rows: Rows?
+    private var imageLabel: String?
+    private var folds: [UUID: ClipboardHistorySearchFolded] = [:]
     private(set) var foldCount = 0
+
+    var cachedEntryCount: Int { folds.count }
+    var candidateCount: Int { rows?.candidates.count ?? 0 }
 
     mutating func candidates(for entries: [ClipboardHistoryEntry],
                              stamp: Int,
                              imageLabel: String) -> [ClipboardHistorySearchCandidate] {
-        if cachedStamp == stamp && cachedImageLabel == imageLabel {
-            return cachedCandidates
+        if let rows, rows.stamp == stamp, self.imageLabel == imageLabel {
+            return rows.candidates
         }
 
-        if entries.isEmpty {
-            clear()
-            cachedStamp = stamp
-            cachedImageLabel = imageLabel
-            return []
-        }
-
-        var nextFolded: [UUID: ClipboardHistorySearchFolded] = [:]
-        nextFolded.reserveCapacity(entries.count)
-
-        let candidates = entries.enumerated().map { index, entry in
-            let source = entry.searchableText(imageLabel: imageLabel)
-            let folded: ClipboardHistorySearchFolded
-            if let existing = foldedEntries[entry.id], existing.source == source {
-                folded = existing
-            } else {
-                folded = ClipboardHistorySearchFolded(source: source)
-                foldCount += 1
-            }
-            nextFolded[entry.id] = folded
-            return ClipboardHistorySearchCandidate(index: index,
-                                                   isPinned: entry.isPinned,
-                                                   normalizedText: folded.normalizedText,
-                                                   words: folded.words,
-                                                   isIndexTruncated: !folded.isComplete)
-        }
-
-        foldedEntries = nextFolded
-        cachedStamp = stamp
-        cachedImageLabel = imageLabel
-        cachedCandidates = candidates
+        let candidates = refresh(entries, label: imageLabel, buildRows: true)
+        self.imageLabel = imageLabel
+        rows = Rows(stamp: stamp, candidates: candidates)
         return candidates
     }
 
     mutating func prune(keeping entries: [ClipboardHistoryEntry], imageLabel: String? = nil) {
-        if entries.isEmpty {
-            clear()
-            return
-        }
-        guard !foldedEntries.isEmpty || !cachedCandidates.isEmpty else { return }
-        guard let label = imageLabel ?? cachedImageLabel else { return }
-        cachedCandidates.removeAll()
-        cachedStamp = nil
+        guard !entries.isEmpty else { return clear() }
+        guard !folds.isEmpty, let label = imageLabel ?? self.imageLabel else { return }
+        rows = nil
+        _ = refresh(entries, label: label, buildRows: false)
+    }
+
+    // Both paths drop removed IDs and compare the same source. Pruning
+    // never folds new text or builds candidates ahead of the next search.
+    private mutating func refresh(_ entries: [ClipboardHistoryEntry], label: String,
+                                  buildRows: Bool) -> [ClipboardHistorySearchCandidate] {
         var retained: [UUID: ClipboardHistorySearchFolded] = [:]
-        retained.reserveCapacity(foldedEntries.count)
-        for entry in entries {
-            if let existing = foldedEntries[entry.id],
-               existing.source == entry.searchableText(imageLabel: label) {
-                retained[entry.id] = existing
+        retained.reserveCapacity(buildRows ? entries.count : min(entries.count, folds.count))
+        var candidates: [ClipboardHistorySearchCandidate] = []
+        if buildRows { candidates.reserveCapacity(entries.count) }
+
+        for (index, entry) in entries.enumerated() {
+            let cached = folds[entry.id]
+            guard buildRows || cached != nil else { continue }
+            let source = entry.searchableText(imageLabel: label)
+            let fold: ClipboardHistorySearchFolded
+            if let cached, cached.source == source {
+                fold = cached
+            } else {
+                guard buildRows else { continue }
+                fold = ClipboardHistorySearchFolded(source: source)
+                foldCount += 1
+            }
+            retained[entry.id] = fold
+            if buildRows {
+                candidates.append(ClipboardHistorySearchCandidate(
+                    index: index, isPinned: entry.isPinned, normalizedText: fold.normalizedText,
+                    words: fold.words, isIndexTruncated: !fold.isComplete
+                ))
             }
         }
-        foldedEntries = retained
+        folds = retained
+        return candidates
     }
 
     func isCached(id: UUID) -> Bool {
-        foldedEntries[id] != nil
+        folds[id] != nil
     }
 
     mutating func clear() {
-        foldedEntries.removeAll()
-        cachedCandidates.removeAll()
-        cachedStamp = nil
-        cachedImageLabel = nil
+        rows = nil
+        imageLabel = nil
+        folds.removeAll()
     }
 }
 
@@ -881,44 +893,78 @@ enum ClipboardHistorySearchSurface: Hashable { case quick, view(UUID), commandBa
 typealias ClipboardHistorySearchResults = (query: String, stamp: Int, imageLabel: String, result: [ClipboardHistoryEntry])
 
 enum ClipboardHistorySearch {
+    private struct Query {
+        let phrase: String
+        // Each distinct term needs one substring and word lookup. Repetitions
+        // still contribute to the score, and the phrase keeps its spacing.
+        let frequencies: [String: Int]
+
+        init(_ raw: String) {
+            phrase = normalized(raw)
+            frequencies = searchTokens(for: phrase).reduce(into: [:]) { counts, token in
+                counts[token, default: 0] += 1
+            }
+        }
+
+        func accepts(_ text: String) -> Bool {
+            frequencies.keys.allSatisfy { text.contains($0) }
+        }
+
+        func relevance(in text: String, words: Set<String>?) -> Int {
+            var points = 0
+            if text.contains(phrase) { points += 700 }
+            if text.hasPrefix(phrase) { points += 900 }
+            if words != nil && text == phrase { points += 1_200 }
+
+            // Without a complete index, only substring evidence is reliable.
+            for (term, count) in frequencies {
+                if words?.contains(term) == true {
+                    points += count * 140
+                } else if words?.contains(where: { $0.hasPrefix(term) }) == true {
+                    points += count * 80
+                } else {
+                    points += count * 40
+                }
+            }
+            return points
+        }
+    }
+
     static func rankedIndexes(candidates: [ClipboardHistorySearchCandidate],
                               matching query: String,
                               completeText: ((Int) -> String)? = nil,
                               isCancelled: () -> Bool = { false }) -> [Int] {
-        let normalizedQuery = normalized(query)
-        let tokens = queryTokens(normalizedQuery)
-        guard !tokens.isEmpty else { return candidates.map(\.index) }
+        let request = Query(query)
+        guard !request.frequencies.isEmpty else { return candidates.map(\.index) }
 
-        var matches: [(index: Int, score: Int)] = []
-        for candidate in candidates {
-            if isCancelled() { return [] }
-            // Hold at most one document's full fold and word set during the background pass.
-            let full = candidate.isIndexTruncated ? completeText.map { normalized($0(candidate.index)) } : nil
-            let text = full ?? candidate.normalizedText
-            guard tokens.allSatisfy({ text.contains($0) }) else { continue }
-            if isCancelled() { return [] }
-            let score = score(for: text, words: full.map { words(in: $0) } ?? candidate.words,
-                              normalizedQuery: normalizedQuery, tokens: tokens, isPinned: candidate.isPinned)
-            matches.append((candidate.index, score))
+        var hits: [(index: Int, points: Int)] = []
+        for row in candidates {
+            guard !isCancelled() else { return [] }
+            // Keep the deferred fold local to this row. Only matching rows
+            // need a full word set, which can be much larger than the index.
+            let fullText = row.isIndexTruncated ? completeText?(row.index) : nil
+            let text = fullText.map(normalized) ?? row.normalizedText
+            guard request.accepts(text) else { continue }
+            guard !isCancelled() else { return [] }
+            let vocabulary = fullText == nil ? row.words : words(in: text)
+            let points = request.relevance(in: text, words: vocabulary) + (row.isPinned ? 30 : 0)
+            hits.append((row.index, points))
         }
-        return matches.sorted {
-            $0.score == $1.score ? $0.index < $1.index : $0.score > $1.score
-        }.map(\.index)
+        hits.sort { lhs, rhs in
+            if lhs.points != rhs.points { return lhs.points > rhs.points }
+            return lhs.index < rhs.index
+        }
+        return hits.map(\.index)
     }
 
     static func matches(_ text: String, query: String) -> Bool {
-        let normalizedQuery = normalized(query)
-        let tokens = queryTokens(normalizedQuery)
-        guard !tokens.isEmpty else { return true }
-        let normalizedText = normalized(text)
-        return tokens.allSatisfy { normalizedText.contains($0) }
+        let request = Query(query)
+        return request.frequencies.isEmpty || request.accepts(normalized(text))
     }
 
     /// Non-empty search tokens from a raw query, split by whitespace.
     static func searchTokens(for query: String) -> [String] {
-        query.split(whereSeparator: \.isWhitespace)
-            .map(String.init)
-            .filter { !$0.isEmpty }
+        query.split(whereSeparator: \.isWhitespace).map(String.init)
     }
 
     /// Finds all matching character ranges in `text` for the given tokens,
@@ -944,43 +990,7 @@ enum ClipboardHistorySearch {
     }
 
     static func words(in normalizedText: String) -> Set<String> {
-        Set(normalizedText.split(whereSeparator: \.isWhitespace).map(String.init))
-    }
-
-    private static func score(for text: String,
-                              words: Set<String>?,
-                              normalizedQuery: String,
-                              tokens: [String],
-                              isPinned: Bool) -> Int {
-        var score = isPinned ? 30 : 0
-        if words != nil && text == normalizedQuery { score += 1_200 }
-        if text.hasPrefix(normalizedQuery) { score += 900 }
-        if text.contains(normalizedQuery) { score += 700 }
-
-        for token in tokens {
-            // Only the opening of a long entry is indexed, so word boundaries
-            // seen there say nothing about the match itself: every token
-            // inside such an entry scores the same flat match.
-            guard let words else {
-                score += 40
-                continue
-            }
-            if words.contains(token) {
-                score += 140
-            } else if words.contains(where: { $0.hasPrefix(token) }) {
-                score += 80
-            } else {
-                score += 40
-            }
-        }
-        return score
-    }
-
-    private static func queryTokens(_ normalizedQuery: String) -> [String] {
-        normalizedQuery
-            .split(whereSeparator: \.isWhitespace)
-            .map(String.init)
-            .filter { !$0.isEmpty }
+        Set(searchTokens(for: normalizedText))
     }
 
     static func normalized(_ value: String) -> String {

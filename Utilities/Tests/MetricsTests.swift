@@ -36,6 +36,7 @@ struct MetricsTests {
             }),
             ("clipboard", {
                 ClipboardFeatureTests.run(suite)
+                OrbitClipboardRefactorTests.run(suite)
                 OrbitTransferTests.clipboard(suite)
                 PastePlainTests.run(suite)
                 ThumbnailCacheTests.run(suite)
@@ -183,6 +184,7 @@ struct MetricsTests {
                 UtilitiesFeatureTests.run(suite)
                 OrbitFinderRefactorTests.run(suite)
                 TextSnippetExpansionTests.run(suite)
+                OrbitSnippetsRefactorTests.run(suite)
                 QuickTogglesAlertTests.run(suite)
                 MenuPanelHoldContract.run(suite)
                 QuickTogglesQuitAllTests.run(suite)
