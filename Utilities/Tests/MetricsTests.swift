@@ -425,6 +425,8 @@ struct MetricsTests {
                 OrbitSwitchingRegressionTests.run(suite)
                 OrbitFocusRegressionTests.run(suite)
                 OrbitWorkspacesRegressionTests.run(suite)
+                OrbitInventoryRegressionTests.run(suite)
+                OrbitSpacesRegressionTests.run(suite)
             }),
             ("keep-awake", {
                 KeepAwakeCatalogContract.run(suite)

@@ -266,18 +266,22 @@ final class DockClickService {
     /// through) and the Dock takes over; jitter below the slop stays part of
     /// the pending click.
     private func handleDragged(_ event: CGEvent) -> Unmanaged<CGEvent>? {
-        guard let pending = pendingClick else { return Unmanaged.passUnretained(event) }
+        guard let origin = pendingClick?.origin else { return Unmanaged.passUnretained(event) }
         let point = event.location
-        if DockClickSupport.isDragMovement(from: pending.origin, to: point) {
-            pendingClick = nil
-            guard let down = CGEvent(mouseEventSource: CGEventSource(stateID: .hidSystemState),
-                                     mouseType: .leftMouseDown,
-                                     mouseCursorPosition: point,
-                                     mouseButton: .left) else { return nil }
-            down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
-            down.post(tap: .cghidEventTap)
-        }
+        guard DockClickSupport.isDragMovement(from: origin, to: point) else { return nil }
+
+        // Crossing the threshold commits to a drag even if replay fails.
+        pendingClick = nil
+        Self.replayPress(at: point)
         return nil
+    }
+
+    private static func replayPress(at point: CGPoint) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let press = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown,
+                                  mouseCursorPosition: point, mouseButton: .left) else { return }
+        press.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+        press.post(tap: .cghidEventTap)
     }
 
     /// A clean release commits the pending action; the up is swallowed like

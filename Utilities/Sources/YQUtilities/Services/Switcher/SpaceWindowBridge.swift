@@ -315,23 +315,17 @@ enum SpaceWindowBridge {
     /// False when the window server cannot answer, preserving the existing
     /// cross-Space behavior instead of hiding a legitimate window on a guess.
     static func isExcludedFromWindowCycle(_ windowID: CGWindowID) -> Bool {
-        if let tags = windowTags(of: [windowID])?[windowID], tags != 0 {
-            return SpaceHopSupport.isExcludedFromWindowCycle(windowTags: tags)
+        // Other apps can yield zero tags from either API. Prefer the batch
+        // answer when present, and only pay for a second lookup on a miss.
+        func legacyTags() -> UInt64? {
+            guard connection != 0, let getWindowTags else { return nil }
+            var words = [UInt32](repeating: 0, count: 2)
+            guard getWindowTags(connection, windowID, &words, UInt.bitWidth) == .success else { return nil }
+            return UInt64(words[0]) | (UInt64(words[1]) << 32)
         }
-        // The batched query was measured on macOS 27 only. Without its
-        // answer, or with one of zeros, the per-window read keeps the flag
-        // where it answered before; on macOS 27 it reads zeros for other
-        // apps, so nothing hides.
-        guard connection != 0, let getWindowTags else { return false }
-        var tags = [UInt32](repeating: 0, count: 2)
-        return tags.withUnsafeMutableBufferPointer { buffer in
-            guard let base = buffer.baseAddress,
-                  getWindowTags(connection, windowID, base,
-                                MemoryLayout<UnsafeRawPointer>.size * 8) == .success
-            else { return false }
-            return SpaceHopSupport.isExcludedFromWindowCycle(
-                windowTags: UInt64(buffer[0]) | UInt64(buffer[1]) << 32)
-        }
+        let batch = windowTags(of: [windowID])?[windowID] ?? 0
+        let tags = batch == 0 ? legacyTags() ?? 0 : batch
+        return SpaceHopSupport.isExcludedFromWindowCycle(windowTags: tags)
     }
 
     /// The windows among `windowIDs` that the window server hid along with
@@ -648,22 +642,25 @@ enum SpaceWindowBridge {
     /// and resize border. Release only a delivered press, on the same PSN.
     private static func postKeyPress(_ windowID: CGWindowID, psn: inout ProcessSerialNumber) -> FocusAttempt {
         guard let postEventRecord else { return .failed }
-        var targetID = windowID
-        var farPoint = CGPoint(x: 300_000, y: 300_000)
-        for type: UInt8 in [0x01, 0x02] {
-            var record = [UInt8](repeating: 0, count: 0x100)
-            record[0x04] = 0xf8
-            record[0x08] = type
-            record[0x3a] = 0x10
-            withUnsafeBytes(of: &targetID) { record.replaceSubrange(0x3c..<0x3c + $0.count, with: $0) }
-            for offset in [0x10, 0x20] {
-                withUnsafeBytes(of: &farPoint) { record.replaceSubrange(offset..<offset + $0.count, with: $0) }
-            }
-            guard postEventRecord(&psn, &record) == .success else {
-                return type == 0x02 ? .releaseFailed : .failed
-            }
+
+        // Both halves carry the same target and off-screen coordinates.
+        // Give the mutable system call its own copy for each delivery.
+        var template = [UInt8](repeating: 0, count: 0x100)
+        template[0x04] = 0xf8
+        template[0x3a] = 0x10
+        let point = CGPoint(x: 300_000, y: 300_000)
+        template.withUnsafeMutableBytes { bytes in
+            bytes.storeBytes(of: point, toByteOffset: 0x10, as: CGPoint.self)
+            bytes.storeBytes(of: point, toByteOffset: 0x20, as: CGPoint.self)
+            bytes.storeBytes(of: windowID, toByteOffset: 0x3c, as: CGWindowID.self)
         }
-        return .delivered
+        func send(_ type: UInt8) -> Bool {
+            var record = template
+            record[0x08] = type
+            return postEventRecord(&psn, &record) == .success
+        }
+        guard send(0x01) else { return .failed }
+        return send(0x02) ? .delivered : .releaseFailed
     }
 
     @discardableResult

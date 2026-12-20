@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// Added by YQ Software Solutions, 20 December 2026.
+
+import CoreGraphics
+
+enum DockClickSupport {
+    // Policy
+}
+
+// The replay sink records events in memory. It never creates a system source.
+struct CGEventSource { let stateID: CGEventSourceStateID }
+final class CGEvent {
+    static var attempts = 0
+    static var fail = false
+    static var posted: [CGEvent] = []
+    static var beforeReplay: (() -> Void)?
+    let location: CGPoint
+    var marker: Int64?
+    init(_ point: CGPoint) { location = point }
+    init?(mouseEventSource: CGEventSource?, mouseType: CGEventType,
+          mouseCursorPosition: CGPoint, mouseButton: CGMouseButton) {
+        Self.attempts += 1
+        Self.beforeReplay?()
+        precondition(mouseEventSource?.stateID == .hidSystemState)
+        precondition(mouseType == .leftMouseDown && mouseButton == .left)
+        if Self.fail { return nil }
+        location = mouseCursorPosition
+    }
+    func setIntegerValueField(_ field: CGEventField, value: Int64) {
+        precondition(field == .eventSourceUserData)
+        marker = value
+    }
+    func post(tap: CGEventTapLocation) {
+        precondition(tap == .cghidEventTap)
+        Self.posted.append(self)
+    }
+}
+
+final class Click {
+    struct Press { let origin = CGPoint(x: -40, y: 10) }
+    var pendingClick: Press?
+    var commits = 0
+    func commit(_ pending: Press) { commits += 1 }
+    // Handlers
+
+    func check() {
+        let edge = CGEvent(CGPoint(x: -34, y: 10))
+        let drag = CGEvent(CGPoint(x: -34, y: 11))
+        precondition(handleDragged(edge)?.takeUnretainedValue() === edge, "native drag passes through")
+        pendingClick = Press()
+        precondition(handleDragged(edge) == nil && pendingClick != nil && CGEvent.posted.isEmpty,
+                     "a press exactly on the threshold remains a click")
+        precondition(handleUp(edge) == nil && commits == 1 && pendingClick == nil)
+
+        CGEvent.beforeReplay = { [unowned self] in
+            precondition(self.pendingClick == nil, "drop click ownership before attempting replay")
+        }
+        defer { CGEvent.beforeReplay = nil }
+        for (index, failure) in [false, true].enumerated() {
+            pendingClick = Press()
+            CGEvent.fail = failure
+            precondition(handleDragged(drag) == nil, "swallow the crossing event")
+            precondition(handleDragged(drag)?.takeUnretainedValue() === drag, "later drags are native")
+            precondition(handleUp(drag)?.takeUnretainedValue() === drag && commits == 1,
+                         "a drag never commits the click, even on failed replay")
+            precondition(CGEvent.attempts == index + 1, "one replay attempt per drag")
+            precondition(CGEvent.posted.count == 1 && CGEvent.posted.first?.location == drag.location
+                         && CGEvent.posted.first?.marker == Self.syntheticEventMarker,
+                         "post only the successful replay, tagged at the crossing point")
+        }
+    }
+}
+
+Click().check()
+print("Dock drag replay checks passed")

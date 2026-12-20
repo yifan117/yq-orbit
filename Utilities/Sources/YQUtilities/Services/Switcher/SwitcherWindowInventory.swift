@@ -261,19 +261,20 @@ final class SwitcherWindowInventory {
     }
 
     private func confirmedEmptySelection(for generation: UInt64) -> Bool {
-        let isFollowup = emptySelectionRefresh?.generation == generation
-        if let request = emptySelectionRefresh, isFollowup {
-            // If a window event overtook the scan, include the work already known
-            // at its return. Later background traffic cannot prolong this request.
-            if request.isFollowup || (pendingWindowIDs.isEmpty && pendingPIDs.isEmpty && !needsFullRefresh) {
-                return true
-            }
+        let next: EmptySelectionRefresh
+        if let previous = emptySelectionRefresh, previous.generation == generation {
+            // Bound the shortcut to one catch-up scan, even under continuous traffic.
+            guard !previous.isFollowup else { return true }
+            guard !pendingWindowIDs.isEmpty || !pendingPIDs.isEmpty || needsFullRefresh else { return true }
+            next = EmptySelectionRefresh(generation: generation, isFollowup: true,
+                                         discoveries: Set(pendingWindowIDs.keys))
+        } else {
+            // A new shortcut can precede its window notification.
+            next = EmptySelectionRefresh(generation: generation, isFollowup: false, discoveries: [])
         }
-        // The shortcut can beat even the notification that introduces a new window.
-        let discoveries = isFollowup ? Set(pendingWindowIDs.keys) : []
-        emptySelectionRefresh = EmptySelectionRefresh(generation: generation, isFollowup: isFollowup,
-                                                     discoveries: discoveries)
-        if discoveries.isEmpty { invalidate() }
+        emptySelectionRefresh = next
+        // A pending discovery initiates its own scan once its owner is resolved.
+        if next.discoveries.isEmpty { invalidate() }
         return false
     }
 
@@ -706,9 +707,13 @@ final class SwitcherWindowInventory {
 
     private func invalidatePendingRefresh() {
         guard let generation = lifetime, !refreshInFlight else { return }
-        // A press waiting on this scan need not pay the background coalescing delay.
-        if let wait = discoveryWait, wait.tickets.isDisjoint(with: pendingWindowIDs.values),
-           !wait.tickets.isDisjoint(with: discoveriesForRefresh.keys), wait.isPending() {
+        func shortcutCanResumeAfterScan() -> Bool {
+            guard let wait = discoveryWait else { return false }
+            // Only expedite a scan once all the shortcut's pending owners have answered.
+            guard wait.tickets.isDisjoint(with: pendingWindowIDs.values) else { return false }
+            return !wait.tickets.isDisjoint(with: discoveriesForRefresh.keys) && wait.isPending()
+        }
+        if shortcutCanResumeAfterScan() {
             pendingRefresh?.cancel()
             pendingRefresh = nil
             refresh()

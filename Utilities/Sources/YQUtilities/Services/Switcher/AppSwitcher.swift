@@ -478,27 +478,22 @@ final class AppSwitcher: ObservableObject {
         }
         invalidateSecureInputReplays()
         unregisterSecureInputActionHotKeys()
-        let snapshot = lifecycleLock.withLock {
-            () -> (runLoop: CFRunLoop?, tap: CFMachPort?, threadExists: Bool) in
-            shouldStopTapThread = true
+
+        // Settle an idle stop in this same critical section. A second lock
+        // acquisition could otherwise clear a thread installed in between.
+        let (port, loop) = lifecycleLock.withLock {
             pendingStartAfterStop = false
             tapLifecycleGeneration &+= 1
-            return (tapRunLoop, tap, tapThread != nil)
+            shouldStopTapThread = tapThread != nil || tapRunLoop != nil
+            return (tap, tapRunLoop)
         }
-        if let tap = snapshot.tap {
-            CGEvent.tapEnable(tap: tap, enable: false)
+        if let port { CGEvent.tapEnable(tap: port, enable: false) }
+        // A thread still starting will observe the stop flag on publication.
+        guard let loop else { return }
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) {
+            CFRunLoopStop(loop)
         }
-        if let runLoop = snapshot.runLoop {
-            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
-                CFRunLoopStop(runLoop)
-            }
-            CFRunLoopWakeUp(runLoop)
-        } else if !snapshot.threadExists {
-            lifecycleLock.withLock {
-                shouldStopTapThread = false
-                tapThread = nil
-            }
-        }
+        CFRunLoopWakeUp(loop)
     }
 
     private func runEventTap() {
@@ -637,10 +632,14 @@ final class AppSwitcher: ObservableObject {
             applyNativeHotkeySuppressionIfTapLive()
             return
         }
-        routeLock.withLock {
+
+        // Retire queued starts and snapshot their owner together. Cancelling a
+        // session re-enters the route lock, so do that after releasing it.
+        let hadSession = routeLock.withLock {
             routePendingStarts.removeAll()
+            return routeSessionActive
         }
-        if sessionActive { cancelSession() }
+        if hadSession { cancelSession() }
         else { releaseSecureInputActionsIfIdle() }
         applyNativeHotkeySuppressionIfTapLive()
         if secureInputHotKeys.isEmpty, !routeLock.withLock({ routeCapturing }) { restoreNativeHotkeys() }

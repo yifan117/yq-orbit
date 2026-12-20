@@ -106,6 +106,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Updated click ring timing and recording audio source selection.
 
+**20 December 2026 · YQ Software Solutions.** Reworked switcher input, Spaces rules, focus restoration and Dock dragging.
+
 **20 December 2026 · YQ Software Solutions.** Reworked launch behaviour, popover placement, Awake controls, keyboard services and scratchpad storage.
 
 **20 December 2026 · YQ Software Solutions.** Updated local usage tracking, provider preferences, account discovery and refresh handling.

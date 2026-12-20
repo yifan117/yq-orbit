@@ -1761,19 +1761,21 @@ fileprivate final class SwitcherPendingWindowClose {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
             self.activationObserver = nil
         }
-        if restoresHiddenApp, !closeWasRequested || windowWasClosed,
-           let revealGeneration,
-           SwitcherSupport.shouldRestoreHiddenApp(
-               revealGeneration: revealGeneration,
-               currentGeneration: WindowActivator.activationGeneration(for: item.pid),
-               appWasReactivated: appWasReactivated
-           ),
-           let app = revealedApp, app.processIdentifier == item.pid, !app.isTerminated,
-           app.isEqual(NSRunningApplication(processIdentifier: item.pid)),
-           usesSpaceHop || !app.isActive {
-            app.hide()
-        }
+        restoreHiddenAppIfNeeded()
         completion(success)
+    }
+
+    private func restoreHiddenAppIfNeeded() {
+        // Keep an unanswered close visible in case a save prompt needs input.
+        guard restoresHiddenApp, !closeWasRequested || windowWasClosed, let revealGeneration else { return }
+        let current = WindowActivator.activationGeneration(for: item.pid)
+        guard SwitcherSupport.shouldRestoreHiddenApp(revealGeneration: revealGeneration,
+                                                     currentGeneration: current,
+                                                     appWasReactivated: appWasReactivated) else { return }
+        guard let app = revealedApp, app.processIdentifier == item.pid, !app.isTerminated,
+              app.isEqual(NSRunningApplication(processIdentifier: item.pid)),
+              usesSpaceHop || !app.isActive else { return }
+        app.hide()
     }
 
     private func canClose() -> Bool {
