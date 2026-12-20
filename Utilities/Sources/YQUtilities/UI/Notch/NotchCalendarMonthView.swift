@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share first-seen event colours across the three calendar grids.
 
 import SwiftUI
+
+private func notchDayColors(_ events: [NotchCalendarEvent]) -> [NotchCalendarColor] {
+    var dots: [NotchCalendarColor] = []
+    for event in events where !dots.contains(event.color) {
+        dots.append(event.color)
+        if dots.count == 3 { break }
+    }
+    return dots
+}
 
 /// The month beside the agenda of a tall island. Its title, the arrows and
 /// Today are in the island's top row.
@@ -50,9 +60,7 @@ struct NotchCalendarMonthView: View {
         let selected = selectedDay.map { calendar.isDate(date, inSameDayAs: $0) } ?? false
         let inMonth = calendar.isDate(date, equalTo: month, toGranularity: .month)
         let dayEvents = NotchCalendarSupport.events(events, on: date)
-        let colors = dayEvents.reduce(into: [NotchCalendarColor]()) { result, event in
-            if result.count < 3 && !result.contains(event.color) { result.append(event.color) }
-        }
+        let colors = notchDayColors(dayEvents)
         return Button { select(date) } label: {
             VStack(spacing: 2) {
                 // The number alone: a formatted day carries the language's suffix,
@@ -122,9 +130,7 @@ struct NotchCalendarWeekStrip: View {
         let isToday = calendar.isDate(date, inSameDayAs: now)
         let selected = selectedDay.map { calendar.isDate(date, inSameDayAs: $0) } ?? false
         let dayEvents = NotchCalendarSupport.events(events, on: date)
-        let colors = dayEvents.reduce(into: [NotchCalendarColor]()) { result, event in
-            if result.count < 3 && !result.contains(event.color) { result.append(event.color) }
-        }
+        let colors = notchDayColors(dayEvents)
         // A second tap on the selected day returns to the coming week.
         return Button { selected ? week() : select(date) } label: {
             VStack(spacing: 2) {
@@ -215,9 +221,7 @@ struct NotchCalendarMonthGrid: View {
         let selected = selectedDay.map { calendar.isDate(date, inSameDayAs: $0) } ?? false
         let inMonth = calendar.isDate(date, equalTo: month, toGranularity: .month)
         let dayEvents = NotchCalendarSupport.events(events, on: date)
-        let colors = dayEvents.reduce(into: [NotchCalendarColor]()) { result, event in
-            if result.count < 3 && !result.contains(event.color) { result.append(event.color) }
-        }
+        let colors = notchDayColors(dayEvents)
         return Button { select(date) } label: {
             VStack(spacing: 0) {
                 Text(calendar.component(.day, from: date), format: .number)

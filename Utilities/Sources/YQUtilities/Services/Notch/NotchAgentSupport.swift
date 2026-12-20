@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: resolve account priorities, expand cards and pair adjacent tiles.
+// Modified by YQ Software Solutions on 2026-12-20. Aggregate metered sessions in one pass.
 
 import CoreGraphics
 import Foundation
@@ -258,17 +259,17 @@ enum NotchAgentSupport {
         case .elapsed:
             return elapsed()
         case .tokens, .cost:
-            let metered = live.filter { $0.provider != .cursor }
-            let partial = metered.count != live.count
-            // What the agent wrote, the count its own window shows; the
-            // context it reads again on every call is in the cost.
-            if readout == .tokens {
-                let tokens = metered.reduce(0) { $0 + $1.tokens.output }
-                let prefix = partial ? "≥ " : ""
-                return partial && tokens == 0 ? "—" : prefix + AgentFormat.tokens(tokens)
+            var partial = false
+            var tokens = 0
+            var cost = 0.0
+            for session in live {
+                if session.provider == .cursor { partial = true; continue }
+                if readout == .tokens { tokens += session.tokens.output }
+                else { cost += session.cost }
             }
-            let cost = metered.reduce(0) { $0 + $1.cost }
-            return AgentFormat.cost(cost, partial: partial)
+            if readout == .cost { return AgentFormat.cost(cost, partial: partial) }
+            if partial && tokens == 0 { return "—" }
+            return (partial ? "≥ " : "") + AgentFormat.tokens(tokens)
         case .limit:
             guard let provider = AgentProvider.allCases.first(where: { provider in live.contains { $0.provider == provider } }),
                   let window = focusedLimit(snapshot.limits[provider], focus: focus, now: now) else { return elapsed() }

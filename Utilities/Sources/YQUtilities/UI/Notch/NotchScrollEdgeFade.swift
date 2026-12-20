@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: update both scroll edges from one geometry snapshot.
 
 import SwiftUI
 
@@ -9,22 +10,23 @@ import SwiftUI
 struct NotchScrollEdgeFade: ViewModifier {
     var axis: Axis = .vertical
     var length: CGFloat = 16
-    @State private var beyondStart = false
-    @State private var beyondEnd = false
+    @State private var edges = Edges(start: false, end: false)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         if #available(macOS 15, *) {
             content
                 .onScrollGeometryChange(for: Edges.self) { geometry in
-                    let offset = axis == .vertical ? geometry.contentOffset.y : geometry.contentOffset.x
-                    let visible = axis == .vertical ? geometry.containerSize.height : geometry.containerSize.width
-                    let total = axis == .vertical ? geometry.contentSize.height : geometry.contentSize.width
-                    return Edges(start: offset > 1, end: offset + visible < total - 1)
-                } action: { _, edges in
-                    beyondStart = edges.start
-                    beyondEnd = edges.end
-                }
+                    let origin = geometry.contentOffset
+                    let viewport = geometry.containerSize
+                    let content = geometry.contentSize
+                    func clipped(_ start: CGFloat, _ extent: CGFloat, _ length: CGFloat) -> Edges {
+                        Edges(start: start > 1, end: start + extent < length - 1)
+                    }
+                    return axis == .vertical
+                        ? clipped(origin.y, viewport.height, content.height)
+                        : clipped(origin.x, viewport.width, content.width)
+                } action: { _, current in edges = current }
                 .mask { fadeMask }
         } else {
             content
@@ -37,14 +39,13 @@ struct NotchScrollEdgeFade: ViewModifier {
         let vertical = axis == .vertical
         return Rectangle().fill(.black)
             .overlay(alignment: vertical ? .top : .leading) {
-                fade(toStart: true).opacity(beyondStart ? 1 : 0)
+                fade(toStart: true).opacity(edges.start ? 1 : 0)
             }
             .overlay(alignment: vertical ? .bottom : .trailing) {
-                fade(toStart: false).opacity(beyondEnd ? 1 : 0)
+                fade(toStart: false).opacity(edges.end ? 1 : 0)
             }
             .compositingGroup()
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: beyondStart)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: beyondEnd)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: edges)
     }
 
     /// Erases the mask toward the edge it sits on.

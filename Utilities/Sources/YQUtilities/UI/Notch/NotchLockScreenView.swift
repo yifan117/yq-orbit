@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: resolve active providers from the same snapshot as the lock screen reading.
 
 import AppKit
 import SwiftUI
@@ -387,10 +388,10 @@ struct NotchLockScreenActivities: View {
                 .accessibilityLabel(countdown.ongoing ? text.ongoing : text.next)
             }
         case .agents:
-            let working = AgentProvider.allCases.filter { provider in usage.snapshot.live.contains { $0.provider == provider } }
-            let reading = NotchAgentSupport.stripReading(usage.snapshot, readout: NotchAgentReadout(rawValue: readout) ?? .elapsed,
-                                                         display: NotchAgentLimitDisplay(rawValue: display) ?? .remaining,
-                                                         focus: NotchAgentLimitFocus(rawValue: focus) ?? .mostUsed, now: date)
+            let snapshot = usage.snapshot
+            let working = NotchLiveAgents.providers(in: snapshot.live)
+            let reading = NotchLiveAgents.reading(snapshot, sessions: snapshot.live, readout: readout,
+                                                  display: display, focus: focus, at: date)
             // The agents and their reading only: a project's name stays off
             // a screen anyone can walk up to.
             HStack(spacing: 7) {

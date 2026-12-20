@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: compose reaction and visit tracks from timed poses.
 
 import AppKit
 import QuartzCore
@@ -69,18 +70,19 @@ final class NotchMascotRig: NSObject {
 
     override init() {
         super.init()
-        root.addSublayer(hopper)
-        hopper.addSublayer(squasher)
-        squasher.addSublayer(tilter)
-        for layer in [ears, antenna, bulb, fill, visor, shine] { tilter.addSublayer(layer) }
-        tilter.addSublayer(attention)
-        attention.addSublayer(face)
-        face.addSublayer(leftEye)
-        face.addSublayer(rightEye)
+        let tree: [(CALayer, [CALayer])] = [
+            (root, [hopper]), (hopper, [squasher]), (squasher, [tilter]),
+            (tilter, [ears, antenna, bulb, fill, visor, shine, attention]),
+            (attention, [face]), (face, [leftEye, rightEye]),
+        ]
+        root.actions = Self.noActions
+        fillMask.actions = Self.noActions
         fill.mask = fillMask
-        for layer in [root, hopper, squasher, tilter, attention, face, ears, antenna, bulb, fill, fillMask, visor, shine,
-                      leftEye, rightEye] {
-            layer.actions = Self.noActions
+        for (parent, children) in tree {
+            for child in children {
+                child.actions = Self.noActions
+                parent.addSublayer(child)
+            }
         }
         shine.fillColor = NotchMascotColor.shine.cgColor
         visor.fillColor = NotchMascotColor.visor.cgColor
@@ -123,8 +125,6 @@ final class NotchMascotRig: NSObject {
         let robot = look.style == .robot
         let palette = look.palette
         fill.colors = [palette.light.cgColor, palette.shade.cgColor]
-        fill.startPoint = CGPoint(x: 0.2, y: 0.05)
-        fill.endPoint = CGPoint(x: 0.85, y: 0.95)
         visor.strokeColor = NSColor(UtilityStyle.peach).withAlphaComponent(0.55).cgColor
         visor.lineWidth = 0.75
         fill.startPoint = CGPoint(x: 0.5, y: 0)
@@ -142,29 +142,25 @@ final class NotchMascotRig: NSObject {
             bulb.shadowColor = palette.light.cgColor
             bulb.shadowRadius = max(0.8, size * 0.09)
             bulb.shadowOffset = .zero
-            for eye in [leftEye, rightEye] {
-                eye.fillColor = palette.light.cgColor
-                eye.shadowColor = palette.light.cgColor
-                eye.shadowOpacity = 0.9
-                eye.shadowRadius = max(0.6, size * 0.04)
-                eye.shadowOffset = .zero
-            }
         } else {
             fillMask.path = NotchMascotGeometry.body(look.shape, size: size)
-            for eye in [leftEye, rightEye] {
-                eye.fillColor = NotchMascotColor.ink.cgColor
-                eye.shadowOpacity = 0
-            }
         }
         for layer in [ears, antenna, bulb, visor] { layer.isHidden = !robot }
         shine.path = NotchMascotGeometry.shine(look.face, size: size)
         shine.isHidden = robot
-        let face = look.face
         let side = size * 0.4
-        leftEye.frame = CGRect(x: face.leftEye.x * size - side / 2, y: face.leftEye.y * size - side / 2, width: side, height: side)
-        rightEye.frame = CGRect(x: face.rightEye.x * size - side / 2, y: face.rightEye.y * size - side / 2, width: side, height: side)
-        leftEye.contentsScale = scale
-        rightEye.contentsScale = scale
+        for (eye, center) in [(leftEye, look.face.leftEye), (rightEye, look.face.rightEye)] {
+            eye.frame = CGRect(x: center.x * size - side / 2, y: center.y * size - side / 2,
+                               width: side, height: side)
+            eye.contentsScale = scale
+            eye.fillColor = (robot ? palette.light : NotchMascotColor.ink).cgColor
+            eye.shadowOpacity = robot ? 0.9 : 0
+            if robot {
+                eye.shadowColor = palette.light.cgColor
+                eye.shadowRadius = max(0.6, size * 0.04)
+                eye.shadowOffset = .zero
+            }
+        }
         apply(mood.expression, animated: false)
     }
 
@@ -215,20 +211,18 @@ final class NotchMascotRig: NSObject {
                 morph.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.3, 1)
                 layer.add(morph, forKey: "morph")
             }
-            let glance = CASpringAnimation(keyPath: "transform")
-            glance.fromValue = face.presentation()?.transform ?? face.transform
-            glance.toValue = gaze
-            glance.damping = 16
-            glance.stiffness = 260
-            glance.duration = glance.settlingDuration
-            face.add(glance, forKey: "gaze")
-            let lean = CASpringAnimation(keyPath: "transform")
-            lean.fromValue = tilter.presentation()?.transform ?? tilter.transform
-            lean.toValue = tilt
-            lean.damping = 12
-            lean.stiffness = 200
-            lean.duration = lean.settlingDuration
-            tilter.add(lean, forKey: "tilt")
+            func spring(_ layer: CALayer, to target: CATransform3D, key: String,
+                        damping: CGFloat, stiffness: CGFloat) {
+                let motion = CASpringAnimation(keyPath: "transform")
+                motion.fromValue = layer.presentation()?.transform ?? layer.transform
+                motion.toValue = target
+                motion.damping = damping
+                motion.stiffness = stiffness
+                motion.duration = motion.settlingDuration
+                layer.add(motion, forKey: key)
+            }
+            spring(face, to: gaze, key: "gaze", damping: 16, stiffness: 260)
+            spring(tilter, to: tilt, key: "tilt", damping: 12, stiffness: 200)
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -244,29 +238,26 @@ final class NotchMascotRig: NSObject {
     /// keeps on its own stays as it was.
     func turn(to mood: NotchMascotMood, at time: CFTimeInterval) {
         guard size > 0 else { return }
-        let from = self.mood.expression, to = mood.expression
-        for (layer, eyes, right) in [(leftEye, (from.left, to.left), false), (rightEye, (from.right, to.right), true)] {
-            let morph = CABasicAnimation(keyPath: "path")
-            morph.fromValue = eyePath(eyes.0, right: right)
-            morph.toValue = eyePath(eyes.1, right: right)
-            morph.beginTime = time
-            morph.duration = reduceMotion ? 0.01 : 0.22
-            morph.fillMode = .both
-            morph.isRemovedOnCompletion = false
-            layer.add(morph, forKey: "turn")
+        func hold(_ layer: CALayer, _ property: String, _ start: Any, _ end: Any) {
+            let change = CABasicAnimation(keyPath: property)
+            change.duration = reduceMotion ? 0.01 : 0.22
+            change.beginTime = time
+            change.fillMode = .both
+            change.isRemovedOnCompletion = false
+            change.fromValue = start
+            change.toValue = end
+            layer.add(change, forKey: "turn")
         }
-        for (layer, from, to) in [(face, gazeTransform(from.gaze), gazeTransform(to.gaze)),
-                                  (tilter, CATransform3DMakeRotation(from.tilt, 0, 0, 1),
-                                   CATransform3DMakeRotation(to.tilt, 0, 0, 1))] {
-            let move = CABasicAnimation(keyPath: "transform")
-            move.fromValue = NSValue(caTransform3D: from)
-            move.toValue = NSValue(caTransform3D: to)
-            move.beginTime = time
-            move.duration = reduceMotion ? 0.01 : 0.22
-            move.fillMode = .both
-            move.isRemovedOnCompletion = false
-            layer.add(move, forKey: "turn")
+        let base = self.mood.expression
+        let next = mood.expression
+        hold(leftEye, "path", eyePath(base.left, right: false), eyePath(next.left, right: false))
+        hold(rightEye, "path", eyePath(base.right, right: true), eyePath(next.right, right: true))
+        func rotation(_ expression: NotchMascotExpression) -> NSValue {
+            NSValue(caTransform3D: CATransform3DMakeRotation(expression.tilt, 0, 0, 1))
         }
+        hold(face, "transform", NSValue(caTransform3D: gazeTransform(base.gaze)),
+             NSValue(caTransform3D: gazeTransform(next.gaze)))
+        hold(tilter, "transform", rotation(base), rotation(next))
     }
 
     /// Back to its own face at rest, with every motion taken off.
@@ -318,49 +309,54 @@ final class NotchMascotRig: NSObject {
     func attend(to target: CGPoint, hold: TimeInterval? = nil) {
         guard size > 0, !reduceMotion else { return }
         attended = CACurrentMediaTime()
-        let from = attention.presentation()?.transform ?? attention.transform
-        let to = CATransform3DMakeTranslation(target.x * size, target.y * size, 0)
-        let look = CAKeyframeAnimation(keyPath: "transform")
-        let settle = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.3, 1)
-        if let hold {
-            let move = 0.16, back = 0.34
-            let total = move + max(0, hold) + back
-            look.values = [from, to, to, CATransform3DIdentity].map { NSValue(caTransform3D: $0) }
-            look.keyTimes = [0, move / total, (total - back) / total, 1].map { NSNumber(value: $0) }
-            look.timingFunctions = [settle, CAMediaTimingFunction(name: .linear),
-                                    CAMediaTimingFunction(name: .easeInEaseOut)]
-            look.duration = total
-        } else {
-            look.values = [from, to].map { NSValue(caTransform3D: $0) }
-            look.timingFunction = settle
-            look.duration = 0.2
-        }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        attention.transform = hold == nil ? to : CATransform3DIdentity
-        attention.add(look, forKey: "attention")
-        CATransaction.commit()
+        moveEyes(toward: gazeTransform(target), returnAfter: hold)
     }
 
-    /// Its eyes come back to the face it keeps, after `delay`.
     func lookAhead(after delay: TimeInterval = 0) {
         guard size > 0 else { return }
-        let from = attention.presentation()?.transform ?? attention.transform
+        moveEyes(toward: nil, returnAfter: delay)
+    }
+
+    private func moveEyes(toward target: CATransform3D?, returnAfter hold: TimeInterval?) {
+        let current = attention.presentation()?.transform ?? attention.transform
+        let rest = CATransform3DIdentity
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        attention.transform = CATransform3DIdentity
-        if !reduceMotion, !CATransform3DIsIdentity(from) {
-            let back = CAKeyframeAnimation(keyPath: "transform")
-            let total = max(0, delay) + 0.34
-            back.values = [from, from, CATransform3DIdentity].map { NSValue(caTransform3D: $0) }
-            back.keyTimes = [0, NSNumber(value: max(0, delay) / total), 1]
-            back.timingFunctions = [CAMediaTimingFunction(name: .linear), CAMediaTimingFunction(name: .easeInEaseOut)]
-            back.duration = total
-            attention.add(back, forKey: "attention")
-        } else {
+        defer { CATransaction.commit() }
+        attention.transform = hold == nil ? (target ?? rest) : rest
+        if target == nil && (reduceMotion || CATransform3DIsIdentity(current)) {
             attention.removeAnimation(forKey: "attention")
+            return
         }
-        CATransaction.commit()
+
+        let motion = CAKeyframeAnimation(keyPath: "transform")
+        let settle = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.3, 1)
+        var poses = [current]
+        if let target { poses.append(target) }
+        if let hold {
+            let approach = target == nil ? 0.0 : 0.16
+            let delay = max(0, hold)
+            let duration = approach + delay + 0.34
+            var times = [0.0]
+            var easing: [CAMediaTimingFunction] = []
+            if target != nil {
+                times.append(approach / duration)
+                easing.append(settle)
+            }
+            let release = target == nil ? delay : duration - 0.34
+            times.append(contentsOf: [release / duration, 1])
+            poses.append(contentsOf: [target ?? current, rest])
+            easing.append(CAMediaTimingFunction(name: .linear))
+            easing.append(CAMediaTimingFunction(name: .easeInEaseOut))
+            motion.duration = duration
+            motion.keyTimes = times.map { NSNumber(value: $0) }
+            motion.timingFunctions = easing
+        } else {
+            motion.duration = 0.2
+            motion.timingFunction = settle
+        }
+        motion.values = poses.map { NSValue(caTransform3D: $0) }
+        attention.add(motion, forKey: "attention")
     }
 
     // MARK: Cues
@@ -375,10 +371,8 @@ final class NotchMascotRig: NSObject {
             hop(height: size * 0.28)
             flashFace(.happy, duration: 1)
         case .glance:
-            let dart = CAKeyframeAnimation(keyPath: "transform.translation.x")
-            dart.values = [0, size * 0.07, -size * 0.06, 0]
-            dart.keyTimes = [0, 0.3, 0.7, 1]
-            dart.duration = 0.42
+            let dart = curve("transform.translation.x", 0.42,
+                             [(0, 0), (0.3, size * 0.07), (0.7, -size * 0.06), (1, 0)])
             dart.isAdditive = true
             dart.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             face.add(dart, forKey: "glance")
@@ -387,21 +381,41 @@ final class NotchMascotRig: NSObject {
         }
     }
 
+    // Pair each sample with its normalised time so a curve cannot get out
+    // of step with its values. Some cues deliberately finish before 1.
+    private typealias Sample = (time: Double, value: CGFloat)
+
+    private func curve(_ property: String, _ duration: TimeInterval, _ samples: [Sample],
+                       start: CFTimeInterval? = nil) -> CAKeyframeAnimation {
+        let result = CAKeyframeAnimation(keyPath: property)
+        result.duration = duration
+        if let start { result.beginTime = start }
+        result.keyTimes = samples.map { NSNumber(value: $0.time) }
+        result.values = samples.map { $0.value }
+        return result
+    }
+
+    private func compress(_ key: String, _ duration: TimeInterval, _ samples: [Sample],
+                          start: CFTimeInterval? = nil, easing: [CAMediaTimingFunctionName] = []) {
+        let motion = curve("transform", duration, samples, start: start)
+        motion.values = samples.map { NSValue(caTransform3D: squashed($0.value)) }
+        if !easing.isEmpty { motion.timingFunctions = easing.map { CAMediaTimingFunction(name: $0) } }
+        squasher.add(motion, forKey: key)
+    }
+
+    private func jumps(_ duration: TimeInterval, _ heights: [Sample]) {
+        let motion = curve("transform.translation.y", duration, heights)
+        motion.isAdditive = true
+        motion.timingFunctions = heights.indices.dropLast().map {
+            CAMediaTimingFunction(name: $0.isMultiple(of: 2) ? .easeOut : .easeIn)
+        }
+        hopper.add(motion, forKey: "hop")
+    }
+
     private func hop(height: CGFloat) {
-        let lift = CAKeyframeAnimation(keyPath: "transform.translation.y")
-        lift.values = [0, -height, 0, -height * 0.3, 0]
-        lift.keyTimes = [0, 0.32, 0.6, 0.78, 1]
-        lift.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeIn),
-                                CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeIn)]
-        lift.duration = 0.62
-        lift.isAdditive = true
-        hopper.add(lift, forKey: "hop")
-        let squash = CAKeyframeAnimation(keyPath: "transform")
-        squash.values = [squashed(0), squashed(-0.12), squashed(0), squashed(0.14), squashed(0), squashed(0.06), squashed(0)]
-            .map { NSValue(caTransform3D: $0) }
-        squash.keyTimes = [0, 0.12, 0.3, 0.62, 0.72, 0.84, 1]
-        squash.duration = 0.62
-        squasher.add(squash, forKey: "squash")
+        jumps(0.62, [(0, 0), (0.32, -height), (0.6, 0), (0.78, -height * 0.3), (1, 0)])
+        compress("squash", 0.62, [(0, 0), (0.12, -0.12), (0.3, 0), (0.62, 0.14),
+                                  (0.72, 0), (0.84, 0.06), (1, 0)])
     }
 
     /// The robot's antenna bulb goes dark while it sleeps and lights again as
@@ -453,44 +467,28 @@ final class NotchMascotRig: NSObject {
     }
 
     private func pop() {
-        let pop = CAKeyframeAnimation(keyPath: "transform")
-        pop.values = [squashed(0), squashed(-0.14), squashed(0.06), squashed(0)].map { NSValue(caTransform3D: $0) }
-        pop.keyTimes = [0, 0.35, 0.7, 1]
-        pop.duration = 0.34
-        squasher.add(pop, forKey: "pop")
+        compress("pop", 0.34, [(0, 0), (0.35, -0.14), (0.7, 0.06), (1, 0)])
     }
 
     private func wobble() {
-        let shake = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-        shake.values = [0, 0.12, -0.1, 0.06, 0]
-        shake.keyTimes = [0, 0.25, 0.5, 0.75, 1]
-        shake.duration = 0.5
-        shake.isAdditive = true
-        tilter.add(shake, forKey: "wobble")
+        let motion = curve("transform.rotation.z", 0.5, [(0, 0), (0.25, 0.12), (0.5, -0.1), (0.75, 0.06), (1, 0)])
+        motion.isAdditive = true
+        tilter.add(motion, forKey: "wobble")
+    }
+
+    private func animateEyes(_ key: String, _ animation: CAKeyframeAnimation) {
+        leftEye.add(animation, forKey: key)
+        rightEye.add(animation, forKey: key)
     }
 
     private func heartbeat(beginTime: CFTimeInterval? = nil) {
-        for eye in [leftEye, rightEye] {
-            let beat = CAKeyframeAnimation(keyPath: "transform.scale")
-            beat.values = [1, 1.3, 1, 1.22, 1]
-            beat.keyTimes = [0, 0.2, 0.45, 0.65, 1]
-            beat.duration = 0.7
-            if let beginTime { beat.beginTime = beginTime }
-            eye.add(beat, forKey: "heartbeat")
-        }
+        animateEyes("heartbeat", curve("transform.scale", 0.7,
+            [(0, 1), (0.2, 1.3), (0.45, 1), (0.65, 1.22), (1, 1)], start: beginTime))
     }
 
-    /// A slow stretch up and back, as a yawn or waking up.
     private func stretch(beginTime: CFTimeInterval, duration: TimeInterval) {
-        let stretch = CAKeyframeAnimation(keyPath: "transform")
-        stretch.values = [squashed(0), squashed(-0.12), squashed(-0.12), squashed(0.05), squashed(0)]
-            .map { NSValue(caTransform3D: $0) }
-        stretch.keyTimes = [0, 0.35, 0.6, 0.82, 1]
-        stretch.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .linear),
-                                   CAMediaTimingFunction(name: .easeIn), CAMediaTimingFunction(name: .easeOut)]
-        stretch.beginTime = beginTime
-        stretch.duration = duration
-        squasher.add(stretch, forKey: "stretch")
+        compress("stretch", duration, [(0, 0), (0.35, -0.12), (0.6, -0.12), (0.82, 0.05), (1, 0)],
+                 start: beginTime, easing: [.easeOut, .linear, .easeIn, .easeOut])
     }
 
     // MARK: Reactions
@@ -530,11 +528,8 @@ final class NotchMascotRig: NSObject {
             hop(height: lift * 0.7)
         case .flash:
             // Squeezed shut, then wide open, as a camera's flash goes off.
-            let blink = CAKeyframeAnimation(keyPath: "transform.scale.y")
-            blink.values = [1, 0.06, 0.06, 1.18, 1]
-            blink.keyTimes = [0, 0.18, 0.42, 0.7, 1]
-            blink.duration = 0.45
-            for eye in [leftEye, rightEye] { eye.add(blink, forKey: "flashBlink") }
+            animateEyes("flashBlink", curve("transform.scale.y", 0.45,
+                [(0, 1), (0.18, 0.06), (0.42, 0.06), (0.7, 1.18), (1, 1)]))
             pop()
             pauseBlinking(for: 0.5, from: nil)
         case .confused:
@@ -561,80 +556,38 @@ final class NotchMascotRig: NSObject {
             // rebound, squashing as it lands and stretching to leave again.
             flashFace(.alert, duration: reaction.length)
             let height = max(1, lift * 0.6)
-            let bounce = CAKeyframeAnimation(keyPath: "transform.translation.y")
-            bounce.values = [0, -height, 0, -height * 0.7, 0, -height * 0.15, 0]
-            bounce.keyTimes = [0, 0.14, 0.32, 0.46, 0.63, 0.75, 0.88]
-            bounce.timingFunctions = (0..<6).map { CAMediaTimingFunction(name: $0 % 2 == 0 ? .easeOut : .easeIn) }
-            bounce.duration = 0.95
-            bounce.isAdditive = true
-            hopper.add(bounce, forKey: "hop")
-            let squash = CAKeyframeAnimation(keyPath: "transform")
-            squash.values = [squashed(0), squashed(-0.12), squashed(0), squashed(0.14), squashed(-0.1), squashed(0),
-                             squashed(0.12), squashed(0), squashed(0.04), squashed(0)]
-                .map { NSValue(caTransform3D: $0) }
-            squash.keyTimes = [0, 0.04, 0.14, 0.32, 0.36, 0.46, 0.63, 0.7, 0.8, 0.88]
-            squash.duration = 0.95
-            squasher.add(squash, forKey: "squash")
+            jumps(0.95, [(0, 0), (0.14, -height), (0.32, 0), (0.46, -height * 0.7),
+                         (0.63, 0), (0.75, -height * 0.15), (0.88, 0)])
+            compress("squash", 0.95, [(0, 0), (0.04, -0.12), (0.14, 0), (0.32, 0.14), (0.36, -0.1),
+                                      (0.46, 0), (0.63, 0.12), (0.7, 0), (0.8, 0.04), (0.88, 0)])
         case .hush:
-            // Eyes shut for a moment as it ducks, then back.
-            let shut = CAKeyframeAnimation(keyPath: "transform.scale.y")
-            shut.values = [1, 0.1, 0.1, 1]
-            shut.keyTimes = [0, 0.22, 0.78, 1]
-            shut.duration = 0.95
-            for eye in [leftEye, rightEye] { eye.add(shut, forKey: "hush") }
-            let duck = CAKeyframeAnimation(keyPath: "transform")
-            duck.values = [squashed(0), squashed(0.1), squashed(0.1), squashed(-0.03), squashed(0)]
-                .map { NSValue(caTransform3D: $0) }
-            duck.keyTimes = [0, 0.25, 0.7, 0.88, 1]
-            duck.duration = 0.95
-            squasher.add(duck, forKey: "duck")
+            animateEyes("hush", curve("transform.scale.y", 0.95, [(0, 1), (0.22, 0.1), (0.78, 0.1), (1, 1)]))
+            compress("duck", 0.95, [(0, 0), (0.25, 0.1), (0.7, 0.1), (0.88, -0.03), (1, 0)])
             pauseBlinking(for: 1, from: nil)
         case .ready:
             flashFace(.determined, duration: 1)
-            // A nod: down a little, up past where it was, and settled.
-            let nod = CAKeyframeAnimation(keyPath: "transform")
-            nod.values = [squashed(0), squashed(0.1), squashed(-0.06), squashed(0)].map { NSValue(caTransform3D: $0) }
-            nod.keyTimes = [0, 0.3, 0.65, 1]
-            nod.duration = 0.5
-            nod.beginTime = now + 0.12
-            squasher.add(nod, forKey: "nod")
+            compress("nod", 0.5, [(0, 0), (0.3, 0.1), (0.65, -0.06), (1, 0)], start: now + 0.12)
         case .groove:
-            // It hears the music: smiling eyes, a bob on every beat and a
-            // lean one way and the other, landing a little squashed.
             flashFace(.happy, duration: reaction.length)
-            let beats = 4
-            let height = max(1, lift * 0.45)
-            var heights: [CGFloat] = [], leans: [CGFloat] = [], squashes: [CATransform3D] = []
-            var times: [NSNumber] = []
-            for step in 0...(beats * 2) {
-                times.append(NSNumber(value: Double(step) / Double(beats * 2)))
-                let up = step % 2 == 1
-                heights.append(up ? -height : 0)
-                leans.append(up ? (step % 4 == 1 ? 0.11 : -0.11) : 0)
-                squashes.append(squashed(up ? -0.05 : step == 0 || step == beats * 2 ? 0 : 0.07))
-            }
-            let bob = CAKeyframeAnimation(keyPath: "transform.translation.y")
-            bob.values = heights
-            bob.keyTimes = times
-            bob.timingFunctions = (0..<(beats * 2)).map {
-                CAMediaTimingFunction(name: $0 % 2 == 0 ? .easeOut : .easeIn)
-            }
-            bob.duration = reaction.length
-            bob.isAdditive = true
-            hopper.add(bob, forKey: "hop")
-            let sway = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-            sway.values = leans
-            sway.keyTimes = times
-            sway.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            sway.duration = reaction.length
-            sway.isAdditive = true
-            tilter.add(sway, forKey: "wobble")
-            let land = CAKeyframeAnimation(keyPath: "transform")
-            land.values = squashes.map { NSValue(caTransform3D: $0) }
-            land.keyTimes = times
-            land.duration = reaction.length
-            squasher.add(land, forKey: "squash")
+            groove(duration: reaction.length, height: max(1, lift * 0.45))
         }
+    }
+
+    private func groove(duration: TimeInterval, height: CGFloat) {
+        // One row per pose drives all three layers.
+        typealias Pose = (time: Double, y: CGFloat, tilt: CGFloat, squeeze: CGFloat)
+        var poses: [Pose] = [(0, 0, 0, 0)]
+        for beat in 1...4 {
+            let landing = Double(beat) / 4
+            poses.append((landing - 0.125, -height, beat.isMultiple(of: 2) ? -0.11 : 0.11, -0.05))
+            poses.append((landing, 0, 0, beat == 4 ? 0 : 0.07))
+        }
+        jumps(duration, poses.map { ($0.time, $0.y) })
+        let lean = curve("transform.rotation.z", duration, poses.map { ($0.time, $0.tilt) })
+        lean.isAdditive = true
+        lean.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        tilter.add(lean, forKey: "wobble")
+        compress("squash", duration, poses.map { ($0.time, $0.squeeze) })
     }
 
     /// Shows another face for a moment and comes back to its own, without
@@ -675,62 +628,44 @@ final class NotchMascotRig: NSObject {
         // for a strip drawn after it, until the island moves on.
         guard now < start + path.duration || (holdsEnd && !reduceMotion) else { return }
         visitEnds = start + path.duration
+        func track(_ property: String, _ values: [Any]) -> CAKeyframeAnimation {
+            let motion = CAKeyframeAnimation(keyPath: property)
+            motion.beginTime = start
+            motion.duration = path.duration
+            motion.values = values
+            if !reduceMotion { motion.keyTimes = path.keyTimes.map { NSNumber(value: $0) } }
+            return motion
+        }
+
         if reduceMotion {
-            // No stroll: it fades in where it would greet, says hello and fades out.
-            let still = CAKeyframeAnimation(keyPath: "position")
-            still.values = [NSValue(point: stand), NSValue(point: stand)]
-            still.duration = path.duration
-            still.beginTime = start
-            root.add(still, forKey: "visit")
+            let position = NSValue(point: stand)
+            root.add(track("position", [position, position]), forKey: "visit")
             if root.position != stand {
-                // Staying on from where it stood, as to react over an
-                // activity, it only fades out at the end.
-                let inPlace = abs((path.x.first ?? .infinity) - stand.x) < 0.5
-                let fade = CAKeyframeAnimation(keyPath: "opacity")
-                fade.values = [inPlace ? 1 : 0, 1, 1, 0]
+                let continuing = path.x.first.map { abs($0 - stand.x) < 0.5 } ?? false
+                let fade = track("opacity", [continuing ? 1 : 0, 1, 1, 0])
                 fade.keyTimes = [0, 0.12, 0.88, 1]
-                fade.duration = path.duration
-                fade.beginTime = start
                 root.add(fade, forKey: "visitFade")
             }
-            if path.greeting.upperBound > path.greeting.lowerBound {
-                flashFace(greeting, duration: path.greeting.upperBound - path.greeting.lowerBound,
-                          beginTime: start + path.greeting.lowerBound)
+        } else {
+            let positions = zip(path.x, path.lift).map { NSValue(point: CGPoint(x: $0, y: baseline - $1)) }
+            let route = track("position", positions)
+            route.calculationMode = .linear
+            if holdsEnd {
+                route.isRemovedOnCompletion = false
+                route.fillMode = .forwards
             }
-            return
+            root.add(route, forKey: "visit")
+            let shapes = path.squash.map { NSValue(caTransform3D: squashed($0)) }
+            squasher.add(track("transform", shapes), forKey: "visit")
+            let gaze = track("transform.translation.x", path.gaze.map { $0 * size })
+            gaze.isAdditive = true
+            face.add(gaze, forKey: "visit")
+            lookAhead()
         }
-        let walk = CAKeyframeAnimation(keyPath: "position")
-        walk.values = zip(path.x, path.lift).map { NSValue(point: CGPoint(x: $0, y: baseline - $1)) }
-        walk.keyTimes = path.keyTimes.map { NSNumber(value: $0) }
-        walk.duration = path.duration
-        walk.beginTime = start
-        walk.calculationMode = .linear
-        if holdsEnd {
-            walk.fillMode = .forwards
-            walk.isRemovedOnCompletion = false
-        }
-        root.add(walk, forKey: "visit")
-        let squash = CAKeyframeAnimation(keyPath: "transform")
-        squash.values = path.squash.map { NSValue(caTransform3D: squashed($0)) }
-        squash.keyTimes = walk.keyTimes
-        squash.duration = path.duration
-        squash.beginTime = start
-        squasher.add(squash, forKey: "visit")
-        let look = CAKeyframeAnimation(keyPath: "transform.translation.x")
-        look.values = path.gaze.map { $0 * size }
-        look.keyTimes = walk.keyTimes
-        look.duration = path.duration
-        look.beginTime = start
-        look.isAdditive = true
-        face.add(look, forKey: "visit")
-        // Its eyes are for the way ahead while it walks.
-        lookAhead()
-        if path.greeting.upperBound > path.greeting.lowerBound {
-            flashFace(greeting, duration: path.greeting.upperBound - path.greeting.lowerBound,
-                      beginTime: start + path.greeting.lowerBound)
-        }
-        // No blink while it walks, as the face it shows is the greeting's.
-        pauseBlinking(for: start + path.duration - now, from: nil)
+        let interval = path.greeting
+        let length = interval.upperBound - interval.lowerBound
+        if length > 0 { flashFace(greeting, duration: length, beginTime: start + interval.lowerBound) }
+        if !reduceMotion { pauseBlinking(for: visitEnds - now, from: nil) }
     }
 
     // MARK: Blinking
@@ -785,11 +720,10 @@ final class NotchMascotRig: NSObject {
         let interval = NotchMascotSupport.blinkInterval(lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
         let delay = max(0, blinksResume - now) + Double.random(in: interval)
         let twice = Double.random(in: 0...1) < 0.18
-        let blink = CAKeyframeAnimation(keyPath: "transform.scale.y")
-        blink.values = twice ? [1, 0.1, 1, 1, 0.1, 1] : [1, 0.1, 1]
-        blink.keyTimes = twice ? [0, 0.2, 0.4, 0.58, 0.78, 1] : [0, 0.45, 1]
-        blink.duration = twice ? 0.44 : 0.17
-        blink.beginTime = now + delay
+        let samples: [Sample] = twice
+            ? [(0, 1), (0.2, 0.1), (0.4, 1), (0.58, 1), (0.78, 0.1), (1, 1)]
+            : [(0, 1), (0.45, 0.1), (1, 1)]
+        let blink = curve("transform.scale.y", twice ? 0.44 : 0.17, samples, start: now + delay)
         // Reduce Motion: the eyes close and open without a motion between.
         if reduceMotion { blink.calculationMode = .discrete }
         // Now and then its eyes wander to one side, and the blink comes as
@@ -1154,27 +1088,28 @@ final class NotchMascotHostView: NSView {
     /// being how high a hop may take it there.
     func playVisit(_ visit: NotchMascotVisit?, path: @autoclosure () -> NotchMascotPath, baseline: CGFloat,
                    stand: CGPoint, lift: CGFloat) {
-        let shift = figureShift
-        let baseline = baseline - shift
-        let stand = CGPoint(x: stand.x, y: stand.y - shift)
+        let offset = figureShift
+        let landing = CGPoint(x: stand.x, y: stand.y - offset)
         guard let visit else {
-            // Ended early while it stands in its place, as when what it
-            // reacted over went away: it stays there rather than leave.
-            if mascot.isVisiting, mascot.stands(at: stand) { mascot.endVisit() }
-            else if !mascot.isVisiting { mascot.clearFinishedVisit() }
+            if !mascot.isVisiting { mascot.clearFinishedVisit() }
+            else if mascot.stands(at: landing) { mascot.endVisit() }
             return
         }
-        guard visit.id != playedVisit else { return }
+        guard playedVisit != visit.id else { return }
         playedVisit = visit.id
-        cameoWork?.cancel(); cameoWork = nil
+        cameoWork?.cancel()
+        cameoWork = nil
         mascot.wake(animated: false)
-        mascot.playVisit(path(), greeting: visit.greeting, baseline: baseline, stand: stand, start: visit.start,
-                         holdsEnd: visit.kind.endsOutOfSight)
+        mascot.playVisit(path(), greeting: visit.greeting, baseline: baseline - offset, stand: landing,
+                         start: visit.start, holdsEnd: visit.kind.endsOutOfSight)
+        scheduleCameo(visit, lift: lift)
+    }
+
+    private func scheduleCameo(_ visit: NotchMascotVisit, lift: CGFloat) {
         guard let reaction = visit.kind.reaction else { return }
-        // A strip drawn again after it landed picks the visit up there, and
-        // does not play the reaction late. Lingering, it is already there.
-        let arrival = visit.kind == .linger(reaction) ? 0 : NotchMascotMotion.cameoArrival
-        let wait = visit.start + arrival - CACurrentMediaTime()
+        let alreadyHere = visit.kind == .linger(reaction)
+        let due = visit.start + (alreadyHere ? 0 : NotchMascotMotion.cameoArrival)
+        let wait = due - CACurrentMediaTime()
         guard wait > -0.2 else { return }
         let work = DispatchWorkItem { [weak self] in
             self?.cameoWork = nil

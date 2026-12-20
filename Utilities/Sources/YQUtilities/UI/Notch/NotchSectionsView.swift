@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: lay out each gallery row from a single filtered snapshot.
 
 import SwiftUI
 
@@ -39,27 +40,29 @@ struct NotchSectionsView: View {
     }
 
     private var gallery: some View {
+        let modules = sections
         let columns = service.geometry.sectionColumns
-        let rows = NotchSectionPaging.rows(count: sections.count, columns: columns)
-        let visible = service.geometry.sectionRows(count: sections.count)
+        let rows = NotchSectionPaging.rows(count: modules.count, columns: columns)
+        let visible = service.geometry.sectionRows(count: modules.count)
         let positions = NotchSectionPaging.positions(rows: rows, visible: visible)
         let first = NotchSectionPaging.clamped(service.sectionRow, rows: rows, visible: visible)
         let shown = first..<(first + visible)
         return HStack(spacing: 0) {
             VStack(spacing: NotchLayout.sectionSpacing) {
                 ForEach(0..<rows, id: \.self) { row in
+                    let start = row * columns
+                    let end = min(start + columns, modules.count)
+                    let active = shown.contains(row)
                     HStack(spacing: NotchLayout.sectionSpacing) {
-                        ForEach(0..<columns, id: \.self) { column in
-                            let index = row * columns + column
-                            if index < sections.count {
-                                tile(sections[index], visible: shown.contains(row))
-                            } else {
-                                Color.clear.frame(maxWidth: .infinity).frame(height: NotchLayout.sectionTileHeight)
-                            }
+                        ForEach(start..<end, id: \.self) { index in
+                            tile(modules[index], visible: active)
+                        }
+                        ForEach(0..<(columns - (end - start)), id: \.self) { _ in
+                            Color.clear.frame(maxWidth: .infinity).frame(height: NotchLayout.sectionTileHeight)
                         }
                     }
-                    .allowsHitTesting(shown.contains(row))
-                    .accessibilityHidden(!shown.contains(row))
+                    .allowsHitTesting(active)
+                    .accessibilityHidden(!active)
                 }
             }
             .offset(y: -CGFloat(first) * Self.pitch)

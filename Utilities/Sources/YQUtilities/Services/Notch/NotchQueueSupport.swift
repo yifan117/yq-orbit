@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Validate queue anchors once and place rows into bounded offset slots.
+// Modified by YQ Software Solutions on 2026-12-20. Reconcile reusable covers with queue entries.
 
 import Foundation
 
@@ -93,20 +94,21 @@ struct NotchQueueCovers<Image> {
 
     mutating func update(_ queue: NotchQueueSnapshot?, decode: (Data) -> Image?) {
         guard let queue else { images = [:]; return }
-        let songs = [(queue.currentIdentifier, queue.currentArtwork)] + queue.items.map { ($0.id, $0.artwork) }
-        var kept: [Key: (data: Data, image: Image)] = [:]
-        for (item, data) in songs {
-            let key = Key(pid: queue.pid, item: item)
-            let known = entries[key]
-            if let data, data != known?.data, let image = decode(data) {
-                kept[key] = (data, image)
-            } else if let known {
-                kept[key] = known
+        var retained: [Key: (data: Data, image: Image)] = [:]
+        func retain(_ id: String, _ bytes: Data?) {
+            let key = Key(pid: queue.pid, item: id)
+            let previous = entries[key]
+            if let bytes, previous?.data != bytes, let decoded = decode(bytes) {
+                retained[key] = (bytes, decoded)
+            } else if let previous {
+                retained[key] = previous
             }
         }
-        var shown: [String: Image] = [:]
-        for item in queue.items { shown[item.id] = kept[Key(pid: queue.pid, item: item.id)]?.image }
-        entries = kept
-        images = shown
+        retain(queue.currentIdentifier, queue.currentArtwork)
+        for row in queue.items { retain(row.id, row.artwork) }
+        entries = retained
+        images = queue.items.reduce(into: [:]) { visible, row in
+            visible[row.id] = retained[Key(pid: queue.pid, item: row.id)]?.image
+        }
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: reuse swing geometry and traverse display handoffs once in view order.
 
 import AppKit
 import SwiftUI
@@ -94,6 +95,9 @@ final class NotchEqualizerView: NSView {
     func configure(animates: Bool, bars count: Int, barWidth: CGFloat, height: CGFloat,
                    tint: NSColor, levels: [Double]? = nil) {
         let count = max(1, count)
+        if count != swings.count || self.barWidth != barWidth || self.height != height {
+            prepareWave(count: count, width: barWidth, height: height)
+        }
         self.animates = animates
         self.levels = levels
         self.barWidth = barWidth
@@ -173,47 +177,44 @@ final class NotchEqualizerView: NSView {
         let held = (window as? NotchWaveHold)?.holdsWave == true
         let moving = animates && (exposed || held)
         let live = moving ? levels.flatMap { $0.isEmpty ? nil : $0 } : nil
-        let center = Double(bars.count - 1) / 2
-        swings = bars.indices.map { index in
-            let distance = abs(Double(index) - center) / max(1, center)
-            let envelope = pow(1 - distance, 1.5)
-            return (low: max(barWidth, height * (0.12 + envelope * 0.25)),
-                    high: max(barWidth, height * (0.12 + envelope * 0.88)),
-                    rise: .pi / (5.2 + Double(index) * 0.61), lead: Double(index) * 0.17)
-        }
         let swinging = moving && live == nil && swings.contains { $0.high > $0.low }
-        // Metadata, tint and layout updates must not restart the motion.
-        // Neither does becoming visible again: every copy shares one origin.
-        if swinging, !joinedWave {
-            motionStart = Self.waveOrigin
+        if swinging && !joinedWave {
             joinedWave = true
+            motionStart = Self.waveOrigin
         }
+        if !moving || pinnedHeights?.count != bars.count { pinnedHeights = nil }
         let now = CACurrentMediaTime()
+        func barHeight(_ index: Int) -> CGFloat {
+            guard moving else { return barWidth }
+            if let pinnedHeights { return pinnedHeights[index] }
+            guard let live else { return swingHeight(index, at: now) }
+            let band = NotchAudioLevelSupport.barIndex(index, of: bars.count, bands: live.count)
+            let amount = min(1, max(0, live[band]))
+            return max(barWidth, height * CGFloat(0.1 + 0.9 * amount))
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        let radius = barWidth / 2
         for (index, bar) in bars.enumerated() {
-            var resting: CGFloat = moving ? swings[index].low : barWidth
-            // The reader already smooths its levels and sends thirty a
-            // second, so a live bar is set straight onto the layer.
-            if let live {
-                let level = live[NotchAudioLevelSupport.barIndex(index, of: bars.count, bands: live.count)]
-                resting = max(barWidth, height * CGFloat(0.1 + 0.9 * min(1, max(0, level))))
-            } else if swinging {
-                resting = swingHeight(index, at: now)
-            }
-            bar.bounds = CGRect(x: 0, y: 0, width: barWidth, height: resting)
-            bar.position = CGPoint(x: CGFloat(index) * barWidth * 1.85 + barWidth / 2, y: bounds.midY)
-            bar.cornerRadius = barWidth / 2
-        }
-        // The pose already on the other display wins over a fresh reading,
-        // including one made because the window just became visible.
-        if let pinned = pinnedHeights, pinned.count == bars.count, moving {
-            for (index, bar) in bars.enumerated() { bar.bounds.size.height = pinned[index] }
-        } else {
-            pinnedHeights = nil
+            bar.bounds = CGRect(x: 0, y: 0, width: barWidth, height: barHeight(index))
+            bar.position = CGPoint(x: CGFloat(index) * barWidth * 1.85 + radius, y: bounds.midY)
+            bar.cornerRadius = radius
         }
         CATransaction.commit()
         if swinging { clock.start(in: self) } else { clock.stop() }
+    }
+
+    private func prepareWave(count: Int, width: CGFloat, height: CGFloat) {
+        let middle = Double(count - 1) / 2
+        let radius = max(1, middle)
+        swings = (0..<count).map { slot in
+            let x = Double(slot)
+            let envelope = pow(1 - abs(x - middle) / radius, 1.5)
+            func amplitude(_ gain: Double) -> CGFloat {
+                max(width, height * CGFloat(0.12 + envelope * gain))
+            }
+            return (amplitude(0.25), amplitude(0.88), Double.pi / (5.2 + x * 0.61), x * 0.17)
+        }
     }
 
     private func swingHeight(_ index: Int, at time: CFTimeInterval) -> CGFloat {
@@ -244,31 +245,31 @@ extension NSView {
     /// The equalizers under this view draw their present pose. A hosting view
     /// keeps them as descendants, including a copy another display is showing.
     func refreshEqualizerMotion() {
-        if let bars = self as? NotchEqualizerView { bars.refreshMotion() }
-        subviews.forEach { $0.refreshEqualizerMotion() }
+        visitEqualizers { $0.refreshMotion() }
+    }
+
+    private func visitEqualizers(_ apply: (NotchEqualizerView) -> Void) {
+        var stack = [self as NSView]
+        while let view = stack.popLast() {
+            if let wave = view as? NotchEqualizerView { apply(wave) }
+            stack.append(contentsOf: view.subviews.reversed())
+        }
     }
 
     func collectEqualizerHeights() -> [[CGFloat]] {
-        var found: [[CGFloat]] = []
-        if let bars = self as? NotchEqualizerView { found.append(bars.barHeights()) }
-        subviews.forEach { found.append(contentsOf: $0.collectEqualizerHeights()) }
-        return found
+        var poses = [[CGFloat]]()
+        visitEqualizers { poses.append($0.barHeights()) }
+        return poses
     }
 
     func adoptEqualizerHeights(_ heights: [[CGFloat]]) {
-        var remaining = heights
-        adoptEqualizerHeights(from: &remaining)
-    }
-
-    private func adoptEqualizerHeights(from heights: inout [[CGFloat]]) {
-        if let bars = self as? NotchEqualizerView, !heights.isEmpty {
-            bars.adopt(heights: heights.removeFirst())
+        var poses = heights.makeIterator()
+        visitEqualizers { wave in
+            if let pose = poses.next() { wave.adopt(heights: pose) }
         }
-        subviews.forEach { $0.adoptEqualizerHeights(from: &heights) }
     }
 
     func releaseEqualizerPose() {
-        if let bars = self as? NotchEqualizerView { bars.releasePose() }
-        subviews.forEach { $0.releaseEqualizerPose() }
+        visitEqualizers { $0.releasePose() }
     }
 }

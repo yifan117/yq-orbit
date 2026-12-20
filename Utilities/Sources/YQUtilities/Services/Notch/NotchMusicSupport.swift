@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Separate player timing validation and artwork transitions.
+// Modified by YQ Software Solutions on 2026-12-20. Evaluate playback gaps and track changes.
 
 import Foundation
 
@@ -193,10 +194,9 @@ struct NotchTrackChange {
     /// only sets where each player is.
     mutating func isNewSong(_ playback: NotchPlayback?, first: Bool) -> Bool {
         guard let playback, let player = Self.player(of: playback), let song = Self.song(of: playback) else { return false }
-        guard !first else { songs[player] = song; return false }
-        guard playback.isPlaying else { return false }
-        guard let previous = songs.updateValue(song, forKey: player) else { return false }
-        return !previous.matches(song)
+        guard first || playback.isPlaying else { return false }
+        let previous = songs.updateValue(song, forKey: player)
+        return !first && previous?.matches(song) == false
     }
 
     /// Whether `next`, read after `current`, can be a player between songs:
@@ -208,13 +208,16 @@ struct NotchTrackChange {
     /// to the other.
     static func isBetweenSongs(_ next: NotchPlayback?, after current: NotchPlayback,
                                sources: [NotchPlaybackSource] = []) -> Bool {
-        guard let next else { return true }
-        guard current.isPlaying, !next.isPlaying else { return false }
-        guard let player = Self.player(of: next), player == Self.player(of: current) else {
-            return !sources.contains { $0.pid == current.track.appPID && $0.hasTrack }
+        guard let candidate = next else { return true }
+        if !current.isPlaying || candidate.isPlaying { return false }
+        if let player = Self.player(of: candidate), player == Self.player(of: current) {
+            // Incomplete metadata cannot confirm this was a simple pause.
+            guard let before = song(of: current), let after = song(of: candidate) else { return true }
+            return !before.matches(after)
         }
-        guard let song = Self.song(of: next), let played = Self.song(of: current) else { return true }
-        return !song.matches(played)
+        return !sources.contains { source in
+            source.hasTrack && source.pid == current.track.appPID
+        }
     }
 
     mutating func reset() { songs = [:] }

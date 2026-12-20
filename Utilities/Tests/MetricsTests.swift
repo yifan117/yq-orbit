@@ -192,6 +192,9 @@ struct MetricsTests {
                 NotchPresentationProbeArgumentTests.run(suite)
                 OrbitActivitiesRegressionTests.run(suite)
                 OrbitNotchcoreRegressionTests.run(suite)
+                OrbitIslandhostRegressionTests.run(suite)
+                OrbitIslandRegressionTests.run(suite)
+                OrbitLiveRegressionTests.run(suite)
             }),
             ("switcher-model", { SwitcherModelFeatureTests.run(suite) }),
             ("notch-level", { NotchSliderEditingTests.run(suite) }),

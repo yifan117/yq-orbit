@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20: Rework calendar selection, countdown scheduling and clock formatting.
+// Modified by YQ Software Solutions on 2026-12-20. Route meeting links by host and path.
 
 import AppKit
 import Foundation
@@ -406,38 +407,39 @@ enum NotchCalendarSupport {
 
     static func isMeetingURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
-        let web = scheme == "http" || scheme == "https"
         let host = url.host?.lowercased()
-        func hasDomain(_ domain: String) -> Bool {
-            host == domain || host?.hasSuffix("." + domain) == true
-        }
         let path = url.path.lowercased()
-        if hasDomain("zoom.us") || hasDomain("zoom.com") || hasDomain("zoomgov.com") {
-            if scheme == "zoommtg" || scheme == "zoomus" {
-                guard path == "/join",
-                      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
-                else { return false }
-                return items.contains { item in
-                    item.name.lowercased() == "confno"
-                        && item.value?.range(of: #"^[0-9]+$"#, options: .regularExpression) != nil
-                }
+        let web = ["http", "https"].contains(scheme)
+        func belongs(to domains: String...) -> Bool {
+            guard let host else { return false }
+            return domains.contains { host == $0 || host.hasSuffix("." + $0) }
+        }
+        func matches(_ pattern: String) -> Bool {
+            path.range(of: pattern, options: .regularExpression) != nil
+        }
+
+        switch scheme {
+        case "zoommtg", "zoomus":
+            guard belongs(to: "zoom.us", "zoom.com", "zoomgov.com"), path == "/join" else { return false }
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            return query.contains {
+                $0.name.lowercased() == "confno" && $0.value?.range(of: #"^[0-9]+$"#, options: .regularExpression) != nil
             }
-            guard web else { return false }
-            return path.range(of: #"^/(?:[jws]/[0-9]+|my/[a-z0-9._-]+|wc/(?:join/[0-9]+|[0-9]+/(?:join|start)))/?$"#,
-                              options: .regularExpression) != nil
+        case "http", "https", "msteams", "ms-teams", "googlemeet":
+            break
+        default: return false
         }
-        let nativeTeams = scheme == "msteams" || scheme == "ms-teams"
-        if hasDomain("teams.microsoft.com") || hasDomain("teams.live.com") || hasDomain("teams.office.com")
-            || (nativeTeams && host == nil) {
-            guard web || nativeTeams else { return false }
-            return path.range(of: #"^/(?:meet/[0-9]+|(?:l/)?meetup-join/[^/\s]+(?:/[0-9]+)?)/?$"#,
-                              options: .regularExpression) != nil
+
+        if web && belongs(to: "zoom.us", "zoom.com", "zoomgov.com") {
+            return matches(#"^/(?:[jws]/[0-9]+|my/[a-z0-9._-]+|wc/(?:join/[0-9]+|[0-9]+/(?:join|start)))/?$"#)
         }
-        if hasDomain("meet.google.com"), web || scheme == "googlemeet" {
-            return path.range(of: #"^/(?:[a-z]{3}-[a-z]{4}-[a-z]{3}|lookup/[^/\s]+)/?$"#,
-                              options: .regularExpression) != nil
+        if (web || scheme == "googlemeet") && belongs(to: "meet.google.com") {
+            return matches(#"^/(?:[a-z]{3}-[a-z]{4}-[a-z]{3}|lookup/[^/\s]+)/?$"#)
         }
-        return false
+        let teams = scheme == "msteams" || scheme == "ms-teams"
+        guard web || teams, (teams && host == nil) || belongs(to: "teams.microsoft.com", "teams.live.com", "teams.office.com")
+        else { return false }
+        return matches(#"^/(?:meet/[0-9]+|(?:l/)?meetup-join/[^/\s]+(?:/[0-9]+)?)/?$"#)
     }
 
     static func firstMeetingURL(in text: String) -> URL? {
@@ -457,28 +459,17 @@ enum NotchCalendarSupport {
     /// Links found by the system detector, plus `href="…"` values Outlook
     /// HTML notes leave when the detector skips the markup.
     static func urls(in text: String) -> [URL] {
-        var found: [URL] = []
-        var seen = Set<String>()
-        func append(_ url: URL) {
-            let key = url.absoluteString.lowercased()
-            if seen.insert(key).inserted { found.append(url) }
-        }
-        if let detector = linkDetector {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            for match in detector.matches(in: text, options: [], range: range) {
-                if let url = match.url { append(url) }
-            }
-        }
+        let range = NSRange(text.startIndex..., in: text)
+        var candidates = linkDetector?.matches(in: text, range: range).compactMap { $0.url } ?? []
         if let hrefDetector {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            hrefDetector.enumerateMatches(in: text, options: [], range: range) { match, _, _ in
-                guard let match, match.numberOfRanges > 1,
-                      let hrefRange = Range(match.range(at: 1), in: text),
-                      let url = URL(string: String(text[hrefRange])) else { return }
-                append(url)
+            for match in hrefDetector.matches(in: text, range: range) where match.numberOfRanges > 1 {
+                guard let slice = Range(match.range(at: 1), in: text),
+                      let link = URL(string: String(text[slice])) else { continue }
+                candidates.append(link)
             }
         }
-        return found
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0.absoluteString.lowercased()).inserted }
     }
 
     private static func decodeHTMLEntities(_ text: String) -> String {

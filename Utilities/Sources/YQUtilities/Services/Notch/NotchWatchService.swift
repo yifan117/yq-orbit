@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate capture from cached and fresh text evaluation.
 
 import AppKit
 import Combine
@@ -269,11 +270,13 @@ final class NotchWatchService: ObservableObject {
     @MainActor
     private func read() async {
         guard let target else { return }
-        let generation = self.generation
-        var window: WindowInfo?
+        let request = generation
+        let window: (CGWindowID, WindowInfo)?
         if let windowID = target.windowID {
             guard let info = Self.windowInfo(windowID) else { finish(.closed); return }
-            window = info
+            window = (windowID, info)
+        } else {
+            window = nil
         }
         // Captures paused while the permission check is slow cannot read the
         // window, which says nothing about how it looks: the last reading
@@ -291,31 +294,14 @@ final class NotchWatchService: ObservableObject {
         // left waiting there would hold every other capture's turn.
         let displaysAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
         let image: CGImage?
-        if let windowID = target.windowID, let info = window {
-            // The window server returns only the part of a window inside a
-            // display, and Stage Manager its tilted strip; cropping either at
-            // the window's proportions would read other pixels.
-            var captured = await WindowPreviewProvider.captureViaWindowServer(windowID)
-                .flatMap { Self.wholeWindow($0, size: info.bounds.size) }
-            if captured == nil, info.onScreen, !displaysAsleep {
-                // ScreenCaptureKit alone, in a turn of its own: the window
-                // server already answered above, and asking it again would
-                // only add another permission check (issue #1863).
-                captured = await WindowPreviewProvider.captureViaScreenCaptureKit {
-                    await ScreenshotCaptureEngine.captureIndependentWindow(windowID, scale: 2)
-                }.flatMap { Self.wholeWindow($0, size: info.bounds.size) }
-            }
-            image = captured.flatMap { full in
-                NotchWatchSupport.pixelCrop(target.crop, windowSize: info.bounds.size,
-                                            imageSize: CGSize(width: full.width, height: full.height))
-                    .flatMap { full.cropping(to: $0) }
-            }
+        if let (windowID, info) = window {
+            image = await capture(windowID, info: info, crop: target.crop, displaysAsleep: displaysAsleep)
         } else {
             guard !displaysAsleep else { return }
             let region = regionCapture
             image = await WindowPreviewProvider.captureViaScreenCaptureKit { await region?.image() }
         }
-        guard self.generation == generation, isActive else { return }
+        guard request == generation, isActive else { return }
         guard let image else {
             // A capture refused because this very turn paused captures is no
             // sign of a hidden window either.
@@ -323,37 +309,54 @@ final class NotchWatchService: ObservableObject {
             return
         }
         if state != .watching { state = .watching }
-        // A whole window can be large: its picture is summed up off the main thread.
-        let picture = await Task.detached(priority: .utility) { NotchWatchSupport.fingerprint(image) }.value
-        guard self.generation == generation, isActive else { return }
-        if signature != nil, NotchWatchSupport.sameFingerprint(picture, fingerprint),
-           let readAt, Date().timeIntervalSince(readAt) < NotchWatchSupport.rereadInterval {
-            // The area looks as it did: no need to read it again, but it
-            // confirms a change and lets time settle it.
-            if let outcome = tracker.observe(signature: signature, reading: text, at: Date()) { finish(outcome) }
-            return
-        }
-        let languages = MediaSupport.recognitionLanguages(for: L10n.shared.language.rawValue)
-        let (area, recognized) = await Task.detached(priority: .utility) { () -> (CGImage, String) in
-            let area = NotchWatchSupport.standalone(image)
-            let source = Self.scaledForRecognition(area) ?? area
-            switch ScreenTextService.outcome(for: source, detectQRCodes: false, removeLineBreaks: false,
-                                             fallbackLanguages: languages) {
-            case .text(let text): return (area, text)
-            case .qr, .empty: return (area, "")
+        await evaluate(image, request: request)
+    }
+
+    @MainActor
+    private func capture(_ windowID: CGWindowID, info: WindowInfo, crop: CGRect, displaysAsleep: Bool) async -> CGImage? {
+        // Only whole windows support a proportional crop. Try the window
+        // server first, then take a separate capture turn for visible windows.
+        let size = info.bounds.size
+        let server = await WindowPreviewProvider.captureViaWindowServer(windowID)
+        var captured = server.flatMap { Self.wholeWindow($0, size: size) }
+        if captured == nil, info.onScreen, !displaysAsleep {
+            let independent = await WindowPreviewProvider.captureViaScreenCaptureKit {
+                await ScreenshotCaptureEngine.captureIndependentWindow(windowID, scale: 2)
             }
-        }.value
-        // Kept only once read: a reading dropped halfway must not leave the
-        // area marked as read, or a still area would never be read again.
-        guard self.generation == generation, isActive else { return }
-        fingerprint = picture
-        readAt = Date()
-        preview = area
-        text = recognized
-        let headline = NotchWatchSupport.headline(from: recognized, line: headlineLine)
-        if headline != self.headline { self.headline = headline }
-        signature = NotchWatchSupport.signature(text: recognized, fingerprint: picture)
-        if let outcome = tracker.observe(signature: signature, reading: recognized, at: Date()) { finish(outcome) }
+            captured = independent.flatMap { Self.wholeWindow($0, size: size) }
+        }
+        guard let full = captured else { return nil }
+        let pixels = CGSize(width: full.width, height: full.height)
+        guard let rect = NotchWatchSupport.pixelCrop(crop, windowSize: size, imageSize: pixels) else { return nil }
+        return full.cropping(to: rect)
+    }
+
+    @MainActor
+    private func evaluate(_ image: CGImage, request: UUID) async {
+        let picture = await Task.detached(priority: .utility) { NotchWatchSupport.fingerprint(image) }.value
+        guard request == generation, isActive else { return }
+        let reusable = signature != nil && NotchWatchSupport.sameFingerprint(picture, fingerprint)
+            && readAt.map { Date().timeIntervalSince($0) < NotchWatchSupport.rereadInterval } == true
+        if !reusable {
+            let languages = MediaSupport.recognitionLanguages(for: L10n.shared.language.rawValue)
+            let (previewImage, reading) = await Task.detached(priority: .utility) { () -> (CGImage, String) in
+                let area = NotchWatchSupport.standalone(image)
+                let result = ScreenTextService.outcome(for: Self.scaledForRecognition(area) ?? area,
+                    detectQRCodes: false, removeLineBreaks: false, fallbackLanguages: languages)
+                if case let .text(value) = result { return (area, value) }
+                return (area, "")
+            }.value
+            // A discarded OCR result must leave the last fingerprint intact.
+            guard request == generation, isActive else { return }
+            fingerprint = picture
+            readAt = Date()
+            preview = previewImage
+            text = reading
+            let title = NotchWatchSupport.headline(from: reading, line: headlineLine)
+            if headline != title { headline = title }
+            signature = NotchWatchSupport.signature(text: reading, fingerprint: picture)
+        }
+        if let outcome = tracker.observe(signature: signature, reading: text, at: Date()) { finish(outcome) }
     }
 
     private func finish(_ outcome: NotchWatchOutcome) {

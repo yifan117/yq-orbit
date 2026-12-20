@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: share cancellable wake scheduling for timer completion and countdown.
+// Modified by YQ Software Solutions on 2026-12-20. Share timer start transitions.
 
 import AppKit
 import Combine
@@ -32,16 +33,12 @@ final class NotchTimerService: ObservableObject {
     }
 
     func start(mode: NotchTimerMode, minutes: Int) {
-        guard !suspended, NotchTimerSupport.isEnabled() else { return }
-        guard !session.hasSession else { return }
-        alert.stop()
-        session.start(mode: mode, minutes: minutes, now: now, configuration: .load())
-        scheduleCompletion()
-        NotchService.shared.reactMascot(.ready)
+        guard canControl, !session.hasSession else { return }
+        begin { session.start(mode: mode, minutes: minutes, now: now, configuration: .load()) }
     }
 
     func pauseOrResume() {
-        guard !suspended, NotchTimerSupport.isEnabled() else { return }
+        guard canControl else { return }
         finishIfDue()
         if session.isRunning { session.pause(at: now) }
         else if session.isPaused { session.resume(at: now) }
@@ -49,10 +46,15 @@ final class NotchTimerService: ObservableObject {
     }
 
     func startNext() {
-        guard !suspended, NotchTimerSupport.isEnabled() else { return }
-        guard session.canStartNext else { return }
+        guard canControl, session.canStartNext else { return }
+        begin { session.startNext(at: now) }
+    }
+
+    private var canControl: Bool { !suspended && NotchTimerSupport.isEnabled() }
+
+    private func begin(_ transition: () -> Void) {
         alert.stop()
-        session.startNext(at: now)
+        transition()
         scheduleCompletion()
         NotchService.shared.reactMascot(.ready)
     }

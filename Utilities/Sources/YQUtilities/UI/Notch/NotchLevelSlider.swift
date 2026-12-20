@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share tracking callbacks and compute fills and markers on the same track axis.
 
 import AppKit
 import SwiftUI
@@ -39,12 +40,11 @@ struct NotchLevelSlider: NSViewRepresentable {
     func makeNSView(context: Context) -> NSSlider {
         let slider = NotchLevelControl()
         let cell = NotchLevelCell()
-        slider.trackingChanged = { [weak coordinator = context.coordinator] editing in
-            coordinator?.trackingChanged(editing)
+        let track: (Bool) -> Void = { [weak coordinator = context.coordinator] active in
+            coordinator?.trackingChanged(active)
         }
-        cell.trackingChanged = { [weak coordinator = context.coordinator] editing in
-            coordinator?.trackingChanged(editing)
-        }
+        slider.trackingChanged = track
+        cell.trackingChanged = track
         slider.cell = cell
         slider.isVertical = vertical
         slider.minValue = 0
@@ -71,24 +71,19 @@ struct NotchLevelSlider: NSViewRepresentable {
         if slider.maxValue != upper { slider.maxValue = upper }
         if slider.isVertical != vertical { slider.isVertical = vertical }
         (slider as? NotchLevelControl)?.scrollable = scrollable
-        (slider.cell as? NotchLevelCell)?.fill = NSColor(tint)
-        (slider.cell as? NotchLevelCell)?.marker = marker
-        (slider.cell as? NotchLevelCell)?.trackThickness = trackThickness
+        let cell = slider.cell as? NotchLevelCell
+        cell?.fill = NSColor(tint)
+        cell?.marker = marker
+        cell?.trackThickness = trackThickness
         let bounded = value.isFinite ? min(upper, max(lower, value)) : lower
         if slider.doubleValue != bounded {
-            let cell = slider.cell as? NotchLevelCell
-            let drawn = cell?.drawnValue ?? slider.doubleValue
+            let previous = cell?.drawnValue ?? slider.doubleValue
             slider.doubleValue = bounded
-            // A slider not yet on screen starts at its level rather than
-            // filling up from empty each time the page opens.
-            if NotchSliderEasing.eases(enabled: easesChanges,
-                                       onScreen: slider.window?.occlusionState.contains(.visible) == true,
-                                       reduceMotion: context.environment.accessibilityReduceMotion,
-                                       tracking: cell?.isTracking != false) {
-                context.coordinator.ease(from: drawn, to: bounded)
-            } else {
-                context.coordinator.stopEasing()
-            }
+            let visible = slider.window?.occlusionState.contains(.visible) == true
+            let animate = NotchSliderEasing.eases(enabled: easesChanges, onScreen: visible,
+                                                   reduceMotion: context.environment.accessibilityReduceMotion,
+                                                   tracking: cell?.isTracking != false)
+            context.coordinator.transition(from: previous, to: bounded, animated: animate)
         }
         slider.isEnabled = context.environment.isEnabled
         if !scrollable || !slider.isEnabled { (slider as? NotchLevelControl)?.cancelScroll() }
@@ -108,6 +103,11 @@ struct NotchLevelSlider: NSViewRepresentable {
         func trackingChanged(_ value: Bool) {
             if value { stopEasing() }
             editing.trackingChanged(value, onEditingChanged: parent.onEditingChanged)
+        }
+
+        func transition(from: Double, to: Double, animated: Bool) {
+            guard animated else { return stopEasing() }
+            ease(from: from, to: to)
         }
 
         func ease(from: Double, to: Double) {
@@ -191,36 +191,39 @@ private final class NotchLevelControl: NSSlider, SliderScrollTarget {
             cancelScroll()
             scroll.verticalOnly = isVertical
         }
-        if event.phase.contains(.began) {
+        let phase = event.phase
+        let beginning = phase.contains(.began)
+        if beginning {
             finishScrollEditing()
             pendingScrollEvents.removeAll(keepingCapacity: true)
             scrolling = true
             trackingChanged?(true)
         }
-        defer {
-            if !event.phase.intersection([.ended, .cancelled]).isEmpty
-                || !event.momentumPhase.isEmpty || event.phase.isEmpty {
-                finishScrollEditing()
-            }
-        }
-        let outcome = scroll.handle(event, current: doubleValue, range: minValue...maxValue)
-        if scroll.isChoosingAxis {
-            if event.phase.contains(.began) || event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 {
+        let finished = phase.isEmpty || !event.momentumPhase.isEmpty || !phase.isDisjoint(with: [.ended, .cancelled])
+        defer { if finished { finishScrollEditing() } }
+
+        let decision = scroll.handle(event, current: doubleValue, range: minValue...maxValue)
+        guard !scroll.isChoosingAxis else {
+            if beginning || event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 {
                 pendingScrollEvents.append(event)
             }
             return
         }
-        // The strip gets the original begin and small deltas in order, even
-        // when the deciding event only moves up.
-        let pending = pendingScrollEvents
-        pendingScrollEvents.removeAll()
-        switch outcome {
-        case .pass: SliderScroll.pass(event, from: self, after: pending)
-        case .hold: break
-        case .move(let value):
-            guard value != doubleValue else { return }
-            doubleValue = value
+        deliver(decision, event: event)
+    }
+
+    private func deliver(_ decision: SliderScroll.Outcome, event: NSEvent) {
+        // Drain before forwarding so a nested responder can start a fresh gesture.
+        var queued = [NSEvent]()
+        swap(&queued, &pendingScrollEvents)
+        switch decision {
+        case .pass:
+            SliderScroll.pass(event, from: self, after: queued)
+        case .move(let next) where next != doubleValue:
+            doubleValue = next
             sendAction(action, to: target)
+        case .move, .hold:
+            break
         }
     }
 }
@@ -237,36 +240,26 @@ private final class NotchLevelCell: NSSliderCell {
 
     override func barRect(flipped: Bool) -> NSRect {
         let bounds = controlView?.bounds ?? .zero
-        if let trackThickness {
-            return isFader
-                ? bounds.insetBy(dx: max(1, (bounds.width - trackThickness) / 2), dy: 1)
-                : bounds.insetBy(dx: 1, dy: max(1, (bounds.height - trackThickness) / 2))
-        }
-        // Proportional so the same control reads as a chunky level bar and as
-        // a slim playback position without a second cell.
-        return isFader
-            ? bounds.insetBy(dx: max(1, bounds.width * 0.11), dy: 1)
-            : bounds.insetBy(dx: 1, dy: max(1, bounds.height * 0.11))
+        let breadth = isFader ? bounds.width : bounds.height
+        let margin = max(1, trackThickness.map { (breadth - $0) / 2 } ?? breadth * 0.11)
+        return bounds.insetBy(dx: isFader ? margin : 1, dy: isFader ? 1 : margin)
+    }
+
+    private func trackCell(_ active: Bool, in view: NSView) {
+        isTracking = active
+        if (view as? NotchLevelControl)?.trackingMouse != true { trackingChanged?(active) }
     }
 
     override func startTracking(at startPoint: NSPoint, in controlView: NSView) -> Bool {
         let started = super.startTracking(at: startPoint, in: controlView)
-        if started {
-            isTracking = true
-            if (controlView as? NotchLevelControl)?.trackingMouse != true {
-                trackingChanged?(true)
-            }
-        }
+        if started { trackCell(true, in: controlView) }
         return started
     }
 
     override func stopTracking(last lastPoint: NSPoint, current stopPoint: NSPoint,
                                in controlView: NSView, mouseIsUp flag: Bool) {
         super.stopTracking(last: lastPoint, current: stopPoint, in: controlView, mouseIsUp: flag)
-        isTracking = false
-        if (controlView as? NotchLevelControl)?.trackingMouse != true {
-            trackingChanged?(false)
-        }
+        trackCell(false, in: controlView)
     }
 
     override func drawBar(inside rect: NSRect, flipped: Bool) {
@@ -278,26 +271,25 @@ private final class NotchLevelCell: NSSliderCell {
         outline.addClip()
         NSColor(UtilityStyle.peach).withAlphaComponent(0.17).setFill()
         track.fill()
+        defer { NSGraphicsContext.restoreGraphicsState() }
         let span = maxValue - minValue
-        let fraction = span > 0 ? min(1, max(0, ((drawnValue ?? doubleValue) - minValue) / span)) : 0
-        fill.withAlphaComponent(isEnabled ? 0.92 : 0.3).setFill()
-        if isFader {
-            let height = track.height * fraction
-            NSRect(x: track.minX, y: flipped ? track.maxY - height : track.minY, width: track.width, height: height).fill()
-        } else {
-            NSRect(x: track.minX, y: track.minY, width: track.width * fraction, height: track.height).fill()
+        guard span > 0 else { return }
+        let length = isFader ? track.height : track.width
+        func distance(_ level: Double) -> CGFloat {
+            length * CGFloat(min(1, max(0, (level - minValue) / span)))
         }
-        if let marker, span > 0, marker > minValue, marker < maxValue {
-            let position = (marker - minValue) / span
-            NSColor(UtilityStyle.peach).withAlphaComponent(0.8).setFill()
-            if isFader {
-                let y = flipped ? track.maxY - track.height * position : track.minY + track.height * position
-                NSRect(x: track.minX, y: y - 0.5, width: track.width, height: 1).fill()
-            } else {
-                NSRect(x: track.minX + track.width * position - 0.5, y: track.minY, width: 1, height: track.height).fill()
+        func segment(at offset: CGFloat, extent: CGFloat) -> CGRect {
+            if !isFader {
+                return CGRect(x: track.minX + offset, y: track.minY, width: extent, height: track.height)
             }
+            let y = flipped ? track.maxY - offset - extent : track.minY + offset
+            return CGRect(x: track.minX, y: y, width: track.width, height: extent)
         }
-        NSGraphicsContext.restoreGraphicsState()
+        fill.withAlphaComponent(isEnabled ? 0.92 : 0.3).setFill()
+        segment(at: 0, extent: distance(drawnValue ?? doubleValue)).fill()
+        guard let marker, marker > minValue, marker < maxValue else { return }
+        NSColor(UtilityStyle.peach).withAlphaComponent(0.8).setFill()
+        segment(at: distance(marker) - 0.5, extent: 1).fill()
     }
 
     override func drawKnob(_ knobRect: NSRect) {}

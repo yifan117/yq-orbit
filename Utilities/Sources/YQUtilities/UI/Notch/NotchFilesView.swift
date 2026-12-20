@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: separate archive destination setup from presentation and completion.
 
 import AppKit
 import SwiftUI
@@ -279,26 +280,31 @@ struct NotchFilesView: View {
         }
     }
 
-    private func chooseArchiveDestination() {
-        guard outputPanel == nil, !actionInputs.isEmpty, AppFeature.mediaTools.isAvailable else { return }
-        let inputs = actionInputs
-        let multiple = inputs.count > 1
+    private func archivePanel(for first: URL, directory: Bool) -> NSSavePanel {
+        let parent = first.deletingLastPathComponent()
         let panel: NSSavePanel
-        if multiple {
-            let folder = NSOpenPanel()
-            folder.canChooseFiles = false
-            folder.canChooseDirectories = true
-            folder.allowsMultipleSelection = false
-            panel = folder
+        if directory {
+            let picker = NSOpenPanel()
+            picker.canChooseDirectories = true
+            picker.canChooseFiles = false
+            picker.allowsMultipleSelection = false
+            panel = picker
         } else {
+            let name = MediaSupport.uniqueOutputURL(in: parent, baseName: first.lastPathComponent, fileExtension: "zip")
             panel = NSSavePanel()
             panel.allowedContentTypes = [.zip]
-            panel.nameFieldStringValue = MediaSupport.uniqueOutputURL(
-                in: inputs[0].deletingLastPathComponent(), baseName: inputs[0].lastPathComponent,
-                fileExtension: "zip").lastPathComponent
+            panel.nameFieldStringValue = name.lastPathComponent
         }
-        panel.directoryURL = inputs[0].deletingLastPathComponent()
+        panel.directoryURL = parent
         panel.message = text.archiveHint
+        return panel
+    }
+
+    private func chooseArchiveDestination() {
+        let inputs = actionInputs
+        guard outputPanel == nil, let first = inputs.first, AppFeature.mediaTools.isAvailable else { return }
+        let multiple = inputs.count > 1
+        let panel = archivePanel(for: first, directory: multiple)
         outputPanel = panel
         let completed: (NSApplication.ModalResponse) -> Void = { response in
             outputPanel = nil
@@ -308,25 +314,24 @@ struct NotchFilesView: View {
             archives.archive(inputs, destination: destination, directory: multiple)
             service.open(.files)
         }
-        guard let island = service.presentationWindow, island.isVisible else {
+        presentArchivePanel(panel, completion: completed)
+    }
+
+    private func presentArchivePanel(_ panel: NSSavePanel, completion: @escaping (NSApplication.ModalResponse) -> Void) {
+        if let island = service.presentationWindow, island.isVisible {
+            panel.level = NSWindow.Level(rawValue: island.level.rawValue + 1)
+            panel.hidesOnDeactivate = false
+            panel.begin { response in
+                completion(response)
+                // AppKit restores the previous key window after this callback.
+                DispatchQueue.main.async { if service.expanded { island.makeKey() } }
+            }
             NSApp.activate(ignoringOtherApps: true)
-            panel.begin(completionHandler: completed)
-            return
+            panel.makeKeyAndOrderFront(nil)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.begin(completionHandler: completion)
         }
-        // The island floats above ordinary windows, and a sheet would move and
-        // reskin it. The panel opens on its own just above it instead, and the
-        // pending outputPanel keeps the island open meanwhile.
-        panel.level = NSWindow.Level(rawValue: island.level.rawValue + 1)
-        // Like the island's other dialogs, it stays up while another app is active.
-        panel.hidesOnDeactivate = false
-        panel.begin { response in
-            completed(response)
-            // Dismissal restores the previous key window after this callback.
-            DispatchQueue.main.async { if service.expanded { island.makeKey() } }
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        // Activation alone can leave the nonactivating island holding focus.
-        panel.makeKeyAndOrderFront(nil)
     }
 
 }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: read one screen snapshot and track retiring panels by identity.
+// Modified by YQ Software Solutions on 2026-12-20. Separate panel construction, presentation and observation.
+// YQ Software Solutions, 20 December 2026. Shared panel accessibility and appearance policy.
 
 import AppKit
 import AudioToolbox
@@ -114,25 +116,16 @@ final class NotchLockScreenService {
             timeLeft: NotchCalendarSupport.showsTimeLeft(),
             joins: NotchCalendarSupport.showsJoinButton())
         if model.gates != gates { model.gates = gates }
-        var scene: [NotchLockScreenPanel] = []
-        // Without the Music section there is no player to show or to click.
-        if gates.music, let frame = frames.player {
-            // The one part that takes clicks: the player's buttons and timeline.
-            scene.append(Self.makePanel(frame: frame, interactive: true,
-                                        content: NotchLockScreenPlayer(model: model, size: frame.size)))
+        let player = gates.music ? frames.player.map { frame in
+            Self.makePanel(frame: frame, interactive: true,
+                           content: NotchLockScreenPlayer(model: model, size: frame.size))
+        } : nil
+        let row = frames.row.map { frame in
+            Self.makePanel(frame: frame, content: NotchLockScreenActivities(model: model, size: frame.size))
         }
-        if let frame = frames.row {
-            scene.append(Self.makePanel(frame: frame, content: NotchLockScreenActivities(model: model, size: frame.size)))
-        }
-        let island = frames.island.flatMap { frame in
-            frames.islandSurface.map { surface in
-                Self.makePanel(frame: frame, content: NotchLockScreenIsland(
-                    model: model, size: surface.size, cameraWidth: NotchService.shared.geometry.bareCutout.width,
-                    geometry: NotchService.shared.geometry.lockScreenMusicGeometry,
-                    window: frame.size, origin: CGPoint(x: surface.minX - frame.minX, y: frame.maxY - surface.maxY)))
-            }
-        }
-        let panels = scene + [island].compactMap { $0 }
+        let island = islandPanel(frames)
+        let scene = [player, row].compactMap { $0 }
+        let panels = [player, row, island].compactMap { $0 }
         guard !panels.isEmpty else { space.close(); return }
         if !scene.isEmpty { startSources(gates) }
         // Joined before they are first shown, the windows belong to this
@@ -142,19 +135,37 @@ final class NotchLockScreenService {
         self.scene = scene
         self.island = island
         shownFrames = frames
+        present(panels, closingPadlock: closingPadlock)
+        observeScene()
+    }
+
+    private func islandPanel(_ frames: Frames) -> NotchLockScreenPanel? {
+        guard let frame = frames.island, let surface = frames.islandSurface else { return nil }
+        let geometry = NotchService.shared.geometry
+        let origin = CGPoint(x: surface.minX - frame.minX, y: frame.maxY - surface.maxY)
+        let view = NotchLockScreenIsland(model: model, size: surface.size, cameraWidth: geometry.bareCutout.width,
+                                         geometry: geometry.lockScreenMusicGeometry, window: frame.size, origin: origin)
+        return Self.makePanel(frame: frame, content: view)
+    }
+
+    private func present(_ panels: [NotchLockScreenPanel], closingPadlock: Bool) {
+        let duration: TimeInterval = 0.35
         if closingPadlock {
-            let work = DispatchWorkItem { [weak self] in self?.model.padlockOpen = false }
-            padlockWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+            let close = DispatchWorkItem { [weak self] in self?.model.padlockOpen = false }
+            padlockWork = close
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: close)
         }
         for panel in panels {
             panel.alphaValue = 0
             panel.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.35
+                context.duration = duration
                 panel.animator().alphaValue = 1
             }
         }
+    }
+
+    private func observeScene() {
         playbackSubscription = NotchMusicService.shared.$playback
             .receive(on: DispatchQueue.main)
             .sink { [weak self] playback in
@@ -301,13 +312,12 @@ private enum NotchWindowServerFade {
 
 /// Never key and never main: while the Mac is locked every keystroke belongs
 /// to the password field, and a click on the player must not take it away.
-final class NotchLockScreenPanel: NSPanel {
+final class NotchLockScreenPanel: OverlayPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
     // A window that never holds key focus would otherwise draw its glass as
     // an inactive window does, flat and dull.
     @objc func _hasActiveAppearanceIgnoringKeyFocus() -> Bool { true }
-    override func accessibilitySubrole() -> NSAccessibility.Subrole? { .unknown }
 }
 
 private final class NotchLockScreenHostingView: NSHostingView<AnyView> {

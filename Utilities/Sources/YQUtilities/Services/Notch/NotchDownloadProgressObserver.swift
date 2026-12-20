@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: keep observations, publication state and file evidence together per progress.
+// Modified by YQ Software Solutions on 2026-12-20. Revalidate progress updates.
 
 import Foundation
 
@@ -142,15 +143,17 @@ final class NotchDownloadProgressObserver {
     }
 
     private func source(of value: Progress, matching initial: NotchDownloadProgressSnapshot) -> NotchDownloadSource? {
-        let current = NotchDownloadProgressSnapshot(value)
-        guard !current.isFinished, !current.isCancelled,
-              let url = NotchDownloadSupport.publishedURL(current, folder: folder),
-              url == NotchDownloadSupport.publishedURL(initial, folder: folder) else { return nil }
-        let source = NotchDownloadSupport.partialSource(at: url)
-        let latest = NotchDownloadProgressSnapshot(value)
-        guard !latest.isFinished, !latest.isCancelled,
-              NotchDownloadSupport.publishedURL(latest, folder: folder) == url else { return nil }
-        return source
+        // Check both sides of the filesystem lookup. Progress may have
+        // moved to another destination or finished while the lookup ran.
+        func activeURL() -> URL? {
+            let observed = NotchDownloadProgressSnapshot(value)
+            guard !observed.isCancelled, !observed.isFinished else { return nil }
+            return NotchDownloadSupport.publishedURL(observed, folder: folder)
+        }
+        guard let url = activeURL(), url == NotchDownloadSupport.publishedURL(initial, folder: folder)
+        else { return nil }
+        let identity = NotchDownloadSupport.partialSource(at: url)
+        return activeURL() == url ? identity : nil
     }
 
     private func rememberCompletion(_ source: NotchDownloadSource?, snapshot: NotchDownloadProgressSnapshot) {

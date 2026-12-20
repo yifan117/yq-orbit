@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Coordinate artwork requests and fallback search.
 
 import Foundation
 import ImageIO
@@ -60,21 +61,23 @@ final class NotchBrowserArtwork {
         guard let playback, let key = NotchBrowserArtworkSupport.lookupKey(for: playback),
               let bundle = playback.track.appBundleIdentifier,
               let title = playback.track.title else { return cancel() }
-        var previous: URLSession?
-        let requested = lock.withLock { () -> UUID? in
+        // Exchange sessions under the lock and cancel the old one outside it.
+        let transition = lock.withLock { () -> (URLSession?, UUID?) in
             wanted = key
-            guard inFlight != key else { return nil }
-            generation = UUID()
-            previous = downloadSession
+            if inFlight == key { return (nil, nil) }
+            let previous = downloadSession
             downloadSession = nil
+            generation = UUID()
             inFlight = nil
-            guard covers[key] == nil,
-                  failedAt[key].map({ Date().timeIntervalSince($0) >= Self.failureCooldown }) ?? true else { return nil }
+            if covers[key] != nil { return (previous, nil) }
+            if let failure = failedAt[key], Date().timeIntervalSince(failure) < Self.failureCooldown {
+                return (previous, nil)
+            }
             inFlight = key
-            return generation
+            return (previous, generation)
         }
-        previous?.invalidateAndCancel()
-        guard let requested else {
+        transition.0?.invalidateAndCancel()
+        guard let requested = transition.1 else {
             queue.async { [self] in
                 if lock.withLock({ inFlight == nil }) { session = nil }
             }
@@ -110,56 +113,55 @@ final class NotchBrowserArtwork {
     /// identity before it can decode, retry, download another URL or publish.
     private func load(_ url: URL, accept: String, for lookup: Lookup, completion: @escaping (Data?) -> Void) {
         guard accepts(lookup) else { return finish(lookup, failed: false) }
-        let download = NotchBrowserArtworkDownload.load(url, accept: accept) { [self] data in
-            queue.async { [self] in
-                guard accepts(lookup) else { return finish(lookup, failed: false) }
-                let current = lock.withLock { () -> Bool in
-                    guard generation == lookup.generation, wanted == lookup.key else { return false }
-                    downloadSession = nil
-                    return true
-                }
-                guard current else { return }
-                completion(data)
+        func replaceSession(_ next: URLSession?) -> Bool {
+            lock.withLock {
+                guard generation == lookup.generation, wanted == lookup.key else { return false }
+                downloadSession = next
+                return true
             }
         }
-        let kept = lock.withLock { () -> Bool in
-            guard generation == lookup.generation, wanted == lookup.key else { return false }
-            downloadSession = download
-            return true
+        let task = NotchBrowserArtworkDownload.load(url, accept: accept) { [self] data in
+            queue.async { [self] in
+                guard accepts(lookup) else { return finish(lookup, failed: false) }
+                if replaceSession(nil) { completion(data) }
+            }
         }
-        if !kept { download.invalidateAndCancel() }
+        if !replaceSession(task) { task.invalidateAndCancel() }
     }
 
     private func attempt(_ index: Int, _ lookup: Lookup, askedApple: Bool = false) {
         queue.asyncAfter(deadline: .now() + Self.attemptDelays[index]) { [self] in
             // A newer track took over, music stopped or the option went off.
             // A newer track's own request runs its own lookup.
-            guard accepts(lookup) else {
-                return finish(lookup, failed: false)
-            }
-            let saved = youTubeTabs(bundle: lookup.bundle)
-            let urls = NotchBrowserArtworkSupport.artworkURLs(forTrack: lookup.title, artist: lookup.artist,
-                                                              in: saved?.tabs ?? [])
-            if !urls.isEmpty {
+            guard accepts(lookup) else { return finish(lookup, failed: false) }
+            let snapshot = youTubeTabs(bundle: lookup.bundle)
+            let tabs = snapshot?.tabs ?? []
+            let local = NotchBrowserArtworkSupport.artworkURLs(forTrack: lookup.title, artist: lookup.artist, in: tabs)
+            func fetch(_ urls: [URL], retryOnFailure: Bool) {
                 download(urls, for: lookup) { [self] data in
-                    if let data { store(data, for: lookup) } else { finish(lookup, failed: true) }
+                    if let data {
+                        store(data, for: lookup)
+                    } else if retryOnFailure {
+                        retry(index, lookup, askedApple: true)
+                    } else {
+                        finish(lookup, failed: true)
+                    }
                 }
-                return
             }
-            // Apple is asked once per lookup, and only when a session that
-            // could be read, saved since the lookup began, shows YouTube Music.
-            guard !askedApple, let saved, NotchBrowserArtworkSupport.asksAppleMusic(
-                      tabs: saved.tabs, savedAt: saved.modified, lookupStarted: lookup.started),
-                  let search = NotchBrowserArtworkSupport.appleMusicSearchURL(
-                      title: lookup.title, artist: lookup.artist, country: Locale.current.region?.identifier)
-            else { return retry(index, lookup, askedApple: askedApple) }
-            load(search, accept: "application/json", for: lookup) { [self] reply in
-                guard let reply, let cover = NotchBrowserArtworkSupport.appleMusicArtworkURL(
-                    inSearch: reply, title: lookup.title, artist: lookup.artist)
-                else { return retry(index, lookup, askedApple: true) }
-                download([cover], for: lookup) { [self] data in
-                    if let data { store(data, for: lookup) } else { retry(index, lookup, askedApple: true) }
+            if !local.isEmpty { return fetch(local, retryOnFailure: false) }
+            guard !askedApple, let snapshot,
+                  NotchBrowserArtworkSupport.asksAppleMusic(tabs: tabs, savedAt: snapshot.modified,
+                                                          lookupStarted: lookup.started),
+                  let url = NotchBrowserArtworkSupport.appleMusicSearchURL(
+                    title: lookup.title, artist: lookup.artist, country: Locale.current.region?.identifier) else {
+                return retry(index, lookup, askedApple: askedApple)
+            }
+            load(url, accept: "application/json", for: lookup) { [self] result in
+                let cover = result.flatMap {
+                    NotchBrowserArtworkSupport.appleMusicArtworkURL(inSearch: $0, title: lookup.title, artist: lookup.artist)
                 }
+                guard let cover else { return retry(index, lookup, askedApple: true) }
+                fetch([cover], retryOnFailure: true)
             }
         }
     }
@@ -232,14 +234,17 @@ final class NotchBrowserArtwork {
         else { return nil }
         let profiles = (try? FileManager.default.contentsOfDirectory(
             at: support.appendingPathComponent(folder, isDirectory: true), includingPropertiesForKeys: nil)) ?? []
-        return profiles
-            .flatMap { profile in NotchBrowserArtworkSupport.sessionFiles.map { profile.appendingPathComponent($0) } }
-            .compactMap { file -> (url: URL, modified: Date, size: Int)? in
-                guard let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-                      let modified = values.contentModificationDate, let size = values.fileSize else { return nil }
-                return (file, modified, size)
+        var latest: (url: URL, modified: Date, size: Int)?
+        for profile in profiles {
+            for path in NotchBrowserArtworkSupport.sessionFiles {
+                let file = profile.appendingPathComponent(path)
+                guard let info = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                      let date = info.contentModificationDate, let size = info.fileSize else { continue }
+                if let latest, latest.modified >= date { continue }
+                latest = (file, date, size)
             }
-            .max { $0.modified < $1.modified }
+        }
+        return latest
     }
 
     /// Tries each address in turn and keeps the first real image.

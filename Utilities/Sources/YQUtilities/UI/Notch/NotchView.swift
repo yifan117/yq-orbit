@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share compact activity dispatch with mirrors and apply page minimums in one place.
 
 import AppKit
 import SwiftUI
@@ -232,32 +233,9 @@ struct NotchView: View {
     private var companionSwap: AnyTransition { service.mascotAtRest ? .notchFadeThrough : .opacity }
 
     /// `size` is the capsule's; a hanging strip keeps the camera's geometry.
-    @ViewBuilder private func activityStrip(_ activity: NotchCompactActivity, size: CGSize) -> some View {
-        if floats {
-            switch activity {
-            case .timer: NotchCapsuleTimerStrip(service: service, size: size)
-            case .watch: NotchCapsuleWatchStrip(service: service, size: size)
-            case .downloads: NotchCapsuleDownloadStrip(service: service, size: size)
-            case .agents: NotchCapsuleAgentStrip(service: service, size: size)
-            case .calendar: NotchCapsuleCalendarStrip(service: service, size: size)
-            case .music: NotchCapsuleMusicStrip(service: service, size: size, interactive: true)
-            case .keepAwake: NotchCapsuleKeepAwakeStrip(service: service, size: size)
-            }
-        } else {
-            // Handed down, the wings stay as they were drawn while a strip
-            // whose activity just ended leaves, instead of following the
-            // service to an island with no activity, where they are empty.
-            let geometry = service.compactActivityGeometry
-            switch activity {
-            case .timer: NotchTimerStrip(service: service, displayGeometry: geometry)
-            case .watch: NotchWatchStrip(service: service, displayGeometry: geometry)
-            case .downloads: NotchDownloadStrip(service: service, displayGeometry: geometry)
-            case .agents: NotchAgentStrip(service: service, displayGeometry: geometry)
-            case .calendar: NotchCalendarStrip(service: service, displayGeometry: geometry)
-            case .music: NotchMusicStrip(service: service, displayGeometry: geometry, interactive: true)
-            case .keepAwake: NotchKeepAwakeStrip(service: service, displayGeometry: geometry)
-            }
-        }
+    private func activityStrip(_ activity: NotchCompactActivity, size: CGSize) -> some View {
+        NotchActivitySurface(service: service, activity: activity, size: size, floating: floats,
+                             geometry: floats ? nil : service.compactActivityGeometry, interactive: true)
     }
 
     private var compact: some View { NotchRestingStrip(service: service) }
@@ -450,40 +428,37 @@ struct NotchView: View {
     /// Keep each page's minimum usable layout reachable when a custom height
     /// or the display leaves less room. The outer silhouette stays unchanged.
     private var pageSize: CGSize {
-        var size = service.contentSize
+        let size = service.contentSize
         guard !showsDetail else { return size }
+        let minimum: CGFloat
         switch service.selected {
         case .controls:
-            let items = NotchSupport.controls()
-            let shortcuts = items.filter { $0 != .music && !$0.isLevel }
-            let levels = items.filter(\.isLevel).count
+            var levels = 0
+            var shortcuts = 0
+            var musicCard = false
+            for control in NotchSupport.controls() {
+                if control.isLevel { levels += 1 }
+                if control == .music { musicCard = true }
+                else if !control.isLevel { shortcuts += 1 }
+            }
             let band = NotchBand(geometry: service.expandedGeometry, contentWidth: size.width)
-            size.height = max(size.height, NotchLayout.controls(
-                hasCards: items.contains(.music), levelRow: NotchLayout.bandLevelCount(levels, band: band) < levels,
-                shortcutCount: shortcuts.count, width: size.width, height: size.height).height)
+            let below = NotchLayout.bandLevelCount(levels, band: band) < levels
+            minimum = NotchLayout.controls(hasCards: musicCard, levelRow: below, shortcutCount: shortcuts,
+                                           width: size.width, height: size.height).height
         case .timer:
             let session = NotchTimerService.shared.session
-            size.height = max(size.height, NotchLayout.timer(
-                mode: session.hasSession ? session.mode : NotchTimerSupport.savedMode(),
-                hasSession: session.hasSession, height: size.height))
-        case .calendar:
-            size.height = max(size.height, NotchLayout.calendarMonthMinimumHeight)
-        case .clipboard:
-            // A complete card with its action row; the search is in the top row.
-            size.height = max(size.height, NotchLayout.clipboardCardHeight)
-        case .mixer:
-            // Shorten the tracks before pushing mute and level controls offscreen.
-            size.height = max(size.height, NotchLayout.mixerMinimumHeight)
+            let mode = session.hasSession ? session.mode : NotchTimerSupport.savedMode()
+            minimum = NotchLayout.timer(mode: mode, hasSession: session.hasSession, height: size.height)
+        case .calendar: minimum = NotchLayout.calendarMonthMinimumHeight
+        case .clipboard: minimum = NotchLayout.clipboardCardHeight
+        case .mixer: minimum = NotchLayout.mixerMinimumHeight
         case .music:
-            size.height = max(size.height, NotchLayout.musicPlayerHeight(band: service.expandedGeometry.musicBandHeight,
-                                                                         playing: music.playback != nil,
-                                                                         showVolume: service.musicShowsVolume))
-        case .files:
-            // One shelf tile and its vertical insets; the actions are in the top row.
-            size.height = max(size.height, 88 + 8)
-        default: break
+            minimum = NotchLayout.musicPlayerHeight(band: service.expandedGeometry.musicBandHeight,
+                                                    playing: music.playback != nil, showVolume: service.musicShowsVolume)
+        case .files: minimum = 88 + 8
+        default: return size
         }
-        return size
+        return CGSize(width: size.width, height: max(size.height, minimum))
     }
 
     private var contentOverflows: Bool { pageSize.height > service.contentSize.height }
@@ -587,6 +562,38 @@ struct NotchView: View {
             case .agents: NotchAgentsView(size: pageSize)
             case .watch: NotchWatchView(size: pageSize)
             }
+        }
+    }
+}
+
+/// Both display roles use the same activity. A mirror supplies its own
+/// geometry and leaves playback input to the live island.
+struct NotchActivitySurface: View {
+    let service: NotchService
+    let activity: NotchCompactActivity
+    let size: CGSize
+    let floating: Bool
+    let geometry: NotchGeometry?
+    let interactive: Bool
+
+    var body: some View {
+        switch (activity, floating) {
+        case (.timer, true): NotchCapsuleTimerStrip(service: service, size: size, displayGeometry: geometry)
+        case (.timer, false): NotchTimerStrip(service: service, displayGeometry: geometry)
+        case (.watch, true): NotchCapsuleWatchStrip(service: service, size: size, displayGeometry: geometry)
+        case (.watch, false): NotchWatchStrip(service: service, displayGeometry: geometry)
+        case (.downloads, true): NotchCapsuleDownloadStrip(service: service, size: size, displayGeometry: geometry)
+        case (.downloads, false): NotchDownloadStrip(service: service, displayGeometry: geometry)
+        case (.agents, true): NotchCapsuleAgentStrip(service: service, size: size, displayGeometry: geometry)
+        case (.agents, false): NotchAgentStrip(service: service, displayGeometry: geometry)
+        case (.calendar, true): NotchCapsuleCalendarStrip(service: service, size: size, displayGeometry: geometry)
+        case (.calendar, false): NotchCalendarStrip(service: service, displayGeometry: geometry)
+        case (.music, true):
+            NotchCapsuleMusicStrip(service: service, size: size, displayGeometry: geometry, interactive: interactive)
+        case (.music, false):
+            NotchMusicStrip(service: service, displayGeometry: geometry, interactive: interactive)
+        case (.keepAwake, true): NotchCapsuleKeepAwakeStrip(service: service, size: size, displayGeometry: geometry)
+        case (.keepAwake, false): NotchKeepAwakeStrip(service: service, displayGeometry: geometry)
         }
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Resolve matching tabs and supported video paths without repeated URL construction.
+// Modified by YQ Software Solutions on 2026-12-20. Select browser sessions and matching covers.
 
 import Compression
 import Foundation
@@ -93,16 +94,20 @@ enum NotchBrowserArtworkSupport {
     static func openTabs(inSession json: Data) -> [SessionTab] {
         guard let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
               let windows = root["windows"] as? [[String: Any]] else { return [] }
-        return windows.flatMap { window in
-            (window["tabs"] as? [[String: Any]] ?? []).compactMap { tab -> SessionTab? in
-                guard let entries = tab["entries"] as? [[String: Any]], !entries.isEmpty else { return nil }
+        var pages: [SessionTab] = []
+        for window in windows {
+            guard let tabs = window["tabs"] as? [[String: Any]] else { continue }
+            for tab in tabs {
+                guard let entries = tab["entries"] as? [[String: Any]], !entries.isEmpty else { continue }
                 let current = min(max((tab["index"] as? Int ?? entries.count) - 1, 0), entries.count - 1)
-                guard let title = entries[current]["title"] as? String,
-                      let address = entries[current]["url"] as? String,
-                      let url = URL(string: address) else { return nil }
-                return SessionTab(title: title, url: url)
+                let page = entries[current]
+                if let title = page["title"] as? String, let address = page["url"] as? String,
+                   let url = URL(string: address) {
+                    pages.append(SessionTab(title: title, url: url))
+                }
             }
         }
+        return pages
     }
 
     /// The hosts whose pages can lead to a YouTube thumbnail.
@@ -187,13 +192,17 @@ enum NotchBrowserArtworkSupport {
               let results = root["results"] as? [[String: Any]] else { return nil }
         let wantedTitle = folded(title)
         let wantedArtist = folded(artist)
-        guard let match = results.first(where: { result in
-            guard let name = result["trackName"] as? String,
-                  let credit = result["artistName"] as? String else { return false }
-            let artists = folded(credit)
-            return folded(name) == wantedTitle
-                && (holdsName(wantedArtist, in: artists) || holdsName(artists, in: wantedArtist))
-        }), let small = match["artworkUrl100"] as? String, small.hasSuffix("/100x100bb.jpg"),
+        var thumbnail: String?
+        for row in results {
+            guard let song = row["trackName"] as? String, folded(song) == wantedTitle,
+                  let artist = row["artistName"] as? String else { continue }
+            let credit = folded(artist)
+            if holdsName(wantedArtist, in: credit) || holdsName(credit, in: wantedArtist) {
+                thumbnail = row["artworkUrl100"] as? String
+                break
+            }
+        }
+        guard let small = thumbnail, small.hasSuffix("/100x100bb.jpg"),
               let cover = URL(string: String(small.dropLast("100x100bb.jpg".count)) + "600x600bb.jpg"),
               cover.scheme?.lowercased() == "https",
               cover.host?.lowercased().hasSuffix(".mzstatic.com") == true else { return nil }

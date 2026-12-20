@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Share status window filtering and host matching.
 
 import AppKit
 import ApplicationServices
@@ -16,20 +17,14 @@ enum NotchMenuBarSpace {
               let items = reader.children(menu), !items.isEmpty,
               let menuItems = NotchMenuBarLayout.completeFrames(items, limit: 64, read: reader.frame)
         else { return nil }
-        var statusItems: [CGRect] = []
-        guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return nil }
-        for window in windows {
-            guard let number = window[kCGWindowNumber as String] as? Int, number != ownWindow,
-                  let layer = window[kCGWindowLayer as String] as? Int,
-                  layer >= Int(CGWindowLevelForKey(.statusWindow)),
-                  layer <= Int(CGWindowLevelForKey(.statusWindow)) + 1,
-                  (window[kCGWindowAlpha as String] as? Double ?? 1) > 0,
-                  let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
-                  let x = bounds["X"], let y = bounds["Y"],
-                  let width = bounds["Width"], let height = bounds["Height"],
-                  width > 0, width < geometry.screen.width - 2,
-                  height > 0, height <= geometry.menuBarHeight + 2 else { continue }
-            statusItems.append(CGRect(x: x, y: primaryTop - y - height, width: width, height: height))
+        guard let windows = statusWindows(ownWindow: ownWindow, primaryTop: primaryTop, includeOverlay: true)
+        else { return nil }
+        let statusItems = windows.compactMap { item -> CGRect? in
+            let rect = item.frame
+            guard NotchMenuBarLayout.isClickableStatusItem(width: rect.size.width, height: rect.size.height,
+                                                            alpha: item.alpha, screen: geometry.screen,
+                                                            barHeight: geometry.menuBarHeight) else { return nil }
+            return rect
         }
         let requiresExtras: Bool
         if #available(macOS 27, *) { requiresExtras = true } else { requiresExtras = false }
@@ -55,11 +50,7 @@ enum NotchMenuBarSpace {
             guard let windows = reader.children(app, attribute: kAXWindowsAttribute), windows.count <= 32 else { continue }
             for window in windows {
                 guard let bounds = reader.frame(window),
-                      let (id, bar) = bars.first(where: { (_, bar) in
-                          abs(bounds.minX - bar.minX) <= 1 && abs(bounds.maxX - bar.maxX) <= 1
-                              && abs(bounds.maxY - bar.maxY) <= 1 && bounds.minY <= bar.midY
-                              && bounds.height <= bar.height + 2
-                      }),
+                      let (id, bar) = bars.first(where: { matchesHost(bounds, bar: $0.value) }),
                       let slots = reader.children(window), slots.count <= 128 else { continue }
                 for slot in slots {
                     guard let frame = reader.frame(slot),
@@ -99,28 +90,36 @@ enum NotchMenuBarSpace {
     /// The same filters serve both the footprint check and the click check.
     private static func clickableStatusItems(screen: CGRect, barHeight: CGFloat,
                                              primaryTop: CGFloat, ownWindow: Int, physicalCamera: CGRect?) -> [(window: Int, frame: CGRect)]? {
-        guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+        guard let candidates = statusWindows(ownWindow: ownWindow, primaryTop: primaryTop, includeOverlay: false)
         else { return nil }
-        let statusLevel = Int(CGWindowLevelForKey(.statusWindow))
-        var statusItems: [(window: Int, frame: CGRect)] = []
-        for window in windows {
-            guard let number = window[kCGWindowNumber as String] as? Int, number != ownWindow,
-                  let layer = window[kCGWindowLayer as String] as? Int, layer == statusLevel,
-                  let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
-                  let x = bounds["X"], let y = bounds["Y"],
-                  let width = bounds["Width"], let height = bounds["Height"],
-                  NotchMenuBarLayout.isClickableStatusItem(
-                      width: width, height: height,
-                      alpha: (window[kCGWindowAlpha as String] as? Double) ?? 1,
-                      screen: screen, barHeight: barHeight)
-            else { continue }
-            let rect = CGRect(x: x, y: primaryTop - y - height, width: width, height: height)
-            if let visible = NotchMenuBarLayout.visibleStatusItem(rect, screen: screen, barHeight: barHeight,
-                                                                  physicalCamera: physicalCamera) {
-                statusItems.append((number, visible))
-            }
+        return candidates.compactMap { item in
+            guard NotchMenuBarLayout.isClickableStatusItem(
+                width: item.frame.size.width, height: item.frame.size.height, alpha: item.alpha,
+                screen: screen, barHeight: barHeight) else { return nil }
+            return NotchMenuBarLayout.visibleStatusItem(item.frame, screen: screen, barHeight: barHeight,
+                                                        physicalCamera: physicalCamera).map { (item.id, $0) }
         }
-        return statusItems
+    }
+
+    fileprivate static func matchesHost(_ bounds: CGRect, bar: CGRect) -> Bool {
+        abs(bounds.minX - bar.minX) <= 1 && abs(bounds.maxX - bar.maxX) <= 1
+            && abs(bounds.maxY - bar.maxY) <= 1 && bounds.minY <= bar.midY && bounds.height <= bar.height + 2
+    }
+
+    private static func statusWindows(ownWindow: Int, primaryTop: CGFloat, includeOverlay: Bool)
+        -> [(id: Int, frame: CGRect, alpha: Double)]? {
+        guard let rows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+        else { return nil }
+        let level = Int(CGWindowLevelForKey(.statusWindow))
+        return rows.compactMap { row in
+            guard let id = row[kCGWindowNumber as String] as? Int, id != ownWindow,
+                  let layer = row[kCGWindowLayer as String] as? Int,
+                  layer == level || (includeOverlay && layer == level + 1),
+                  let box = row[kCGWindowBounds as String] as? [String: CGFloat],
+                  let x = box["X"], let top = box["Y"], let w = box["Width"], let h = box["Height"] else { return nil }
+            let rect = CGRect(x: x, y: primaryTop - top - h, width: w, height: h)
+            return (id, rect, row[kCGWindowAlpha as String] as? Double ?? 1)
+        }
     }
 }
 
@@ -239,48 +238,44 @@ final class NotchStatusItemOwners: @unchecked Sendable {
 
         func frames<Item>(windows: [Item], modernBar: CGRect?, extras: (pid_t) -> [Item]?,
                           children: (Item) -> [Item]?, frame: (Item) -> CGRect?, role: (Item) -> String?) -> [CGRect]? {
-            var needsHostBar = hasUnresolvedApps
-            var frames: [CGRect] = []
+            var required = hasUnresolvedApps ? modernBar : nil
+            var result = [CGRect]()
             for pid in owners {
-                guard let items = extras(pid) else {
-                    guard modernBar != nil else { return nil }
-                    needsHostBar = true
-                    continue
+                if let items = extras(pid) {
+                    guard let rects = NotchMenuBarLayout.completeFrames(items, limit: 128, read: frame) else { return nil }
+                    result.append(contentsOf: rects)
+                } else {
+                    guard let modernBar else { return nil }
+                    required = modernBar
                 }
-                // Once an owner lists its items, each one must be accounted for.
-                guard let measured = NotchMenuBarLayout.completeFrames(items, limit: 128, read: frame) else { return nil }
-                frames += measured
             }
-            let requiredBar = needsHostBar ? modernBar : nil
-            var measuredBar = false
+
+            // A missing owner needs a complete host window with a slot on
+            // this display. Other windows contribute only actual menu items.
+            var covered = required == nil
             for window in windows {
-                let bounds = requiredBar == nil ? nil : frame(window)
-                if let bar = requiredBar, let bounds, !bounds.intersects(bar) { continue }
+                let bounds = required.flatMap { _ in frame(window) }
+                if let bounds, let required, !bounds.intersects(required) { continue }
                 guard let items = children(window), items.count <= 128 else { return nil }
-                if let bar = requiredBar, !items.isEmpty {
+                if items.isEmpty { continue }
+                if let bar = required {
                     guard let bounds else { return nil }
-                    if abs(bounds.minX - bar.minX) <= 1, abs(bounds.maxX - bar.maxX) <= 1,
-                       abs(bounds.maxY - bar.maxY) <= 1, bounds.minY <= bar.midY, bounds.height <= bar.height + 2 {
-                        // The host lays out one direct child per slot, including items
-                        // whose app did not answer. A slot can be a group or have no role.
-                        guard let slots = NotchMenuBarLayout.completeFrames(items, limit: 128, read: frame) else { return nil }
-                        if slots.contains(where: { bar.contains(CGPoint(x: $0.midX, y: $0.midY)) }) { measuredBar = true }
-                        frames += slots
+                    if NotchMenuBarSpace.matchesHost(bounds, bar: bar) {
+                        guard let slots = NotchMenuBarLayout.completeFrames(items, limit: 128, read: frame)
+                        else { return nil }
+                        covered = covered || slots.contains { bar.contains(CGPoint(x: $0.midX, y: $0.midY)) }
+                        result.append(contentsOf: slots)
                         continue
                     }
                 }
-                // Live Activities can also appear as menu bar items in the agent's windows.
                 for item in items {
-                    guard let itemRole = role(item) else { return nil }
-                    if itemRole == kAXMenuBarItemRole as String {
-                        guard let rect = frame(item) else { return nil }
-                        frames.append(rect)
-                    }
+                    guard let kind = role(item) else { return nil }
+                    guard kind == kAXMenuBarItemRole as String else { continue }
+                    guard let rect = frame(item) else { return nil }
+                    result.append(rect)
                 }
             }
-            // A readable owner's extras alone cannot vouch for an app that timed out.
-            guard requiredBar == nil || measuredBar else { return nil }
-            return frames
+            return covered ? result : nil
         }
     }
 

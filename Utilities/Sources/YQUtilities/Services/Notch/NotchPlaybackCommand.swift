@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Parse bounded commands by verb and frame contiguous pipe fragments.
+// Modified by YQ Software Solutions on 2026-12-20. Parse playback requests.
 
 import Foundation
 
@@ -150,16 +151,21 @@ struct NotchPlaybackRequest: Equatable {
 
     init?(message: String) {
         guard message.utf8.count <= NotchPlaybackCommand.maximumMessageBytes else { return nil }
+        let payload: String
+        let destination: NotchPlaybackContext?
         if message.hasPrefix("play ") {
-            let parts = message.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: false)
-            guard parts.count == 4, let pid = Int32(parts[1]), pid > 0,
-                  let revision = UUID(uuidString: String(parts[2])),
-                  let command = NotchPlaybackCommand(message: String(parts[3])), command.requiresPlaybackContext else { return nil }
-            self.init(command: command, context: NotchPlaybackContext(pid: pid, revision: revision))
+            let envelope = message.dropFirst(5).split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
+            guard envelope.count == 3, let pid = Int32(envelope[0]), pid > 0,
+                  let revision = UUID(uuidString: String(envelope[1])) else { return nil }
+            destination = NotchPlaybackContext(pid: pid, revision: revision)
+            payload = String(envelope[2])
         } else {
-            guard let command = NotchPlaybackCommand(message: message), !command.requiresPlaybackContext else { return nil }
-            self.init(command: command)
+            destination = nil
+            payload = message
         }
+        guard let parsed = NotchPlaybackCommand(message: payload),
+              parsed.requiresPlaybackContext == (destination != nil) else { return nil }
+        self.init(command: parsed, context: destination)
     }
 
     var message: String? {

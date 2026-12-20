@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: apply calendar settings as a single snapshot and separate observer setup.
+// Modified by YQ Software Solutions on 2026-12-20. Separate event filtering and display projection from store access.
 
 import AppKit
 import Combine
@@ -18,24 +19,26 @@ private actor NotchCalendarReader {
                                                              identifier: \.calendarIdentifier)
         if calendars?.isEmpty == true { return [] }
         let predicate = store.predicateForEvents(withStart: interval.start, end: interval.end, calendars: calendars)
-        return store.events(matching: predicate).compactMap { event in
-            guard event.status != .canceled,
-                  event.attendees?.contains(where: { $0.isCurrentUser && $0.participantStatus == .declined }) != true,
-                  let identifier = event.eventIdentifier,
-                  let start = event.startDate, let end = event.endDate else { return nil }
-            let recurring = event.hasRecurrenceRules || event.isDetached
-            let countdownKey = NotchCalendarSupport.countdownKey(
-                identifier: identifier, occurrence: recurring ? event.occurrenceDate ?? start : nil)
-            return NotchCalendarEvent(id: identifier + ":" + String(start.timeIntervalSinceReferenceDate),
-                                      title: event.title ?? "", calendar: event.calendar.title,
-                                      start: start, end: end, allDay: event.isAllDay,
-                                      location: event.location ?? "",
-                                      meetingURL: NotchCalendarSupport.meetingURL(
-                                        url: event.url, location: event.location ?? "", notes: event.notes),
-                                      color: Self.tint(event.calendar),
-                                      calendarItemIdentifier: event.calendarItemIdentifier,
-                                      recurring: recurring, countdownKey: countdownKey)
-        }
+        return store.events(matching: predicate).compactMap(Self.displayEvent)
+    }
+
+    private static func displayEvent(_ event: EKEvent) -> NotchCalendarEvent? {
+        guard event.status != .canceled, let id = event.eventIdentifier,
+              let start = event.startDate, let end = event.endDate else { return nil }
+        if let attendees = event.attendees,
+           attendees.contains(where: { $0.isCurrentUser && $0.participantStatus == .declined }) { return nil }
+
+        let location = event.location ?? ""
+        let link = NotchCalendarSupport.meetingURL(url: event.url, location: location, notes: event.notes)
+        let series = event.hasRecurrenceRules || event.isDetached
+        let occurrence = series ? (event.occurrenceDate ?? start) : nil
+        return NotchCalendarEvent(
+            id: id + ":" + String(start.timeIntervalSinceReferenceDate),
+            title: event.title ?? "", calendar: event.calendar.title,
+            start: start, end: end, allDay: event.isAllDay, location: location,
+            meetingURL: link, color: tint(event.calendar), calendarItemIdentifier: event.calendarItemIdentifier,
+            recurring: series, countdownKey: NotchCalendarSupport.countdownKey(identifier: id, occurrence: occurrence)
+        )
     }
 
     func calendars() -> [NotchCalendarChoice] {

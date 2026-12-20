@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: use the shared agent ordering and held reading for the floating strip.
 
 import SwiftUI
 
@@ -417,9 +418,7 @@ private struct NotchCapsuleCompanionMark: View {
                 }
             }
         case .agents:
-            NotchCapsuleAgentMarks(providers: AgentProvider.allCases.filter { provider in
-                usage.snapshot.live.contains { $0.provider == provider }
-            })
+            NotchCapsuleAgentMarks(providers: NotchLiveAgents.providers(in: usage.snapshot.live))
         case .music:
             let side = CapsuleLayout.artworkSide(geometry)
             NotchMusicCover(artwork: music.artwork, side: side, radius: side / 2, source: music.playback?.track)
@@ -447,17 +446,13 @@ struct NotchCapsuleAgentStrip: View {
     @AppStorage(DefaultsKey.notchAgentsLimitDisplay) private var display = NotchAgentLimitDisplay.remaining.rawValue
     @AppStorage(DefaultsKey.notchAgentsLimitFocus) private var focus = NotchAgentLimitFocus.mostUsed.rawValue
 
-    private func working(_ live: [AgentLiveSession]) -> [AgentProvider] {
-        AgentProvider.allCases.filter { provider in live.contains { $0.provider == provider } }
-    }
-
     var body: some View {
         // The last agent stopping empties the list before the strip has left.
         NotchStripHold(usage.snapshot.live, shows: !usage.snapshot.live.isEmpty) { row(live: $0) }
     }
 
     @ViewBuilder private func row(live: [AgentLiveSession]) -> some View {
-        let working = working(live)
+        let working = NotchLiveAgents.providers(in: live)
         NotchCapsuleRow(size: size, geometry: displayGeometry ?? service.geometry) {
             HStack(spacing: CapsuleLayout.spacing) {
                 NotchCapsuleAgentMarks(providers: working)
@@ -482,11 +477,8 @@ struct NotchCapsuleAgentStrip: View {
     }
 
     private func reading(at now: Date, live: [AgentLiveSession]) -> String {
-        var snapshot = usage.snapshot
-        snapshot.live = live
-        return NotchAgentSupport.stripReading(snapshot, readout: NotchAgentReadout(rawValue: readout) ?? .elapsed,
-                                              display: NotchAgentLimitDisplay(rawValue: display) ?? .remaining,
-                                              focus: NotchAgentLimitFocus(rawValue: focus) ?? .mostUsed, now: now)
+        NotchLiveAgents.reading(usage.snapshot, sessions: live, readout: readout,
+                                display: display, focus: focus, at: now)
     }
 }
 

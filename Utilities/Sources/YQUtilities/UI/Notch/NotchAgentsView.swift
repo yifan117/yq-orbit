@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: model reset availability explicitly and scan usage windows in one pass.
 
 import SwiftUI
 
@@ -273,10 +274,17 @@ private struct NotchAgentLimitsCard: View {
 
     /// Two rows fit: the session and whichever longer window binds first.
     private var windows: [AgentLimitWindow] {
-        let all = (limits?.windows ?? []).map { AgentLimitSupport.current($0, at: now) }
-        let session = all.first { $0.kind == .session }
-        let longer = all.filter { $0.kind != .session }.max { $0.usedPercent < $1.usedPercent }
-        return [session, longer].compactMap { $0 }
+        var session: AgentLimitWindow?
+        var peak: AgentLimitWindow?
+        for window in limits?.windows ?? [] {
+            let reading = AgentLimitSupport.current(window, at: now)
+            if reading.kind == .session {
+                if session == nil { session = reading }
+            } else if peak.map({ $0.usedPercent < reading.usedPercent }) ?? true {
+                peak = reading
+            }
+        }
+        return [session, peak].compactMap { $0 }
     }
 
     var body: some View {
@@ -832,12 +840,11 @@ private struct NotchAgentActivityCard: View {
 
     /// Days in a row with any use, counting today only once it has some.
     private var streak: Int {
-        var count = 0
-        for day in snapshot.days.reversed() {
-            if hasActivity(day) { count += 1 }
-            else if count > 0 || day.id != snapshot.days.last?.id { break }
+        let days = snapshot.days
+        let recent = days.reversed().drop { day in
+            day.id == days.last?.id && !hasActivity(day)
         }
-        return count
+        return recent.prefix(while: hasActivity).count
     }
 
     var body: some View {
@@ -960,13 +967,35 @@ private struct NotchAgentResetsCard: View {
         .onChange(of: resets.summary?.available) { _, _ in confirming = false }
     }
 
+    private enum ResetState {
+        case redeeming, confirmation, retry, empty, pending
+        case result(AgentCodexServer.Outcome?)
+        case failed(AgentCodexServer.Failure)
+        case available(Date?)
+    }
+
+    private var resetState: ResetState {
+        if resets.redeeming { return .redeeming }
+        let summary = resets.summary
+        let available = (summary?.available ?? 0) > 0
+        if confirming && available { return .confirmation }
+        if let finished {
+            if available && finished.outcome == nil { return .retry }
+            return .result(finished.outcome)
+        }
+        if let summary { return available ? .available(summary.nextExpiry) : .empty }
+        if let failure = resets.failure { return .failed(failure) }
+        return .pending
+    }
+
     @ViewBuilder private var content: some View {
-        if resets.redeeming {
+        switch resetState {
+        case .redeeming:
             HStack(spacing: 5) {
                 ProgressView().controlSize(.mini)
                 line(text.resetting)
             }
-        } else if confirming, let summary = resets.summary, summary.available > 0 {
+        case .confirmation:
             action(text.resetConfirm, emphasized: true) {
                 pill(FeatureStrings.clipboard(l10n.language).cancel, prominent: false) { confirming = false }
                 pill(text.confirmReset) {
@@ -974,31 +1003,27 @@ private struct NotchAgentResetsCard: View {
                     resets.redeem()
                 }
             }
-        } else if let finished {
-            if finished.outcome == nil, let summary = resets.summary, summary.available > 0 {
-                // Trying again repeats the same use, which never spends a second reset.
-                VStack(alignment: .leading, spacing: 0) {
-                    outcome(nil)
-                    Spacer(minLength: 4)
-                    useButton
-                }
-            } else {
-                outcome(finished.outcome)
+        case .retry:
+            VStack(alignment: .leading, spacing: 0) {
+                outcome(nil)
+                Spacer(minLength: 4)
+                useButton
             }
-        } else if resets.summary == nil, let failure = resets.failure {
+        case .result(let result):
+            outcome(result)
+        case .failed(let failure):
             action(message(failure)) {
                 pill(FeatureStrings.notchMusicExtras(l10n.language).retry, prominent: false) {
                     resets.refresh(searchingShell: failure == .missing)
                 }
             }
-        } else if let summary = resets.summary {
-            if summary.available > 0 {
-                // A reset a day from expiring is worth using soon.
-                let soon = summary.nextExpiry.map { $0.timeIntervalSince(now) < 86_400 } ?? false
-                action(summary.nextExpiry.map(expiry) ?? "", tint: soon ? .orange : nil) { useButton }
-            } else {
-                line(text.resetsNone)
-            }
+        case .available(let date):
+            let soon = date.map { $0.timeIntervalSince(now) < 86_400 } ?? false
+            action(date.map(expiry) ?? "", tint: soon ? .orange : nil) { useButton }
+        case .empty:
+            line(text.resetsNone)
+        case .pending:
+            EmptyView()
         }
     }
 

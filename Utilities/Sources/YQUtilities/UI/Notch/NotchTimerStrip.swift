@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: use the shared active provider ordering for companion marks.
 
 import SwiftUI
 
@@ -155,8 +156,7 @@ struct NotchCompanionMark: View {
     }
 
     private static var working: [AgentProvider] {
-        let live = AgentUsageService.shared.snapshot.live
-        return AgentProvider.allCases.filter { provider in live.contains { $0.provider == provider } }
+        NotchLiveAgents.providers(in: AgentUsageService.shared.snapshot.live)
     }
 
     private static func agentMarkSize(_ working: Int, _ geometry: NotchGeometry) -> CGFloat {

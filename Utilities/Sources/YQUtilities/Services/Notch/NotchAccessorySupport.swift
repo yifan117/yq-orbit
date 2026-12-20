@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: track known accessories separately from low battery episodes.
+// Modified by YQ Software Solutions on 2026-12-20. Classify peripherals by device type and input capabilities.
 
 import Foundation
 
@@ -46,24 +47,33 @@ enum NotchAccessorySupport {
     static func symbol(name: String, majorClass: UInt32, minorClass: UInt32) -> String {
         let named = PeripheralBatterySupport.kind(product: name, primaryUsagePage: nil, primaryUsage: nil, usagePairs: [])
         guard named == .device else { return symbol(for: named, name: name) }
-        switch (majorClass, minorClass) {
-        case (0x04, 0x04): return "mic"
-        case (0x04, 0x05), (0x04, 0x07), (0x04, 0x0A): return "hifispeaker"
-        case (0x04, 0x08): return "car"
-        case (0x04, 0x0E), (0x04, 0x0F): return "tv"
-        case (0x04, 0x12): return "gamecontroller"
-        case (0x04, 0x01), (0x04, 0x02), (0x04, 0x06): return symbol(for: .audio, name: name)
-        case (0x05, let minor) where [0x01, 0x02].contains(minor & 0x0F): return "gamecontroller"
-        case (0x05, let minor) where minor & 0x0F == 0x03: return "av.remote"
-        case (0x05, let minor) where minor & 0x30 == 0x20:
-            return minor & 0x0F == 0x05 ? symbol(for: .trackpad, name: name) : symbol(for: .mouse, name: name)
-        case (0x05, let minor) where minor & 0x10 != 0: return symbol(for: .keyboard, name: name)
-        case (0x06, let minor) where minor & 0x20 != 0: return "printer"
-        case (0x07, 0x01): return "applewatch"
-        case (0x07, 0x05): return "eyeglasses"
-        case (0x08, _): return "gamecontroller"
-        default: return symbol(for: .device, name: name)
+        if majorClass == 0x05 {
+            // The low nibble identifies the peripheral. The high bits
+            // distinguish a pointing device from a keyboard.
+            let type = minorClass & 0x0F
+            if type == 1 || type == 2 { return "gamecontroller" }
+            if type == 3 { return "av.remote" }
+            if minorClass & 0x30 == 0x20 { return symbol(for: type == 5 ? .trackpad : .mouse, name: name) }
+            if minorClass & 0x10 != 0 { return symbol(for: .keyboard, name: name) }
         }
+        switch majorClass {
+        case 0x04:
+            switch minorClass {
+            case 1, 2, 6: return symbol(for: .audio, name: name)
+            case 4: return "mic"
+            case 5, 7, 10: return "hifispeaker"
+            case 8: return "car"
+            case 14, 15: return "tv"
+            case 18: return "gamecontroller"
+            default: break
+            }
+        case 0x06 where minorClass & 0x20 != 0: return "printer"
+        case 0x07 where minorClass == 1: return "applewatch"
+        case 0x07 where minorClass == 5: return "eyeglasses"
+        case 0x08: return "gamecontroller"
+        default: break
+        }
+        return symbol(for: .device, name: name)
     }
 
     static func identity(_ device: PeripheralBatteryDevice) -> String {

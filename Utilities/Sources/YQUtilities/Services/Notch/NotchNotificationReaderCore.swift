@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: traverse banner stacks iteratively and reconcile targets per snapshot.
+// Modified by YQ Software Solutions on 2026-12-20. Group native windows and traverse alert content.
 
 import Foundation
 
@@ -206,27 +207,26 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
         guard allowsNativeClose() else { showNative(); return [] }
         // The open center keeps its banners in the same window as its list.
         guard centerIsFocused() == false else { return [] }
-        var groups: [(window: Access.Element, targets: [Target])] = []
-        for target in targets where liveIDs.contains(target.item.id) {
-            if let index = groups.firstIndex(where: { access.same($0.window, target.window) }) {
-                groups[index].targets.append(target)
-            } else {
-                groups.append((target.window, [target]))
-            }
-        }
+        let handled = shown.union(holding)
+        let groups = liveWindows()
         var failed = Set<UUID>()
-        var kept: [Access.Element] = []
+        var kept = [Access.Element]()
         for group in groups {
-            guard !untakenWindows.contains(where: { access.same($0, group.window) }),
-                  group.targets.allSatisfy({ $0.transient && (shown.contains($0.item.id) || holding.contains($0.item.id)) }) else {
-                show(group.window); continue
+            let window = group.window
+            let canMove = !untakenWindows.contains { access.same($0, window) }
+                && group.alerts.allSatisfy { $0.transient && handled.contains($0.item.id) }
+            if !canMove {
+                show(window)
+                continue
             }
-            // Every message in the window must still be the one the island took.
-            guard group.targets.allSatisfy({ validatedTarget($0.item.id) != nil }), usable else { continue }
-            switch hide(group.window) {
-            case true?: kept.append(group.window)
-            case false?: failed.formUnion(group.targets.map(\.item.id).filter { shown.contains($0) })
-            case nil: break
+            // Check identity on every banner immediately before moving it.
+            let ids = group.alerts.map { $0.item.id }
+            guard ids.allSatisfy({ validatedTarget($0) != nil }), usable,
+                  let hidden = hide(window) else { continue }
+            if hidden {
+                kept.append(window)
+            } else {
+                failed.formUnion(shown.intersection(ids))
             }
         }
         // A window moved on arrival whose banner the island did not take
@@ -247,6 +247,18 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
                 && [.onScreen, .gone].contains(placement(of: record.window))
         }
         return failed
+    }
+    // AX elements use the adapter's equality and cannot serve as dictionary
+    // keys. Preserve first appearance order for moves and restoration.
+    private func liveWindows() -> [(window: Access.Element, alerts: [Target])] {
+        var groups: [(window: Access.Element, alerts: [Target])] = []
+        for target in targets where liveIDs.contains(target.item.id) {
+            let match = groups.firstIndex { access.same($0.window, target.window) }
+            let index = match ?? groups.count
+            if match == nil { groups.append((target.window, [])) }
+            groups[index].alerts.append(target)
+        }
+        return groups
     }
 
     /// Moves a window the center just made off screen at once, so a banner
@@ -412,15 +424,19 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
         var texts: [NotchNotificationSupport.Text] = []
         var imageLabels: [String] = []
         walk(root, depth: 0) { node, role in
-            if role == "AXImage", let label = string(node, "AXDescription"),
-               !label.isEmpty, label.utf8.count <= 256 {
+            switch role {
+            case "AXImage":
+                guard let label = string(node, "AXDescription"), (1...256).contains(label.utf8.count) else { return }
                 imageLabels.append(label)
+            case "AXStaticText":
+                let field = string(node, "AXIdentifier") ?? ""
+                switch field {
+                case "", "header", "title", "subtitle", "body":
+                    if let text = string(node, "AXValue") { texts.append(.init(identifier: field, value: text)) }
+                default: break
+                }
+            default: break
             }
-            guard role == "AXStaticText" else { return }
-            let identifier = string(node, "AXIdentifier") ?? ""
-            guard ["", "header", "title", "subtitle", "body"].contains(identifier),
-                  let text = string(node, "AXValue") else { return }
-            texts.append(.init(identifier: identifier, value: text))
         }
         guard usable, let content = NotchNotificationSupport.content(from: texts) else { return nil }
         guard content.app.isEmpty else { return content }
@@ -445,9 +461,12 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
     }
 
     private func walk(_ node: Access.Element, depth: Int, visit action: (Access.Element, String) -> Void) {
-        guard visit(depth: depth) else { return }
-        action(node, string(node, "AXRole") ?? "")
-        for child in children(node) { walk(child, depth: depth + 1, visit: action) }
+        var pending = [(node, depth)]
+        while let (element, level) = pending.popLast() {
+            guard visit(depth: level) else { continue }
+            action(element, string(element, "AXRole") ?? "")
+            for child in children(element).reversed() { pending.append((child, level + 1)) }
+        }
     }
 
     private func children(_ node: Access.Element) -> [Access.Element] {

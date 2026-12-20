@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: derive button state and symbols together and orient drop paths from one local curve.
 
 import AppKit
 import SwiftUI
@@ -28,10 +29,10 @@ final class NotchQuickAccessMotion: ObservableObject {
     }
 
     var hoverRects: [CGRect] {
-        NotchQuickAccessSide.allCases.compactMap { side in
-            let values = placements.filter { $0.side == side }
-            guard let first = values.first else { return nil }
-            return NotchQuickAccessLayout.hoverRect(count: values.count, edge: first.edge, top: first.top, side: side)
+        let groups = Dictionary(grouping: placements, by: \.side)
+        return NotchQuickAccessSide.allCases.compactMap { side in
+            guard let group = groups[side], let origin = group.first else { return nil }
+            return NotchQuickAccessLayout.hoverRect(count: group.count, edge: origin.edge, top: origin.top, side: side)
         }
     }
 
@@ -110,30 +111,32 @@ struct NotchQuickAccessView: View {
     private func bubble(_ button: NotchQuickButton) -> some View {
         let action = button.action ?? .explore
         let isBack = action == .explore && service.showingSections
-        let selected: Bool = {
-            if action == .explore { return service.showingSections }
-            if action == .pin { return service.pinned }
-            if action == .control(.keepAwake) { return awake.isActive }
-            if action == .control(.microphone) { return microphone.isMuted }
-            if action == .control(.recording) { return recorder.isRecording }
-            if case .module(let module) = action {
-                return !service.showingSections && !service.showingAppPanel && service.selected == module
-            }
-            return false
-        }()
+        let selected: Bool
         var actionTitle = action.title(l10n)
         var symbol = action.symbol
         switch action {
-        case .explore where isBack: symbol = "arrow.uturn.backward"
+        case .explore:
+            selected = isBack
+            if selected { symbol = "arrow.uturn.backward" }
         case .pin:
-            actionTitle = service.pinned ? FeatureStrings.notch(l10n.language).unpin : FeatureStrings.notch(l10n.language).pin
-            if service.pinned { symbol = "pin.fill" }
+            selected = service.pinned
+            let strings = FeatureStrings.notch(l10n.language)
+            actionTitle = selected ? strings.unpin : strings.pin
+            if selected { symbol = "pin.fill" }
         case .control(.microphone):
-            actionTitle = microphone.isMuted ? l10n.s.micUnmuteName : l10n.s.micMuteName
+            selected = microphone.isMuted
+            actionTitle = selected ? l10n.s.micUnmuteName : l10n.s.micMuteName
             symbol = microphone.controlSymbol
-        case .control(.keepAwake) where awake.isActive: symbol = "cup.and.saucer.fill"
-        case .control(.recording) where recorder.isRecording: symbol = "stop.circle.fill"
-        default: break
+        case .control(.keepAwake):
+            selected = awake.isActive
+            if selected { symbol = "cup.and.saucer.fill" }
+        case .control(.recording):
+            selected = recorder.isRecording
+            if selected { symbol = "stop.circle.fill" }
+        case .module(let module):
+            selected = !service.showingSections && !service.showingAppPanel && service.selected == module
+        default:
+            selected = false
         }
         let title = isBack ? l10n.s.obBack : button.label.isEmpty ? actionTitle : button.label
         let warning = action == .control(.microphone) ? microphone.warning?.message : nil
@@ -237,7 +240,19 @@ struct NotchQuickAccessDrop: Shape {
     func path(in rect: CGRect) -> Path {
         let phase = min(1.1, max(0, progress))
         guard phase > 0.001 else { return Path() }
-        let anchor = side == .bottom ? rect.height - edge : side == .left ? edge : rect.width - edge
+        let orientation: CGAffineTransform
+        let anchor: CGFloat
+        switch side {
+        case .left:
+            orientation = .identity
+            anchor = edge
+        case .right:
+            orientation = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: rect.width, ty: 0)
+            anchor = rect.width - edge
+        case .bottom:
+            orientation = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: rect.height)
+            anchor = rect.height - edge
+        }
         let center = NotchQuickAccessLayout.center(index: index, progress: phase, edge: anchor, top: top, side: .left)
         let radius = NotchQuickAccessLayout.diameter / 2 * (0.4 + 0.6 * phase)
         var path = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
@@ -245,19 +260,18 @@ struct NotchQuickAccessDrop: Shape {
         // Its other end sits under the notch, so there is no visible seam.
         let neck = radius * max(0, 1 - phase / 0.84)
         if neck > 0, center.x + radius < anchor {
-            path.move(to: CGPoint(x: anchor + 2, y: center.y + neck))
-            path.addCurve(to: CGPoint(x: center.x + radius * 0.55, y: center.y + neck * 0.75),
-                          control1: CGPoint(x: anchor - 7, y: center.y + neck),
-                          control2: CGPoint(x: center.x + radius, y: center.y + neck * 0.15))
-            path.addLine(to: CGPoint(x: center.x + radius * 0.55, y: center.y - neck * 0.75))
-            path.addCurve(to: CGPoint(x: anchor + 2, y: center.y - neck),
-                          control1: CGPoint(x: center.x + radius, y: center.y - neck * 0.15),
-                          control2: CGPoint(x: anchor - 7, y: center.y - neck))
+            func point(_ x: CGFloat, _ height: CGFloat) -> CGPoint {
+                CGPoint(x: x, y: center.y + neck * height)
+            }
+            let tip = center.x + radius * 0.55
+            let rim = center.x + radius
+            path.move(to: point(anchor + 2, 1))
+            path.addCurve(to: point(tip, 0.75), control1: point(anchor - 7, 1), control2: point(rim, 0.15))
+            path.addLine(to: point(tip, -0.75))
+            path.addCurve(to: point(anchor + 2, -1), control1: point(rim, -0.15), control2: point(anchor - 7, -1))
             path.closeSubpath()
         }
-        if side == .bottom { return path.applying(CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: rect.height)) }
-        if side == .right { return path.applying(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: rect.width, ty: 0)) }
-        return path
+        return orientation.isIdentity ? path : path.applying(orientation)
     }
 }
 

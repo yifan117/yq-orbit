@@ -1,7 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share ordered agent selection and held readings between strip layouts.
 
 import SwiftUI
+
+enum NotchLiveAgents {
+    static func providers(in sessions: [AgentLiveSession]) -> [AgentProvider] {
+        let present = Set(sessions.map(\.provider))
+        return AgentProvider.allCases.filter(present.contains)
+    }
+
+    static func reading(_ snapshot: AgentUsageSnapshot, sessions: [AgentLiveSession],
+                        readout: String, display: String, focus: String, at date: Date) -> String {
+        var held = snapshot
+        held.live = sessions
+        let metric = NotchAgentReadout(rawValue: readout) ?? .elapsed
+        let style = NotchAgentLimitDisplay(rawValue: display) ?? .remaining
+        let selection = NotchAgentLimitFocus(rawValue: focus) ?? .mostUsed
+        return NotchAgentSupport.stripReading(held, readout: metric, display: style, focus: selection, now: date)
+    }
+}
 
 /// The closed island while an agent works: its mark on one side of the
 /// camera, one reading the person chose on the other. The wings are as wide
@@ -17,10 +35,6 @@ struct NotchAgentStrip: View {
     @AppStorage(DefaultsKey.notchAgentsLimitDisplay) private var display = NotchAgentLimitDisplay.remaining.rawValue
     @AppStorage(DefaultsKey.notchAgentsLimitFocus) private var focus = NotchAgentLimitFocus.mostUsed.rawValue
 
-    private func working(_ live: [AgentLiveSession]) -> [AgentProvider] {
-        AgentProvider.allCases.filter { provider in live.contains { $0.provider == provider } }
-    }
-
     var body: some View {
         // The last agent stopping empties the list before the strip has left.
         NotchStripHold(usage.snapshot.live, shows: !usage.snapshot.live.isEmpty) { strip(live: $0) }
@@ -31,7 +45,7 @@ struct NotchAgentStrip: View {
         // these values, so ticking the clock never remeasures the island or
         // walks the preferences for every font, inset and frame.
         let geometry = displayGeometry ?? service.compactActivityGeometry
-        let working = working(live)
+        let working = NotchLiveAgents.providers(in: live)
         let tint = working.first?.tint ?? .white
         let budget = geometry.compactActivityContentHeight - NotchLayout.compactEdgeGap * 2
         let iconSize = min(working.count > 1 ? 11.0 : 14.0, max(8, budget - 4))
@@ -92,11 +106,8 @@ struct NotchAgentStrip: View {
     }
 
     private func reading(at now: Date, live: [AgentLiveSession]) -> String {
-        var snapshot = usage.snapshot
-        snapshot.live = live
-        return NotchAgentSupport.stripReading(snapshot, readout: NotchAgentReadout(rawValue: readout) ?? .elapsed,
-                                              display: NotchAgentLimitDisplay(rawValue: display) ?? .remaining,
-                                              focus: NotchAgentLimitFocus(rawValue: focus) ?? .mostUsed, now: now)
+        NotchLiveAgents.reading(usage.snapshot, sessions: live, readout: readout,
+                                display: display, focus: focus, at: now)
     }
 }
 

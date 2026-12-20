@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: classify numeric separators and compare watch grids in one pass.
+// Modified by YQ Software Solutions on 2026-12-20. Track activity deadlines and numeric crossings.
 
 import AppKit
 import Foundation
@@ -105,42 +106,49 @@ struct NotchWatchTracker {
     /// coarse picture of it when it holds no text. `reading` is the text as
     /// read, for finding words and numbers.
     mutating func observe(signature: String?, reading: String, at date: Date) -> NotchWatchOutcome? {
-        guard isReady else { return nil }
         switch condition {
-        case .changes:
-            guard let signature else { return nil }
-            guard let baseline else { self.baseline = signature; return nil }
-            guard !NotchWatchSupport.sameSignature(signature, baseline) else { changedSince = nil; return nil }
-            // A change counts once it outlasts a few seconds of readings, so
-            // a frame caught halfway through redrawing or a blinking caret
-            // does not end the watch, while a reading that keeps moving does.
-            guard let changedSince else { self.changedSince = date; return nil }
-            return date.timeIntervalSince(changedSince) >= Self.changeConfirmation ? .changed : nil
-        case .settles:
-            if let signature, !NotchWatchSupport.sameSignature(signature, current) {
-                if current != nil { sawChange = true }
-                current = signature
-                lastChange = date
-                return nil
-            }
-            guard sawChange, let lastChange, date.timeIntervalSince(lastChange) >= Self.settleInterval else { return nil }
-            return .settled
+        case .changes, .settles:
+            return observeActivity(signature, at: date)
         case .contains:
             let wanted = NotchWatchSupport.normalized(text)
-            return NotchWatchSupport.normalized(reading).contains(wanted) ? .shows(text) : nil
+            guard !wanted.isEmpty, NotchWatchSupport.normalized(reading).contains(wanted) else { return nil }
+            return .shows(text)
         case .reaches:
             guard let target,
                   let value = NotchWatchSupport.number(in: reading, decimalSeparator: decimalSeparator,
                                                        groupsWithSpace: groupsWithSpace) else { return nil }
-            let shown = NotchWatchSupport.headline(from: reading, groupsWithSpace: groupsWithSpace)
-            guard let start else {
-                self.start = value
-                return value == target ? .reached(shown) : nil
+            if let origin = start {
+                let crossed = (origin < target && value >= target) || (origin > target && value <= target)
+                guard crossed else { return nil }
+            } else {
+                start = value
+                guard value == target else { return nil }
             }
-            if start < target, value >= target { return .reached(shown) }
-            if start > target, value <= target { return .reached(shown) }
+            return .reached(NotchWatchSupport.headline(from: reading, groupsWithSpace: groupsWithSpace))
+        }
+    }
+
+    private mutating func observeActivity(_ sample: String?, at date: Date) -> NotchWatchOutcome? {
+        if condition == .settles {
+            if let sample, !NotchWatchSupport.sameSignature(sample, current) {
+                sawChange = sawChange || current != nil
+                current = sample
+                lastChange = date
+            }
+            guard sawChange, let lastChange else { return nil }
+            return date.timeIntervalSince(lastChange) >= Self.settleInterval ? .settled : nil
+        }
+
+        // A run of differing samples shares one confirmation deadline.
+        guard let sample else { return nil }
+        if baseline == nil { baseline = sample }
+        if NotchWatchSupport.sameSignature(sample, baseline) {
+            changedSince = nil
             return nil
         }
+        let began = changedSince ?? date
+        changedSince = began
+        return date.timeIntervalSince(began) >= Self.changeConfirmation ? .changed : nil
     }
 }
 

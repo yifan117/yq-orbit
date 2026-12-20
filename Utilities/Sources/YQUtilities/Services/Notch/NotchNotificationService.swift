@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Share arrival checks and route targeted open requests.
 
 import AppKit
 import ApplicationServices
@@ -68,26 +69,17 @@ final class NotchNotificationService: ObservableObject {
         let callback: AXObserverCallback = { _, element, name, context in
             guard let context else { return }
             let service = Unmanaged<NotchNotificationService>.fromOpaque(context).takeUnretainedValue()
-            // A new window usually brings a banner, laid out a few hundredths
-            // of a second later. Reading it then lets a hidden original leave
-            // before it slides in. The regular pass still follows.
-            if name as String == kAXWindowCreatedNotification {
-                service.inbox.windowCreated(at: ProcessInfo.processInfo.systemUptime)
-                service.scheduleArrivalCheck()
-                service.prehide(element)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak service] in service?.scan() }
-            }
-            service.scheduleScan()
+            service.handleNotification(name as String, element: element)
         }
         guard AXObserverCreate(nextPID, callback, &created) == .success, let created else { return }
         let app = AXUIElementCreateApplication(nextPID)
         AXUIElementSetMessagingTimeout(app, 0.1)
         let context = Unmanaged.passUnretained(self).toOpaque()
-        var attached = false
-        for name in notifications {
-            if AXObserverAddNotification(created, app, name as CFString, context) == .success { attached = true }
+        // Register all supported events, even when one succeeds early.
+        let registered = notifications.filter {
+            AXObserverAddNotification(created, app, $0 as CFString, context) == .success
         }
-        guard attached else { return }
+        guard !registered.isEmpty else { return }
         pid = nextPID; application = app; observer = created
         cancellation = DispatchWorkItem {}
         reader = NotchNotificationReader(pid: nextPID, cancellation: cancellation)
@@ -96,9 +88,17 @@ final class NotchNotificationService: ObservableObject {
         scan()
     }
 
-    /// Moves a window the center just made out of sight before its banner
-    /// draws. The pass that follows reads it there and decides whether it
-    /// stays away or comes back.
+    private func handleNotification(_ name: String, element: AXUIElement) {
+        if name == kAXWindowCreatedNotification {
+            inbox.windowCreated(at: ProcessInfo.processInfo.systemUptime)
+            scheduleArrivalCheck()
+            prehide(element)
+            // Newly created windows may finish laying out before the regular scan.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in self?.scan() }
+        }
+        scheduleScan()
+    }
+
     private func prehide(_ window: AXUIElement) {
         guard monitoring, NotchNotificationSupport.dismissesNative(), NotchNotificationSupport.movesNativeWindow,
               let reader else { return }
@@ -165,26 +165,29 @@ final class NotchNotificationService: ObservableObject {
     func icon(for app: String) -> NSImage? { appIcons[app] }
 
     private func accept(_ live: [NotchSystemNotification]) {
-        let sources = Dictionary(uniqueKeysWithValues: Set(live.map { $0.content.app }).map {
-            ($0, NotchNotificationSources.source(for: [$0])?.bundleIdentifier)
-        })
-        for (name, identifier) in sources {
-            guard let identifier else { appIcons[name] = nil; continue }
-            if appIcons[name] == nil {
-                appIcons[name] = NSRunningApplication.runningApplications(withBundleIdentifier: identifier).first?.icon
-                    ?? InstalledApps.url(for: identifier).map { NSWorkspace.shared.icon(forFile: $0.path) }
+        let byApplication = Dictionary(grouping: live) { $0.content.app }
+        for (name, messages) in byApplication {
+            guard let bundle = NotchNotificationSources.source(for: [name])?.bundleIdentifier else {
+                appIcons[name] = nil
+                continue
             }
+            if appIcons[name] == nil {
+                let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+                appIcons[name] = running.first?.icon
+                    ?? InstalledApps.url(for: bundle).map { NSWorkspace.shared.icon(forFile: $0.path) }
+            }
+            for message in messages { sourceApplications[message.id] = bundle }
         }
-        for item in live {
-            if let identifier = sources[item.content.app] ?? nil { sourceApplications[item.id] = identifier }
-        }
-        let liveIDs = Set(live.map(\.id))
+        let liveIDs = Set(live.map { $0.id })
         shownIDs.formIntersection(liveIDs)
         closingIDs.formIntersection(liveIDs)
         let arrivals = inbox.update(live)
-        trimIcons()
-        for item in arrivals { received.send(item) }
+        publish(arrivals)
         scheduleArrivalCheck()
+    }
+    private func publish(_ arrivals: [NotchSystemNotification]) {
+        trimIcons()
+        for arrival in arrivals { received.send(arrival) }
     }
 
     /// A new window replaces both the deadline and the identity of a pending
@@ -197,25 +200,28 @@ final class NotchNotificationService: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.generation == requested, self.heldCheck == check,
                   let reader = self.reader else { return }
-            self.queue.async { [weak self] in
-                let checkedAt = ProcessInfo.processInfo.systemUptime
-                let focused = reader.centerWasFocused(since: check.openedAt)
-                DispatchQueue.main.async {
-                    guard let self, self.generation == requested, self.heldCheck == check else { return }
-                    self.heldWork = nil; self.heldCheck = nil
-                    if let arrivals = self.inbox.settleArrivals(check, centerFocused: focused, checkedAt: checkedAt) {
-                        self.trimIcons()
-                        for item in arrivals { self.received.send(item) }
-                        self.placeNative()
-                    }
-                    // Unknown focus keeps the batch pending, without a busy loop.
-                    self.scheduleArrivalCheck(retryAfter: 0.12)
-                }
-            }
+            self.checkArrivals(check, reader: reader, generation: requested)
         }
         heldWork = work
         let delay = max(retryAfter, check.delay(at: ProcessInfo.processInfo.systemUptime))
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+    private func checkArrivals(_ check: NotchNotificationInbox.ArrivalCheck,
+                               reader: NotchNotificationReader, generation requested: UUID) {
+        queue.async { [weak self] in
+            let time = ProcessInfo.processInfo.systemUptime
+            let focused = reader.centerWasFocused(since: check.openedAt)
+            DispatchQueue.main.async {
+                guard let self, self.generation == requested, self.heldCheck == check else { return }
+                self.heldWork = nil
+                self.heldCheck = nil
+                defer { self.scheduleArrivalCheck(retryAfter: 0.12) }
+                guard let arrivals = self.inbox.settleArrivals(check, centerFocused: focused, checkedAt: time)
+                else { return }
+                self.publish(arrivals)
+                self.placeNative()
+            }
+        }
     }
 
     private func trimIcons() {
@@ -306,27 +312,23 @@ final class NotchNotificationService: ObservableObject {
         openingID = id
         unavailableID = nil
         let requested = generation
+        let finish: (NotchNotificationReader.ActionResult) -> Void = { [weak self] result in
+            guard let self, self.generation == requested else { return completion(.unavailable) }
+            self.openingID = nil
+            if result == .uncertain || result == .unavailable { self.unavailableID = id }
+            completion(result)
+        }
         queue.async { [weak self] in
             let result = reader.open(id)
             DispatchQueue.main.async {
-                guard let self, self.generation == requested else { completion(.unavailable); return }
-                if result == .unavailable, let identifier = self.sourceApplications[id],
-                   let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier),
-                   Bundle(url: url)?.bundleIdentifier == identifier {
-                    NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] app, _ in
-                        DispatchQueue.main.async {
-                            guard let self, self.generation == requested else { completion(.unavailable); return }
-                            self.openingID = nil
-                            if app == nil { self.unavailableID = id }
-                            completion(app == nil ? .unavailable : .openedApplication)
-                        }
-                    }
-                } else {
-                    self.openingID = nil
-                    if result == .unavailable || result == .uncertain { self.unavailableID = id }
-                    completion(result)
+                guard let self, self.generation == requested else { return completion(.unavailable) }
+                defer { self.scheduleScan() }
+                guard result == .unavailable, let bundle = self.sourceApplications[id],
+                      let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle),
+                      Bundle(url: url)?.bundleIdentifier == bundle else { return finish(result) }
+                NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { app, _ in
+                    DispatchQueue.main.async { finish(app == nil ? .unavailable : .openedApplication) }
                 }
-                self.scheduleScan()
             }
         }
     }
