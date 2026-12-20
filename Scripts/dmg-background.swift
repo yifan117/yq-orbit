@@ -2,6 +2,7 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 
+let product = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "Orbit"
 let destination = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
 for scale in [1, 2] {
@@ -24,9 +25,9 @@ for scale in [1, 2] {
   }
   let ink = NSColor(srgbRed: 0.09, green: 0.09, blue: 0.10, alpha: 1)
   let muted = NSColor(srgbRed: 0.39, green: 0.38, blue: 0.36, alpha: 1)
-  text("Install Orbit", y: 319, size: 30, weight: .semibold, color: ink)
-  text("Drag Orbit to Applications to install.", y: 280, size: 16, weight: .regular, color: muted)
-  text("When copying finishes, open Orbit from Applications.", y: 64, size: 13, weight: .regular, color: muted)
+  text("Install \(product)", y: 319, size: 30, weight: .semibold, color: ink)
+  text("Drag \(product) to Applications to install.", y: 280, size: 16, weight: .regular, color: muted)
+  text("When copying finishes, open \(product) from Applications.", y: 64, size: 13, weight: .regular, color: muted)
   NSColor(srgbRed: 0.91, green: 0.42, blue: 0.22, alpha: 1).setStroke()
   let arrow = NSBezierPath()
   arrow.lineWidth = 2.5
