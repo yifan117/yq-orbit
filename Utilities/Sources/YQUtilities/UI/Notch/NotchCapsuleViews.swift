@@ -214,33 +214,42 @@ struct NotchCapsuleRestingView: View {
             HStack(spacing: 5) {
                 switch service.idleContent {
                 case .battery:
-                    let symbol = NotchRestingBattery.symbol(for: service.power)
-                    let tint = NotchRestingBattery.tint(for: service.power, tint: lowBatteryTint,
-                                                        threshold: lowBatteryThreshold, early: earlyBatteryWarning,
-                                                        earlyThreshold: earlyBatteryThreshold)
-                    Image(systemName: symbol).font(.system(size: CapsuleLayout.symbolSize))
-                        .capsuleCentred(symbol, weight: .regular)
-                        .foregroundStyle(tint)
-                    if let percent = service.power.chargePercent {
-                        Text("\(percent)%").font(Font(CapsuleLayout.smallFont as CTFont)).lineLimit(1)
-                            .foregroundStyle(tint)
-                    }
+                    batteryReading
                 case .agents:
                     NotchAgentRestingWing(leading: true)
                     NotchAgentRestingWing(leading: false)
                 case .music:
-                    if let artwork = music.artwork {
-                        NotchMusicCover(artwork: artwork, side: CapsuleLayout.artworkSide(geometry),
-                                        radius: CapsuleLayout.artworkSide(geometry) / 2)
-                    }
-                    if music.playback?.isPlaying == true {
-                        NotchLiveEqualizerBars(bars: 3, barWidth: 2, height: 10, tint: music.artworkTint?.color ?? .white)
-                    }
+                    playerReading
                 case .none:
                     EmptyView()
                 }
             }
             .foregroundStyle(.white.opacity(0.9))
+        }
+    }
+
+    @ViewBuilder private var batteryReading: some View {
+        let power = service.power
+        let symbol = NotchRestingBattery.symbol(for: power)
+        let tint = NotchRestingBattery.tint(for: power, tint: lowBatteryTint, threshold: lowBatteryThreshold,
+                                            early: earlyBatteryWarning, earlyThreshold: earlyBatteryThreshold)
+        Image(systemName: symbol).font(.system(size: CapsuleLayout.symbolSize))
+            .capsuleCentred(symbol, weight: .regular)
+            .foregroundStyle(tint)
+        if let charge = power.chargePercent {
+            Text("\(charge)%").font(Font(CapsuleLayout.smallFont as CTFont)).lineLimit(1)
+                .foregroundStyle(tint)
+        }
+    }
+
+    @ViewBuilder private var playerReading: some View {
+        if let artwork = music.artwork {
+            let side = CapsuleLayout.artworkSide(geometry)
+            NotchMusicCover(artwork: artwork, side: side, radius: side / 2)
+        }
+        if music.playback?.isPlaying == true {
+            let tint = music.artworkTint?.color ?? .white
+            NotchLiveEqualizerBars(bars: 3, barWidth: 2, height: 10, tint: tint)
         }
     }
 }

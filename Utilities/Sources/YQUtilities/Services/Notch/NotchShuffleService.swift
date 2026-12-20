@@ -114,18 +114,19 @@ final class NotchShuffleService: ObservableObject {
 
     private func requestAccess(_ available: NotchMusicAutomation.Availability) {
         requestingAccess = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            if available.target.isCurrent { _ = AppleScriptRunner.consentToAutomate(bundleID: available.target.bundleIdentifier) }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.requestingAccess = false
-                // A new song while the dialog was up already read the old
-                // answer, so only a closed page skips the look after it.
-                guard self.open else { return }
-                // The playback buttons share this consent, so they look again too.
-                NotchMusicService.shared.refreshAutomation()
-                self.refresh(for: NotchMusicService.shared.playback)
-            }
+        let didFinish = { [weak self] in
+            guard let self else { return }
+            self.requestingAccess = false
+            guard self.open else { return }
+            // Consent is shared, and the song may have changed during the prompt.
+            let player = NotchMusicService.shared
+            player.refreshAutomation()
+            self.refresh(for: player.playback)
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [target = available.target] in
+            defer { DispatchQueue.main.async { didFinish() } }
+            guard target.isCurrent else { return }
+            _ = AppleScriptRunner.consentToAutomate(bundleID: target.bundleIdentifier)
         }
     }
 }

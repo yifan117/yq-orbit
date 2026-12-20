@@ -164,19 +164,30 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
 
     func open(_ id: UUID) -> ActionResult {
         beginRead()
-        guard var target = validatedTarget(id) else { return .unavailable }
-        if hiddenWindows.contains(where: { access.same($0.window, target.window) }) {
-            // Notification Center can accept an off-screen press without opening
-            // the conversation. Restoring the window may rebuild or expire the card.
-            guard actions(target.root).contains("AXPress"), usable, show(target.window),
-                  read() != nil else { return .unavailable }
-            beginRead()
-            guard let restored = validatedTarget(id), access.same(restored.window, target.window),
-                  placement(of: restored.window) == .onScreen else { return .unavailable }
-            target = restored
+        guard let original = validatedTarget(id) else { return .unavailable }
+        let destination: Target
+        if hiddenWindows.contains(where: { access.same($0.window, original.window) }) {
+            guard let visible = restoreForPress(original, id: id) else { return .unavailable }
+            destination = visible
+        } else {
+            destination = original
         }
-        guard actions(target.root).contains("AXPress"), usable else { return .unavailable }
-        return access.press(target.root) ? .handedOff : .uncertain
+        guard canPress(destination) else { return .unavailable }
+        return access.press(destination.root) ? .handedOff : .uncertain
+    }
+
+    private func canPress(_ target: Target) -> Bool {
+        actions(target.root).contains("AXPress") && usable
+    }
+
+    // An off-screen press can silently fail. Moving the window can also replace
+    // the card, so refresh the snapshot and resolve the same request again.
+    private func restoreForPress(_ original: Target, id: UUID) -> Target? {
+        guard canPress(original), show(original.window), read() != nil else { return nil }
+        beginRead()
+        guard let restored = validatedTarget(id), access.same(restored.window, original.window),
+              placement(of: restored.window) == .onScreen else { return nil }
+        return restored
     }
 
     func closeNative(_ id: UUID) -> Bool {

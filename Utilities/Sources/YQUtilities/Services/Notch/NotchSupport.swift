@@ -1374,22 +1374,19 @@ enum NotchControlItem: String, CaseIterable, Identifiable {
     }
 
     func isAvailable(in defaults: UserDefaults = .standard) -> Bool {
-        switch self {
-        case .volume: return AppFeature.mixer.isAvailable(in: defaults)
-        case .mixer: return AppFeature.mixer.isAvailable(in: defaults) && NotchSupport.modules(in: defaults).contains(.mixer)
-        case .brightness: return AppFeature.brightness.isAvailable(in: defaults)
-        case .keyboardLight: return AppFeature.brightness.isAvailable(in: defaults) && Self.keyboardLightIsSupported()
-        case .keepAwake: return AppFeature.keepAwake.isAvailable(in: defaults)
-        case .microphone: return AppFeature.micMute.isAvailable(in: defaults)
-        case .screenshot: return AppFeature.screenshot.isAvailable(in: defaults)
-        case .recording: return AppFeature.screenRecorder.isAvailable(in: defaults)
-        case .speedTest: return AppFeature.monitorNetwork.isAvailable(in: defaults) && NotchSupport.modules(in: defaults).contains(.system)
-        case .commandBar: return AppFeature.commandBar.isAvailable(in: defaults)
-        case .scratchpad: return AppFeature.scratchpad.isAvailable(in: defaults)
-        case .panel: return true
-        case .music: return NotchSupport.modules(in: defaults).contains(.music)
-        case .timer: return NotchSupport.modules(in: defaults).contains(.timer)
-        case .calendar: return NotchSupport.modules(in: defaults).contains(.calendar)
+        switch setupRequirement {
+        case .none:
+            return true
+        case .feature(let feature):
+            guard feature.isAvailable(in: defaults) else { return false }
+            return self != .keyboardLight || Self.keyboardLightIsSupported()
+        case .page(let page, let feature):
+            // Timer and calendar already gate their own pages. Mixer and
+            // network controls require their specific feature as well.
+            if self == .mixer || self == .speedTest {
+                guard feature?.isAvailable(in: defaults) == true else { return false }
+            }
+            return NotchSupport.modules(in: defaults).contains(page)
         }
     }
 }
@@ -3453,17 +3450,17 @@ enum NotchMenuBarLayout {
     /// `covering` comes from `coveringStatusItems` for the same `footprint`.
     static func yieldsToStatusItem(pointer: CGPoint, footprint: CGRect, covering: [CGRect], cutout: CGRect? = nil,
                                    yielding: Bool, pressed: Bool = false, screenTop: CGFloat) -> Bool {
-        if yielding, pressed, !covering.isEmpty { return true }
-        // A pointer above the screen's top is on the display over this one,
-        // not on this menu bar.
+        guard !covering.isEmpty else { return false }
+        if pressed && yielding { return true }
         guard pointer.x.isFinite, pointer.y.isFinite, pointer.y <= screenTop else { return false }
-        // The top screen row lies on the bar's half-open upper edge.
-        let point = CGPoint(x: pointer.x, y: min(pointer.y, screenTop - 0.5))
-        if yielding {
-            return covering.contains { $0.insetBy(dx: -statusItemReach, dy: -statusItemReach).contains(point) }
+        // Include the last pixel row without accepting a point on the display above.
+        let hit = CGPoint(x: pointer.x, y: min(screenTop - 0.5, pointer.y))
+        if !yielding && cutout?.contains(hit) == true { return false }
+        return covering.contains { item in
+            let region = yielding ? item.insetBy(dx: -statusItemReach, dy: -statusItemReach)
+                                  : item.intersection(footprint)
+            return region.contains(hit)
         }
-        guard cutout?.contains(point) != true else { return false }
-        return covering.contains { $0.intersection(footprint).contains(point) }
     }
 
     static func sideRoom(screen: CGRect, cameraWidth: CGFloat, barHeight: CGFloat,

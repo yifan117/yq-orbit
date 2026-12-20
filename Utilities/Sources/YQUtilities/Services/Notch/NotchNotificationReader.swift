@@ -48,16 +48,15 @@ enum NotchNotificationSources {
     }
 
     static func source(for labels: [String]) -> (name: String, bundleIdentifier: String)? {
-        let running = NSWorkspace.shared.runningApplications.compactMap { app -> Identity? in
-            guard let name = app.localizedName, let identifier = app.bundleIdentifier else { return nil }
-            return (name, identifier)
+        let running: [Identity] = NSWorkspace.shared.runningApplications.compactMap { app in
+            guard let name = app.localizedName, let id = app.bundleIdentifier else { return nil }
+            return (name, id)
         }
-        let installed = lock.withLock { self.installed }
-        guard let identifier = NotchNotificationSupport.sourceBundleIdentifier(
-            for: labels, running: running, installed: installed) else { return nil }
-        guard let name = (running.first { $0.bundleIdentifier == identifier }
-                          ?? installed.first { $0.bundleIdentifier == identifier })?.name else { return nil }
-        return (name, identifier)
+        let catalog = lock.withLock { installed }
+        guard let id = NotchNotificationSupport.sourceBundleIdentifier(
+            for: labels, running: running, installed: catalog) else { return nil }
+        // A running app may have a different display name from its installed alias.
+        return [running, catalog].joined().first { $0.bundleIdentifier == id }
     }
 }
 

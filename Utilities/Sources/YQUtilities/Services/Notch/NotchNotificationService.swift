@@ -148,18 +148,24 @@ final class NotchNotificationService: ObservableObject {
     private func scan() {
         guard monitoring, !reading, let reader else { return }
         reading = true
-        let requested = generation
-        queue.async { [weak self] in
+        queue.async { [weak self, requested = generation] in
             NotchNotificationSources.refreshIfStale()
-            let snapshot = reader.read()
+            let items = reader.read()?.items
             DispatchQueue.main.async {
-                guard let self, self.generation == requested else { return }
-                self.reading = false
-                if let snapshot { self.accept(snapshot.items) }
-                self.placeNative()
-                if self.rescan { self.rescan = false; self.scheduleScan() }
+                self?.finishScan(items, generation: requested)
             }
         }
+    }
+
+    private func finishScan(_ items: [NotchSystemNotification]?, generation requested: UUID) {
+        guard requested == generation else { return }
+        reading = false
+        if let items { accept(items) }
+        // Even an incomplete read may have left native windows to restore.
+        placeNative()
+        guard rescan else { return }
+        rescan = false
+        scheduleScan()
     }
 
     func icon(for app: String) -> NSImage? { appIcons[app] }

@@ -581,28 +581,42 @@ private struct NotchAgentSpendCard: View {
 
     @ViewBuilder private func split(_ usage: AgentPeriodUsage) -> some View {
         let byCost = usage.fullyPriced
-        let parts = providers.map { usage.byProvider[$0]?.weight(byCost: byCost) ?? 0 }
-        let total = parts.reduce(0, +)
-        let shown = parts.filter { $0 > 0 }.count
+        let weights = providers.map { usage.byProvider[$0]?.weight(byCost: byCost) ?? 0 }
+        let split = UsageSplit(weights: weights)
         GeometryReader { proxy in
-            let gap: CGFloat = 2
-            // Every agent keeps a visible sliver; the rest shares what is left.
-            let room = max(0, proxy.size.width - gap * CGFloat(max(0, shown - 1)) - 4 * CGFloat(shown))
-            HStack(spacing: gap) {
-                if total <= 0 {
+            HStack(spacing: UsageSplit.spacing) {
+                if split.total <= 0 {
                     Capsule().fill(.white.opacity(0.13))
                 } else {
-                    ForEach(providers.indices, id: \.self) { index in
-                        if parts[index] > 0 {
-                            Capsule(style: .continuous).fill(providers[index].tint.opacity(0.9))
-                                .frame(width: 4 + room * parts[index] / total)
-                        }
+                    ForEach(split.visible, id: \.self) { index in
+                        Capsule(style: .continuous).fill(providers[index].tint.opacity(0.9))
+                            .frame(width: split.width(at: index, in: proxy.size.width))
                     }
                 }
             }
         }
         .frame(height: 4)
         .accessibilityHidden(true)
+    }
+
+    private struct UsageSplit {
+        static let spacing: CGFloat = 2
+        static let minimum: CGFloat = 4
+        let weights: [Double]
+        let total: Double
+        let visible: [Int]
+
+        init(weights: [Double]) {
+            self.weights = weights
+            total = weights.reduce(0, +)
+            visible = weights.indices.filter { weights[$0] > 0 }
+        }
+
+        func width(at index: Int, in available: CGFloat) -> CGFloat {
+            let gaps = CGFloat(max(0, visible.count - 1)) * Self.spacing
+            let room = max(0, available - gaps - CGFloat(visible.count) * Self.minimum)
+            return Self.minimum + room * weights[index] / total
+        }
     }
 
     private func footer(_ usage: AgentPeriodUsage) -> String {

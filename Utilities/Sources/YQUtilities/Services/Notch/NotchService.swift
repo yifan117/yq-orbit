@@ -750,29 +750,37 @@ final class NotchService: ObservableObject {
     /// On the island's own display unless `base` is another display's.
     private func compactGeometry(for activity: NotchCompactActivity?, companion: NotchCompactActivity? = nil,
                                  base: NotchGeometry? = nil) -> NotchGeometry {
-        var geometry = base ?? self.geometry
-        if base == nil, showsCompactActivityPicker {
-            let room = max(0, (geometry.screen.width - 24 - NotchActivityPickerLayout.horizontalInset * 2
-                               - geometry.cameraWidth) / 2)
-            geometry.compactSideRoom = min(geometry.compactSideRoom ?? 0, room)
+        // Only the local picker needs a margin around its wings.
+        func localGeometry() -> NotchGeometry {
+            var local = geometry
+            guard showsCompactActivityPicker else { return local }
+            let available = local.screen.width - 24 - NotchActivityPickerLayout.horizontalInset * 2 - local.cameraWidth
+            local.compactSideRoom = min(local.compactSideRoom ?? 0, max(0, available / 2))
+            return local
         }
+
+        let strip = base ?? localGeometry()
+        guard let activity else { return strip }
         switch activity {
-        case .music: return geometry.compactMusicGeometry
-        case .timer:
-            return geometry.compactTimerGeometry(showsDownloads: companion == .downloads,
-                                                 wing: timerStripWing(for: companion, in: geometry))
+        case .timer, .keepAwake:
+            // Both countdowns share a layout. Only a timer can pair with a download.
+            let timer = activity == .timer
+            let wing = timer ? timerStripWing(for: companion, in: strip) : keepAwakeStripWing(in: strip)
+            return strip.compactTimerGeometry(showsDownloads: timer && companion == .downloads, wing: wing)
+        case .calendar:
+            let join = calendarStripShowsJoin
+            let width = calendarStripWing(for: companion, in: strip, showsJoin: join)
+            return strip.compactCalendarGeometry(wing: width, paired: companion != nil, showsJoin: join)
         case .downloads:
             let name = NotchDownloadService.shared.items.first { $0.active && !$0.completed }?.name
-            return geometry.compactDownloadGeometry(wing: NotchDownloadSupport.compactWing(for: name, in: geometry))
-        case .agents: return geometry.compactAgentGeometry(wing: agentStripWing(in: geometry))
-        case .watch: return geometry.compactWatchGeometry(wing: watchStripWing(in: geometry))
-        case .calendar:
-            let showsJoin = calendarStripShowsJoin
-            let wing = calendarStripWing(for: companion, in: geometry, showsJoin: showsJoin)
-            return geometry.compactCalendarGeometry(wing: wing, paired: companion != nil, showsJoin: showsJoin)
-        // Its reading is a countdown like the timer's, so it takes the timer's wings.
-        case .keepAwake: return geometry.compactTimerGeometry(showsDownloads: false, wing: keepAwakeStripWing(in: geometry))
-        default: return geometry
+            let width = NotchDownloadSupport.compactWing(for: name, in: strip)
+            return strip.compactDownloadGeometry(wing: width)
+        case .music:
+            return strip.compactMusicGeometry
+        case .watch:
+            return strip.compactWatchGeometry(wing: watchStripWing(in: strip))
+        case .agents:
+            return strip.compactAgentGeometry(wing: agentStripWing(in: strip))
         }
     }
 
@@ -1395,31 +1403,47 @@ final class NotchService: ObservableObject {
     }
 
     func stop(restoreCapture: Bool = true) {
+        // These listeners can be active even if the island never started.
         preferenceSyncWork?.cancel(); preferenceSyncWork = nil
         hotkey.unregister()
         if shortcutRegistrationFailed { shortcutRegistrationFailed = false }
         NotchLyricsService.shared.stop()
         NotchFileToolsService.shared.stop()
         AgentUsageService.shared.stop()
+
         guard running else { return }
         running = false
         NotchTimerService.shared.stop()
         NotchAccessoryService.shared.stop()
         NotchWatchService.shared.stop()
-        let cancelCapture = captureControlsCancel
-        endCaptureControls()
-        cancelCapture?()
-        let fallback = restoreCapture ? captureFallback : captureClose
-        clearCapture()
+
+        let finishCapture = detachCaptureForStop(restore: restoreCapture)
         tearDownPresentation()
         NotchLockScreenService.shared.close()
-        observers.forEach { $0.0.removeObserver($0.1) }
+        for (center, token) in observers {
+            center.removeObserver(token)
+        }
         observers.removeAll()
         session = NotchSessionState()
+        resumeStandaloneTools()
+        finishCapture?()
+    }
+
+    // Cancelling selection can replace the preview. Take its callback afterwards
+    // and let the caller invoke it once the island has relinquished the screen.
+    private func detachCaptureForStop(restore: Bool) -> (() -> Void)? {
+        let cancel = captureControlsCancel
+        endCaptureControls()
+        cancel?()
+        let finish = restore ? captureFallback : captureClose
+        clearCapture()
+        return finish
+    }
+
+    private func resumeStandaloneTools() {
         if AppFeature.mixer.isAvailable { PreciseVolumeRollerService.shared.syncWithPreferences() }
         if AppFeature.brightness.isAvailable { BrightnessService.shared.syncWithPreferences() }
         if AppFeature.shelf.isAvailable { ShelfService.shared.syncWithPreferences() }
-        fallback?()
     }
 
     private func tearDownPresentation() {
@@ -2251,20 +2275,28 @@ final class NotchService: ObservableObject {
     /// stays out for the close delay, the island closes for the rest of the
     /// drag, unless it is pinned; coming back in first keeps it open.
     func shelfDragMoved(to point: CGPoint) {
-        // AppKit reports every move of the drag, so the cheap checks go first.
-        guard heldDrag, expanded, !pinned, windowHost?.containsHover(point) != true,
-              !pointerOverChildWindow(point), !keepsWorkingSurface else {
-            shelfDragExitWork?.cancel(); shelfDragExitWork = nil
+        // Use the drag event for arming the timer. Re-entry disarms it even
+        // when no subsequent move arrives before the original deadline.
+        var needsExitDelay: Bool {
+            guard heldDrag, expanded, !pinned, windowHost?.containsHover(point) != true,
+                  !pointerOverChildWindow(point) else { return false }
+            return !keepsWorkingSurface
+        }
+
+        guard needsExitDelay else {
+            shelfDragExitWork?.cancel()
+            shelfDragExitWork = nil
             return
         }
         guard shelfDragExitWork == nil else { return }
+
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.shelfDragExitWork = nil
+            // AppKit can finish the drag or move the pointer without another drag event.
             guard self.heldDrag, self.expanded, !self.pinned, !self.keepsWorkingSurface,
                   self.windowHost?.containsHover(NSEvent.mouseLocation) != true,
                   !self.pointerOverChildWindow(NSEvent.mouseLocation) else { return }
-            // The drag goes on, and ends, without an island to hold open.
             self.heldDrag = false
             self.collapse()
         }
@@ -2647,22 +2679,25 @@ final class NotchService: ObservableObject {
     /// keeps the song it showed.
     private func scheduleTrackNotice() {
         trackWork?.cancel()
-        if heldMusic == nil, let presentedMusic { heldMusic = presentedMusic }
-        // With no song on the strip, as after a long gap between songs, the
-        // new one waits too, so the notice is still where it first appears.
+        holdEndingTrack()
         if heldMusic == nil { awaitsTrackNotice = true }
+
+        // Read the final title and artist together, only once the debounce expires.
+        func currentTrackNotice() -> NotchNotice? {
+            guard let playback = NotchMusicService.shared.playback, playback.isPlaying,
+                  let title = playback.track.title, !title.isEmpty else { return nil }
+            return NotchNotice(event: .track, title: title, detail: playback.track.artist ?? "",
+                               symbol: "music.note")
+        }
+
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.trackWork = nil
-            // Released once the notice covers the strip, or when none can.
-            defer { self.releaseTrackHold() }
-            // The open island already shows the song, or holds something else
-            // the person is doing.
-            guard !self.expanded, !self.peeking, !self.dragPlaceholder, self.captureControls == nil,
-                  let playback = NotchMusicService.shared.playback, playback.isPlaying,
-                  let title = playback.track.title, !title.isEmpty else { return }
-            self.show(NotchNotice(event: .track, title: title, detail: playback.track.artist ?? "",
-                                  symbol: "music.note"))
+            if !self.expanded, !self.peeking, !self.dragPlaceholder, self.captureControls == nil,
+               let notice = currentTrackNotice() {
+                self.show(notice)
+            }
+            self.releaseTrackHold()
         }
         trackWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
@@ -3657,21 +3692,28 @@ final class NotchService: ObservableObject {
     }
 
     private var screenEdgeClickArea: CGRect? {
-        // A notice takes these clicks as well, but a held preview has its own controls.
         guard running, !suspended, !expanded, captureControls == nil, !noticeExpanded,
-              !dragPlaceholder, !heldDrag, let panel, panel.isVisible, !panel.ignoresMouseEvents else { return nil }
-        let geometry = compactActivityIsVisible ? compactActivityGeometry : self.geometry
-        // A notice can be visible even when a menu occupies the simulated cutout.
-        guard geometry.isNotched || geometry.compactSideRoom != nil else { return nil }
-        var size = surfaceSize
-        if geometry.floats { size.width = min(size.width, NotchCapsuleLayout.availableWidth(geometry)) }
-        // The menu bar still gets these clicks, so beside a camera a notice
-        // leaves the items under its wings alone, as an activity's strip does.
-        let area = geometry.activationArea(in: size, hasHeader: peeking,
-                                           compactActivity: compactActivityIsVisible || stripNotice != nil)
-        guard !area.isEmpty else { return nil }
-        let frame = geometry.frame(for: size)
-        return CGRect(x: frame.minX + area.minX, y: frame.maxY - area.maxY, width: area.width, height: area.height)
+              !dragPlaceholder, !heldDrag else { return nil }
+        guard let panel, panel.isVisible, !panel.ignoresMouseEvents else { return nil }
+
+        func clickRect(in layout: NotchGeometry) -> CGRect? {
+            // A banner can draw over a simulated cutout even when menus own that space.
+            guard layout.isNotched || layout.compactSideRoom != nil else { return nil }
+            var size = surfaceSize
+            if layout.floats {
+                size.width = min(size.width, NotchCapsuleLayout.availableWidth(layout))
+            }
+            let strip = compactActivityIsVisible || stripNotice != nil
+            let hit = layout.activationArea(in: size, hasHeader: peeking, compactActivity: strip)
+            guard !hit.isEmpty else { return nil }
+
+            // Convert from a top-left origin to AppKit screen coordinates.
+            let frame = layout.frame(for: size)
+            let origin = CGPoint(x: frame.minX + hit.minX, y: frame.maxY - hit.maxY)
+            return CGRect(origin: origin, size: hit.size)
+        }
+
+        return clickRect(in: compactActivityIsVisible ? compactActivityGeometry : geometry)
     }
 
     private func syncScreenEdgeClicks() {
@@ -4727,24 +4769,26 @@ final class NotchService: ObservableObject {
     }
 
     private func handleSectionScroll(_ event: NSEvent) -> Bool {
-        guard running, !suspended, expanded, showingSections, let panel, !trackingMenu,
-              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else {
+        func targetsBody() -> Bool {
+            guard running, !suspended, expanded, showingSections, let panel, !trackingMenu,
+                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
+            let point = panel.convertPoint(toScreen: event.locationInWindow)
+            guard windowHost?.containsSurface(point) == true else { return false }
+            let header = expandedGeometry
+            return panel.frame.maxY - point.y > header.headerTopInset + header.headerRowHeight
+        }
+
+        // Discard partial rows whenever another surface takes the gesture.
+        guard targetsBody() else {
             sectionScroll = NotchSectionScroll()
             return false
         }
-        let screenPoint = panel.convertPoint(toScreen: event.locationInWindow)
-        // The header keeps its own gesture; the tiles and the rest of the body step rows.
-        guard windowHost?.containsSurface(screenPoint) == true,
-              panel.frame.maxY - screenPoint.y > expandedGeometry.headerTopInset + expandedGeometry.headerRowHeight else {
-            sectionScroll = NotchSectionScroll()
-            return false
-        }
-        let steps = sectionScroll.steps(deltaY: Double(event.scrollingDeltaY), timestamp: event.timestamp,
-                                        precise: event.hasPreciseScrollingDeltas, hasPhase: !event.phase.isEmpty,
-                                        began: event.phase.contains(.began),
-                                        ended: !event.phase.intersection([.ended, .cancelled]).isEmpty,
-                                        momentum: !event.momentumPhase.isEmpty)
-        if steps != 0 { scrollSections(by: steps) }
+        let phase = event.phase
+        let rows = sectionScroll.steps(deltaY: Double(event.scrollingDeltaY), timestamp: event.timestamp,
+                                       precise: event.hasPreciseScrollingDeltas, hasPhase: !phase.isEmpty,
+                                       began: phase.contains(.began), ended: !phase.intersection([.ended, .cancelled]).isEmpty,
+                                       momentum: !event.momentumPhase.isEmpty)
+        if rows != 0 { scrollSections(by: rows) }
         return true
     }
 
@@ -5341,26 +5385,29 @@ extension NotchService {
     /// a time, minutes ahead. Nothing ticks in between, and the stroll itself
     /// is Core Animation's to draw.
     fileprivate func syncMascotVisits() {
-        let visits = running && NotchMascotSupport.visits()
-        let frequency = NotchMascotSupport.visitFrequency()
-        defer { mascotVisitsWereOn = visits; mascotFrequencyAtSync = frequency }
-        guard visits else {
-            nextMascotVisitWork?.cancel(); nextMascotVisitWork = nil
-            // Visits turned off only stop coming: what plays now, a stroll, a
-            // reaction or an entrance, plays out, and switched off it says
-            // goodbye once back in its place. A stopped island ends everything.
-            if let visit = mascotVisit, visit.kind != .farewell, !running { endMascotVisit() }
-            return
+        let enabled = running && NotchMascotSupport.visits()
+        let pace = NotchMascotSupport.visitFrequency()
+        defer {
+            mascotVisitsWereOn = enabled
+            mascotFrequencyAtSync = pace
         }
-        // Turned on just now: it says hello almost at once. Coming out from
-        // behind the camera as it is switched on is that hello already.
-        if !mascotVisitsWereOn {
-            if mascotVisit?.kind != .arrive {
-                scheduleMascotVisit(after: NotchMascotSupport.welcomeDelay, greeting: .wink)
+
+        switch (mascotVisitsWereOn, enabled) {
+        case (_, false):
+            nextMascotVisitWork?.cancel()
+            nextMascotVisitWork = nil
+            // Changing a preference leaves the current animation alone.
+            guard !running, let current = mascotVisit, current.kind != .farewell else { return }
+            endMascotVisit()
+        case (false, true):
+            // The entrance already greets the user.
+            guard mascotVisit?.kind != .arrive else { return }
+            scheduleMascotVisit(after: NotchMascotSupport.welcomeDelay, greeting: .wink)
+        case (true, true):
+            guard mascotVisit == nil else { return }
+            if nextMascotVisitWork == nil || mascotFrequencyAtSync != pace {
+                scheduleMascotVisit(after: NotchMascotSupport.nextVisitDelay(pace))
             }
-        } else if mascotVisit == nil, nextMascotVisitWork == nil || mascotFrequencyAtSync != frequency {
-            // A new pace takes effect now, not after the visit already planned.
-            scheduleMascotVisit(after: NotchMascotSupport.nextVisitDelay(frequency))
         }
     }
 
@@ -5405,40 +5452,47 @@ extension NotchService {
     }
 
     fileprivate func endMascotVisit() {
-        mascotVisitWork?.cancel(); mascotVisitWork = nil
-        guard let ended = mascotVisit else { return }
-        // Gone behind the camera from a reaction over an activity that left
-        // meanwhile, it comes back out to its place rather than appear there.
-        if ended.kind.reaction != nil, mascotRestsInView, CACurrentMediaTime() >= ended.start + ended.duration - 0.05,
-           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            // From the moment it went behind the camera, which a late timer missed.
-            let back = NotchMascotVisit(id: UUID(), kind: .arrive, greeting: .idle,
-                                        start: max(ended.start + ended.duration, CACurrentMediaTime() - 0.1))
-            setMascotVisit(back)
-            let work = DispatchWorkItem { [weak self] in self?.endMascotVisit() }
-            mascotVisitWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + back.duration, execute: work)
+        mascotVisitWork?.cancel()
+        mascotVisitWork = nil
+        guard let finished = mascotVisit else { return }
+
+        if let next = followUpVisit(after: finished) {
+            setMascotVisit(next)
+            scheduleVisitEnd(at: .now() + next.duration)
             return
         }
-        // Switched off while it strolled to its place: it says goodbye from
-        // there rather than vanish, as it does switched off at rest.
-        if running, !NotchMascotSupport.isEnabled(), !ended.kind.endsOutOfSight, ended.kind != .farewell,
-           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, idleContent == .none, compactActivity == nil,
-           !mascotInBar, canHostMascotVisit() {
-            let farewell = NotchMascotVisit(id: UUID(), kind: .farewell, greeting: .happy, start: CACurrentMediaTime())
-            setMascotVisit(farewell)
-            let work = DispatchWorkItem { [weak self] in self?.endMascotVisit() }
-            mascotVisitWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + farewell.duration, execute: work)
-            return
-        }
+
         setMascotVisit(nil)
-        // A side chosen while it was out takes effect now.
         if mascotSideAtSync != NotchMascotSupport.side() {
             syncMascotSide()
-            if mascotVisit != nil { return }
+            guard mascotVisit == nil else { return } // Crossing sides owns the next deadline.
         }
-        if running, NotchMascotSupport.visits() { scheduleMascotVisit(after: NotchMascotSupport.nextVisitDelay()) }
+        guard running, NotchMascotSupport.visits() else { return }
+        scheduleMascotVisit(after: NotchMascotSupport.nextVisitDelay())
+    }
+
+    private func followUpVisit(after visit: NotchMascotVisit) -> NotchMascotVisit? {
+        // A completed reaction may have disappeared behind the camera while
+        // the activity under it left. Limit catch-up to a tenth of a second.
+        if visit.kind.reaction != nil, mascotRestsInView {
+            let finish = visit.start + visit.duration
+            if CACurrentMediaTime() >= finish - 0.05, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                let start = max(finish, CACurrentMediaTime() - 0.1)
+                return NotchMascotVisit(id: UUID(), kind: .arrive, greeting: .idle, start: start)
+            }
+        }
+
+        // A disabled companion says goodbye once, from a visible resting place.
+        guard running, !NotchMascotSupport.isEnabled(), !visit.kind.endsOutOfSight, visit.kind != .farewell,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              idleContent == .none, compactActivity == nil, !mascotInBar, canHostMascotVisit() else { return nil }
+        return NotchMascotVisit(id: UUID(), kind: .farewell, greeting: .happy, start: CACurrentMediaTime())
+    }
+
+    private func scheduleVisitEnd(at deadline: DispatchTime) {
+        let work = DispatchWorkItem { [weak self] in self?.endMascotVisit() }
+        mascotVisitWork = work
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: work)
     }
 
     /// Back at rest in view while it reacted over an activity that has gone
@@ -5500,24 +5554,34 @@ extension NotchService {
         let hides = NotchMascotSupport.hidesWhenIdle()
         let previous = mascotHidesAtSync
         mascotHidesAtSync = hides
-        var toggled = false
-        if previous == nil {
-            mascotTucked = hides
-        } else if switchedOn {
-            mascotTucked = false
-        } else if previous != hides, mascotOn {
-            toggled = true
-            if !hides { untuckMascot() } else if !stageMascotTuck() {
-                scheduleMascotTuck(after: NotchMascotSupport.hideRetry, now: true)
+
+        // Reconcile the timer after any entrance, immediate tuck or busy retry.
+        defer {
+            if !hides {
+                mascotTuckWork?.cancel()
+                mascotTuckWork = nil
+            } else if !mascotTucked, mascotTuckWork == nil {
+                scheduleMascotTuck(after: NotchMascotSupport.hideDelay)
             }
         }
-        if !hides {
-            mascotTuckWork?.cancel(); mascotTuckWork = nil
-        } else if !mascotTucked, mascotTuckWork == nil {
-            // Out of the island, a quiet while is always counting.
-            scheduleMascotTuck(after: NotchMascotSupport.hideDelay)
+
+        guard let previous else {
+            mascotTucked = hides
+            return false
         }
-        return toggled
+        guard !switchedOn else {
+            mascotTucked = false
+            return false
+        }
+        guard previous != hides, mascotOn else { return false }
+        if hides {
+            if !stageMascotTuck() {
+                scheduleMascotTuck(after: NotchMascotSupport.hideRetry, now: true)
+            }
+        } else {
+            untuckMascot()
+        }
+        return true
     }
 
     /// Something happened where it is, or it came to rest: hiding when idle,
@@ -5690,23 +5754,31 @@ extension NotchService {
     /// it saw rise, it hops out from behind the camera to its place,
     /// wearing `homecoming` until it lands, unless it hides in the island.
     func setMascotInBar(_ away: Bool, homecoming: NotchMascotMood? = nil) {
-        guard away != mascotInBar else { return }
-        if away, mascotVisit != nil { endMascotVisit() }
-        let home = homecoming.flatMap { mood -> NotchMascotVisit? in
-            guard !away, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, NotchMascotSupport.isEnabled(),
-                  !mascotTucked, idleContent == .none, compactActivity == nil, canHostMascotVisit(returning: true)
-            else { return nil }
-            return NotchMascotVisit(id: UUID(), kind: .home, greeting: mood, start: CACurrentMediaTime())
+        guard mascotInBar != away else { return }
+        if away {
+            if mascotVisit != nil { endMascotVisit() }
+            mutatePresentation { mascotInBar = true }
+            return
         }
+
+        // Only animate a return into a free wing. Commit the location and
+        // visit together so a refresh never draws a frame at rest in between.
+        let arrival = homecoming.flatMap { homeVisit(greeting: $0) }
         mutatePresentation {
-            mascotInBar = away
-            if let home { mascotVisit = home }
+            mascotInBar = false
+            if let arrival { mascotVisit = arrival }
         }
-        guard let home else { return }
-        mascotVisitWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.endMascotVisit() }
-        mascotVisitWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + home.duration + 0.1, execute: work)
+        if let arrival {
+            mascotVisitWork?.cancel()
+            scheduleVisitEnd(at: .now() + arrival.duration + 0.1)
+        }
+    }
+
+    private func homeVisit(greeting: NotchMascotMood) -> NotchMascotVisit? {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, NotchMascotSupport.isEnabled(),
+              !mascotTucked, idleContent == .none, compactActivity == nil,
+              canHostMascotVisit(returning: true) else { return nil }
+        return NotchMascotVisit(id: UUID(), kind: .home, greeting: greeting, start: CACurrentMediaTime())
     }
 
     /// A notice that carries the companion arrives while it rests in view:
@@ -6070,20 +6142,24 @@ extension NotchService {
 
     func updateCommandBarHeight(_ height: CGFloat) {
         guard showingCommandBar, height.isFinite, height > 0 else { return }
-        let measured = ceil(height)
+        let measured = height.rounded(.up)
         guard (measuredCommandBarHeight ?? commandBarHeight) != measured else { return }
         let waiting = measuredCommandBarHeight != nil
         measuredCommandBarHeight = measured
         guard !waiting else { return }
-        // SwiftUI measures the bar while it draws the rows, and a resize asked
-        // for here reaches the screen only with them, tens of milliseconds
-        // later: the opening island then jumped back to where it had been.
-        // On the next turn of the main loop the resize goes out at once.
+
+        // Drain the most recent measurement, including a reversal to the
+        // original height. Clear the slot before refresh can measure again.
+        func takeMeasurement(_ pending: inout CGFloat?) -> CGFloat? {
+            defer { pending = nil }
+            return pending
+        }
+
+        // SwiftUI must finish laying out the rows before the island resizes.
         DispatchQueue.main.async { [weak self] in
-            guard let self, let measured = self.measuredCommandBarHeight else { return }
-            self.measuredCommandBarHeight = nil
-            guard self.showingCommandBar, self.commandBarHeight != measured else { return }
-            self.commandBarHeight = measured
+            guard let self, let target = takeMeasurement(&self.measuredCommandBarHeight),
+                  self.showingCommandBar, target != self.commandBarHeight else { return }
+            self.commandBarHeight = target
             self.refreshPresentation()
         }
     }

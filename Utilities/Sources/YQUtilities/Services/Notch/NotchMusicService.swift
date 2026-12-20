@@ -695,23 +695,30 @@ final class NotchMusicService: ObservableObject {
 
     private func receiveValidation(_ reply: [String: Any]) {
         guard awaitingAutomationValidation, let action = automationAction,
-              reply["validationRequest"] as? String == action.id.uuidString else { return }
+              let request = reply["validationRequest"] as? String, request == action.id.uuidString else { return }
         awaitingAutomationValidation = false
-        guard reply["validationOK"] as? Bool == true, playback?.commandContext == action.playback.commandContext else {
-            cancelAutomationAction(); commandFailed = true; return
+        guard reply["validationOK"] as? Bool == true,
+              action.playback.commandContext == playback?.commandContext else {
+            cancelAutomationAction()
+            commandFailed = true
+            return
         }
-        automationTimeout?.cancel(); automationTimeout = nil
+        automationTimeout?.cancel()
+        automationTimeout = nil
+
+        // A later command can take ownership while delivery is in progress.
         let cancellation = automationCancellation
         let validatedAt = ProcessInfo.processInfo.systemUptime
-        queue.async { [weak self] in
-            let succeeded = NotchMusicAutomation.send(action.command, playback: action.playback,
+        let complete = { [weak self, id = action.id] (delivered: Bool) in
+            guard let self, !cancellation.isCancelled, self.automationAction?.id == id else { return }
+            self.cancelAutomationAction()
+            self.commandFailed = !delivered
+            if !delivered { self.refreshAutomation() }
+        }
+        queue.async {
+            let delivered = NotchMusicAutomation.send(action.command, playback: action.playback,
                 availability: action.availability, cancellation: cancellation, validatedAt: validatedAt)
-            DispatchQueue.main.async {
-                guard let self, !cancellation.isCancelled, self.automationAction?.id == action.id else { return }
-                self.cancelAutomationAction()
-                self.commandFailed = !succeeded
-                if !succeeded { self.refreshAutomation() }
-            }
+            DispatchQueue.main.async { complete(delivered) }
         }
     }
 

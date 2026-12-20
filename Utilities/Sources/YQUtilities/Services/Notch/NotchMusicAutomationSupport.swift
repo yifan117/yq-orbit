@@ -34,17 +34,29 @@ struct NotchMusicAutomationCapabilities: Equatable {
 
     static func load(bundleURL: URL) -> Self? {
         guard bundleURL.isFileURL, let bundle = Bundle(url: bundleURL),
-              let name = bundle.object(forInfoDictionaryKey: "OSAScriptingDefinition") as? String,
-              !name.isEmpty, name.utf8.count <= 255, !name.contains("/"), !name.contains("\\"),
-              let resources = bundle.resourceURL,
-              let url = bundle.url(forResource: name.hasSuffix(".sdef") ? String(name.dropLast(5)) : name, withExtension: "sdef") else { return nil }
+              let dictionary = scriptingDictionary(in: bundle),
+              let file = try? FileHandle(forReadingFrom: dictionary) else { return nil }
+        defer { try? file.close() }
+        // The extra byte lets parse reject oversized files even when their prefix is valid XML.
+        guard let bytes = try? file.read(upToCount: maximumBytes + 1) else { return nil }
+        return parse(bytes)
+    }
+
+    private static func scriptingDictionary(in bundle: Bundle) -> URL? {
+        guard let name = bundle.object(forInfoDictionaryKey: "OSAScriptingDefinition") as? String,
+              (1...255).contains(name.utf8.count), !name.contains("/"), !name.contains("\\"),
+              let resources = bundle.resourceURL else { return nil }
+        let suffix = ".sdef"
+        let stem = name.hasSuffix(suffix) ? String(name.dropLast(suffix.count)) : name
+        guard let url = bundle.url(forResource: stem, withExtension: "sdef") else { return nil }
         var relationship = FileManager.URLRelationship.other
-        guard (try? FileManager.default.getRelationship(&relationship,
-            ofDirectoryAt: resources.resolvingSymlinksInPath(), toItemAt: url.resolvingSymlinksInPath())) != nil,
-              relationship == .contains, let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: maximumBytes + 1) else { return nil }
-        return parse(data)
+        do {
+            try FileManager.default.getRelationship(&relationship, ofDirectoryAt: resources.resolvingSymlinksInPath(),
+                                                    toItemAt: url.resolvingSymlinksInPath())
+            return relationship == .contains ? url : nil
+        } catch {
+            return nil
+        }
     }
 
     static let maximumBytes = 256 * 1024

@@ -219,19 +219,25 @@ enum NotchLyricsSupport {
     /// Never remove recording qualifiers (live, remix, acoustic, etc.).
     static func searchURLs(for track: NotchMusicIdentity) -> [URL] {
         guard lookupURL(for: track) != nil else { return [] }
-        let primary = artistNames(track.artist).first ?? track.artist
-        let variants = [(track.title, track.artist), (track.title, primary),
-                        (searchText(track.title), searchText(primary))]
-        var urls: [URL] = []
-        var seen: Set<String> = []
-        for (title, artist) in variants {
-            guard !title.isEmpty, !artist.isEmpty, seen.insert(title.lowercased() + "\n" + artist.lowercased()).inserted else { continue }
-            var url = URLComponents(string: "https://lrclib.net/api/search")!
-            url.queryItems = [URLQueryItem(name: "track_name", value: title),
-                              URLQueryItem(name: "artist_name", value: artist)]
-            if let value = url.url, !urls.contains(value) { urls.append(value) }
+        let lead = artistNames(track.artist).first ?? track.artist
+        var searches: [URL] = []
+        var credits = Set<String>()
+        func add(_ title: String, by artist: String) {
+            guard !title.isEmpty, !artist.isEmpty else { return }
+            let key = title.lowercased() + "\n" + artist.lowercased()
+            guard credits.insert(key).inserted else { return }
+            var request = URLComponents()
+            request.scheme = "https"
+            request.host = "lrclib.net"
+            request.path = "/api/search"
+            request.queryItems = [URLQueryItem(name: "track_name", value: title),
+                                  URLQueryItem(name: "artist_name", value: artist)]
+            if let url = request.url, !searches.contains(url) { searches.append(url) }
         }
-        return urls
+        add(track.title, by: track.artist)
+        add(track.title, by: lead)
+        add(searchText(track.title), by: searchText(lead))
+        return searches
     }
 
     static func searchCandidates(_ data: Data, for track: NotchMusicIdentity, durationTolerance: Double = 2,

@@ -213,17 +213,19 @@ final class NotchBrowserArtwork {
     /// once its date or size changes.
     private func youTubeTabs(bundle: String) -> (modified: Date, tabs: [NotchBrowserArtworkSupport.SessionTab])? {
         guard let file = latestSessionFile(bundle: bundle) else { return nil }
-        if let session, session.file == file.url, session.modified == file.modified, session.size == file.size {
-            return session.tabs.map { (file.modified, $0) }
+        // Cache a failed read too. Only a changed file warrants another decode.
+        if session?.file != file.url || session?.modified != file.modified || session?.size != file.size {
+            let tabs = autoreleasepool { () -> [NotchBrowserArtworkSupport.SessionTab]? in
+                guard file.size <= NotchBrowserArtworkSupport.maximumSessionFileBytes,
+                      let contents = try? Data(contentsOf: file.url),
+                      let decoded = NotchBrowserArtworkSupport.decodeMozLZ4(contents) else { return nil }
+                let open = NotchBrowserArtworkSupport.openTabs(inSession: decoded)
+                return NotchBrowserArtworkSupport.youTubeTabs(open)
+            }
+            session = (file.url, file.modified, file.size, tabs)
         }
-        let tabs = autoreleasepool { () -> [NotchBrowserArtworkSupport.SessionTab]? in
-            guard file.size <= NotchBrowserArtworkSupport.maximumSessionFileBytes,
-                  let json = (try? Data(contentsOf: file.url)).flatMap(NotchBrowserArtworkSupport.decodeMozLZ4)
-            else { return nil }
-            return NotchBrowserArtworkSupport.youTubeTabs(NotchBrowserArtworkSupport.openTabs(inSession: json))
-        }
-        session = (file.url, file.modified, file.size, tabs)
-        return tabs.map { (file.modified, $0) }
+        guard let tabs = session?.tabs else { return nil }
+        return (file.modified, tabs)
     }
 
     /// The running profile keeps rewriting its recovery file, so the newest
@@ -249,15 +251,16 @@ final class NotchBrowserArtwork {
 
     /// Tries each address in turn and keeps the first real image.
     private func download(_ urls: [URL], for lookup: Lookup, completion: @escaping (Data?) -> Void) {
-        guard accepts(lookup) else { return finish(lookup, failed: false) }
-        guard let url = urls.first else { return completion(nil) }
-        load(url, accept: "image/jpeg", for: lookup) { [self] data in
-            if let data, let square = Self.squareCover(data) {
-                completion(square)
-            } else {
-                download(Array(urls.dropFirst()), for: lookup, completion: completion)
+        // Keep a cursor into the original list across asynchronous retries.
+        func tryCover(at index: Int) {
+            guard accepts(lookup) else { return finish(lookup, failed: false) }
+            guard index < urls.count else { return completion(nil) }
+            load(urls[index], accept: "image/jpeg", for: lookup) { data in
+                guard let image = data.flatMap(Self.squareCover) else { return tryCover(at: index + 1) }
+                completion(image)
             }
         }
+        tryCover(at: urls.startIndex)
     }
 
     /// The island shrinks a cover to 320 pixels on its long edge before it

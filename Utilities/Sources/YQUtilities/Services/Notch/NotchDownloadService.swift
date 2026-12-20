@@ -66,21 +66,31 @@ final class NotchDownloadService: ObservableObject {
     func syncWithPreferences() {
         guard NotchSupport.isEnabled(), AppFeature.notchDownloads.isAvailable,
               UserDefaults.standard.bool(forKey: DefaultsKey.notchDownloadsEnabled),
-              NotchSupport.modules().contains(.downloads) else { stop(); return }
+              NotchSupport.modules().contains(.downloads) else { return stop() }
         guard folder == nil else { return }
-        guard let bookmark = UserDefaults.standard.data(forKey: DefaultsKey.notchDownloadsFolderBookmark) else {
+        switch savedFolder() {
+        case .unconfigured:
             folderName = nil
             folderUnavailable = false
-            return
-        }
-        var stale = false
-        guard let url = try? URL(resolvingBookmarkData: bookmark,
-                                 options: [.withSecurityScope, .withoutUI, .withoutMounting],
-                                 relativeTo: nil, bookmarkDataIsStale: &stale), !stale else {
+        case .unavailable:
             folderUnavailable = true
-            return
+        case .resolved(let url):
+            start(url)
         }
-        start(url)
+    }
+
+    private enum SavedFolder {
+        case unconfigured, unavailable, resolved(URL)
+    }
+
+    private func savedFolder() -> SavedFolder {
+        let key = DefaultsKey.notchDownloadsFolderBookmark
+        guard let bookmark = UserDefaults.standard.data(forKey: key) else { return .unconfigured }
+        var stale = false
+        let options: URL.BookmarkResolutionOptions = [.withSecurityScope, .withoutUI, .withoutMounting]
+        guard let url = try? URL(resolvingBookmarkData: bookmark, options: options,
+                                 relativeTo: nil, bookmarkDataIsStale: &stale), !stale else { return .unavailable }
+        return .resolved(url)
     }
 
     func chooseFolder() {

@@ -214,22 +214,29 @@ final class NotchWindowHost: NSObject, CAAnimationDelegate {
     /// Brings back a window ordered out for a display change, once its content
     /// has been drawn for the display it is moving to.
     func orderFrontForRelocation() {
-        guard relocationHidden else { return }
-        guard !hidesWhenSettled else { cancelRelocation(); return }
         let generation = relocationGeneration
-        // Lay the bars out while still away, then show them. Updating the wave
-        // after the window is up leaves one frame of the pose it arrived with.
+        func canReveal() -> Bool {
+            guard relocationHidden, relocationGeneration == generation else { return false }
+            if hidesWhenSettled {
+                cancelRelocation()
+                return false
+            }
+            return true
+        }
+
+        // Layout while hidden so the first visible frame has the new wave.
+        // Layout can synchronously cancel this move or start the next one.
+        guard canReveal() else { return }
         panel.contentView?.layoutSubtreeIfNeeded()
-        // Layout can synchronously hide, close or move the island again.
-        guard relocationHidden, generation == relocationGeneration else { return }
-        guard !hidesWhenSettled else { cancelRelocation(); return }
+        guard canReveal() else { return }
+
         let restoreKey = restoresKeyAfterRelocation
-        relocationHidden = false
-        restoresKeyAfterRelocation = false
+        (relocationHidden, restoresKeyAfterRelocation) = (false, false)
         panel.orderFrontRegardless()
         CATransaction.flush()
-        guard generation == relocationGeneration else { return }
-        if restoreKey, panel.isVisible, !hidesWhenSettled { panel.makeKey() }
+        // A new relocation owns its own key status and pose.
+        guard relocationGeneration == generation else { return }
+        if restoreKey && panel.isVisible && !hidesWhenSettled { panel.makeKey() }
         panel.contentView?.releaseEqualizerPose()
         panel.holdsWave = false
     }
@@ -985,15 +992,24 @@ private final class NotchFrameProbe {
     /// to run the frame probe, never a visibility decision by itself, and the
     /// size check leaves Stage Manager's strip out.
     static func overviewIsVisible(on screen: CGRect) -> Bool {
-        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
-                as? [[String: Any]] else { return false }
-        return windows.contains { window in
-            let owner = window[kCGWindowOwnerName as String] as? String
-            let layer = window[kCGWindowLayer as String] as? Int
-            if owner == "Dock" { return layer == 18 }
-            guard owner == "WindowManager", layer == 19,
-                  let bounds = window[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
-            return (bounds["Width"] ?? 0) >= screen.width - 1 && (bounds["Height"] ?? 0) >= screen.height - 1
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+        guard let windows = list as? [[String: Any]] else { return false }
+        return windows.contains { isOverviewWindow($0, on: screen) }
+    }
+
+    private static func isOverviewWindow(_ info: [String: Any], on screen: CGRect) -> Bool {
+        guard let owner = info[kCGWindowOwnerName as String] as? String,
+              let layer = info[kCGWindowLayer as String] as? Int else { return false }
+        switch (owner, layer) {
+        case ("Dock", 18):
+            return true
+        case ("WindowManager", 19):
+            guard let bounds = info[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
+            let width = bounds["Width"] ?? 0
+            let height = bounds["Height"] ?? 0
+            return width >= screen.width - 1 && height >= screen.height - 1
+        default:
+            return false
         }
     }
 
