@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 
@@ -15,25 +16,15 @@ enum SpotlightNamesSupport {
     static func usableAlternateNames(_ raw: [String],
                                      displayName: String,
                                      fileName: String) -> [String] {
-        var seen = Set<String>()
-        // Neither the name nor the file name earns a row anything: they are
-        // already what the row is called.
-        for known in [displayName, fileName, (fileName as NSString).deletingPathExtension] {
-            seen.insert(folded(known))
+        let originals = [displayName, fileName, (fileName as NSString).deletingPathExtension]
+        var indexed = Set(originals.map(folded))
+        return raw.compactMap { value in
+            let alias = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if alias.isEmpty || isPlaceholder(alias) || alias.lowercased().hasSuffix(".app") {
+                return nil
+            }
+            return indexed.insert(folded(alias)).inserted ? alias : nil
         }
-        var names: [String] = []
-        for name in raw {
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  !isPlaceholder(trimmed),
-                  // A file name teaches nothing the name above the icon does
-                  // not already say, and every bundle lists its own.
-                  !trimmed.lowercased().hasSuffix(".app"),
-                  seen.insert(folded(trimmed)).inserted
-            else { continue }
-            names.append(trimmed)
-        }
-        return names
     }
 
     /// An alias Apple left untranslated: the key itself, shipped as the value.

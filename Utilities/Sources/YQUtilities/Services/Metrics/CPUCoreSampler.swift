@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: compute tick deltas directly and pack balanced core groups by sampler slot.
 
 import Darwin
 import Foundation
@@ -12,17 +13,16 @@ struct CPUCoreTicks {
     let nice: UInt32
 
     func usage(since previous: Self) -> Double? {
-        let current = [user, system, idle, nice]
-        let earlier = [previous.user, previous.system, previous.idle, previous.nice]
-        var deltas: [UInt64] = []
-        for (new, old) in zip(current, earlier) {
-            // A small backwards step is a reset; a large one is UInt32 rollover.
-            guard new >= old || old - new > UInt32.max / 2 else { return nil }
-            deltas.append(UInt64(new &- old))
+        func advance(_ old: UInt32, _ new: UInt32) -> UInt64? {
+            // A backwards jump of at least half the counter range wraps.
+            if old > new && old - new < 1 << 31 { return nil }
+            return UInt64(new &- old)
         }
-        let total = deltas.reduce(0, +)
-        guard total > 0 else { return nil }
-        return Double(total - deltas[2]) / Double(total)
+        guard let u = advance(previous.user, user), let s = advance(previous.system, system),
+              let n = advance(previous.nice, nice), let rest = advance(previous.idle, idle) else { return nil }
+        let busy = u + s + n
+        let total = busy + rest
+        return total == 0 ? nil : Double(busy) / Double(total)
     }
 }
 
@@ -109,50 +109,54 @@ enum CPUCoreLayout {
     /// and the tightest group sets the bar scale for all of them.
     static func rows(groups: [CPUCoreGroup], width: Double) -> [[CPUCoreSegment]] {
         guard width.isFinite, width >= 70 else { return [] }
-        func minimum(_ group: CPUCoreGroup) -> Double {
-            max(70, Double(group.indices.count) * 14 * group.weight + Double(group.indices.count - 1) * 4)
+        var lines: [[CPUCoreSegment]] = []
+        var line: [CPUCoreSegment] = []
+        var occupied = 0.0
+        var scale = Double.infinity
+
+        func flush() {
+            guard !line.isEmpty else { return }
+            let room = width - Double(line.count - 1) * 12
+            let spare = max(0, room - line.reduce(0) { $0 + $1.width })
+            let weight = line.reduce(0.0) { $0 + Double($1.group.indices.count) * $1.group.weight }
+            lines.append(line.map { part in
+                let count = Double(part.group.indices.count)
+                let units = count * part.group.weight
+                let span = part.width + spare * units / weight
+                let bar = (span - (count - 1) * 4) / count
+                scale = min(scale, bar / (14 * part.group.weight))
+                return CPUCoreSegment(group: part.group, width: span)
+            })
+            occupied = 0
+            line.removeAll(keepingCapacity: true)
         }
-        var packed: [[CPUCoreGroup]] = []
-        var row: [CPUCoreGroup] = []
-        var used = 0.0
+
         for group in groups where !group.indices.isEmpty {
-            let limit = min(12, max(1, Int((width + 4) / (14 * group.weight + 4))))
-            let chunkCount = (group.indices.count + limit - 1) / limit
-            let baseCount = group.indices.count / chunkCount
-            let remainder = group.indices.count % chunkCount
-            var offset = 0
-            for part in 0..<chunkCount {
-                let count = baseCount + (part < remainder ? 1 : 0)
-                let chunk = CPUCoreGroup(name: group.name, indices: Array(group.indices[offset..<(offset + count)]))
-                offset += count
-                let required = minimum(chunk)
-                if !row.isEmpty, used + 12 + required > width {
-                    packed.append(row)
-                    row = []
-                    used = 0
-                }
-                used += (row.isEmpty ? 0 : 12) + required
-                row.append(chunk)
+            let bar = 14 * group.weight
+            let capacity = Int(min(12, (width + 4) / (bar + 4)))
+            var remaining = group.indices[...]
+            var pieces = 1 + (remaining.count - 1) / capacity
+            while !remaining.isEmpty {
+                // Taking the ceiling of the remaining average keeps earlier
+                // pieces larger by at most a single bar.
+                let size = 1 + (remaining.count - 1) / pieces
+                let chunk = CPUCoreGroup(name: group.name, indices: Array(remaining.prefix(size)))
+                remaining = remaining.dropFirst(size)
+                pieces -= 1
+                let span = max(70, Double(size) * bar + Double(size - 1) * 4)
+                if occupied + 12 + span > width { flush() }
+                occupied += (line.isEmpty ? 0 : 12) + span
+                line.append(CPUCoreSegment(group: chunk, width: span))
             }
         }
-        if !row.isEmpty { packed.append(row) }
-        let sized = packed.map { row in
-            let available = width - Double(row.count - 1) * 12
-            let minimums = row.map(minimum)
-            let extra = max(0, available - minimums.reduce(0, +))
-            let weights = row.map { Double($0.indices.count) * $0.weight }
-            let total = weights.reduce(0, +)
-            return row.indices.map { index in
-                CPUCoreSegment(group: row[index], width: minimums[index] + extra * weights[index] / total)
+        flush()
+        for row in lines.indices {
+            for i in lines[row].indices {
+                let weight = lines[row][i].group.weight
+                lines[row][i].barWidth = 14 * weight * scale
             }
         }
-        let scale = sized.joined().map { segment -> Double in
-            let count = Double(segment.group.indices.count)
-            return (segment.width - (count - 1) * 4) / count / (14 * segment.group.weight)
-        }.min() ?? 1
-        return sized.map { row in
-            row.map { CPUCoreSegment(group: $0.group, width: $0.width, barWidth: 14 * $0.group.weight * scale) }
-        }
+        return lines
     }
 }
 
@@ -175,21 +179,25 @@ enum CPUCoreTopology {
                        cores: [(id: Int, type: String)],
                        slots: [Int]) -> [CPUCoreGroup] {
         let fallback = slots.isEmpty ? [] : [CPUCoreGroup(name: "CPU", indices: Array(slots.indices))]
-        guard Set(levels.map(\.name)).count == levels.count, Set(slots).count == slots.count,
-              cores.count == slots.count, Set(cores.map(\.id)) == Set(slots)
-        else { return fallback }
-        // XNU orders perflevels by cluster performance, not by logical CPU ID.
-        let order = ["S", "P", "E"]
-        let types = Set(cores.map(\.type))
-        guard types.isSubset(of: Set(order)), types.count == levels.count else { return fallback }
-        let byID = Dictionary(uniqueKeysWithValues: cores.map { ($0.id, $0.type) })
-        var groups: [CPUCoreGroup] = []
-        for (level, type) in zip(levels, order.filter(types.contains)) {
-            let indices = slots.indices.filter { byID[slots[$0]] == type }
-            guard indices.count == level.count else { return fallback }
-            groups.append(CPUCoreGroup(name: level.name, indices: indices))
+        guard cores.count == slots.count, Set(levels.map(\.name)).count == levels.count else { return fallback }
+        var cluster: [Int: String] = [:]
+        for core in cores {
+            guard cluster.updateValue(core.type, forKey: core.id) == nil else { return fallback }
         }
-        return groups
+        var buckets: [String: [Int]] = [:]
+        for (index, id) in slots.enumerated() {
+            guard let type = cluster.removeValue(forKey: id) else { return fallback }
+            buckets[type, default: []].append(index)
+        }
+        // Join the sampler order to the descending perflevels.
+        let ordered = ["S", "P", "E"].compactMap { buckets[$0] }
+        guard ordered.count == buckets.count, ordered.count == levels.count else { return fallback }
+        var result: [CPUCoreGroup] = []
+        for (level, indices) in zip(levels, ordered) {
+            guard level.count == indices.count else { return fallback }
+            result.append(CPUCoreGroup(name: level.name, indices: indices))
+        }
+        return result
     }
 
     private static func read() -> [CPUCoreGroup] {

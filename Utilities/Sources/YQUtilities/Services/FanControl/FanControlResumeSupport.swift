@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import Foundation
 
@@ -9,25 +10,34 @@ import Foundation
 extension FanControlConfiguration {
     private struct ConfirmedRelease: Codable {
         let releasedConfiguration: FanControlConfiguration
+
+        init?(_ candidate: FanControlConfiguration) {
+            guard candidate.mode != .system, FanControlPolicy.validConfiguration(candidate) else { return nil }
+            releasedConfiguration = candidate
+        }
+
+        // Preserve the existing envelope and reject invalid settings at the
+        // decoding boundary, including legacy payloads without the envelope.
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let candidate = try container.decode(FanControlConfiguration.self, forKey: .releasedConfiguration)
+            guard let release = Self(candidate) else {
+                throw DecodingError.dataCorruptedError(forKey: .releasedConfiguration, in: container,
+                                                       debugDescription: "Invalid fan resume configuration")
+            }
+            self = release
+        }
     }
 
-    /// The control kept for a restart or wake. Only a valid manual speed or
-    /// curve qualifies: System control has nothing to bring back.
     static func encodeResume(_ configuration: FanControlConfiguration) -> String? {
-        guard configuration.mode != .system,
-              FanControlPolicy.validConfiguration(configuration) else { return nil }
+        guard let release = ConfirmedRelease(configuration) else { return nil }
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(ConfirmedRelease(releasedConfiguration: configuration)) else { return nil }
-        return String(data: data, encoding: .utf8)
+        encoder.outputFormatting = .sortedKeys
+        return (try? encoder.encode(release)).map { String(decoding: $0, as: UTF8.self) }
     }
 
     static func decodeResume(_ value: String) -> FanControlConfiguration? {
-        guard let data = value.data(using: .utf8),
-              let configuration = try? JSONDecoder().decode(ConfirmedRelease.self, from: data).releasedConfiguration,
-              configuration.mode != .system,
-              FanControlPolicy.validConfiguration(configuration) else { return nil }
-        return configuration
+        try? JSONDecoder().decode(ConfirmedRelease.self, from: Data(value.utf8)).releasedConfiguration
     }
 }
 

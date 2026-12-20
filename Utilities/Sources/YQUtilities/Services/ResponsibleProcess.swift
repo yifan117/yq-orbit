@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import Darwin
@@ -60,22 +61,19 @@ enum ResponsibleProcess {
     /// Prefers the app's localized name; system processes fall back to their
     /// kernel-reported name (e.g. "WindowServer"), then to the caller's hint.
     static func displayName(pid: pid_t, fallback: String) -> String {
-        if let app = NSRunningApplication(processIdentifier: pid),
-           let name = app.localizedName, !name.isEmpty {
-            return name
+        func read(_ capacity: Int, using fetch: (pid_t, UnsafeMutableRawPointer?, UInt32) -> Int32) -> String? {
+            var bytes = [CChar](repeating: 0, count: capacity)
+            guard fetch(pid, &bytes, UInt32(capacity)) > 0, bytes[0] != 0 else { return nil }
+            return String(cString: bytes)
         }
-        var buffer = [CChar](repeating: 0, count: 256)
-        if proc_name(pid, &buffer, UInt32(buffer.count)) > 0 {
-            let name = String(cString: buffer)
-            if !name.isEmpty { return name }
+        if let title = NSRunningApplication(processIdentifier: pid)?.localizedName, !title.isEmpty {
+            return title
         }
-        // macOS 27 refuses proc_name for another user's process, such as
-        // WindowServer or a daemon, and the GPU list showed "pid 100" for
-        // them. Their executable path stays readable.
-        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        if proc_pidpath(pid, &path, UInt32(path.count)) > 0 {
-            let name = (String(cString: path) as NSString).lastPathComponent
-            if !name.isEmpty { return name }
+        if let command = read(256, using: proc_name) { return command }
+        // A daemon may expose only its path on macOS 27.
+        if let path = read(Int(MAXPATHLEN) * 4, using: proc_pidpath) {
+            let component = (path as NSString).lastPathComponent
+            if !component.isEmpty { return component }
         }
         return fallback.trimmingCharacters(in: .whitespaces)
     }
@@ -113,21 +111,11 @@ enum ResponsibleProcess {
     }
 
     private static func currentAppIcon(pointSize: CGFloat) -> NSImage? {
-        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-           let image = ImageThumbnailer.thumbnail(for: url, pointSize: pointSize) {
-            return image
-        }
-        if let url = Bundle.main.url(forResource: "BrandMark", withExtension: "png"),
-           let image = ImageThumbnailer.thumbnail(for: url, pointSize: pointSize) {
-            return image
-        }
-        if let url = Bundle.main.url(forResource: "MenuBarIcon@2x", withExtension: "png"),
-           let image = ImageThumbnailer.thumbnail(for: url, pointSize: pointSize) {
-            return image
-        }
-        if let url = Bundle.main.url(forResource: "MenuBarIcon", withExtension: "png"),
-           let image = ImageThumbnailer.thumbnail(for: url, pointSize: pointSize) {
-            return image
+        let resources = [("AppIcon", "icns"), ("BrandMark", "png"),
+                         ("MenuBarIcon@2x", "png"), ("MenuBarIcon", "png")]
+        for (stem, type) in resources {
+            guard let file = Bundle.main.url(forResource: stem, withExtension: type) else { continue }
+            if let image = ImageThumbnailer.thumbnail(for: file, pointSize: pointSize) { return image }
         }
         return nil
     }

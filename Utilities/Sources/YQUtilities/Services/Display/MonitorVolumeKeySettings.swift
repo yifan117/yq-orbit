@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import Foundation
 
@@ -45,13 +46,23 @@ struct MonitorVolumeKeySettings: Equatable {
     /// range still takes one step, even when the monitor's buttons moved it far away.
     func boundedStep(from raw: UInt16, maximum: UInt16, to proposed: Double) -> UInt16? {
         guard maximum > 0, raw <= maximum, proposed.isFinite else { return nil }
-        let upper = ceiling(for: maximum)
-        let lower = UInt16((Int(maximum) * minimumPercent + 99) / 100)
-        guard lower <= upper else { return nil }
-        let current = Double(raw) / Double(maximum)
-        let target = BrightnessSupport.deviceValue(for: proposed, maximum: maximum)
-        if proposed > current, raw < upper { return min(max(target, raw + 1), upper) }
-        if proposed < current, raw > lower { return max(min(target, raw - 1), lower) }
-        return nil
+        let floor = (Int(maximum) * minimumPercent + 99) / 100
+        let cap = Int(ceiling(for: maximum))
+        guard floor <= cap else { return nil }
+
+        // Only the boundary in the direction of travel constrains the
+        // next tick. Use signed units so the end stops cannot wrap.
+        let position = Int(raw)
+        let current = Double(position) / Double(maximum)
+        let allowed: ClosedRange<Int>
+        if proposed > current && position < cap {
+            allowed = (position + 1)...cap
+        } else if proposed < current && position > floor {
+            allowed = floor...(position - 1)
+        } else {
+            return nil
+        }
+        let tick = Int(BrightnessSupport.deviceValue(for: proposed, maximum: maximum))
+        return UInt16(min(allowed.upperBound, max(allowed.lowerBound, tick)))
     }
 }

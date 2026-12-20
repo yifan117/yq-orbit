@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Darwin
 import Foundation
@@ -31,17 +32,24 @@ private final class BoundedProcessOutput: @unchecked Sendable {
 /// cancelling a queued request and that request launching its child.
 final class BoundedProcessCancellation: @unchecked Sendable {
     private let lock = NSLock()
-    private var cancelled = false
-    private var process: Process?
+    private enum State {
+        case ready, active(Process), cancelled
+    }
+    private var state = State.ready
 
-    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    var isCancelled: Bool {
+        lock.withLock {
+            if case .cancelled = state { return true }
+            return false
+        }
+    }
 
     func cancel() {
-        lock.lock()
-        guard !cancelled else { lock.unlock(); return }
-        cancelled = true
-        let child = process
-        lock.unlock()
+        let child: Process? = lock.withLock {
+            defer { state = .cancelled }
+            guard case let .active(process) = state else { return nil }
+            return process
+        }
         guard let child, child.isRunning else { return }
         child.terminate()
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
@@ -50,17 +58,17 @@ final class BoundedProcessCancellation: @unchecked Sendable {
     }
 
     func launch(_ child: Process) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !cancelled, process == nil else { throw CancellationError() }
-        try child.run()
-        process = child
+        try lock.withLock {
+            guard case .ready = state else { throw CancellationError() }
+            try child.run()
+            state = .active(child)
+        }
     }
 
     func release(_ child: Process) {
-        lock.lock()
-        defer { lock.unlock() }
-        if process === child { process = nil }
+        lock.withLock {
+            if case let .active(current) = state, current === child { state = .ready }
+        }
     }
 }
 
@@ -69,6 +77,18 @@ private struct BoundedChild {
     let pid: pid_t
     let terminate: () -> Void
     let status: () -> Int32
+
+    // Only a normal exit may read status. Once the first wait expires
+    // even a cooperative exit during the grace period counts as a timeout.
+    func wait(on exit: DispatchSemaphore, seconds: TimeInterval) -> Bool {
+        if exit.wait(timeout: .now() + max(0, seconds)) == .success { return true }
+        terminate()
+        if exit.wait(timeout: .now() + 0.5) == .timedOut {
+            kill(pid, SIGKILL)
+            _ = exit.wait(timeout: .now() + 0.5)
+        }
+        return false
+    }
 }
 
 /// The raw wait status, written before the exit is signalled and read only
@@ -168,48 +188,28 @@ enum BoundedProcessRunner {
         let output = BoundedProcessOutput(limit: maxOutputBytes)
         let drained = DispatchSemaphore(value: 0)
         let reader = pipe.fileHandleForReading
+        func stopReading() {
+            reader.readabilityHandler = nil
+            try? reader.close()
+        }
         reader.readabilityHandler = { handle in
             let chunk = handle.availableData
-            if chunk.isEmpty {
-                drained.signal()
-            } else {
-                // Keep draining after the retained prefix is full so the child
-                // can never block on a full pipe or turn output into memory use.
-                output.append(chunk)
-            }
+            // Continue to consume the pipe even when the prefix is full.
+            if chunk.isEmpty { drained.signal() }
+            else { output.append(chunk) }
         }
 
         let finished = DispatchSemaphore(value: 0)
-        let child: BoundedChild
-        do {
-            child = try launch(finished)
-        } catch {
-            reader.readabilityHandler = nil
-            try? reader.close()
+        guard let child = try? launch(finished) else {
+            stopReading()
             return Result(status: -1, output: Data(), timedOut: false)
         }
-
-        var didFinish = finished.wait(timeout: .now() + max(0, timeout)) == .success
-        let timedOut = !didFinish
-        if timedOut {
-            child.terminate()
-            didFinish = finished.wait(timeout: .now() + 0.5) == .success
-            if !didFinish {
-                kill(child.pid, SIGKILL)
-                _ = finished.wait(timeout: .now() + 0.5)
-            }
-        }
-
-        // A child may inherit stdout after the command itself exits. Give an
-        // ordinary EOF a moment to deliver the tail, then close our descriptor
-        // so that inherited handle cannot leave a reader alive indefinitely.
+        let exited = child.wait(on: finished, seconds: timeout)
+        // A descendant may still hold the write end. Limit the tail wait.
         _ = drained.wait(timeout: .now() + 0.2)
-        reader.readabilityHandler = nil
-        try? reader.close()
-
-        return Result(status: timedOut ? -1 : child.status(),
-                      output: output.value(),
-                      timedOut: timedOut)
+        stopReading()
+        return Result(status: exited ? child.status() : -1,
+                      output: output.value(), timedOut: !exited)
     }
 
     /// No descriptor of the app reaches the child besides the three set here,

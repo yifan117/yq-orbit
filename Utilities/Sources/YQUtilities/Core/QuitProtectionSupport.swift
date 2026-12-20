@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import CoreGraphics
 import Foundation
@@ -56,14 +57,18 @@ enum QuitProtectionSupport {
     static let defaultHoldDurationMilliseconds = 800.0
     static let defaultDoublePressIntervalMilliseconds = 600.0
 
+    private static func milliseconds(_ value: Double, in bounds: ClosedRange<Double>,
+                                     fallback: Double) -> Double {
+        guard value.isFinite else { return fallback }
+        return max(bounds.lowerBound, min(value, bounds.upperBound))
+    }
+
     static func sanitizedHoldDuration(_ value: Double) -> Double {
-        guard value.isFinite else { return defaultHoldDurationMilliseconds }
-        return min(max(value, holdDurationRange.lowerBound), holdDurationRange.upperBound)
+        milliseconds(value, in: holdDurationRange, fallback: defaultHoldDurationMilliseconds)
     }
 
     static func sanitizedDoublePressInterval(_ value: Double) -> Double {
-        guard value.isFinite else { return defaultDoublePressIntervalMilliseconds }
-        return min(max(value, doublePressIntervalRange.lowerBound), doublePressIntervalRange.upperBound)
+        milliseconds(value, in: doublePressIntervalRange, fallback: defaultDoublePressIntervalMilliseconds)
     }
 
     /// CGEvent timestamps are monotonic nanoseconds. Confirmation uses them
@@ -82,18 +87,15 @@ enum QuitProtectionSupport {
     static func usesNativeQuitRequest(for shortcut: QuitProtectionShortcut,
                                       bundleIdentifier: String? = nil,
                                       confirmedWithExtraModifier: Bool = false) -> Bool {
-        guard shortcut == .quit else { return false }
-        guard let bundleIdentifier else { return true }
-        if requiresSyntheticQuit(bundleIdentifier: bundleIdentifier) {
-            return false
+        switch (shortcut, bundleIdentifier) {
+        case (.close, _): return false
+        case (.quit, nil): return true
+        case (.quit, let id?):
+            // Modified replay in a remote session can trigger a different
+            // command on the guest. In that case target the host instead.
+            if requiresSyntheticQuit(bundleIdentifier: id) { return false }
+            return confirmedWithExtraModifier || !keyForwardingBundleIdentifiers.contains(id)
         }
-        // These send each held key on its own, not the flags of the replayed
-        // press, so with the extra modifier still down the other computer
-        // would get ⇧⌘Q or ⌃⌘Q. Quitting the app itself does less harm.
-        if keyForwardingBundleIdentifiers.contains(bundleIdentifier) {
-            return confirmedWithExtraModifier
-        }
-        return true
     }
 
     static func requiresSyntheticQuit(bundleIdentifier: String) -> Bool {
@@ -149,15 +151,15 @@ enum QuitProtectionSupport {
     static func opensNativeSwitcher(keyCode: Int64,
                                     flags: CGEventFlags,
                                     entries: [LiveSystemShortcut]?) -> Bool {
-        let pressed = GlobalShortcut(keyCode: keyCode, modifiers: GlobalShortcutModifiers(cgFlags: flags))
+        let modifiers = GlobalShortcutModifiers(cgFlags: flags)
         guard let entries else {
-            return keyCode == 48
-                && !pressed.modifiers.contains(.control) && !pressed.modifiers.contains(.option)
+            return keyCode == 48 && modifiers.intersection([.control, .option]).isEmpty
         }
-        return entries.contains {
-            nativeAppSwitcherIDs.contains($0.id) && $0.enabled && $0.shortcut == pressed
-                && (!$0.requiresFunctionKey || flags.contains(.maskSecondaryFn))
+        for row in entries where row.enabled && nativeAppSwitcherIDs.contains(row.id) {
+            if row.requiresFunctionKey && !flags.contains(.maskSecondaryFn) { continue }
+            if row.shortcut.keyCode == keyCode && row.shortcut.modifiers == modifiers { return true }
         }
+        return false
     }
 
     static func scopeAllows(_ scope: QuitProtectionScope,
@@ -198,17 +200,11 @@ enum QuitProtectionSupport {
                                 shift: Bool,
                                 shortcut: QuitProtectionShortcut,
                                 extraModifier: QuitProtectionExtraModifier) -> Bool {
-        guard command else { return false }
-        let hasExtra: Bool
-        switch extraModifier {
-        case .shift: hasExtra = shift && !option && !control
-        case .option: hasExtra = option && !shift && !control
-        case .control: hasExtra = control && !shift && !option
-        }
-        return hasExtra && matchesKey(keyCharacter: keyCharacter,
-                                      keyCode: keyCode,
-                                      commandLabel: commandLabel,
-                                      shortcut: shortcut)
+        guard command, control == (extraModifier == .control),
+              option == (extraModifier == .option), shift == (extraModifier == .shift)
+        else { return false }
+        return matchesKey(keyCharacter: keyCharacter, keyCode: keyCode,
+                          commandLabel: commandLabel, shortcut: shortcut)
     }
 
     /// `commandLabel` is what the layout's Command table types on this key, the
@@ -218,13 +214,8 @@ enum QuitProtectionSupport {
                            keyCode: Int64,
                            commandLabel: String?,
                            shortcut: QuitProtectionShortcut) -> Bool {
-        if let commandLabel {
-            return commandLabel.lowercased() == shortcut.character
-        }
-        if let keyCharacter {
-            return keyCharacter.lowercased() == shortcut.character
-        }
-        return keyCode == shortcut.fallbackKeyCode
+        guard let label = commandLabel ?? keyCharacter else { return keyCode == shortcut.fallbackKeyCode }
+        return label.lowercased() == shortcut.character
     }
 
     static func modeFor(_ rawValue: String?) -> QuitProtectionMode {

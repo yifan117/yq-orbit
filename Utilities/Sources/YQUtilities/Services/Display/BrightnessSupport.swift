@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 import CoreAudio
@@ -81,21 +82,26 @@ enum BrightnessSupport {
         /// Return the connections that can keep their ID-local state. Seeing
         /// only one of a pair later does not make its shared serial unique.
         mutating func discover(_ current: [UInt32: String]) -> Set<UInt32> {
-            let groups = Dictionary(grouping: current, by: \.value)
-            for (key, ids) in groups where ids.count > 1 {
-                guard Self.identifiable(key) else { continue }
-                // Never evict an ambiguity and silently trust that serial again.
-                if ambiguous.count < Self.limit { ambiguous.insert(key) }
-                saved.removeAll { $0.key == key }
-            }
-            let continuing = Set(current.compactMap { id, key -> UInt32? in
-                guard online[id] == key else { return nil }
-                if !canReconnect(key) {
-                    let previousIDs = Set(online.filter { $0.value == key }.keys)
-                    guard previousIDs == Set(groups[key, default: []].map(\.key)) else { return nil }
+            func connections(_ devices: [UInt32: String]) -> [String: Set<UInt32>] {
+                devices.reduce(into: [:]) { groups, entry in
+                    groups[entry.value, default: []].insert(entry.key)
                 }
-                return id
+            }
+            let old = connections(online)
+            let new = connections(current)
+            let duplicates = Set(new.compactMap { key, ids in
+                ids.count > 1 && Self.identifiable(key) ? key : nil
             })
+            // Once full, the ambiguity cache disables cross-connection reuse.
+            ambiguous.formUnion(duplicates.subtracting(ambiguous).prefix(Self.limit - ambiguous.count))
+            saved.removeAll { duplicates.contains($0.key) }
+
+            // Duplicate and anonymous groups must survive as a unit. A
+            // unique identity that moves to a new ID uses saved state only.
+            var continuing = Set<UInt32>()
+            for (key, ids) in new where old[key] == ids {
+                continuing.formUnion(ids)
+            }
             local = local.filter { continuing.contains($0.key) }
             online = current
             return continuing
@@ -230,11 +236,15 @@ enum BrightnessSupport {
     /// request without the source address and replay their previous reply,
     /// so the luminance read never lands and the range is never learned.
     static func packet(payload: [UInt8]) -> [UInt8] {
-        var bytes: [UInt8] = [UInt8(0x80 | (payload.count + 1)), UInt8(payload.count)]
-        bytes.append(contentsOf: payload)
-        let seed = UInt8(chipAddress << 1) ^ UInt8(dataAddress)
-        bytes.append(bytes.reduce(seed) { $0 ^ $1 })
-        return bytes
+        let count = UInt8(payload.count)
+        var frame: [UInt8] = [0x80 | (count + 1), count]
+        var parity = UInt8(chipAddress << 1) ^ UInt8(dataAddress) ^ frame[0] ^ count
+        for byte in payload {
+            frame.append(byte)
+            parity ^= byte
+        }
+        frame.append(parity)
+        return frame
     }
 
     /// Set VCP Feature packet (opcode 0x03 carried in the length header).
@@ -254,15 +264,14 @@ enum BrightnessSupport {
     /// behind when read too soon and hand back the previous request's
     /// answer; checking the code keeps that from reading as this control.
     static func parseReply(_ reply: [UInt8], code: UInt8) -> (current: UInt16, maximum: UInt16)? {
-        guard reply.count >= replyLength else { return nil }
-        let checksum = reply[0..<(reply.count - 1)].reduce(UInt8(0x50)) { $0 ^ $1 }
-        guard checksum == reply[reply.count - 1],
-              reply[2] == getVCPReplyOpcode,
-              reply[3] == 0,
-              reply[4] == code else { return nil }
-        let maximum = UInt16(reply[6]) << 8 | UInt16(reply[7])
-        let current = UInt16(reply[8]) << 8 | UInt16(reply[9])
-        return (current, maximum)
+        // XOR over the complete frame (including the check byte) must
+        // reproduce the host address, including for padded replies.
+        guard reply.count >= replyLength, reply.reduce(0, ^) == 0x50,
+              reply[2...4].elementsEqual([getVCPReplyOpcode, 0, code]) else { return nil }
+        func word(_ offset: Int) -> UInt16 {
+            UInt16(reply[offset]) * 256 + UInt16(reply[offset + 1])
+        }
+        return (current: word(8), maximum: word(6))
     }
 
     /// A display that reports no range still accepts writes; treat it as the
@@ -295,12 +304,19 @@ enum BrightnessSupport {
     /// A label needs a real serial unique among all the rows, including any
     /// monitor we switched off that no longer appears in the online list.
     static func renameableDisplays(_ online: [UInt32: String], offline: [UInt32: String] = [:]) -> [UInt32: String] {
-        let identities = online.merging(offline) { current, _ in current }
-        let groups = Dictionary(grouping: identities.values, by: { $0 })
-        return identities.filter { _, key in
-            guard let serial = key.split(separator: ":").last.flatMap({ UInt32($0) }) else { return false }
-            return serial != 0 && serial != UInt32.max && groups[key]?.count == 1
+        let devices = offline.merging(online) { _, live in live }
+        var singles = [String: UInt32]()
+        var duplicates = Set<String>()
+        for (id, key) in devices {
+            if singles.updateValue(id, forKey: key) != nil { duplicates.insert(key) }
         }
+        var result = [UInt32: String]()
+        for (key, id) in singles where !duplicates.contains(key) {
+            guard let tail = key.split(separator: ":").last,
+                  let serial = UInt32(tail), serial > 0, serial < .max else { continue }
+            result[id] = key
+        }
+        return result
     }
 
     /// Identifies one physical monitor on one connection path. A monitor may
@@ -486,14 +502,13 @@ enum BrightnessSupport {
         }
 
         func record(_ id: UInt32, result: DisplayConfigurationResult) {
-            if result == .closedLid {
-                ids.insert(id)
+            switch result {
+            case .closedLid:
                 lastLidClosed = true
-            }
-            if result == .failed, keptIDs.contains(id) {
                 ids.insert(id)
-            }
-            if result == .success || result == .changedDisplay {
+            case .failed:
+                if keptIDs.contains(id) { ids.insert(id) }
+            case .success, .changedDisplay:
                 ids.remove(id)
                 headlessIDs.remove(id)
                 keptIDs.remove(id)
@@ -729,25 +744,32 @@ enum BrightnessSupport {
         }
     }
 
-    static func brightnessKeyEvent(subtype: Int, data1: Int) -> BrightnessKeyEvent? {
-        guard subtype == 8 else { return nil }
-        let raw = UInt32(truncatingIfNeeded: data1)
-        let state = Int((raw >> 8) & 0xFF)
-        guard state == 10 || state == 11 else { return nil }
-        let delta: Double
-        switch (raw >> 16) & 0xFFFF {
-        case 2: delta = brightnessKeyStep
-        case 3: delta = -brightnessKeyStep
-        default: return nil
+    private struct MediaKey {
+        let code: UInt16
+        let down: Bool
+        let repeated: Bool
+
+        init?(_ subtype: Int, _ data: Int) {
+            guard subtype == 8 else { return nil }
+            switch UInt8(truncatingIfNeeded: data >> 8) {
+            case 10: down = true
+            case 11: down = false
+            default: return nil
+            }
+            code = UInt16(truncatingIfNeeded: data >> 16)
+            repeated = !data.isMultiple(of: 2)
         }
-        return BrightnessKeyEvent(delta: delta, isKeyDown: state == 10, isRepeat: (raw & 0x1) != 0)
+    }
+
+    static func brightnessKeyEvent(subtype: Int, data1: Int) -> BrightnessKeyEvent? {
+        guard let key = MediaKey(subtype, data1), key.code == 2 || key.code == 3 else { return nil }
+        return .init(delta: key.code == 2 ? brightnessKeyStep : -brightnessKeyStep,
+                     isKeyDown: key.down, isRepeat: key.repeated)
     }
 
     static func isKeyboardLightPress(subtype: Int, data1: Int) -> Bool {
-        guard subtype == 8 else { return false }
-        let raw = UInt32(truncatingIfNeeded: data1)
-        // Native illumination up, down and toggle. Key-up is always left alone.
-        return (21...23).contains((raw >> 16) & 0xFFFF) && ((raw >> 8) & 0xFF) == 10
+        guard let key = MediaKey(subtype, data1) else { return false }
+        return key.down && (21...23).contains(key.code)
     }
 
     /// Keyboards other than the built-in one do not send brightness as a
@@ -864,18 +886,14 @@ enum BrightnessSupport {
     /// brightness keys use. Key codes are the system's own: 0 up, 1 down,
     /// 7 mute. Only key-down and key-up states are real presses.
     static func volumeKeyEvent(subtype: Int, data1: Int) -> VolumeKeyEvent? {
-        guard subtype == 8 else { return nil }
-        let raw = UInt32(truncatingIfNeeded: data1)
-        let state = Int((raw >> 8) & 0xFF)
-        guard state == 10 || state == 11 else { return nil }
+        guard let key = MediaKey(subtype, data1) else { return nil }
         let action: VolumeKeyAction
-        switch (raw >> 16) & 0xFFFF {
-        case 0: action = .step(direction: 1)
-        case 1: action = .step(direction: -1)
+        switch key.code {
+        case 0, 1: action = .step(direction: key.code == 0 ? 1 : -1)
         case 7: action = .toggleMute
         default: return nil
         }
-        return VolumeKeyEvent(action: action, isKeyDown: state == 10, isRepeat: (raw & 0x1) != 0)
+        return .init(action: action, isKeyDown: key.down, isRepeat: key.repeated)
     }
 
     /// The change the system's easing call needs to bring a display from the
@@ -1097,6 +1115,50 @@ enum BrightnessSupport {
         }
     }
 
+    private enum SpeakerPlan {
+        case unchanged
+        case adjust(raw: UInt16, mute: Bool?, setsVolume: Bool)
+    }
+
+    // Resolve the whole key sequence in device units before issuing any
+    // command. Explicit mute requests override the inferred volume action.
+    private static func planSpeakerChange(_ change: SpeakerChange, initial: SpeakerLevel,
+                                          muted: Bool?, settings: MonitorVolumeKeySettings,
+                                          needsUnmute: Bool) -> SpeakerPlan? {
+        func adjust(_ raw: UInt16, raises: Bool, override: Bool? = nil) -> SpeakerPlan {
+            let volume = Double(raw) / Double(initial.maximum)
+            let mute = override ?? monitorMuteChange(from: initial.volume, muted: muted,
+                                                     to: volume, raises: raises)
+            return .adjust(raw: raw, mute: mute, setsVolume: true)
+        }
+        switch change {
+        case .toggleMute:
+            guard let muted else { return nil }
+            return .adjust(raw: initial.raw, mute: !muted, setsVolume: false)
+        case .set(nil, let mute):
+            guard muted != nil, let mute else { return nil }
+            return .adjust(raw: initial.raw, mute: mute, setsVolume: false)
+        case .set(let volume?, let mute):
+            guard volume.isFinite, mute == nil || muted != nil else { return nil }
+            return adjust(deviceValue(for: volume, maximum: initial.maximum), raises: true, override: mute)
+        case .step(let steps, let raises):
+            let start: UInt16 = raises && muted == true ? 0 : initial.raw
+            var position = start
+            for transform in steps {
+                let proposed = transform(Double(position) / Double(initial.maximum))
+                guard proposed.isFinite else { return nil }
+                position = settings.boundedStep(from: position, maximum: initial.maximum,
+                                                to: proposed) ?? position
+            }
+            if position == start {
+                let release = raises && position > 0 && needsUnmute
+                let silence = !raises && initial.raw == 0 && settings.minimumPercent == 0 && muted == false
+                if !release && !silence { return .unchanged }
+            }
+            return adjust(position, raises: raises)
+        }
+    }
+
     /// Runs on the DDC queue. Every successful result describes a level the
     /// monitor reported. The transport checks the target before each write.
     static func applySpeakerChange(
@@ -1118,40 +1180,10 @@ enum BrightnessSupport {
         let muted = hasNativeMute ? readMute() : nil
         guard !hasNativeMute || muted != nil else { return nil }
 
-        var target = initial.raw
-        let requestsLevel: Bool
-        var desiredMute: Bool?
-        switch change {
-        case let .set(volume, requestedMute):
-            requestsLevel = volume != nil
-            guard volume != nil || requestedMute != nil, requestedMute == nil || hasNativeMute else { return nil }
-            if let volume {
-                guard volume.isFinite else { return nil }
-                target = deviceValue(for: volume, maximum: initial.maximum)
-                desiredMute = monitorMuteChange(from: initial.volume, muted: muted,
-                                                to: Double(target) / Double(initial.maximum), raises: true)
-            }
-            if let requestedMute { desiredMute = requestedMute }
-        case let .step(levels, raises):
-            requestsLevel = true
-            if muted == true && raises { target = 0 }
-            let start = target
-            for step in levels {
-                let current = Double(target) / Double(initial.maximum)
-                let next = step(current)
-                guard next.isFinite else { return nil }
-                if let bounded = keySettings.boundedStep(from: target, maximum: initial.maximum, to: next) {
-                    target = bounded
-                }
-            }
-            let mutesAtZero = !raises && initial.raw == 0 && keySettings.minimumPercent == 0 && muted == false
-            guard target != start || mutesAtZero || (needsUnmute && raises && target > 0) else { return (initial, muted, true) }
-            desiredMute = monitorMuteChange(from: initial.volume, muted: muted,
-                                            to: Double(target) / Double(initial.maximum), raises: raises)
-        case .toggleMute:
-            requestsLevel = false
-            guard let muted else { return nil }
-            desiredMute = !muted
+        guard let plan = planSpeakerChange(change, initial: initial, muted: muted,
+                                           settings: keySettings, needsUnmute: needsUnmute) else { return nil }
+        guard case .adjust(var target, var desiredMute, let requestsLevel) = plan else {
+            return (initial, muted, true)
         }
 
         // Without an endpoint ID we cannot release a mute latched by zero.
@@ -1203,41 +1235,43 @@ enum BrightnessSupport {
             guard quiet > 0, current.raw > quiet else { return }
             _ = writeVolume(quiet)
         }
-        if !hasNativeMute {
-            if releasesZeroLatch {
-                guard confirmed.raw <= keySettings.ceiling(for: confirmed.maximum),
-                      write(audioMuteCode, audioUnmutedValue) != nil else { return nil }
-                // Firmware can restore its previous (loud) level as part of unmute.
-                guard readMute(afterUnmute: true) == false, SpeakerLevel(read(audioVolumeCode)) == confirmed,
-                      confirmed.raw <= unmuteCeiling(confirmed.maximum) else {
-                    recoverAfterUnmute()
-                    return nil
-                }
-                needsUnmute = false
-            }
-            // Zero can select the monitor's default volume. A level readback
-            // alone cannot establish its mute state.
+        switch (hasNativeMute, releasesZeroLatch, desiredMute) {
+        case (false, false, _):
             return (confirmed, nil, true)
-        }
-        if desiredMute == false {
-            guard write(audioMuteCode, audioUnmutedValue) != nil else { return nil }
-            // Some firmware restores its own stored level on unmute. A level
-            // change must still be present after that last command.
-            let final = SpeakerLevel(read(audioVolumeCode))
-            guard readMute(afterUnmute: true) == false, let final, !requestsLevel || final == confirmed,
-                  final.fitsUnmuteCeiling(unmuteCeiling(final.maximum)) else {
-                if muted == true || initial.raw == 0 { recoverAfterUnmute() }
-                return nil
+        case (false, true, _):
+            guard confirmed.raw <= keySettings.ceiling(for: confirmed.maximum),
+                  write(audioMuteCode, audioUnmutedValue) != nil else { return nil }
+            // The zero latch needs mute readback first. Do not infer a
+            // native mute capability from a successful release.
+            if readMute(afterUnmute: true) == false,
+               SpeakerLevel(read(audioVolumeCode)) == confirmed,
+               confirmed.raw <= unmuteCeiling(confirmed.maximum) {
+                needsUnmute = false
+                return (confirmed, nil, true)
             }
-            if unmuteReadZero { confirmedZeroUnmute = true }
-            return (final, false, true)
+            recoverAfterUnmute()
+            return nil
+        case (true, _, false):
+            guard write(audioMuteCode, audioUnmutedValue) != nil else { return nil }
+            // Native unmute can restore a different level. Sample it before
+            // checking mute, and insist an explicit level change survived.
+            let sample = SpeakerLevel(read(audioVolumeCode))
+            if readMute(afterUnmute: true) == false, let sample,
+               !requestsLevel || confirmed == sample,
+               sample.fitsUnmuteCeiling(unmuteCeiling(sample.maximum)) {
+                if unmuteReadZero { confirmedZeroUnmute = true }
+                return (sample, false, true)
+            }
+            if initial.raw == 0 || muted == true { recoverAfterUnmute() }
+            return nil
+        case (true, _, _):
+            guard let state = readMute(), desiredMute == nil || desiredMute == state else { return nil }
+            if desiredMute == true && initial.raw == target {
+                guard let refreshed = SpeakerLevel(read(audioVolumeCode)) else { return nil }
+                confirmed = refreshed
+            }
+            return (confirmed, state, true)
         }
-        guard let actualMute = readMute(), desiredMute == nil || desiredMute == actualMute else { return nil }
-        if desiredMute == true && target == initial.raw {
-            guard let final = SpeakerLevel(read(audioVolumeCode)) else { return nil }
-            return (final, actualMute, true)
-        }
-        return (confirmed, actualMute, true)
     }
 
     /// Match against every connected external display, including those whose
@@ -1309,68 +1343,67 @@ enum BrightnessSupport {
     /// decisive on its own. Zero means the pair is unrelated.
     static func matchScore(service: ServiceIdentity, display: DisplayIdentity,
                            requireIdentity: Bool = false) -> Int {
-        var score = 0
-        func uuidChunk(at location: Int) -> String {
-            String(service.edidUUID.prefix(location + 4).suffix(4))
+        func matches(_ word: UInt16, at offset: Int) -> Bool {
+            guard word != 0 else { return false }
+            let field = service.edidUUID.prefix(offset + 4).suffix(4)
+            return field == String(format: "%04X", word)
         }
-        if let vendor = display.vendorID, vendor > 0 {
-            let key = String(format: "%04X", UInt16(clamping: vendor))
-            if key != "0000", key == uuidChunk(at: 0) { score += 1 }
+        func pair(_ high: Int64, _ low: Int64) -> UInt16 {
+            UInt16(UInt8(clamping: high)) << 8 | UInt16(UInt8(clamping: low))
         }
-        if let product = display.productID, product > 0 {
-            let value = UInt16(clamping: product)
-            let key = String(format: "%02X%02X", UInt8(value & 0xFF), UInt8(value >> 8))
-            if key != "0000", key == uuidChunk(at: 4) { score += 1 }
-        }
-        let sameEDIDProduct = score == 2
-        let sameLocation = !service.ioDisplayLocation.isEmpty && service.ioDisplayLocation == display.ioDisplayLocation
-        let sameName = !service.productName.isEmpty && service.productName.lowercased() == display.productName?.lowercased()
+        let vendor = matches(UInt16(clamping: display.vendorID ?? 0), at: 0)
+        let product = matches(UInt16(clamping: display.productID ?? 0).byteSwapped, at: 4)
+        let located = display.ioDisplayLocation == service.ioDisplayLocation && !service.ioDisplayLocation.isEmpty
+        let named = !service.productName.isEmpty && display.productName?.lowercased() == service.productName.lowercased()
         if requireIdentity {
-            guard sameLocation || sameEDIDProduct || sameName else { return 0 }
-            if let serial = display.serialNumber, serial != 0, service.serialNumber != 0,
-               serial != service.serialNumber { return 0 }
+            guard located || named || (vendor && product), !serialConflict(display, service) else { return 0 }
         }
-        if let week = display.weekOfManufacture, let year = display.yearOfManufacture, year >= 1990 {
-            let key = String(format: "%02X%02X",
-                             UInt8(clamping: week),
-                             UInt8(clamping: year - 1990))
-            if key != "0000", key == uuidChunk(at: 19) { score += 1 }
-        }
-        if let horizontal = display.horizontalImageSize, let vertical = display.verticalImageSize {
-            let key = String(format: "%02X%02X",
-                             UInt8(clamping: horizontal / 10),
-                             UInt8(clamping: vertical / 10))
-            if key != "0000", key == uuidChunk(at: 30) { score += 1 }
-        }
-        if sameLocation { score += 10 }
-        if sameName { score += 1 }
-        if service.serialNumber != 0, service.serialNumber == display.serialNumber {
-            score += 1
-        }
+
+        let serial = service.serialNumber != 0 && service.serialNumber == display.serialNumber
+        var score = [vendor, product, named, serial].filter { $0 }.count
+        if located { score += 10 }
+        if let week = display.weekOfManufacture, let year = display.yearOfManufacture,
+           year >= 1990, matches(pair(week, year - 1990), at: 19) { score += 1 }
+        if let width = display.horizontalImageSize, let height = display.verticalImageSize,
+           matches(pair(width / 10, height / 10), at: 30) { score += 1 }
         return score
+    }
+
+    private static func serialConflict(_ display: DisplayIdentity, _ service: ServiceIdentity) -> Bool {
+        guard let serial = display.serialNumber, serial != 0, service.serialNumber != 0 else { return false }
+        return serial != service.serialNumber
     }
 
     /// Native and inactive external displays also own their DDC services.
     /// Reserve their matches even though they do not need a brightness probe.
     static func brightnessServices(displays: [(index: Int, identity: DisplayIdentity)],
                                    candidates: Set<Int>, services: [ServiceIdentity]) -> [Int: Int] {
-        let scores = displays.flatMap { display in
-            services.map { service in
-                let serial = display.identity.serialNumber ?? 0
-                let conflict = serial != 0 && service.serialNumber != 0 && serial != service.serialNumber
-                let score = conflict ? 0 : matchScore(service: service, display: display.identity,
-                                                       requireIdentity: displays.count > 1)
-                return (displayIndex: display.index, serviceOrdinal: service.ordinal, score: score)
+        let singlePair = displays.count == 1 && services.count == 1
+        var scores = [(Int, Int, Int)]()
+        for (index, identity) in displays {
+            for service in services where !serialConflict(identity, service) {
+                if singlePair { return candidates.contains(index) ? [index: service.ordinal] : [:] }
+                let weight = matchScore(service: service, display: identity, requireIdentity: displays.count > 1)
+                if weight > 0 { scores.append((index, service.ordinal, weight)) }
             }
         }
-        let assigned = assignServices(scores: scores)
-        if assigned.isEmpty, displays.count == 1, services.count == 1, let display = displays.first,
-           candidates.contains(display.index), let service = services.first {
-            if let serial = display.identity.serialNumber, serial != 0, service.serialNumber != 0,
-               serial != service.serialNumber { return [:] }
-            return [display.index: service.ordinal]
+        return assignServices(scores: scores).filter { candidates.contains($0.key) }
+    }
+
+    private struct Leaders {
+        var score = 0
+        var ids = Set<Int>()
+
+        mutating func consider(_ id: Int, weight: Int) {
+            guard weight > 0 && weight >= score else { return }
+            if weight > score {
+                ids.removeAll(keepingCapacity: true)
+                score = weight
+            }
+            ids.insert(id)
         }
-        return assigned.filter { candidates.contains($0.key) }
+
+        var unique: Int? { ids.count == 1 ? ids.first : nil }
     }
 
     /// Keep each service's strongest possible owners. A tie can resolve once
@@ -1378,36 +1411,49 @@ enum BrightnessSupport {
     /// display also has a unique best choice.
     static func assignServices(scores: [(displayIndex: Int, serviceOrdinal: Int, score: Int)])
         -> [Int: Int] {
-        var remaining = scores.filter { pair in
-            pair.score > 0 && !scores.contains {
-                $0.serviceOrdinal == pair.serviceOrdinal && $0.score > pair.score
+        // Discard weaker claims once. A service must never fall back to a
+        // weaker display when its original best owner takes another service.
+        var owners = [Int: Leaders]()
+        for pair in scores where pair.score > 0 {
+            owners[pair.serviceOrdinal, default: Leaders()].consider(pair.displayIndex, weight: pair.score)
+        }
+        var choices = [Int: Leaders]()
+        var claims = [Int: [Int]]()
+        for (service, best) in owners {
+            for display in best.ids {
+                choices[display, default: Leaders()].consider(service, weight: best.score)
+                claims[display, default: []].append(service)
             }
         }
-        var assignment: [Int: Int] = [:]
-        while let match = remaining.first(where: { pair in
-            !remaining.contains { other in
-                (other.serviceOrdinal == pair.serviceOrdinal && other.displayIndex != pair.displayIndex)
-                    || (other.displayIndex == pair.displayIndex && other.serviceOrdinal != pair.serviceOrdinal
-                        && other.score >= pair.score)
+
+        // A service can leave only with its sole remaining owner, so no
+        // other display ever needs to recompute its preferred service.
+        var pending = owners.keys.filter { owners[$0]?.unique != nil }
+        var result = [Int: Int]()
+        while let service = pending.popLast() {
+            guard let display = owners[service]?.unique,
+                  choices[display]?.unique == service else { continue }
+            result[display] = service
+            for key in claims[display, default: []] {
+                owners[key]?.ids.remove(display)
+                if owners[key]?.unique != nil { pending.append(key) }
             }
-        }) {
-            assignment[match.displayIndex] = match.serviceOrdinal
-            remaining.removeAll { $0.displayIndex == match.displayIndex || $0.serviceOrdinal == match.serviceOrdinal }
         }
-        return assignment
+        return result
     }
 
     /// A speaker write needs one best service in both directions. The same
     /// vendor alone, or a tie between identical monitors, cannot select it.
     static func speakerService(for index: Int, scores: [(displayIndex: Int, serviceOrdinal: Int, score: Int)]) -> Int? {
-        let candidates = scores.filter { $0.displayIndex == index }
-        guard let best = candidates.max(by: { $0.score < $1.score }), best.score >= 2,
-              !scores.contains(where: {
-                  ($0.displayIndex == index && $0.serviceOrdinal != best.serviceOrdinal
-                   || $0.displayIndex != index && $0.serviceOrdinal == best.serviceOrdinal)
-                      && $0.score >= best.score
-              }) else { return nil }
-        return best.serviceOrdinal
+        var preferred = Leaders()
+        for pair in scores where pair.displayIndex == index {
+            preferred.consider(pair.serviceOrdinal, weight: pair.score)
+        }
+        guard preferred.score >= 2, let service = preferred.unique else { return nil }
+        let contested = scores.contains {
+            $0.serviceOrdinal == service && $0.displayIndex != index && $0.score >= preferred.score
+        }
+        return contested ? nil : service
     }
 }
 

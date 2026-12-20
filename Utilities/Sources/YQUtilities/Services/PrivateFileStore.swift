@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified 20 December 2026 by YQ Software Solutions for Orbit Utilities.
 
 import Foundation
 
@@ -60,15 +61,20 @@ enum PrivateFileStore {
     /// it world readable is only fixed by setting the whole chain. Nothing above
     /// the container is ever touched: that part belongs to macOS, not to us.
     static func directoriesToTighten(from url: URL, container: URL?) -> [URL] {
-        var chain = [url.standardizedFileURL]
-        guard let containerPath = container?.standardizedFileURL.path else { return chain }
-        var current = chain[0]
-        while current.path != containerPath, current.path.hasPrefix(containerPath + "/") {
-            let parent = current.deletingLastPathComponent()
-            guard parent.path != current.path else { break }
-            chain.append(parent)
-            current = parent
+        let leaf = url.standardizedFileURL
+        guard let root = container?.standardizedFileURL, root.path != "/" else { return [leaf] }
+        let components = leaf.pathComponents
+        let boundary = root.pathComponents
+        guard components.starts(with: boundary) else { return [leaf] }
+
+        // The component count bounds traversal even when an ancestor URL
+        // changes its trailing slash. Never cross into a sibling container.
+        var path = [leaf]
+        var directory = leaf
+        for _ in components.dropFirst(boundary.count) {
+            directory.deleteLastPathComponent()
+            path.append(directory)
         }
-        return chain
+        return path
     }
 }

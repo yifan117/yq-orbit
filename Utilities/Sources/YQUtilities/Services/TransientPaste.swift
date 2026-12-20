@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import Carbon.HIToolbox
@@ -14,7 +15,11 @@ final class TransientPaste {
 
     private static let restoreDelay: TimeInterval = 0.5
 
-    private var pendingRestore: (snapshot: [NSPasteboardItem], changeCount: Int)?
+    private struct Restore {
+        let snapshot: [NSPasteboardItem]
+        let changeCount: Int
+    }
+    private var pendingRestore: Restore?
     private var restoreWork: DispatchWorkItem?
     private var isPerforming = false
     private let historyRestores = DispatchGroup()
@@ -70,23 +75,30 @@ final class TransientPaste {
         request.onCancel = {
             GeneralPasteboardAccess.shared.async({ () -> Int? in
                 defer { self.historyRestores.leave() }
-                guard let owned else { return nil }
-                return Self.restoreHistoryClipboard(snapshot, ifOwned: owned)
+                return owned.flatMap { Self.restoreHistoryClipboard(snapshot, ifOwned: $0) }
             }) { restored in
                 if let restored { ClipboardHistoryService.shared.ignoreNextChange(upTo: restored) }
                 self.isPerforming = false
             }
         }
-        GeneralPasteboardAccess.shared.async({ () -> ClipboardHistoryWriteResult? in
-            let result = Self.writeHistoryText(text, expected: expected, request: request, isCurrent: isCurrent)
-            owned = result?.changeCount
-            return result
-        }) { result in
-            guard let result, result.succeeded else { request.cancel(); didFail(); return }
-            ClipboardHistoryService.shared.ignoreNextChange(upTo: result.changeCount)
-            Self.postHistoryShortcut(to: targetPID, changeCount: result.changeCount,
-                                     request: request, isCurrent: isCurrent) { sent in
-                guard sent else { request.cancel(); didFail(); return }
+
+        // The queue retains ownership even if the temporary write failed.
+        // Only a successful write can authorise sending the shortcut.
+        GeneralPasteboardAccess.shared.async({ () -> Int? in
+            guard let write = Self.writeHistoryText(text, expected: expected,
+                                                    request: request, isCurrent: isCurrent) else { return nil }
+            owned = write.changeCount
+            return write.succeeded ? write.changeCount : nil
+        }) { count in
+            func fail() {
+                request.cancel()
+                didFail()
+            }
+            guard let count else { return fail() }
+            ClipboardHistoryService.shared.ignoreNextChange(upTo: count)
+            Self.postHistoryShortcut(to: targetPID, changeCount: count, request: request,
+                                     isCurrent: isCurrent) { sent in
+                guard sent else { return fail() }
                 DispatchQueue.main.asyncAfter(deadline: .now() + Self.restoreDelay) { request.cancel() }
             }
         }
@@ -219,57 +231,41 @@ final class TransientPaste {
         restoreWork = nil
 
         GeneralPasteboardAccess.shared.async {
-            let pasteboard = NSPasteboard.general
-            let originalChangeCount = pasteboard.changeCount
-            let snapshot: [NSPasteboardItem]?
-            if let previous, pasteboard.changeCount == previous.changeCount {
-                snapshot = previous.snapshot
-            } else {
-                snapshot = Self.snapshot(of: pasteboard)
-            }
-            guard let snapshot else {
-                DispatchQueue.main.async {
-                    self.isPerforming = false
-                    didFail?()
-                }
-                return
-            }
-            guard pasteboard.changeCount == originalChangeCount else {
-                DispatchQueue.main.async {
-                    self.isPerforming = false
-                    didFail?()
-                }
-                return
-            }
-
-            pasteboard.clearContents()
-            guard pasteboard.setString(text, forType: .string) else {
-                if !snapshot.isEmpty { pasteboard.writeObjects(snapshot) }
-                DispatchQueue.main.async {
-                    self.isPerforming = false
-                    didFail?()
-                }
-                return
-            }
-            let changeCount = pasteboard.changeCount
-
+            let restore = Self.stage(text, replacing: previous)
             DispatchQueue.main.async {
-                ClipboardHistoryService.shared.ignoreNextChange(upTo: changeCount)
-                self.pendingRestore = (snapshot, changeCount)
+                guard let restore else {
+                    self.isPerforming = false
+                    didFail?()
+                    return
+                }
+                ClipboardHistoryService.shared.ignoreNextChange(upTo: restore.changeCount)
+                self.pendingRestore = restore
                 Self.postPasteWhenModifiersReleased(
-                    attempt: 0,
-                    expectedChangeCount: changeCount,
-                    prepare: prepareShortcut,
-                    willPost: willPostShortcut,
-                    didPost: didPostShortcut,
-                    didFail: didFail
+                    attempt: 0, expectedChangeCount: restore.changeCount,
+                    prepare: prepareShortcut, willPost: willPostShortcut,
+                    didPost: didPostShortcut, didFail: didFail
                 ) {
                     self.isPerforming = false
-                    self.scheduleRestore(snapshot: snapshot, changeCount: changeCount)
+                    self.scheduleRestore(snapshot: restore.snapshot, changeCount: restore.changeCount)
                 }
             }
         }
         return true
+    }
+
+    // This entire transaction runs on the pasteboard queue. During a burst
+    // carry forward the original snapshot only while we still own the board.
+    private static func stage(_ text: String, replacing previous: Restore?) -> Restore? {
+        let board = NSPasteboard.general
+        let start = board.changeCount
+        let saved = previous.flatMap { board.changeCount == $0.changeCount ? $0.snapshot : nil }
+        guard let contents = saved ?? snapshot(of: board), board.changeCount == start else { return nil }
+        board.clearContents()
+        if board.setString(text, forType: .string) {
+            return Restore(snapshot: contents, changeCount: board.changeCount)
+        }
+        if !contents.isEmpty { board.writeObjects(contents) }
+        return nil
     }
 
     private func scheduleRestore(snapshot: [NSPasteboardItem], changeCount: Int) {
@@ -321,35 +317,26 @@ final class TransientPaste {
                                                        didPost: (() -> Void)?,
                                                        didFail: (() -> Void)?,
                                                        completion: @escaping () -> Void) {
-        let held = CGEventSource.flagsState(.combinedSessionState)
-            .intersection([.maskCommand, .maskAlternate, .maskShift, .maskControl])
-        if held.isEmpty || attempt >= 100 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                // A copy made while waiting belongs to the user, not this
-                // operation. Do not paste it or delete a snippet's trigger.
-                // Read on the shared lane: pboard can block even for its count.
-                GeneralPasteboardAccess.shared.async({
-                    NSPasteboard.general.changeCount == expectedChangeCount
-                }) { isCurrent in
-                    guard isCurrent else {
-                        didFail?()
-                        completion()
-                        return
-                    }
-                    postPasteShortcut(prepare: prepare, willPost: willPost, didPost: didPost,
-                                      didFail: didFail, completion: completion)
-                }
+        if modifiersHeld && attempt < 100 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+                postPasteWhenModifiersReleased(attempt: attempt + 1, expectedChangeCount: expectedChangeCount,
+                                               prepare: prepare, willPost: willPost, didPost: didPost,
+                                               didFail: didFail, completion: completion)
             }
             return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
-            postPasteWhenModifiersReleased(attempt: attempt + 1,
-                                           expectedChangeCount: expectedChangeCount,
-                                           prepare: prepare,
-                                           willPost: willPost,
-                                           didPost: didPost,
-                                           didFail: didFail,
-                                           completion: completion)
+        // Count reads can block. Check on the shared lane after the final
+        // delay so a fresh copy never triggers a paste or snippet deletion.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            GeneralPasteboardAccess.shared.async({ NSPasteboard.general.changeCount }) { count in
+                guard count == expectedChangeCount else {
+                    didFail?()
+                    completion()
+                    return
+                }
+                postPasteShortcut(prepare: prepare, willPost: willPost, didPost: didPost,
+                                  didFail: didFail, completion: completion)
+            }
         }
     }
 

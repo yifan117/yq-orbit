@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: compute physical usage and validate NVMe counts before conversion.
 
 import Foundation
 
@@ -104,11 +105,12 @@ enum DiskSupport {
     /// missing reading, and calculate physical usage from the raw free count.
     static func capacity(total: UInt64, rawFree: UInt64?, importantFree: UInt64?)
         -> (free: UInt64, used: UInt64, purgeable: UInt64?)? {
-        guard total > 0, rawFree != nil || importantFree != nil else { return nil }
-        let free = min(total, max(rawFree ?? 0, importantFree ?? 0))
-        let physicalFree = min(total, rawFree ?? free)
-        let purgeable = rawFree != nil && free > physicalFree ? free - physicalFree : nil
-        return (free, total - physicalFree, purgeable)
+        guard total > 0, let measured = rawFree ?? importantFree else { return nil }
+        let physical = min(measured, total)
+        let available = min(total, importantFree ?? physical)
+        let used = total - physical
+        guard available > physical else { return (physical, used, nil) }
+        return (available, used, available - physical)
     }
 
     /// Short user-facing label for a volume format. `type` is the mount table
@@ -142,12 +144,12 @@ enum DiskSupport {
 
     static func nvmeBytes(low: UInt64?, high: UInt64?) -> UInt64? {
         guard let low else { return nil }
-        let high = high ?? 0
-        guard high <= UInt64(UInt32.max) else { return nil }
-        let units = low.addingReportingOverflow(high << 32)
-        guard !units.overflow else { return nil }
-        let bytes = units.partialValue.multipliedReportingOverflow(by: nvmeDataUnitBytes)
-        return bytes.overflow ? nil : bytes.partialValue
+        // Bound the combined count in units first. Some drivers already
+        // supply a full-width low value, so do not mask it to 32 bits.
+        let limit = UInt64.max / nvmeDataUnitBytes
+        let upper = high ?? 0
+        guard upper <= limit >> 32, low <= limit - (upper << 32) else { return nil }
+        return (low + (upper << 32)) * nvmeDataUnitBytes
     }
 
     static func celsius(fromSMARTTemperature raw: UInt64?) -> Double? {

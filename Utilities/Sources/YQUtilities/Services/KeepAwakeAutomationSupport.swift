@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 
@@ -86,17 +87,9 @@ enum KeepAwakeAutomationSupport {
                                    connectedToPower: Bool,
                                    runningAppsEnabled: Bool,
                                    selectedAppsRunning: Bool) -> Set<KeepAwakeAutomationCondition> {
-        var matches = Set<KeepAwakeAutomationCondition>()
-        if externalDisplayEnabled, externalDisplayConnected {
-            matches.insert(.externalDisplay)
-        }
-        if powerEnabled, connectedToPower {
-            matches.insert(.power)
-        }
-        if runningAppsEnabled, selectedAppsRunning {
-            matches.insert(.runningApps)
-        }
-        return matches
+        enabledConditions(externalDisplayEnabled: externalDisplayEnabled && externalDisplayConnected,
+                          powerEnabled: powerEnabled && connectedToPower,
+                          runningAppsEnabled: runningAppsEnabled, hasSelectedApps: selectedAppsRunning)
     }
 
     /// The conditions a person switched on, whether or not they hold right
@@ -112,11 +105,13 @@ enum KeepAwakeAutomationSupport {
                                   powerEnabled: Bool,
                                   runningAppsEnabled: Bool,
                                   hasSelectedApps: Bool = true) -> Set<KeepAwakeAutomationCondition> {
-        var enabled = Set<KeepAwakeAutomationCondition>()
-        if externalDisplayEnabled { enabled.insert(.externalDisplay) }
-        if powerEnabled { enabled.insert(.power) }
-        if runningAppsEnabled, hasSelectedApps { enabled.insert(.runningApps) }
-        return enabled
+        Set(KeepAwakeAutomationCondition.allCases.filter { condition in
+            switch condition {
+            case .externalDisplay: return externalDisplayEnabled
+            case .power: return powerEnabled
+            case .runningApps: return runningAppsEnabled && hasSelectedApps
+            }
+        })
     }
 
     /// Whether the automation should hold a session open. Any (the default,

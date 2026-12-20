@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import ApplicationServices
@@ -120,16 +121,12 @@ final class WindowMaximizer: ObservableObject {
         case .leftMouseUp:
             guard let target = pendingClick else { return Unmanaged.passUnretained(event) }
             pendingClick = nil
-            if target.acceptsMouseUp(at: event.location, tolerance: clickTolerance) {
-                if let fresh = self.target(at: event.location),
-                   fresh.windowID == target.windowID {
-                    if !toggle(fresh) {
-                        pressNativeButtonIfSafe(fresh)
-                    }
-                } else {
-                    pressNativeButtonIfSafe(target)
-                }
+            guard target.acceptsMouseUp(at: event.location, tolerance: clickTolerance) else { return nil }
+            guard let hit = self.target(at: event.location), hit.windowID == target.windowID else {
+                pressNativeButtonIfSafe(target)
+                return nil
             }
+            if !toggle(hit) { pressNativeButtonIfSafe(hit) }
             return nil
 
         default:
@@ -174,36 +171,29 @@ final class WindowMaximizer: ObservableObject {
               let screen = bestScreen(for: current)
         else { return false }
 
-        let maximized = axFrame(fromAppKit: screen.windowLayoutVisibleFrame)
-        // Revealing the strip may change its measured width before the second
-        // click. Restore from the frame actually applied, not only today's size.
-        let previousMaximized = maximizedFrames[target.windowID] ?? maximized
-        if (current.isClose(to: previousMaximized, tolerance: frameTolerance)
-            || current.isClose(to: maximized, tolerance: frameTolerance)),
-           let original = originalFrames[target.windowID],
-           original.size.width > 80,
-           original.size.height > 80 {
-            return changeFrame(to: original, of: target) { [weak self] success in
-                if success {
-                    self?.originalFrames.removeValue(forKey: target.windowID)
-                    self?.maximizedFrames.removeValue(forKey: target.windowID)
-                }
-            }
-        } else {
-            originalFrames[target.windowID] = current
-            maximizedFrames[target.windowID] = maximized
-            if changeFrame(to: maximized, of: target, completion: { [weak self] success in
-                if !success {
-                    self?.originalFrames.removeValue(forKey: target.windowID)
-                    self?.maximizedFrames.removeValue(forKey: target.windowID)
-                }
-            }) {
-                return true
-            }
-            originalFrames.removeValue(forKey: target.windowID)
-            maximizedFrames.removeValue(forKey: target.windowID)
-            return false
+        let id = target.windowID
+        let layout = axFrame(fromAppKit: screen.windowLayoutVisibleFrame)
+        // The Stage Manager strip may have changed since we applied the frame.
+        let atMaximum = current.isClose(to: layout, tolerance: frameTolerance)
+            || maximizedFrames[id].map { current.isClose(to: $0, tolerance: frameTolerance) } == true
+        let restore = originalFrames[id].flatMap { frame in
+            atMaximum && frame.size.width > 80 && frame.size.height > 80 ? frame : nil
         }
+        if restore == nil {
+            originalFrames[id] = current
+            maximizedFrames[id] = layout
+        }
+
+        // Keep the pair only after a successful maximise or failed restore.
+        let restoring = restore != nil
+        let finish: (Bool) -> Void = { [weak self] succeeded in
+            guard succeeded == restoring else { return }
+            self?.originalFrames[id] = nil
+            self?.maximizedFrames[id] = nil
+        }
+        let started = changeFrame(to: restore ?? layout, of: target, completion: finish)
+        if !started { finish(false) }
+        return started
     }
 
     // The suspension lives in a dictionary rather than in the completion so a
@@ -316,13 +306,10 @@ final class WindowMaximizer: ObservableObject {
         guard !isApplicationElement(element) else { return nil }
         if role(of: element) == (kAXWindowRole as String) { return element }
 
-        if let window = elementAttribute(element, kAXWindowAttribute as String) {
-            AXUIElementSetMessagingTimeout(window, 0.35)
-            if isNamedWindow(window) { return window }
-        }
-        if let window = elementAttribute(element, kAXTopLevelUIElementAttribute as String) {
-            AXUIElementSetMessagingTimeout(window, 0.35)
-            if isNamedWindow(window) { return window }
+        for attribute in [kAXWindowAttribute, kAXTopLevelUIElementAttribute] {
+            guard let candidate = elementAttribute(element, attribute as String) else { continue }
+            AXUIElementSetMessagingTimeout(candidate, 0.35)
+            if isNamedWindow(candidate) { return candidate }
         }
 
         // The chain above a window is the application element itself, so an
@@ -441,47 +428,32 @@ final class WindowMaximizer: ObservableObject {
     }
 
     private func frame(of element: AXUIElement) -> AXFrame? {
-        guard let origin = pointAttribute(element, kAXPositionAttribute as String),
-              let size = sizeAttribute(element, kAXSizeAttribute as String),
-              size.width > 0,
-              size.height > 0
-        else { return nil }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard let position = geometry(element, kAXPositionAttribute, type: .cgPoint),
+              AXValueGetValue(position, .cgPoint, &origin),
+              let dimensions = geometry(element, kAXSizeAttribute, type: .cgSize),
+              AXValueGetValue(dimensions, .cgSize, &size),
+              size.width > 0, size.height > 0 else { return nil }
         return AXFrame(origin: origin, size: size)
     }
 
-    private func pointAttribute(_ element: AXUIElement, _ attribute: String) -> CGPoint? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXValueGetTypeID()
+    private func read(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
+        var result: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &result) == .success
         else { return nil }
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cgPoint else { return nil }
-        var point = CGPoint.zero
-        guard AXValueGetValue(axValue, .cgPoint, &point) else { return nil }
-        return point
+        return result
     }
 
-    private func sizeAttribute(_ element: AXUIElement, _ attribute: String) -> CGSize? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXValueGetTypeID()
-        else { return nil }
-        let axValue = value as! AXValue
-        guard AXValueGetType(axValue) == .cgSize else { return nil }
-        var size = CGSize.zero
-        guard AXValueGetValue(axValue, .cgSize, &size) else { return nil }
-        return size
+    private func geometry(_ element: AXUIElement, _ attribute: String, type: AXValueType) -> AXValue? {
+        guard let raw = read(element, attribute), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        let value = raw as! AXValue
+        return AXValueGetType(value) == type ? value : nil
     }
 
     private func elementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXUIElementGetTypeID()
-        else { return nil }
-        return (value as! AXUIElement)
+        guard let raw = read(element, attribute), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        return (raw as! AXUIElement)
     }
 
     private func pid(of element: AXUIElement) -> pid_t? {
@@ -491,18 +463,11 @@ final class WindowMaximizer: ObservableObject {
     }
 
     private func role(of element: AXUIElement) -> String? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value) == .success
-        else { return nil }
-        return value as? String
+        read(element, kAXRoleAttribute) as? String
     }
 
     private func boolAttribute(_ element: AXUIElement, _ attribute: String, default defaultValue: Bool = false) -> Bool {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value
-        else { return defaultValue }
-        return (value as? Bool) ?? defaultValue
+        read(element, attribute) as? Bool ?? defaultValue
     }
 
     private func bestScreen(for frame: AXFrame) -> NSScreen? {

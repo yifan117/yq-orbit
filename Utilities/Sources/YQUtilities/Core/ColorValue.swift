@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import Foundation
 
@@ -28,123 +29,100 @@ struct ColorValue: Equatable {
 
     init?(text: String) {
         guard text.utf8.count <= Self.maxLength else { return nil }
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if value.hasPrefix("#") {
-            self.init(hexDigits: value.dropFirst())
-        } else if let arguments = Self.arguments(of: value, names: ["rgba", "rgb"]) {
-            self.init(rgbArguments: arguments)
-        } else if let arguments = Self.arguments(of: value, names: ["hsla", "hsl"]) {
-            self.init(hslArguments: arguments)
-        } else if value.hasPrefix("color("), value.hasSuffix(")") {
-            self.init(swiftUIArguments: value.dropFirst(6).dropLast())
-        } else {
-            return nil
+        let input = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if input.first == "#" {
+            self.init(hex: input.dropFirst())
+            return
+        }
+        guard input.last == ")", let open = input.firstIndex(of: "(") else { return nil }
+        let body = input[input.index(after: open)...].dropLast()
+        let name = input[..<open]
+        if name == "color" {
+            self.init(labeled: body)
+            return
+        }
+
+        let fields = body.split { $0.isWhitespace || $0 == "," || $0 == "/" }
+        guard fields.count == 3 || fields.count == 4,
+              let opacity = Self.channel(fields.count == 4 ? fields[3] : "1", scale: 1) else { return nil }
+        switch name {
+        case "rgb", "rgba":
+            guard let r = Self.channel(fields[0], scale: 255),
+                  let g = Self.channel(fields[1], scale: 255),
+                  let b = Self.channel(fields[2], scale: 255) else { return nil }
+            self.init(red: r, green: g, blue: b, alpha: opacity)
+        case "hsl", "hsla":
+            let angle = fields[0]
+            guard let degrees = Double(angle.hasSuffix("deg") ? angle.dropLast(3) : angle), degrees.isFinite,
+                  fields[1].last == "%", fields[2].last == "%",
+                  let saturation = Self.channel(fields[1], scale: 1),
+                  let lightness = Self.channel(fields[2], scale: 1) else { return nil }
+            self.init(degrees: degrees, saturation: saturation, lightness: lightness, alpha: opacity)
+        default: return nil
         }
     }
 
-    private init?(hexDigits: Substring) {
-        guard [3, 4, 6, 8].contains(hexDigits.count),
-              hexDigits.allSatisfy(\.isHexDigit)
+    private static func channel(_ field: Substring, scale: Double) -> Double? {
+        let percent = field.last == "%"
+        let limit = percent ? 100 : scale
+        guard let value = Double(percent ? field.dropLast() : field), (0...limit).contains(value)
         else { return nil }
-        let expanded = hexDigits.count <= 4
-            ? String(hexDigits.flatMap { [$0, $0] })
-            : String(hexDigits)
-        guard let value = UInt64(expanded, radix: 16) else { return nil }
-        let hasAlpha = expanded.count == 8
-        let rgb = hasAlpha ? value >> 8 : value
-        self.init(red: Double((rgb >> 16) & 0xFF) / 255,
-                  green: Double((rgb >> 8) & 0xFF) / 255,
-                  blue: Double(rgb & 0xFF) / 255,
-                  alpha: hasAlpha ? Double(value & 0xFF) / 255 : 1)
+        return value / limit
     }
 
-    private init?(rgbArguments: [String]) {
-        guard (3...4).contains(rgbArguments.count) else { return nil }
-        var channels: [Double] = []
-        for argument in rgbArguments.prefix(3) {
-            if let percent = Self.percentage(argument) {
-                channels.append(percent)
-            } else if let number = Self.number(argument), (0...255).contains(number) {
-                channels.append(number / 255)
-            } else {
-                return nil
+    private init?(hex: Substring) {
+        let bytes = hex.utf8
+        let width: Int
+        switch bytes.count {
+        case 3, 4: width = 1
+        case 6, 8: width = 2
+        default: return nil
+        }
+        var rgba = [1.0, 1.0, 1.0, 1.0]
+        var value = 0
+        for (offset, byte) in bytes.enumerated() {
+            value *= 16
+            switch byte {
+            case 48...57: value += Int(byte - 48)
+            case 97...102: value += Int(byte - 87)
+            default: return nil
+            }
+            if (offset + 1).isMultiple(of: width) {
+                rgba[offset / width] = Double(value) / (width == 1 ? 15 : 255)
+                value = 0
             }
         }
-        guard let alpha = Self.alpha(rgbArguments.dropFirst(3).first) else { return nil }
-        self.init(red: channels[0], green: channels[1], blue: channels[2], alpha: alpha)
+        self.init(red: rgba[0], green: rgba[1], blue: rgba[2], alpha: rgba[3])
     }
 
-    /// `red: 0.2, green: 0.4, blue: 0.6`, optionally followed by
-    /// `opacity: 0.5`, with or without spaces around the labels.
-    private init?(swiftUIArguments: Substring) {
-        let labels = ["red", "green", "blue", "opacity"]
-        let pairs = swiftUIArguments.split(separator: ",", omittingEmptySubsequences: false)
-            .map { $0.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false) }
-        guard (3...4).contains(pairs.count) else { return nil }
-        var components: [Double] = []
-        for (label, pair) in zip(labels, pairs) {
-            guard pair.count == 2,
-                  pair[0].trimmingCharacters(in: .whitespacesAndNewlines) == label,
-                  let value = Self.number(pair[1].trimmingCharacters(in: .whitespacesAndNewlines)),
-                  (0...1).contains(value)
-            else { return nil }
-            components.append(value)
+    private init?(labeled body: Substring) {
+        let fields = body.split(separator: ",", omittingEmptySubsequences: false)
+        guard fields.count == 3 || fields.count == 4 else { return nil }
+        func read(_ index: Int, _ label: String) -> Double? {
+            guard index < fields.count else { return 1 }
+            let field = fields[index]
+            guard let colon = field.firstIndex(of: ":"),
+                  field[..<colon].trimmingCharacters(in: .whitespacesAndNewlines) == label else { return nil }
+            let raw = field[field.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let number = Double(raw), (0...1).contains(number) else { return nil }
+            return number
         }
-        self.init(red: components[0], green: components[1], blue: components[2],
-                  alpha: components.count == 4 ? components[3] : 1)
+        guard let r = read(0, "red"), let g = read(1, "green"),
+              let b = read(2, "blue"), let a = read(3, "opacity") else { return nil }
+        self.init(red: r, green: g, blue: b, alpha: a)
     }
 
-    private init?(hslArguments: [String]) {
-        guard (3...4).contains(hslArguments.count) else { return nil }
-        let hueText = hslArguments[0].hasSuffix("deg")
-            ? String(hslArguments[0].dropLast(3))
-            : hslArguments[0]
-        guard let hue = Self.number(hueText),
-              let saturation = Self.percentage(hslArguments[1]),
-              let lightness = Self.percentage(hslArguments[2]),
-              let alpha = Self.alpha(hslArguments.dropFirst(3).first)
-        else { return nil }
-        let h = (hue.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360) / 360
-        let chroma = (1 - abs(2 * lightness - 1)) * saturation
-        func channel(_ offset: Double) -> Double {
-            let k = (offset + h * 12).truncatingRemainder(dividingBy: 12)
-            return lightness - chroma / 2 * max(-1, min(k - 3, 9 - k, 1))
+    private init(degrees: Double, saturation: Double, lightness: Double, alpha: Double) {
+        let remainder = degrees.truncatingRemainder(dividingBy: 360)
+        let turn = (remainder + 360).truncatingRemainder(dividingBy: 360) / 360
+        let amplitude = (1 - abs(2 * lightness - 1)) * saturation / 2
+        // Each channel is a clipped triangular wave, four steps apart.
+        func wave(_ shift: Double) -> Double {
+            let phase = (12 * turn + shift).truncatingRemainder(dividingBy: 12)
+            let slope = phase <= 6 ? phase - 3 : 9 - phase
+            return lightness - amplitude * min(1, max(-1, slope))
         }
-        self.init(red: channel(0), green: channel(8), blue: channel(4), alpha: alpha)
-    }
-
-    /// The arguments of `name(...)`, split on commas, spaces and the slash
-    /// that CSS puts before the alpha value.
-    private static func arguments(of value: String, names: [String]) -> [String]? {
-        guard value.hasSuffix(")"),
-              let name = names.first(where: { value.hasPrefix($0 + "(") })
-        else { return nil }
-        let inner = value.dropFirst(name.count + 1).dropLast()
-        return inner
-            .split(whereSeparator: { $0 == "," || $0 == "/" || $0.isWhitespace })
-            .map(String.init)
-    }
-
-    private static func number(_ text: String) -> Double? {
-        guard let value = Double(text), value.isFinite else { return nil }
-        return value
-    }
-
-    /// A `0%`...`100%` value as a fraction.
-    private static func percentage(_ text: String) -> Double? {
-        guard text.hasSuffix("%"),
-              let value = number(String(text.dropLast())),
-              (0...100).contains(value)
-        else { return nil }
-        return value / 100
-    }
-
-    /// Opaque when absent; otherwise a `0`...`1` number or a percentage.
-    private static func alpha(_ text: String?) -> Double? {
-        guard let text else { return 1 }
-        if let percent = percentage(text) { return percent }
-        guard let value = number(text), (0...1).contains(value) else { return nil }
-        return value
+        self.init(red: wave(0), green: wave(8), blue: wave(4), alpha: alpha)
     }
 }
 
@@ -184,40 +162,36 @@ extension ColorValue {
                        alpha: Double? = nil,
                        format: ColorCopyFormat,
                        bareHex: Bool = false) -> String {
-        let r = min(max(red, 0), 1)
-        let g = min(max(green, 0), 1)
-        let b = min(max(blue, 0), 1)
-        let a = alpha.map { min(max($0, 0), 1) }
-        // Three decimals are the fewest that bring every 8-bit alpha back.
-        let alphaText = a.map { String(format: "%g", locale: Locale(identifier: "en_US_POSIX"),
-                                       ($0 * 1000).rounded() / 1000) }
+        func clamp(_ channel: Double) -> Double { min(max(channel, 0), 1) }
+        func byte(_ channel: Double) -> Int { Int((channel * 255).rounded()) }
+        let rgb = [red, green, blue].map(clamp)
+        let opacity = alpha.map(clamp)
+        let components = rgb + (opacity.map { [$0] } ?? [])
+        let posix = Locale(identifier: "en_US_POSIX")
         switch format {
         case .hex:
-            let hex = String(format: bareHex ? "%02X%02X%02X" : "#%02X%02X%02X",
-                             Int((r * 255).rounded()),
-                             Int((g * 255).rounded()),
-                             Int((b * 255).rounded()))
-            return a.map { hex + String(format: "%02X", Int(($0 * 255).rounded())) } ?? hex
-        case .rgb:
-            let channels = String(format: "%d, %d, %d",
-                                  Int((r * 255).rounded()),
-                                  Int((g * 255).rounded()),
-                                  Int((b * 255).rounded()))
-            return alphaText.map { "rgba(\(channels), \($0))" } ?? "rgb(\(channels))"
-        case .hsl:
-            let (h, s, l) = hsl(red: r, green: g, blue: b)
-            let channels = String(format: "%d, %d%%, %d%%",
-                                  Int(h.rounded()),
-                                  Int((s * 100).rounded()),
-                                  Int((l * 100).rounded()))
-            return alphaText.map { "hsla(\(channels), \($0))" } ?? "hsl(\(channels))"
+            let digits = components.map { String(format: "%02X", byte($0)) }.joined()
+            return bareHex ? digits : "#" + digits
         case .swiftui:
-            // Source code, not prose: a comma here would paste something that
-            // does not compile, whatever region the reader is in.
-            let posix = Locale(identifier: "en_US_POSIX")
-            let rgb = String(format: "red: %.3f, green: %.3f, blue: %.3f", locale: posix, r, g, b)
-            return a.map { "Color(\(rgb), opacity: \(String(format: "%.3f", locale: posix, $0)))" }
-                ?? "Color(\(rgb))"
+            let labels = ["red", "green", "blue", "opacity"]
+            let parameters = zip(labels, components).map { label, number in
+                label + ": " + String(format: "%.3f", locale: posix, number)
+            }
+            return "Color(" + parameters.joined(separator: ", ") + ")"
+        case .rgb, .hsl:
+            var fields: [String]
+            if format == .rgb {
+                fields = rgb.map { String(byte($0)) }
+            } else {
+                let (h, s, l) = hsl(red: rgb[0], green: rgb[1], blue: rgb[2])
+                fields = [String(Int(h.rounded())), "\(Int((100 * s).rounded()))%", "\(Int((100 * l).rounded()))%"]
+            }
+            if let opacity {
+                // Preserve all eight bits when the CSS value is pasted back.
+                fields.append(String(format: "%g", locale: posix, (1000 * opacity).rounded() / 1000))
+            }
+            let function = format.rawValue + (opacity == nil ? "" : "a")
+            return function + "(" + fields.joined(separator: ", ") + ")"
         }
     }
 

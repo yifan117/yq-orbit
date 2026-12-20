@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import Foundation
 
@@ -31,25 +32,32 @@ enum MenuBarAllowanceSupport {
     /// and the record `{location: {bundle: {_0: id}}, isAllowed: Bool, ...}`;
     /// only the record carries the flag.
     static func allowance(forBundleID bundleID: String, trackedApplications: [Any]) -> Allowance {
-        for case let entry as [String: Any] in trackedApplications {
-            guard let location = entry["location"] as? [String: Any],
-                  let bundle = location["bundle"] as? [String: Any],
-                  bundle["_0"] as? String == bundleID else { continue }
-            guard let allowed = entry["isAllowed"] as? Bool else { return .unknown }
-            return allowed ? .allowed : .disallowed
+        // The first record wins, even if its flag is missing. A marker
+        // cannot mask the record because it has no location.
+        let record = trackedApplications.lazy.compactMap { $0 as? [String: Any] }.first { entry in
+            let location = entry["location"] as? [String: Any]
+            let bundle = location?["bundle"] as? [String: Any]
+            return bundle?["_0"] as? String == bundleID
         }
-        return .unknown
+        guard let flag = record?["isAllowed"] as? Bool else { return .unknown }
+        return flag ? .allowed : .disallowed
     }
 
     /// The verdict read out of Control Center's group container plist: an
     /// outer property list whose `trackedApplications` value is a second,
     /// binary property list stored as data.
     static func allowance(forBundleID bundleID: String, groupContainerPlist data: Data) -> Allowance {
-        guard let outer = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let innerData = outer["trackedApplications"] as? Data,
-              let inner = try? PropertyListSerialization.propertyList(from: innerData, format: nil) as? [Any]
-        else { return .unknown }
-        return allowance(forBundleID: bundleID, trackedApplications: inner)
+        struct Container: Decodable {
+            let trackedApplications: Data
+        }
+        do {
+            let store = try PropertyListDecoder().decode(Container.self, from: data)
+            let list = try PropertyListSerialization.propertyList(from: store.trackedApplications, format: nil)
+            guard let records = list as? [Any] else { return .unknown }
+            return allowance(forBundleID: bundleID, trackedApplications: records)
+        } catch {
+            return .unknown
+        }
     }
 
     /// The live verdict for this app. Read straight from the file: the domain

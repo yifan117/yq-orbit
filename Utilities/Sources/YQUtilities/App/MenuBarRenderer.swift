@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 
@@ -114,20 +115,18 @@ enum MenuBarMetric: String, CaseIterable, Identifiable {
         }
     }
 
+    private func isEnabled(in defaults: UserDefaults) -> Bool {
+        defaults.bool(forKey: defaultsKey)
+            && defaults.bool(forKey: feature.availabilityKey)
+            && isAvailableOnCurrentHardware
+    }
+
     static func enabled(in defaults: UserDefaults) -> [MenuBarMetric] {
-        order(in: defaults).filter {
-            defaults.bool(forKey: $0.defaultsKey)
-                && defaults.bool(forKey: $0.feature.availabilityKey)
-                && $0.isAvailableOnCurrentHardware
-        }
+        order(in: defaults).filter { $0.isEnabled(in: defaults) }
     }
 
     static func anyEnabled(in defaults: UserDefaults) -> Bool {
-        allCases.contains {
-            defaults.bool(forKey: $0.defaultsKey)
-                && defaults.bool(forKey: $0.feature.availabilityKey)
-                && $0.isAvailableOnCurrentHardware
-        }
+        allCases.contains { $0.isEnabled(in: defaults) }
     }
 }
 
@@ -243,34 +242,25 @@ enum MenuBarRenderer {
         max(1, Int(image.size.width * image.size.height) * 16)
     }
 
-    private struct MetricItem {
-        var metric: MenuBarMetric
-        var segments: [MenuBarSegment]
-        var width: Int
-    }
-
     static func lines(for snapshot: SystemSnapshot,
                       metrics: [MenuBarMetric],
                       allowStacked: Bool = true) -> [[MenuBarSegment]] {
-        let denseSegments = blockSegments(for: snapshot, metrics: metrics, style: .dense)
-        return denseSegments.isEmpty ? [] : [denseSegments]
+        let row = segments(for: snapshot, metrics: metrics, allowStacked: allowStacked)
+        return row.isEmpty ? [] : [row]
     }
 
     static func segments(for snapshot: SystemSnapshot,
                          metrics: [MenuBarMetric],
                          allowStacked: Bool = true) -> [MenuBarSegment] {
-        var segments: [MenuBarSegment] = []
-        for (index, line) in lines(for: snapshot, metrics: metrics, allowStacked: allowStacked).enumerated() {
-            if index > 0 { segments.append(.text("\n")) }
-            segments.append(contentsOf: line)
-        }
-        return segments
+        blockSegments(for: snapshot, metrics: metrics, style: .dense)
     }
 
     static func usesStackedLayout(for snapshot: SystemSnapshot,
                                   metrics: [MenuBarMetric],
                                   allowStacked: Bool = true) -> Bool {
-        lines(for: snapshot, metrics: metrics, allowStacked: allowStacked).count > 1
+        // Labels and values stack inside an attachment. The title itself
+        // always occupies a single row, even with a countdown.
+        false
     }
 
     static func statusFont(stacked: Bool) -> NSFont {
@@ -307,11 +297,7 @@ enum MenuBarRenderer {
     static func reservedStatusItemLength(for metrics: [MenuBarMetric],
                                          includesCountdown: Bool,
                                          allowStacked: Bool = true) -> CGFloat {
-        let preset = MenuBarPreset.current
-        let stacked = !includesCountdown && estimatedUsesStackedLayout(for: metrics,
-                                                                       preset: preset,
-                                                                       allowStacked: allowStacked)
-        let font = statusFont(stacked: stacked)
+        let font = statusFont(stacked: false)
         let estimated = NSMutableAttributedString()
         if includesCountdown {
             estimated.append(NSAttributedString(string: "888 min  "))
@@ -332,10 +318,15 @@ enum MenuBarRenderer {
     static func reservedContentColumns(for metrics: [MenuBarMetric],
                                        includesCountdown: Bool,
                                        allowStacked: Bool = true) -> Int {
-        let columns = reservedColumns(for: metrics,
-                                      includesCountdown: includesCountdown,
-                                      allowStacked: allowStacked)
-        return columns > 0 ? columns + statusTextGapColumns : 0
+        guard !metrics.isEmpty || includesCountdown else { return 0 }
+        let spacing = includesCountdown || MenuBarPreset.current == .readable ? separatorWidth : 1
+        var columns = includesCountdown ? countdownColumns : 0
+        for (position, metric) in metrics.enumerated() {
+            if position > 0 { columns += spacing }
+            else if includesCountdown { columns += 2 }
+            columns += reservedWidth(for: metric)
+        }
+        return columns + statusTextGapColumns
     }
 
     private static func blockSegments(for snapshot: SystemSnapshot,
@@ -353,362 +344,143 @@ enum MenuBarRenderer {
 
         for metric in metrics {
             switch metric {
-            case .cpu, .cpuTemperature:
+            case .cpu, .cpuTemperature, .gpu, .gpuTemperature:
+                let cpu = metric == .cpu || metric == .cpuTemperature
                 if combineTemperatures {
-                    guard !renderedCPU else { break }
-                    renderedCPU = true
-                    let usageFraction = enabled.contains(.cpu) ? snapshot.cpuUsage : nil
-                    let usage = usageFraction.map(percent)
-                    let temperature = enabled.contains(.cpuTemperature) ? snapshot.cpuTemperature.map(temperatureCompact) : nil
-                    if usesBars {
-                        let group = usageAndTemperatureSegments(label: "CPU",
-                                                                fraction: usageFraction,
-                                                                temperature: temperature,
-                                                                style: style)
-                        if !group.isEmpty { groups.append(group) }
-                    } else if let value = combinedComponentValue(primary: usage, temperature: temperature) {
-                        groups.append([.metricBlock(label: combinedComponentLabel("CPU",
-                                                                                  hasPrimary: usage != nil,
-                                                                                  hasTemperature: temperature != nil),
-                                                    value: value,
-                                                    minimumValue: minimumCombinedValue(primary: usage != nil,
-                                                                                       temperature: temperature != nil),
-                                                    style: style,
-                                                    pressure: nil)])
-                    }
-                    break
+                    guard !(cpu ? renderedCPU : renderedGPU) else { continue }
+                    if cpu { renderedCPU = true } else { renderedGPU = true }
                 }
-                guard metric == .cpu else {
-                    if let temperature = snapshot.cpuTemperature {
-                        groups.append([.metricBlock(label: temperatureLabel("CPU"),
-                                                    value: temperatureCompact(temperature),
-                                                    minimumValue: "999°",
-                                                    style: style,
-                                                    pressure: nil)])
-                    }
-                    break
-                }
-                if let usage = snapshot.cpuUsage {
-                    if usesBars {
-                        groups.append([.usageBarBlock(label: "CPU",
-                                                      fraction: usage,
-                                                      style: style,
-                                                      pressure: nil)])
-                    } else {
-                        groups.append([.metricBlock(label: "CPU",
-                                                    value: percent(usage),
-                                                    minimumValue: "100%",
-                                                    style: style,
-                                                    pressure: nil)])
-                    }
-                }
-            case .gpu, .gpuTemperature:
-                if combineTemperatures {
-                    guard !renderedGPU else { break }
-                    renderedGPU = true
-                    let usageFraction = enabled.contains(.gpu) ? snapshot.gpuUsage : nil
-                    let usage = usageFraction.map(percent)
-                    let temperature = enabled.contains(.gpuTemperature) ? snapshot.gpuTemperature.map(temperatureCompact) : nil
-                    if usesBars {
-                        let group = usageAndTemperatureSegments(label: "GPU",
-                                                                fraction: usageFraction,
-                                                                temperature: temperature,
-                                                                style: style)
-                        if !group.isEmpty { groups.append(group) }
-                    } else if let value = combinedComponentValue(primary: usage, temperature: temperature) {
-                        groups.append([.metricBlock(label: combinedComponentLabel("GPU",
-                                                                                  hasPrimary: usage != nil,
-                                                                                  hasTemperature: temperature != nil),
-                                                    value: value,
-                                                    minimumValue: minimumCombinedValue(primary: usage != nil,
-                                                                                       temperature: temperature != nil),
-                                                    style: style,
-                                                    pressure: nil)])
-                    }
-                    break
-                }
-                guard metric == .gpu else {
-                    if let temperature = snapshot.gpuTemperature {
-                        groups.append([.metricBlock(label: temperatureLabel("GPU"),
-                                                    value: temperatureCompact(temperature),
-                                                    minimumValue: "999°",
-                                                    style: style,
-                                                    pressure: nil)])
-                    }
-                    break
-                }
-                if let usage = snapshot.gpuUsage {
-                    if usesBars {
-                        groups.append([.usageBarBlock(label: "GPU",
-                                                      fraction: usage,
-                                                      style: style,
-                                                      pressure: nil)])
-                    } else {
-                        groups.append([.metricBlock(label: "GPU",
-                                                    value: percent(usage),
-                                                    minimumValue: "100%",
-                                                    style: style,
-                                                    pressure: nil)])
-                    }
-                }
-            case .memory:
-                let memoryStyle = MemoryMenuBarStyle.current
-                let memoryValue = MonitorMemoryMetric.current.value(in: snapshot)
-                if usesBars {
-                    groups.append([.usageBarBlock(label: "RAM",
-                                                  fraction: MenuBarUsageBarSupport.memoryFraction(used: memoryValue,
-                                                                                                  total: snapshot.memoryTotal),
-                                                  style: style,
-                                                  pressure: memoryStyle.showsDot ? snapshot.memoryPressure : nil)])
-                } else {
-                    let value = memoryStyle.showsPercent
-                        ? MetricFormat.menuBarMemoryPercent(used: memoryValue, total: snapshot.memoryTotal)
-                        : ""
-                    groups.append([.metricBlock(label: "RAM",
-                                                value: value,
-                                                minimumValue: memoryStyle.showsPercent ? "100%" : "",
-                                                style: style,
-                                                pressure: memoryStyle.showsDot ? snapshot.memoryPressure : nil)])
-                }
-            case .network:
-                if let down = snapshot.netDownBytesPerSec, let up = snapshot.netUpBytesPerSec {
-                    groups.append([.networkBlock(down: MetricFormat.networkRateCompact(down),
-                                                 up: MetricFormat.networkRateCompact(up),
-                                                 style: style)])
-                }
-            case .diskUsage:
-                if let disk = primaryDisk(from: snapshot.disk) {
-                    let diskStyle = DiskMenuBarStyle.current
-                    if usesBars && diskStyle.showsPercentage {
-                        groups.append([.usageBarBlock(label: "DSK",
-                                                      fraction: disk.usedFraction,
-                                                      style: style,
-                                                      pressure: nil)])
-                    } else {
-                        groups.append([.metricBlock(label: "DSK",
-                                                    value: diskStyle.value(for: disk),
-                                                    minimumValue: diskStyle.minimumValue,
-                                                    style: style,
-                                                    pressure: nil)])
-                    }
-                }
-            case .diskActivity:
-                if let activity = diskActivity(from: snapshot.disk) {
-                    groups.append([.diskActivityBlock(read: MetricFormat.bytesPerSecCompact(activity.read),
-                                                      write: MetricFormat.bytesPerSecCompact(activity.write),
-                                                      style: style)])
+                let usageKey: MenuBarMetric = cpu ? .cpu : .gpu
+                let thermalKey: MenuBarMetric = cpu ? .cpuTemperature : .gpuTemperature
+                let showUsage = combineTemperatures ? enabled.contains(usageKey) : metric == usageKey
+                let showHeat = combineTemperatures ? enabled.contains(thermalKey) : metric == thermalKey
+                let usage = cpu ? snapshot.cpuUsage : snapshot.gpuUsage
+                let heat = cpu ? snapshot.cpuTemperature : snapshot.gpuTemperature
+                if let reading = processor(cpu ? "CPU" : "GPU",
+                                           usage: showUsage ? usage : nil,
+                                           heat: showHeat ? heat : nil,
+                                           bars: usesBars, style: style) {
+                    groups.append([reading])
                 }
             case .battery, .batteryTemperature:
-                if combineTemperatures {
-                    guard !renderedBattery else { break }
-                    renderedBattery = true
-                    let charge = enabled.contains(.battery)
-                        ? snapshot.power?.chargePercent.map { "\(max(0, min(100, $0)))%" }
-                        : nil
-                    let temperature = enabled.contains(.batteryTemperature)
-                        ? snapshot.batteryTemperature.map(temperatureCompact)
-                        : nil
-                    if charge != nil, temperature != nil,
-                       let value = combinedComponentValue(primary: charge, temperature: temperature) {
-                        groups.append([.metricBlock(label: "BAT",
-                                                    value: value,
-                                                    minimumValue: "100% 999°",
-                                                    style: style,
-                                                    pressure: nil,
-                                                    warning: batteryWarning(for: snapshot.power))])
-                    } else if let chargePercent = enabled.contains(.battery) ? snapshot.power?.chargePercent : nil {
-                        groups.append([.batteryBlock(percent: chargePercent,
-                                                     isCharging: snapshot.power?.isCharging ?? false,
-                                                     externalConnected: snapshot.power?.externalConnected ?? false,
-                                                     warning: batteryWarning(for: snapshot.power),
-                                                     style: style)])
-                    } else if let temperature {
-                        groups.append([.metricBlock(label: temperatureLabel("BAT"),
-                                                    value: temperature,
-                                                    minimumValue: "999°",
-                                                    style: style,
-                                                    pressure: nil)])
-                    }
-                    break
-                }
-                guard metric == .battery else {
-                    if let temperature = snapshot.batteryTemperature {
-                        groups.append([.metricBlock(label: temperatureLabel("BAT"),
-                                                    value: temperatureCompact(temperature),
-                                                    minimumValue: "999°",
-                                                    style: style,
-                                                    pressure: nil)])
-                    }
-                    break
-                }
-                if let charge = snapshot.power?.chargePercent {
-                    groups.append([.batteryBlock(percent: charge,
-                                                 isCharging: snapshot.power?.isCharging ?? false,
-                                                 externalConnected: snapshot.power?.externalConnected ?? false,
-                                                 warning: batteryWarning(for: snapshot.power),
-                                                 style: style)])
+                if combineTemperatures && renderedBattery { continue }
+                renderedBattery = combineTemperatures
+                let showCharge = combineTemperatures ? enabled.contains(.battery) : metric == .battery
+                let showHeat = combineTemperatures ? enabled.contains(.batteryTemperature) : metric == .batteryTemperature
+                let power = snapshot.power
+                let percent = showCharge ? power?.chargePercent : nil
+                let heat = showHeat ? snapshot.batteryTemperature.map(temperatureCompact) : nil
+                switch (percent, heat) {
+                case let (charge?, temperature?):
+                    let value = "\(min(100, max(0, charge)))% \(temperature)"
+                    groups.append([.metricBlock(label: "BAT", value: value, minimumValue: "100% 999°",
+                                                style: style, pressure: nil, warning: batteryWarning(for: power))])
+                case let (charge?, nil):
+                    groups.append([.batteryBlock(percent: charge, isCharging: power?.isCharging ?? false,
+                                                 externalConnected: power?.externalConnected ?? false,
+                                                 warning: batteryWarning(for: power), style: style)])
+                case let (nil, temperature?):
+                    groups.append([.metricBlock(label: temperatureLabel("BAT"), value: temperature,
+                                                minimumValue: "999°", style: style, pressure: nil)])
+                case (nil, nil): break
                 }
             case .batteryTime:
-                if let power = snapshot.power,
-                   let seconds = power.timeRemainingSeconds,
-                   let value = BatteryTimeSupport.formatted(seconds: seconds) {
-                    groups.append([.metricBlock(label: "BAT",
-                                                value: value,
-                                                minimumValue: "99h 59m",
-                                                style: style,
-                                                pressure: nil)])
-                } else if let power = snapshot.power,
-                          power.hasBattery, !power.externalConnected, !power.isCharging {
-                    groups.append([.metricBlock(label: "BAT",
-                                                value: "...",
-                                                minimumValue: "99h 59m",
-                                                style: style,
-                                                pressure: nil)])
+                guard let power = snapshot.power else { continue }
+                let pending = power.hasBattery && !power.externalConnected && !power.isCharging
+                let time = power.timeRemainingSeconds.flatMap { BatteryTimeSupport.formatted(seconds: $0) }
+                if let value = time ?? (pending ? "..." : nil) {
+                    groups.append([.metricBlock(label: "BAT", value: value, minimumValue: "99h 59m",
+                                                style: style, pressure: nil)])
                 }
-            case .peripheralBattery:
-                if let metricValue = PeripheralBatterySupport.menuBarMetric(for: snapshot.peripheralBatteries) {
-                    groups.append([.metricBlock(label: metricValue.label,
-                                                value: metricValue.value,
-                                                minimumValue: "100%+9",
-                                                style: style,
-                                                pressure: nil)])
-                }
-            case .connectedDevices:
-                let count = snapshot.connectedDevices.count
-                groups.append([.metricBlock(label: FeatureStrings.connectedDevices(L10n.shared.language).menuBarLabel,
-                                            value: "\(count)",
-                                            minimumValue: "99",
-                                            style: style,
-                                            pressure: nil)])
-            case .power:
-                if let watts = snapshot.power?.systemWatts {
-                    groups.append([.metricBlock(label: "PWR",
-                                                value: MetricFormat.wattsCompact(watts),
-                                                minimumValue: "99W",
-                                                style: style,
-                                                pressure: nil)])
-                }
-            case .fanSpeed:
-                if let value = FanControlPolicy.menuBarValue(for: snapshot.fanSpeeds) {
-                    let minimumValue = Array(repeating: "20000", count: snapshot.fanSpeeds.count)
-                        .joined(separator: "/")
-                    groups.append([.metricBlock(label: "RPM",
-                                                value: value,
-                                                minimumValue: minimumValue,
-                                                style: style,
-                                                pressure: nil)])
+            default:
+                if let block = singleBlock(metric, snapshot, bars: usesBars, style: style) {
+                    groups.append([block])
                 }
             }
         }
         return blockJoined(groups, style: style)
     }
 
-    private static func usageAndTemperatureSegments(label: String,
-                                                    fraction: Double?,
-                                                    temperature: String?,
-                                                    style: MenuBarBlockStyle) -> [MenuBarSegment] {
-        var segments: [MenuBarSegment] = []
-        if let fraction {
-            segments.append(.usageBarBlock(label: label,
-                                           fraction: fraction,
-                                           style: style,
-                                           pressure: nil))
+    private static func processor(_ label: String, usage: Double?, heat: Double?,
+                                  bars: Bool, style: MenuBarBlockStyle) -> MenuBarSegment? {
+        // Bar mode disables pairing, so temperature remains a separate block.
+        if bars, let usage {
+            return .usageBarBlock(label: label, fraction: usage, style: style, pressure: nil)
         }
-        if let temperature {
-            if !segments.isEmpty {
-                segments.append(.text(MenuBarSpacingSupport.blockGlue(readableStyle: style == .readable,
-                                                                      spacing: MenuBarMetricSpacing.current)))
+        let load = usage.map(percent)
+        let temperature = heat.map(temperatureCompact)
+        guard let value = combinedComponentValue(primary: load, temperature: temperature) else { return nil }
+        let reserve = load == nil ? "999°" : (temperature == nil ? "100%" : "100% 999°")
+        return .metricBlock(label: load == nil ? temperatureLabel(label) : label, value: value,
+                            minimumValue: reserve, style: style, pressure: nil)
+    }
+
+    private static func singleBlock(_ metric: MenuBarMetric, _ snapshot: SystemSnapshot,
+                                    bars: Bool, style: MenuBarBlockStyle) -> MenuBarSegment? {
+        func number(_ label: String, _ value: String, _ reserve: String,
+                    pressure: MemoryPressure? = nil) -> MenuBarSegment {
+            .metricBlock(label: label, value: value, minimumValue: reserve, style: style, pressure: pressure)
+        }
+        switch metric {
+        case .memory:
+            let display = MemoryMenuBarStyle.current
+            let pressure = display.showsDot ? snapshot.memoryPressure : nil
+            let used = MonitorMemoryMetric.current.value(in: snapshot)
+            if bars {
+                let fraction = MenuBarUsageBarSupport.memoryFraction(used: used, total: snapshot.memoryTotal)
+                return .usageBarBlock(label: "RAM", fraction: fraction, style: style, pressure: pressure)
             }
-            segments.append(.metricBlock(label: temperatureLabel(label),
-                                         value: temperature,
-                                         minimumValue: "999°",
-                                         style: style,
-                                         pressure: nil))
-        }
-        return segments
-    }
-
-    private static func estimatedUsesStackedLayout(for metrics: [MenuBarMetric],
-                                                   preset: MenuBarPreset,
-                                                   allowStacked: Bool) -> Bool {
-        false
-    }
-
-    private static func reservedColumns(for metrics: [MenuBarMetric],
-                                        includesCountdown: Bool,
-                                        allowStacked: Bool) -> Int {
-        let preset = MenuBarPreset.current
-        let items = estimatedMetricItems(for: metrics, preset: preset)
-        guard !items.isEmpty else { return includesCountdown ? countdownColumns : 0 }
-
-        if includesCountdown {
-            return countdownColumns + 2 + joinedWidth(items, usesSeparators: true)
-        }
-
-        return joinedWidth(items, usesSeparators: preset != .dense)
-    }
-
-    private static func estimatedMetricItems(for metrics: [MenuBarMetric],
-                                             preset: MenuBarPreset) -> [MetricItem] {
-        metrics.map {
-            MetricItem(metric: $0, segments: [], width: reservedWidth(for: $0, preset: preset))
-        }
-    }
-
-    private static func reservedWidth(for metric: MenuBarMetric, preset: MenuBarPreset) -> Int {
-        switch (preset, metric) {
-        case (_, .cpu), (_, .gpu):
-            return 11      // symbol + " CPU 100%"
-        case (_, .memory):
-            return MemoryMenuBarStyle.current.showsDot ? 13 : 11
-        case (_, .cpuTemperature), (_, .gpuTemperature), (_, .batteryTemperature):
-            return 11      // symbol + " CPU 999°" / " GPU 999°" / " BAT 999°"
-        case (_, .peripheralBattery):
-            return 12      // symbol + " KBD 100%+9"
-        case (_, .network):
-            return 15      // down symbol + 999Kb/1023K + up symbol + 999Kb/1023K
-        case (_, .diskUsage):
-            return DiskMenuBarStyle.current.showsPercentage ? 11 : 14
-        case (_, .diskActivity):
-            return 15      // R1.0G + W1.0G
-        case (_, .battery), (_, .power):
-            return 11      // symbol + " BAT 100%" / " PWR 99W"
-        case (_, .batteryTime):
-            return 12      // clock symbol + "99h 59m"
-        case (_, .connectedDevices):
-            return 6       // symbol + " 99"
-        case (_, .fanSpeed):
-            let count = max(1, SystemMonitor.fanTelemetryCount)
-            return FanControlPolicy.menuBarWidthUnits(fanCount: count)
-        }
-    }
-
-    private static func joinedWidth(_ items: [MetricItem], usesSeparators: Bool) -> Int {
-        let separatorColumns = usesSeparators ? separatorWidth : 1
-        let separators = max(0, items.count - 1) * separatorColumns
-        return items.reduce(0) { $0 + $1.width } + separators
-    }
-
-    private static func joined(_ items: [MetricItem], usesSeparators: Bool) -> [MenuBarSegment] {
-        var segments: [MenuBarSegment] = []
-        for item in items {
-            if !segments.isEmpty {
-                segments.append(usesSeparators ? .separator : .text(" "))
+            guard display.showsPercent else { return number("RAM", "", "", pressure: pressure) }
+            let text = MetricFormat.menuBarMemoryPercent(used: used, total: snapshot.memoryTotal)
+            return number("RAM", text, "100%", pressure: pressure)
+        case .network:
+            guard let down = snapshot.netDownBytesPerSec, let up = snapshot.netUpBytesPerSec else { return nil }
+            return .networkBlock(down: MetricFormat.networkRateCompact(down),
+                                 up: MetricFormat.networkRateCompact(up), style: style)
+        case .diskUsage:
+            guard let disk = primaryDisk(from: snapshot.disk) else { return nil }
+            let display = DiskMenuBarStyle.current
+            if bars && display.showsPercentage {
+                return .usageBarBlock(label: "DSK", fraction: disk.usedFraction, style: style, pressure: nil)
             }
-            segments.append(contentsOf: item.segments)
+            return number("DSK", display.value(for: disk), display.minimumValue)
+        case .diskActivity:
+            guard let rates = diskActivity(from: snapshot.disk) else { return nil }
+            return .diskActivityBlock(read: MetricFormat.bytesPerSecCompact(rates.read),
+                                      write: MetricFormat.bytesPerSecCompact(rates.write), style: style)
+        case .peripheralBattery:
+            guard let device = PeripheralBatterySupport.menuBarMetric(for: snapshot.peripheralBatteries) else { return nil }
+            return number(device.label, device.value, "100%+9")
+        case .connectedDevices:
+            let label = FeatureStrings.connectedDevices(L10n.shared.language).menuBarLabel
+            return number(label, String(snapshot.connectedDevices.count), "99")
+        case .power:
+            return snapshot.power?.systemWatts.map { number("PWR", MetricFormat.wattsCompact($0), "99W") }
+        case .fanSpeed:
+            guard let speed = FanControlPolicy.menuBarValue(for: snapshot.fanSpeeds) else { return nil }
+            let reserve = snapshot.fanSpeeds.map { _ in "20000" }.joined(separator: "/")
+            return number("RPM", speed, reserve)
+        case .cpu, .cpuTemperature, .gpu, .gpuTemperature, .battery, .batteryTemperature, .batteryTime:
+            return nil
         }
-        return segments
+    }
+
+    private static func reservedWidth(for metric: MenuBarMetric) -> Int {
+        switch metric {
+        case .connectedDevices: return 6
+        case .batteryTime, .peripheralBattery: return 12
+        case .network, .diskActivity: return 15
+        case .memory: return MemoryMenuBarStyle.current.showsDot ? 13 : 11
+        case .diskUsage: return DiskMenuBarStyle.current.showsPercentage ? 11 : 14
+        case .fanSpeed: return FanControlPolicy.menuBarWidthUnits(fanCount: max(1, SystemMonitor.fanTelemetryCount))
+        case .cpu, .gpu, .cpuTemperature, .gpuTemperature, .batteryTemperature, .battery, .power: return 11
+        }
     }
 
     private static func blockJoined(_ groups: [[MenuBarSegment]], style: MenuBarBlockStyle) -> [MenuBarSegment] {
         let glue = MenuBarSpacingSupport.blockGlue(readableStyle: style == .readable,
                                                    spacing: MenuBarMetricSpacing.current)
-        var segments: [MenuBarSegment] = []
-        for group in groups {
-            if !segments.isEmpty { segments.append(.text(glue)) }
-            segments.append(contentsOf: group)
-        }
-        return segments
+        return Array(groups.joined(separator: [MenuBarSegment.text(glue)]))
     }
 
     /// The colored attributed string for the status item. Only alert/status dots
@@ -813,44 +585,35 @@ enum MenuBarRenderer {
                                                 fraction: Double?,
                                                 style: MenuBarBlockStyle,
                                                 pressure: MemoryPressure?) -> NSAttributedString {
-        let image = usageBarBlockImage(label: label,
-                                       fraction: fraction,
-                                       style: style,
-                                       pressure: pressure)
-        let attachment = NSTextAttachment()
-        attachment.image = image
-        // The gauge outline fills the image symmetrically, so the offset
-        // centers the image itself on the status font's box (ascender
-        // 11.21, descender -2.45 at 11.6pt).
-        attachment.bounds = NSRect(x: 0,
-                                   y: (style == .readable ? -6.6 : -5.6) + legacyBlockAttachmentNudge,
-                                   width: image.size.width,
-                                   height: image.size.height)
-        return NSAttributedString(attachment: attachment)
+        let image = usageBarBlockImage(label: label, fraction: fraction, style: style, pressure: pressure)
+        // The outline is symmetric about the status font's centre.
+        return attachment(image, offset: style == .readable ? -6.6 : -5.6)
+    }
+
+    private static func attachment(_ image: NSImage, offset: CGFloat) -> NSAttributedString {
+        let item = NSTextAttachment()
+        item.image = image
+        let origin = NSPoint(x: 0, y: offset + legacyBlockAttachmentNudge)
+        item.bounds = NSRect(origin: origin, size: image.size)
+        return NSAttributedString(attachment: item)
     }
 
     private static func networkBlockAttachment(down: String, up: String, style: MenuBarBlockStyle) -> NSAttributedString {
-        let image = networkBlockImage(down: down, up: up, style: style)
-        let attachment = NSTextAttachment()
-        attachment.image = image
-        attachment.bounds = NSRect(x: 0,
-                                   y: (style == .readable ? -6.1 : -5.5) + legacyBlockAttachmentNudge,
-                                   width: image.size.width,
-                                   height: image.size.height)
-        return NSAttributedString(attachment: attachment)
+        let uploadFirst = UserDefaults.standard.bool(forKey: DefaultsKey.menuBarNetworkUploadFirst)
+        let key = "network|\(down)|\(up)|\(style)|\(uploadFirst)"
+        return rates(key: key, style: style, sample: "↓000B") {
+            let download = "↓" + down
+            let upload = "↑" + up
+            return uploadFirst ? (upload, download) : (download, upload)
+        }
     }
 
     private static func diskActivityBlockAttachment(read: String,
                                                     write: String,
                                                     style: MenuBarBlockStyle) -> NSAttributedString {
-        let image = diskActivityBlockImage(read: read, write: write, style: style)
-        let attachment = NSTextAttachment()
-        attachment.image = image
-        attachment.bounds = NSRect(x: 0,
-                                   y: (style == .readable ? -6.1 : -5.5) + legacyBlockAttachmentNudge,
-                                   width: image.size.width,
-                                   height: image.size.height)
-        return NSAttributedString(attachment: attachment)
+        rates(key: "diskActivity|\(read)|\(write)|\(style)", style: style, sample: "R000B") {
+            ("R" + read, "W" + write)
+        }
     }
 
     private static func batteryBlockAttachment(percent: Int,
@@ -1024,57 +787,37 @@ enum MenuBarRenderer {
                        alpha: 1)
     }
 
-    private static func networkBlockImage(down: String, up: String, style: MenuBarBlockStyle) -> NSImage {
-        let uploadFirst = UserDefaults.standard.bool(forKey: DefaultsKey.menuBarNetworkUploadFirst)
-        let cacheKey = "network|\(down)|\(up)|\(style)|\(uploadFirst)" as NSString
-        if let cached = blockImageCache.object(forKey: cacheKey) { return cached }
-
-        let lines = uploadFirst ? ["↑\(up)", "↓\(down)"] : ["↓\(down)", "↑\(up)"]
-        return stackedRatesImage(lines: lines,
-                                 reservedLines: ["↓000B", "↑000B"],
-                                 cacheKey: cacheKey,
-                                 style: style)
-    }
-
-    private static func diskActivityBlockImage(read: String,
-                                               write: String,
-                                               style: MenuBarBlockStyle) -> NSImage {
-        let cacheKey = "diskActivity|\(read)|\(write)|\(style)" as NSString
-        if let cached = blockImageCache.object(forKey: cacheKey) { return cached }
-
-        return stackedRatesImage(lines: ["R\(read)", "W\(write)"],
-                                 reservedLines: ["R000B", "W000B"],
-                                 cacheKey: cacheKey,
-                                 style: style)
-    }
-
-    private static func stackedRatesImage(lines: [String],
-                                          reservedLines: [String],
-                                          cacheKey: NSString,
-                                          style: MenuBarBlockStyle) -> NSImage {
-        let font = NSFont.monospacedSystemFont(ofSize: networkBlockFontSize(style: style),
-                                               weight: .semibold)
-        let lineHeight = networkBlockLineHeight(style: style)
-        let height: CGFloat = style == .readable ? 22 : 20
-        let imageSize = NSSize(width: rateBlockWidth(style: style), height: height)
-        let image = NSImage(size: imageSize, flipped: false) { rect in
+    // Network and disk share a right-aligned pair of rates. Cache the
+    // drawing, while each title gets a fresh text attachment.
+    private static func rates(key: String, style: MenuBarBlockStyle, sample: String,
+                              rows: () -> (String, String)) -> NSAttributedString {
+        let offset: CGFloat = style == .readable ? -6.1 : -5.5
+        let identifier = key as NSString
+        if let existing = blockImageCache.object(forKey: identifier) {
+            return attachment(existing, offset: offset)
+        }
+        let (top, bottom) = rows()
+        let font = NSFont.monospacedSystemFont(ofSize: networkBlockFontSize(style: style), weight: .semibold)
+        let step = networkBlockLineHeight(style: style)
+        let size = NSSize(width: rateBlockWidth(style: style), height: style == .readable ? 22 : 20)
+        let drawing = NSImage(size: size, flipped: false) { bounds in
             NSColor.clear.setFill()
-            rect.fill()
-            let attrs = dynamicTextAttributes(font: font)
-            let textSize = ((reservedLines.first ?? lines.first ?? "") as NSString).size(withAttributes: attrs)
-            let contentHeight = lineHeight + textSize.height
-            let bottomY = (imageSize.height - contentHeight) / 2
-            for (index, line) in lines.enumerated() {
-                let y = bottomY + lineHeight * CGFloat(1 - index)
-                let lineSize = (line as NSString).size(withAttributes: attrs)
-                let x = max(0.5, imageSize.width - lineSize.width - 0.5)
-                (line as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attrs)
+            bounds.fill()
+            let attributes = dynamicTextAttributes(font: font)
+            let lineHeight = (sample as NSString).size(withAttributes: attributes).height
+            let baseline = (size.height - (step + lineHeight)) / 2
+            func draw(_ text: String, y: CGFloat) {
+                let row = text as NSString
+                let right = size.width - row.size(withAttributes: attributes).width
+                row.draw(at: NSPoint(x: max(0.5, right - 0.5), y: y), withAttributes: attributes)
             }
+            draw(top, y: baseline + step)
+            draw(bottom, y: baseline)
             return true
         }
-        image.isTemplate = false
-        blockImageCache.setObject(image, forKey: cacheKey, cost: blockImageCost(image))
-        return image
+        drawing.isTemplate = false
+        blockImageCache.setObject(drawing, forKey: identifier, cost: blockImageCost(drawing))
+        return attachment(drawing, offset: offset)
     }
 
     private static func rateBlockWidth(candidates: [String], style: MenuBarBlockStyle) -> CGFloat {
@@ -1213,12 +956,15 @@ enum MenuBarRenderer {
     }
 
     private static func diskActivity(from reading: DiskReading?) -> (read: Double, write: Double)? {
-        let devices = reading?.uniqueIODevices ?? []
-        guard !devices.isEmpty else { return nil }
-        let readValues = devices.compactMap(\.readBytesPerSec)
-        let writeValues = devices.compactMap(\.writeBytesPerSec)
-        guard !readValues.isEmpty || !writeValues.isEmpty else { return nil }
-        return (readValues.reduce(0, +), writeValues.reduce(0, +))
+        guard let reading else { return nil }
+        var total: (read: Double, write: Double)?
+        for disk in reading.uniqueIODevices {
+            guard disk.readBytesPerSec != nil || disk.writeBytesPerSec != nil else { continue }
+            let read = (total?.read ?? 0) + (disk.readBytesPerSec ?? 0)
+            let write = (total?.write ?? 0) + (disk.writeBytesPerSec ?? 0)
+            total = (read, write)
+        }
+        return total
     }
 
     static func nsColor(for pressure: MemoryPressure) -> NSColor {
@@ -1248,26 +994,9 @@ enum MenuBarRenderer {
         return component + MetricFormat.temperatureUnitSuffix(unit)
     }
 
-    private static func combinedComponentLabel(_ component: String,
-                                               hasPrimary: Bool,
-                                               hasTemperature: Bool) -> String {
-        if hasPrimary { return component }
-        return hasTemperature ? temperatureLabel(component) : component
-    }
-
     private static func combinedComponentValue(primary: String?, temperature: String?) -> String? {
-        var values: [String] = []
-        if let primary { values.append(primary) }
-        if let temperature { values.append(temperature) }
-        return values.isEmpty ? nil : values.joined(separator: " ")
-    }
-
-    private static func minimumCombinedValue(primary: Bool, temperature: Bool) -> String {
-        switch (primary, temperature) {
-        case (true, true): return "100% 999°"
-        case (true, false): return "100%"
-        case (false, true): return "999°"
-        case (false, false): return ""
-        }
+        guard let primary else { return temperature }
+        guard let temperature else { return primary }
+        return primary + " " + temperature
     }
 }

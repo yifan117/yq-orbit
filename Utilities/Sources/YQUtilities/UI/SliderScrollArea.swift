@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 import SwiftUI
@@ -11,16 +12,23 @@ protocol SliderScrollTarget: AnyObject {
 
 extension SliderScroll {
     mutating func handle(_ event: NSEvent, current: Double, range: ClosedRange<Double>) -> Outcome {
-        let phase: Phase
-        if !event.momentumPhase.isEmpty { phase = .momentum }
-        else if event.phase.contains(.began) { phase = .began }
-        else if event.phase.contains(.mayBegin) { return .pass }
-        else if !event.phase.intersection([.changed, .stationary]).isEmpty { phase = .changed }
-        else if event.phase.isEmpty { phase = .none }
-        else { phase = .ended }
+        guard let phase = Self.inputPhase(event.phase, momentum: event.momentumPhase) else { return .pass }
         return handle(phase, dx: Double(event.scrollingDeltaX), dy: Double(event.scrollingDeltaY),
                       precise: event.hasPreciseScrollingDeltas, inverted: event.isDirectionInvertedFromDevice,
                       timestamp: event.timestamp, current: current, range: range)
+    }
+
+    // Momentum takes priority over any simultaneous touch flags. A
+    // tentative gesture must pass through without entering the state machine.
+    private static func inputPhase(_ touch: NSEvent.Phase, momentum: NSEvent.Phase) -> Phase? {
+        if !momentum.isEmpty { return .momentum }
+        switch touch {
+        case []: return Phase.none
+        case _ where touch.contains(.began): return .began
+        case _ where touch.contains(.mayBegin): return nil
+        case _ where touch.isDisjoint(with: [.changed, .stationary]): return .ended
+        default: return .changed
+        }
     }
 
     /// A scroll the bar does not take goes on to the list around it.

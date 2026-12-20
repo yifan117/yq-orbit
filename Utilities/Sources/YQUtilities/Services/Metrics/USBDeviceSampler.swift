@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: decode USB properties and select the strongest available device identity.
 
 import Foundation
 import IOKit
@@ -64,74 +65,43 @@ final class USBDeviceSampler {
     /// Pure parser for testability.
     static func parseDevice(properties dict: [String: Any],
                             registryEntryID: UInt64 = 0) -> ConnectedUSBDevice? {
-        func isTruthy(_ val: Any?) -> Bool {
-            if let b = val as? Bool { return b }
-            if let n = val as? NSNumber { return n.boolValue }
-            if let s = val as? String {
-                let lower = s.lowercased()
-                return lower == "yes" || lower == "1" || lower == "true"
+        func flagged(_ key: String) -> Bool {
+            if let number = dict[key] as? NSNumber { return number.boolValue }
+            guard let text = dict[key] as? String else { return false }
+            return ["yes", "1", "true"].contains(text.lowercased())
+        }
+
+        func label(_ fields: String...) -> String {
+            for key in fields {
+                if let text = dict[key] as? String {
+                    return text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
-            return false
+            return ""
         }
 
-        // Exclude built-in / non-removable internal hardware
-        if isTruthy(dict["Built-In"]) || isTruthy(dict["non-removable"]) {
-            return nil
+        guard !flagged("Built-In"), !flagged("non-removable") else { return nil }
+        // Infrastructure (hubs and display-mode billboards) is never a peripheral.
+        switch (dict["bDeviceClass"] as? NSNumber)?.intValue {
+        case 9, 17: return nil
+        default: break
         }
-
-        // Exclude root controllers and root hubs (vendor 0, product 0)
-        let vendorId = (dict[kUSBVendorID as String] as? NSNumber)?.intValue
-            ?? (dict["idVendor"] as? NSNumber)?.intValue ?? 0
-        let productId = (dict[kUSBProductID as String] as? NSNumber)?.intValue
-            ?? (dict["idProduct"] as? NSNumber)?.intValue ?? 0
-        if vendorId == 0 && productId == 0 {
-            return nil
+        let vendor = (dict[kUSBVendorID as String] as? NSNumber ?? dict["idVendor"] as? NSNumber)?.intValue ?? 0
+        let product = (dict[kUSBProductID as String] as? NSNumber ?? dict["idProduct"] as? NSNumber)?.intValue ?? 0
+        guard vendor != 0 || product != 0 else { return nil }
+        let name = label(kUSBProductString as String, "USB Product Name", "Product Name")
+        let maker = label(kUSBVendorString as String, "USB Vendor Name", "Vendor Name")
+        let location = (dict["locationID"] as? NSNumber)?.uint32Value ?? 0
+        let serial = label(kUSBSerialNumberString as String)
+        let identity: String
+        switch (registryEntryID, serial, location) {
+        case (0, "", 0): identity = name
+        case (0, "", _): identity = "loc\(location)"
+        case (0, _, _): identity = serial
+        default: identity = String(registryEntryID)
         }
-
-        // A physical USB hub can enumerate once per supported bus generation.
-        // It is infrastructure rather than a connected peripheral, so omit it.
-        // So is a billboard device (class 17): USB-C adapters and docks with a
-        // display output add one that only reports whether the display mode worked.
-        let deviceClass = (dict["bDeviceClass"] as? NSNumber)?.intValue
-        if deviceClass == 9 || deviceClass == 17 {
-            return nil
-        }
-
-        let productString = (dict[kUSBProductString as String] as? String)
-            ?? (dict["USB Product Name"] as? String)
-            ?? (dict["Product Name"] as? String) ?? ""
-        // Without a product string the registry name is only the class name, so
-        // the name stays empty and the list shows its translated fallback.
-        let displayName = productString.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let vendorString = (dict[kUSBVendorString as String] as? String)
-            ?? (dict["USB Vendor Name"] as? String)
-            ?? (dict["Vendor Name"] as? String)
-        let displayVendor = vendorString?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalVendor = (displayVendor?.isEmpty == false) ? displayVendor : nil
-
-        let serial = (dict[kUSBSerialNumberString as String] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let locationIdNumber = (dict["locationID"] as? NSNumber)?.uint32Value ?? 0
-
-        let uniqueId: String
-        if registryEntryID != 0 {
-            uniqueId = "\(vendorId)-\(productId)-\(registryEntryID)"
-        } else if !serial.isEmpty {
-            uniqueId = "\(vendorId)-\(productId)-\(serial)"
-        } else if locationIdNumber != 0 {
-            uniqueId = "\(vendorId)-\(productId)-loc\(locationIdNumber)"
-        } else {
-            uniqueId = "\(vendorId)-\(productId)-\(displayName)"
-        }
-
-        return ConnectedUSBDevice(
-            id: uniqueId,
-            name: displayName,
-            vendorName: finalVendor,
-            vendorId: vendorId,
-            productId: productId,
-            locationId: locationIdNumber
-        )
+        return ConnectedUSBDevice(id: "\(vendor)-\(product)-\(identity)", name: name,
+                                  vendorName: maker.isEmpty ? nil : maker,
+                                  vendorId: vendor, productId: product, locationId: location)
     }
 }

@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// Created by YQ Software Solutions, 20 December 2026.
+
+import CoreGraphics
+import Foundation
+
+// Production presentation code with local windows, clock and command buffers.
+// No AppKit, Metal or WindowServer connection.
+struct BrightnessOSDView {}
+final class NSHostingController<Content> {
+    init(rootView: Content) {}
+    var view: Self { self }
+    func layoutSubtreeIfNeeded() {}
+    let fittingSize = CGSize(width: 196, height: 154)
+}
+final class NSPanel {
+    var contentViewController: NSHostingController<BrightnessOSDView>?
+    var isVisible = false
+    var alphaValue = 1.0
+    var frame = CGRect.zero
+    func setFrame(_ value: CGRect, display: Bool) { frame = value }
+    func animator() -> NSPanel { self }
+    func orderFrontRegardless() { isVisible = true }
+    func orderOut(_ sender: Any?) { isVisible = false }
+}
+final class NSAnimationContext {
+    var duration = 0.0
+    static var finish: (() -> Void)?
+    static func runAnimationGroup(_ animations: (NSAnimationContext) -> Void,
+                                  completionHandler: (() -> Void)? = nil) {
+        animations(NSAnimationContext())
+        if let completionHandler { finish = completionHandler }
+    }
+}
+enum DispatchQueue {
+    static let main = Clock()
+    final class Clock {
+        var scheduled: DispatchWorkItem?
+        func asyncAfter(deadline: DispatchTime, execute: DispatchWorkItem) { scheduled = execute }
+    }
+}
+
+enum BrightnessOSD {
+    static func makePanel() -> NSPanel { NSPanel() }
+// PRESENTER
+    static func test() {
+        let presenter = Presenter(BrightnessOSDView())
+        let display = CGRect(x: -800, y: 0, width: 800, height: 500)
+        presenter.show(in: display)
+        precondition(presenter.panel.frame.midX == -400 && presenter.panel.frame.midY == 250)
+        let first = DispatchQueue.main.scheduled!
+        presenter.fade()
+        precondition(first.isCancelled)
+        let stale = NSAnimationContext.finish!
+        presenter.show(in: display)
+        stale()
+        precondition(presenter.panel.isVisible && presenter.panel.alphaValue == 1)
+        DispatchQueue.main.scheduled!.perform()
+        NSAnimationContext.finish!()
+        precondition(!presenter.panel.isVisible)
+    }
+}
+
+struct NSWindow {}
+struct Drawable { let texture: Int }
+final class CAMetalLayer {
+    var drawable: Drawable?
+    func nextDrawable() -> Drawable? { drawable }
+}
+struct MTLClearColor { let red, green, blue, alpha: Double }
+final class Attachment {
+    enum Load { case clear }
+    enum Store { case store }
+    var loadAction: Load?
+    var storeAction: Store?
+    var texture: Int?
+    var clearColor: MTLClearColor?
+}
+struct MTLRenderPassDescriptor { let colorAttachments: [Attachment?] = [Attachment()] }
+struct Encoder { func endEncoding() {} }
+final class Queue {
+    var fail: Int?
+    var pending = [Int]()
+    var commits = [[Int]]()
+    var waits = 0
+    func makeCommandBuffer() -> Queue? {
+        pending.removeAll()
+        return self
+    }
+    func makeRenderCommandEncoder(descriptor: MTLRenderPassDescriptor) -> Encoder? {
+        let attachment = descriptor.colorAttachments[0]!
+        precondition(attachment.loadAction == .clear && attachment.storeAction == .store)
+        precondition(attachment.clearColor?.red == (attachment.texture == 3 ? 1.8 : 1.4))
+        return attachment.texture == fail ? nil : Encoder()
+    }
+    func present(_ frame: Drawable) { pending.append(frame.texture) }
+    func commit() { commits.append(pending) }
+    func waitUntilScheduled() { waits += 1 }
+}
+final class Overlay {
+    private var halves = [Surface]()
+    private var trigger: Surface?
+    private let commandQueue: Queue? = Queue()
+    private struct History { let factor = 1.4 }
+    private let history = History()
+    private var boosting = false
+// RENDERER
+    func test() {
+        let queue = commandQueue!
+        halves = [1, 2].map { _ in Surface(window: NSWindow(), layer: CAMetalLayer()) }
+        halves[0].layer.drawable = Drawable(texture: 1)
+        render()
+        precondition(queue.commits.isEmpty && !boosting)
+        halves[1].layer.drawable = Drawable(texture: 2)
+        queue.fail = 2
+        render()
+        precondition(queue.commits.isEmpty && !boosting)
+        queue.fail = nil
+        render(wait: true)
+        precondition(boosting && queue.commits == [[1, 2]] && queue.waits == 1)
+        trigger = Surface(window: NSWindow(), layer: CAMetalLayer())
+        trigger?.layer.drawable = Drawable(texture: 3)
+        presentTrigger()
+        precondition(queue.commits == [[1, 2], [3]] && queue.waits == 1)
+    }
+}
+
+BrightnessOSD.test()
+Overlay().test()
+print("Orbit display presentation checks passed")

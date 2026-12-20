@@ -33,6 +33,7 @@ struct MetricsTests {
                 SystemMonitorCPUTests.run(suite)
                 SystemMonitorPlanTests.run(suite)
                 SystemSectionBreakdownTests.run(suite)
+                OrbitMetricsRegressionTests.run(suite)
             }),
             ("clipboard", {
                 ClipboardFeatureTests.run(suite)
@@ -202,6 +203,8 @@ struct MetricsTests {
                 QuickTogglesQuitAllTests.run(suite)
                 QuitAppsRuntimeTests.run(suite)
                 PortManagerRefreshTests.run(suite)
+                OrbitFoundationRegressionTests.run(suite)
+                OrbitSystemRegressionTests.run(suite)
             }),
             ("settings", {
                 SettingsFeatureTests.run(suite)
@@ -216,6 +219,7 @@ struct MetricsTests {
                 DisplayRestorationTests.run(suite)
                 BrightnessStepTests.run(suite)
                 BrightnessKeyRoutingTests.run(suite)
+                OrbitDisplaysRegressionTests.run(suite)
             }),
             ("speaker-volume", {
                 DisplaySpeakerVolumeTests.run(suite)

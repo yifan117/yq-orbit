@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import CoreServices
 import Foundation
@@ -50,25 +51,22 @@ enum SpotlightNames {
 
     static func names(forBundlesAt urls: [URL]) -> [String: [String]] {
         let previous = lock.withLock { cache }
-        var next: [String: Entry] = [:]
-        next.reserveCapacity(urls.count)
-        var result: [String: [String]] = [:]
+        // Use the new cache as the sole per-scan index. Negative lookups
+        // stay available for reuse, but never appear in search results.
+        var refreshed = [String: Entry](minimumCapacity: urls.count)
         for url in urls {
-            let path = url.standardizedFileURL.path
-            guard next[path] == nil else { continue }
-            let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey])
-                .contentModificationDate
-            let entry: Entry
-            if let cached = previous[path], cached.modified == modified {
-                entry = cached
+            let key = url.standardizedFileURL.path
+            if refreshed[key] != nil { continue }
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+            let stamp = values?.contentModificationDate
+            if let hit = previous[key], hit.modified == stamp {
+                refreshed[key] = hit
             } else {
-                entry = Entry(modified: modified, names: read(atPath: path, url: url))
+                refreshed[key] = Entry(modified: stamp, names: read(atPath: key, url: url))
             }
-            next[path] = entry
-            if !entry.names.isEmpty { result[path] = entry.names }
         }
-        lock.withLock { cache = next }
-        return result
+        lock.withLock { cache = refreshed }
+        return refreshed.compactMapValues { $0.names.isEmpty ? nil : $0.names }
     }
 
     private static func read(atPath path: String, url: URL) -> [String] {

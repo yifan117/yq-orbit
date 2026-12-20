@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Darwin
 import Foundation
@@ -22,34 +23,37 @@ enum DetachedProcess {
     /// Returns the child pid, or throws the spawn errno.
     @discardableResult
     static func spawn(_ executablePath: String, _ arguments: [String]) throws -> pid_t {
-        var attributes: posix_spawnattr_t?
-        posix_spawnattr_init(&attributes)
-        defer { posix_spawnattr_destroy(&attributes) }
-        posix_spawnattr_setflags(&attributes,
-                                 Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
-
-        // CLOEXEC_DEFAULT closes 0/1/2 as well, and the child's first open()
-        // would take one of them — stdout landing inside a data file. Give
-        // those three /dev/null, the stdio the elevated command redirects to
-        // itself.
-        var fileActions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&fileActions)
-        defer { posix_spawn_file_actions_destroy(&fileActions) }
-        posix_spawn_file_actions_addopen(&fileActions, 0, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_addopen(&fileActions, 1, "/dev/null", O_WRONLY, 0)
-        posix_spawn_file_actions_addopen(&fileActions, 2, "/dev/null", O_WRONLY, 0)
-
-        let argv: [UnsafeMutablePointer<CChar>?] =
-            ([executablePath] + arguments).map { strdup($0) } + [nil]
-        defer { for argument in argv { free(argument) } }
-
-        var pid: pid_t = 0
-        let status = posix_spawn(&pid, executablePath, &fileActions, &attributes, argv, environ)
-        guard status == 0 else {
+        func check(_ status: Int32) throws {
+            guard status != 0 else { return }
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(status),
                           userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(status))])
         }
-        return pid
+
+        var attributes: posix_spawnattr_t?
+        try check(posix_spawnattr_init(&attributes))
+        defer { posix_spawnattr_destroy(&attributes) }
+        let flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT
+        try check(posix_spawnattr_setflags(&attributes, Int16(flags)))
+
+        var files: posix_spawn_file_actions_t?
+        try check(posix_spawn_file_actions_init(&files))
+        defer { posix_spawn_file_actions_destroy(&files) }
+        // Reserve the standard descriptors before the helper opens any file.
+        for descriptor in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] {
+            let mode = descriptor == STDIN_FILENO ? O_RDONLY : O_WRONLY
+            try check(posix_spawn_file_actions_addopen(&files, descriptor, "/dev/null", mode, 0))
+        }
+
+        var argv: [UnsafeMutablePointer<CChar>?] = []
+        defer { argv.forEach { free($0) } }
+        for word in [executablePath] + arguments {
+            guard let copy = strdup(word) else { throw POSIXError(.ENOMEM) }
+            argv.append(copy)
+        }
+        argv.append(nil)
+        var child: pid_t = 0
+        try check(posix_spawn(&child, executablePath, &files, &attributes, argv, environ))
+        return child
     }
 
     /// The same detachment for a command that can only travel as a shell

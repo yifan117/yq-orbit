@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: pair foreground and background cadences and calculate strides in whole ticks.
 
 import Foundation
 
@@ -48,9 +49,9 @@ enum MonitorSamplingPolicy {
     static func sampleStride(for kind: MonitorSamplingKind,
                              intervalSeconds: Int,
                              foreground: Bool) -> Int {
-        let interval = max(1, intervalSeconds)
-        let targetSeconds = targetIntervalSeconds(for: kind, foreground: foreground)
-        return max(1, Int(ceil(targetSeconds / Double(interval))))
+        let period = periods(for: kind)
+        let seconds = foreground ? period.visible : period.background
+        return 1 + (seconds - 1) / max(1, intervalSeconds)
     }
 
     /// The timer cadence, in base ticks, that still lands every needed kind
@@ -61,8 +62,11 @@ enum MonitorSamplingPolicy {
     static func wakeTicks(for kinds: [MonitorSamplingKind],
                           intervalSeconds: Int,
                           foreground: Bool) -> Int {
-        let cadence = kinds.reduce(0) { partial, kind in
-            gcd(partial, sampleStride(for: kind, intervalSeconds: intervalSeconds, foreground: foreground))
+        var cadence = 0
+        for kind in kinds {
+            let stride = sampleStride(for: kind, intervalSeconds: intervalSeconds, foreground: foreground)
+            cadence = gcd(cadence, stride)
+            if cadence == 1 { return 1 }
         }
         return max(1, cadence)
     }
@@ -86,39 +90,16 @@ enum MonitorSamplingPolicy {
         return a
     }
 
-    private static func targetIntervalSeconds(for kind: MonitorSamplingKind,
-                                              foreground: Bool) -> Double {
-        if foreground {
-            switch kind {
-            case .peripheralBattery:
-                return 15
-            case .connectedDevices:
-                return 2
-            case .cpu, .memory, .network, .disk, .power, .powerDraw, .gpuUsage, .gpuUsageMenuBar,
-                 .temperature, .temperatureMenuBar, .fanSpeed, .fanSpeedMenuBar:
-                return 1
-            }
-        }
-
+    private static func periods(for kind: MonitorSamplingKind) -> (visible: Int, background: Int) {
         switch kind {
         case .cpu, .memory, .network, .powerDraw, .gpuUsageMenuBar, .temperatureMenuBar, .fanSpeedMenuBar:
-            return 1
-        case .gpuUsage:
-            return 10
-        case .fanSpeed:
-            return 5
-        case .connectedDevices:
-            return 10
-        case .power, .temperature:
-            return 15
-        case .disk:
-            // Must stay comfortably under DiskSampler.maxGap (15 s) even
-            // after timer tolerance and scheduling slop, or the delta guard
-            // discards background samples, blanking the menu bar IO metric
-            // and freezing session totals while the panel is closed.
-            return 10
-        case .peripheralBattery:
-            return 60
+            return (1, 1)
+        case .fanSpeed: return (1, 5)
+        // Keep disk reads inside the 15 second counter window with room for timer tolerance.
+        case .disk, .gpuUsage: return (1, 10)
+        case .power, .temperature: return (1, 15)
+        case .connectedDevices: return (2, 10)
+        case .peripheralBattery: return (15, 60)
         }
     }
 }

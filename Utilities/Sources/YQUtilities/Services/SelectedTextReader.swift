@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import ApplicationServices
@@ -71,7 +72,9 @@ enum SelectedTextReader {
             guard textLength <= wholeValueLimit,
                   limit(element, to: deadline),
                   let value = copyString(element, kAXValueAttribute).map({ $0 as NSString }),
-                  range.location >= 0, NSMaxRange(range) <= value.length else { return nil }
+                  range.location >= 0, range.length >= 0,
+                  range.location <= value.length, range.length <= value.length - range.location
+            else { return nil }
             return value.substring(with: range)
         }
     }
@@ -97,28 +100,27 @@ enum SelectedTextReader {
         else { return nil }
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         let app = AXUIElementCreateApplication(processID)
-        var range = CFRange()
         guard limit(app, to: deadline),
               let focused = copyElement(app, kAXFocusedUIElementAttribute),
-              !CFEqual(focused, app),
-              limit(focused, to: deadline),
-              let rawRange = copyValue(focused, kAXSelectedTextRangeAttribute),
-              CFGetTypeID(rawRange) == AXValueGetTypeID(),
-              AXValueGetValue(rawRange as! AXValue, .cfRange, &range),
-              range.length > 0,
-              limit(focused, to: deadline),
-              let length = copyValue(focused, kAXNumberOfCharactersAttribute) as? Int
-        else { return nil }
-        return FocusedTextSelection(range: NSRange(location: range.location, length: range.length),
-                                    textLength: length,
-                                    element: focused,
-                                    deadline: deadline)
+              !CFEqual(focused, app) else { return nil }
+
+        guard limit(focused, to: deadline),
+              let selection = copyValue(focused, kAXSelectedTextRangeAttribute),
+              let range = nonemptyRange(selection) else { return nil }
+
+        guard limit(focused, to: deadline),
+              let count = copyValue(focused, kAXNumberOfCharactersAttribute) as? Int else { return nil }
+        return FocusedTextSelection(range: range, textLength: count, element: focused, deadline: deadline)
     }
 
-    /// Gives `element` what is left until `deadline` to answer, set on each
-    /// element asked since a timeout bounds only the element it is set on.
-    /// False once nothing is left: a zero timeout means the system default,
-    /// which is seconds.
+    private static func nonemptyRange(_ raw: CFTypeRef) -> NSRange? {
+        var selection = CFRange()
+        guard CFGetTypeID(raw) == AXValueGetTypeID(),
+              AXValueGetValue(raw as! AXValue, .cfRange, &selection),
+              selection.length > 0 else { return nil }
+        return NSRange(location: selection.location, length: selection.length)
+    }
+
     private static func limit(_ element: AXUIElement, to deadline: TimeInterval) -> Bool {
         let left = deadline - ProcessInfo.processInfo.systemUptime
         guard left > 0 else { return false }

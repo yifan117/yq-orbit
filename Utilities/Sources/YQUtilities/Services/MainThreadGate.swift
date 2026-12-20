@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 
@@ -75,8 +76,10 @@ final class MainThreadGate {
         var state = State.pending
         var deadline = DispatchTime.distantFuture
         var decision: Bool?
-        /// Signalled when the work starts and again when it finishes in time.
-        let progress = DispatchSemaphore(value: 0)
+        // Each milestone has its own wakeup. A late start signal can never
+        // be mistaken for completion, even if the caller just timed out.
+        let started = DispatchSemaphore(value: 0)
+        let ended = DispatchSemaphore(value: 0)
     }
 
     private final class Box<Value> {
@@ -154,82 +157,72 @@ final class MainThreadGate {
 
     private func run<Value>(ticket: Ticket, owner: AnyObject?, discard: ((Value) -> Void)?,
                             deciding: Bool = false, _ work: @escaping () -> Value) -> Outcome<Value> {
-        lock.lock()
-        if stalled {
+        let admission = lock.withLock { () -> (limit: TimeInterval?, retry: Bool) in
+            guard stalled else { return (startLimitLocked(), false) }
             noteMissedLocked(owner)
             let now = clock()
-            let retryMarker = now - markerQueuedAt >= limits.markerRetry
-            if retryMarker { markerQueuedAt = now }
-            lock.unlock()
-            if retryMarker { scheduleRecovery() }
+            guard now - markerQueuedAt >= limits.markerRetry else { return (nil, false) }
+            markerQueuedAt = now
+            return (nil, true)
+        }
+        guard let budget = admission.limit else {
+            if admission.retry { scheduleRecovery() }
             return .skipped
         }
-        let startLimit = startLimitLocked()
-        lock.unlock()
 
-        let startDeadline = deciding ? DispatchTime.now() + startLimit : .distantFuture
-        let box = Box<Value>()
+        let cutoff: DispatchTime? = deciding ? .now() + budget : nil
+        let result = Box<Value>()
         schedule { [self] in
-            lock.lock()
-            guard ticket.state == .pending, !deciding || DispatchTime.now() < startDeadline else {
-                lock.unlock()
-                return
+            let accepted = lock.withLock {
+                guard ticket.state == .pending else { return false }
+                if let cutoff {
+                    guard DispatchTime.now() < cutoff else { return false }
+                    ticket.deadline = .now() + limits.run
+                }
+                running.append(ticket)
+                ticket.state = .running
+                return true
             }
-            ticket.state = .running
-            if deciding { ticket.deadline = .now() + limits.run }
-            running.append(ticket)
-            lock.unlock()
-            ticket.progress.signal()
-
+            guard accepted else { return }
+            ticket.started.signal()
             let value = work()
-
-            lock.lock()
-            running.removeAll { $0 === ticket }
-            let awaited = ticket.state == .running
-            if awaited {
-                box.value = value
+            let deliver = lock.withLock {
+                running.removeAll { $0 === ticket }
+                guard ticket.state == .running else { return false }
+                result.value = value
                 ticket.state = .finished
+                return true
             }
-            lock.unlock()
-            if awaited {
-                ticket.progress.signal()
-            } else {
-                discard?(value)
-            }
+            if deliver { ticket.ended.signal() }
+            else { discard?(value) }
         }
 
-        if ticket.progress.wait(timeout: deciding ? startDeadline : .now() + startLimit) == .timedOut {
-            lock.lock()
-            if ticket.state == .pending {
+        // Resolve both deadline races under the same lock as the worker.
+        // An ordinary request gets its run budget when the caller wakes.
+        _ = ticket.started.wait(timeout: cutoff ?? .now() + budget)
+        let runDeadline = DispatchTime.now() + limits.run
+        var recover = false
+        let deadline: DispatchTime? = lock.withLock {
+            guard ticket.state != .pending else {
                 ticket.state = .abandoned
-                let needsMarker = noteStallLocked(owner)
-                lock.unlock()
-                if needsMarker { scheduleRecovery() }
-                return .skipped
+                recover = noteStallLocked(owner)
+                return nil
             }
-            lock.unlock()
+            return deciding ? ticket.deadline : runDeadline
         }
-
-        // The work started. Each wake is checked against the state, since the
-        // start signal may still be waiting to be taken here.
-        let deadline = deciding ? ticket.deadline : DispatchTime.now() + limits.run
-        while true {
-            let timedOut = ticket.progress.wait(timeout: deadline) == .timedOut
-            lock.lock()
-            if ticket.state == .finished, let value = box.value {
-                lock.unlock()
-                return .completed(value)
-            }
-            guard timedOut else {
-                lock.unlock()
-                continue
-            }
+        guard let deadline else {
+            if recover { scheduleRecovery() }
+            return .skipped
+        }
+        _ = ticket.ended.wait(timeout: deadline)
+        let outcome: Outcome<Value> = lock.withLock {
+            if case let .some(value) = result.value { return .completed(value) }
             ticket.state = .expired
-            let needsMarker = noteStallLocked(owner)
-            lock.unlock()
-            if needsMarker { scheduleRecovery() }
+            recover = noteStallLocked(owner)
             return .overran
         }
+        if recover { scheduleRecovery() }
+        return outcome
     }
 
     /// Runs `action` only while the thread that asked for the work now running

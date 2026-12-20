@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import Foundation
 
@@ -78,85 +79,92 @@ struct ReleaseDigest {
     /// whose betas it already reads here or read before.
     static func versions(from previous: String, to current: String, among listed: [String]) -> [String] {
         typealias Version = UpdateServiceSupport.SemanticVersion
-        guard let from = Version(raw: previous), let to = Version(raw: current), to > from else { return [] }
-        func core(_ version: Version) -> [Int] { [version.major, version.minor, version.patch] }
-        var seen: Set<String> = []
-        let inRange = listed.compactMap { raw -> (raw: String, version: Version)? in
-            guard let version = Version(raw: raw), from < version, version <= to,
-                  seen.insert(raw).inserted else { return nil }
-            return (raw, version)
-        }
-        let picked = inRange.filter { entry in
-            guard entry.version.isPrerelease else {
-                if !to.isPrerelease { return true }
-                let readBefore = from.isPrerelease && core(from) == core(entry.version)
-                let readHere = inRange.contains { $0.version.isPrerelease && core($0.version) == core(entry.version) }
-                return !readBefore && !readHere
+        guard let floor = Version(raw: previous), let ceiling = Version(raw: current), floor < ceiling
+        else { return [] }
+
+        // Index the cores covered by betas before picking stable entries.
+        // A stable heading can precede all its beta headings in the file.
+        func core(_ value: Version) -> [Int] { [value.major, value.minor, value.patch] }
+        var covered = Set<[Int]>()
+        if floor.isPrerelease { covered.insert(core(floor)) }
+        var unique = Set<String>()
+        var options: [(String, Version)] = []
+        for name in listed where unique.insert(name).inserted {
+            guard let value = Version(raw: name), value > floor, value <= ceiling else { continue }
+            if value.isPrerelease {
+                guard ceiling.isPrerelease else { continue }
+                covered.insert(core(value))
             }
-            return to.isPrerelease
+            options.append((name, value))
         }
-        return picked.sorted { $0.version > $1.version }.prefix(maximumVersions).map(\.raw)
+        if ceiling.isPrerelease {
+            options.removeAll { !$0.1.isPrerelease && covered.contains(core($0.1)) }
+        }
+        options.sort { $0.1 > $1.1 }
+        return options.prefix(maximumVersions).map { $0.0 }
     }
 
     /// `includeUnreleased` adds the changelog's work in progress on top, for
     /// the Developer preview.
     static func make(from previous: String?, to current: String, changelog: String,
                      includeUnreleased: Bool = false) -> ReleaseDigest {
-        // The changelog is split by version once; each version's notes are
-        // then parsed from its own block instead of the whole file.
-        var blocks: [String: String] = [:]
-        var listed: [String] = []
-        var block: (version: String, lines: [String])?
-        func close() {
-            guard let block, blocks[block.version] == nil else { return }
-            blocks[block.version] = block.lines.joined(separator: "\n")
-            listed.append(block.version)
-        }
-        for line in changelog.components(separatedBy: .newlines) {
-            if line.hasPrefix("## ["), let end = line.dropFirst(4).firstIndex(of: "]") {
-                close()
-                block = (String(line[line.index(line.startIndex, offsetBy: 4)..<end]), [])
+        let lines = changelog.components(separatedBy: .newlines)
+        var headers: [(name: String, line: Int)] = []
+        for (line, content) in lines.enumerated() where content.hasPrefix("## [") {
+            let tail = content.dropFirst(4)
+            if let end = tail.firstIndex(of: "]") {
+                headers.append((String(tail[..<end]), line))
             }
-            block?.lines.append(line)
         }
-        close()
-        var versions = previous.map {
-            Self.versions(from: $0, to: current, among: listed.filter { $0 != "Unreleased" })
-        } ?? []
-        if includeUnreleased { versions.insert("Unreleased", at: 0) }
-        let releases = versions
-            .compactMap { version in blocks[version].map { ReleaseNotes.notes(for: version, changelog: $0) } }
-            .filter { !$0.sections.isEmpty }
+        let names = headers.map(\.name).filter { $0 != "Unreleased" }
+        var selected = previous.map { versions(from: $0, to: current, among: names) } ?? []
+        if includeUnreleased { selected.insert("Unreleased", at: 0) }
+
+        var included: [String] = []
+        var summary: String?
         var changes: [ReleaseChange] = []
-        // A hotfix can repeat its base version's entries word for word; the
-        // newest copy is enough.
-        var seenTexts: Set<String> = []
-        for release in releases {
-            let names = release.sections.map { $0.title.trimmingCharacters(in: .whitespaces).lowercased() }
-            // Next to its own Added or Dynamic Island entries, a highlights
-            // list restates them in other words.
-            let highlightsRepeat = names.contains { $0.hasPrefix("added") || $0 == "dynamic island" }
-            for (section, name) in zip(release.sections, names) {
-                // Everything after "Everything from 3.3.3" repeats that release.
-                if name.hasPrefix("everything from") { break }
-                if highlightsRepeat && (name.hasSuffix("highlights") || name == "highlight") { continue }
-                guard let kind = ReleaseChangeKind(section: section.title) else { continue }
-                for text in section.bulletItems where seenTexts.insert(text).inserted {
-                    changes.append(ReleaseChange(
-                        text: text, kind: kind, version: release.version,
-                        features: ReleaseChangeAliases.features(inBullet: text, section: section.title),
-                        alsoAppWide: ReleaseChangeAliases.mentionsAppWide(text)))
-                }
+        var seen = Set<String>()
+        // Only materialise selected blocks. Duplicate headings resolve to
+        // their first occurrence, even when it has no displayable sections.
+        for version in selected {
+            guard let i = headers.firstIndex(where: { $0.name == version }) else { continue }
+            let end = i + 1 == headers.count ? lines.count : headers[i + 1].line
+            let block = lines[headers[i].line..<end].joined(separator: "\n")
+            let notes = ReleaseNotes.notes(for: version, changelog: block)
+            guard !notes.sections.isEmpty else { continue }
+            included.append(notes.version)
+            if summary == nil,
+               let paragraphs = notes.sections.first(where: { $0.title.lowercased() == "summary" })?.paragraphItems,
+               !paragraphs.isEmpty {
+                summary = paragraphs.joined(separator: "\n\n")
+            }
+            appendChanges(from: notes, seen: &seen, to: &changes)
+        }
+        return ReleaseDigest(previousVersion: previous, version: current,
+                             versions: included, summary: summary, changes: changes)
+    }
+
+    private static func appendChanges(from notes: ReleaseNotes, seen: inout Set<String>,
+                                      to changes: inout [ReleaseChange]) {
+        func heading(_ section: ReleaseNoteSection) -> String {
+            section.title.trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        let hasDetails = notes.sections.contains {
+            let title = heading($0)
+            return title.hasPrefix("added") || title == "dynamic island"
+        }
+        for section in notes.sections {
+            let title = heading(section)
+            if title.hasPrefix("everything from") { return }
+            if hasDetails && (title == "highlight" || title.hasSuffix("highlights")) { continue }
+            guard let kind = ReleaseChangeKind(section: title) else { continue }
+            for bullet in section.bulletItems where seen.insert(bullet).inserted {
+                let matches = ReleaseChangeAliases.features(inBullet: bullet, section: section.title)
+                let global = ReleaseChangeAliases.mentionsAppWide(bullet)
+                changes.append(ReleaseChange(text: bullet, kind: kind, version: notes.version,
+                                             features: matches, alsoAppWide: global))
             }
         }
-        let summary = releases.lazy
-            .compactMap { release in
-                release.sections.first { $0.title.lowercased() == "summary" }?.paragraphItems
-            }
-            .first { !$0.isEmpty }?
-            .joined(separator: "\n\n")
-        return ReleaseDigest(previousVersion: previous, version: current,
-                             versions: releases.map(\.version), summary: summary, changes: changes)
     }
 }
 

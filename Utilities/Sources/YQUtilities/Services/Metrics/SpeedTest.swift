@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: own transfer timing and byte counts together and centralise cancellation.
 
 import Combine
 import Foundation
@@ -31,7 +32,20 @@ final class SpeedTest: NSObject, ObservableObject {
         switch phase { case .latency, .download, .upload: return true; default: return false }
     }
 
-    private enum Kind { case none, download, upload }
+    private enum Kind { case download, upload }
+
+    /// One measurement spans all download chunks or a single upload.
+    private struct Window {
+        let kind: Kind
+        let start: TimeInterval
+        var bytes: Int64 = 0
+
+        func megabitsPerSecond(at end: TimeInterval) -> Double {
+            let duration = end - start
+            guard duration > 0 else { return 0 }
+            return max(0, Double(bytes) * 8 / duration / 1_000_000)
+        }
+    }
 
     private let host = "https://speed.cloudflare.com"
     private let sampleSeconds: TimeInterval
@@ -46,10 +60,7 @@ final class SpeedTest: NSObject, ObservableObject {
     private let queue = OperationQueue()
     private var session: URLSession!
     private var task: URLSessionTask?
-    private var kind: Kind = .none           // touched only on `queue`
-    private var transferred: Int64 = 0       // touched only on `queue`
-    private var startedAt: TimeInterval = 0
-    private var finished = false
+    private var window: Window?
     private var generation = 0
     private var cancelTimeBox: (() -> Void)?
 
@@ -82,15 +93,21 @@ final class SpeedTest: NSObject, ObservableObject {
     }
 
     func cancel() {
-        queue.addOperation { [weak self] in
-            guard let self else { return }
-            self.generation += 1
-            self.cancelTimeBox?(); self.cancelTimeBox = nil
-            self.task?.cancel(); self.task = nil
-            self.kind = .none
-            self.finished = true
-            self.setPhase(.idle)   // inside the op, so it orders after any pending transition
-        }
+        queue.addOperation { [weak self] in self?.stop(at: .idle) }
+    }
+
+    private func stop(at terminal: Phase) {
+        generation += 1
+        retireTask(cancel: true)
+        setPhase(terminal)
+    }
+
+    private func retireTask(cancel: Bool) {
+        window = nil
+        cancelTimeBox?()
+        cancelTimeBox = nil
+        if cancel { task?.cancel() }
+        task = nil
     }
 
     private func setPhase(_ phase: Phase) {
@@ -112,7 +129,7 @@ final class SpeedTest: NSObject, ObservableObject {
         task = session.dataTask(with: url) { [weak self] _, response, error in
             guard let self else { return }
             let rtt = (self.clock() - started) * 1000
-            // Continue on the delegate queue so the transfer phase's `kind` is set
+            // Continue on the delegate queue so the transfer window is set
             // there too — otherwise the byte-counting delegate could miss it.
             self.queue.addOperation {
                 guard self.generation == generation else { return }
@@ -130,11 +147,8 @@ final class SpeedTest: NSObject, ObservableObject {
 
     private func startTransfer(_ transfer: Kind) {
         generation += 1
-        kind = transfer
-        transferred = 0
-        finished = false
         setPhase(transfer == .download ? .download : .upload)
-        startedAt = clock()
+        window = Window(kind: transfer, start: clock())
 
         let generation = self.generation
         cancelTimeBox?()   // defensive: never leave a previous time box armed
@@ -148,7 +162,7 @@ final class SpeedTest: NSObject, ObservableObject {
     /// Starts one transfer. Download loops these (each capped under Cloudflare's
     /// limit) until the time box; upload is a single body.
     private func beginChunk() {
-        guard !finished else { return }
+        guard let kind = window?.kind else { return }
         let task: URLSessionTask
         if kind == .download {
             task = session.dataTask(with: URL(string: "\(host)/__down?bytes=\(downloadBytes)")!)
@@ -163,25 +177,15 @@ final class SpeedTest: NSObject, ObservableObject {
     }
 
     private func finishTransfer(timedOut: Bool) {
-        guard !finished else { return }
-        finished = true
-        cancelTimeBox?(); cancelTimeBox = nil
-
-        let elapsed = clock() - startedAt
-        let bytes = transferred
-        if timedOut { task?.cancel() }
-        task = nil
-        let finishedKind = kind
-        kind = .none
-
-        let mbps = elapsed > 0 ? max(0, Double(bytes) * 8 / elapsed / 1_000_000) : 0
-        DispatchQueue.main.async {
-            if finishedKind == .download { self.downloadMbps = mbps } else { self.uploadMbps = mbps }
-        }
-
-        if finishedKind == .download {
+        guard let current = window else { return }
+        let rate = current.megabitsPerSecond(at: clock())
+        retireTask(cancel: timedOut)
+        switch current.kind {
+        case .download:
+            DispatchQueue.main.async { self.downloadMbps = rate }
             startTransfer(.upload)
-        } else {
+        case .upload:
+            DispatchQueue.main.async { self.uploadMbps = rate }
             setPhase(.done)
         }
     }
@@ -192,12 +196,7 @@ final class SpeedTest: NSObject, ObservableObject {
     }
 
     private func fail(_ error: Error) {
-        generation += 1
-        finished = true
-        cancelTimeBox?(); cancelTimeBox = nil
-        task?.cancel(); task = nil
-        kind = .none
-        setPhase(.failed(error.localizedDescription))
+        stop(at: .failed(error.localizedDescription))
     }
 }
 
@@ -205,7 +204,7 @@ extension SpeedTest: URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard dataTask === task, kind != .none, !finished else {
+        guard dataTask === task, window != nil else {
             completionHandler(.cancel)
             return
         }
@@ -218,24 +217,24 @@ extension SpeedTest: URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        if dataTask === task, kind == .download { transferred += Int64(data.count) }
+        if dataTask === task, window?.kind == .download { window?.bytes += Int64(data.count) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
                     totalBytesExpectedToSend: Int64) {
-        if task === self.task, kind == .upload { transferred = totalBytesSent }
+        if task === self.task, window?.kind == .upload { window?.bytes = totalBytesSent }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         // Ignore a stale completion from a task we already moved past (e.g. the
         // download chunk the time box just cancelled, arriving after upload began).
-        guard task === self.task, kind != .none else { return }
-        if let error = error as NSError?, error.code != NSURLErrorCancelled, transferred == 0 {
+        guard task === self.task, let window else { return }
+        if let error = error as NSError?, error.code != NSURLErrorCancelled, window.bytes == 0 {
             fail(error)
             return
         }
-        if kind == .download, !finished {
+        if window.kind == .download {
             beginChunk()   // keep the pipe full until the time box
         } else {
             finishTransfer(timedOut: false)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 
@@ -22,24 +23,23 @@ enum ImageThumbnailer {
     }
 
     private static func thumbnail(for url: URL, pointSize: CGFloat, scale: CGFloat) -> NSImage? {
-        guard let thumbnail = Downsampler.thumbnail(
-            at: url, maxPixelSize: CGFloat(pixelSize(for: pointSize, scale: scale))
-        ) else { return nil }
-        return image(thumbnail, scale: scale)
+        decode(pointSize: pointSize, scale: scale) { Downsampler.thumbnail(at: url, maxPixelSize: $0) }
     }
 
     static func thumbnail(data: Data, pointSize: CGFloat, scale: CGFloat) -> NSImage? {
-        guard let thumbnail = Downsampler.thumbnail(
-            from: data, maxPixelSize: CGFloat(pixelSize(for: pointSize, scale: scale))
-        ) else { return nil }
-        return image(thumbnail, scale: scale)
+        decode(pointSize: pointSize, scale: scale) { Downsampler.thumbnail(from: data, maxPixelSize: $0) }
     }
 
-    /// The downsample is shared; only the point size differs per caller.
-    private static func image(_ thumbnail: Downsampler.Thumbnail, scale: CGFloat) -> NSImage {
-        NSImage(cgImage: thumbnail.cgImage,
-                size: NSSize(width: CGFloat(thumbnail.cgImage.width) / scale,
-                             height: CGFloat(thumbnail.cgImage.height) / scale))
+    private static func decode(pointSize: CGFloat, scale: CGFloat,
+                               load: (CGFloat) -> Downsampler.Thumbnail?) -> NSImage? {
+        let limit = CGFloat(pixelSize(for: pointSize, scale: scale))
+        return load(limit).map { image($0.cgImage, scale: scale) }
+    }
+
+    // Still images and video frames both use the actual decoded dimensions.
+    static func image(_ bitmap: CGImage, scale: CGFloat) -> NSImage {
+        let size = CGSize(width: CGFloat(bitmap.width) / scale, height: CGFloat(bitmap.height) / scale)
+        return NSImage(cgImage: bitmap, size: size)
     }
 
     static func thumbnail(for image: NSImage, pointSize: CGFloat = defaultPointSize) -> NSImage? {

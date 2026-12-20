@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: keep the duration and sample identity in one optional window.
 
 import Foundation
 
@@ -13,8 +14,7 @@ struct SustainedAlertGate {
     /// How long the reading has to hold.
     static let sustainedSeconds: TimeInterval = 12
 
-    private var heldSince: TimeInterval?
-    private var lastReadingAt: TimeInterval?
+    private var window: (start: TimeInterval, latest: TimeInterval)?
 
     /// `readAt` is when the metric was actually read. The monitor keeps
     /// serving the last reading in between reads, and counting those repeats
@@ -28,17 +28,11 @@ struct SustainedAlertGate {
             reset()
             return false
         }
-        guard readAt != lastReadingAt else { return false }
-        lastReadingAt = readAt
-        guard let since = heldSince else {
-            heldSince = readAt
-            return false
-        }
-        return readAt - since >= Self.sustainedSeconds
+        guard window?.latest != readAt else { return false }
+        let start = window?.start ?? readAt
+        window = (start, readAt)
+        return readAt - start >= Self.sustainedSeconds
     }
 
-    mutating func reset() {
-        heldSince = nil
-        lastReadingAt = nil
-    }
+    mutating func reset() { window = nil }
 }

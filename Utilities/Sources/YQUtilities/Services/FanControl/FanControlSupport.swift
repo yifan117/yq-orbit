@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import Foundation
 
@@ -187,11 +188,10 @@ enum FanControlPolicy {
     }
 
     static func fanCount(from value: Double) -> Int? {
-        guard value.isFinite else { return nil }
-        let rounded = value.rounded()
-        guard abs(value - rounded) < 0.001 else { return nil }
-        let count = Int(rounded)
-        return (1...maximumFanCount).contains(count) ? count : nil
+        guard let count = Int(exactly: value.rounded()),
+              (1...maximumFanCount).contains(count),
+              abs(Double(count) - value) < 0.001 else { return nil }
+        return count
     }
 
     static func validBounds(minimum: Double, maximum: Double) -> Bool {
@@ -238,146 +238,124 @@ enum FanControlPolicy {
     }
 
     static func validCurves(_ curves: [FanControlCurve]) -> Bool {
-        guard (1...maximumCurveCount).contains(curves.count),
-              Set(curves.map(\.sensor)).count == curves.count else { return false }
-        return curves.allSatisfy(validCurve)
+        guard (1...maximumCurveCount).contains(curves.count) else { return false }
+        var seen = Set<FanControlTemperatureSource>()
+        return curves.allSatisfy { seen.insert($0.sensor).inserted && validCurve($0) }
     }
 
     static func validCurve(_ curve: FanControlCurve) -> Bool {
-        guard (minimumCurvePointCount...maximumCurvePointCount).contains(curve.points.count) else {
-            return false
+        let points = curve.points
+        let temperatures = minimumCurveTemperature...maximumCurveTemperature
+        guard (minimumCurvePointCount...maximumCurvePointCount).contains(points.count),
+              points.allSatisfy({ temperatures.contains($0.temperature) && validCoolingLevel($0.coolingLevel) })
+        else { return false }
+        return segments(points).allSatisfy { $0.span > 0 && $0.start.coolingLevel <= $0.end.coolingLevel }
+    }
+
+    private struct Segment {
+        let start: FanControlCurvePoint
+        let end: FanControlCurvePoint
+        var span: Int { end.temperature - start.temperature }
+
+        func level(at temperature: Double) -> Double {
+            let fraction = (temperature - Double(start.temperature)) / Double(span)
+            let rise = end.coolingLevel - start.coolingLevel
+            return Double(start.coolingLevel) + Double(rise) * fraction
         }
-        for (index, point) in curve.points.enumerated() {
-            guard (minimumCurveTemperature...maximumCurveTemperature).contains(point.temperature),
-                  validCoolingLevel(point.coolingLevel) else { return false }
-            if index > 0 {
-                let previous = curve.points[index - 1]
-                guard point.temperature > previous.temperature,
-                      point.coolingLevel >= previous.coolingLevel else { return false }
-            }
-        }
-        return true
+    }
+
+    private static func segments(_ points: [FanControlCurvePoint]) -> some Sequence<Segment> {
+        zip(points, points.dropFirst()).lazy.map { Segment(start: $0, end: $1) }
+    }
+
+    private static func editorPoint(_ temperature: Int, _ level: Double) -> FanControlCurvePoint {
+        let units = (level / Double(coolingLevelStep)).rounded()
+        return .init(temperature: temperature, coolingLevel: Int(units) * coolingLevelStep)
     }
 
     static func nextCurvePoint(for points: [FanControlCurvePoint]) -> FanControlCurvePoint? {
-        guard points.count < maximumCurvePointCount,
-              let first = points.first,
-              let last = points.last else { return nil }
-        var best: (index: Int, gap: Int)?
-        for index in 1..<points.count {
-            let gap = points[index].temperature - points[index - 1].temperature
-            if gap > 1, gap > (best?.gap ?? 0) { best = (index, gap) }
+        guard points.count < maximumCurvePointCount, var hot = points.last,
+              var cold = points.first else { return nil }
+        // Keep the first of equally wide intervals. For odd widths the two
+        // coordinates round independently in the automatic point editor.
+        let widest = segments(points).reduce(nil as Segment?) { best, next in
+            next.span > (best?.span ?? 1) ? next : best
         }
-        if let best {
-            let lower = points[best.index - 1]
-            let upper = points[best.index]
-            let temperature = lower.temperature + best.gap / 2
-            let rawLevel = Double(lower.coolingLevel + upper.coolingLevel) / 2
-            let level = Int((rawLevel / Double(coolingLevelStep)).rounded())
-                * coolingLevelStep
-            return FanControlCurvePoint(temperature: temperature, coolingLevel: level)
+        if let gap = widest {
+            return editorPoint(gap.start.temperature + gap.span / 2,
+                               Double(gap.start.coolingLevel + gap.end.coolingLevel) / 2)
         }
-        if last.temperature < maximumCurveTemperature {
-            return FanControlCurvePoint(
-                temperature: min(maximumCurveTemperature, last.temperature + 10),
-                coolingLevel: last.coolingLevel
-            )
+        if hot.temperature < maximumCurveTemperature {
+            hot.temperature = min(hot.temperature + 10, maximumCurveTemperature)
+            return hot
         }
-        if first.temperature > minimumCurveTemperature {
-            return FanControlCurvePoint(
-                temperature: max(minimumCurveTemperature, first.temperature - 10),
-                coolingLevel: first.coolingLevel
-            )
-        }
-        return nil
+        guard cold.temperature > minimumCurveTemperature else { return nil }
+        cold.temperature = max(cold.temperature - 10, minimumCurveTemperature)
+        return cold
     }
 
     static func addingCurvePoint(to points: [FanControlCurvePoint]) -> [FanControlCurvePoint]? {
         guard let point = nextCurvePoint(for: points) else { return nil }
-        var updated = points
-        updated.append(point)
-        updated.sort { $0.temperature < $1.temperature }
-        guard validCurve(FanControlCurve(sensor: .hottestSoC, points: updated)) else { return nil }
-        return updated
+        let result = (points + [point]).sorted { $0.temperature < $1.temperature }
+        return validCurve(.init(sensor: .hottestSoC, points: result)) ? result : nil
     }
 
     static func addingCurvePoint(to points: [FanControlCurvePoint],
                                  at temperature: Int) -> [FanControlCurvePoint]? {
-        guard points.count < maximumCurvePointCount,
-              let index = points.firstIndex(where: { $0.temperature > temperature }),
-              index > 0 else { return nil }
-        let lower = points[index - 1]
-        let upper = points[index]
-        guard lower.temperature < temperature else { return nil }
-
-        let progress = Double(temperature - lower.temperature)
-            / Double(upper.temperature - lower.temperature)
-        let level = Double(lower.coolingLevel) + Double(upper.coolingLevel - lower.coolingLevel) * progress
-        let steppedLevel = Int((level / Double(coolingLevelStep)).rounded()) * coolingLevelStep
-        var updated = points
-        updated.insert(FanControlCurvePoint(temperature: temperature, coolingLevel: steppedLevel), at: index)
-        return updated
+        guard points.count < maximumCurvePointCount else { return nil }
+        let left = points.prefix { $0.temperature <= temperature }
+        let right = points.dropFirst(left.count)
+        guard let a = left.last, let b = right.first, a.temperature != temperature else { return nil }
+        let level = Segment(start: a, end: b).level(at: Double(temperature))
+        return Array(left) + [editorPoint(temperature, level)] + right
     }
 
     static func curveCoolingLevel(curves: [FanControlCurve],
                                   temperatures: [FanControlTemperatureReading],
                                   gpuPoweredDown: Bool = false,
                                   previousLevel: Int? = nil) -> Int? {
-        guard let requested = evaluatedCurveCoolingLevel(curves: curves,
-                                                         temperatures: temperatures,
-                                                         gpuPoweredDown: gpuPoweredDown) else { return nil }
-        guard let previousLevel, requested < previousLevel else { return requested }
-        let warmerReadings = temperatures.map {
-            FanControlTemperatureReading(source: $0.source,
-                                         celsius: $0.celsius + curveHysteresis)
-        }
-        guard let held = evaluatedCurveCoolingLevel(curves: curves,
-                                                    temperatures: warmerReadings,
-                                                    gpuPoweredDown: gpuPoweredDown) else { return nil }
-        return min(previousLevel, max(requested, held))
-    }
-
-    private static func evaluatedCurveCoolingLevel(curves: [FanControlCurve],
-                                                   temperatures: [FanControlTemperatureReading],
-                                                   gpuPoweredDown: Bool) -> Int? {
         guard validCurves(curves) else { return nil }
-        let values = Dictionary(temperatures.map { ($0.source, $0.celsius) },
-                                uniquingKeysWith: { _, newest in newest })
-        var levels: [Int] = []
-        for curve in curves {
-            if curve.sensor == .hottestGPU, gpuPoweredDown, values[.hottestGPU] == nil {
-                levels.append(curve.points[0].coolingLevel)
-                continue
+        var latest = [FanControlTemperatureSource: Double]()
+        for reading in temperatures { latest[reading.source] = reading.celsius }
+
+        // A missing sensor invalidates the entire request. Only a confirmed
+        // sleeping GPU may use the low endpoint without a reading.
+        func demand(offset: Double) -> Int? {
+            var peak = minimumCoolingLevel
+            for curve in curves {
+                if let sample = latest[curve.sensor] {
+                    let celsius = sample + offset
+                    guard validTemperature(celsius) else { return nil }
+                    peak = max(peak, interpolatedCoolingLevel(points: curve.points, temperature: celsius))
+                } else if gpuPoweredDown && curve.sensor == .hottestGPU {
+                    peak = max(peak, curve.points[0].coolingLevel)
+                } else {
+                    return nil
+                }
             }
-            guard let temperature = values[curve.sensor], validTemperature(temperature) else {
-                return nil
-            }
-            levels.append(interpolatedCoolingLevel(points: curve.points,
-                                                   temperature: temperature))
+            return peak
         }
-        return levels.max()
+
+        guard let level = demand(offset: 0) else { return nil }
+        guard let previousLevel, previousLevel > level else { return level }
+        // Re-evaluate only for a decrease. A high reading may become invalid
+        // after the offset even when the actual sample was safe to use.
+        guard let warm = demand(offset: curveHysteresis) else { return nil }
+        return max(level, min(previousLevel, warm))
     }
 
     static func interpolatedCoolingLevel(points: [FanControlCurvePoint],
                                          temperature: Double) -> Int {
-        guard let first = points.first, let last = points.last else {
-            return minimumCoolingLevel
-        }
+        guard let first = points.first, let last = points.last else { return minimumCoolingLevel }
         if temperature <= Double(first.temperature) { return first.coolingLevel }
-        if temperature >= Double(last.temperature) { return last.coolingLevel }
-        for index in 1..<points.count {
-            let upper = points[index]
-            guard temperature <= Double(upper.temperature) else { continue }
-            let lower = points[index - 1]
-            let progress = (temperature - Double(lower.temperature))
-                / Double(upper.temperature - lower.temperature)
-            let raw = Double(lower.coolingLevel)
-                + Double(upper.coolingLevel - lower.coolingLevel) * progress
-            let stepped = Int(ceil(raw / Double(coolingLevelStep) - 1e-9))
-                * coolingLevelStep
-            return min(maximumCoolingLevel, max(minimumCoolingLevel, stepped))
-        }
-        return last.coolingLevel
+        guard temperature < Double(last.temperature),
+              let segment = segments(points).first(where: { Double($0.end.temperature) >= temperature })
+        else { return last.coolingLevel }
+        // Cooling rounds up, unlike point editing. Ignore floating point
+        // residue at a step boundary.
+        let units = segment.level(at: temperature) / Double(coolingLevelStep)
+        let level = Int((units - 1e-9).rounded(.up)) * coolingLevelStep
+        return min(max(level, minimumCoolingLevel), maximumCoolingLevel)
     }
 
     static func validTemperature(_ value: Double) -> Bool {
@@ -390,13 +368,34 @@ enum FanControlPolicy {
     static func gpuIsPoweredDown(modelIdentifier: String?,
                                  readings: [(key: String, value: Double?)]) -> Bool {
         guard modelIdentifier == "MacBookPro18,3", readings.count == 4 else { return false }
-        let answers = readings.compactMap { reading in
-            reading.value.map { (reading.key, $0) }
+        var missing: Set<String> = ["Tg04", "Tg05", "Tg0C", "Tg0D"]
+        for (key, sample) in readings {
+            guard let sample, missing.remove(key) != nil else { return false }
+            switch key {
+            case "Tg04", "Tg0C": if sample != 0 { return false }
+            default: if (sample * 10).rounded() != 92 { return false }
+            }
         }
-        let values = Dictionary(answers, uniquingKeysWith: { _, latest in latest })
-        guard values["Tg04"] == 0, values["Tg0C"] == 0,
-              let tg05 = values["Tg05"], let tg0D = values["Tg0D"] else { return false }
-        return (tg05 * 10).rounded() == 92 && (tg0D * 10).rounded() == 92
+        return missing.isEmpty
+    }
+
+    private struct TemperatureStats {
+        var count = 0
+        var total = 0.0
+        var peak = 0.0
+
+        mutating func include(_ value: Double) {
+            count += 1
+            total += value
+            peak = max(peak, value)
+        }
+
+        func readings(average: FanControlTemperatureSource,
+                      hottest: FanControlTemperatureSource) -> [FanControlTemperatureReading] {
+            guard count > 0 else { return [] }
+            return [.init(source: average, celsius: total / Double(count)),
+                    .init(source: hottest, celsius: peak)]
+        }
     }
 
     static func aggregatedTemperatures(
@@ -404,45 +403,26 @@ enum FanControlPolicy {
         gpuReadings: [Double],
         platform: CPUTemperaturePlatform
     ) -> [FanControlTemperatureReading] {
-        let validCPU = cpuReadings.filter {
-            $0.value >= TemperatureSensorSelector.minimumChipTemperature
-                && validTemperature($0.value)
+        func usable(_ value: Double) -> Bool {
+            validTemperature(value) && value >= TemperatureSensorSelector.minimumChipTemperature
         }
-        let preferredCPU = validCPU.filter {
-            TemperatureSensorSelector.isCPUCoreKey($0.key, platform: platform)
+        var cpu = TemperatureStats()
+        let mapped = TemperatureSensorSelector.hasCPUCoreSet(platform: platform)
+        for (key, sample) in cpuReadings where usable(sample) {
+            let accept = mapped ? TemperatureSensorSelector.isCPUCoreKey(key, platform: platform)
+                                : platform == .generic
+            if accept { cpu.include(sample) }
         }
-        let cpu: [Double]
-        if TemperatureSensorSelector.hasCPUCoreSet(platform: platform) {
-            cpu = preferredCPU.map(\.value)
-        } else if platform == .generic {
-            cpu = validCPU.map(\.value)
-        } else {
-            cpu = []
+        var chip = cpu
+        var gpuPeak: Double?
+        for sample in gpuReadings where usable(sample) {
+            chip.include(sample)
+            gpuPeak = max(sample, gpuPeak ?? sample)
         }
-        let gpu = gpuReadings.filter {
-            $0 >= TemperatureSensorSelector.minimumChipTemperature && validTemperature($0)
-        }
-        let soc = cpu + gpu
-
-        var readings: [FanControlTemperatureReading] = []
-        if !soc.isEmpty {
-            readings.append(.init(source: .averageSoC,
-                                  celsius: soc.reduce(0, +) / Double(soc.count)))
-            if let hottest = soc.max() {
-                readings.append(.init(source: .hottestSoC, celsius: hottest))
-            }
-        }
-        if !cpu.isEmpty {
-            readings.append(.init(source: .averageCPU,
-                                  celsius: cpu.reduce(0, +) / Double(cpu.count)))
-            if let hottest = cpu.max() {
-                readings.append(.init(source: .hottestCPU, celsius: hottest))
-            }
-        }
-        if let hottest = gpu.max() {
-            readings.append(.init(source: .hottestGPU, celsius: hottest))
-        }
-        return readings
+        var result = chip.readings(average: .averageSoC, hottest: .hottestSoC)
+        result += cpu.readings(average: .averageCPU, hottest: .hottestCPU)
+        if let gpuPeak { result.append(.init(source: .hottestGPU, celsius: gpuPeak)) }
+        return result
     }
 
     static func telemetryReadings(expectedCount: Int,
@@ -483,69 +463,57 @@ enum FanControlPolicy {
 }
 
 enum SMCValueCodec {
-    static func decode(_ bytes: [UInt8], type: String) -> Double? {
-        switch type {
-        case "flt " where bytes.count == 4:
-            let bits = UInt32(bytes[0])
-                | UInt32(bytes[1]) << 8
-                | UInt32(bytes[2]) << 16
-                | UInt32(bytes[3]) << 24
-            let value = Double(Float32(bitPattern: bits))
-            return value.isFinite ? value : nil
-        case "fpe2" where bytes.count == 2:
-            let raw = UInt16(bytes[0]) << 8 | UInt16(bytes[1])
-            return Double(raw) / 4.0
-        case "sp78" where bytes.count == 2:
-            let raw = UInt16(bytes[0]) << 8 | UInt16(bytes[1])
-            return Double(Int16(bitPattern: raw)) / 256.0
-        case "ui8 " where bytes.count == 1:
-            return Double(bytes[0])
-        case "ui16" where bytes.count == 2:
-            return Double(UInt16(bytes[0]) << 8 | UInt16(bytes[1]))
-        case "ui32" where bytes.count == 4:
-            return Double(UInt32(bytes[0]) << 24
-                          | UInt32(bytes[1]) << 16
-                          | UInt32(bytes[2]) << 8
-                          | UInt32(bytes[3]))
-        case "ioft" where bytes.count == 8:
-            var raw: UInt64 = 0
-            for (offset, byte) in bytes.enumerated() {
-                raw |= UInt64(byte) << UInt64(offset * 8)
+    // Type tags include padding. Only the float and ioft formats use
+    // little-endian storage. Validate the width before interpreting bits.
+    private enum Format: String {
+        case float = "flt ", quarter = "fpe2", signed = "sp78"
+        case byte = "ui8 ", word = "ui16", long = "ui32", fixed = "ioft"
+
+        var width: Int {
+            switch self {
+            case .byte: return 1
+            case .word, .signed, .quarter: return 2
+            case .long, .float: return 4
+            case .fixed: return 8
             }
-            return Double(raw) / 65_536.0
-        default:
-            return nil
+        }
+    }
+
+    static func decode(_ bytes: [UInt8], type: String) -> Double? {
+        guard let format = Format(rawValue: type), bytes.count == format.width else { return nil }
+        func append(_ bits: UInt64, _ byte: UInt8) -> UInt64 { (bits << 8) | UInt64(byte) }
+        switch format {
+        case .float:
+            let bits = bytes.reversed().reduce(0, append)
+            let sample = Float(bitPattern: UInt32(bits))
+            return sample.isFinite ? Double(sample) : nil
+        case .fixed:
+            return Double(bytes.reversed().reduce(0, append)) / 65536
+        case .signed:
+            return Double(Int16(truncatingIfNeeded: bytes.reduce(0, append))) / 256
+        case .quarter:
+            return Double(bytes.reduce(0, append)) / 4
+        case .byte, .word, .long:
+            return Double(bytes.reduce(0, append))
         }
     }
 
     static func encode(_ value: Double, type: String, size: Int) -> [UInt8]? {
-        guard value.isFinite, value >= 0 else { return nil }
-        switch type {
-        case "flt " where size == 4:
-            let float = Float32(value)
-            guard float.isFinite else { return nil }
-            let bits = float.bitPattern
-            return [UInt8(bits & 0xff), UInt8((bits >> 8) & 0xff),
-                    UInt8((bits >> 16) & 0xff), UInt8((bits >> 24) & 0xff)]
-        case "fpe2" where size == 2:
-            let scaled = (value * 4).rounded()
-            guard scaled <= Double(UInt16.max) else { return nil }
-            let raw = UInt16(scaled)
-            return [UInt8((raw >> 8) & 0xff), UInt8(raw & 0xff)]
-        case "ui8 " where size == 1:
-            guard value.rounded() == value, value <= Double(UInt8.max) else { return nil }
-            return [UInt8(value)]
-        case "ui16" where size == 2:
-            guard value.rounded() == value, value <= Double(UInt16.max) else { return nil }
-            let raw = UInt16(value)
-            return [UInt8((raw >> 8) & 0xff), UInt8(raw & 0xff)]
-        case "ui32" where size == 4:
-            guard value.rounded() == value, value <= Double(UInt32.max) else { return nil }
-            let raw = UInt32(value)
-            return [UInt8((raw >> 24) & 0xff), UInt8((raw >> 16) & 0xff),
-                    UInt8((raw >> 8) & 0xff), UInt8(raw & 0xff)]
-        default:
-            return nil
+        guard let format = Format(rawValue: type), size == format.width,
+              value.isFinite, value >= 0 else { return nil }
+        func bytes<T: FixedWidthInteger>(_ word: T?) -> [UInt8]? {
+            guard let word else { return nil }
+            return withUnsafeBytes(of: word) { Array($0) }
+        }
+        switch format {
+        case .float:
+            let sample = Float(value)
+            return sample.isFinite ? bytes(sample.bitPattern.littleEndian) : nil
+        case .quarter: return bytes(UInt16(exactly: (value * 4).rounded())?.bigEndian)
+        case .byte: return bytes(UInt8(exactly: value))
+        case .word: return bytes(UInt16(exactly: value)?.bigEndian)
+        case .long: return bytes(UInt32(exactly: value)?.bigEndian)
+        case .signed, .fixed: return nil
         }
     }
 }

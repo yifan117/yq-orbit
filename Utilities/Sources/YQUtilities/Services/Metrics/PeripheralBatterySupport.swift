@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: resolve composite HID priority and decode connected Bluetooth accessories.
 
 import Foundation
 
@@ -146,46 +147,39 @@ enum PeripheralBatterySupport {
                      primaryUsagePage: Int?,
                      primaryUsage: Int?,
                      usagePairs: [[String: Any]]) -> PeripheralBatteryKind {
-        let normalized = [product, minorType]
-            .compactMap { $0 }
-            .joined(separator: " ")
-            .lowercased()
-        if normalized.contains("keyboard") { return .keyboard }
-        if normalized.contains("mouse") { return .mouse }
-        if normalized.contains("trackpad") || normalized.contains("track pad") { return .trackpad }
-        if normalized.contains("airpods")
-            || normalized.contains("headphone")
-            || normalized.contains("headset")
-            || normalized.contains("buds") {
-            return .audio
+        let label = (product + " " + (minorType ?? "")).lowercased()
+        let rules: [(PeripheralBatteryKind, [String])] = [
+            (.keyboard, ["keyboard"]), (.mouse, ["mouse"]), (.trackpad, ["trackpad", "track pad"]),
+            (.audio, ["airpods", "headphone", "headset", "buds"])
+        ]
+        for (category, terms) in rules where terms.contains(where: { label.contains($0) }) {
+            return category
         }
 
-        var usages: [(page: Int, usage: Int)] = []
-        if let primaryUsagePage, let primaryUsage {
-            usages.append((primaryUsagePage, primaryUsage))
-        }
-        for pair in usagePairs {
-            let page = int(from: pair["DeviceUsagePage"])
-                ?? int(from: pair["PrimaryUsagePage"])
-                ?? int(from: pair["UsagePage"])
-            let usage = int(from: pair["DeviceUsage"])
-                ?? int(from: pair["PrimaryUsage"])
-                ?? int(from: pair["Usage"])
-            if let page, let usage {
-                usages.append((page, usage))
+        // Explicit product labels outrank HID reports. A composite device
+        // can report several usages, with mouse taking highest priority.
+        var best = PeripheralBatteryKind.device
+        func consider(_ page: Int?, _ usage: Int?) {
+            guard let page, let usage else { return }
+            switch (page, usage) {
+            case (1, 2): best = .mouse
+            case (1, 6), (7, _): best = .keyboard
+            case (13, 5) where best == .device: best = .trackpad
+            default: break
             }
         }
-
-        if usages.contains(where: { $0.page == 1 && $0.usage == 2 }) {
-            return .mouse
+        consider(primaryUsagePage, primaryUsage)
+        for pair in usagePairs {
+            if best == .mouse { break }
+            func field(_ key: String) -> Int? {
+                for prefix in ["Device", "Primary", ""] {
+                    if let value = int(from: pair[prefix + key]) { return value }
+                }
+                return nil
+            }
+            consider(field("UsagePage"), field("Usage"))
         }
-        if usages.contains(where: { ($0.page == 1 && $0.usage == 6) || $0.page == 7 }) {
-            return .keyboard
-        }
-        if usages.contains(where: { $0.page == 13 && $0.usage == 5 }) {
-            return .trackpad
-        }
-        return .device
+        return best
     }
 
     static func shouldInclude(name: String?, isBuiltIn: Bool, percent: Int?) -> Bool {
@@ -194,37 +188,19 @@ enum PeripheralBatterySupport {
     }
 
     static func bluetoothDevices(fromSystemProfilerJSON data: Data) -> [PeripheralBatteryDevice] {
-        var devices: [PeripheralBatteryDevice] = []
-        for (name, properties) in connectedBluetoothEntries(from: data) {
-            guard let percent = bluetoothPercent(in: properties) else { continue }
-            let minorType = string(from: properties["device_minorType"])
-            let kind = kind(product: name,
-                            minorType: minorType,
-                            primaryUsagePage: nil,
-                            primaryUsage: nil,
-                            usagePairs: [])
-            let id = string(from: properties["device_address"])
-                .map { "Bluetooth:\($0)" }
-                ?? "BluetoothName:\(name.lowercased())"
-            devices.append(PeripheralBatteryDevice(id: id,
-                                                   name: name,
-                                                   percent: percent,
-                                                   kind: kind))
+        let devices = connectedBluetoothEntries(from: data).compactMap { entry -> PeripheralBatteryDevice? in
+            guard let level = bluetoothPercent(in: entry.properties) else { return nil }
+            let address = string(from: entry.properties["device_address"])
+            let id = address.map { "Bluetooth:" + $0 } ?? "BluetoothName:" + entry.name.lowercased()
+            return PeripheralBatteryDevice(id: id, name: entry.name, percent: level, kind: entry.kind)
         }
         return sorted(devices)
     }
 
     static func bluetoothKindsByName(fromSystemProfilerJSON data: Data) -> [String: PeripheralBatteryKind] {
-        var result: [String: PeripheralBatteryKind] = [:]
-        for (name, properties) in connectedBluetoothEntries(from: data) {
-            let minorType = string(from: properties["device_minorType"])
-            result[normalizedBluetoothName(name)] = kind(product: name,
-                                                         minorType: minorType,
-                                                         primaryUsagePage: nil,
-                                                         primaryUsage: nil,
-                                                         usagePairs: [])
+        connectedBluetoothEntries(from: data).reduce(into: [:]) { kinds, entry in
+            kinds[normalizedBluetoothName(entry.name)] = entry.kind
         }
-        return result
     }
 
     static func mergingBluetoothReadings(_ readings: [BluetoothBatteryReading],
@@ -256,28 +232,28 @@ enum PeripheralBatterySupport {
         return sorted(result)
     }
 
-    private static func connectedBluetoothEntries(from data: Data) -> [(String, [String: Any])] {
-        guard !data.isEmpty,
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let controllers = root["SPBluetoothDataType"] as? [Any] else {
-            return []
+    private struct Accessory {
+        let name: String
+        let properties: [String: Any]
+        var kind: PeripheralBatteryKind {
+            PeripheralBatterySupport.kind(product: name,
+                                          minorType: PeripheralBatterySupport.string(from: properties["device_minorType"]),
+                                          primaryUsagePage: nil, primaryUsage: nil, usagePairs: [])
         }
+    }
 
-        var entries: [(String, [String: Any])] = []
-        for controllerValue in controllers {
-            guard let controller = dictionary(from: controllerValue),
-                  let connected = controller["device_connected"] as? [Any] else {
-                continue
-            }
-            for entryValue in connected {
-                guard let entry = dictionary(from: entryValue) else { continue }
-                for (name, propertiesValue) in entry {
-                    guard let properties = dictionary(from: propertiesValue) else { continue }
-                    entries.append((name, properties))
+    private static func connectedBluetoothEntries(from data: Data) -> [Accessory] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let controllers = root["SPBluetoothDataType"] as? [Any] else { return [] }
+
+        return controllers.compactMap(dictionary).flatMap { controller -> [Accessory] in
+            let entries = controller["device_connected"] as? [Any] ?? []
+            return entries.compactMap(dictionary).flatMap { names in
+                names.compactMap { name, raw in
+                    dictionary(from: raw).map { Accessory(name: name, properties: $0) }
                 }
             }
         }
-        return entries
     }
 
     private static func normalizedBluetoothName(_ name: String) -> String {
@@ -285,23 +261,13 @@ enum PeripheralBatterySupport {
     }
 
     private static func bluetoothPercent(in properties: [String: Any]) -> Int? {
-        for key in ["device_batteryLevelMain", "device_batteryLevel"] {
-            if let percent = percent(from: properties[key]) {
-                return percent
-            }
+        let prefix = "device_batteryLevel"
+        if let main = percent(from: properties[prefix + "Main"]) ?? percent(from: properties[prefix]) {
+            return main
         }
-
-        let partKeys = [
-            "device_batteryLevelLeft",
-            "device_batteryLevelRight",
-            "device_batteryLevelCase",
-        ]
-        var values = partKeys.compactMap { percent(from: properties[$0]) }
-        let knownKeys = Set(partKeys + ["device_batteryLevelMain", "device_batteryLevel"])
-        values += properties
-            .filter { key, _ in key.hasPrefix("device_batteryLevel") && !knownKeys.contains(key) }
-            .compactMap { percent(from: $0.value) }
-        return values.min()
+        return properties.compactMap { key, value in
+            key.hasPrefix(prefix) ? percent(from: value) : nil
+        }.min()
     }
 
     private static func dictionary(from value: Any) -> [String: Any]? {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: unify process sampling reservations and counter baselines.
 
 import AppKit
 import Foundation
@@ -51,15 +52,10 @@ final class ProcessUsageService {
     private let memoryCacheFreshSeconds: TimeInterval = 8
     private let staleCacheSeconds: TimeInterval = 18
     private let maximumCachedRows = 60
-    private var cpuCache: CachedRows?
-    private var memoryCache: CachedRows?
-    private var gpuCache: CachedRows?
-    private var energyCache: CachedRows?
-    private var networkCache: CachedRows?
-    private var cpuLoading = false
-    private var memoryLoading = false
-    private var gpuLoading = false
-    private var energyLoading = false
+    // All snapshots and sampling reservations are protected by cacheLock.
+    // Network uses a renewable lease instead of a synchronous reservation.
+    private var snapshots: [BreakdownKind: CachedRows] = [:]
+    private var sampling: Set<BreakdownKind> = []
     private var networkLoading = false
     private var networkLeaseExpiresAt: TimeInterval = 0
     private var networkDeltaTracker = NetworkProcessDeltaTracker()
@@ -73,15 +69,7 @@ final class ProcessUsageService {
         let now = ProcessInfo.processInfo.systemUptime
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        let cache: CachedRows?
-        switch kind {
-        case .cpu: cache = cpuCache
-        case .gpu: cache = gpuCache
-        case .memory: cache = memoryCache
-        case .energy: cache = energyCache
-        case .network: cache = networkCache
-        }
-        return limitedRows(cache, limit: limit, now: now, maxAge: maxAge)
+        return limitedRows(snapshots[kind], limit: limit, now: now, maxAge: maxAge)
     }
 
     func top(_ kind: BreakdownKind,
@@ -110,11 +98,7 @@ final class ProcessUsageService {
 
     func clearCachedRows() {
         cacheLock.lock()
-        cpuCache = nil
-        memoryCache = nil
-        gpuCache = nil
-        energyCache = nil
-        networkCache = nil
+        snapshots.removeAll()
         cacheLock.unlock()
     }
 
@@ -122,7 +106,7 @@ final class ProcessUsageService {
         let now = ProcessInfo.processInfo.systemUptime
         cacheLock.lock()
         networkLeaseExpiresAt = NetworkProcessSamplingPolicy.renewedLease(now: now)
-        if networkCache?.rows.isEmpty ?? true {
+        if snapshots[.network]?.rows.isEmpty ?? true {
             networkLoading = true
         }
         cacheLock.unlock()
@@ -152,7 +136,7 @@ final class ProcessUsageService {
         let now = ProcessInfo.processInfo.systemUptime
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        let hasCachedRows = networkCache?.rows.isEmpty == false
+        let hasCachedRows = snapshots[.network]?.rows.isEmpty == false
         return networkMonitoringActive(now: now) && networkLoading && !hasCachedRows
     }
 
@@ -230,51 +214,29 @@ final class ProcessUsageService {
                    cpuPercentage: Double? = nil,
                    gpuPercentage: Double? = nil) -> [ProcessUsage] {
         let now = ProcessInfo.processInfo.systemUptime
-        let freshness = max(0.5, sampleInterval * 0.8)
-        cacheLock.lock()
-        if let cached = limitedRows(energyCache, limit: limit, now: now, maxAge: freshness) {
-            cacheLock.unlock()
-            return cached
+        return refresh(.energy, limit: limit, now: now, freshness: max(0.5, sampleInterval * 0.8)) {
+            let count = max(12, 3 * limit)
+            let cpu = topCPU(limit: count, sampleInterval: sampleInterval, aggregatePercentage: cpuPercentage)
+            let gpu = topGPU(limit: count, sampleInterval: sampleInterval, aggregatePercentage: gpuPercentage)
+            return Self.energyRows(cpu: cpu, gpu: gpu)
         }
-        if energyLoading {
-            let cached = limitedRows(energyCache, limit: limit, now: now, maxAge: staleCacheSeconds) ?? []
-            cacheLock.unlock()
-            return cached
+    }
+
+    private static func energyRows(cpu: [ProcessUsage], gpu: [ProcessUsage]) -> [ProcessUsage] {
+        let groups = Dictionary(grouping: cpu + gpu, by: \.pid)
+        // Rank by uncapped work. Only the displayed percentage is bounded.
+        let active = groups.compactMap { pid, contributions -> ProcessUsage? in
+            let work = contributions.reduce(0.0) { $0 + $1.value }
+            guard work >= 2, let last = contributions.last else { return nil }
+            let display = contributions.first { !$0.name.hasPrefix("pid ") } ?? last
+            let consistent = contributions.allSatisfy { $0.startedAt == last.startedAt }
+            return ProcessUsage(pid: pid, name: display.name, value: work,
+                                startedAt: consistent ? last.startedAt : nil)
         }
-        energyLoading = true
-        cacheLock.unlock()
-
-        let sampleLimit = max(limit * 3, 12)
-        let cpuRows = topCPU(limit: sampleLimit,
-                             sampleInterval: sampleInterval,
-                             aggregatePercentage: cpuPercentage)
-        let gpuRows = topGPU(limit: sampleLimit,
-                             sampleInterval: sampleInterval,
-                             aggregatePercentage: gpuPercentage)
-        var scores: [pid_t: (name: String, value: Double, startedAt: UInt64?)] = [:]
-
-        for row in cpuRows + gpuRows {
-            var score = scores[row.pid] ?? (row.name, 0, row.startedAt)
-            score.value += row.value
-            if score.name.hasPrefix("pid ") { score.name = row.name }
-            if score.startedAt != row.startedAt { score.startedAt = nil }
-            scores[row.pid] = score
+        return active.sorted { $0.value > $1.value }.map {
+            ProcessUsage(pid: $0.pid, name: $0.name, value: MetricFormat.boundedPercentage($0.value),
+                         startedAt: $0.startedAt)
         }
-
-        let rows = scores
-            .filter { _, score in score.value >= 2 }
-            .sorted { $0.value.value > $1.value.value }
-            .map { pid, score in
-                ProcessUsage(pid: pid,
-                             name: score.name,
-                             value: MetricFormat.boundedPercentage(score.value),
-                             startedAt: score.startedAt)
-            }
-        cacheLock.lock()
-        energyCache = cachedRows(from: rows)
-        energyLoading = false
-        cacheLock.unlock()
-        return Array(rows.prefix(limit))
     }
 
     // MARK: - Network
@@ -286,7 +248,7 @@ final class ProcessUsageService {
         if monitoring {
             networkLeaseExpiresAt = NetworkProcessSamplingPolicy.renewedLease(now: now)
         }
-        if let cached = limitedRows(networkCache, limit: limit, now: now, maxAge: monitoring ? staleCacheSeconds : cacheFreshSeconds) {
+        if let cached = limitedRows(snapshots[.network], limit: limit, now: now, maxAge: monitoring ? staleCacheSeconds : cacheFreshSeconds) {
             cacheLock.unlock()
             return cached
         }
@@ -380,13 +342,13 @@ final class ProcessUsageService {
 
         cacheLock.lock()
         if rows.isEmpty,
-           let cache = networkCache,
+           let cache = snapshots[.network],
            !cache.rows.isEmpty,
            now - cache.updatedAt <= cacheFreshSeconds {
             cacheLock.unlock()
             return
         }
-        networkCache = cachedRows(from: rows)
+        snapshots[.network] = cachedRows(from: rows)
         cacheLock.unlock()
     }
 
@@ -397,59 +359,58 @@ final class ProcessUsageService {
 
     // MARK: - CPU
 
-    private var previousCPUSample: (time: TimeInterval, perPid: [pid_t: UInt64])?
-    private let cpuSampleLock = NSLock()
+    private struct Baseline<Counter> {
+        let time: TimeInterval
+        let values: [pid_t: Counter]
+    }
+
+    private var cpuBaseline: Baseline<UInt64>?
+    private var gpuBaseline: Baseline<Double>?
 
     func topCPU(limit: Int = 5,
                 sampleInterval: TimeInterval = 2,
                 aggregatePercentage: Double? = nil) -> [ProcessUsage] {
+        counterRows(.cpu, baseline: \.cpuBaseline, limit: limit, interval: sampleInterval,
+                    aggregate: aggregatePercentage, read: Self.cpuTimePerPid) { elapsed in
+            let cores = ProcessInfo.processInfo.activeProcessorCount
+            return { before, after in
+                let share = MetricFormat.processCPUPercentage(previousNanoseconds: before,
+                                                               currentNanoseconds: after,
+                                                               elapsed: elapsed, processorCount: cores)
+                return share >= 0.01 ? share : nil
+            }
+        }
+    }
+
+    /// Both cumulative sources prime on the first sample and after long gaps.
+    /// The reservation spans the read and grouping, but the lock spans neither.
+    private func counterRows<T>(_ kind: BreakdownKind,
+                                baseline: ReferenceWritableKeyPath<ProcessUsageService, Baseline<T>?>,
+                                limit: Int, interval: TimeInterval, aggregate: Double?,
+                                read: () -> [pid_t: T],
+                                percentage: (TimeInterval) -> (T, T) -> Double?) -> [ProcessUsage] {
         let now = ProcessInfo.processInfo.systemUptime
-        let minimumInterval = max(0.5, sampleInterval * 0.8)
-
-        cpuSampleLock.lock()
-        let previousTime = previousCPUSample?.time
-        cpuSampleLock.unlock()
-        if let previousTime, now - previousTime < minimumInterval {
-            return cachedTop(.cpu, limit: limit, maxAge: staleCacheSeconds) ?? []
+        let minimum = max(0.5, interval * 0.8)
+        return refresh(kind, limit: limit, now: now, tooSoon: {
+            guard let last = self[keyPath: baseline] else { return false }
+            return now - last.time < minimum
+        }) {
+            let cutoff = AppFeature.killProcess.isAvailable ? mach_absolute_time() : nil
+            let values = read()
+            let prior = cacheLock.withLock {
+                let saved = self[keyPath: baseline]
+                self[keyPath: baseline] = Baseline(time: now, values: values)
+                return saved
+            }
+            guard let prior, now > prior.time, now - prior.time < max(30, interval * 4) else { return nil }
+            let share = percentage(now - prior.time)
+            let rows = values.compactMap { pid, value -> ProcessUsage? in
+                guard let old = prior.values[pid], let usage = share(old, value) else { return nil }
+                return ProcessUsage(pid: pid, name: "pid \(pid)", value: usage)
+            }
+            return reconciledUsageRows(groupedByApp(rows, sampleStartedAt: cutoff),
+                                       aggregatePercentage: aggregate)
         }
-
-        cacheLock.lock()
-        if cpuLoading {
-            let cached = limitedRows(cpuCache, limit: limit, now: now, maxAge: staleCacheSeconds) ?? []
-            cacheLock.unlock()
-            return cached
-        }
-        cpuLoading = true
-        cacheLock.unlock()
-
-        let sampleStartedAt: UInt64? = AppFeature.killProcess.isAvailable ? mach_absolute_time() : nil
-        let current = Self.cpuTimePerPid()
-        cpuSampleLock.lock()
-        let previous = previousCPUSample
-        previousCPUSample = (now, current)
-        cpuSampleLock.unlock()
-
-        guard let previous, now > previous.time,
-              now - previous.time < max(30, sampleInterval * 4) else {
-            return finishCPU(nil, limit: limit)
-        }
-
-        let elapsed = now - previous.time
-        let processorCount = ProcessInfo.processInfo.activeProcessorCount
-        var rows: [ProcessUsage] = []
-        rows.reserveCapacity(current.count)
-        for (pid, total) in current {
-            guard let before = previous.perPid[pid] else { continue }
-            let percentage = MetricFormat.processCPUPercentage(previousNanoseconds: before,
-                                                                currentNanoseconds: total,
-                                                                elapsed: elapsed,
-                                                                processorCount: processorCount)
-            guard percentage >= 0.01 else { continue }
-            rows.append(ProcessUsage(pid: pid, name: "pid \(pid)", value: percentage))
-        }
-        return finishCPU(reconciledUsageRows(groupedByApp(rows, sampleStartedAt: sampleStartedAt),
-                                             aggregatePercentage: aggregatePercentage),
-                         limit: limit)
     }
 
     /// Cumulative user + system CPU nanoseconds for every process visible to
@@ -490,33 +451,21 @@ final class ProcessUsageService {
 
     func topMemory(limit: Int = 5) -> [ProcessUsage] {
         let now = ProcessInfo.processInfo.systemUptime
-        cacheLock.lock()
-        if let cached = limitedRows(memoryCache, limit: limit, now: now, maxAge: memoryCacheFreshSeconds) {
-            cacheLock.unlock()
-            return cached
+        return refresh(.memory, limit: limit, now: now, freshness: memoryCacheFreshSeconds) {
+            let cutoff = AppFeature.killProcess.isAvailable ? mach_absolute_time() : nil
+            let result = Shell.run("/bin/ps", ["-Aceo", "pid,rss,comm", "-m"])
+            guard result.status == 0 else { return nil }
+            // Rank by RSS but prefer physical footprint to avoid counting shared
+            // and purgeable pages in each process (issue #174).
+            let candidates = parsePS(result.output, maxRows: rawProcessRowLimit(for: limit)) {
+                (Double($0) ?? 0) * 1024
+            }
+            let measured = candidates.map { row in
+                ProcessUsage(pid: row.pid, name: row.name,
+                             value: Self.physicalFootprint(of: row.pid) ?? row.value)
+            }
+            return groupedByApp(measured, sampleStartedAt: cutoff)
         }
-        if memoryLoading {
-            let cached = limitedRows(memoryCache, limit: limit, now: now, maxAge: staleCacheSeconds) ?? []
-            cacheLock.unlock()
-            return cached
-        }
-        memoryLoading = true
-        cacheLock.unlock()
-
-        let sampleStartedAt: UInt64? = AppFeature.killProcess.isAvailable ? mach_absolute_time() : nil
-        let result = Shell.run("/bin/ps", ["-Aceo", "pid,rss,comm", "-m"])
-        // ps enumerates and ranks the candidates; rss (KiB) is only the
-        // fallback value. The figure shown is the kernel's physical
-        // footprint, the same one Activity Monitor's Memory column uses —
-        // rss counts shared and purgeable pages and over-reports (issue #174).
-        let rows = result.status == 0
-            ? groupedByApp(parsePS(result.output, maxRows: rawProcessRowLimit(for: limit)) { (Double($0) ?? 0) * 1024 }
-                .map { row in
-                    guard let footprint = Self.physicalFootprint(of: row.pid) else { return row }
-                    return ProcessUsage(pid: row.pid, name: row.name, value: footprint)
-                }, sampleStartedAt: sampleStartedAt)
-            : nil
-        return finishMemory(rows, limit: limit)
     }
 
     /// The kernel's physical memory footprint of a process, readable for any
@@ -664,89 +613,47 @@ final class ProcessUsageService {
 
     // MARK: - GPU
 
-    private var previousGPUSample: (time: TimeInterval, perPid: [pid_t: Double])?
-    private let gpuSampleLock = NSLock()
-
-    /// Per-process GPU share since the previous call. The first call after a
-    /// while only primes the baseline and returns [] — callers show a
-    /// "measuring" placeholder until the next tick.
     func topGPU(limit: Int = 5,
                 sampleInterval: TimeInterval = 2,
                 aggregatePercentage: Double? = nil) -> [ProcessUsage] {
-        let now = ProcessInfo.processInfo.systemUptime
-        let minimumInterval = max(0.5, sampleInterval * 0.8)
-
-        gpuSampleLock.lock()
-        let previousTime = previousGPUSample?.time
-        gpuSampleLock.unlock()
-        if let previousTime, now - previousTime < minimumInterval {
-            return cachedTop(.gpu, limit: limit, maxAge: staleCacheSeconds) ?? []
+        counterRows(.gpu, baseline: \.gpuBaseline, limit: limit, interval: sampleInterval,
+                    aggregate: aggregatePercentage, read: Self.gpuTimePerPid) { elapsed in
+            let duration = elapsed * 1_000_000_000
+            return { before, after in
+                guard after > before else { return nil }
+                let share = (after - before) / duration * 100
+                return share >= 0.05 ? min(share, 100) : nil
+            }
         }
-
-        cacheLock.lock()
-        if gpuLoading {
-            let cached = limitedRows(gpuCache, limit: limit, now: now, maxAge: staleCacheSeconds) ?? []
-            cacheLock.unlock()
-            return cached
-        }
-        gpuLoading = true
-        cacheLock.unlock()
-
-        let sampleStartedAt: UInt64? = AppFeature.killProcess.isAvailable ? mach_absolute_time() : nil
-        let current = Self.gpuTimePerPid()
-        gpuSampleLock.lock()
-        let previous = previousGPUSample
-        previousGPUSample = (now, current)
-        gpuSampleLock.unlock()
-
-        guard let previous, now > previous.time,
-              now - previous.time < max(30, sampleInterval * 4) // stale baseline => re-prime
-        else { return finishGPU(nil, limit: limit) }
-
-        let elapsedNs = (now - previous.time) * 1_000_000_000
-        var rows: [ProcessUsage] = []
-        for (pid, total) in current {
-            guard let before = previous.perPid[pid], total > before else { continue }
-            let percent = (total - before) / elapsedNs * 100
-            guard percent >= 0.05 else { continue }
-            rows.append(ProcessUsage(pid: pid, name: "pid \(pid)", value: min(percent, 100)))
-        }
-        let groupedRows = reconciledUsageRows(groupedByApp(rows, sampleStartedAt: sampleStartedAt),
-                                               aggregatePercentage: aggregatePercentage)
-        return finishGPU(groupedRows, limit: limit)
     }
 
-    private func finishCPU(_ rows: [ProcessUsage]?, limit: Int) -> [ProcessUsage] {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        cpuLoading = false
-        if let rows {
-            cpuCache = cachedRows(from: rows)
-            return Array(rows.prefix(limit))
+    /// A failed or priming read may serve stale data. A successful empty
+    /// sample must replace it. Clearing the cache leaves reservations intact.
+    private func refresh(_ kind: BreakdownKind, limit: Int, now: TimeInterval,
+                         freshness: TimeInterval? = nil, tooSoon: () -> Bool = { false },
+                         load: () -> [ProcessUsage]?) -> [ProcessUsage] {
+        let hit = cacheLock.withLock { () -> [ProcessUsage]? in
+            let old = snapshots[kind]
+            if let freshness, let rows = limitedRows(old, limit: limit, now: now, maxAge: freshness) {
+                return rows
+            }
+            if tooSoon() || !sampling.insert(kind).inserted {
+                return limitedRows(old, limit: limit, now: now, maxAge: staleCacheSeconds) ?? []
+            }
+            return nil
         }
-        return limitedRows(cpuCache, limit: limit, now: ProcessInfo.processInfo.systemUptime, maxAge: staleCacheSeconds) ?? []
-    }
+        if let hit { return hit }
 
-    private func finishMemory(_ rows: [ProcessUsage]?, limit: Int) -> [ProcessUsage] {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        memoryLoading = false
-        if let rows {
-            memoryCache = cachedRows(from: rows)
-            return Array(rows.prefix(limit))
+        let result = load()
+        return cacheLock.withLock {
+            sampling.remove(kind)
+            guard let result else {
+                return limitedRows(snapshots[kind], limit: limit, now: ProcessInfo.processInfo.systemUptime,
+                                   maxAge: staleCacheSeconds) ?? []
+            }
+            snapshots[kind] = cachedRows(from: result)
+            return Array(result.prefix(limit))
         }
-        return limitedRows(memoryCache, limit: limit, now: ProcessInfo.processInfo.systemUptime, maxAge: staleCacheSeconds) ?? []
-    }
-
-    private func finishGPU(_ rows: [ProcessUsage]?, limit: Int) -> [ProcessUsage] {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        gpuLoading = false
-        if let rows {
-            gpuCache = cachedRows(from: rows)
-            return Array(rows.prefix(limit))
-        }
-        return limitedRows(gpuCache, limit: limit, now: ProcessInfo.processInfo.systemUptime, maxAge: staleCacheSeconds) ?? []
     }
 
     private func cachedRows(from rows: [ProcessUsage]) -> CachedRows {

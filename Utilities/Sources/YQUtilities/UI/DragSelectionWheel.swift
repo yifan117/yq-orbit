@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 
@@ -29,20 +30,25 @@ import AppKit
     static func nextEvent(matching mask: NSEvent.EventTypeMask, dequeue: Bool, in window: NSWindow,
                           next: (NSEvent.EventTypeMask) -> NSEvent?,
                           scroll: (NSEvent) -> Void) -> NSEvent? {
-        guard selecting === window, dequeue, mask.contains(.leftMouseDragged), !mask.contains(.scrollWheel)
-        else { return next(mask) }
-        while let event = next(mask.union(.scrollWheel)) {
-            guard event.type == .scrollWheel else { return event }
-            scroll(event)
+        let dispatchWheel = dequeue && selecting === window
+            && mask.contains(.leftMouseDragged) && !mask.contains(.scrollWheel)
+        let requested = dispatchWheel ? mask.union(.scrollWheel) : mask
+        var candidate = next(requested)
+        while dispatchWheel, let wheel = candidate, wheel.type == .scrollWheel {
+            scroll(wheel)
+            candidate = next(requested)
         }
-        return nil
+        return candidate
     }
 
     private static func startsOnText(_ event: NSEvent, in window: NSWindow) -> Bool {
         guard let content = window.contentView else { return false }
         let point = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
-        guard let hit = content.hitTest(point) else { return false }
-        // A field editor's single line has nothing to scroll into.
-        return sequence(first: hit, next: \.superview).contains { ($0 as? NSTextView)?.isFieldEditor == false }
+        var ancestor = content.hitTest(point)
+        while let view = ancestor {
+            if let text = view as? NSTextView, !text.isFieldEditor { return true }
+            ancestor = view.superview
+        }
+        return false
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import ApplicationServices
@@ -23,19 +24,10 @@ enum DockTileResolver {
     static func application(forTileAt index: Int,
                             in items: [AXUIElement],
                             bundlePath: String) -> NSRunningApplication? {
-        let instances = runningInstances(bundlePath: bundlePath)
-        guard let first = instances.first, items.indices.contains(index) else { return nil }
-        let tile = items[index]
-        // The case virtually every click takes, and the one that runs inside the
-        // click tap's Accessibility budget: a single instance needs no ordinal,
-        // only one AX round trip for whether this tile shows it running.
-        guard instances.count > 1 else {
-            return soleInstanceIsBehind(tile, bundlePath: bundlePath, items: { items }) ? first : nil
-        }
-        return instance(forTile: tile,
-                        amongTiles: tiles(in: items, bundlePath: bundlePath, including: tile),
-                        instances: instances,
-                        bundlePath: bundlePath)
+        guard items.indices.contains(index) else { return nil }
+        let result = resolve(items[index], path: bundlePath, siblings: { items })
+        if case let .instance(app) = result { return app }
+        return nil
     }
 
     /// What an element found by AX hit testing stands for.
@@ -56,20 +48,23 @@ enum DockTileResolver {
     /// it holding an element rather than a place in a list.
     static func resolution(forTile tile: AXUIElement) -> TileResolution {
         guard let url = readURL(tile).url else { return .unknown }
-        let bundlePath = url.standardizedFileURL.path
-        let instances = runningInstances(bundlePath: bundlePath)
-        guard let first = instances.first else { return .unknown }
-        guard instances.count > 1 else {
-            return soleInstanceIsBehind(tile, bundlePath: bundlePath, items: { dockItems(holding: tile) })
-                ? .instance(first) : .unpaired
+        return resolve(tile, path: url.standardizedFileURL.path) { dockItems(holding: tile) }
+    }
+
+    // Both entry points use the same pairing policy. Only fetch siblings
+    // when ambiguity requires more than one AX read.
+    private static func resolve(_ tile: AXUIElement, path: String,
+                                siblings: () -> [AXUIElement]?) -> TileResolution {
+        let apps = runningInstances(bundlePath: path)
+        guard let first = apps.first else { return .unknown }
+        if apps.count == 1 {
+            return soleInstanceIsBehind(tile, bundlePath: path, items: siblings) ? .instance(first) : .unpaired
         }
-        // Without the list there is nothing to compare against: only a tile
-        // paired before keeps its process.
-        let tiles = dockItems(holding: tile).map {
-            self.tiles(in: $0, bundlePath: bundlePath, including: tile)
-        }
-        return instance(forTile: tile, amongTiles: tiles, instances: instances, bundlePath: bundlePath)
-            .map { .instance($0) } ?? .unpaired
+
+        let list = siblings().map { tiles(in: $0, bundlePath: path, including: tile) }
+        guard let match = instance(forTile: tile, amongTiles: list, instances: apps, bundlePath: path)
+        else { return .unpaired }
+        return .instance(match)
     }
 
     /// The Dock's item list a hit-tested tile sits in. Read only for a bundle
@@ -183,57 +178,41 @@ enum DockTileResolver {
 
     // MARK: - Accessibility reads
 
+    private static func query(_ element: AXUIElement, _ name: String) -> (value: CFTypeRef?, answered: Bool) {
+        var raw: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, name as CFString, &raw)
+        if status == .success { return (raw, true) }
+        return (nil, status == .noValue || status == .attributeUnsupported)
+    }
+
     private static func elementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXUIElementGetTypeID()
-        else { return nil }
-        return (value as! AXUIElement)
+        guard let raw = query(element, attribute).value,
+              CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        return (raw as! AXUIElement)
     }
 
     private static func elementArray(_ element: AXUIElement, _ attribute: String) -> [AXUIElement]? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let array = value as? [AXUIElement]
-        else { return nil }
-        return array
+        query(element, attribute).value as? [AXUIElement]
     }
 
     private static func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success
-        else { return nil }
-        return value as? String
+        query(element, attribute).value as? String
     }
 
     /// Whether a tile shows a running app, and whether the read answered. A
     /// tile that cannot say is counted as running, which is how every tile was
     /// counted before.
     private static func readRunning(_ element: AXUIElement) -> (isRunning: Bool, answered: Bool) {
-        var value: CFTypeRef?
-        switch AXUIElementCopyAttributeValue(element, "AXIsApplicationRunning" as CFString, &value) {
-        case .success:
-            return ((value as? Bool) ?? true, true)
-        case .noValue, .attributeUnsupported:
-            return (true, true)
-        default:
-            return (true, false)
-        }
+        let response = query(element, "AXIsApplicationRunning")
+        return (response.value as? Bool ?? true, response.answered)
     }
 
     /// An element's AXURL, and whether the read answered at all. Separators
     /// and minimized windows have no URL, which is an answer; a timeout is not.
     private static func readURL(_ element: AXUIElement) -> (url: URL?, answered: Bool) {
-        var value: CFTypeRef?
-        switch AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &value) {
-        case .success:
-            guard let value, CFGetTypeID(value) == CFURLGetTypeID() else { return (nil, true) }
-            return ((value as! CFURL) as URL, true)
-        case .noValue, .attributeUnsupported:
-            return (nil, true)
-        default:
-            return (nil, false)
-        }
+        let response = query(element, kAXURLAttribute)
+        guard let raw = response.value, CFGetTypeID(raw) == CFURLGetTypeID()
+        else { return (nil, response.answered) }
+        return ((raw as! CFURL) as URL, true)
     }
 }

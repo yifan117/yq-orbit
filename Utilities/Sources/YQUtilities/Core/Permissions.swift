@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import AppKit
 import ApplicationServices
@@ -58,7 +59,6 @@ final class Permissions: ObservableObject {
     private var activationObserver: NSObjectProtocol?
     private var defaultsObserver: NSObjectProtocol?
     private var permissionSurfaceDemands: Set<UUID> = []
-    private var currentPollInterval: TimeInterval?
 
     private init() {
         refresh()
@@ -92,32 +92,29 @@ final class Permissions: ObservableObject {
         if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
     }
 
-    private var desiredPollInterval: TimeInterval? {
-        let accessibilityIsNeeded = AppFeature.activeFeatures(using: .accessibility)
-            .contains { $0.monitorsPermissionChanges }
-        let screenRecordingIsNeeded = AppFeature.activeFeatures(using: .screenRecording)
-            .contains { $0.monitorsPermissionChanges }
-        return PermissionPollingSupport.interval(
+    private func scheduleActivePermissionPolling() {
+        func monitored(_ permission: AppPermission) -> Bool {
+            AppFeature.activeFeatures(using: permission).contains { $0.monitorsPermissionChanges }
+        }
+        let cadence = PermissionPollingSupport.interval(
             visibleSurfaceCount: permissionSurfaceDemands.count,
-            accessibilityIsNeeded: accessibilityIsNeeded,
-            screenRecordingIsNeeded: screenRecordingIsNeeded,
+            accessibilityIsNeeded: monitored(.accessibility),
+            screenRecordingIsNeeded: monitored(.screenRecording),
             accessibilityIsGranted: accessibility,
             screenRecordingIsGranted: screenRecording)
-    }
 
-    private func scheduleActivePermissionPolling() {
-        let interval = desiredPollInterval
-        guard interval != currentPollInterval else { return }
-        currentPollInterval = interval
+        // The installed timer owns the cadence. A preference change that
+        // leaves it unchanged must not postpone the next tick.
+        guard activePermissionTimer?.timeInterval != cadence else { return }
         activePermissionTimer?.invalidate()
-        activePermissionTimer = nil
-        guard let interval else { return }
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            self?.refreshActivePermissions()
+        activePermissionTimer = cadence.map { seconds in
+            let poll = Timer(timeInterval: seconds, repeats: true) { [weak self] _ in
+                self?.refreshActivePermissions()
+            }
+            poll.tolerance = 0.4 * seconds
+            RunLoop.main.add(poll, forMode: .common)
+            return poll
         }
-        timer.tolerance = interval * 0.4
-        RunLoop.main.add(timer, forMode: .common)
-        activePermissionTimer = timer
     }
 
     /// Visible permission UI owns a stable demand identifier so repeated
@@ -136,50 +133,39 @@ final class Permissions: ObservableObject {
     func refresh() {
         refreshActivePermissions()
         refreshNotificationPermission()
-        refreshCameraPermission()
+        refreshCapture(.video, key: \.camera, granted: .granted, denied: .denied,
+                       pending: .undetermined, unknown: .unknown)
         if !requestingCalendar {
             calendarReader.refresh { [weak self] status in
-                guard let self, !self.requestingCalendar, self.calendarAccess != status else { return }
-                self.calendarAccess = status
+                guard let self, !self.requestingCalendar else { return }
+                self.publish(status, at: \.calendarAccess)
             }
         }
-        refreshMicrophonePermission()
-        // Checking Full Disk Access means asking the system about protected
-        // folders, and every refused answer costs time. Doing that where the
-        // app is starting up holds back the menu bar icon, so it moves off
-        // and reports back.
+        refreshCapture(.audio, key: \.microphone, granted: .granted, denied: .denied,
+                       pending: .undetermined, unknown: .unknown)
+        // A denied directory listing can block. Only full refreshes perform
+        // this work, never the periodic AX/screen checks.
         DispatchQueue.global(qos: .utility).async {
-            let granted = Self.probeFullDiskAccess()
-            DispatchQueue.main.async {
-                if self.fullDiskAccess != granted { self.fullDiskAccess = granted }
-            }
+            let granted = DiskAccess().check()
+            DispatchQueue.main.async { self.publish(granted, at: \.fullDiskAccess) }
         }
     }
 
-    private func refreshCameraPermission() {
-        let state: CameraPermissionState
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized: state = .granted
-        case .denied, .restricted: state = .denied
-        case .notDetermined: state = .undetermined
-        @unknown default: state = .unknown
-        }
-        DispatchQueue.main.async {
-            if self.camera != state { self.camera = state }
-        }
+    private func publish<Value: Equatable>(_ value: Value, at key: ReferenceWritableKeyPath<Permissions, Value>) {
+        if self[keyPath: key] != value { self[keyPath: key] = value }
     }
 
-    private func refreshMicrophonePermission() {
-        let state: MicrophonePermissionState
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized: state = .granted
-        case .denied, .restricted: state = .denied
-        case .notDetermined: state = .undetermined
-        @unknown default: state = .unknown
+    private func refreshCapture<State: Equatable>(_ media: AVMediaType,
+                                                  key: ReferenceWritableKeyPath<Permissions, State>,
+                                                  granted: State, denied: State, pending: State, unknown: State) {
+        let next: State
+        switch AVCaptureDevice.authorizationStatus(for: media) {
+        case .authorized: next = granted
+        case .denied, .restricted: next = denied
+        case .notDetermined: next = pending
+        @unknown default: next = unknown
         }
-        DispatchQueue.main.async {
-            if self.microphone != state { self.microphone = state }
-        }
+        DispatchQueue.main.async { self.publish(next, at: key) }
     }
 
     private func refreshNotificationPermission() {
@@ -201,7 +187,7 @@ final class Permissions: ObservableObject {
             @unknown default: state = .unknown
             }
             DispatchQueue.main.async {
-                if self?.notifications != state { self?.notifications = state }
+                self?.publish(state, at: \.notifications)
             }
         }
     }
@@ -212,8 +198,8 @@ final class Permissions: ObservableObject {
         let ax = AXIsProcessTrusted()
         let sr = CGPreflightScreenCaptureAccess()
         DispatchQueue.main.async {
-            if self.accessibility != ax { self.accessibility = ax }
-            if self.screenRecording != sr { self.screenRecording = sr }
+            self.publish(ax, at: \.accessibility)
+            self.publish(sr, at: \.screenRecording)
             // A flip can change which cadence applies (e.g. the last grant
             // landed while the app was in the background).
             self.scheduleActivePermissionPolling()
@@ -232,28 +218,39 @@ final class Permissions: ObservableObject {
         "Library/Application Support/MobileSync",
     ]
 
-    /// Detects Full Disk Access without a prompt. Reading the TCC database is the
-    /// classic signal, but that file is absent on some macOS versions (so a
-    /// missing file would read as "no access" forever, even once granted). The
-    /// dependable fallback is to list a protected directory that exists: that
-    /// listing is denied without Full Disk Access and succeeds with it.
-    private static func probeFullDiskAccess() -> Bool {
-        let home = NSHomeDirectory()
-        let fm = FileManager.default
+    private struct DiskAccess {
+        private let home = NSHomeDirectory() as NSString
+        private let registrationDirectory = "Library/Application Support/com.apple.TCC"
 
-        // Preferred when present: the TCC database is readable only with access.
-        let tccDB = (home as NSString)
-            .appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db")
-        if let handle = FileHandle(forReadingAtPath: tccDB) {
-            let ok = (try? handle.read(upToCount: 1)) != nil
-            try? handle.close()
-            if ok { return true }
+        private var database: String {
+            home.appendingPathComponent(registrationDirectory + "/TCC.db")
         }
 
-        // Works on every version: each of these is gated by Full Disk Access, so
-        // a successful listing (even of an empty directory) means it is granted.
-        let gatedDirs = fdaGatedDirectories.map { (home as NSString).appendingPathComponent($0) }
-        return gatedDirs.contains { (try? fm.contentsOfDirectory(atPath: $0)) != nil }
+        private func readByte() -> Bool {
+            guard let file = FileHandle(forReadingAtPath: database) else { return false }
+            defer { try? file.close() }
+            return (try? file.read(upToCount: 1)) != nil
+        }
+
+        private func canList(_ relative: String) -> Bool {
+            let path = home.appendingPathComponent(relative)
+            return (try? FileManager.default.contentsOfDirectory(atPath: path)) != nil
+        }
+
+        func check() -> Bool {
+            // A missing database is inconclusive. Even an empty listing
+            // counts, provided the directory itself is gated.
+            readByte() || Permissions.fdaGatedDirectories.contains(where: canList)
+        }
+
+        func register() {
+            // Registration attempts every location, including the TCC
+            // directory itself. That directory cannot prove access.
+            _ = try? Data(contentsOf: URL(fileURLWithPath: database), options: .mappedIfSafe)
+            _ = readByte()
+            _ = canList(registrationDirectory)
+            for path in Permissions.fdaGatedDirectories { _ = canList(path) }
+        }
     }
 
     /// Shows the system Accessibility prompt (once per TCC reset) and floats
@@ -326,23 +323,7 @@ final class Permissions: ObservableObject {
     /// user can add the app with the list's "+" button.
     func requestFullDiskAccess() {
         DispatchQueue.global(qos: .userInitiated).async {
-            let home = NSHomeDirectory()
-            let fm = FileManager.default
-            // The TCC database is the classic trigger when present. Some macOS
-            // versions omit it, so the protected directories below are the
-            // fallback registration attempts.
-            let tccDB = (home as NSString)
-                .appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db")
-            _ = try? Data(contentsOf: URL(fileURLWithPath: tccDB), options: .mappedIfSafe)
-            if let handle = FileHandle(forReadingAtPath: tccDB) {
-                _ = try? handle.read(upToCount: 1)
-                try? handle.close()
-            }
-            // Protected locations, harmless when absent. The TCC directory is
-            // useful for registration but is not part of the access probe.
-            let dirs = (["Library/Application Support/com.apple.TCC"] + Self.fdaGatedDirectories)
-                .map { (home as NSString).appendingPathComponent($0) }
-            for path in dirs { _ = try? fm.contentsOfDirectory(atPath: path) }
+            DiskAccess().register()
 
             // Let tccd persist the denial before the pane loads its list.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
@@ -360,16 +341,19 @@ final class Permissions: ObservableObject {
             let store = EKEventStore()
             store.requestFullAccessToEvents { [weak self, store] _, error in
                 _ = store
-                DispatchQueue.main.async { [weak self] in
-                    self?.calendarReader.refresh { [weak self] status in
-                        guard let self else { return }
-                        self.calendarPermissionResolution = ProcessInfo.processInfo.systemUptime
-                        self.calendarRequestFailed = NotchCalendarSupport.requestFailed(status: status, hasError: error != nil)
-                        self.calendarAccess = status
-                        self.requestingCalendar = false
-                    }
-                }
+                let failed = error != nil
+                DispatchQueue.main.async { [weak self] in self?.resolveCalendarRequest(hasError: failed) }
             }
+        }
+    }
+
+    private func resolveCalendarRequest(hasError: Bool) {
+        calendarReader.refresh { [weak self] status in
+            guard let self else { return }
+            self.calendarPermissionResolution = ProcessInfo.processInfo.systemUptime
+            self.calendarRequestFailed = NotchCalendarSupport.requestFailed(status: status, hasError: hasError)
+            self.calendarAccess = status
+            self.requestingCalendar = false
         }
     }
 

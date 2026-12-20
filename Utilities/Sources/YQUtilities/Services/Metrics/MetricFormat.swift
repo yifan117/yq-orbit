@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share quantity formatting and use full-width clock conversion.
 
 import Foundation
 
@@ -17,45 +18,27 @@ struct NetworkCounters: Equatable {
 /// while inbound counters stay frozen. The first suspect sample only primes the
 /// process reader; a second consecutive sample is required before using it.
 struct NetworkCounterFallback {
-    private(set) var isActive = false
-    private var missingInboundSamples = 0
+    private enum State { case normal, suspect, frozen }
+    private var state = State.normal
+    var isActive: Bool { state == .frozen }
 
     mutating func observe(previous: NetworkCounters,
                           current: NetworkCounters) -> (sampleProcesses: Bool, useProcessDownload: Bool) {
-        guard current.received >= previous.received,
-              current.sent >= previous.sent else {
+        // Only a steady receive counter can be frozen. Resets invalidate
+        // both readings, and an idle tick breaks a tentative diagnosis.
+        if current.received != previous.received || current.sent < previous.sent {
             reset()
-            return (false, false)
+        } else if state != .frozen {
+            if current.sent == previous.sent {
+                reset()
+            } else {
+                state = state == .normal ? .suspect : .frozen
+            }
         }
-
-        if current.received > previous.received {
-            reset()
-            return (false, false)
-        }
-
-        let outgoingAdvanced = current.sent > previous.sent
-        if isActive {
-            // Once the inbound interface counter is known to be frozen, lack
-            // of upload says nothing about download. Keep sampling socket
-            // flows until the received counter itself proves recovery.
-            return (true, true)
-        }
-
-        if outgoingAdvanced {
-            missingInboundSamples += 1
-        } else {
-            missingInboundSamples = 0
-        }
-        if missingInboundSamples >= 2 {
-            isActive = true
-        }
-        return (outgoingAdvanced, isActive)
+        return (state != .normal, isActive)
     }
 
-    mutating func reset() {
-        isActive = false
-        missingInboundSamples = 0
-    }
+    mutating func reset() { state = .normal }
 }
 
 struct DiskIOCounters: Equatable {
@@ -83,20 +66,15 @@ enum MetricFormat {
                            wiredPages: UInt64,
                            compressorPages: UInt64,
                            tagStoragePages: UInt64) -> UInt64 {
-        guard totalBytes > 0, pageSize > 0 else { return 0 }
-        let wiredBytes = wiredPages.multipliedReportingOverflow(by: pageSize)
-        guard !wiredBytes.overflow else { return 0 }
-        let compressedBytes = compressorPages.multipliedReportingOverflow(by: pageSize)
-        guard !compressedBytes.overflow else { return 0 }
-        let tagStorageBytes = tagStoragePages.multipliedReportingOverflow(by: pageSize)
-        guard !tagStorageBytes.overflow else { return 0 }
-        let appAndWired = appBytes.addingReportingOverflow(wiredBytes.partialValue)
-        guard !appAndWired.overflow else { return 0 }
-        let withCompressed = appAndWired.partialValue.addingReportingOverflow(compressedBytes.partialValue)
-        guard !withCompressed.overflow else { return 0 }
-        let usedBytes = withCompressed.partialValue.addingReportingOverflow(tagStorageBytes.partialValue)
-        guard !usedBytes.overflow else { return 0 }
-        return min(usedBytes.partialValue, totalBytes)
+        guard pageSize != 0 else { return 0 }
+        // Each term is nonnegative. Check the remaining space before
+        // multiplying, then clamp only after the entire sum succeeds.
+        var bytes = appBytes
+        for count in [wiredPages, compressorPages, tagStoragePages] {
+            guard count <= (UInt64.max - bytes) / pageSize else { return 0 }
+            bytes += count * pageSize
+        }
+        return min(totalBytes, bytes)
     }
 
     /// Purgeable internal pages do not count because the system can reclaim
@@ -105,12 +83,8 @@ enum MetricFormat {
                           pageSize: UInt64,
                           internalPages: UInt64,
                           purgeablePages: UInt64) -> UInt64 {
-        guard totalBytes > 0, pageSize > 0 else { return 0 }
-        let activePages = internalPages.subtractingReportingOverflow(purgeablePages)
-        guard !activePages.overflow else { return 0 }
-        let activeBytes = activePages.partialValue.multipliedReportingOverflow(by: pageSize)
-        guard !activeBytes.overflow else { return 0 }
-        return min(activeBytes.partialValue, totalBytes)
+        guard internalPages >= purgeablePages else { return 0 }
+        return pageBytes(pageCount: internalPages - purgeablePages, pageSize: pageSize, totalBytes: totalBytes)
     }
 
     /// Physical RAM held by the compressor. Already counted inside Memory Used.
@@ -149,111 +123,78 @@ enum MetricFormat {
 
     // MARK: Byte sizes
 
-    /// Splits a byte count into a human value + unit, base-1024.
+    /// Capacities step up only at the exact decimal boundary. For rates
+    /// and binary totals, step up when the rounded display reaches the base.
+    private struct Quantity {
+        enum Scale { case storage, binary, bits }
+
+        let amount: Double
+        let tier: Int
+
+        init(_ input: Double, scale: Scale) {
+            let radix = scale == .binary ? 1024.0 : 1000.0
+            let boundary = scale == .storage ? radix : radix - 0.5
+            var value = max(0, input)
+            var index = 0
+            while index < 5 && value >= boundary {
+                value /= radix
+                index += 1
+            }
+            amount = value
+            tier = index
+        }
+
+        var byteUnit: String { ["B", "KB", "MB", "GB", "TB", "PB"][tier] }
+
+        func display(unit: String, precise: Bool = false) -> String {
+            let format: String
+            if precise && tier >= 4 {
+                format = "%.2f"
+            } else {
+                format = tier > 0 && amount < 10 ? "%.1f" : "%.0f"
+            }
+            return String(format: format, locale: MetricFormat.locale, amount) + " " + unit
+        }
+
+        func compact(bits: Bool) -> String {
+            let prefix = ["", "K", "M", "G", "T", "P"][tier]
+            let suffix = bits ? prefix + "b" : tier == 0 ? "B" : prefix
+            if tier > 0 && amount < 10 {
+                let tenths = (amount * 10).rounded()
+                if tenths == 100 { return "10" + suffix }
+                return String(format: "%.1f", locale: MetricFormat.locale, tenths / 10) + suffix
+            }
+            return String(Int(amount.rounded())) + suffix
+        }
+    }
+
     static func scale(_ bytes: Double) -> (value: Double, unit: String) {
-        let units = ["B", "KB", "MB", "GB", "TB", "PB"]
-        var value = max(0, bytes)
-        var index = 0
-        while value >= 1024, index < units.count - 1 {
-            value /= 1024
-            index += 1
-        }
-        // A value that only crosses 1024 once the number is rounded still reads
-        // as the larger unit, so promoting only before rounding labelled a
-        // megabyte "1,024 KB". `bytesPerSecCompact` already re-checks for this;
-        // doing it here keeps every byte rate one unit apart in name and value.
-        // Under ten the decimal is kept and can never reach 1024, and at the
-        // last unit there is nothing left to promote into.
-        while index < units.count - 1, value.rounded() >= 1024, index == 0 || value >= 10 {
-            value /= 1024
-            index += 1
-        }
-        return (value, units[index])
+        let quantity = Quantity(bytes, scale: .binary)
+        return (quantity.amount, quantity.byteUnit)
     }
 
-    /// Bytes (raw) → "0", "8" for B; one decimal under 10, none at or above.
-    private static func number(_ value: Double, unit: String) -> String {
-        if unit == "B" { return String(format: "%.0f", locale: Self.locale, value) }
-        return value < 10 ? String(format: "%.1f", locale: Self.locale, value) : String(format: "%.0f", locale: Self.locale, value)
-    }
-
-    /// A whole quantity of bytes, e.g. "1.2 GB". Used for session totals.
     static func bytes(_ bytes: UInt64) -> String {
-        let (value, unit) = scale(Double(bytes))
-        return "\(number(value, unit: unit)) \(unit)"
+        let quantity = Quantity(Double(bytes), scale: .binary)
+        return quantity.display(unit: quantity.byteUnit)
     }
 
     static func diskBytes(_ bytes: UInt64) -> String {
-        let units = ["B", "KB", "MB", "GB", "TB", "PB"]
-        var value = max(0, Double(bytes))
-        var index = 0
-        while value >= 1000, index < units.count - 1 {
-            value /= 1000
-            index += 1
-        }
-        if units[index] == "B" {
-            return String(format: "%.0f B", locale: Self.locale, value)
-        }
-        return value < 10 ? String(format: "%.1f %@", locale: Self.locale, value, units[index])
-            : String(format: "%.0f %@", locale: Self.locale, value, units[index])
+        let quantity = Quantity(Double(bytes), scale: .storage)
+        return quantity.display(unit: quantity.byteUnit)
     }
 
     static func diskBytesPrecise(_ bytes: UInt64) -> String {
-        let units = ["B", "KB", "MB", "GB", "TB", "PB"]
-        var value = max(0, Double(bytes))
-        var index = 0
-        while value >= 1000, index < units.count - 1 {
-            value /= 1000
-            index += 1
-        }
-        let unit = units[index]
-        if unit == "B" {
-            return String(format: "%.0f B", locale: Self.locale, value)
-        }
-        if unit == "TB" || unit == "PB" {
-            return String(format: "%.2f %@", locale: Self.locale, value, unit)
-        }
-        return value < 10 ? String(format: "%.1f %@", locale: Self.locale, value, unit)
-            : String(format: "%.0f %@", locale: Self.locale, value, unit)
+        let quantity = Quantity(Double(bytes), scale: .storage)
+        return quantity.display(unit: quantity.byteUnit, precise: true)
     }
 
-    /// A throughput, e.g. "1.2 MB/s". Used in the panel.
     static func bytesPerSec(_ bytesPerSecond: Double) -> String {
-        let (value, unit) = scale(bytesPerSecond)
-        return "\(number(value, unit: unit)) \(unit)/s"
+        let rate = Quantity(bytesPerSecond, scale: .binary)
+        return rate.display(unit: rate.byteUnit + "/s")
     }
 
-    /// A compact throughput for the menu bar, e.g. "1.2M", "320K", "0B".
     static func bytesPerSecCompact(_ bytesPerSecond: Double) -> String {
-        let units = ["B", "K", "M", "G", "T", "P"]
-        var value = bytesPerSecond.isFinite ? max(0, bytesPerSecond) : 0
-        var index = 0
-        while value >= 1024, index < units.count - 1 {
-            value /= 1024
-            index += 1
-        }
-        while index < units.count - 1 {
-            if index == 0 {
-                guard value.rounded() >= 1024 else { break }
-            } else if value >= 10 {
-                guard value.rounded() >= 1024 else { break }
-            } else {
-                break
-            }
-            value /= 1024
-            index += 1
-        }
-        if index == 0 {
-            return "\(Int(value.rounded()))B"
-        }
-        if value < 10 {
-            let rounded = (value * 10).rounded() / 10
-            if rounded >= 10 {
-                return "\(Int(rounded.rounded()))\(units[index])"
-            }
-            return String(format: "%.1f%@", locale: Self.locale, rounded, units[index])
-        }
-        return "\(Int(value.rounded()))\(units[index])"
+        Quantity(bytesPerSecond.isFinite ? bytesPerSecond : 0, scale: .binary).compact(bits: false)
     }
 
     /// Whether live network speeds show bits ("12 Mbps") or bytes ("1.5 MB/s").
@@ -273,50 +214,17 @@ enum MetricFormat {
         inBits ? bitsPerSecCompact(bytesPerSecond) : bytesPerSecCompact(bytesPerSecond)
     }
 
-    /// A network bit rate, e.g. "12 Mbps". Takes bytes per second and uses
-    /// decimal (1000) steps. Used in the panel.
-    static func bitsPerSec(_ bytesPerSecond: Double) -> String {
-        let units = ["bps", "Kbps", "Mbps", "Gbps", "Tbps", "Pbps"]
-        var value = bytesPerSecond.isFinite ? max(0, bytesPerSecond) * 8 : 0
-        var index = 0
-        // Promote on the number as printed, so 999.6 Kbps reads "1.0 Mbps"
-        // rather than "1000 Kbps", like the byte rates and the compact form.
-        // Under ten the decimal is kept and can never print as 1000.
-        while index < units.count - 1, value.rounded() >= 1000 {
-            value /= 1000
-            index += 1
-        }
-        if index == 0 {
-            return String(format: "%.0f %@", locale: Self.locale, value, units[index])
-        }
-        return value < 10 ? String(format: "%.1f %@", locale: Self.locale, value, units[index])
-            : String(format: "%.0f %@", locale: Self.locale, value, units[index])
+    private static func bitRate(_ bytes: Double) -> Quantity {
+        Quantity(bytes.isFinite ? bytes * 8 : 0, scale: .bits)
     }
 
-    /// A compact network bit rate for the menu bar, e.g. "9.6Mb", "320Kb",
-    /// "0b". Takes bytes per second and uses decimal (1000) steps, matching
-    /// how link speeds are quoted. Never wider than "999Kb".
+    static func bitsPerSec(_ bytesPerSecond: Double) -> String {
+        let rate = bitRate(bytesPerSecond)
+        return rate.display(unit: ["bps", "Kbps", "Mbps", "Gbps", "Tbps", "Pbps"][rate.tier])
+    }
+
     static func bitsPerSecCompact(_ bytesPerSecond: Double) -> String {
-        let units = ["b", "Kb", "Mb", "Gb", "Tb", "Pb"]
-        var value = bytesPerSecond.isFinite ? max(0, bytesPerSecond) * 8 : 0
-        var index = 0
-        while index < units.count - 1 {
-            let shown = value < 10 && index > 0 ? (value * 10).rounded() / 10 : value.rounded()
-            guard shown >= 1000 else { break }
-            value /= 1000
-            index += 1
-        }
-        if index == 0 {
-            return "\(Int(value.rounded()))b"
-        }
-        if value < 10 {
-            let rounded = (value * 10).rounded() / 10
-            if rounded >= 10 {
-                return "\(Int(rounded.rounded()))\(units[index])"
-            }
-            return String(format: "%.1f%@", locale: Self.locale, rounded, units[index])
-        }
-        return "\(Int(value.rounded()))\(units[index])"
+        bitRate(bytesPerSecond).compact(bits: true)
     }
 
     // MARK: Watts & percentages
@@ -388,15 +296,12 @@ enum MetricFormat {
     static func machTimeNanoseconds(_ ticks: UInt64,
                                     numerator: UInt32,
                                     denominator: UInt32) -> UInt64? {
-        guard denominator > 0 else { return nil }
+        let product = ticks.multipliedFullWidth(by: UInt64(numerator))
         let divisor = UInt64(denominator)
-        let multiplier = UInt64(numerator)
-        let whole = (ticks / divisor).multipliedReportingOverflow(by: multiplier)
-        guard !whole.overflow else { return nil }
-        let remainder = (ticks % divisor).multipliedReportingOverflow(by: multiplier)
-        guard !remainder.overflow else { return nil }
-        let nanoseconds = whole.partialValue.addingReportingOverflow(remainder.partialValue / divisor)
-        return nanoseconds.overflow ? nil : nanoseconds.partialValue
+        // This also excludes a zero divisor. A high word at least as
+        // large as the divisor cannot produce a 64-bit quotient.
+        guard product.high < divisor else { return nil }
+        return divisor.dividingFullWidth(product).quotient
     }
 
     /// Converts a process's cumulative CPU-time delta into its share of the
@@ -479,23 +384,18 @@ enum MetricFormat {
     static func netSpeed(previous: NetworkCounters,
                          current: NetworkCounters,
                          elapsed: Double) -> (down: Double, up: Double) {
-        guard elapsed > 0 else { return (0, 0) }
-        let down = current.received >= previous.received
-            ? Double(current.received - previous.received) / elapsed : 0
-        let up = current.sent >= previous.sent
-            ? Double(current.sent - previous.sent) / elapsed : 0
-        return (down, up)
+        (rate(previous.received, current.received, elapsed), rate(previous.sent, current.sent, elapsed))
     }
 
     static func diskSpeed(previous: DiskIOCounters,
                           current: DiskIOCounters,
                           elapsed: Double) -> (read: Double, write: Double) {
-        guard elapsed > 0 else { return (0, 0) }
-        let read = current.read >= previous.read
-            ? Double(current.read - previous.read) / elapsed : 0
-        let write = current.written >= previous.written
-            ? Double(current.written - previous.written) / elapsed : 0
-        return (read, write)
+        (rate(previous.read, current.read, elapsed), rate(previous.written, current.written, elapsed))
+    }
+
+    private static func rate(_ start: UInt64, _ end: UInt64, _ interval: Double) -> Double {
+        guard interval > 0, end >= start else { return 0 }
+        return Double(end - start) / interval
     }
 
     /// Whether an interface counts toward "real" network throughput. Loopback and

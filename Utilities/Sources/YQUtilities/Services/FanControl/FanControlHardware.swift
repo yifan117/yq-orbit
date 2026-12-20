@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026.
 
 import Foundation
 
@@ -42,7 +43,7 @@ final class FanControlHardware {
     private var telemetryFans: [TelemetryFan]?
     private var cachedForceTestKey: SMCClient.Key?
     private var didDiscoverForceTestKey = false
-    private var activeTargets: [Double] = []
+    private var activeTargets: [Setting] = []
     private var temperatureKeys: TemperatureKeys?
     private let temperaturePlatform = TemperatureSensorSelector.currentPlatform()
 
@@ -82,78 +83,33 @@ final class FanControlHardware {
                                   temperatures: nil)
     }
 
+    // Bind each validated speed to its fan before attempting any write.
+    private struct Setting {
+        let fan: Fan
+        let rpm: Double
+    }
+
+    private func settings(for fans: [Fan], level: Int) throws -> [Setting] {
+        try fans.map { fan in
+            guard let speed = FanControlPolicy.coolingTargetRPM(
+                minimum: fan.minimumRPM, maximum: fan.maximumRPM, level: level
+            ) else { throw FanControlHardwareError.operationFailed }
+            return Setting(fan: fan, rpm: speed)
+        }
+    }
+
     func startCooling(level: Int) throws -> [FanControlFanReading] {
         let fans = try discoverControlledFans()
-        guard try fans.allSatisfy({ try FanControlPolicy.isAutomaticMode(modeValue($0.mode)) }) else {
-            throw FanControlHardwareError.alreadyControlled
-        }
-        if let forceTest = forceTestKey(), try byteValue(forceTest) != 0 {
-            throw FanControlHardwareError.alreadyControlled
-        }
-
-        let targets = try fans.map { fan -> Double in
-            guard let target = FanControlPolicy.coolingTargetRPM(
-                    minimum: fan.minimumRPM,
-                    maximum: fan.maximumRPM,
-                    level: level
-                  ) else {
-                throw FanControlHardwareError.operationFailed
-            }
-            return target
-        }
-
-        // Keep the target write adjacent to manual mode. The thermal controller
-        // can reclaim automatic mode between a separate verification and target.
-        var directSucceeded = true
-        for (fan, target) in zip(fans, targets) {
-            if !writeManualPair(for: fan, target: target) { directSucceeded = false }
-        }
-
-        if directSucceeded {
-            Thread.sleep(forTimeInterval: 0.25)
-            directSucceeded = fans.allSatisfy { (try? modeValue($0.mode)) == 1 }
-        }
-
-        if !directSucceeded {
-            let forceTest = forceTestKey()
-            let forced = forceTest.map { setByte(1, for: $0, attempts: 20) } ?? false
-            guard FanControlPolicy.forceTestSatisfied(keyExists: forceTest != nil,
-                                                      writeSucceeded: forced) else {
-                _ = restoreAutomatic()
-                throw FanControlHardwareError.operationFailed
-            }
-            // A stopped Apple Silicon fan can reject manual mode until the
-            // automatic controller has accepted a protective maximum target.
-            // Apply the requested level only after manual mode sticks.
-            for fan in fans {
-                guard setValue(fan.maximumRPM, for: fan.target, attempts: 10) else {
-                    _ = restoreAutomatic()
-                    throw FanControlHardwareError.operationFailed
-                }
-            }
-            Thread.sleep(forTimeInterval: 3)
-            for fan in fans {
-                let deadline = ProcessInfo.processInfo.systemUptime + 10
-                guard setMode(1, for: fan, untilUptime: deadline) else {
-                    _ = restoreAutomatic()
-                    throw FanControlHardwareError.operationFailed
-                }
-            }
-        }
-
-        if !directSucceeded {
-            for (fan, target) in zip(fans, targets) {
-                guard setTargetRPM(target, for: fan, attempts: 10) else {
-                    _ = restoreAutomatic()
-                    throw FanControlHardwareError.operationFailed
-                }
-            }
-        }
+        try requireAutomatic(fans)
+        let plan = try settings(for: fans, level: level)
+        // Rollback begins only once ownership and every target have passed
+        // preflight. Earlier errors must never release another controller.
         do {
-            guard verifyCooling(fans, targets: targets, attempts: 10) else {
-                throw FanControlHardwareError.operationFailed
+            if !acquireDirectly(plan) {
+                try spinUp(fans)
+                try applyTargets(plan)
             }
-            activeTargets = targets
+            try confirm(plan)
             return try readings(for: fans)
         } catch {
             _ = restoreAutomatic()
@@ -161,27 +117,65 @@ final class FanControlHardware {
         }
     }
 
-    /// The watchdog can retry a refused write only while every fan still
-    /// holds its previously verified manual target.
+    private func acquireDirectly(_ plan: [Setting]) -> Bool {
+        // Try every pair even when an earlier write failed.
+        let writes = plan.map { writeManualPair(for: $0.fan, target: $0.rpm) }
+        guard !writes.contains(false) else { return false }
+        Thread.sleep(forTimeInterval: 0.25)
+        return plan.allSatisfy { (try? byteValue($0.fan.mode)) == 1 }
+    }
+
+    private func spinUp(_ fans: [Fan]) throws {
+        if let key = forceTestKey(), !setByte(1, for: key, attempts: 20) {
+            throw FanControlHardwareError.operationFailed
+        }
+        // Stopped fans may need the protective maximum while firmware
+        // still owns them. All must enter manual mode before retargeting.
+        for fan in fans {
+            guard retry(10, operation: {
+                try client.writeValue(fan.maximumRPM, to: fan.target)
+                return true
+            }) else { throw FanControlHardwareError.operationFailed }
+        }
+        Thread.sleep(forTimeInterval: 3)
+        for fan in fans {
+            let deadline = ProcessInfo.processInfo.systemUptime + 10
+            guard setMode(1, for: fan, untilUptime: deadline) else {
+                throw FanControlHardwareError.operationFailed
+            }
+        }
+    }
+
+    private func applyTargets(_ plan: [Setting]) throws {
+        for setting in plan {
+            let fan = setting.fan
+            guard retry(10, operation: {
+                _ = writeManualPair(for: fan, target: setting.rpm)
+                return matchesTarget(setting) && (try? byteValue(fan.mode)) == 1
+            }) else { throw FanControlHardwareError.operationFailed }
+        }
+    }
+
+    private func confirm(_ plan: [Setting]) throws {
+        guard retry(10, operation: { verified(plan) }) else {
+            throw FanControlHardwareError.operationFailed
+        }
+        activeTargets = plan
+    }
+
+    /// A failed watchdog write can be retried only with a verified fallback.
     func holdCooling(level: Int) throws {
         guard let fans = try? discoverControlledFans() else {
             throw FanControlHardwareError.unsafeControlState
         }
-        let targets = fans.compactMap { fan in
-            FanControlPolicy.coolingTargetRPM(minimum: fan.minimumRPM,
-                                              maximum: fan.maximumRPM, level: level)
-        }
-        guard targets.count == fans.count,
-              zip(fans, targets).allSatisfy({ fan, target in
-                  setTargetRPM(target, for: fan, attempts: 10)
-              }),
-              verifyCooling(fans, targets: targets, attempts: 10) else {
-            guard verifyCooling(fans, targets: activeTargets) else {
-                throw FanControlHardwareError.unsafeControlState
-            }
+        do {
+            let plan = try settings(for: fans, level: level)
+            try applyTargets(plan)
+            try confirm(plan)
+        } catch {
+            if !coolingIsIntact() { throw FanControlHardwareError.unsafeControlState }
             throw FanControlHardwareError.operationFailed
         }
-        activeTargets = targets
     }
 
     /// A user's change to an active session. Unlike the watchdog's hold, any
@@ -201,14 +195,17 @@ final class FanControlHardware {
     }
 
     func validateAutomaticControl() throws {
-        let fans = try discoverControlledFans()
-        guard try fans.allSatisfy({ try FanControlPolicy.isAutomaticMode(modeValue($0.mode)) }) else {
-            throw FanControlHardwareError.alreadyControlled
-        }
-        if let forceTest = forceTestKey() {
-            guard try byteValue(forceTest) == 0 else {
+        try requireAutomatic(discoverControlledFans())
+    }
+
+    private func requireAutomatic(_ fans: [Fan]) throws {
+        for fan in fans {
+            guard try FanControlPolicy.isAutomaticMode(byteValue(fan.mode)) else {
                 throw FanControlHardwareError.alreadyControlled
             }
+        }
+        if let key = forceTestKey(), try byteValue(key) != 0 {
+            throw FanControlHardwareError.alreadyControlled
         }
     }
 
@@ -224,7 +221,7 @@ final class FanControlHardware {
             _ = setByte(0, for: forceTest, attempts: 20)
         }
         let automatic = fans.allSatisfy { fan in
-            (try? modeValue(fan.mode)).map(FanControlPolicy.isAutomaticMode) == true
+            (try? byteValue(fan.mode)).map(FanControlPolicy.isAutomaticMode) == true
         }
         let forceTestOff = forceTestKey().map { (try? byteValue($0)) == 0 } ?? true
         if automatic && forceTestOff { activeTargets.removeAll() }
@@ -250,7 +247,7 @@ final class FanControlHardware {
 
     func coolingIsIntact() -> Bool {
         guard let fans = try? discoverControlledFans() else { return false }
-        return verifyCooling(fans, targets: activeTargets)
+        return fans.count == activeTargets.count && verified(activeTargets)
     }
 
     func readTemperatures() -> FanControlTemperatureSample {
@@ -381,27 +378,27 @@ final class FanControlHardware {
                                         maximumRPM: maximum,
                                         targetRPM: max(0, target),
                                         isManuallyControlled: try !FanControlPolicy.isAutomaticMode(
-                                            modeValue(fan.mode)
+                                            byteValue(fan.mode)
                                         ))
         }
     }
 
-    private func verifyCooling(_ fans: [Fan], targets: [Double], attempts: Int = 1) -> Bool {
-        guard fans.count == targets.count else { return false }
-        for attempt in 0..<attempts {
-            let matches = zip(fans, targets).allSatisfy { fan, expected in
-                guard (try? modeValue(fan.mode)) == 1,
-                      let target = client.readValue(fan.target) else { return false }
-                return FanControlPolicy.targetRPMMatches(target: target, expected: expected)
-            }
-            if matches { return true }
-            if attempt + 1 < attempts { Thread.sleep(forTimeInterval: 0.05) }
-        }
-        return false
+    private func matchesTarget(_ setting: Setting) -> Bool {
+        guard let value = client.readValue(setting.fan.target) else { return false }
+        return FanControlPolicy.targetRPMMatches(target: value, expected: setting.rpm)
     }
 
-    private func modeValue(_ key: SMCClient.Key) throws -> UInt8 {
-        try byteValue(key)
+    private func verified(_ plan: [Setting]) -> Bool {
+        plan.allSatisfy { (try? byteValue($0.fan.mode)) == 1 && matchesTarget($0) }
+    }
+
+    // Failed SMC calls and mismatched readbacks share a retry budget.
+    private func retry(_ attempts: Int, operation: () throws -> Bool) -> Bool {
+        for attempt in 0..<attempts {
+            if attempt > 0 { Thread.sleep(forTimeInterval: 0.05) }
+            if (try? operation()) == true { return true }
+        }
+        return false
     }
 
     private func byteValue(_ key: SMCClient.Key) throws -> UInt8 {
@@ -413,23 +410,11 @@ final class FanControlHardware {
 
     private func setMode(_ value: UInt8, for fan: Fan, attempts: Int) -> Bool {
         guard setByte(value, for: fan.mode, attempts: attempts) else { return false }
-        return (try? modeValue(fan.mode)) == value
+        return (try? byteValue(fan.mode)) == value
     }
 
-    private func setTargetRPM(_ target: Double, for fan: Fan, attempts: Int) -> Bool {
-        guard target.isFinite else { return false }
-        for attempt in 0..<attempts {
-            _ = writeManualPair(for: fan, target: target)
-            if let currentTarget = client.readValue(fan.target),
-               FanControlPolicy.targetRPMMatches(target: currentTarget, expected: target),
-               (try? modeValue(fan.mode)) == 1 {
-                return true
-            }
-            if attempt + 1 < attempts { Thread.sleep(forTimeInterval: 0.05) }
-        }
-        return false
-    }
-
+    // Keep mode and target adjacent. Even if the first call fails the
+    // target must be attempted, then checked independently by the caller.
     private func writeManualPair(for fan: Fan, target: Double) -> Bool {
         guard target.isFinite else { return false }
         _ = try? client.writeBytes([1], to: fan.mode)
@@ -452,26 +437,10 @@ final class FanControlHardware {
     }
 
     private func setByte(_ value: UInt8, for key: SMCClient.Key, attempts: Int) -> Bool {
-        for attempt in 0..<attempts {
-            do {
-                try client.writeBytes([value], to: key)
-                if (try? byteValue(key)) == value { return true }
-            } catch {}
-            if attempt + 1 < attempts { Thread.sleep(forTimeInterval: 0.05) }
+        retry(attempts) {
+            try client.writeBytes([value], to: key)
+            return try byteValue(key) == value
         }
-        return false
-    }
-
-    private func setValue(_ value: Double, for key: SMCClient.Key, attempts: Int) -> Bool {
-        guard value.isFinite else { return false }
-        for attempt in 0..<attempts {
-            do {
-                try client.writeValue(value, to: key)
-                return true
-            } catch {}
-            if attempt + 1 < attempts { Thread.sleep(forTimeInterval: 0.05) }
-        }
-        return false
     }
 
     /// Whether this Mac exposes a fan the app can actually drive. It asks the
