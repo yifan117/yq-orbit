@@ -30,6 +30,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Reworked timer sessions, event selection, countdowns and download tracking. Added tests for time boundaries, overlapping events and partial downloads.
 
+**20 December 2026 · YQ Software Solutions.** Consolidated language selection across 57 catalogues, updated Finder fallback and alert sound sorting, and revised clipboard card measurement. Existing translations retain their credits.
+
 **20 December 2026 · YQ Software Solutions.** Reimplemented Finder transfer
 progress, move reconciliation, shortcut handling, rename focus checks and
 image paste delivery. Updated clipboard history writes and automatic clearing.

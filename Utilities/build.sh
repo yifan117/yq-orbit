@@ -455,6 +455,7 @@ if (( TEST )); then
         Sources/YQUtilities/Core/SymbolicHotKeys.swift
         Sources/YQUtilities/Services/SystemShortcutTakeoverSupport.swift
         Sources/YQUtilities/Core/Localization.swift
+        Sources/YQUtilities/Core/OrbitLanguageCatalog.swift
         Sources/YQUtilities/Core/Localizations/Strings+*.swift
         Sources/YQUtilities/Core/FeatureStrings.swift
         Sources/YQUtilities/Core/KillProcessStrings.swift

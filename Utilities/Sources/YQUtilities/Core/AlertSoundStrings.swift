@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified 20 December 2026 by YQ Software Solutions for Orbit Utilities.
 
 import Foundation
 
@@ -38,26 +39,17 @@ enum AlertSoundStrings {
         let locale = Locale(identifier: language.rawValue)
         let table = names(for: language)
 
-        return fileNames.sorted {
-            let lhsDisplayName = table[$0] ?? $0
-            let rhsDisplayName = table[$1] ?? $1
-
-            let comparison = lhsDisplayName.compare(
-                rhsDisplayName,
-                options: [.caseInsensitive, .diacriticInsensitive],
-                range: nil,
-                locale: locale
-            )
-
-            switch comparison {
-            case .orderedAscending:
-                return true
-            case .orderedDescending:
-                return false
-            case .orderedSame:
-                return $0.localizedStandardCompare($1) == .orderedAscending
+        // Resolve each label once, including repeated and unknown file names.
+        let entries = fileNames.map { (file: $0, label: table[$0] ?? $0) }
+        return entries.sorted { left, right in
+            let order = left.label.compare(right.label,
+                                           options: [.caseInsensitive, .diacriticInsensitive],
+                                           locale: locale)
+            if order == .orderedSame {
+                return left.file.localizedStandardCompare(right.file) == .orderedAscending
             }
-        }
+            return order == .orderedAscending
+        }.map(\.file)
     }
 
     // MARK: - Localization

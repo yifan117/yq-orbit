@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified 20 December 2026 by YQ Software Solutions for Orbit Utilities.
 
 import Foundation
 
@@ -33,34 +34,36 @@ struct FinderNewFileStrings {
     static func localized(_ code: String) -> Self {
         // The host publishes the exact AppLanguage.rawValue. Do not duplicate
         // AppLanguage.systemDefault's locale normalization in the extension.
-        table[code] ?? table["en-US"]!
+        table[code] ?? fallback
     }
 
+    private static let fallback = FinderNewFileStrings(
+        title: "New File",
+        description: "Create documents from templates in Finder, including in iCloud Drive.",
+        toolbarHint: "Look for New File in the Finder toolbar or under » in a narrow window.",
+        restoreToolbar: "Restore toolbar button",
+        restoreInstructions: "In Finder, choose View > Customize Toolbar. Drag New File to the toolbar, then click Done.",
+        enable: "Enable New File",
+        extensionWarning: "The Finder extension is off.",
+        create: "Create",
+        cancel: "Cancel",
+        error: "Could not create the file",
+        text: "Text document",
+        page: "Finder",
+        customTitle: "Custom documents",
+        addItem: "Add document",
+        menuName: "Menu name",
+        fileName: "File name",
+        suffixLabel: "Extension",
+        templateLabel: "Template",
+        emptyTemplate: "Empty file",
+        defaultContent: "Default content",
+        templateHelp: "Choose a regular file up to 64 MB. A private copy is stored on this Mac. Without a template, an empty file is created.",
+        invalidItem: "Enter a menu name and a valid file name and extension."
+    )
+
     private static let table: [String: Self] = [
-        "en-US": .init(
-            title: "New File",
-            description: "Create documents from templates in Finder, including in iCloud Drive.",
-            toolbarHint: "Look for New File in the Finder toolbar or under » in a narrow window.",
-            restoreToolbar: "Restore toolbar button",
-            restoreInstructions: "In Finder, choose View > Customize Toolbar. Drag New File to the toolbar, then click Done.",
-            enable: "Enable New File",
-            extensionWarning: "The Finder extension is off.",
-            create: "Create",
-            cancel: "Cancel",
-            error: "Could not create the file",
-            text: "Text document",
-            page: "Finder",
-            customTitle: "Custom documents",
-            addItem: "Add document",
-            menuName: "Menu name",
-            fileName: "File name",
-            suffixLabel: "Extension",
-            templateLabel: "Template",
-            emptyTemplate: "Empty file",
-            defaultContent: "Default content",
-            templateHelp: "Choose a regular file up to 64 MB. A private copy is stored on this Mac. Without a template, an empty file is created.",
-            invalidItem: "Enter a menu name and a valid file name and extension."
-        ),
+        "en-US": fallback,
         "nl": .init(
             title: "Nieuw bestand",
             description: "Maak documenten aan op basis van sjablonen in Finder, ook in iCloud Drive.",

@@ -253,6 +253,7 @@ struct MetricsTests {
             ("localization", {
                 LocalizationTests.run(suite)
                 LocalizationFeatureContractTests.run(suite)
+                OrbitLanguagesRegressionTests.run(suite)
             }),
             ("cleaner", {
                 CleanerEligibilityTests.run(suite)
