@@ -107,6 +107,7 @@ struct MetricsTests {
                 MixerPercentKeyTests.run(suite)
                 MixerLimiterIdleTests.run(suite)
                 MixerFeatureTests.run(suite)
+                OrbitMusicRegressionTests.run(suite)
             }),
             ("audio-priority", { AudioPriorityTests.run(suite) }),
             ("shelf", {
@@ -176,6 +177,8 @@ struct MetricsTests {
                 PlainTextLineMoverTests.run(suite)
                 NotchVolumeKeyTests.run(suite)
                 NotchPresentationProbeArgumentTests.run(suite)
+                OrbitActivitiesRegressionTests.run(suite)
+                OrbitNotchcoreRegressionTests.run(suite)
             }),
             ("switcher-model", { SwitcherModelFeatureTests.run(suite) }),
             ("notch-level", { NotchSliderEditingTests.run(suite) }),

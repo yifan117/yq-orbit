@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: derive player and activity frames from shared display limits.
 
 import Foundation
 import CoreGraphics
@@ -101,23 +102,25 @@ enum NotchLockScreenLayout {
             && screen.width >= playerWidth + 32 && screen.height > 0
     }
 
-    /// The line of activities under the clock.
-    static func rowFrame(in screen: CGRect) -> CGRect? {
-        guard readable(screen) else { return nil }
-        let width = min(screen.width - 64, 1000)
-        let top = screen.maxY - clockBottom(screenHeight: screen.height) - rowGap
-        guard top - rowHeight >= screen.minY + loginClearance else { return nil }
-        return CGRect(x: (screen.midX - width / 2).rounded(), y: top - rowHeight, width: width, height: rowHeight)
+    /// Derive both frames from the same vertical limits. A display may
+    /// have room for the activity row alone, but never for a player alone.
+    static func panels(in screen: CGRect) -> (row: CGRect?, player: CGRect?) {
+        guard readable(screen) else { return (nil, nil) }
+        let floor = screen.minY + loginClearance
+        let rowY = screen.maxY - clockBottom(screenHeight: screen.height) - rowGap - rowHeight
+        guard rowY >= floor else { return (nil, nil) }
+        func centered(width: CGFloat, bottom: CGFloat, height: CGFloat) -> CGRect {
+            CGRect(x: (screen.midX - width / 2).rounded(), y: bottom, width: width, height: height)
+        }
+        let row = centered(width: min(1000, screen.width - 64), bottom: rowY, height: rowHeight)
+        let room = row.minY - 10 - floor
+        guard room >= minimumPlayerHeight else { return (row, nil) }
+        return (row, centered(width: playerWidth, bottom: floor, height: room))
     }
 
-    /// The player's room: under the line of activities, over the login controls.
-    static func playerFrame(in screen: CGRect) -> CGRect? {
-        guard let row = rowFrame(in: screen) else { return nil }
-        let bottom = screen.minY + loginClearance
-        let height = row.minY - 10 - bottom
-        guard height >= minimumPlayerHeight else { return nil }
-        return CGRect(x: (screen.midX - playerWidth / 2).rounded(), y: bottom, width: playerWidth, height: height)
-    }
+    static func rowFrame(in screen: CGRect) -> CGRect? { panels(in: screen).row }
+
+    static func playerFrame(in screen: CGRect) -> CGRect? { panels(in: screen).player }
 
     /// The locked island hung from the top of `screen`, around its camera,
     /// with a `wing` on each side: the padlock in the first, as wide as the

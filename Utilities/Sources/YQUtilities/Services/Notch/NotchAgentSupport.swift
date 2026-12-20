@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: resolve account priorities, expand cards and pair adjacent tiles.
 
 import CoreGraphics
 import Foundation
@@ -113,15 +114,19 @@ enum NotchAgentSupport {
 
     /// Every card in the saved order; cards added later join at the end.
     static func orderedCards(in defaults: UserDefaults = .standard) -> [NotchAgentCard] {
-        let stored = (defaults.string(forKey: DefaultsKey.notchAgentsCardOrder) ?? "")
-            .split(separator: ",").compactMap { NotchAgentCard(rawValue: String($0)) }
-        var seen = Set<NotchAgentCard>()
-        return (stored + NotchAgentCard.allCases).filter { seen.insert($0).inserted }
+        var remaining = Set(NotchAgentCard.allCases)
+        let order = storedCards(DefaultsKey.notchAgentsCardOrder, in: defaults)
+            .filter { remaining.remove($0) != nil }
+        return order + NotchAgentCard.allCases.filter(remaining.contains)
     }
 
     static func hiddenCards(in defaults: UserDefaults = .standard) -> Set<NotchAgentCard> {
-        Set((defaults.string(forKey: DefaultsKey.notchAgentsHiddenCards) ?? "")
-            .split(separator: ",").compactMap { NotchAgentCard(rawValue: String($0)) })
+        Set(storedCards(DefaultsKey.notchAgentsHiddenCards, in: defaults))
+    }
+
+    private static func storedCards(_ key: String, in defaults: UserDefaults) -> [NotchAgentCard] {
+        guard let value = defaults.string(forKey: key) else { return [] }
+        return value.split(separator: ",").compactMap { NotchAgentCard(rawValue: String($0)) }
     }
 
     static func cards(in defaults: UserDefaults = .standard) -> [NotchAgentCard] {
@@ -170,14 +175,24 @@ enum NotchAgentSupport {
     /// account reports the chosen one.
     static func restingLimit(_ snapshot: AgentUsageSnapshot, focus: NotchAgentLimitFocus,
                              now: Date) -> (provider: AgentProvider, window: AgentLimitWindow)? {
-        func mostSpent(_ pick: (AgentLimits) -> AgentLimitWindow?) -> (provider: AgentProvider, window: AgentLimitWindow)? {
-            snapshot.limits.compactMap { provider, limits in pick(limits).map { (provider: provider, window: $0) } }.max {
-                $0.window.usedPercent != $1.window.usedPercent ? $0.window.usedPercent < $1.window.usedPercent
-                    : $0.provider.rawValue > $1.provider.rawValue
+        // A requested window on any account outranks every fallback.
+        // Within a tier, break usage ties by ascending provider name.
+        var best: (provider: AgentProvider, window: AgentLimitWindow)?
+        var foundChoice = false
+        for (provider, limits) in snapshot.limits {
+            let choice = chosenLimit(limits, focus: focus, now: now)
+            if choice == nil && foundChoice { continue }
+            guard let window = choice ?? AgentLimitSupport.binding(limits, now: now) else { continue }
+            if let best, foundChoice == (choice != nil) {
+                let preferred = window.usedPercent == best.window.usedPercent
+                    ? provider.rawValue < best.provider.rawValue
+                    : window.usedPercent > best.window.usedPercent
+                if !preferred { continue }
             }
+            best = (provider, window)
+            foundChoice = choice != nil
         }
-        return mostSpent { chosenLimit($0, focus: focus, now: now) }
-            ?? mostSpent { AgentLimitSupport.binding($0, now: now) }
+        return best
     }
 
     static func showsLiveActivity(in defaults: UserDefaults = .standard) -> Bool {
@@ -315,49 +330,51 @@ enum NotchAgentSupport {
     static func tiles(cards: [NotchAgentCard], providers: [AgentProvider],
                       codexAccounts: [String] = [], claudeAccount: String? = nil,
                       snapshot: AgentUsageSnapshot = AgentUsageSnapshot()) -> [NotchAgentTile] {
-        let activityOnly = providers == [.cursor] && !snapshot.days.contains { ($0.byProvider[.cursor]?.tokens.total ?? 0) > 0 }
-        let shown = activityOnly ? cards.filter { $0 == .live } : cards
-        return shown.flatMap { card -> [NotchAgentTile] in
+        let activityOnly = providers == [.cursor] && !snapshot.days.contains {
+            ($0.byProvider[.cursor]?.tokens.total ?? 0) > 0
+        }
+        var result: [NotchAgentTile] = []
+        for card in cards where !activityOnly || card == .live {
             switch card {
-            case .limits: return providers.filter(\.reportsLimits).flatMap { provider -> [NotchAgentTile] in
-                if provider == .claude, let claudeAccount {
-                    return [NotchAgentTile(card: .limits, provider: provider, accountID: claudeAccount)]
+            case .limits:
+                for provider in providers where provider.reportsLimits {
+                    if provider == .codex && !codexAccounts.isEmpty {
+                        for account in codexAccounts {
+                            result.append(.init(card: card, provider: provider, accountID: account))
+                        }
+                    } else {
+                        let account = provider == .claude ? claudeAccount : nil
+                        result.append(.init(card: card, provider: provider, accountID: account))
+                    }
                 }
-                guard provider == .codex, !codexAccounts.isEmpty else { return [NotchAgentTile(card: .limits, provider: provider)] }
-                return codexAccounts.map { NotchAgentTile(card: .limits, provider: provider, accountID: $0) }
-            }
-            // Banked resets belong to a Codex account: the default one, which
-            // the card names once others have cards.
-            case .resets: return providers.contains(.codex)
-                ? [NotchAgentTile(card: .resets, provider: .codex, namesDefaultAccount: !codexAccounts.isEmpty)] : []
+            case .resets:
+                if providers.contains(.codex) {
+                    result.append(.init(card: card, provider: .codex, namesDefaultAccount: !codexAccounts.isEmpty))
+                }
             case .live:
-                let working = snapshot.live.contains { providers.contains($0.provider) }
-                return [NotchAgentTile(card: .live, provider: nil, idleProviderCount: working ? 0 : providers.count)]
-            default: return [NotchAgentTile(card: card, provider: nil)]
+                let idle = !snapshot.live.contains { providers.contains($0.provider) }
+                result.append(.init(card: card, provider: nil, idleProviderCount: idle ? providers.count : 0))
+            default:
+                result.append(.init(card: card, provider: nil))
             }
         }
+        return result
     }
 
-    /// Cards pair up in reading order; a chart, or a card left without a
-    /// partner, takes the whole row.
+    /// Look ahead by one tile. A chart never pairs across a row boundary.
     static func rows(_ tiles: [NotchAgentTile], width: CGFloat) -> [[NotchAgentTile]] {
-        let pairs = width >= pairWidth
-        var rows: [[NotchAgentTile]] = []
-        var waiting: NotchAgentTile?
-        for tile in tiles {
-            if tile.card.fullWidth || !pairs {
-                if let waiting { rows.append([waiting]) }
-                waiting = nil
-                rows.append([tile])
-            } else if let partner = waiting {
-                rows.append([partner, tile])
-                waiting = nil
+        guard width >= pairWidth else { return tiles.map { [$0] } }
+        var result: [[NotchAgentTile]] = []
+        var remaining = tiles[...]
+        while let first = remaining.popFirst() {
+            if !first.card.fullWidth, let next = remaining.first, !next.card.fullWidth {
+                result.append([first, next])
+                remaining.removeFirst()
             } else {
-                waiting = tile
+                result.append([first])
             }
         }
-        if let waiting { rows.append([waiting]) }
-        return rows
+        return result
     }
 
     static func height(of row: [NotchAgentTile]) -> CGFloat {

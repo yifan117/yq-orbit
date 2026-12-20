@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Validate queue anchors once and place rows into bounded offset slots.
 
 import Foundation
 
@@ -31,41 +32,48 @@ enum NotchQueueSupport {
             && NotchSupport.modules(in: defaults).contains(.music)
     }
 
-    static func decode(_ object: [String: Any], requestID: UUID, playback: NotchPlayback) -> NotchQueueSnapshot? {
-        guard object["queueRequest"] as? String == requestID.uuidString,
-              let current = object["currentIdentifier"] as? String, NotchPlaybackCommand.validIdentifier(current),
-              current == playback.itemIdentifier,
-              let rawPID = object["pid"] as? NSNumber, CFGetTypeID(rawPID) != CFBooleanGetTypeID(),
-              let pid = Int32(exactly: rawPID.doubleValue), pid > 0, pid == playback.track.appPID,
-              object["queueAvailable"] as? Bool == true,
-              let rows = object["queueItems"] as? [[String: Any]], rows.count <= maximumItems else { return nil }
-        var ids = Set<String>()
-        var offsets = Set<Int>()
-        var items: [NotchQueueItem] = []
-        for row in rows {
-            guard let id = row["id"] as? String, NotchPlaybackCommand.validIdentifier(id),
-                  id != current, ids.insert(id).inserted,
-                  let offset = row["offset"] as? Int, (1...maximumItems).contains(offset), offsets.insert(offset).inserted,
-                  let title = row["title"] as? String, !title.isEmpty, title.utf8.count <= 4096 else { return nil }
-            let artist = String((row["artist"] as? String ?? "").prefix(1024))
-            let duration = row["duration"] as? Double ?? 0
-            guard duration.isFinite, (0...604_800).contains(duration) else { return nil }
-            items.append(NotchQueueItem(id: id, offset: offset, title: title, artist: artist, duration: duration,
-                                        artwork: artwork(row["artworkBase64"])))
+    private struct Anchor {
+        let current: String
+        let pid: Int32
+
+        init?(_ reply: [String: Any], request: UUID, playback: NotchPlayback) {
+            guard reply["queueRequest"] as? String == request.uuidString,
+                  let id = reply["currentIdentifier"] as? String, NotchPlaybackCommand.validIdentifier(id),
+                  let process = NotchPlaybackSource.decodePID(reply["pid"]), process == playback.track.appPID
+            else { return nil }
+            current = id
+            pid = process
         }
-        return NotchQueueSnapshot(requestID: requestID, currentIdentifier: current, pid: pid,
-                                  items: items.sorted { $0.offset < $1.offset },
-                                  canPlay: playback.canSendCommandsDirectly && object["queueCanPlay"] as? Bool == true,
-                                  currentArtwork: artwork(object["currentArtworkBase64"]))
+    }
+
+    static func decode(_ object: [String: Any], requestID: UUID, playback: NotchPlayback) -> NotchQueueSnapshot? {
+        guard let anchor = Anchor(object, request: requestID, playback: playback),
+              anchor.current == playback.itemIdentifier, object["queueAvailable"] as? Bool == true,
+              let rows = object["queueItems"] as? [[String: Any]], rows.count <= maximumItems else { return nil }
+
+        var slots = [NotchQueueItem?](repeating: nil, count: maximumItems)
+        var seen = Set([anchor.current])
+        for row in rows {
+            guard let offset = row["offset"] as? Int, (1...maximumItems).contains(offset),
+                  slots[offset - 1] == nil, let id = row["id"] as? String,
+                  NotchPlaybackCommand.validIdentifier(id), seen.insert(id).inserted,
+                  let title = row["title"] as? String, (1...4096).contains(title.utf8.count) else { return nil }
+            let seconds = row["duration"] as? Double ?? 0
+            guard seconds.isFinite, (0...604_800).contains(seconds) else { return nil }
+            let artist = row["artist"] as? String ?? ""
+            slots[offset - 1] = .init(id: id, offset: offset, title: title, artist: String(artist.prefix(1024)),
+                                      duration: seconds, artwork: artwork(row["artworkBase64"]))
+        }
+        return .init(requestID: requestID, currentIdentifier: anchor.current, pid: anchor.pid,
+                     items: slots.compactMap { $0 },
+                     canPlay: playback.canSendCommandsDirectly && object["queueCanPlay"] as? Bool == true,
+                     currentArtwork: artwork(object["currentArtworkBase64"]))
     }
 
     static func awaitsSongQueue(_ object: [String: Any], requestID: UUID, playback: NotchPlayback) -> Bool {
-        guard object["queueRequest"] as? String == requestID.uuidString,
-              let anchored = object["currentIdentifier"] as? String, NotchPlaybackCommand.validIdentifier(anchored),
-              let current = playback.itemIdentifier, anchored != current,
-              let rawPID = object["pid"] as? NSNumber, CFGetTypeID(rawPID) != CFBooleanGetTypeID(),
-              let pid = Int32(exactly: rawPID.doubleValue), pid > 0 else { return false }
-        return pid == playback.track.appPID
+        guard let anchor = Anchor(object, request: requestID, playback: playback),
+              let playing = playback.itemIdentifier else { return false }
+        return anchor.current != playing
     }
 
     private static func artwork(_ value: Any?) -> Data? {

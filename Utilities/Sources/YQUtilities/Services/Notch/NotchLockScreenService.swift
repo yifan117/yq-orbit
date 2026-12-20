@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: read one screen snapshot and track retiring panels by identity.
 
 import AppKit
 import AudioToolbox
@@ -76,22 +77,25 @@ final class NotchLockScreenService {
 
     /// Where each part goes on the displays as they are now.
     private static func frames() -> Frames {
-        var frames = Frames()
-        // macOS draws the clock and the password field on the main display.
+        // Use a single snapshot so a display change cannot mix two layouts.
+        let screens = NSScreen.screens
         let main = CGMainDisplayID()
-        if let screen = (NSScreen.screens.first(where: { $0.notchDisplayID == main }) ?? NSScreen.screens.first)?.frame {
-            frames.player = NotchLockScreenLayout.playerFrame(in: screen)
-            frames.row = NotchLockScreenLayout.rowFrame(in: screen)
+        let primary = screens.first { $0.notchDisplayID == main } ?? screens.first
+        var frames = Frames()
+        if let primary {
+            let panels = NotchLockScreenLayout.panels(in: primary.frame)
+            frames.row = panels.row
+            frames.player = panels.player
         }
-        // The island's own reading of its camera, with the fit the person set.
+
         let geometry = NotchService.shared.geometry
-        if geometry.isNotched, NSScreen.screens.contains(where: { $0.frame == geometry.screen && $0.safeAreaInsets.top > 0 }) {
-            let surface = NotchLockScreenLayout.islandSurface(
+        guard geometry.isNotched,
+              screens.contains(where: { $0.frame == geometry.screen && $0.safeAreaInsets.top > 0 }),
+              let surface = NotchLockScreenLayout.islandSurface(
                 in: geometry.screen, cameraWidth: geometry.bareCutout.width, cameraHeight: geometry.bareCutout.height,
-                wing: geometry.lockScreenMusicGeometry.compactActivityWingWidth)
-            frames.islandSurface = surface
-            frames.island = surface.map(NotchLockScreenLayout.islandFrame(around:))
-        }
+                wing: geometry.lockScreenMusicGeometry.compactActivityWingWidth) else { return frames }
+        frames.islandSurface = surface
+        frames.island = NotchLockScreenLayout.islandFrame(around: surface)
         return frames
     }
 
@@ -190,27 +194,32 @@ final class NotchLockScreenService {
         padlockWork?.cancel()
         padlockWork = nil
         guard let space else { return }
-        let scene = scene, island = island
-        self.scene = []
-        self.island = nil
+        let panels = scene + [island].compactMap { $0 }
+        let padlock = island
+        scene = []
+        island = nil
         self.space = nil
         guard unlocking else {
-            (scene + [island].compactMap { $0 }).forEach { $0.orderOut(nil) }
+            panels.forEach { $0.orderOut(nil) }
             space.close()
             return
         }
-        // The lock screen is gone about 0.3 s after the unlock is announced;
-        // the player leaves with it rather than lingering over the desktop.
-        // The padlock opens first, then the island underneath takes over.
-        var remaining = scene.count + (island == nil ? 0 : 1)
-        let finished = { remaining -= 1; if remaining == 0 { space.close() } }
-        scene.forEach { Self.fadeOut($0, after: 0, completion: finished) }
-        if let island {
-            model.padlockOpen = true
-            // The island comes back on this turn and holds the main thread, so
-            // the padlock is first seen opening once that is done. Its time
-            // starts there, or the island would fade while the padlock opens.
-            DispatchQueue.main.async { Self.fadeOut(island, after: 0.55, completion: finished) }
+
+        // Each departing panel releases its own claim on the old Space.
+        // Late completions cannot affect a subsequent lock session.
+        var waiting = Set(panels.map(ObjectIdentifier.init))
+        for panel in panels {
+            let id = ObjectIdentifier(panel)
+            let finish = {
+                if waiting.remove(id) != nil && waiting.isEmpty { space.close() }
+            }
+            if panel === padlock {
+                model.padlockOpen = true
+                // Begin the visible delay after the island returns.
+                DispatchQueue.main.async { Self.fadeOut(panel, after: 0.55, completion: finish) }
+            } else {
+                Self.fadeOut(panel, after: 0, completion: finish)
+            }
         }
     }
 

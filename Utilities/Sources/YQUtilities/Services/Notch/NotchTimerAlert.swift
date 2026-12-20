@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified 20 December 2026 by YQ Software Solutions for Orbit Utilities.
 
 import AppKit
 
@@ -31,37 +32,50 @@ final class NotchTimerAlert {
     }
 
     func start(enabled: Bool) {
-        let current = now()
-        let deadline = self.deadline ?? current.advanced(by: Self.maximumDuration)
-        self.deadline = deadline
-        guard enabled, current < deadline else { suspend(); return }
-        guard task == nil else { return }
-        sound()
-        task = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let delay = self?.delay(until: deadline) else { return }
-                do { try await Task.sleep(for: delay, clock: .continuous) }
-                catch { return }
-                guard !Task.isCancelled, let self else { return }
-                guard self.now() < deadline else { self.suspend(); return }
-                self.sound()
-            }
+        let instant = now()
+        let limit = deadline ?? instant.advanced(by: Self.maximumDuration)
+        deadline = limit
+        guard enabled && instant < limit else {
+            suspend()
+            return
         }
+        guard task == nil else { return }
+
+        // Install the cancellation handle before playback. A sound callback
+        // can synchronously acknowledge the alarm or change its preferences.
+        let cadence = interval > .zero ? interval : .seconds(2)
+        task = Task { @MainActor [weak self, now] in
+            repeat {
+                let remaining = now().duration(to: limit)
+                if remaining <= .zero { break }
+                do {
+                    try await Task.sleep(for: min(remaining, cadence), clock: .continuous)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, self != nil else { return }
+                if now() >= limit { break }
+                self?.sound()
+            } while !Task.isCancelled
+            if !Task.isCancelled { self?.suspend() }
+        }
+        sound()
     }
 
     func suspend() {
-        task?.cancel(); task = nil
+        let playback = task
+        task = nil
+        playback?.cancel()
         stopSound()
     }
 
     func stop() {
-        suspend()
         deadline = nil
+        suspend()
     }
 
-    private func delay(until deadline: ContinuousClock.Instant) -> Duration {
-        max(.zero, min(interval, now().duration(to: deadline)))
+    deinit {
+        task?.cancel()
+        stopSound()
     }
-
-    deinit { task?.cancel(); stopSound() }
 }

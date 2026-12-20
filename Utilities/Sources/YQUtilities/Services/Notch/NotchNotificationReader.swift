@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share typed accessibility reads while distinguishing disappeared windows.
 
 import AppKit
 import ApplicationServices
@@ -73,9 +74,7 @@ struct NotchNativeNotificationAccess: NotchNotificationAccess {
     }
 
     func windows() throws -> [AXUIElement] {
-        guard let value = try value(application, kAXWindowsAttribute) else { return [] }
-        guard let elements = value as? [AXUIElement] else { throw Failure.unavailable }
-        return elements
+        try elements(application, kAXWindowsAttribute)
     }
 
     func hasFocusedWindow() throws -> Bool {
@@ -94,9 +93,13 @@ struct NotchNativeNotificationAccess: NotchNotificationAccess {
     }
 
     func children(_ element: AXUIElement) throws -> [AXUIElement] {
-        guard let value = try value(element, kAXChildrenAttribute) else { return [] }
-        guard let elements = value as? [AXUIElement] else { throw Failure.unavailable }
-        return elements
+        try elements(element, kAXChildrenAttribute)
+    }
+
+    private func elements(_ element: Element, _ key: String) throws -> [Element] {
+        guard let raw = try value(element, key) else { return [] }
+        guard let list = raw as? [Element] else { throw Failure.unavailable }
+        return list
     }
 
     func actions(_ element: AXUIElement) throws -> [String] {
@@ -112,21 +115,17 @@ struct NotchNativeNotificationAccess: NotchNotificationAccess {
     /// space as the display bounds the core compares against. Nil once the
     /// window is gone or when it has no position to move.
     func frame(_ element: AXUIElement) throws -> CGRect? {
-        AXUIElementSetMessagingTimeout(element, 0.1)
-        var result: CFTypeRef?
-        let error = AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &result)
-        if [.invalidUIElement, .noValue, .attributeUnsupported].contains(error) { return nil }
-        guard error == .success, let position = result, let size = try value(element, kAXSizeAttribute) else {
+        guard let position = try value(element, kAXPositionAttribute, acceptsMissingElement: true) else { return nil }
+        guard let size = try value(element, kAXSizeAttribute),
+              CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else {
             throw Failure.unavailable
         }
-        guard CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else {
+        var rect = CGRect.zero
+        guard AXValueGetValue(unsafeBitCast(position, to: AXValue.self), .cgPoint, &rect.origin),
+              AXValueGetValue(unsafeBitCast(size, to: AXValue.self), .cgSize, &rect.size) else {
             throw Failure.unavailable
         }
-        var origin = CGPoint.zero
-        var extent = CGSize.zero
-        guard AXValueGetValue(unsafeBitCast(position, to: AXValue.self), .cgPoint, &origin),
-              AXValueGetValue(unsafeBitCast(size, to: AXValue.self), .cgSize, &extent) else { throw Failure.unavailable }
-        return CGRect(origin: origin, size: extent)
+        return rect
     }
 
     func press(_ element: AXUIElement) -> Bool {
@@ -147,10 +146,12 @@ struct NotchNativeNotificationAccess: NotchNotificationAccess {
 
     func same(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool { CFEqual(lhs, rhs) }
 
-    private func value(_ element: AXUIElement, _ attribute: String, allowsUnsupported: Bool = true) throws -> CFTypeRef? {
+    private func value(_ element: AXUIElement, _ attribute: String, allowsUnsupported: Bool = true,
+                       acceptsMissingElement: Bool = false) throws -> CFTypeRef? {
         AXUIElementSetMessagingTimeout(element, 0.1)
         var result: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &result)
+        if acceptsMissingElement && error == .invalidUIElement { return nil }
         if error == .noValue || (allowsUnsupported && error == .attributeUnsupported) { return nil }
         guard error == .success else { throw Failure.unavailable }
         return result

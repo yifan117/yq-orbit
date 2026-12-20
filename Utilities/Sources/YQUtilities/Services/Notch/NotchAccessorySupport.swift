@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: track known accessories separately from low battery episodes.
 
 import Foundation
 
@@ -75,8 +76,11 @@ enum NotchAccessorySupport {
 /// Missing telemetry is not a disconnection or a recharge. A low episode
 /// survives both, until an actual reading reaches the recovery threshold.
 struct NotchAccessoryBatteryState {
-    private var lowEpisodes: [String: Bool] = [:]
-    private var insertionOrder: [String] = []
+    // Keep a bounded FIFO of known devices. Membership in the low set
+    // means a new warning must wait for a measured recovery.
+    private var known = Set<String>()
+    private var low = Set<String>()
+    private var order: [String] = []
     private var lastObservation: [String: TimeInterval] = [:]
 
     func isFresh(_ device: PeripheralBatteryDevice, in sample: PeripheralBatterySample,
@@ -99,21 +103,23 @@ struct NotchAccessoryBatteryState {
         var alerts: [PeripheralBatteryDevice] = []
         for device in devices where (0...100).contains(device.percent) {
             let key = NotchAccessorySupport.identity(device)
-            guard let low = lowEpisodes[key] else {
-                lowEpisodes[key] = device.percent <= NotchAccessorySupport.lowThreshold
-                insertionOrder.append(key)
-                if insertionOrder.count > 128 {
-                    let oldest = insertionOrder.removeFirst()
-                    lowEpisodes.removeValue(forKey: oldest)
-                    lastObservation.removeValue(forKey: oldest)
+            let baseline = known.insert(key).inserted
+            if baseline {
+                order.append(key)
+                if order.count > 128 {
+                    let expired = order.removeFirst()
+                    known.remove(expired)
+                    low.remove(expired)
+                    lastObservation.removeValue(forKey: expired)
                 }
-                continue
             }
-            if device.percent >= NotchAccessorySupport.recoveryThreshold {
-                lowEpisodes[key] = false
-            } else if device.percent <= NotchAccessorySupport.lowThreshold, !low {
-                lowEpisodes[key] = true
-                alerts.append(device)
+            switch device.percent {
+            case ...NotchAccessorySupport.lowThreshold:
+                if low.insert(key).inserted && !baseline { alerts.append(device) }
+            case NotchAccessorySupport.recoveryThreshold...:
+                low.remove(key)
+            default:
+                break
             }
         }
         return PeripheralBatterySupport.sorted(alerts)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: traverse banner stacks iteratively and reconcile targets per snapshot.
 
 import Foundation
 
@@ -114,54 +115,50 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
     func read() -> Snapshot? {
         guard let focused = centerIsFocused(), !focused else { return nil }
         guard let windows = fetch({ try access.windows() }), windows.count <= 32 else { return nil }
-        var roots: [(root: Access.Element, window: Access.Element, transient: Bool)] = []
-        for window in windows {
-            var found: [(root: Access.Element, transient: Bool)] = []
-            findBanners(window, depth: 0, into: &found)
-            roots += found.map { ($0.root, window, $0.transient) }
-        }
+        let candidates = windows.flatMap(banners)
         guard usable else { return nil }
-        var items: [NotchSystemNotification] = []
-        var nextTargets = targets
-        var currentIDs = Set<UUID>()
-        var identityCounts: [String: Int] = [:]
-        var untaken: [Access.Element] = []
-        for candidate in roots {
-            let root = candidate.root
-            guard let content = content(root) else {
-                if !candidate.transient, !untaken.contains(where: { access.same($0, candidate.window) }) {
-                    untaken.append(candidate.window)
+
+        // Keep the last good snapshot intact until every candidate has
+        // been read. New targets follow retained ones in encounter order.
+        var live: [Target] = []
+        var ids = Set<UUID>()
+        var unique = Set<String>()
+        var duplicates = Set<String>()
+        var protected: [Access.Element] = []
+        for candidate in candidates {
+            guard let message = content(candidate.root) else {
+                if !candidate.transient && !protected.contains(where: { access.same($0, candidate.window) }) {
+                    protected.append(candidate.window)
                 }
                 continue
             }
-            let identity = NotchNotificationSupport.nativeIdentity(string(root, "AXIdentifier"))
-            if let identity { identityCounts[identity, default: 0] += 1 }
-            let old = nextTargets.first {
-                $0.nativeIdentity == identity && $0.item.content == content
-                    && (identity != nil || access.same($0.root, root))
+            let key = NotchNotificationSupport.nativeIdentity(string(candidate.root, "AXIdentifier"))
+            if let key, !unique.insert(key).inserted { duplicates.insert(key) }
+            func matches(_ target: Target) -> Bool {
+                target.nativeIdentity == key && target.item.content == message
+                    && (key != nil || access.same(target.root, candidate.root))
             }
-            let id = old?.item.id ?? UUID()
-            guard currentIDs.insert(id).inserted else { continue }
-            let rootActions = actions(root)
-            let item = NotchSystemNotification(id: id, content: content, received: old?.item.received ?? receivedDate(),
-                canOpen: rootActions.contains("AXPress"))
-            nextTargets.removeAll { $0.item.id == id }
-            nextTargets.append(Target(root: root, window: candidate.window, transient: candidate.transient,
-                                      nativeIdentity: identity, item: item))
-            items.append(item)
+            if live.contains(where: matches) { continue }
+            let previous = targets.first(where: matches)?.item
+            let id = previous?.id ?? UUID()
+            ids.insert(id)
+            let actionable = actions(candidate.root).contains("AXPress")
+            let item = NotchSystemNotification(id: id, content: message, received: previous?.received ?? receivedDate(),
+                                               canOpen: actionable)
+            live.append(Target(root: candidate.root, window: candidate.window, transient: candidate.transient,
+                               nativeIdentity: key, item: item))
         }
         guard usable else { return nil }
-        ambiguousIdentities = Set(identityCounts.filter { $0.value > 1 }.map(\.key))
-        items = items.map { item in
-            guard let target = nextTargets.first(where: { $0.item.id == item.id }),
-                  let identity = target.nativeIdentity, ambiguousIdentities.contains(identity) else { return item }
-            var ambiguous = item; ambiguous.canOpen = false
-            return ambiguous
-        }
-        targets = Array(nextTargets.suffix(100))
-        liveIDs = currentIDs
-        untakenWindows = untaken
-        return Snapshot(items: items)
+        let retained = targets.filter { !ids.contains($0.item.id) }
+        targets = Array((retained + live).suffix(100))
+        liveIDs = ids
+        ambiguousIdentities = duplicates
+        untakenWindows = protected
+        return Snapshot(items: live.map { target in
+            var item = target.item
+            if let key = target.nativeIdentity, duplicates.contains(key) { item.canOpen = false }
+            return item
+        })
     }
 
     func open(_ id: UUID) -> ActionResult {
@@ -372,39 +369,43 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
         return target
     }
 
-    private func findBanners(_ node: Access.Element, depth: Int, into roots: inout [(root: Access.Element, transient: Bool)]) {
-        guard visit(depth: depth) else { return }
-        let subrole = string(node, "AXSubrole") ?? ""
-        if NotchNotificationSupport.bannerRoles.contains(subrole) {
-            roots.append((node, subrole == "AXNotificationCenterBanner")); return
-        }
-        if NotchNotificationSupport.stackRoles.contains(subrole) {
-            findStackCards(node, depth: depth, transient: subrole == "AXNotificationCenterBannerStack", into: &roots)
-            return
-        }
-        for child in children(node) { findBanners(child, depth: depth + 1, into: &roots) }
+    private struct Candidate {
+        let root: Access.Element
+        let window: Access.Element
+        let transient: Bool
     }
 
-    private func findStackCards(_ node: Access.Element, depth: Int, transient: Bool, into roots: inout [(root: Access.Element, transient: Bool)]) {
-        guard usable else { return }
-        if let card = content(node), !card.body.isEmpty || !card.app.isEmpty {
-            // Modern stacks can be a structural wrapper around one complete
-            // card. Descend only when the entire message is preserved; selecting
-            // a title-only subgroup would lose its sender/body boundary.
-            let completeChildren = children(node).filter { content($0) == card }
-            if completeChildren.isEmpty { roots.append((node, transient)) }
-            else {
-                for child in completeChildren {
-                    guard visit(depth: depth + 1) else { return }
-                    findStackCards(child, depth: depth + 1, transient: transient, into: &roots)
+    /// A nil stack flag means we are still looking for a banner or stack.
+    /// Once inside a stack, its transience applies to all descendant cards.
+    private func banners(in window: Access.Element) -> [Candidate] {
+        var result: [Candidate] = []
+        var pending: [(node: Access.Element, depth: Int, stack: Bool?)] = [(window, 0, nil)]
+        while let (node, depth, stack) = pending.popLast(), visit(depth: depth) {
+            var mode = stack
+            if mode == nil {
+                let role = string(node, "AXSubrole") ?? ""
+                if NotchNotificationSupport.bannerRoles.contains(role) {
+                    result.append(Candidate(root: node, window: window, transient: role == "AXNotificationCenterBanner"))
+                    continue
+                }
+                if NotchNotificationSupport.stackRoles.contains(role) {
+                    mode = role == "AXNotificationCenterBannerStack"
                 }
             }
-            return
+            let descendants: [Access.Element]
+            if let mode, let card = content(node), !card.body.isEmpty || !card.app.isEmpty {
+                // A wrapper may have a pressable child. Keep the wrapper
+                // when descending would lose even one field of the message.
+                descendants = children(node).filter { content($0) == card }
+                if descendants.isEmpty {
+                    result.append(Candidate(root: node, window: window, transient: mode))
+                }
+            } else {
+                descendants = children(node)
+            }
+            for child in descendants.reversed() { pending.append((child, depth + 1, mode)) }
         }
-        for child in children(node) {
-            guard visit(depth: depth + 1) else { return }
-            findStackCards(child, depth: depth + 1, transient: transient, into: &roots)
-        }
+        return result
     }
 
     private func content(_ root: Access.Element) -> NotchNotificationContent? {

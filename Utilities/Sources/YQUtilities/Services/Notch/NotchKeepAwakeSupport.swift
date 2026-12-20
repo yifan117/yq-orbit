@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified 20 December 2026 by YQ Software Solutions for Orbit Utilities.
 
 import AppKit
 
@@ -17,25 +18,37 @@ enum NotchKeepAwakeSupport {
             && defaults.bool(forKey: DefaultsKey.notchKeepAwakeActivity)
     }
 
-    /// Whole minutes left, rounded up: a new half-hour session reads 30m, and
-    /// its last minute still reads 1m until the session ends.
+    /// One reading determines both the text and the next minute boundary.
+    private struct Reading {
+        let minutes: Int
+        let boundary: Date
+
+        init(end: Date, now: Date) {
+            let duration = end.timeIntervalSince(now)
+            let rounded = duration.isFinite ? ceil(duration / 60) : 1
+            minutes = Int(max(1, min(rounded, Double(Int32.max))))
+            boundary = end.addingTimeInterval(-60 * TimeInterval(minutes))
+        }
+
+        func label(locale: Locale) -> String {
+            let parts = minutes.quotientAndRemainder(dividingBy: 60)
+            if parts.quotient > 0 {
+                return NotchTimerSupport.hoursText(hours: parts.quotient, minutes: parts.remainder)
+            }
+            return NotchTimerSupport.compactText(TimeInterval(minutes * 60), locale: locale)
+        }
+    }
+
     static func minutesLeft(until end: Date, now: Date) -> Int {
-        let minutes = (end.timeIntervalSince(now) / 60).rounded(.up)
-        guard minutes.isFinite else { return 1 }
-        return Int(min(Double(Int32.max), max(1, minutes)))
+        Reading(end: end, now: now).minutes
     }
 
-    /// The timer strip's shapes, "45m" and "1h35", past its three hours too.
     static func compactText(until end: Date, now: Date, locale: Locale) -> String {
-        let minutes = minutesLeft(until: end, now: now)
-        guard minutes >= 60 else { return NotchTimerSupport.compactText(TimeInterval(minutes * 60), locale: locale) }
-        return NotchTimerSupport.hoursText(hours: minutes / 60, minutes: minutes % 60)
+        Reading(end: end, now: now).label(locale: locale)
     }
 
-    /// The minute boundary the reading last crossed. A schedule that ticks
-    /// once a minute from there wakes exactly when the reading changes.
     static func tickStart(until end: Date, now: Date) -> Date {
-        end.addingTimeInterval(-TimeInterval(minutesLeft(until: end, now: now)) * 60)
+        Reading(end: end, now: now).boundary
     }
 
     /// The wider of the two sides, the cup or the time left, drawn as the
@@ -60,10 +73,14 @@ enum NotchKeepAwakeSupport {
 
     /// Symbols draw wider than their point size. The island asks for its
     /// geometry on every layout, so each one is measured once per size.
-    private static var measuredSymbols: [String: CGFloat] = [:]
+    private struct Symbol: Hashable {
+        let name: String
+        let size: CGFloat
+    }
+    private static var measuredSymbols: [Symbol: CGFloat] = [:]
 
     static func symbolWidth(_ name: String, size: CGFloat) -> CGFloat {
-        let key = "\(name) \(size)"
+        let key = Symbol(name: name, size: size)
         if let width = measuredSymbols[key] { return width }
         let width = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: size, weight: .medium))?

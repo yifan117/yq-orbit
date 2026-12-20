@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Updated 20 December 2026 by YQ Software Solutions. Reworked row visibility and scroll accumulation.
 
 import Foundation
 
@@ -7,26 +8,28 @@ import Foundation
 /// highlighted tile pulls its row into view with the least movement.
 enum NotchSectionPaging {
     static func rows(count: Int, columns: Int) -> Int {
-        let columns = max(1, columns)
-        return max(1, (max(0, count) + columns - 1) / columns)
+        guard count > 0 else { return 1 }
+        return 1 + (count - 1) / max(1, columns)
     }
 
-    /// Rows the first visible row can rest on.
+    private static func lastStart(rows: Int, visible: Int) -> Int {
+        max(0, max(0, rows) - max(1, visible))
+    }
+
     static func positions(rows: Int, visible: Int) -> Int {
-        max(1, max(1, rows) - max(1, visible) + 1)
+        lastStart(rows: rows, visible: visible) + 1
     }
 
     static func clamped(_ row: Int, rows: Int, visible: Int) -> Int {
-        min(max(0, row), positions(rows: rows, visible: visible) - 1)
+        min(lastStart(rows: rows, visible: visible), max(0, row))
     }
 
-    /// The first row that keeps `row` in view while moving as little as
-    /// possible away from `first`.
+    /// Project the old start onto the interval of starts that include the target.
     static func revealing(row: Int, first: Int, rows: Int, visible: Int) -> Int {
-        let visible = max(1, visible)
-        var first = clamped(first, rows: rows, visible: visible)
-        if row < first { first = row } else if row >= first + visible { first = row - visible + 1 }
-        return clamped(first, rows: rows, visible: visible)
+        let target = max(0, row)
+        let earliest = max(0, target - (max(1, visible) - 1))
+        let nearest = max(earliest, min(first, target))
+        return min(nearest, lastStart(rows: rows, visible: visible))
     }
 }
 
@@ -40,40 +43,46 @@ struct NotchSectionScroll {
     /// Continuous sequences without phases (wheel smoothing glides, some
     /// mice) end when their events pause.
     static let sequenceGap = 0.35
-    private var distance = 0.0
-    private var direction = 0
-    private var stepped = false
     private var lastTimestamp: TimeInterval?
+    private var sign: FloatingPointSign?
+    private var pending = 0.0
+    private var threshold = firstStep
 
-    /// Rows to move; positive reveals the rows below. `deltaY` is AppKit's
-    /// scrolling delta, already flipped for natural scrolling.
+    /// AppKit already accounts for natural scrolling. A negative delta
+    /// therefore advances through the gallery in reading order.
     mutating func steps(deltaY: Double, timestamp: TimeInterval, precise: Bool, hasPhase: Bool,
                         began: Bool, ended: Bool, momentum: Bool) -> Int {
-        guard deltaY.isFinite, timestamp.isFinite else { self = Self(); return 0 }
-        if momentum { return 0 }
-        if ended { self = Self(); return 0 }
-        guard precise else {
+        guard deltaY.isFinite && timestamp.isFinite else {
             self = Self()
-            return deltaY == 0 ? 0 : (deltaY < 0 ? 1 : -1)
+            return 0
         }
-        if began || lastTimestamp.map({ timestamp < $0 || (!hasPhase && timestamp - $0 > Self.sequenceGap) }) == true {
+        guard !momentum else { return 0 }
+        if ended || !precise {
             self = Self()
+            guard !ended && deltaY != 0 else { return 0 }
+            return deltaY < 0 ? 1 : -1
+        }
+
+        let elapsed = timestamp - (lastTimestamp ?? timestamp)
+        if began || elapsed < 0 || (!hasPhase && elapsed > Self.sequenceGap) {
+            sign = nil
         }
         lastTimestamp = timestamp
-        // Turning back starts over with the short first step, so a change
-        // of mind answers as quickly as the first movement did.
-        if deltaY != 0 {
-            let incomingDirection = deltaY < 0 ? 1 : -1
-            if direction != 0, direction != incomingDirection { distance = 0; stepped = false }
-            direction = incomingDirection
+        guard deltaY != 0 else { return 0 }
+        if sign != deltaY.sign {
+            sign = deltaY.sign
+            pending = 0
+            threshold = Self.firstStep
         }
-        distance += deltaY
-        var steps = 0
-        while abs(distance) >= (stepped ? Self.rowStep : Self.firstStep) {
-            distance += Double(direction) * (stepped ? Self.rowStep : Self.firstStep)
-            stepped = true
-            steps += 1
-        }
-        return direction * steps
+
+        pending += abs(deltaY)
+        guard pending >= threshold else { return 0 }
+        pending -= threshold
+        threshold = Self.rowStep
+        // Consume the rest in one division, even for a very long drag.
+        let extra = (pending / threshold).rounded(.down)
+        pending.formTruncatingRemainder(dividingBy: threshold)
+        let rows = Int(exactly: extra).map { $0 + 1 } ?? Int.max
+        return deltaY < 0 ? rows : -rows
     }
 }

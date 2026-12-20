@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Resolve matching tabs and supported video paths without repeated URL construction.
 
 import Compression
 import Foundation
@@ -132,15 +133,12 @@ enum NotchBrowserArtworkSupport {
         let track = normalizedTabTitle(title)
         guard track.count >= 2 else { return [] }
         let credit = artist.map(normalizedTabTitle)
-        // Sites wrap the track in their own name ("Title - YouTube") or an
-        // unread count ("(3) Title"). Without those the tab must name the
-        // track alone, or the track and its artist the way YouTube Music can,
-        // so "Stay" never takes the cover of "Stay - Someone Else" and "Home"
-        // never takes the cover of "Homeland".
-        guard let tab = tabs.first(where: {
-            !thumbnailURLs(forPage: $0.url).isEmpty && names(normalizedTabTitle($0.title), track, artist: credit)
-        }) else { return [] }
-        return thumbnailURLs(forPage: tab.url)
+        for tab in tabs {
+            guard names(normalizedTabTitle(tab.title), track, artist: credit) else { continue }
+            let urls = thumbnailURLs(forPage: tab.url)
+            if !urls.isEmpty { return urls }
+        }
+        return []
     }
 
     /// What YouTube and YouTube Music add after a page's own title, folded.
@@ -227,28 +225,30 @@ enum NotchBrowserArtworkSupport {
     /// Both are 16:9 without the black bands `hqdefault` adds, which a square
     /// crop would show.
     static func thumbnailURLs(forPage url: URL) -> [URL] {
-        guard ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
-              let host = url.host?.lowercased() else { return [] }
-        let path = url.pathComponents.filter { $0 != "/" }
-        let id: String?
-        if host == "youtu.be" {
-            id = path.first
-        } else if youTubeHosts.contains(host) {
-            if path.first == "watch" {
-                id = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                    .queryItems?.first(where: { $0.name == "v" })?.value
-            } else if path.count >= 2, ["shorts", "live", "embed"].contains(path[0]) {
-                id = path[1]
-            } else {
-                id = nil
-            }
-        } else {
-            id = nil
+        guard let id = videoID(url), id.utf8.count == 11,
+              id.utf8.allSatisfy({ byte in
+                  switch byte {
+                  case 48...57, 65...90, 97...122, 45, 95: return true
+                  default: return false
+                  }
+              }) else { return [] }
+        let root = "https://i.ytimg.com/vi/\(id)/"
+        return ["maxresdefault.jpg", "mqdefault.jpg"].compactMap { URL(string: root + $0) }
+    }
+
+    private static func videoID(_ page: URL) -> String? {
+        guard let scheme = page.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = page.host?.lowercased(), youTubeHosts.contains(host) else { return nil }
+        let path = page.pathComponents.lazy.filter { $0 != "/" }
+        guard let head = path.first else { return nil }
+        if host == "youtu.be" { return head }
+        switch head {
+        case "shorts", "live", "embed": return path.dropFirst().first
+        case "watch":
+            let query = URLComponents(url: page, resolvingAgainstBaseURL: false)?.queryItems
+            return query?.first { $0.name == "v" }?.value
+        default: return nil
         }
-        guard let id, id.count == 11,
-              id.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "-" || $0 == "_" })
-        else { return [] }
-        return ["maxresdefault", "mqdefault"].compactMap { URL(string: "https://i.ytimg.com/vi/\(id)/\($0).jpg") }
     }
 }
 

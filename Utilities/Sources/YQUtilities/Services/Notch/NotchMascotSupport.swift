@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: resample eye outlines by edge and unify the frame clock across visits.
 
 import CoreGraphics
 import Foundation
@@ -603,46 +604,51 @@ enum NotchMascotGeometry {
     /// has its points in the same places, which is what lets one become another.
     static func resample(_ outline: [CGPoint], count: Int) -> [CGPoint] {
         guard outline.count >= 3, count >= 3 else { return outline }
-        var points = outline
-        // Clockwise on screen, with y growing downward, is a positive area.
-        var area: CGFloat = 0
-        for index in points.indices {
-            let a = points[index], b = points[(index + 1) % points.count]
-            area += a.x * b.y - b.x * a.y
+        // Orient first so ties at a shared vertex have a stable order.
+        let edges = zip(outline, outline.dropFirst() + [outline[0]])
+        let area = edges.reduce(CGFloat.zero) { sum, pair in
+            let (p, q) = pair
+            return sum + (p.x * q.y - q.x * p.y)
         }
-        if area < 0 { points.reverse() }
-        // The start: the highest place where the outline crosses x = 0.
-        var start: (index: Int, point: CGPoint)?
-        for index in points.indices {
-            let a = points[index], b = points[(index + 1) % points.count]
-            guard (a.x <= 0 && b.x > 0) || (a.x >= 0 && b.x < 0) || a.x == 0 else { continue }
-            let share = b.x == a.x ? 0 : -a.x / (b.x - a.x)
-            let crossing = CGPoint(x: 0, y: a.y + (b.y - a.y) * share)
-            if start == nil || crossing.y < start!.point.y { start = (index, crossing) }
+        let ring = area < 0 ? Array(outline.reversed()) : outline
+        var cut: (next: Int, y: CGFloat)?
+        for i in ring.indices {
+            let p = ring[i], q = ring[(i + 1) % ring.count]
+            guard p.x == 0 || (p.x < 0 && q.x > 0) || (p.x > 0 && q.x < 0) else { continue }
+            let t = p.x == q.x ? 0 : -p.x / (q.x - p.x)
+            let y = p.y + (q.y - p.y) * t
+            if let cut, cut.y <= y { continue }
+            cut = (i + 1, y)
         }
-        guard let start else { return Array(points.prefix(count)) }
-        var walk = [start.point]
-        for offset in 1...points.count {
-            walk.append(points[(start.index + offset) % points.count])
+        guard let cut else { return Array(ring.prefix(count)) }
+        let origin = CGPoint(x: 0, y: cut.y)
+        let vertices = ring[cut.next...] + ring[..<cut.next] + [origin]
+
+        // Two passes over the same edges. Emit all samples belonging to
+        // each edge before advancing, without a table of cumulative lengths.
+        var previous = origin
+        var perimeter: CGFloat = 0
+        for point in vertices {
+            perimeter += hypot(point.x - previous.x, point.y - previous.y)
+            previous = point
         }
-        walk.append(start.point)
-        var lengths: [CGFloat] = [0]
-        for index in 1..<walk.count {
-            lengths.append(lengths[index - 1] + hypot(walk[index].x - walk[index - 1].x, walk[index].y - walk[index - 1].y))
+        guard perimeter > 0 else { return Array(repeating: origin, count: count) }
+        var samples: [CGPoint] = []
+        samples.reserveCapacity(count)
+        var distance: CGFloat = 0
+        for point in vertices {
+            let dx = point.x - previous.x, dy = point.y - previous.y
+            let end = distance + hypot(dx, dy)
+            while samples.count < count {
+                let offset = perimeter * CGFloat(samples.count) / CGFloat(count)
+                guard offset <= end || end == perimeter else { break }
+                let t = end > distance ? (offset - distance) / (end - distance) : 0
+                samples.append(CGPoint(x: previous.x + dx * t, y: previous.y + dy * t))
+            }
+            distance = end
+            previous = point
         }
-        let total = lengths.last ?? 0
-        guard total > 0 else { return Array(repeating: start.point, count: count) }
-        var result: [CGPoint] = []
-        var segment = 1
-        for step in 0..<count {
-            let target = total * CGFloat(step) / CGFloat(count)
-            while segment < lengths.count - 1, lengths[segment] < target { segment += 1 }
-            let span = lengths[segment] - lengths[segment - 1]
-            let share = span > 0 ? (target - lengths[segment - 1]) / span : 0
-            let a = walk[segment - 1], b = walk[segment]
-            result.append(CGPoint(x: a.x + (b.x - a.x) * share, y: a.y + (b.y - a.y) * share))
-        }
-        return result
+        return samples
     }
 
     /// A closed curve through every point, one cubic per point.
@@ -874,32 +880,27 @@ enum NotchMascotMotion {
     /// A stroll of `kind`. Resting right of the camera, it walks the left
     /// side's stroll seen in a mirror.
     static func path(for kind: NotchMascotVisit.Kind, on track: NotchMascotTrack) -> NotchMascotPath {
-        // A countdown is watched from the camera's left, over the timer's
-        // mark, whichever side it rests on: the reading is on the right.
+        let left = track.leftSide
+        var path: NotchMascotPath
         switch kind {
-        case .countdown(let total): return countdown(on: track.leftSide, total: total)
-        case .retreat: return retreat(on: track.leftSide)
-        default: break
+        // Timer visits always use the icon wing, independent of preference.
+        case .countdown(let seconds): return countdown(on: left, total: seconds)
+        case .retreat: return retreat(on: left)
+        case .lap: path = lap(on: left)
+        case .pass: path = pass(on: left)
+        case .home: path = home(on: left)
+        case .arrive: path = arrive(on: left)
+        case .farewell: path = farewell(on: left)
+        case .cross: path = cross(on: left)
+        case .cameo(let reaction): path = cameo(on: left, hold: cameoHold(reaction))
+        case .linger(let reaction): path = linger(on: left, hold: cameoHold(reaction))
         }
-        guard track.mirrored else {
-            switch kind {
-            case .lap: return lap(on: track)
-            case .pass: return pass(on: track)
-            case .home: return home(on: track)
-            case .cameo(let reaction): return cameo(on: track, hold: cameoHold(reaction))
-            case .linger(let reaction): return linger(on: track, hold: cameoHold(reaction))
-            case .farewell: return farewell(on: track)
-            case .cross: return cross(on: track)
-            case .arrive: return arrive(on: track)
-            case .countdown, .retreat: return NotchMascotPath()
+        if track.mirrored {
+            for index in path.x.indices {
+                path.x[index] = track.width - path.x[index]
+                path.gaze[index] = -path.gaze[index]
             }
         }
-        var left = track
-        left.mirrored = false
-        left.rest = track.width - track.rest
-        var path = self.path(for: kind, on: left)
-        path.x = path.x.map { track.width - $0 }
-        path.gaze = path.gaze.map { -$0 }
         return path
     }
 
@@ -1088,73 +1089,71 @@ enum NotchMascotMotion {
 
     private static func sample(_ steps: [Step], start: CGFloat, track: NotchMascotTrack,
                                duration: TimeInterval) -> NotchMascotPath {
-        let rate: Double = 60
-        var path = NotchMascotPath()
-        var time: TimeInterval = 0
+        var path = NotchMascotPath(duration: duration)
+        var elapsed: TimeInterval = 0
+        var landed: TimeInterval?
         var position = start
-        // A landing's squash eases out over the start of the next step.
-        var landing: (squash: CGFloat, time: TimeInterval) = (0, 0)
-        func add(_ x: CGFloat, lift: CGFloat, squash: CGFloat, gaze: CGFloat) {
-            let recovery = landing.squash * CGFloat(max(0, 1 - (time - landing.time) / 0.14))
-            path.keyTimes.append(min(1, time / duration))
+
+        func record(_ x: CGFloat, lift: CGFloat = 0, gaze: CGFloat = 0, squash: CGFloat = 0) {
+            let rebound = landed.map { 0.14 * max(0, 1 - (elapsed - $0) / 0.14) } ?? 0
             path.x.append(x)
             path.lift.append(lift)
-            path.squash.append(squash != 0 ? squash : recovery)
             path.gaze.append(gaze)
+            path.squash.append(squash == 0 ? CGFloat(rebound) : squash)
+            path.keyTimes.append(min(1, elapsed / duration))
         }
-        add(position, lift: 0, squash: 0, gaze: 0)
-        for step in steps {
-            switch step {
-            case .jump(let target):
-                // Off stage at both ends, and in no time: two frames at the
-                // same moment, so no frame ever draws it on the way across.
-                position = target
-                add(position, lift: 0, squash: 0, gaze: 0.05)
-            case .stay(let length, let bounces):
-                let frames = max(1, Int((length * rate).rounded()))
-                for frame in 1...frames {
-                    let share = CGFloat(frame) / CGFloat(frames)
-                    time += length / Double(frames)
-                    let wave = bounces > 0 ? abs(sin(share * .pi * CGFloat(bounces))) : 0
-                    add(position, lift: wave * track.hop(0.16), squash: 0, gaze: 0)
-                }
-            case .hop(let target, let length, let height):
-                let from = position
-                let frames = max(2, Int((length * rate).rounded()))
-                let direction: CGFloat = target >= from ? 1 : -1
-                for frame in 1...frames {
-                    let share = CGFloat(frame) / CGFloat(frames)
-                    time += length / Double(frames)
-                    // Eased along the ground, a parabola above it.
-                    let eased = share * share * (3 - 2 * share)
-                    let squash: CGFloat = share < 0.2 ? -0.12 * (1 - share / 0.2) : share > 0.88 ? 0.14 * (share - 0.88) / 0.12 : 0
-                    add(from + (target - from) * eased, lift: height * 4 * share * (1 - share),
-                        squash: squash, gaze: 0.05 * direction)
-                }
-                position = target
-                landing = (0.14, time)
-            case .walk(let target, let length):
-                let from = position
-                let frames = max(2, Int((length * rate).rounded()))
-                let direction: CGFloat = target >= from ? 1 : -1
-                for frame in 1...frames {
-                    let share = CGFloat(frame) / CGFloat(frames)
-                    time += length / Double(frames)
-                    // Little steps: a small bob on each.
-                    let bob = abs(sin(share * .pi * 3)) * track.hop(0.06)
-                    add(from + (target - from) * share, lift: bob, squash: 0, gaze: 0.05 * direction)
-                }
-                position = target
+
+        // All timed movements share the same 60 Hz clock. Divide the
+        // whole step evenly, including its endpoint but not its start.
+        func advance(_ seconds: Double, minimum: Int, draw: (CGFloat) -> Void) {
+            let frames = max(minimum, Int((seconds * 60).rounded()))
+            let interval = seconds / Double(frames)
+            for frame in 1...frames {
+                elapsed += interval
+                draw(CGFloat(frame) / CGFloat(frames))
             }
         }
-        // The last step lands, and it stays for whatever time is left.
-        if time < duration {
-            time = duration
-            add(position, lift: 0, squash: 0, gaze: 0)
-        } else if let last = path.keyTimes.indices.last {
-            path.keyTimes[last] = 1
+
+        record(start)
+        for step in steps {
+            switch step {
+            case .jump(let x):
+                // Two offstage positions at one timestamp skip the crossing.
+                position = x
+                record(x, gaze: 0.05)
+            case let .stay(seconds, bounces):
+                let amplitude = track.hop(0.16)
+                advance(seconds, minimum: 1) { t in
+                    let wave = bounces > 0 ? abs(sin(t * .pi * CGFloat(bounces))) : 0
+                    record(position, lift: wave * amplitude)
+                }
+            case let .walk(x, seconds):
+                let distance = x - position
+                let amplitude = track.hop(0.06)
+                advance(seconds, minimum: 2) { t in
+                    record(position + distance * t, lift: abs(sin(t * .pi * 3)) * amplitude,
+                           gaze: x >= position ? 0.05 : -0.05)
+                }
+                position = x
+            case let .hop(x, seconds, height):
+                let distance = x - position
+                advance(seconds, minimum: 2) { t in
+                    let ground = t * t * (3 - 2 * t)
+                    var compression: CGFloat = 0
+                    if t < 0.2 { compression = -0.12 * (1 - t / 0.2) }
+                    if t > 0.88 { compression = 0.14 * (t - 0.88) / 0.12 }
+                    record(position + distance * ground, lift: height * 4 * t * (1 - t),
+                           gaze: x >= position ? 0.05 : -0.05, squash: compression)
+                }
+                position = x
+                landed = elapsed
+            }
         }
-        path.duration = duration
+        if elapsed < duration {
+            elapsed = duration
+            record(position)
+        }
+        path.keyTimes[path.keyTimes.count - 1] = 1
         return path
     }
 }

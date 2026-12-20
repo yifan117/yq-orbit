@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Model the open pipe and queue as a single locked session.
 
 import Foundation
 
@@ -9,38 +10,39 @@ import Foundation
 final class NotchMusicCommandWriter: @unchecked Sendable {
     private let lock = NSLock()
     private let schedule: (@escaping () -> Void) -> Void
-    private var generation = UUID()
-    private var active = false
-    private var queueRequest: UUID?
+    private struct Session {
+        let id = UUID()
+        var queue: UUID?
+    }
+    private var session: Session?
 
     init(schedule: @escaping (@escaping () -> Void) -> Void) { self.schedule = schedule }
 
-    func start() { lock.lock(); generation = UUID(); active = true; queueRequest = nil; lock.unlock() }
-    func stop() { lock.lock(); generation = UUID(); active = false; queueRequest = nil; lock.unlock() }
-    func setQueueRequest(_ id: UUID?) { lock.lock(); queueRequest = id; lock.unlock() }
+    func start() { lock.withLock { session = Session() } }
+    func stop() { lock.withLock { session = nil } }
+    func setQueueRequest(_ id: UUID?) { lock.withLock { session?.queue = id } }
+
+    private func ticket(for queue: UUID?) -> UUID? {
+        lock.withLock {
+            guard let session, queue == nil || queue == session.queue else { return nil }
+            return session.id
+        }
+    }
 
     @discardableResult
     func submit(_ command: NotchPlaybackCommand, context: NotchPlaybackContext? = nil, write: @escaping (Data) throws -> Void,
                 failed: @escaping () -> Void) -> Bool {
         guard let message = NotchPlaybackRequest(command: command, context: context).message else { return false }
-        lock.lock()
-        let requestedGeneration = generation
-        let accepted = active && (command.queueRequest == nil || command.queueRequest == queueRequest)
-        lock.unlock()
-        guard accepted else { return false }
+        let queue = command.queueRequest
+        guard let ticket = ticket(for: queue) else { return false }
         let bytes = Data((message + "\n").utf8)
         schedule { [weak self] in
-            guard let self, self.isCurrent(requestedGeneration, queueRequest: command.queueRequest) else { return }
+            guard let self, self.ticket(for: queue) == ticket else { return }
             do { try write(bytes) }
             catch {
-                if self.isCurrent(requestedGeneration, queueRequest: command.queueRequest) { failed() }
+                if self.ticket(for: queue) == ticket { failed() }
             }
         }
         return true
-    }
-
-    private func isCurrent(_ requested: UUID, queueRequest requestedQueue: UUID?) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return active && generation == requested && (requestedQueue == nil || requestedQueue == queueRequest)
     }
 }

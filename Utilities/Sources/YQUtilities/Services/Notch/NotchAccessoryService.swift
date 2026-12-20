@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: index fresh recoveries before processing queued battery alerts.
 
 import AppKit
 import Combine
@@ -37,22 +38,29 @@ final class NotchAccessoryService: NSObject {
             .removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] sample in
                 guard let self, self.active, self.generation == currentGeneration,
                       NotchAccessorySupport.isEnabled() else { return }
-                self.pending.removeAll { queued in
-                    queued.notice.level != nil && sample.devices.contains { device in
-                        self.batteryState.isFresh(device, in: sample, observedAfter: self.activationTime)
-                            && device.name == queued.device
-                            && device.percent >= NotchAccessorySupport.recoveryThreshold
-                    }
-                }
-                let text = FeatureStrings.notchActivities(L10n.shared.language)
-                for device in self.batteryState.consume(sample, observedAfter: self.activationTime) {
-                    self.enqueue(NotchNotice(event: .accessory, title: device.name,
-                        detail: text.lowBattery + " · \(device.percent)%",
-                        symbol: NotchAccessorySupport.symbol(for: device.kind, name: device.name),
-                        level: Double(device.percent) / 100), device: device.name)
-                }
+                self.handleBattery(sample)
             }
         SystemMonitor.shared.setNotchAccessoryMonitoring(true)
+    }
+
+    private func handleBattery(_ sample: PeripheralBatterySample) {
+        // Compute recoveries before consuming the sample advances timestamps.
+        let recovered = Set(sample.devices.compactMap { device -> String? in
+            guard device.percent >= NotchAccessorySupport.recoveryThreshold,
+                  batteryState.isFresh(device, in: sample, observedAfter: activationTime) else { return nil }
+            return device.name
+        })
+        pending.removeAll { $0.notice.level != nil && recovered.contains($0.device) }
+        let alerts = batteryState.consume(sample, observedAfter: activationTime)
+        guard !alerts.isEmpty else { return }
+        let text = FeatureStrings.notchActivities(L10n.shared.language)
+        for device in alerts {
+            let icon = NotchAccessorySupport.symbol(for: device.kind, name: device.name)
+            let detail = text.lowBattery + " · \(device.percent)%"
+            let notice = NotchNotice(event: .accessory, title: device.name, detail: detail,
+                                     symbol: icon, level: Double(device.percent) / 100)
+            enqueue(notice, device: device.name)
+        }
     }
 
     func stop() {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Index installed music apps during discovery.
 
 import AppKit
 
@@ -59,14 +60,19 @@ enum NotchPreferredPlayer {
 
     /// The known players that are installed, and any other music app.
     static func installed() -> [Choice] {
-        var ids = known.filter { InstalledApps.url(for: $0) != nil }
-        for app in InstalledApps.installedApplications(includeSystemApplications: true) {
-            guard let id = app.bundleID, !ids.contains(id),
-                  Bundle(url: app.url)?.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String == "public.app-category.music"
-            else { continue }
-            ids.append(id)
+        var order = known.filter { InstalledApps.url(for: $0) != nil }
+        var seen = Set(order)
+        let apps = InstalledApps.installedApplications(includeSystemApplications: true)
+        for app in apps {
+            guard let id = app.bundleID, !seen.contains(id) else { continue }
+            let category = Bundle(url: app.url)?.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String
+            // Category belongs to this installation, not every copy of the ID.
+            if category == "public.app-category.music" {
+                seen.insert(id)
+                order.append(id)
+            }
         }
-        return ids.map { ($0, InstalledApps.name(for: $0)) }
+        return order.map { (bundleID: $0, name: InstalledApps.name(for: $0)) }
     }
 
     /// "Open Spotify", for the tooltip and VoiceOver of what opens it.

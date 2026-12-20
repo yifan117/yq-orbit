@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Updated 20 December 2026 by YQ Software Solutions. Modelled gesture intent, ownership and lift explicitly.
 
 import AppKit
 
@@ -7,22 +8,44 @@ import AppKit
 /// devices without phases: the next event itself expires an old sequence.
 struct NotchGestureSupport {
     enum Action: Equatable { case open, close, nextTrack, previousTrack, nextPanel, previousPanel }
-    private enum Axis { case horizontal, vertical }
-    private struct Origin {
+
+    private enum Travel {
+        case undecided(x: Double, y: Double)
+        case sideways(Double)
+        case vertical(Double)
+        case consumed
+
+        func adding(x: Double, y: Double, precise: Bool, over surface: Surface) -> Travel {
+            switch self {
+            case .consumed: return self
+            case .vertical(let total): return .vertical(total + y)
+            case .sideways(let total): return .sideways(total + x)
+            case .undecided(let dx, let dy):
+                let horizontal = dx + x
+                let vertical = dy + y
+                if precise && surface.horizontal && abs(horizontal) >= max(4, 1.5 * abs(vertical)) {
+                    return .sideways(horizontal)
+                }
+                if surface.vertical && abs(vertical) >= max(4, 1.5 * abs(horizontal)) {
+                    return .vertical(vertical)
+                }
+                return .undecided(x: horizontal, y: vertical)
+            }
+        }
+    }
+
+    private struct Surface {
         let vertical: Bool
         let horizontal: Bool
         let panels: Bool
         let expanded: Bool
     }
-    private var origin: Origin?
-    private var axis: Axis?
-    private var pendingX = 0.0
-    private var pendingY = 0.0
-    private var distance = 0.0
-    private var fired = false
-    private var coasting = false
+
+    private var travel = Travel.undecided(x: 0, y: 0)
+    private var anchor: Surface?
+    private var lifted = false
     private var lastTimestamp: TimeInterval?
-    private static let verticalThreshold = 16.0
+    private static let gap = 0.35
 
     static func nativeInteraction(at view: NSView?) -> (control: Bool, scroll: Bool) {
         var control = false
@@ -58,87 +81,69 @@ struct NotchGestureSupport {
                          began: Bool, ended: Bool, momentum: Bool, precise: Bool, hasPhase: Bool,
                          allowVertical: Bool, allowHorizontal: Bool, panels: Bool = false,
                          expanded: Bool) -> Action? {
-        guard timestamp.isFinite, x.isFinite, y.isFinite else { self = Self(); return nil }
-        // A quick flick lifts the fingers before the swipe has travelled far
-        // enough. Its momentum can finish the opening or closing it began,
-        // never a track change. Trackpads can send one phaseless event between
-        // the lift and the momentum; it belongs to the same flick. Momentum
-        // that pauses, or turns sideways like the end of a track swipe, stops.
-        let transition = coasting && !momentum && !hasPhase && precise
-            && lastTimestamp.map({ timestamp >= $0 && timestamp - $0 <= 0.35 }) == true
-        if momentum || transition {
-            guard coasting, !fired, let origin, let last = lastTimestamp,
-                  timestamp >= last, timestamp - last <= 0.35, abs(y) >= abs(x) * 1.5 else {
-                self = Self(); return nil
-            }
-            lastTimestamp = timestamp
-            distance += y
-            return verticalAction(expanded: origin.expanded)
-        }
-        if ended {
-            coasting = origin != nil && axis == .vertical && !fired
-            if coasting { lastTimestamp = timestamp } else { self = Self() }
+        guard x.isFinite && y.isFinite && timestamp.isFinite else {
+            self = Self()
             return nil
         }
-        if coasting { self = Self() }
-        if hasPhase {
-            if began {
+        let interval = timestamp - (lastTimestamp ?? timestamp)
+        let continuous = (0...Self.gap).contains(interval)
+
+        // A precise unphased sample can bridge lift and momentum. Only
+        // the original vertical gesture can finish during this interval.
+        if momentum || (lifted && precise && !hasPhase && continuous) {
+            guard lifted, continuous, let anchor, case .vertical(let total) = travel,
+                  abs(y) >= 1.5 * abs(x) else {
                 self = Self()
-                origin = Origin(vertical: allowVertical, horizontal: allowHorizontal, panels: panels,
-                                expanded: expanded)
+                return nil
             }
-            // AppKit keeps a phased scroll attached to its original view.
-            // A blocked beginning stays blocked, and an interrupted sequence
-            // cannot restart from a later changed event under another view.
-            guard origin != nil else { return nil }
-            if lastTimestamp.map({ timestamp < $0 }) == true { self = Self(); return nil }
-        } else if origin != nil || began
-                    || lastTimestamp.map({ timestamp < $0 || timestamp - $0 > 0.35 }) == true {
+            lastTimestamp = timestamp
+            travel = .vertical(total + y)
+            return resolve(over: anchor)
+        }
+        if ended {
+            if anchor != nil, case .vertical = travel {
+                lifted = true
+                lastTimestamp = timestamp
+            } else {
+                self = Self()
+            }
+            return nil
+        }
+
+        let surface = Surface(vertical: allowVertical, horizontal: allowHorizontal,
+                              panels: panels, expanded: expanded)
+        // An AppKit sequence owns its initial target. Wheel input instead
+        // checks the target anew on every sample, even after axis lock.
+        if began || lifted || (!hasPhase && (anchor != nil || !continuous)) {
             self = Self()
         }
-        lastTimestamp = timestamp
-        guard !fired else { return nil }
-        let allowVertical = origin?.vertical ?? allowVertical
-        let allowHorizontal = origin?.horizontal ?? allowHorizontal
-        // Like the axis, what a sideways swipe moves belongs to where it began.
-        let panels = origin?.panels ?? panels
-        let expanded = origin?.expanded ?? expanded
-        if axis == nil {
-            // Establish intent from a little accumulated travel, not the first
-            // fraction of a point as the fingers touch the trackpad.
-            pendingX += x
-            pendingY += y
-            if precise, allowHorizontal, abs(pendingX) >= 4, abs(pendingX) >= abs(pendingY) * 1.5 {
-                axis = .horizontal
-                distance = pendingX
+        if hasPhase {
+            if began { anchor = surface }
+            guard anchor != nil else { return nil }
+            if !began && interval < 0 {
+                self = Self()
+                return nil
             }
-            else if allowVertical, abs(pendingY) >= 4, abs(pendingY) >= abs(pendingX) * 1.5 {
-                axis = .vertical
-                distance = pendingY
-            }
-            else { return nil }
-        } else {
-            distance += axis == .horizontal ? x : y
         }
-        switch axis {
-        case .horizontal where allowHorizontal:
-            guard abs(distance) >= 40 else { return nil }
-            fired = true
-            // Fingers moving left bring in what lies to the right, as Spaces do.
-            if panels { return distance < 0 ? .nextPanel : .previousPanel }
-            return distance < 0 ? .nextTrack : .previousTrack
-        case .vertical where allowVertical:
-            return verticalAction(expanded: expanded)
+        lastTimestamp = timestamp
+        let owner = anchor ?? surface
+        travel = travel.adding(x: x, y: y, precise: precise, over: owner)
+        return resolve(over: owner)
+    }
+
+    private mutating func resolve(over surface: Surface) -> Action? {
+        switch travel {
+        case .sideways(let dx) where surface.horizontal && abs(dx) >= 40:
+            travel = .consumed
+            if dx < 0 { return surface.panels ? .nextPanel : .nextTrack }
+            return surface.panels ? .previousPanel : .previousTrack
+        case .vertical(let dy) where surface.vertical && abs(dy) >= 16:
+            // Even a swipe towards the current state spends the gesture.
+            travel = .consumed
+            guard (dy > 0) != surface.expanded else { return nil }
+            return surface.expanded ? .close : .open
         default:
             return nil
         }
-    }
-
-    private mutating func verticalAction(expanded: Bool) -> Action? {
-        guard abs(distance) >= Self.verticalThreshold else { return nil }
-        fired = true
-        if distance > 0, !expanded { return .open }
-        if distance < 0, expanded { return .close }
-        return nil
     }
 }

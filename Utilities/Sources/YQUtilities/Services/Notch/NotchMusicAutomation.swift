@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Centralise consent checks and reply handling for shuffle operations.
 
 import AppKit
 import CoreServices
@@ -105,17 +106,21 @@ enum NotchMusicAutomation {
     }
 
     private static func read(_ event: NSAppleEventDescriptor?, from availability: Availability) -> Bool? {
-        guard availability.target.isCurrent, access(to: availability.target) == .granted, let event,
-              let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract, .dontRecord], timeout: 1),
-              (reply.paramDescriptor(forKeyword: keyErrorNumber)?.int32Value ?? 0) == 0 else { return nil }
-        return shuffleState(in: reply)
+        shuffleReply(to: availability.target, event: event).flatMap(shuffleState(in:))
     }
 
     static func setShuffle(_ enabled: Bool, availability: Availability) -> Bool {
-        guard availability.target.isCurrent, access(to: availability.target) == .granted,
-              let event = shuffleEvent(enabled, capabilities: availability.capabilities, pid: availability.target.pid),
-              let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract, .dontRecord], timeout: 1) else { return false }
-        return (reply.paramDescriptor(forKeyword: keyErrorNumber)?.int32Value ?? 0) == 0
+        shuffleReply(to: availability.target, event: shuffleEvent(
+            enabled, capabilities: availability.capabilities, pid: availability.target.pid)) != nil
+    }
+
+    private static func shuffleReply(to target: Target, event: @autoclosure () -> NSAppleEventDescriptor?)
+        -> NSAppleEventDescriptor? {
+        guard target.isCurrent, access(to: target) == .granted, let request = event(),
+              let reply = try? request.sendEvent(options: [.waitForReply, .neverInteract, .dontRecord], timeout: 1)
+        else { return nil }
+        if let error = reply.paramDescriptor(forKeyword: keyErrorNumber), error.int32Value != 0 { return nil }
+        return reply
     }
 
     /// Gets or sets one property of the application itself.

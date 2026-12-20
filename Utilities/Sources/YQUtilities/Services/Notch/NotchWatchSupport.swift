@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: classify numeric separators and compare watch grids in one pass.
 
 import AppKit
 import Foundation
@@ -177,17 +178,16 @@ enum NotchWatchSupport {
     /// with its unit, and otherwise the first line cut short.
     static func headline(from text: String,
                          groupsWithSpace: Bool = NotchWatchSupport.groupsWithSpace(.autoupdatingCurrent)) -> String {
-        let lines = text.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        let lines = lines(in: text)
         guard let first = lines.first else { return "" }
-        let joined = lines.joined(separator: " ")
         if let percent = firstMatch(percentPattern(groupsWithSpace: groupsWithSpace), in: text) {
             return percent.components(separatedBy: .whitespaces).joined()
         }
         if first.count <= headlineLength { return first }
-        if let clock = firstMatch(clockPattern, in: joined) { return clock }
-        if let amount = firstMatch(amountPattern, in: joined) { return amount }
+        let joined = lines.joined(separator: " ")
+        for pattern in [clockPattern, amountPattern] {
+            if let result = firstMatch(pattern, in: joined) { return result }
+        }
         return String(first.prefix(headlineLength - 1)) + "…"
     }
 
@@ -231,40 +231,23 @@ enum NotchWatchSupport {
         var digits = raw.components(separatedBy: .whitespaces).joined()
         let negative = digits.hasPrefix("-") || digits.hasPrefix("−")
         digits = digits.trimmingCharacters(in: CharacterSet(charactersIn: "+-−"))
-        let lastDot = digits.lastIndex(of: ".")
-        let lastComma = digits.lastIndex(of: ",")
-        switch (lastDot, lastComma) {
-        case let (dot?, comma?):
-            // The later mark separates the decimals; the other groups thousands.
-            if dot > comma {
-                digits = digits.replacingOccurrences(of: ",", with: "")
+        // A repeated separator used on its own always groups. When both
+        // marks occur, keep every occurrence of the final kind so Double
+        // still rejects multiple decimal points.
+        let marks = digits.filter { $0 == "," || $0 == "." }
+        if let mark = marks.last {
+            let decimal: Bool
+            if marks.count == 1, let index = digits.firstIndex(of: mark) {
+                decimal = String(mark) == decimalSeparator || digits[..<index] == "0"
+                    || digits[index...].count != 4
             } else {
-                digits = digits.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
+                decimal = marks.contains { $0 != mark }
             }
-        case (nil, _?):
-            digits = groupsThousands(digits, mark: ",", decimalSeparator: decimalSeparator)
-                ? digits.replacingOccurrences(of: ",", with: "")
-                : digits.replacingOccurrences(of: ",", with: ".")
-        case (_?, nil):
-            if groupsThousands(digits, mark: ".", decimalSeparator: decimalSeparator) {
-                digits = digits.replacingOccurrences(of: ".", with: "")
-            }
-        case (nil, nil):
-            break
+            digits.removeAll { ($0 == "," || $0 == ".") && (!decimal || $0 != mark) }
+            if decimal && mark == "," { digits = digits.replacingOccurrences(of: ",", with: ".") }
         }
         guard let value = Double(digits), value.isFinite else { return nil }
         return negative ? -value : value
-    }
-
-    /// Whether the only mark in a number groups thousands: it appears more
-    /// than once, as in 1.234.567, or once before exactly three digits, as in
-    /// 1,234, unless the region writes decimals with it or the number starts
-    /// at zero, as 0,125 does.
-    private static func groupsThousands(_ digits: String, mark: Character, decimalSeparator: String) -> Bool {
-        let groups = digits.split(separator: mark, omittingEmptySubsequences: false)
-        if groups.count > 2 { return true }
-        guard groups.count == 2, groups[1].count == 3, groups[0] != "0" else { return false }
-        return decimalSeparator != String(mark)
     }
 
     /// A typed target as the page shows it again: without grouping, which
@@ -300,9 +283,12 @@ enum NotchWatchSupport {
     /// to cross one grey level, as a blinking caret or a shadow does.
     static func sameFingerprint(_ lhs: [UInt8]?, _ rhs: [UInt8]?) -> Bool {
         guard let lhs, let rhs, lhs.count == rhs.count else { return false }
-        let moved = zip(lhs, rhs).filter { abs(Int($0) - Int($1)) > 1 }.count
-        let nudged = zip(lhs, rhs).filter { $0 != $1 }.count
-        return moved == 0 && nudged <= 3
+        var tolerance = 3
+        for (a, b) in zip(lhs, rhs) where a != b {
+            guard tolerance > 0, abs(Int(a) - Int(b)) == 1 else { return false }
+            tolerance -= 1
+        }
+        return true
     }
 
     static func signature(text: String, fingerprint: [UInt8]?) -> String? {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Represent a reversal as votes against the last accepted tick.
 
 import AppKit
 
@@ -17,56 +18,43 @@ struct PreciseVolumeRollerGate {
     var reversalWindow: TimeInterval = 0.30
     var reversalConfirmations = 2
 
-    private var lastAcceptedAt: TimeInterval?
-    private var lastDirection: PreciseVolumeRollerDirection?
-    private var reversalDirection: PreciseVolumeRollerDirection?
-    private var reversalCount = 0
+    private var tick: (time: TimeInterval, direction: PreciseVolumeRollerDirection)?
+    private var votes = 0
 
     mutating func reset() {
-        lastAcceptedAt = nil
-        lastDirection = nil
-        reversalDirection = nil
-        reversalCount = 0
+        tick = nil
+        votes = 0
     }
 
     mutating func accepts(_ direction: PreciseVolumeRollerDirection,
                           at time: TimeInterval) -> Bool {
-        if let lastAcceptedAt, time - lastAcceptedAt <= minimumSpacing {
-            return false
-        }
-
-        if let lastDirection, direction != lastDirection,
-           let lastAcceptedAt, time - lastAcceptedAt < reversalWindow {
-            if reversalDirection == direction {
-                reversalCount += 1
-            } else {
-                reversalDirection = direction
-                reversalCount = 1
+        if let tick {
+            let age = time - tick.time
+            if age <= minimumSpacing { return false }
+            // There are only two directions. Every reversal before the
+            // next accepted tick therefore votes for the same direction.
+            if age < reversalWindow && direction != tick.direction {
+                votes += 1
+                if votes <= reversalConfirmations { return false }
             }
-            guard reversalCount > reversalConfirmations else { return false }
-        } else {
-            reversalDirection = nil
-            reversalCount = 0
         }
-
-        lastDirection = direction
-        lastAcceptedAt = time
-        reversalDirection = nil
-        reversalCount = 0
+        tick = (time, direction)
+        votes = 0
         return true
     }
 }
 
 struct PreciseVolumeKeyOwnership {
-    private var leftToSystem = [Int32: Bool]()
+    private var intercepted = Set<Int32>()
 
     mutating func leavesToSystem(keyCode: Int32, isDown: Bool, isRepeat: Bool,
                                  option: Bool, commandOrControl: Bool) -> Bool {
-        guard isDown else { return leftToSystem.removeValue(forKey: keyCode) ?? true }
+        if !isDown { return intercepted.remove(keyCode) == nil }
         if !isRepeat {
-            leftToSystem[keyCode] = option || commandOrControl
+            if option || commandOrControl { intercepted.remove(keyCode) }
+            else { intercepted.insert(keyCode) }
         }
-        return leftToSystem[keyCode] ?? true
+        return !intercepted.contains(keyCode)
     }
 }
 

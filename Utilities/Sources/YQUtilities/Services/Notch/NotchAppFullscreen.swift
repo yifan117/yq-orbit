@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: separate per-display ownership from full-screen window confirmation.
 
 import AppKit
 import CoreGraphics
@@ -39,24 +40,32 @@ enum NotchAppFullscreen {
                                 displays: [CGDirectDisplayID: CGRect], menuBarHidden: Bool,
                                 confirmed: Set<CGWindowID>)
         -> (displays: Set<CGDirectDisplayID>, confirmed: Set<CGWindowID>) {
-        var covered = Set<CGDirectDisplayID>(), kept = Set<CGWindowID>()
-        let frontmostWindow = windows.first(where: {
-            $0.layer == 0 && $0.alpha > 0 && $0.ownerPID == frontmostPID
-        })?.number
-        for (id, frame) in displays {
-            let front = windows.first(where: {
-                $0.layer == 0 && $0.alpha > 0 && $0.ownerPID != ownPID && !$0.bounds.intersection(frame).isEmpty
-            })?.ownerPID
-            for window in windows where window.alpha > 0 && window.ownerPID != ownPID
-                && covers(window.bounds, frame) {
-                if window.layer > 0, window.layer != draggingLayer {
-                    if window.ownerPID == front || window.ownerPID == frontmostPID { covered.insert(id) }
-                } else if window.layer == 0,
-                          (window.ownerPID == frontmostPID && menuBarHidden)
-                            || (confirmed.contains(window.number) && window.number != frontmostWindow) {
-                    kept.insert(window.number)
-                    if window.ownerPID == front { covered.insert(id) }
-                }
+        let normal = windows.filter { $0.layer == 0 && $0.alpha > 0 }
+        let leading = normal.first { $0.ownerPID == frontmostPID }?.number
+        var owners: [CGDirectDisplayID: pid_t] = [:]
+        for window in normal where window.ownerPID != ownPID {
+            for (id, frame) in displays where owners[id] == nil && !frame.intersection(window.bounds).isEmpty {
+                owners[id] = window.ownerPID
+            }
+            if owners.count == displays.count { break }
+        }
+
+        // Confirmation belongs to a normal window even if it is behind
+        // another app. Coverage belongs to the current owner of the display.
+        var kept = Set<CGWindowID>()
+        var covered = Set<CGDirectDisplayID>()
+        for window in windows where window.ownerPID != ownPID && window.alpha > 0 {
+            let active = window.ownerPID == frontmostPID
+            let ordinary = window.layer == 0
+            if ordinary {
+                let remembered = window.number != leading && confirmed.contains(window.number)
+                guard remembered || (active && menuBarHidden) else { continue }
+            } else if window.layer < 0 || window.layer == draggingLayer {
+                continue
+            }
+            for (id, frame) in displays where covers(window.bounds, frame) {
+                if ordinary { kept.insert(window.number) }
+                if owners[id] == window.ownerPID || (!ordinary && active) { covered.insert(id) }
             }
         }
         return (covered, kept)

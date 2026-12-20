@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: centralise cancellation checks around archive launch and installation.
 
 import Darwin
 import Foundation
@@ -53,25 +54,23 @@ final class NotchArchiveOperation: @unchecked Sendable {
     }
 
     func cancel(immediately: Bool = false) {
-        lock.lock()
-        cancelled = true
-        let active = process
-        if let active, active.isRunning {
-            if immediately { kill(active.processIdentifier, SIGKILL) }
-            else { active.terminate() }
-        }
-        lock.unlock()
-        if let active, !immediately {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
-                if active.isRunning { kill(active.processIdentifier, SIGKILL) }
+        let child = lock.withLock { () -> Process? in
+            cancelled = true
+            guard let process else { return nil }
+            if process.isRunning {
+                if immediately { kill(process.processIdentifier, SIGKILL) }
+                else { process.terminate() }
             }
+            return process
+        }
+        guard let child, !immediately else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+            if child.isRunning { kill(child.processIdentifier, SIGKILL) }
         }
     }
 
     func archive(_ input: URL, to output: URL) throws {
-        lock.lock()
-        let mayStart = !cancelled
-        lock.unlock()
+        let mayStart = lock.withLock { !cancelled }
         guard mayStart else { throw CancellationError() }
         guard input.isFileURL, output.isFileURL,
               NotchFileToolsSupport.destinationIsOutsideInputs(output, inputs: [input]) else {
@@ -88,18 +87,19 @@ final class NotchArchiveOperation: @unchecked Sendable {
         child.standardError = FileHandle.nullDevice
         let finished = DispatchSemaphore(value: 0)
         child.terminationHandler = { _ in finished.signal() }
-        lock.lock()
-        guard !cancelled else { lock.unlock(); throw CancellationError() }
-        do { try child.run(); process = child; lock.unlock() }
-        catch { lock.unlock(); throw error }
-        // At most one queued operation waits, off the UI thread. Cancellation
-        // terminates (then kills) the owned child before the next job can start.
+        try lock.withLock {
+            guard !cancelled else { throw CancellationError() }
+            try child.run()
+            process = child
+        }
+        // No lock while waiting. Cancellation must be able to reach the child.
         finished.wait()
-        lock.lock()
-        defer { process = nil; lock.unlock() }
-        guard !cancelled else { throw CancellationError() }
-        guard child.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
-        try MediaSupport.installStagedOutput(staged, at: output, replacingExisting: false)
+        try lock.withLock {
+            defer { process = nil }
+            guard !cancelled else { throw CancellationError() }
+            guard child.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
+            try MediaSupport.installStagedOutput(staged, at: output, replacingExisting: false)
+        }
     }
 
     private static func archiver(_ input: URL, _ output: URL, _ directory: Bool) -> Process {

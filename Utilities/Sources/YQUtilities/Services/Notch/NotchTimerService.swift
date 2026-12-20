@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: share cancellable wake scheduling for timer completion and countdown.
 
 import AppKit
 import Combine
@@ -58,17 +59,21 @@ final class NotchTimerService: ObservableObject {
 
     func cancel() {
         alert.stop()
-        completionTask?.cancel(); completionTask = nil
-        countdownTask?.cancel(); countdownTask = nil
-        NotchService.shared.endMascotCountdown(retreating: false)
+        clearWakeups()
         session.cancel()
     }
 
     func suspend() {
         suspended = true
         alert.suspend()
-        completionTask?.cancel(); completionTask = nil
-        countdownTask?.cancel(); countdownTask = nil
+        clearWakeups()
+    }
+
+    private func clearWakeups() {
+        completionTask?.cancel()
+        countdownTask?.cancel()
+        completionTask = nil
+        countdownTask = nil
         NotchService.shared.endMascotCountdown(retreating: false)
     }
 
@@ -90,36 +95,38 @@ final class NotchTimerService: ObservableObject {
     }
 
     private func scheduleCompletion() {
-        completionTask?.cancel(); completionTask = nil
-        scheduleCountdown()
-        guard !suspended, let deadline = session.deadline else { return }
-        let remaining = max(0, deadline - now)
-        completionTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(remaining), clock: .continuous) }
-            catch { return }
-            guard let self, !Task.isCancelled, !self.suspended, NotchTimerSupport.isEnabled() else { return }
-            self.completionTask = nil
-            self.finishIfDue()
-        }
-    }
-
-    /// The companion comes out for a countdown's last seconds. Paused, the
-    /// countdown sends it back behind the camera.
-    private func scheduleCountdown() {
-        countdownTask?.cancel(); countdownTask = nil
+        completionTask?.cancel()
+        countdownTask?.cancel()
+        completionTask = nil
+        countdownTask = nil
         guard !suspended, let deadline = session.deadline else {
             NotchService.shared.endMascotCountdown(retreating: true)
             return
         }
         let remaining = deadline - now
-        guard remaining > 1.5 else { return }
-        let wait = max(0, remaining - NotchMascotMotion.countdownLead)
-        countdownTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .seconds(wait), clock: .continuous) }
+        if remaining > 1.5 {
+            countdownTask = wake(after: remaining - NotchMascotMotion.countdownLead) { service in
+                guard let end = service.session.deadline else { return }
+                service.countdownTask = nil
+                NotchService.shared.watchMascotCountdown(remaining: end - service.now)
+            }
+        }
+        completionTask = wake(after: deadline - now) { service in
+            guard NotchTimerSupport.isEnabled() else { return }
+            service.completionTask = nil
+            service.finishIfDue()
+        }
+    }
+
+    /// Each wake owns only its callback while asleep. A pause, stop or
+    /// reschedule invalidates both callbacks before they can update the UI.
+    private func wake(after delay: TimeInterval, perform: @escaping (NotchTimerService) -> Void) -> Task<Void, Never> {
+        let interval = Duration.seconds(max(0, delay))
+        return Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: interval, clock: .continuous) }
             catch { return }
-            guard let self, !Task.isCancelled, !self.suspended, let deadline = self.session.deadline else { return }
-            self.countdownTask = nil
-            NotchService.shared.watchMascotCountdown(remaining: deadline - self.now)
+            guard let self, !Task.isCancelled, !self.suspended else { return }
+            perform(self)
         }
     }
 }

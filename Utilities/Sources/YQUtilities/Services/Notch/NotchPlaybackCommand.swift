@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Parse bounded commands by verb and frame contiguous pipe fragments.
 
 import Foundation
 
@@ -12,8 +13,7 @@ struct NotchPlaybackContext: Equatable {
     init(pid: Int32, revision: UUID) { self.pid = pid; self.revision = revision }
 
     init?(reply: [String: Any]) {
-        guard let rawPID = reply["pid"] as? NSNumber, CFGetTypeID(rawPID) != CFBooleanGetTypeID(),
-              let pid = Int32(exactly: rawPID.doubleValue), pid > 0,
+        guard let pid = NotchPlaybackSource.decodePID(reply["pid"]),
               let rawRevision = reply["playbackRevision"] as? String,
               let revision = UUID(uuidString: rawRevision) else { return nil }
         self.init(pid: pid, revision: revision)
@@ -54,39 +54,41 @@ enum NotchPlaybackCommand: Equatable {
 
     init?(message: String) {
         guard message.utf8.count <= Self.maximumMessageBytes else { return nil }
-        switch message {
-        case "toggle": self = .toggle
-        case "next": self = .next
-        case "previous": self = .previous
-        case "queue-stop": self = .queueStop
-        case "source-auto": self = .source(nil)
-        default:
-            let parts = message.split(separator: " ", omittingEmptySubsequences: false)
-            if parts.count == 3, parts[0] == "source", let pid = Int32(parts[1]),
-               let data = Data(base64Encoded: String(parts[2])), let bundle = String(data: data, encoding: .utf8) {
-                let selection = NotchPlaybackSource.Selection(pid: pid, bundleIdentifier: bundle)
-                guard selection.isValid else { return nil }
-                self = .source(selection); return
+        let fields = message.split(separator: " ", omittingEmptySubsequences: false)
+        func decoded(_ field: Substring) -> String? {
+            Data(base64Encoded: String(field)).flatMap { String(data: $0, encoding: .utf8) }
+        }
+        guard let verb = fields.first else { return nil }
+        switch (verb, fields.count) {
+        case ("toggle", 1): self = .toggle
+        case ("next", 1): self = .next
+        case ("previous", 1): self = .previous
+        case ("queue-stop", 1): self = .queueStop
+        case ("source-auto", 1): self = .source(nil)
+        case ("seek", 2):
+            guard let seconds = Double(fields[1]), Self.validPosition(seconds) else { return nil }
+            self = .seek(seconds)
+        case ("source", 3):
+            guard let pid = Int32(fields[1]), let bundle = decoded(fields[2]) else { return nil }
+            let player = NotchPlaybackSource.Selection(pid: pid, bundleIdentifier: bundle)
+            guard player.isValid else { return nil }
+            self = .source(player)
+        case ("queue", 2), ("validate", 4), ("queue-play", 6):
+            guard let id = UUID(uuidString: String(fields[1])) else { return nil }
+            if fields.count == 2 { self = .queue(id); return }
+            guard let pid = Int32(fields[2]), pid > 0 else { return nil }
+            if fields.count == 4 {
+                guard let revision = UUID(uuidString: String(fields[3])) else { return nil }
+                self = .validate(id, .init(pid: pid, revision: revision))
+                return
             }
-            if parts.count == 4, parts[0] == "validate", let id = UUID(uuidString: String(parts[1])),
-               let pid = Int32(parts[2]), pid > 0, let revision = UUID(uuidString: String(parts[3])) {
-                self = .validate(id, NotchPlaybackContext(pid: pid, revision: revision)); return
-            }
-            if parts.count == 2, parts[0] == "queue", let id = UUID(uuidString: String(parts[1])) {
-                self = .queue(id); return
-            }
-            if parts.count == 6, parts[0] == "queue-play", let id = UUID(uuidString: String(parts[1])),
-               let pid = Int32(parts[2]), let offset = Int(parts[3]),
-               let currentData = Data(base64Encoded: String(parts[4])),
-               let current = String(data: currentData, encoding: .utf8),
-               let itemData = Data(base64Encoded: String(parts[5])), let item = String(data: itemData, encoding: .utf8) {
-                let selected = NotchQueueSelection(requestID: id, pid: pid, currentIdentifier: current, itemIdentifier: item, offset: offset)
-                guard selected.isValid else { return nil }
-                self = .queuePlay(selected); return
-            }
-            guard message.hasPrefix("seek "),
-                  let position = Double(message.dropFirst(5)), Self.validPosition(position) else { return nil }
-            self = .seek(position)
+            guard let offset = Int(fields[3]), let current = decoded(fields[4]),
+                  let item = decoded(fields[5]) else { return nil }
+            let row = NotchQueueSelection(requestID: id, pid: pid, currentIdentifier: current,
+                                          itemIdentifier: item, offset: offset)
+            guard row.isValid else { return nil }
+            self = .queuePlay(row)
+        default: return nil
         }
     }
 
@@ -171,24 +173,28 @@ struct NotchPlaybackRequest: Equatable {
 /// Pipe delivery can split one line or batch many. An oversized line is discarded
 /// through its newline only; subsequent queue-stop and valid commands still run.
 struct NotchPlaybackCommandFramer {
-    private var line = Data()
-    private var discarding = false
+    // Nil means the current line exceeded the bound. Consume through LF
+    // before accepting new data, even when the delimiter is in a later read.
+    private var partial: Data? = Data()
 
     mutating func append(_ data: Data) -> [NotchPlaybackRequest?] {
-        var result: [NotchPlaybackRequest?] = []
-        for byte in data {
-            if byte == 0x0A {
-                let command = discarding ? nil : String(data: line, encoding: .utf8).flatMap(NotchPlaybackRequest.init(message:))
-                result.append(command)
-                line.removeAll(keepingCapacity: true)
-                discarding = false
-            } else if !discarding {
-                if line.count >= NotchPlaybackCommand.maximumMessageBytes {
-                    line.removeAll(keepingCapacity: true)
-                    discarding = true
-                } else { line.append(byte) }
+        var requests: [NotchPlaybackRequest?] = []
+        var tail = data[...]
+        while !tail.isEmpty {
+            let end = tail.firstIndex(of: 10) ?? tail.endIndex
+            if let count = partial?.count {
+                if end - tail.startIndex <= NotchPlaybackCommand.maximumMessageBytes - count {
+                    partial?.append(tail[..<end])
+                } else {
+                    partial = nil
+                }
             }
+            if end == tail.endIndex { break }
+            let text = partial.flatMap { String(data: $0, encoding: .utf8) }
+            requests.append(text.flatMap(NotchPlaybackRequest.init(message:)))
+            partial = Data()
+            tail = tail[(end + 1)...]
         }
-        return result
+        return requests
     }
 }
