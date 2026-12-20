@@ -1152,24 +1152,31 @@ enum CommandBarCatalog {
     static func uninstallSelectionEntries(urls: [URL], automationDenied: Bool) -> [CommandBarEntry] {
         guard AppFeature.uninstaller.isAvailable,
               UserDefaults.standard.bool(forKey: DefaultsKey.uninstallerCommandBarEnabled),
-              urls.count == 1, let url = urls.first,
-              url.pathExtension.lowercased() == "app",
-              InstalledApps.isInApplicationsFolder(url),
-              UninstallerSupport.selection(for: url) != nil
-        else { return [] }
-        let bar = FeatureStrings.commandBar(L10n.shared.language)
-        var name = FileManager.default.displayName(atPath: url.path)
-        if name.hasSuffix(".app") { name.removeLast(4) }
-        return [CommandBarEntry(
+              urls.count == 1, let app = urls.first else { return [] }
+
+        // Leave the uninstaller's full inspection until Finder's cheaper checks pass.
+        guard app.pathExtension.lowercased() == "app", InstalledApps.isInApplicationsFolder(app),
+              UninstallerSupport.selection(for: app) != nil else { return [] }
+
+        let path = app.path
+        let displayName = FileManager.default.displayName(atPath: path)
+        let suffix = ".app"
+        let name = displayName.hasSuffix(suffix) ? String(displayName.dropLast(suffix.count)) : displayName
+        func title(_ strings: CommandBarFeatureStrings) -> String {
+            String(format: strings.uninstallAppFormat, name)
+        }
+        let strings = L10n.shared
+        let row = CommandBarEntry(
             id: "selection.uninstall",
-            title: String(format: bar.uninstallAppFormat, name),
-            subtitle: L10n.shared.s.uninstallerName,
-            keywords: String(format: FeatureStrings.commandBar(.enUS).uninstallAppFormat, name),
-            icon: .appIcon(path: url.path),
+            title: title(FeatureStrings.commandBar(strings.language)),
+            subtitle: strings.s.uninstallerName,
+            keywords: title(FeatureStrings.commandBar(.enUS)),
+            icon: .appIcon(path: path),
             trouble: automationDenied ? .needsPermission : nil,
-            revealPath: url.path,
-            uninstallAppURL: url,
-            run: { _ in })]
+            revealPath: path,
+            uninstallAppURL: app,
+            run: { _ in })
+        return [row]
     }
 
     /// One row per open window, so a person with six windows of the same app
@@ -1325,16 +1332,17 @@ enum CommandBarCatalog {
                               compressed: UInt64, cached: UInt64, swapUsed: UInt64?)?
 
     static func readBootVolumeSpace() -> (free: UInt64, total: UInt64)? {
-        let url = URL(fileURLWithPath: "/")
-        guard let values = try? url.resourceValues(forKeys: [
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeAvailableCapacityKey,
-            .volumeTotalCapacityKey,
-        ]) else { return nil }
-        let free = values.volumeAvailableCapacityForImportantUsage.map { UInt64(max(0, $0)) }
-            ?? values.volumeAvailableCapacity.map { UInt64(max(0, $0)) }
-        guard let free, let total = values.volumeTotalCapacity, total > 0 else { return nil }
-        return (free, UInt64(total))
+        let keys: Set<URLResourceKey> = [
+            .volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey
+        ]
+        guard let volume = try? URL(fileURLWithPath: "/").resourceValues(forKeys: keys),
+              let capacity = volume.volumeTotalCapacity, capacity > 0 else { return nil }
+
+        // A reported zero (or a negative estimate) still outranks the fallback.
+        let available = volume.volumeAvailableCapacityForImportantUsage
+            ?? volume.volumeAvailableCapacity.map { Int64($0) }
+        guard let available else { return nil }
+        return (free: UInt64(clamping: available), total: UInt64(capacity))
     }
 
     /// The HUD travels with the write rather than racing it: it says the value
@@ -1818,22 +1826,25 @@ enum CommandBarCatalog {
     /// one refresh when the panel or Settings never opened this session, and
     /// the retry looks for that same display wherever the pointer went since.
     private static func applyBrightness(percent: Int, display: CGDirectDisplayID? = nil) {
+        func pointedDisplay() -> CGDirectDisplayID? {
+            let point = NSEvent.mouseLocation
+            guard let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) })
+            else { return nil }
+            let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            return number?.uint32Value
+        }
+
         let service = BrightnessService.shared
-        let value = Double(percent) / 100
-        let pointer = NSEvent.mouseLocation
-        let target = display ?? NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) }
-            .flatMap { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }
-        if let id = target, service.displays.contains(where: { $0.id == id }) {
-            service.setBrightness(value, for: id, showOSD: true)
+        guard let target = display ?? pointedDisplay() else { return NSSound.beep() }
+        guard service.displays.contains(where: { $0.id == target }) else {
+            // An explicit target is already the retry. Never follow a moved pointer.
+            guard display == nil else { return NSSound.beep() }
+            service.refresh()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                applyBrightness(percent: percent, display: target)
+            }
             return
         }
-        guard display == nil, let target else {
-            NSSound.beep()
-            return
-        }
-        service.refresh()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-            applyBrightness(percent: percent, display: target)
-        }
+        service.setBrightness(Double(percent) / 100, for: target, showOSD: true)
     }
 }

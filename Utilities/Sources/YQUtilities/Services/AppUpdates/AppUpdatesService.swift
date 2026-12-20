@@ -788,23 +788,23 @@ final class AppUpdatesService: ObservableObject {
     }
 
     private static func folderApplicationPaths() -> [String] {
-        let fm = FileManager.default
-        let roots = [
-            URL(fileURLWithPath: "/Applications", isDirectory: true),
-            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications",
-                                                                          isDirectory: true),
-        ]
-        var paths: [String] = []
-        for root in roots where fm.fileExists(atPath: root.path) {
-            guard let enumerator = fm.enumerator(at: root,
-                                                 includingPropertiesForKeys: [.isDirectoryKey],
-                                                 options: [.skipsPackageDescendants]) else { continue }
-            for case let url as URL in enumerator {
-                guard url.pathExtension == "app" else { continue }
-                paths.append(url.path)
-            }
+        let system = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let user = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications", isDirectory: true)
+        return applicationPaths(in: [system, user])
+    }
+
+    private static func applicationPaths(in roots: [URL]) -> [String] {
+        let files = FileManager.default
+        return roots.reduce(into: []) { paths, root in
+            guard files.fileExists(atPath: root.path),
+                  let entries = files.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
+                                                 options: [.skipsPackageDescendants]) else { return }
+            // Keep the enumerator's order. Spotlight merging and deduplication happen later.
+            paths.append(contentsOf: entries.lazy.compactMap { entry -> String? in
+                guard let url = entry as? URL, url.pathExtension == "app" else { return nil }
+                return url.path
+            })
         }
-        return paths
     }
 
     private static func spotlightApplicationPaths() -> [String] {

@@ -829,29 +829,25 @@ struct CommandBarView: View {
     @ViewBuilder
     private func titleView(_ entry: CommandBarEntry) -> some View {
         if entry.isAnswer {
-            let font = Font.system(size: 17, weight: .semibold, design: .rounded)
+            let rounded = Font.system(size: 17, weight: .semibold, design: .rounded)
+            // Colour codes mix digits and letters, so keep their natural spacing.
             Text(entry.title)
-                // Tabular digits keep a sum steady while typing; in a color
-                // value they leave gaps between letters and digits.
-                .font(entry.isColor ? font : font.monospacedDigit())
+                .font(entry.isColor ? rounded : rounded.monospacedDigit())
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
         } else {
             let offsets = service.highlightOffsets(for: entry)
-            if offsets.isEmpty {
-                Text(entry.title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(entry.title)
-            } else {
-                Text(highlighted(entry.title, offsets: offsets))
-                    .font(.system(size: 13, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+            Group {
+                if offsets.isEmpty {
+                    Text(entry.title).foregroundStyle(.primary).help(entry.title)
+                } else {
+                    Text(highlighted(entry.title, offsets: offsets))
+                }
             }
+            .font(.system(size: 13, weight: .medium))
+            .lineLimit(1)
+            .truncationMode(.tail)
         }
     }
 

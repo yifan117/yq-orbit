@@ -142,11 +142,15 @@ enum CommandBarLinks {
     /// time it runs, and there is nothing to reveal until it does.
     static func revealPath(for link: CommandBarLink) -> String? {
         guard link.kind == .place else { return nil }
-        let trimmed = link.destination.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty,
-              !CommandBarLinkPlaceholder.allCases.contains(where: { trimmed.contains($0.token) })
-        else { return nil }
-        return (trimmed as NSString).expandingTildeInPath
+        let path = link.destination.trimmingCharacters(in: .whitespaces)
+        guard !path.isEmpty else { return nil }
+        // Most paths are literal. Preserve unknown brace-delimited folder names.
+        if path.contains("{") {
+            for field in CommandBarLinkPlaceholder.allCases where path.contains(field.token) {
+                return nil
+            }
+        }
+        return (path as NSString).expandingTildeInPath
     }
 
     /// What a value has to look like inside a web address. Everything that is

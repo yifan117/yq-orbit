@@ -196,22 +196,18 @@ enum SelfUninstall {
     /// recovery would have asked for.
     private static func restoreSleepBeforeRemoval() -> Bool {
         guard UserDefaults.standard.bool(forKey: DefaultsKey.sleepDisabledFlag) else { return true }
-        // The flag can outlive the setting, so a stale one must not put a
-        // password dialog in front of someone uninstalling. Only a reading that
-        // answered, and answered "off", is allowed to skip the rest: a probe
-        // that failed says nothing. Going on then costs a no-op call, and a
-        // dialog only if that call fails too — the case where sleep really may
-        // still be off with nothing else left to put it back.
-        let probe = Shell.run("/usr/bin/pmset", ["-g"])
-        if probe.status == 0, !SudoersSupport.sleepDisabled(inPmsetOutput: probe.output) {
-            return true
+
+        // A stale flag needs no repair. A failed probe cannot confirm that
+        // sleep is back, either before recovery or after an admin prompt.
+        func sleepIsRestored() -> Bool {
+            let verification = Shell.run("/usr/bin/pmset", ["-g"])
+            return verification.status == 0
+                && !SudoersSupport.sleepDisabled(inPmsetOutput: verification.output)
         }
-        if Sudoers.pmsetDisableSleep(false) { return true }
-        guard AdminShell.runSync("pmset disablesleep 0",
-                                 prompt: L10n.shared.s.adminPromptRecover) else { return false }
-        let verification = Shell.run("/usr/bin/pmset", ["-g"])
-        return verification.status == 0
-            && !SudoersSupport.sleepDisabled(inPmsetOutput: verification.output)
+
+        if sleepIsRestored() || Sudoers.pmsetDisableSleep(false) { return true }
+        return AdminShell.runSync("pmset disablesleep 0", prompt: L10n.shared.s.adminPromptRecover)
+            && sleepIsRestored()
     }
 
     private static func removeSudoersRuleIfPresent(then: @escaping (Bool) -> Void) {

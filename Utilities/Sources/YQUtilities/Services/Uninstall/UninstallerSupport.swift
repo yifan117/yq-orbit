@@ -262,13 +262,15 @@ enum UninstallerSupport {
     static func wrappedBundleURL(in appURL: URL) -> URL? {
         let link = appURL.appendingPathComponent("WrappedBundle")
         guard isSymbolicLink(link),
-              let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: link.path),
-              !destination.hasPrefix("/"), !destination.hasSuffix("/") else { return nil }
-        let wrapper = appURL.appendingPathComponent("Wrapper", isDirectory: true).standardizedFileURL
-        let bundle = appURL.appendingPathComponent(destination, isDirectory: true).standardizedFileURL
-        guard bundle.path.hasPrefix(wrapper.path + "/"),
-              bundle.pathExtension == "app" else { return nil }
-        return bundle
+              let target = try? FileManager.default.destinationOfSymbolicLink(atPath: link.path),
+              target.first != "/", target.last != "/" else { return nil }
+
+        // Check the normalized destination, allowing subfolders but never a
+        // sibling whose name merely starts with Wrapper.
+        let bundle = appURL.appendingPathComponent(target, isDirectory: true).standardizedFileURL
+        guard bundle.pathExtension == "app" else { return nil }
+        let wrapper = appURL.appendingPathComponent("Wrapper", isDirectory: true)
+        return isNestedBundle(bundle, in: wrapper) ? bundle : nil
     }
 
     /// Whether the app at url is still the one a selection verified: the same
@@ -326,17 +328,27 @@ enum UninstallerSupport {
     /// A removal path must still exist below the root that produced it and no
     /// component from the item through that root may have become a symlink.
     static func removalPathIsSafe(_ url: URL, within root: URL) -> Bool {
-        var current = url.standardizedFileURL
-        let root = root.standardizedFileURL
-        guard current.path.hasPrefix(root.path + "/") else { return false }
-        while current.path.count >= root.path.count {
-            guard fileIdentity(at: current) != nil, !isSymbolicLink(current) else { return false }
-            if current.path == root.path { return true }
-            let parent = current.deletingLastPathComponent().standardizedFileURL
-            guard parent.path != current.path else { return false }
-            current = parent
+        let boundary = root.standardizedFileURL.path
+        var item = url.standardizedFileURL
+        guard item.path.hasPrefix(boundary + "/") else { return false }
+
+        while removalEntryIsSafe(item) {
+            if item.path == boundary { return true }
+            let parent = item.deletingLastPathComponent().standardizedFileURL
+            guard parent.path != item.path,
+                  parent.path == boundary || parent.path.hasPrefix(boundary + "/") else { return false }
+            item = parent
         }
         return false
+    }
+
+    // Bind the type and identity to one non-following lookup. A failed
+    // lookup must never be treated as evidence that an entry is not a link.
+    static func removalEntryIsSafe(_ url: URL, expectedIdentity: FileIdentity? = nil) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT != S_IFLNK else { return false }
+        guard let expectedIdentity else { return true }
+        return expectedIdentity.device == UInt64(info.st_dev) && expectedIdentity.inode == UInt64(info.st_ino)
     }
 
     static func isSymbolicLink(_ url: URL) -> Bool {
@@ -407,19 +419,26 @@ enum UninstallerSupport {
         let selection: Selection
 
         init?(from original: URL, to trashed: URL, inode: UInt64, home: URL) {
-            guard original.pathExtension.lowercased() == "app",
-                  trashed.pathExtension.lowercased() == "app",
-                  !original.pathComponents.dropLast().contains(where: { $0.lowercased().hasSuffix(".app") }),
-                  !original.pathComponents.contains(where: { $0.hasPrefix(".") }),
-                  applicationIsInTrustedInstallRoot(original, home: home),
-                  isInTrash(trashed, home: home),
-                  isConfirmedAbsent(at: original),
-                  let selected = UninstallerSupport.selection(for: trashed),
-                  selected.identity.inode == inode,
-                  fileIdentity(at: original.deletingLastPathComponent())?.device == selected.identity.device
-            else { return nil }
+            guard original.pathExtension.lowercased() == "app", trashed.pathExtension.lowercased() == "app",
+                  Self.isInstallation(original, home: home), isInTrash(trashed, home: home),
+                  isConfirmedAbsent(at: original) else { return nil }
+
+            // Inodes identify a move only within the same filesystem.
+            guard let moved = UninstallerSupport.selection(for: trashed),
+                  moved.identity.inode == inode,
+                  let parent = fileIdentity(at: original.deletingLastPathComponent()),
+                  parent.device == moved.identity.device else { return nil }
             originalURL = original.standardizedFileURL
-            selection = selected
+            selection = moved
+        }
+
+        private static func isInstallation(_ source: URL, home: URL) -> Bool {
+            let components = source.pathComponents
+            guard !components.contains(where: { $0.hasPrefix(".") }),
+                  !components.dropLast().contains(where: { $0.lowercased().hasSuffix(".app") }) else {
+                return false
+            }
+            return applicationIsInTrustedInstallRoot(source, home: home)
         }
 
         var isCurrent: Bool {

@@ -846,13 +846,14 @@ enum AppUpdatesSupport {
     private static func isCompatible(_ entry: CatalogEntry,
                                      operatingSystemVersion: String) -> Bool {
         guard !entry.hasUnsupportedOSConstraint else { return false }
-        guard entry.minimumOSVersions.allSatisfy({
-            compare(operatingSystemVersion, $0) != .orderedAscending
-        }) else { return false }
-        guard !entry.exactOSVersions.isEmpty else { return true }
-        return entry.exactOSVersions.contains {
-            compare(operatingSystemVersion, $0) == .orderedSame
-                || operatingSystemVersion.hasPrefix("\($0).")
+        // Every minimum applies, while exact releases are alternatives.
+        for floor in entry.minimumOSVersions where compare(operatingSystemVersion, floor) == .orderedAscending {
+            return false
+        }
+        let releases = entry.exactOSVersions
+        return releases.isEmpty || releases.contains { release in
+            operatingSystemVersion.hasPrefix(release + ".")
+                || compare(operatingSystemVersion, release) == .orderedSame
         }
     }
 

@@ -226,21 +226,24 @@ final class DiskImageInstallerService {
                               trashingDownload trashesDownload: Bool, revealingApp revealsApp: Bool,
                               useUserApplications usesUserApplications: Bool) {
         showProgress(for: candidate, strings: strings)
-
         workQueue.async { [weak self] in
             let result = self?.install(candidate, trashingDownload: trashesDownload,
                                        useUserApplications: usesUserApplications)
                 ?? InstallResult(outcome: .failed(.copy), destinationURL: nil)
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.hideProgress()
-                self.present(result: result, candidate: candidate) { [weak self] in
-                    if revealsApp, result.outcome.isInstalled, let destinationURL = result.destinationURL {
-                        NSWorkspace.shared.activateFileViewerSelecting([destinationURL])
-                    }
-                    self?.finishCurrentCandidate()
-                }
+                self?.showInstallResult(result, for: candidate, revealingApp: revealsApp)
             }
+        }
+    }
+
+    private func showInstallResult(_ result: InstallResult, for candidate: Candidate, revealingApp: Bool) {
+        hideProgress()
+        let revealURL = revealingApp && result.outcome.isInstalled ? result.destinationURL : nil
+        present(result: result, candidate: candidate) { [weak self] in
+            if let revealURL {
+                NSWorkspace.shared.activateFileViewerSelecting([revealURL])
+            }
+            self?.finishCurrentCandidate()
         }
     }
 

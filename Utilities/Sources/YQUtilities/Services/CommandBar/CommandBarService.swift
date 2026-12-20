@@ -390,31 +390,29 @@ final class CommandBarService: ObservableObject {
     /// the reason a sync gives up the key outlives that sync's own toggle
     /// change, which arrives as a second sync a moment later.
     func syncEmojiShortcut() {
+        let defaults = UserDefaults.standard
+        let key = DefaultsKey.commandBarEmojiShortcut
+        let toggle = DefaultsKey.commandBarEmojiShortcutEnabled
         let available = AppFeature.commandBar.isAvailable
-        let shortcut = GlobalShortcut.saved(for: DefaultsKey.commandBarEmojiShortcut,
-                                            fallback: .commandBarEmojiDefault)
-        let wanted = UserDefaults.standard.bool(forKey: DefaultsKey.commandBarEmojiShortcutEnabled)
-        let sourceEnabled = CommandBarPreferences.isEnabled(
-            .emoji,
-            disabledRaw: UserDefaults.standard.string(forKey: DefaultsKey.commandBarDisabledSources) ?? "")
-        var mayArm = false
-        if available, sourceEnabled, wanted {
-            mayArm = SystemShortcutTakeoverSupport.emojiShortcutMayArm(
-                conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(
-                    shortcut, for: .commandBarEmoji),
-                takenOver: SystemShortcutTakeover.isTakenOver(DefaultsKey.commandBarEmojiShortcut, for: shortcut))
-        }
+        let shortcut = GlobalShortcut.saved(for: key, fallback: .commandBarEmojiDefault)
+        let wanted = defaults.bool(forKey: toggle)
+        let disabled = defaults.string(forKey: DefaultsKey.commandBarDisabledSources) ?? ""
+        let sourceEnabled = CommandBarPreferences.isEnabled(.emoji, disabledRaw: disabled)
+
+        // Inspect system bindings only for an actual request to register.
+        let mayArm = available && sourceEnabled && wanted &&
+            SystemShortcutTakeoverSupport.emojiShortcutMayArm(
+                conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(shortcut, for: .commandBarEmoji),
+                takenOver: SystemShortcutTakeover.isTakenOver(key, for: shortcut))
         let resolution = emojiShortcutState.resolve(wanted: wanted, sourceEnabled: sourceEnabled,
                                                     available: available, mayArm: mayArm)
         emojiShortcutSwitchedOff = emojiShortcutState.switchedOff
-        if resolution == .switchedOffForTakeOver {
-            UserDefaults.standard.set(false, forKey: DefaultsKey.commandBarEmojiShortcutEnabled)
-        }
-        // Synced on both turns of the toggle: the unregister on the way off is
-        // what hands ⌃⌘Space back to the system picker.
-        let registered = emojiHotkey.sync(enabled: resolution == .armed, shortcut: shortcut,
-                                          storageKey: DefaultsKey.commandBarEmojiShortcut)
-        emojiShortcutRegistrationFailed = resolution == .armed && !registered
+        if resolution == .switchedOffForTakeOver { defaults.set(false, forKey: toggle) }
+
+        // Off still needs a sync to release the system picker.
+        let enable = resolution == .armed
+        let registered = emojiHotkey.sync(enabled: enable, shortcut: shortcut, storageKey: key)
+        emojiShortcutRegistrationFailed = enable && !registered
     }
 
     /// The person changed the key or acknowledged the reason Settings showed:
@@ -1409,17 +1407,19 @@ final class CommandBarService: ObservableObject {
     /// of each other right after the bar opens, and each used to rebuild the
     /// whole catalog and rank it again on its own. One rebuild covers them all.
     private func scheduleAnswerRefresh(for id: UUID) {
-        // The latest opening wins: a reopen inside the window must not be
-        // dropped because a rebuild was already queued for the one before.
-        let alreadyQueued = pendingAnswerRefresh != nil
+        // Keep the first deadline but replace its owner on a quick reopen.
+        let needsTimer = pendingAnswerRefresh == nil
         pendingAnswerRefresh = id
-        guard !alreadyQueued else { return }
+        guard needsTimer else { return }
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            guard let self, let id = self.pendingAnswerRefresh else { return }
-            self.pendingAnswerRefresh = nil
-            guard self.presentationLifecycle.acceptsSharedCacheCompletion(
-                startedBy: id, currentID: self.presentationID,
-                isVisible: self.isVisible) else { return }
+            guard let self else { return }
+            // Drain before rebuilding so a synchronous update can queue the next pass.
+            var owner: UUID?
+            swap(&owner, &self.pendingAnswerRefresh)
+            guard let owner, self.presentationLifecycle.acceptsSharedCacheCompletion(
+                startedBy: owner, currentID: self.presentationID, isVisible: self.isVisible
+            ) else { return }
             self.rebuildCatalog()
             self.refreshResults()
         }
@@ -1555,17 +1555,20 @@ final class CommandBarService: ObservableObject {
         let bar = FeatureStrings.commandBar(L10n.shared.language)
         let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
         quitEntries = CommandBarCatalog.quitEntries(running, bar: bar)
+
         if apps {
-            let bundleIDs = Set(running.compactMap(\.bundleIdentifier))
-            let paths = Set(running.compactMap { $0.bundleURL?.standardizedFileURL.path })
-            appEntries = CommandBarCatalog.appEntries(cachedApps,
-                                                      runningBundleIDs: bundleIDs,
-                                                      runningPaths: paths,
-                                                      bar: bar)
+            // Collect both kinds of identity in one pass, including apps missing either one.
+            var bundles = Set<String>()
+            var paths = Set<String>()
+            for app in running {
+                if let id = app.bundleIdentifier { bundles.insert(id) }
+                if let url = app.bundleURL { paths.insert(url.standardizedFileURL.path) }
+            }
+            appEntries = CommandBarCatalog.appEntries(cachedApps, runningBundleIDs: bundles,
+                                                      runningPaths: paths, bar: bar)
         }
-        uninstallEntries = CommandBarCatalog.uninstallEntries(cachedApps,
-                                                              uninstallable: uninstallableAppIDs,
-                                                              bar: bar)
+        uninstallEntries = CommandBarCatalog.uninstallEntries(
+            cachedApps, uninstallable: uninstallableAppIDs, bar: bar)
         if index { indexEntries() }
     }
 
@@ -2009,20 +2012,25 @@ final class CommandBarService: ObservableObject {
     /// Tab reuses a calculator answer or completes the selected search result.
     func completeSelection() {
         guard case .search = mode, let entry = selectedEntry else { return }
-        if let completion = entry.reusableExpression {
-            if let editor = panel?.firstResponder as? NSTextView, editor.string == query {
-                // Native replacement keeps undo and puts the caret after the reused value.
-                editor.insertText(completion, replacementRange: NSRange(location: 0, length: (query as NSString).length))
+        let original = query
+        let replacement: String
+        switch entry.reusableExpression {
+        case let expression?:
+            replacement = expression
+            if let editor = panel?.firstResponder as? NSTextView, editor.string == original {
+                // Use the field editor for undo. AppKit ranges count UTF-16 code units.
+                let range = NSRange(location: 0, length: original.utf16.count)
+                editor.insertText(expression, replacementRange: range)
             }
-            query = completion
-            return
+        case nil:
+            guard !entry.isAnswer else { return }
+            replacement = CommandBarCompletion.completedQuery(
+                current: original, title: entry.title, matchTitle: entry.matchTitle)
+            queryBeforeCompletion = queryBeforeCompletion ?? original
+            completedQuery = replacement
         }
-        guard !entry.isAnswer else { return }
-        if queryBeforeCompletion == nil { queryBeforeCompletion = query }
-        let completion = CommandBarCompletion.completedQuery(
-            current: query, title: entry.title, matchTitle: entry.matchTitle)
-        completedQuery = completion
-        query = completion
+        // The query observer must see the completion state already in place.
+        query = replacement
     }
 
     func select(_ index: Int) {
@@ -2207,21 +2215,22 @@ final class CommandBarService: ObservableObject {
     /// not the one this message wants. Usage still belongs to the same emoji;
     /// the chosen tone applies only to this insertion, not the preference.
     private func skinToneActions(for entry: CommandBarEntry) -> [RowAction] {
-        // The id carries the emoji itself, untoned, so the base needs no lookup.
         guard let base = CommandBarPreferences.emojiIdentity(fromRowID: entry.id),
               CommandBarEmoji.acceptsSkinTone(base) else { return [] }
-        let current = CommandBarPreferences.skinTone(
-            from: UserDefaults.standard.string(forKey: DefaultsKey.commandBarEmojiSkinTone) ?? "")
-        return CommandBarEmoji.SkinTone.allCases.filter { $0 != current }.map { tone in
-            let character = CommandBarEmoji.applying(tone, to: base)
-            return RowAction(id: "emojiSkinTone.\(tone.rawValue)",
-                             title: character,
-                             symbolName: "hand.raised") { [weak self] in
+        let saved = UserDefaults.standard.string(forKey: DefaultsKey.commandBarEmojiSkinTone)
+        let current = CommandBarPreferences.skinTone(from: saved ?? "")
+
+        return CommandBarEmoji.SkinTone.allCases.compactMap { tone in
+            guard tone != current else { return nil }
+            let glyph = CommandBarEmoji.applying(tone, to: base)
+            let insert = { [weak self] in
                 guard let self else { return }
                 self.recordUsage(of: entry)
                 self.hide()
-                CommandBarCatalog.typeAtCursor(character)
+                CommandBarCatalog.typeAtCursor(glyph)
             }
+            return RowAction(id: "emojiSkinTone.\(tone.rawValue)", title: glyph,
+                             symbolName: "hand.raised", run: insert)
         }
     }
 
@@ -2290,28 +2299,30 @@ final class CommandBarService: ObservableObject {
         let pid = app.processIdentifier
         restartPID = pid
         restartURL = url
-        let center = NSWorkspace.shared.notificationCenter
-        restartObserver = center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification,
-                                             object: nil,
-                                             queue: .main) { [weak self] note in
-            guard let terminated = note.userInfo?[NSWorkspace.applicationUserInfoKey]
-                    as? NSRunningApplication,
-                  terminated.processIdentifier == self?.restartPID else { return }
-            self?.completeRestart()
-        }
+
+        observeRestartTermination()
         app.activate()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard self?.restartPID == pid,
-                  let running = NSRunningApplication(processIdentifier: pid),
-                  !running.isTerminated, running.terminate() else {
-                self?.cancelPendingRestart()
-                NSSound.beep()
-                return
-            }
+            if self?.restartPID == pid, let target = NSRunningApplication(processIdentifier: pid),
+               !target.isTerminated, target.terminate() { return }
+            self?.cancelPendingRestart()
+            NSSound.beep()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
-            guard self?.restartPID == pid else { return }
-            self?.cancelPendingRestart()
+            if self?.restartPID == pid { self?.cancelPendingRestart() }
+        }
+    }
+
+    private func observeRestartTermination() {
+        // Install the observer before activation. Only a termination notification
+        // can commit the relaunch, even when the app takes time to close.
+        restartObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self, let expected = self.restartPID,
+                  let exited = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  exited.processIdentifier == expected else { return }
+            self.completeRestart()
         }
     }
 
@@ -2791,43 +2802,36 @@ final class CommandBarService: ObservableObject {
 
     /// Normal insertion and one-off variants share the same learning history.
     private func recordUsage(of entry: CommandBarEntry) {
+        guard entry.countsUsage else { return }
         let now = Date().timeIntervalSince1970
-        let typedQuery: String
+        let field: String
         switch mode {
         case .argument, .actions:
-            typedQuery = CommandBarCompletion.queryForLearning(
-                current: savedQuery, beforeCompletion: queryBeforeCompletion)
+            field = savedQuery
         default:
-            typedQuery = CommandBarCompletion.queryForLearning(
-                current: query, beforeCompletion: queryBeforeCompletion)
+            field = query
         }
-        let trimmedQuery = typedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let learningQuery = CommandBarSearch.emojiQuery(from: trimmedQuery) ?? trimmedQuery
-        if entry.countsUsage, isVisible {
-            // Only what is on screen teaches anything: a row run from its own
-            // combination was never typed for.
+        let typed = CommandBarCompletion.queryForLearning(current: field, beforeCompletion: queryBeforeCompletion)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let term = CommandBarSearch.emojiQuery(from: typed) ?? typed
+        if isVisible {
             queryMemoryStep &+= 1
-            queryMemory.record(query: learningQuery, id: entry.id, step: queryMemoryStep)
+            queryMemory.record(query: term, id: entry.id, step: queryMemoryStep)
         }
-        if entry.countsUsage {
-            let stored = UserDefaults.standard.string(forKey: DefaultsKey.commandBarUsage)
-            let next = CommandBarUsage.recording(CommandBarUsage.decode(stored),
-                                                 id: entry.id,
-                                                 now: now)
-            UserDefaults.standard.set(CommandBarUsage.encode(next), forKey: DefaultsKey.commandBarUsage)
-            usageCache = next
-        }
-        if entry.countsUsage, isVisible, !learningQuery.isEmpty {
-            let prepared = CommandBarQueryHabits.prepare(
-                learningQuery, key: habitKey, cache: &preparedHabitQuery)
-            if !prepared.isEmpty {
-                queryHabitStore.record(preparedQuery: prepared,
-                                       resultID: entry.id,
-                                       now: now)
-                UserDefaults.standard.set(CommandBarQueryHabits.encode(queryHabitStore.store),
-                                          forKey: DefaultsKey.commandBarQueryHabits)
-            }
-        }
+
+        // Direct shortcuts contribute to usage even with the bar closed.
+        let key = DefaultsKey.commandBarUsage
+        let previous = CommandBarUsage.decode(UserDefaults.standard.string(forKey: key))
+        let updated = CommandBarUsage.recording(previous, id: entry.id, now: now)
+        UserDefaults.standard.set(CommandBarUsage.encode(updated), forKey: key)
+        usageCache = updated
+
+        guard isVisible, !term.isEmpty else { return }
+        let prepared = CommandBarQueryHabits.prepare(term, key: habitKey, cache: &preparedHabitQuery)
+        guard !prepared.isEmpty else { return }
+        queryHabitStore.record(preparedQuery: prepared, resultID: entry.id, now: now)
+        UserDefaults.standard.set(CommandBarQueryHabits.encode(queryHabitStore.store),
+                                  forKey: DefaultsKey.commandBarQueryHabits)
     }
 
     private func finish(_ entry: CommandBarEntry, value: Int?) {
@@ -2858,21 +2862,25 @@ final class CommandBarService: ObservableObject {
         pendingPaste?.cancel()
         pasteTarget = nil
         savedHistoryCount = nil
-        guard AppFeature.clipboardHistory.isAvailable, isEnabled(.clipboard),
-              let app = NSWorkspace.shared.frontmostApplication,
-              !app.isTerminated, app.processIdentifier > 0,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
-        pasteTarget = (app, app.processIdentifier)
 
-        // Saved rows remain usable with capture off. In that case no poll
-        // supplies a baseline. Never obtain it behind a queued pick.
+        guard let destination = frontmostPasteTarget() else { return }
+        pasteTarget = destination
+
+        // Active capture owns the baseline. Only saved rows need a separate read.
         let history = ClipboardHistoryService.shared
-        if !history.isRunning, !history.entries.isEmpty {
-            history.readPasteboardChangeCount { [weak self] count in
-                guard let self, self.presentationID == id, self.isVisible else { return }
-                self.savedHistoryCount = count
-            }
+        guard !history.isRunning, !history.entries.isEmpty else { return }
+        history.readPasteboardChangeCount { [weak self] count in
+            guard let self, self.presentationID == id, self.isVisible else { return }
+            self.savedHistoryCount = count
         }
+    }
+
+    private func frontmostPasteTarget() -> (app: NSRunningApplication, pid: pid_t)? {
+        guard AppFeature.clipboardHistory.isAvailable, isEnabled(.clipboard),
+              let app = NSWorkspace.shared.frontmostApplication, !app.isTerminated else { return nil }
+        let pid = app.processIdentifier
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        return (app, pid)
     }
 
     private var pasteClipboardEntry: (ClipboardHistoryEntry) -> Void {

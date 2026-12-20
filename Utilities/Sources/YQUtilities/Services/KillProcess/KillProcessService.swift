@@ -414,15 +414,20 @@ final class KillProcessService: ObservableObject {
                                          expectedParent: pid_t? = nil,
                                          expectedPath: String? = nil) -> UInt64? {
         var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let size = Int32(MemoryLayout.size(ofValue: info))
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        if let expectedParent, pid_t(info.pbi_ppid) != expectedParent { return nil }
-        if let expectedPath, expectedPath.contains("/") {
-            var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-            guard proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count)) > 0,
-                  String(cString: pathBuffer) == expectedPath else { return nil }
+        if let expectedParent, expectedParent != pid_t(info.pbi_ppid) { return nil }
+        // A bare process name is not a path to compare against the executable.
+        if let path = expectedPath, path.contains("/"), executablePath(pid: pid) != path {
+            return nil
         }
         return info.pbi_start_tvsec &* 1_000_000 &+ info.pbi_start_tvusec
+    }
+
+    private static func executablePath(pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return String(cString: buffer)
     }
 
     private static func currentStartDescription(pid: pid_t) -> String? {

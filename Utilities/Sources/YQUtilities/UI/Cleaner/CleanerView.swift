@@ -294,25 +294,10 @@ struct CleanerView: View {
     private var idleState: some View {
         VStack(spacing: compact ? 12 : 18) {
             if !compact { Spacer() }
-            SparkleGlyph(size: compact ? 34 : 46)
-            Text(l10n.s.cleanerIntroTitle)
-                .font(.system(size: compact ? 15 : 17, weight: .semibold))
-            Text(l10n.s.cleanerIntroCaption)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 380)
-            Button(l10n.s.cleanerScan) { cleaner.scan(attended: true, host: scanHost) }
-                .controlSize(.large)
-                .buttonStyle(.borderedProminent)
+            scanIntroduction
             scheduleCard
             screenshotsCard
-            if !compact, !whatsAppEnabled { whatsAppOptInCard }
-            // The Settings page has its own full tool for these downloads;
-            // the panel gets this one-line home so the feature is findable
-            // without opening Settings.
-            if compact, whatsAppEnabled { whatsAppCard }
+            idleDownloads
             if !permissions.fullDiskAccess {
                 FullDiskAccessNote(compact: compact).frame(maxWidth: 380)
             }
@@ -320,6 +305,32 @@ struct CleanerView: View {
         }
         .padding(compact ? 14 : 28)
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var scanIntroduction: some View {
+        SparkleGlyph(size: compact ? 34 : 46)
+        Text(l10n.s.cleanerIntroTitle)
+            .font(.system(size: compact ? 15 : 17, weight: .semibold))
+        Text(l10n.s.cleanerIntroCaption)
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 380)
+        Button(l10n.s.cleanerScan) { cleaner.scan(attended: true, host: scanHost) }
+            .controlSize(.large)
+            .buttonStyle(.borderedProminent)
+    }
+
+    // Settings has a dedicated tool once enabled. The panel hosts its shortcut.
+    @ViewBuilder
+    private var idleDownloads: some View {
+        if compact {
+            if whatsAppEnabled { whatsAppCard }
+        } else if !whatsAppEnabled {
+            whatsAppOptInCard
+        }
     }
 
     // MARK: Forgotten screenshots
@@ -631,50 +642,61 @@ struct CleanerView: View {
     @ViewBuilder
     private var scheduleDetails: some View {
         if scheduleFrequency != .off {
-                // The menu panel is too narrow for the weekday beside the time
-                // in most languages, and a row wider than the panel shifts all
-                // of its content past the left edge, so the weekday then takes
-                // its own row.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        weekdayPicker
-                        timePickers
-                        Spacer()
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        weekdayPicker
-                        HStack(spacing: 6) {
-                            timePickers
-                            Spacer()
-                        }
-                    }
+            schedulePickers
+            scheduleNotifications
+            scheduleRunTimes
+        }
+    }
+
+    private var schedulePickers: some View {
+        // A localized weekday can push the time outside the panel.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                weekdayPicker
+                timePickers
+                Spacer()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                weekdayPicker
+                HStack(spacing: 6) {
+                    timePickers
+                    Spacer()
                 }
-                Toggle(l10n.s.cleanerScheduleNotifyToggle, isOn: $scheduleNotify)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11.5))
-                if scheduleNotify, notificationsDenied {
-                    Text(l10n.s.cleanerNotifDenied)
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button(l10n.s.cleanerNotifOpenSettings) {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                    .controlSize(.small)
-                }
-                if let next = scheduler.nextFire {
-                    Text(String(format: l10n.s.cleanerScheduleNextFormat,
-                                Self.nextRunFormatter.string(from: next)))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                if lastAutoRun > 0 {
-                    Text(lastRunLine)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var scheduleNotifications: some View {
+        Toggle(l10n.s.cleanerScheduleNotifyToggle, isOn: $scheduleNotify)
+            .toggleStyle(.checkbox)
+            .font(.system(size: 11.5))
+        if scheduleNotify, notificationsDenied {
+            Text(l10n.s.cleanerNotifDenied)
+                .font(.caption2)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(l10n.s.cleanerNotifOpenSettings) {
+                guard let settings = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+                else { return }
+                NSWorkspace.shared.open(settings)
+            }
+            .controlSize(.small)
+        }
+    }
+
+    @ViewBuilder
+    private var scheduleRunTimes: some View {
+        if let next = scheduler.nextFire {
+            let date = Self.nextRunFormatter.string(from: next)
+            Text(String(format: l10n.s.cleanerScheduleNextFormat, date))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        if lastAutoRun > 0 {
+            Text(lastRunLine)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
         }
     }
 

@@ -975,14 +975,14 @@ final class AppUninstaller: ObservableObject {
                                            targetURL: URL?) -> Bool {
         let path = url.standardizedFileURL.path
         guard allowedPaths.contains(path), let targetURL,
-              UninstallerSupport.fileIdentity(at: url) == expectedIdentity else { return false }
-        if path == targetURL.standardizedFileURL.path {
-            return !UninstallerSupport.isSymbolicLink(url)
+              UninstallerSupport.removalEntryIsSafe(url, expectedIdentity: expectedIdentity) else { return false }
+
+        // Only the selected app may be outside the leftover scan roots.
+        if path == targetURL.standardizedFileURL.path { return true }
+        for root in scanRoots(home: NSHomeDirectory()) where path.hasPrefix(root.path + "/") {
+            return UninstallerSupport.removalPathIsSafe(url, within: root)
         }
-        guard let root = scanRoots(home: NSHomeDirectory()).first(where: {
-            path.hasPrefix($0.path + "/")
-        }) else { return false }
-        return UninstallerSupport.removalPathIsSafe(url, within: root)
+        return false
     }
 
     private static func allBundleIDs(in appURL: URL, fm: FileManager) -> Set<String> {

@@ -432,14 +432,19 @@ final class JunkCleaner: ObservableObject {
 
     private static func hasLivingLeftoverOwner(_ owner: String, at url: URL, installed: Set<String>) -> Bool {
         if hasLivingOwner(owner, installed: installed) { return true }
-        let isSupportEntry = [NSHomeDirectory() + "/Library", systemLibrary].contains { library in
-            let support = URL(fileURLWithPath: library + "/Application Support", isDirectory: true)
-            return CleanerSupport.isDirectChild(url, of: support)
+
+        // Reversed domains are evidence only for top-level support folders.
+        func isSupportChild(in library: String) -> Bool {
+            let root = URL(fileURLWithPath: library + "/Application Support", isDirectory: true)
+            return CleanerSupport.isDirectChild(url, of: root)
         }
-        guard isSupportEntry,
-              CleanerSupport.isOwnedSupportDomain(url.lastPathComponent, byInstalled: installed) else { return false }
-        // A confirmed file remains eligible. Keep the entry if its type cannot be read.
-        return (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != false
+        guard isSupportChild(in: NSHomeDirectory() + "/Library") || isSupportChild(in: systemLibrary),
+              CleanerSupport.isOwnedSupportDomain(url.lastPathComponent, byInstalled: installed) else {
+            return false
+        }
+        // Only a confirmed non-directory can be released for cleanup.
+        let attributes = try? url.resourceValues(forKeys: [.isDirectoryKey])
+        return attributes?.isDirectory ?? true
     }
 
     // MARK: - Category scanners
