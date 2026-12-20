@@ -363,6 +363,12 @@ struct InstallerQA {
         try expect(store.isInstalled("storage") && store.errors.isEmpty, "retry install and double click \(store.errors)")
         guard let old = try service.installed(.storage) else { throw DiscoverFailure.changed }
         try expect(old.build == 1 && DiscoverTrust.attribute(storage, DiscoverTrust.quarantine) != nil, "installed and quarantined")
+        try expect(DiscoverInstaller.openedTarget(storage, expected: storage), "exact launch target accepted")
+        try expect(!DiscoverInstaller.openedTarget(nil, expected: storage), "missing launch target rejected")
+        try expect(!DiscoverInstaller.openedTarget(root.appendingPathComponent("Storage1.app"), expected: storage),
+                   "another copy of the same bundle rejected")
+        try expect(!DiscoverInstaller.openedTarget(URL(string: "https://example.invalid"), expected: storage),
+                   "non-file launch target rejected")
         let open = DiscoverInstaller.Request(action: .open, app: .storage, installed: old, catalogue: nil)
         try await service.perform(open) { _ in }
         try expect(try String(contentsOf: root.appendingPathComponent("opened"), encoding: .utf8) == storage.path,

@@ -33,6 +33,28 @@ struct DiscoverInstaller: Sendable {
     var launch: @Sendable (URL) async throws -> Void
     var trash: @Sendable (URL) throws -> Void
 
+    // On first open macOS may run the exact app through a read-only nullfs
+    // mount. Check the mount source and directory identity, not a path pattern.
+    static func openedTarget(_ opened: URL?, expected: URL) -> Bool {
+        guard let opened, opened.isFileURL, expected.isFileURL else { return false }
+        let actual = opened.standardizedFileURL.path
+        let target = expected.standardizedFileURL.path
+        if actual == target { return true }
+        let fd = open(actual, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var mount = statfs()
+        var origin = stat()
+        var launched = stat()
+        guard fstatfs(fd, &mount) == 0, mount.f_flags & UInt32(MNT_RDONLY) != 0,
+              fstat(fd, &launched) == 0, lstat(target, &origin) == 0,
+              origin.st_mode & S_IFMT == S_IFDIR,
+              origin.st_ino == launched.st_ino, origin.st_uid == launched.st_uid else { return false }
+        let kind = withUnsafeBytes(of: mount.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let source = withUnsafeBytes(of: mount.f_mntfromname) { Array($0.prefix { $0 != 0 }) }
+        return kind == "nullfs" && source.elementsEqual(target.utf8)
+    }
+
     static func production() -> Self {
         let info = Bundle.main.infoDictionary ?? [:]
         let team = info["DiscoverDeveloperTeam"] as? String ?? ""
@@ -53,13 +75,13 @@ struct DiscoverInstaller: Sendable {
                 let system = URL(fileURLWithPath: "/Applications").appendingPathComponent(app.filename)
                 if FileManager.default.fileExists(atPath: system.path) { return true }
                 return NSWorkspace.shared.urlsForApplications(withBundleIdentifier: app.bundleID).contains {
-                    $0.standardizedFileURL.path != target.path && FileManager.default.fileExists(atPath: $0.path)
+                    !Self.openedTarget($0, expected: target) && FileManager.default.fileExists(atPath: $0.path)
                 }
             },
             running: { !NSRunningApplication.runningApplications(withBundleIdentifier: $0.bundleID).isEmpty },
             launch: { url in
                 let opened = try await NSWorkspace.shared.openApplication(at: url, configuration: .init())
-                guard opened.bundleURL?.standardizedFileURL.path == url.path else { throw DiscoverFailure.launch }
+                guard Self.openedTarget(opened.bundleURL, expected: url) else { throw DiscoverFailure.launch }
             },
             trash: { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
         )
