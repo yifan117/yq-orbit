@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Scope SQLite statements and separate projection, reply refresh and row delivery.
 
 import Foundation
 import SQLite3
@@ -75,7 +76,7 @@ enum AgentOpenCodeReader {
 
         var db: OpaquePointer?
         // SQLite hands back a connection to close even when opening fails.
-        defer { sqlite3_close(db) }
+        defer { sqlite3_close_v2(db) }
         guard sqlite3_open_v2(cursor.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
             return
         }
@@ -97,10 +98,32 @@ enum AgentOpenCodeReader {
             let indexed = version2 ? firstIndexedRow(db, since: floor) : nil
             cursor.offset = UInt64(indexed ?? firstRow(db, table: messageTable, since: floor))
         }
-        // Older sessions copied after that first recent row are passed by
-        // their times alone, without reading their data.
-        let recent = version2 && floor > 0 ? "m.time_created >= \(floor) AND " : ""
+        let projection = selectRows(db, version2: version2, messageTable: messageTable,
+                                    sessionTable: sessionTable, floor: floor)
+        let now = Date()
+        // Resolve existing writes first. An end for an older prompt must be
+        // delivered before a new prompt advances the same session.
+        if !cursor.openCode.open.isEmpty {
+            guard refresh(db, projection: projection, cursor: cursor, now: now, version2: version2,
+                          shouldContinue: shouldContinue, line: line) else { return }
+        }
+        guard let rows = Query(db, projection + " WHERE m.rowid > ? ORDER BY m.rowid") else { return }
+        sqlite3_bind_int64(rows.statement, 1, Int64(cursor.offset))
+        while shouldContinue(), rows.next() {
+            let number = rows.number(0)
+            cursor.offset = UInt64(max(number, 0))
+            if let id = rows.string(1) {
+                cursor.openCode.tail.append((number, id))
+                if cursor.openCode.tail.count > tailLength { cursor.openCode.tail.removeFirst() }
+            }
+            deliver(rows, to: cursor, at: now, version2: version2, line: line)
+        }
+    }
 
+    private static func selectRows(_ db: OpaquePointer?, version2: Bool, messageTable: String,
+                                   sessionTable: String, floor: Int64) -> String {
+        // Keep old migrated rows in rowid order, bypassing all expensive payload work.
+        let recent = version2 && floor > 0 ? "m.time_created >= \(floor) AND " : ""
         let hasParentID = exists(db, "SELECT 1 FROM pragma_table_info('\(sessionTable)') WHERE name = 'parent_id'")
         let hasParts = exists(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'part'")
         let role = version2 ? "m.type" : field("m.data", "$.role")
@@ -150,7 +173,7 @@ enum AgentOpenCodeReader {
         let fields = values.map { "json_extract(m.data, '\($0.path)')" }.joined(separator: ", ")
         // Counting a row's characters reads all of it too.
         let size = recent.isEmpty ? "length(m.data)" : "CASE WHEN \(recent)1 THEN length(m.data) END"
-        let select = """
+        return """
         SELECT m.rowid, m.id, m.session_id, m.time_created, m.time_updated, \(size), s.directory,
             \(parentCol), CASE WHEN \(recent)json_valid(m.data) THEN json_array(\(role), \(fields)) END,
             \(toolCalls), \(autoCompaction), \(writing),
@@ -158,87 +181,73 @@ enum AgentOpenCodeReader {
         FROM \(messageTable) m
         JOIN \(sessionTable) s ON m.session_id = s.id
         """
-        let now = Date()
+    }
 
-        // Replies still being written, before anything saved after them.
-        let open = Array(cursor.openCode.open.keys)
-        if !open.isEmpty {
-            let marks = Array(repeating: "?", count: open.count).joined(separator: ", ")
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, select + " WHERE m.id IN (\(marks)) ORDER BY m.rowid", -1, &stmt, nil) == SQLITE_OK
-            else { return }
-            defer { sqlite3_finalize(stmt) }
-            for (index, id) in open.enumerated() {
-                sqlite3_bind_text(stmt, Int32(index + 1), id, -1, transient)
-            }
-            var found = Set<String>()
-            while shouldContinue() && sqlite3_step(stmt) == SQLITE_ROW {
-                guard let id = text(stmt, 1), let known = cursor.openCode.open[id] else { continue }
-                found.insert(id)
-                let updated = sqlite3_column_int64(stmt, 4)
-                let length = sqlite3_column_int64(stmt, 5)
-                // Unchanged since the last read: nothing is copied or parsed.
-                if updated == known.updated && length == known.length {
-                    if now.timeIntervalSince(known.changed) > abandoned { cursor.openCode.open[id] = nil }
-                    continue
-                }
-                handOver(stmt, cursor: cursor, now: now, version2: version2, line: line)
-            }
-            // A reply deleted with its session or by a revert is written no more.
-            guard shouldContinue() else { return }
-            for id in open where !found.contains(id) { cursor.openCode.open[id] = nil }
+    /// A statement lives for one pass. Text parameters are copied by SQLite.
+    private final class Query {
+        private(set) var statement: OpaquePointer?
+        init?(_ db: OpaquePointer?, _ sql: String) {
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
         }
+        deinit { sqlite3_finalize(statement) }
 
-        // Everything saved since the last read.
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, select + " WHERE m.rowid > ? ORDER BY m.rowid", -1, &stmt, nil) == SQLITE_OK
-        else { return }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(cursor.offset))
-        while shouldContinue() && sqlite3_step(stmt) == SQLITE_ROW {
-            let rowid = sqlite3_column_int64(stmt, 0)
-            cursor.offset = UInt64(max(0, rowid))
-            if let id = text(stmt, 1) {
-                cursor.openCode.tail.append((rowid, id))
-                if cursor.openCode.tail.count > tailLength { cursor.openCode.tail.removeFirst() }
-            }
-            handOver(stmt, cursor: cursor, now: now, version2: version2, line: line)
+        func next() -> Bool { sqlite3_step(statement) == SQLITE_ROW }
+        func number(_ column: Int32) -> Int64 { sqlite3_column_int64(statement, column) }
+        func missing(_ column: Int32) -> Bool { sqlite3_column_type(statement, column) == SQLITE_NULL }
+        func string(_ column: Int32) -> String? {
+            sqlite3_column_text(statement, column).map { String(cString: $0) }
         }
     }
 
-    /// Hands over the row `stmt` stands on, and keeps a reply still being
-    /// written to look at again.
-    private static func handOver(_ stmt: OpaquePointer?, cursor: AgentLogCursor, now: Date, version2: Bool,
-                                 line: (Data) -> Void) {
-        // A later version could leave any of these empty; such a row is
-        // skipped rather than read as if it held a value.
-        guard let id = text(stmt, 1), let sessionID = text(stmt, 2),
-              sqlite3_column_type(stmt, 3) != SQLITE_NULL else { return }
-        let created = sqlite3_column_int64(stmt, 3)
-        let updated = sqlite3_column_type(stmt, 4) == SQLITE_NULL ? created : sqlite3_column_int64(stmt, 4)
-        if sqlite3_column_int64(stmt, 11) != 0 {
-            cursor.openCode.open[id] = (sqlite3_column_int64(stmt, 4), sqlite3_column_int64(stmt, 5), now)
-        } else {
-            cursor.openCode.open[id] = nil
+    private static func refresh(_ db: OpaquePointer?, projection: String, cursor: AgentLogCursor,
+                                now: Date, version2: Bool, shouldContinue: () -> Bool, line: (Data) -> Void) -> Bool {
+        let ids = cursor.openCode.open.keys
+        let parameters = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        guard let rows = Query(db, projection + " WHERE m.id IN (\(parameters)) ORDER BY m.rowid") else { return false }
+        var absent = Set<String>()
+        for (offset, id) in ids.enumerated() {
+            sqlite3_bind_text(rows.statement, Int32(offset + 1), id, -1, transient)
+            absent.insert(id)
         }
+        while shouldContinue(), rows.next() {
+            guard let id = rows.string(1), let saved = cursor.openCode.open[id] else { continue }
+            absent.remove(id)
+            if rows.number(4) != saved.updated || rows.number(5) != saved.length {
+                deliver(rows, to: cursor, at: now, version2: version2, line: line)
+            } else if now.timeIntervalSince(saved.changed) > abandoned {
+                cursor.openCode.open.removeValue(forKey: id)
+            }
+        }
+        guard shouldContinue() else { return false }
+        for id in absent { cursor.openCode.open.removeValue(forKey: id) }
+        return true
+    }
 
-        // A row whose data cannot be read is let go above, not looked at again.
-        guard let extracted = text(stmt, 8),
-              let found = (try? JSONSerialization.jsonObject(with: Data(extracted.utf8))) as? [Any],
-              found.count == values.count + 1 else { return }
-        var json: [String: Any] = [:]
-        if !(found[0] is NSNull) { json["role"] = found[0] }
-        for (value, read) in zip(values, found.dropFirst()) where !(read is NSNull) { json[value.name] = read }
-        if let cwd = json.removeValue(forKey: "cwd") { json["path"] = ["cwd": cwd] }
-        json["id"] = id
-        json["session_id"] = sessionID
-        json["parent_session_id"] = text(stmt, 7) ?? ""
-        json["directory"] = text(stmt, 6) ?? ""
-        json["time_created"] = created
-        json["time_updated"] = updated
-        if sqlite3_column_int64(stmt, 9) != 0 { json["tool_calls"] = true }
-        if sqlite3_column_int64(stmt, 10) != 0 { json["auto_compaction"] = true }
-        if let error = text(stmt, 12), error != "null" { json["error"] = true }
+    private static func deliver(_ row: Query, to cursor: AgentLogCursor, at now: Date, version2: Bool,
+                                line: (Data) -> Void) {
+        guard let id = row.string(1), let session = row.string(2), !row.missing(3) else { return }
+        // Settle even a damaged row before attempting to decode its projected values.
+        cursor.openCode.open[id] = row.number(11) == 0 ? nil : (row.number(4), row.number(5), now)
+        guard let raw = row.string(8),
+              let fields = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [Any],
+              fields.count == values.count + 1 else { return }
+
+        var json: [String: Any] = [
+            "id": id, "session_id": session, "parent_session_id": row.string(7) ?? "",
+            "directory": row.string(6) ?? "", "time_created": row.number(3),
+            "time_updated": row.number(row.missing(4) ? 3 : 4)
+        ]
+        for (index, field) in fields.enumerated() where !(field is NSNull) {
+            let name = index == 0 ? "role" : values[index - 1].name
+            if name == "cwd" {
+                json["path"] = ["cwd": field]
+            } else {
+                json[name] = field
+            }
+        }
+        if row.number(9) != 0 { json["tool_calls"] = true }
+        if row.number(10) != 0 { json["auto_compaction"] = true }
+        if let type = row.string(12), type != "null" { json["error"] = true }
         // OpenCode 2 completes a step it cut short, as when it resumes a task
         // after it was killed, only as the next step starts. Without a finish,
         // an error or usage, it neither ends nor starts a turn.
@@ -268,20 +277,16 @@ enum AgentOpenCodeReader {
     /// the place reached means nothing. When only the newest were deleted,
     /// reading goes on after the newest one still there.
     private static func resumes(_ db: OpaquePointer?, _ cursor: AgentLogCursor, table: String) -> Bool {
-        let tail = cursor.openCode.tail
-        guard !tail.isEmpty else { return true }
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT id FROM \(table) WHERE rowid = ?", -1, &stmt, nil) == SQLITE_OK else {
-            return true
-        }
-        defer { sqlite3_finalize(stmt) }
-        for position in tail.indices.reversed() {
-            sqlite3_reset(stmt)
-            sqlite3_bind_int64(stmt, 1, tail[position].rowid)
-            guard sqlite3_step(stmt) == SQLITE_ROW, text(stmt, 0) == tail[position].id else { continue }
-            cursor.offset = UInt64(tail[position].rowid)
-            cursor.openCode.tail.removeLast(tail.count - 1 - position)
-            return true
+        guard !cursor.openCode.tail.isEmpty,
+              let lookup = Query(db, "SELECT id FROM \(table) WHERE rowid = ?") else { return true }
+        for (distance, saved) in cursor.openCode.tail.reversed().enumerated() {
+            sqlite3_reset(lookup.statement)
+            sqlite3_bind_int64(lookup.statement, 1, saved.rowid)
+            if lookup.next(), lookup.string(0) == saved.id {
+                cursor.offset = UInt64(saved.rowid)
+                cursor.openCode.tail.removeLast(distance)
+                return true
+            }
         }
         return false
     }
@@ -291,35 +296,22 @@ enum AgentOpenCodeReader {
     /// grow along them, and a binary search finds the place in a few steps.
     private static func firstRow(_ db: OpaquePointer?, table: String, since floor: Int64) -> Int64 {
         guard floor > 0 else { return 0 }
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT rowid, time_created FROM \(table) WHERE rowid >= ? ORDER BY rowid LIMIT 1",
-                                 -1, &stmt, nil) == SQLITE_OK else { return 0 }
-        defer { sqlite3_finalize(stmt) }
-        var last: OpaquePointer?
-        var high: Int64 = 0
-        if sqlite3_prepare_v2(db, "SELECT max(rowid) FROM \(table)", -1, &last, nil) == SQLITE_OK,
-           sqlite3_step(last) == SQLITE_ROW {
-            high = sqlite3_column_int64(last, 0)
-        }
-        sqlite3_finalize(last)
-        var low: Int64 = 0
-        // Everything up to `low` is older than the floor; the answer is at most `high`.
-        while low < high {
-            let middle = low + (high - low + 1) / 2
-            sqlite3_reset(stmt)
-            sqlite3_bind_int64(stmt, 1, middle)
-            guard sqlite3_step(stmt) == SQLITE_ROW else {
-                high = middle - 1
-                continue
-            }
-            let rowid = sqlite3_column_int64(stmt, 0)
-            if sqlite3_column_type(stmt, 1) == SQLITE_NULL || sqlite3_column_int64(stmt, 1) < floor {
-                low = rowid
+        guard let maximum = Query(db, "SELECT max(rowid) FROM \(table)"), maximum.next(),
+              let lookup = Query(db, "SELECT rowid, time_created FROM \(table) WHERE rowid >= ? ORDER BY rowid LIMIT 1")
+        else { return 0 }
+        var discarded: Int64 = 0
+        var upper = maximum.number(0)
+        while upper > discarded {
+            let probe = upper - (upper - discarded) / 2
+            sqlite3_reset(lookup.statement)
+            sqlite3_bind_int64(lookup.statement, 1, probe)
+            if lookup.next(), lookup.missing(1) || lookup.number(1) < floor {
+                discarded = lookup.number(0)
             } else {
-                high = middle - 1
+                upper = probe - 1
             }
         }
-        return low
+        return discarded
     }
 
     /// The rowid just before the first OpenCode 2 message created at `floor`
@@ -327,25 +319,17 @@ enum AgentOpenCodeReader {
     /// newest rowid when none is that recent. Nil without that index.
     private static func firstIndexedRow(_ db: OpaquePointer?, since floor: Int64) -> Int64? {
         guard floor > 0 else { return 0 }
-        var stmt: OpaquePointer?
-        let query = """
+        let sql = """
             SELECT (SELECT min(rowid) FROM session_message INDEXED BY session_message_time_created_idx
-                    WHERE time_created >= ?),
-                (SELECT max(rowid) FROM session_message)
+                    WHERE time_created >= ?), (SELECT max(rowid) FROM session_message)
             """
-        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, floor)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        if sqlite3_column_type(stmt, 0) == SQLITE_NULL { return sqlite3_column_int64(stmt, 1) }
-        return max(0, sqlite3_column_int64(stmt, 0) - 1)
+        guard let lookup = Query(db, sql) else { return nil }
+        sqlite3_bind_int64(lookup.statement, 1, floor)
+        guard lookup.next() else { return nil }
+        return lookup.missing(0) ? lookup.number(1) : max(0, lookup.number(0) - 1)
     }
 
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-
-    private static func text(_ stmt: OpaquePointer?, _ column: Int32) -> String? {
-        sqlite3_column_text(stmt, column).map { String(cString: $0) }
-    }
 
     /// A JSON value that reads as null, instead of failing the whole query,
     /// when a row holds something other than JSON.
@@ -354,9 +338,6 @@ enum AgentOpenCodeReader {
     }
 
     private static func exists(_ db: OpaquePointer?, _ query: String) -> Bool {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK else { return false }
-        defer { sqlite3_finalize(stmt) }
-        return sqlite3_step(stmt) == SQLITE_ROW
+        Query(db, query)?.next() ?? false
     }
 }

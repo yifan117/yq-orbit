@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Scan incoming CLI lines incrementally and compact consumed storage on writes.
 
 import Darwin
 import Foundation
@@ -21,8 +22,43 @@ class AgentCLIConversation {
     private let arrived = DispatchSemaphore(value: 0)
     private let exited = DispatchSemaphore(value: 0)
     private let lock = NSLock()
-    private var buffer = Data()
-    private var closed = false
+    private var incoming = Inbox()
+
+    /// Keep offsets into the current storage. A response split across many
+    /// writes is scanned once, and a burst of short lines need not shift the
+    /// entire buffer on every read.
+    private struct Inbox {
+        enum Read { case message(Data), waiting, finished }
+        var bytes = Data()
+        var start = 0
+        var scanned = 0
+        var closed = false
+
+        mutating func accept(_ chunk: Data) {
+            let unread = bytes.count - start
+            guard !chunk.isEmpty, chunk.count <= AgentCLIConversation.maximumBuffer - unread else {
+                closed = true
+                return
+            }
+            if start > 0 && (start >= unread || bytes.count + chunk.count > AgentCLIConversation.maximumBuffer) {
+                bytes.removeSubrange(0..<start)
+                scanned -= start
+                start = 0
+            }
+            bytes.append(chunk)
+        }
+
+        mutating func read() -> Read {
+            guard let end = bytes[scanned...].firstIndex(of: 10) else {
+                scanned = bytes.count
+                return closed ? .finished : .waiting
+            }
+            let line = bytes.subdata(in: start..<end)
+            start = end + 1
+            scanned = start
+            return .message(line)
+        }
+    }
 
     init?(_ executable: URL, arguments: [String], environment: [String: String], timeout: TimeInterval,
           cancellation: BoundedProcessCancellation? = nil) {
@@ -101,34 +137,24 @@ class AgentCLIConversation {
     }
 
     private func receive(_ chunk: Data) {
-        lock.withLock {
-            if chunk.isEmpty || buffer.count + chunk.count > Self.maximumBuffer { closed = true }
-            else { buffer.append(chunk) }
-        }
+        lock.withLock { incoming.accept(chunk) }
         arrived.signal()
     }
 
-    /// The next message, or nil once the server has ended or time is up.
     func next() -> [String: Any]? {
         while true {
-            // A server that keeps talking still ends a cancellable one on time.
             if let cancellation, cancellation.isCancelled || DispatchTime.now() >= deadline { return nil }
-            let (line, ended): (Data?, Bool) = lock.withLock {
-                guard let newline = buffer.firstIndex(of: 0x0A) else { return (nil, closed) }
-                let line = buffer.subdata(in: buffer.startIndex..<newline)
-                buffer.removeSubrange(buffer.startIndex...newline)
-                return (line, false)
+            switch lock.withLock({ incoming.read() }) {
+            case .finished:
+                return nil
+            case .message(let bytes):
+                if let message = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] {
+                    return message
+                }
+            case .waiting:
+                let until = cancellation == nil ? deadline : min(deadline, .now() + 0.1)
+                if arrived.wait(timeout: until) == .timedOut && cancellation == nil { return nil }
             }
-            if let line {
-                if let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] { return message }
-                continue
-            }
-            if ended { return nil }
-            if cancellation != nil {
-                // Looks at the cancellation every tenth of a second instead of
-                // waiting out the whole deadline.
-                _ = arrived.wait(timeout: min(deadline, .now() + 0.1))
-            } else if arrived.wait(timeout: deadline) == .timedOut { return nil }
         }
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Separate metadata validation from descriptor checks and prioritise direct profiles.
 
 import Darwin
 import Foundation
@@ -146,29 +147,27 @@ struct ClaudeAccountProfile: Equatable, Identifiable {
         if let cached, cached.version == version { return cached }
         guard let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: limit + 1),
               data.count == info.st_size, data.count <= limit else { return rejected }
-        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return Reading(rejected: true, version: version)
+        return Self.metadata(data, version: version)
+    }
+
+    private static func metadata(_ data: Data, version: FileVersion) -> Reading {
+        let invalid = Reading(rejected: true, version: version)
+        guard let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return invalid }
+        var reading = Reading(version: version)
+        if let usage = fields["cachedUsageUtilization"] as? [String: Any],
+           let stamp = usage["fetchedAtMs"] as? NSNumber, CFGetTypeID(stamp) != CFBooleanGetTypeID(),
+           stamp.doubleValue.isFinite, stamp.doubleValue > 0 {
+            reading.usageFetched = Date(timeIntervalSince1970: stamp.doubleValue / 1000)
         }
-        let account = json["oauthAccount"] as? [String: Any]
-        // Only an absent or null account means signed out. An unknown
-        // account format cannot authorize another organization's history.
-        if let value = json["oauthAccount"], !(value is NSNull), account == nil {
-            return Reading(rejected: true, version: version)
-        }
-        let identity = account.map {
-            Identity(account: Self.text($0["accountUuid"]), email: Self.text($0["emailAddress"]),
-                     organization: Self.text($0["organizationUuid"]))
-        }
-        let plan = account.flatMap {
-            AgentPlans.claude(organizationType: $0["organizationType"] as? String,
-                             rateLimitTier: $0["organizationRateLimitTier"] as? String ?? $0["userRateLimitTier"] as? String)
-        }
-        let fetched = (json["cachedUsageUtilization"] as? [String: Any])?["fetchedAtMs"] as? NSNumber
-        let date = fetched.flatMap { value -> Date? in
-            guard CFGetTypeID(value) != CFBooleanGetTypeID(), value.doubleValue.isFinite, value.doubleValue > 0 else { return nil }
-            return Date(timeIntervalSince1970: value.doubleValue / 1_000)
-        }
-        return Reading(identity: identity, plan: plan, usageFetched: date, version: version)
+        // Missing and null mean signed out. An unrecognised account must
+        // invalidate the entire reading, including any usage timestamp.
+        guard let value = fields["oauthAccount"], !(value is NSNull) else { return reading }
+        guard let account = value as? [String: Any] else { return invalid }
+        let tier = account["organizationRateLimitTier"] as? String ?? account["userRateLimitTier"] as? String
+        reading.plan = AgentPlans.claude(organizationType: account["organizationType"] as? String, rateLimitTier: tier)
+        reading.identity = Identity(account: text(account["accountUuid"]), email: text(account["emailAddress"]),
+                                    organization: text(account["organizationUuid"]))
+        return reading
     }
 
     func name(defaultName: String) -> String {
@@ -179,18 +178,26 @@ struct ClaudeAccountProfile: Equatable, Identifiable {
 
     /// Common profile locations only; arbitrary folders are chosen explicitly.
     static func discover(home: URL) -> [Self] {
-        let limit = 32
+        let capacity = 32
         let names = (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []
-        let direct = (names.filter { $0 == ".claude" || $0.hasPrefix(".claude-") } + [".config/claude"])
-            .sorted().prefix(limit).map { home.appending(path: $0, directoryHint: .isDirectory) }
-        // Reserve the existing choices before filling spare slots with logins
-        // from one level below a group. Only available accounts count.
-        var found = direct.map { Self(directory: $0.path) }.filter { $0.isAvailable(home: home) }
-        for group in direct where group.lastPathComponent.hasPrefix(".claude-") {
-            guard found.count < limit else { break }
-            found += grouped(in: group, home: home, limit: limit - found.count)
+        var candidates = names.filter { $0 == ".claude" || $0.hasPrefix(".claude-") }
+        candidates.append(".config/claude")
+        var groups: [URL] = []
+        var result: [Self] = []
+        for name in candidates.sorted().prefix(capacity) {
+            let url = home.appending(path: name, directoryHint: .isDirectory)
+            let profile = Self(directory: url.path)
+            if profile.isAvailable(home: home) { result.append(profile) }
+            if name.hasPrefix(".claude-") { groups.append(url) }
         }
-        return found.sorted { $0.directory < $1.directory }
+        // Direct choices reserve slots before any one group can fill the list.
+        for group in groups {
+            let available = capacity - result.count
+            guard available > 0 else { break }
+            result.append(contentsOf: grouped(in: group, home: home, limit: available))
+        }
+        result.sort { $0.directory < $1.directory }
+        return result
     }
 
     private static func grouped(in folder: URL, home: URL, limit: Int) -> [Self] {

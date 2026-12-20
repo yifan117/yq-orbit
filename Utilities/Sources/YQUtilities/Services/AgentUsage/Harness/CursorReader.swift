@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Distinguish dated and undated reply gaps and validate wall clock offsets.
 
 import Foundation
 
@@ -62,32 +63,54 @@ struct CursorReader: AgentHarnessReader {
             if let entry = Self.responseUsage(usage, state: state, date: date, id: id, model: knownModel) { return entry }
         }
 
-        let minute: Int?
-        if let date {
-            guard date >= window.from, date <= window.through,
-                  let index = Int(exactly: (date.timeIntervalSince1970 / 60).rounded(.down)), index >= 0, index < Int.max else { return nil }
-            minute = index
-        } else {
-            guard now >= window.from else { return nil }
-            minute = nil
+        guard let observation = Observation(date: date, now: now, window: window) else { return nil }
+        guard let id else {
+            switch observation {
+            case .minute(let index):
+                state.cursorUnmeteredMinutes.insert(index)
+                if !model.isEmpty {
+                    let previous = state.cursorUnmeteredModelMinutes[model] ?? index
+                    state.cursorUnmeteredModelMinutes[model] = max(previous, index)
+                }
+            case .bound(let limit):
+                state.cursorUndatedResponseThrough = max(state.cursorUndatedResponseThrough ?? .distantPast, limit)
+            }
+            return nil
         }
-        if let id {
-            var gap = state.cursorUnmeteredResponses[id] ?? CursorUnmeteredResponse()
-            gap.minute = gap.minute ?? minute
-            if gap.model.isEmpty { gap.model = model }
-            // The first observation already bounds this particular reply. A dated update replaces that bound.
-            gap.undatedThrough = gap.minute == nil ? min(gap.undatedThrough ?? now, now) : nil
-            state.setUnmeteredResponse(gap, id: id)
-            if !model.isEmpty { return .usageModel(key: Self.usageKey(session: state.session, id: id), model: model) }
-        } else if let minute {
-            state.cursorUnmeteredMinutes.insert(minute)
-            if !model.isEmpty {
-                state.cursorUnmeteredModelMinutes[model] = max(state.cursorUnmeteredModelMinutes[model] ?? minute, minute)
+        var pending = state.cursorUnmeteredResponses[id] ?? CursorUnmeteredResponse()
+        if pending.model.isEmpty { pending.model = model }
+        if pending.minute == nil {
+            switch observation {
+            case .minute(let value):
+                pending.minute = value
+                pending.undatedThrough = nil
+            case .bound(let limit):
+                pending.undatedThrough = min(limit, pending.undatedThrough ?? limit)
             }
         } else {
-            state.cursorUndatedResponseThrough = max(state.cursorUndatedResponseThrough ?? .distantPast, now)
+            pending.undatedThrough = nil
         }
-        return nil
+        state.setUnmeteredResponse(pending, id: id)
+        guard !model.isEmpty else { return nil }
+        return .usageModel(key: Self.usageKey(session: state.session, id: id), model: model)
+    }
+
+    /// An undated observation can bound a gap but cannot assign it to a minute.
+    private enum Observation {
+        case minute(Int)
+        case bound(Date)
+
+        init?(date: Date?, now: Date, window: (from: Date, through: Date)) {
+            guard let date else {
+                guard now >= window.from else { return nil }
+                self = .bound(now)
+                return
+            }
+            guard window.from <= date, date <= window.through,
+                  let cell = Int(exactly: floor(date.timeIntervalSince1970 / 60)),
+                  (0..<Int.max).contains(cell) else { return nil }
+            self = .minute(cell)
+        }
     }
 
     static func responseID(_ message: AgentLogObject?, usage: AgentLogObject?) -> String? {
@@ -203,30 +226,31 @@ extension AgentTimestamp {
               fields.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
               let year = Int(fields[0]), let month = Int(fields[1]), let day = Int(fields[2]),
               (1...12).contains(month) else { return false }
-        let lastDay: Int
-        switch month {
-        case 2:
-            let leap = year.isMultiple(of: 4) && (!year.isMultiple(of: 100) || year.isMultiple(of: 400))
-            lastDay = leap ? 29 : 28
-        case 4, 6, 9, 11: lastDay = 30
-        default: lastDay = 31
-        }
-        return (1...lastDay).contains(day)
+        let lengths = [31, leapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        return (1...lengths[month - 1]).contains(day)
     }
 
     private static func cursorOffset(_ zone: Substring) -> Int? {
-        if zone.isEmpty { return 0 }
-        guard zone.first == "+" || zone.first == "-" else { return nil }
-        let parts = zone.dropFirst().split(separator: ":", omittingEmptySubsequences: false)
-        guard (1...2).contains(parts.count), (1...2).contains(parts[0].utf8.count),
-              parts[0].utf8.allSatisfy({ (48...57).contains($0) }),
-              let hours = Int(parts[0]), hours <= 23 else { return nil }
-        var minutes = 0
-        if parts.count == 2 {
-            guard parts[1].utf8.count == 2, parts[1].utf8.allSatisfy({ (48...57).contains($0) }),
-                  let value = Int(parts[1]), value < 60 else { return nil }
-            minutes = value
+        guard !zone.isEmpty else { return 0 }
+        guard let sign = zone.first, sign == "-" || sign == "+" else { return nil }
+        var value = 0
+        var digits = 0
+        var hours: Int?
+        for byte in zone.dropFirst().utf8 {
+            if byte == 58 {
+                guard hours == nil, digits > 0 else { return nil }
+                hours = value
+                digits = 0
+                value = 0
+                continue
+            }
+            guard digits < 2, byte >= 48, byte <= 57 else { return nil }
+            digits += 1
+            value = value * 10 + Int(byte - 48)
         }
-        return (hours * 3600 + minutes * 60) * (zone.first == "-" ? -1 : 1)
+        let h = hours ?? value
+        let m = hours == nil ? 0 : value
+        guard digits > 0, hours == nil || digits == 2, h < 24, m < 60 else { return nil }
+        return (h * 60 + m) * (sign == "-" ? -60 : 60)
     }
 }

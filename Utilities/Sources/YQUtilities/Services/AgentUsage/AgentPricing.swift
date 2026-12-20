@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Validate rate tables and calculate charges by request category.
 
 import Foundation
 
@@ -97,22 +98,122 @@ struct AgentPriceList: Equatable {
                                       webSearch: 0, usOnlyMultiplier: 1)
 
     static func decode(_ data: Data) -> AgentPriceList? {
-        guard data.count <= maximumSize,
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              number(json["schema"], in: 1...1_000) == Double(schema),
-              let updated = (json["updated"] as? String).flatMap(day),
-              let claude = json["claude"] as? [String: Any], let codex = json["codex"] as? [String: Any],
-              let claudeModels = models(claude["models"], prefix: "claude-"),
-              let regular = codex["models"] as? [[String: Any]], !regular.isEmpty,
-              let claudePlans = plans(claude["plans"]), let codexPlans = plans(codex["plans"]),
-              let webSearch = number(claude["webSearch"], in: 0...1),
-              let usOnly = number(claude["usOnlyMultiplier"], in: 1...3) else { return nil }
-        let tiered = codex["tieredModels"] as? [[String: Any]]
-        guard codex["tieredModels"] == nil || tiered != nil,
-              let codexModels = models(regular, prefix: nil, tiered: tiered ?? []) else { return nil }
-        return AgentPriceList(updated: updated, claude: claudeModels, codex: codexModels,
-                              claudePlans: claudePlans, codexPlans: codexPlans, webSearch: webSearch,
-                              usOnlyMultiplier: usOnly, tieredModelCount: tiered?.count)
+        guard data.count <= maximumSize else { return nil }
+        return try? read(Field(JSONSerialization.jsonObject(with: data)))
+    }
+
+    private enum Invalid: Error { case field }
+
+    /// Optional fields are optional only when absent. A null or malformed
+    /// object aborts the entire import, including any previously read rows.
+    private struct Field {
+        let raw: Any
+        init(_ raw: Any) { self.raw = raw }
+
+        func value<T>() throws -> T {
+            guard let value = raw as? T else { throw Invalid.field }
+            return value
+        }
+
+        func optional(_ key: String) throws -> Field? {
+            let object: [String: Any] = try value()
+            return object[key].map(Field.init)
+        }
+
+        func required(_ key: String) throws -> Field {
+            guard let child = try optional(key) else { throw Invalid.field }
+            return child
+        }
+
+        func amount(_ bounds: ClosedRange<Double> = 0...1_000) throws -> Double {
+            let n: NSNumber = try value()
+            guard CFGetTypeID(n) != CFBooleanGetTypeID(), bounds.contains(n.doubleValue) else { throw Invalid.field }
+            return n.doubleValue
+        }
+
+        func identifier(limit: Int) throws -> String {
+            let text: String = try value()
+            guard (1...limit).contains(text.utf8.count) else { throw Invalid.field }
+            for byte in text.utf8 {
+                switch byte {
+                case 97...122, 48...57, 45, 46, 95: continue // a-z, 0-9, dash, dot, underscore
+                default: throw Invalid.field
+                }
+            }
+            return text
+        }
+
+        func rows() throws -> [Field] {
+            let values: [Any] = try value()
+            return values.map(Field.init)
+        }
+    }
+
+    private static func read(_ root: Field) throws -> Self {
+        let stamp: String = try root.required("updated").value()
+        guard try root.required("schema").amount() == Double(schema), let updated = day(stamp) else {
+            throw Invalid.field
+        }
+        let anthropic = try root.required("claude")
+        let openAI = try root.required("codex")
+        let extra = try openAI.optional("tieredModels")?.rows()
+        return try Self(updated: updated,
+                        claude: models(anthropic, claude: true),
+                        codex: models(openAI, claude: false, additional: extra ?? []),
+                        claudePlans: plans(anthropic), codexPlans: plans(openAI),
+                        webSearch: anthropic.required("webSearch").amount(0...1),
+                        usOnlyMultiplier: anthropic.required("usOnlyMultiplier").amount(1...3),
+                        tieredModelCount: extra?.count)
+    }
+
+    private static func plans(_ provider: Field) throws -> [Plan] {
+        let rows = try provider.required("plans").rows()
+        guard rows.count <= 50 else { throw Invalid.field }
+        return try rows.map { row in
+            let title: String = try row.required("name").value()
+            let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (1...24).contains(name.count) else { throw Invalid.field }
+            return try Plan(match: row.required("match").identifier(limit: 40), name: name,
+                            monthly: row.optional("monthly")?.amount(0...100_000))
+        }
+    }
+
+    private static func models(_ provider: Field, claude: Bool, additional: [Field] = []) throws -> [Model] {
+        let base = try provider.required("models").rows()
+        guard !base.isEmpty, base.count + additional.count <= maximumModels else { throw Invalid.field }
+        var ids = Set<String>()
+        func model(_ row: Field, explicit: Bool) throws -> Model {
+            let id = try row.required("id").identifier(limit: 64)
+            guard id.hasPrefix("claude-") == claude, ids.insert(id).inserted else { throw Invalid.field }
+            let input = try row.required("input").amount()
+            let write = try row.optional("cacheWrite")?.amount() ?? input
+            let fast = try row.optional("fastMultiplier")?.amount(1...10)
+            let schedule = try row.optional("ultrafast")
+            guard explicit || schedule == nil else { throw Invalid.field }
+            let price = try AgentPrice(input: input, output: row.required("output").amount(),
+                                       cacheRead: row.required("cacheRead").amount(), cacheWrite: write,
+                                       cacheWriteLong: row.optional("cacheWriteLong")?.amount() ?? write,
+                                       fastMultiplier: explicit ? fast : (fast ?? 1),
+                                       ultrafast: schedule.map(ultrafast),
+                                       longContext: row.optional("longContext").map(context))
+            return Model(id: id, price: price)
+        }
+        let standard = try base.map { try model($0, explicit: false) }
+        return try standard + additional.map { try model($0, explicit: true) }
+    }
+
+    private static func context(_ row: Field) throws -> AgentLongContext {
+        try AgentLongContext(above: Int(row.required("above").amount(1_000...10_000_000)),
+                             input: row.required("inputMultiplier").amount(1...10),
+                             output: row.required("outputMultiplier").amount(1...10))
+    }
+
+    private static func ultrafast(_ row: Field) throws -> AgentUltrafastPrice {
+        let text: String = try row.required("listStartsAt").value()
+        let iso = ISO8601DateFormatter()
+        guard let date = iso.date(from: text), iso.string(from: date) == text else { throw Invalid.field }
+        return try AgentUltrafastPrice(promotionalMultiplier: row.required("promotionalMultiplier").amount(1...10),
+                                       listMultiplier: row.required("listMultiplier").amount(1...10), listStartsAt: date)
     }
 
     /// The newer of the list inside the app and the last one downloaded. On
@@ -132,83 +233,6 @@ struct AgentPriceList: Equatable {
             downloaded.tieredModelCount = count
         }
         return downloaded
-    }
-
-    private static func models(_ value: Any?, prefix: String?, tiered: [[String: Any]] = []) -> [Model]? {
-        guard let regular = value as? [[String: Any]], (1...maximumModels).contains(regular.count + tiered.count) else { return nil }
-        var result: [Model] = []
-        var seen = Set<String>()
-        for (index, entry) in (regular + tiered).enumerated() {
-            guard let id = entry["id"] as? String, identifier(id, length: 64), seen.insert(id).inserted,
-                  prefix.map(id.hasPrefix) ?? !id.hasPrefix("claude-"),
-                  let input = number(entry["input"], in: 0...1_000),
-                  let output = number(entry["output"], in: 0...1_000),
-                  let cacheRead = number(entry["cacheRead"], in: 0...1_000) else { return nil }
-            // Fields left out fall back to plain input pricing, the way
-            // providers without separate cache writes bill them.
-            let cacheWrite = entry["cacheWrite"] == nil ? input : number(entry["cacheWrite"], in: 0...1_000)
-            let cacheWriteLong = entry["cacheWriteLong"] == nil ? cacheWrite : number(entry["cacheWriteLong"], in: 0...1_000)
-            guard let cacheWrite, let cacheWriteLong else { return nil }
-            // Older model entries use Standard as their fallback for Fast.
-            // Tier-aware entries only offer the tiers with a published rate.
-            var fast: Double? = index < regular.count ? 1 : nil
-            if let value = entry["fastMultiplier"] {
-                guard let rate = number(value, in: 1...10) else { return nil }
-                fast = rate
-            }
-            var ultrafast: AgentUltrafastPrice?
-            if let value = entry["ultrafast"] {
-                let timestamp = ISO8601DateFormatter()
-                guard index >= regular.count, let schedule = value as? [String: Any],
-                      let promo = number(schedule["promotionalMultiplier"], in: 1...10),
-                      let list = number(schedule["listMultiplier"], in: 1...10),
-                      let start = schedule["listStartsAt"] as? String,
-                      let date = timestamp.date(from: start), timestamp.string(from: date) == start else { return nil }
-                ultrafast = AgentUltrafastPrice(promotionalMultiplier: promo, listMultiplier: list, listStartsAt: date)
-            }
-            var long: AgentLongContext?
-            if let value = entry["longContext"] {
-                guard let object = value as? [String: Any],
-                      let above = number(object["above"], in: 1_000...10_000_000),
-                      let longInput = number(object["inputMultiplier"], in: 1...10),
-                      let longOutput = number(object["outputMultiplier"], in: 1...10) else { return nil }
-                long = AgentLongContext(above: Int(above), input: longInput, output: longOutput)
-            }
-            result.append(Model(id: id, price: AgentPrice(input: input, output: output, cacheRead: cacheRead,
-                                                          cacheWrite: cacheWrite, cacheWriteLong: cacheWriteLong,
-                                                          fastMultiplier: fast, ultrafast: ultrafast,
-                                                          longContext: long)))
-        }
-        return result
-    }
-
-    private static func plans(_ value: Any?) -> [Plan]? {
-        guard let entries = value as? [[String: Any]], entries.count <= 50 else { return nil }
-        var result: [Plan] = []
-        for entry in entries {
-            guard let match = entry["match"] as? String, identifier(match, length: 40),
-                  let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  (1...24).contains(name.count) else { return nil }
-            let monthly = entry["monthly"] == nil ? nil : number(entry["monthly"], in: 0...100_000)
-            guard entry["monthly"] == nil || monthly != nil else { return nil }
-            result.append(Plan(match: match, name: name, monthly: monthly))
-        }
-        return result
-    }
-
-    /// Lowercase letters, digits, dots, dashes and underscores: the shape of
-    /// every model and plan the agents record.
-    private static func identifier(_ text: String, length: Int) -> Bool {
-        (1...length).contains(text.count) && text.unicodeScalars.allSatisfy {
-            ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "." || $0 == "-" || $0 == "_"
-        }
-    }
-
-    /// A finite number inside `range`; a JSON true or false is not one.
-    private static func number(_ value: Any?, in range: ClosedRange<Double>) -> Double? {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
-        let double = number.doubleValue
-        return double.isFinite && range.contains(double) ? double : nil
     }
 
     /// "2026-09-22", read as that day in UTC.
@@ -245,117 +269,116 @@ enum AgentPricing {
     /// Provider prefixes, snapshot dates and context tags vary by where the
     /// model runs; the family name in the middle does not.
     static func normalized(_ model: String) -> String {
-        var id = model.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        if let range = id.range(of: "claude-") { id = String(id[range.lowerBound...]) }
-        // Copilot names Claude point releases with a dot where Anthropic's
-        // own logs and the public price list use a dash.
-        if id.hasPrefix("claude-") { id = id.replacingOccurrences(of: ".", with: "-") }
-        if let slash = id.lastIndex(of: "/") { id = String(id[id.index(after: slash)...]) }
-        for marker in ["@", "["] {
-            if let index = id.firstIndex(of: Character(marker)) { id = String(id[..<index]) }
+        var text = model.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if let origin = text.range(of: "claude-")?.lowerBound {
+            text = text[origin...].replacingOccurrences(of: ".", with: "-")
         }
-        return id
+        let start = text.lastIndex(of: "/").map { text.index(after: $0) } ?? text.startIndex
+        return String(text[start...].prefix { $0 != "[" && $0 != "@" })
     }
 
     /// Words that make a variant a model of its own, with its own price.
     static let siblings = ["mini", "nano", "pro", "lite", "research", "search", "audio", "realtime",
                            "transcribe", "tts", "cyber", "image", "law"]
 
-    /// The longest matching family wins, so a point release the list names
-    /// never inherits the price of the version it extends.
+    /// A short numeric suffix is a separate release. Four or more digits
+    /// can identify a dated snapshot. Defer the sibling check until the
+    /// most specific family is known, since that family can name the sibling.
     static func price(for model: String, in list: AgentPriceList = AgentPricing.list) -> AgentPrice? {
         let id = normalized(model)
-        let table = id.hasPrefix("claude-") ? list.claude : list.codex
-        guard let match = table.filter({ matches(id, family: $0.id) })
-            .max(by: { $0.id.count < $1.id.count }) else { return nil }
-        // A smaller, larger or specialized sibling the list does not name is
-        // priced very differently from its family; better no figure than a
-        // wrong one.
-        let rest = id.dropFirst(match.id.count)
-        if siblings.contains(where: { rest.contains($0) }) { return nil }
-        return match.price
+        let families = id.hasPrefix("claude-") ? list.claude : list.codex
+        var winner: AgentPrice?
+        var length = -1
+        for family in families where id.hasPrefix(family.id) {
+            let count = family.id.count
+            guard count > length else { continue }
+            let tail = id.dropFirst(count)
+            guard let separator = tail.first else { return family.price }
+            guard separator == "-" || separator == ":" || separator == "_" else { continue }
+            let digits = tail.dropFirst().prefix(4).prefix(while: \.isNumber)
+            guard digits.isEmpty || digits.count == 4 else { continue }
+            length = count
+            winner = family.price
+        }
+        guard length >= 0 else { return nil }
+        let suffix = id.dropFirst(length)
+        return siblings.contains(where: { suffix.contains($0) }) ? nil : winner
     }
 
-    /// A family matches at a word boundary: "gpt-5" is not "gpt-5.1", and a
-    /// number after it names another version, so "claude-opus-5" is not a
-    /// later "claude-opus-5-6". A snapshot date after it is the same model.
-    private static func matches(_ id: String, family: String) -> Bool {
-        guard id.hasPrefix(family) else { return false }
-        let rest = id.dropFirst(family.count)
-        guard let next = rest.first else { return true }
-        guard next == "-" || next == "_" || next == ":" else { return false }
-        let number = rest.dropFirst().prefix { $0.isNumber }
-        return number.isEmpty || number.count >= 4
+    private static func premium(_ bill: AgentBillable, _ rates: AgentPrice, at date: Date?) -> Double? {
+        switch bill.serviceTier {
+        case .unknown: return nil
+        case .standard: return 1
+        case .fast: return rates.fastMultiplier
+        case .ultrafast:
+            guard bill.hasEventTimestamp, let response = date, let schedule = rates.ultrafast else { return nil }
+            if response >= schedule.listStartsAt { return schedule.listMultiplier }
+            return schedule.promotionalMultiplier
+        }
     }
 
     static func cost(_ billable: AgentBillable, model: String, at date: Date? = nil) -> (cost: Double?, savings: Double) {
-        // Activity-only records establish a date, not unpriced token usage.
-        if billable.isAggregate && billable.tokens.total == 0 { return (0, 0) }
-        let list = self.list
-        guard let price = price(for: model, in: list) else { return (nil, 0) }
-        let tokens = billable.tokens
-        let long = min(max(0, billable.longCacheWrite), tokens.cacheWrite)
-        var multiplier: Double
-        switch billable.serviceTier {
-        case .standard: multiplier = 1
-        case .fast:
-            guard let fast = price.fastMultiplier else { return (nil, 0) }
-            multiplier = fast
-        case .ultrafast:
-            guard billable.hasEventTimestamp, let date, let ultrafast = price.ultrafast else { return (nil, 0) }
-            multiplier = date < ultrafast.listStartsAt ? ultrafast.promotionalMultiplier : ultrafast.listMultiplier
-        case .unknown: return (nil, 0)
+        let counts = billable.tokens
+        if billable.isAggregate && counts.total == 0 { return (0, 0) }
+        let catalog = list
+        guard let rates = price(for: model, in: catalog),
+              let tier = premium(billable, rates, at: date) else { return (nil, 0) }
+        let base = tier * (billable.domestic ? catalog.usOnlyMultiplier : 1)
+        let context = rates.longContext.flatMap { rule in
+            !billable.isAggregate && counts.prompt > rule.above ? rule : nil
         }
-        if billable.domestic { multiplier *= list.usOnlyMultiplier }
-        var inputRate = multiplier
-        var outputRate = multiplier
-        if !billable.isAggregate, let long = price.longContext, tokens.prompt > long.above {
-            inputRate *= long.input
-            outputRate *= long.output
+        let inputFactor = base * (context?.input ?? 1)
+        let outputFactor = base * (context?.output ?? 1)
+        let extended = min(counts.cacheWrite, max(billable.longCacheWrite, 0))
+        func input(_ quantity: Int, _ price: Double) -> Double {
+            Double(quantity) * price * inputFactor
         }
-        let cost = (Double(tokens.input) * price.input * inputRate
-                    + Double(tokens.cacheWrite - long) * price.cacheWrite * inputRate
-                    + Double(long) * price.cacheWriteLong * inputRate
-                    + Double(tokens.cacheRead) * price.cacheRead * inputRate
-                    + Double(tokens.output) * price.output * outputRate) / 1_000_000
-            + Double(max(0, billable.webSearches)) * list.webSearch
-        let savings = Double(tokens.cacheRead) * max(0, price.input - price.cacheRead) * inputRate / 1_000_000
-        return (cost, savings)
+        // Preserve invoice order and convert from per-million rates once.
+        var subtotal = input(counts.input, rates.input)
+        subtotal += input(counts.cacheWrite - extended, rates.cacheWrite)
+        subtotal += input(extended, rates.cacheWriteLong)
+        subtotal += input(counts.cacheRead, rates.cacheRead)
+        subtotal += Double(counts.output) * rates.output * outputFactor
+        let search = Double(max(billable.webSearches, 0)) * catalog.webSearch
+        let saved = input(counts.cacheRead, max(0, rates.input - rates.cacheRead))
+        return (subtotal / 1_000_000 + search, saved / 1_000_000)
     }
 
-    /// Readable model names: "claude-opus-5-5" reads "Opus 5.5" and
-    /// "gpt-6-astra" reads "GPT-6 Astra". Built from the name itself, so a
-    /// model no list knows yet still reads well.
     static func displayName(_ model: String) -> String {
         let id = normalized(model)
-        guard !id.isEmpty else { return "" }
-        if id.hasPrefix("claude-") {
-            // A router's tag after a colon, like ":thinking", is a mode of the same model.
-            let family = id.split(separator: ":", maxSplits: 1).first.map(String.init) ?? id
-            var parts = family.dropFirst(7).split(separator: "-").map(String.init)
-            // Snapshot dates and version suffixes add nothing to a name.
-            parts.removeAll { $0.count >= 6 && $0.allSatisfy(\.isNumber) }
-            parts.removeAll { $0.hasPrefix("v") && $0.dropFirst().first?.isNumber == true }
-            parts.removeAll { $0 == "latest" }
-            let words = parts.filter { !$0.allSatisfy({ $0.isNumber || $0 == "." }) }
-            let versions = parts.filter { $0.allSatisfy({ $0.isNumber || $0 == "." }) }
-            let version = versions.joined(separator: ".")
-            let name = [words.first?.capitalized ?? "", version] + words.dropFirst().map(\.capitalized)
-            return name.filter { !$0.isEmpty }.joined(separator: " ")
+        let claude = id.hasPrefix("claude-")
+        guard claude || id.hasPrefix("gpt-") else { return id }
+        var body = id.dropFirst(claude ? 7 : 4)
+        if claude { body = body.prefix { $0 != ":" } }
+        var words: [String] = []
+        var version: [String] = []
+        for part in body.split(separator: "-") {
+            if part == "latest" || (part.count >= 6 && part.allSatisfy(\.isNumber)) { continue }
+            if claude {
+                if part.first == "v", part.dropFirst().first?.isNumber == true { continue }
+                if part.allSatisfy({ $0.isNumber || $0 == "." }) {
+                    version.append(String(part))
+                    continue
+                }
+            }
+            words.append(String(part))
         }
-        guard id.hasPrefix("gpt-") else { return id }
-        var parts = id.dropFirst(4).split(separator: "-").map(String.init)
-        // An alias names whatever it points to today.
-        parts.removeAll { $0 == "latest" }
-        // A dated snapshot, "-2026-10-01" or "-20261001", is the same model.
-        parts.removeAll { $0.count >= 6 && $0.allSatisfy(\.isNumber) }
-        if parts.count >= 4, let year = Int(parts[parts.count - 3]), (2000...2100).contains(year),
-           parts.suffix(2).allSatisfy({ $0.count == 2 && $0.allSatisfy(\.isNumber) }) {
-            parts.removeLast(3)
+        if claude {
+            var title = words.map(\.capitalized)
+            if !version.isEmpty { title.insert(version.joined(separator: "."), at: min(1, title.count)) }
+            return title.joined(separator: " ")
         }
-        guard let first = parts.first else { return "GPT" }
-        let head = first.first?.isNumber == true ? "GPT-" + first : "GPT " + first.capitalized
-        return ([head] + parts.dropFirst().map(\.capitalized)).joined(separator: " ")
+        // Strip yyyy-mm-dd only if a model name precedes it.
+        if words.count > 3, let year = Int(words[words.count - 3]), (2000...2100).contains(year),
+           words.suffix(2).allSatisfy({ $0.count == 2 && $0.allSatisfy(\.isNumber) }) {
+            words.removeLast(3)
+        }
+        var title = ["GPT"]
+        for (index, word) in words.enumerated() {
+            if index == 0 && word.first?.isNumber == true { title[0] += "-" + word }
+            else { title.append(word.capitalized) }
+        }
+        return title.joined(separator: " ")
     }
 }
 

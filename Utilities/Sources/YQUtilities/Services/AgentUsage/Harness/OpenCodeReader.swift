@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20: Model OpenCode rows and apply session transitions independently of usage.
 
 import Foundation
 
@@ -19,237 +20,192 @@ struct OpenCodeReader: AgentHarnessReader {
             return [.reset(now)]
         }
         guard let role = json["role"] as? String else { return [] }
-        let id = json["id"] as? String ?? ""
-        let session = json["session_id"] as? String ?? ""
-        let sessionID = session.isEmpty ? state.session : AgentLogParser.native(session)
-        state.session = sessionID
+        if let name = json["session_id"] as? String, !name.isEmpty { state.session = AgentLogParser.native(name) }
         state.parentSession = json["parent_session_id"] as? String ?? ""
-
-        var sessionState = state.openCodeSessions[sessionID] ?? OpenCodeSessionState()
-
-        let cwd = (json["path"] as? [String: Any])?["cwd"] as? String ?? json["directory"] as? String ?? ""
-        if !cwd.isEmpty {
-            sessionState.project = AgentLogParser.projectName(cwd)
-        }
-
-        let timeCreated = (json["time"] as? [String: Any])?["created"] ?? json["time_created"]
-        let date = AgentLogParser.seconds(timeCreated) ?? now
-        // A session quiet this long with no reply being written starts its
-        // next prompt as a task of its own, so what it kept to tell its rows
-        // apart can go. Sessions are looked over only as a new one appears.
-        if state.openCodeSessions[sessionID] == nil {
-            state.openCodeSessions = state.openCodeSessions.filter { _, kept in
-                !kept.writingReplyID.isEmpty
-                    || date.timeIntervalSince(kept.lastActivity ?? date) < NotchAgentSupport.idleTurn
+        let row = Row(fields: json, fallback: now)
+        let session = state.session
+        if state.openCodeSessions[session] == nil {
+            state.openCodeSessions = state.openCodeSessions.filter { _, previous in
+                guard previous.writingReplyID.isEmpty, let last = previous.lastActivity else { return true }
+                return row.date.timeIntervalSince(last) < NotchAgentSupport.idleTurn
             }
         }
-        let lastActivity = sessionState.lastActivity
-        sessionState.lastActivity = max(lastActivity ?? date, date)
+        var task = state.openCodeSessions[session] ?? OpenCodeSessionState()
+        let prior = task.lastActivity
+        if let path = row.directory, !path.isEmpty { task.project = AgentLogParser.projectName(path) }
+        task.lastActivity = max(row.date, prior ?? row.date)
 
+        var events: [AgentLogEntry] = []
         switch role {
         case "user":
-            if !id.isEmpty {
-                // A prompt read again, as when its summary is saved, is no new one.
-                if sessionState.seenUserMessageIDs.contains(id) { return [] }
-                remember(id, in: &sessionState.seenUserMessageIDs)
-                sessionState.activeUserMessageID = id
+            if !row.id.isEmpty {
+                guard !task.seenUserMessageIDs.contains(row.id) else { return [] }
+                remember(row.id, in: &task.seenUserMessageIDs)
+                task.activeUserMessageID = row.id
             }
-            // OpenCode writes prompts of its own in the middle of a task: the
-            // request that starts a compaction, the follow up after one, the
-            // summary after a command's subtask. A prompt sent while it works
-            // joins the running loop too, so inside a turn each is activity.
-            var entries: [AgentLogEntry] = []
-            // A prompt that arrives after the session went quiet is a task of
-            // its own: the one before stopped without a word, as when a tool
-            // call was rejected, and nothing finished. While a reply is still
-            // being written, as through a long command, the prompt joins it.
-            let quiet: Bool
-            if let settled = sessionState.settledAt {
-                quiet = date.timeIntervalSince(settled) >= AgentLogParser.openCodeSettle
-            } else if sessionState.writingReplyID.isEmpty, let lastActivity {
-                quiet = date.timeIntervalSince(lastActivity) >= NotchAgentSupport.idleTurn
-            } else {
-                quiet = false
-            }
-            sessionState.settledAt = nil
-            sessionState.activePromptDate = date
-            if sessionState.turnOpen && !quiet {
-                entries.append(.turnActive(date))
-            } else {
-                if sessionState.turnOpen {
-                    entries.append(.turnEnded(lastActivity, completed: false, duration: nil))
-                }
-                sessionState.turnOpen = true
-                sessionState.turnStarted = date
-                entries.append(.turnBegan(date))
-            }
-            let userModel = json["model_id"] as? String
-                ?? json["modelID"] as? String
-                ?? (json["model"] as? [String: Any])?["modelID"] as? String
-                ?? (json["model"] as? [String: Any])?["id"] as? String
-                ?? json["model"] as? String
-            if let userModel, !userModel.isEmpty {
-                sessionState.model = AgentLogParser.native(userModel)
-            }
-            state.openCodeSessions[sessionID] = sessionState
-            state.project = sessionState.project
-            state.model = sessionState.model
-            state.turnOpen = true
-            return entries
-
+            task.model = row.model ?? task.model
+            events = prompt(row.date, previous: prior, task: &task)
         case "assistant":
-            let rawModel = json["model_id"] as? String
-                ?? json["modelID"] as? String
-                ?? (json["model"] as? [String: Any])?["modelID"] as? String
-                ?? (json["model"] as? [String: Any])?["id"] as? String
-                ?? json["model"] as? String
-            if let rawModel, !rawModel.isEmpty {
-                sessionState.model = AgentLogParser.native(rawModel)
-            }
-
-            let parentID = json["parentID"] as? String ?? ""
-            let isAlreadyCompleted = (!id.isEmpty && sessionState.completedAssistantMessageIDs.contains(id))
-                || (!parentID.isEmpty && sessionState.completedUserMessageIDs.contains(parentID))
-            let matchesActivePrompt = parentID.isEmpty || parentID == sessionState.activeUserMessageID
-
-            let timeCompleted = (json["time"] as? [String: Any])?["completed"]
-            let completed = AgentLogParser.seconds(timeCompleted)
-            let hasError = json["error"].map { !($0 is NSNull) } ?? false
-            let finish = json["finish"] as? String
-            if let completed { sessionState.lastActivity = max(sessionState.lastActivity ?? completed, completed) }
-            // A step that starts after the last one settled is the loop going on.
-            if let settled = sessionState.settledAt, date >= settled { sessionState.settledAt = nil }
-
-            var entries: [AgentLogEntry] = []
-            // OpenCode completes each reply before it answers a prompt sent
-            // meanwhile. A reply to a newer prompt while an older one never
-            // completed means OpenCode stopped in the middle of it, as when
-            // it was killed, and the newer prompt started a task of its own.
-            if !id.isEmpty, !sessionState.writingReplyID.isEmpty, sessionState.writingReplyID != id,
-               sessionState.turnOpen, !parentID.isEmpty, parentID == sessionState.activeUserMessageID,
-               let prompt = sessionState.activePromptDate, let started = sessionState.turnStarted, prompt > started {
-                entries.append(.turnEnded(nil, completed: false, duration: nil))
-                entries.append(.turnBegan(prompt))
-                sessionState.turnStarted = prompt
-            }
-            if completed == nil && finish == nil && !hasError && !id.isEmpty {
-                sessionState.writingReplyID = id
-            } else if sessionState.writingReplyID == id {
-                sessionState.writingReplyID = ""
-            }
-            if !isAlreadyCompleted && matchesActivePrompt && !sessionState.turnOpen {
-                sessionState.turnOpen = true
-                sessionState.turnStarted = date
-                entries.append(.turnBegan(date))
-            }
-            if let usage = openCodeUsage(json, id: id, session: sessionID, date: date,
-                                         model: sessionState.model, project: sessionState.project) {
-                entries.append(usage)
-            }
-
-            // OpenCode's loop goes on after tool calls, after a reply that
-            // still holds calls whatever its finish says, and after the
-            // summary of a compaction it started on its own. Any other finish
-            // stops it, as does an error or a reply that completes without a
-            // finish, like a shell command's.
-            let ends: Bool
-            if hasError {
-                ends = true
-            } else if let finish {
-                ends = !["tool-calls", "unknown"].contains(finish)
-                    && json["tool_calls"] as? Bool != true && json["auto_compaction"] as? Bool != true
-            } else {
-                ends = completed != nil
-            }
-
-            if ends {
-                if !isAlreadyCompleted && matchesActivePrompt && sessionState.turnOpen {
-                    let endDate = completed ?? AgentLogParser.seconds(json["time_updated"]) ?? date
-                    var duration: TimeInterval?
-                    if let turnStarted = sessionState.turnStarted {
-                        if endDate >= turnStarted {
-                            duration = endDate.timeIntervalSince(turnStarted)
-                        }
-                    } else if endDate >= date {
-                        duration = endDate.timeIntervalSince(date)
-                    }
-                    sessionState.turnOpen = false
-                    sessionState.turnStarted = nil
-                    sessionState.activeUserMessageID = ""
-                    sessionState.settledAt = nil
-                    entries.append(.turnEnded(endDate, completed: !hasError, duration: duration))
-                }
-                if !id.isEmpty { remember(id, in: &sessionState.completedAssistantMessageIDs) }
-                if !parentID.isEmpty { remember(parentID, in: &sessionState.completedUserMessageIDs) }
-            } else if !isAlreadyCompleted && matchesActivePrompt {
-                // A step that completed hands over to the next one at once,
-                // unless the loop stopped there. OpenCode 2 saves the next
-                // step only once the model starts to answer, which a long
-                // prompt can delay past the wait, and marks where its loop
-                // stopped with a row of its own instead.
-                if let completed, sessionState.turnOpen {
-                    if json["version"] as? Int == 2 {
-                        entries.append(.turnActive(completed))
-                    } else {
-                        sessionState.settledAt = completed
-                        entries.append(.turnSettled(completed))
-                    }
-                } else {
-                    entries.append(.turnActive(date))
-                }
-            }
-            state.openCodeSessions[sessionID] = sessionState
-            state.project = sessionState.project
-            state.model = sessionState.model
-            state.turnOpen = sessionState.turnOpen
-            return entries
-
+            task.model = row.model ?? task.model
+            events = reply(row, session: session, task: &task)
         case "compaction":
-            // OpenCode 2 compacts in a row of its own, saved as it starts and
-            // again with what its request cost once it completes or fails.
-            // The turn it runs in goes on meanwhile.
-            let ownModel = ((json["model"] as? [String: Any])?["id"] as? String).flatMap { $0.isEmpty ? nil : AgentLogParser.native($0) }
-            var entries: [AgentLogEntry] = []
-            if let usage = openCodeUsage(json, id: id, session: sessionID, date: date,
-                                         model: ownModel ?? sessionState.model, project: sessionState.project) {
-                entries.append(usage)
+            // The compaction may use a separate model without selecting it for future prompts.
+            let name = (json["model"] as? [String: Any])?["id"] as? String
+            let override = name.flatMap { $0.isEmpty ? nil : AgentLogParser.native($0) }
+            if let charge = openCodeUsage(json, id: row.id, session: session, date: row.date,
+                                          model: override ?? task.model, project: task.project) {
+                events.append(charge)
             }
-            if sessionState.turnOpen {
-                let moment = max(date, AgentLogParser.seconds(json["time_updated"]) ?? date)
-                sessionState.lastActivity = max(sessionState.lastActivity ?? moment, moment)
-                sessionState.settledAt = nil
-                entries.append(.turnActive(moment))
+            if task.turnOpen {
+                let activity = max(row.updated, row.date)
+                task.settledAt = nil
+                task.lastActivity = max(prior ?? activity, activity)
+                events.append(.turnActive(activity))
             }
-            state.openCodeSessions[sessionID] = sessionState
-            state.project = sessionState.project
-            state.model = sessionState.model
-            state.turnOpen = sessionState.turnOpen
-            return entries
-
         case "idle":
-            // OpenCode 2 marks where each turn ended and how, unless it quit
-            // in the middle of one.
-            sessionState.writingReplyID = ""
-            sessionState.settledAt = nil
-            var entries: [AgentLogEntry] = []
-            if sessionState.turnOpen {
-                var duration: TimeInterval?
-                if let turnStarted = sessionState.turnStarted, date >= turnStarted {
-                    duration = date.timeIntervalSince(turnStarted)
-                }
-                sessionState.turnOpen = false
-                sessionState.turnStarted = nil
-                sessionState.activeUserMessageID = ""
-                entries.append(.turnEnded(date, completed: json["outcome"] as? String == "succeeded",
-                                          duration: duration))
+            task.writingReplyID = ""
+            task.settledAt = nil
+            if task.turnOpen {
+                let success = json["outcome"] as? String == "succeeded"
+                events.append(close(&task, at: row.date, success: success))
             }
-            state.openCodeSessions[sessionID] = sessionState
-            state.turnOpen = false
-            return entries
-
-        default:
-            return []
+        default: return []
         }
+        state.openCodeSessions[session] = task
+        state.turnOpen = task.turnOpen
+        if role != "idle" {
+            state.project = task.project
+            state.model = task.model
+        }
+        return events
+    }
+
+    private struct Row {
+        let fields: [String: Any]
+        let date: Date
+        let completed: Date?
+        let id: String
+        let parent: String
+
+        init(fields: [String: Any], fallback: Date) {
+            self.fields = fields
+            let time = fields["time"] as? [String: Any]
+            date = AgentLogParser.seconds(time?["created"] ?? fields["time_created"]) ?? fallback
+            completed = AgentLogParser.seconds(time?["completed"])
+            id = fields["id"] as? String ?? ""
+            parent = fields["parentID"] as? String ?? ""
+        }
+
+        var directory: String? {
+            let path = fields["path"] as? [String: Any]
+            return path?["cwd"] as? String ?? fields["directory"] as? String
+        }
+
+        var model: String? {
+            let nested = fields["model"] as? [String: Any]
+            let direct = fields["model_id"] as? String ?? fields["modelID"] as? String
+            let identifier = nested?["modelID"] as? String ?? nested?["id"] as? String
+            guard let value = direct ?? identifier ?? fields["model"] as? String,
+                  !value.isEmpty else { return nil }
+            return AgentLogParser.native(value)
+        }
+
+        var updated: Date { AgentLogParser.seconds(fields["time_updated"]) ?? date }
+
+        enum Phase { case writing, continuing, stopped, failed }
+        var phase: Phase {
+            if let error = fields["error"], !(error is NSNull) { return .failed }
+            guard let reason = fields["finish"] as? String else {
+                return completed == nil ? .writing : .stopped
+            }
+            if reason == "tool-calls" || reason == "unknown" { return .continuing }
+            if fields["tool_calls"] as? Bool == true || fields["auto_compaction"] as? Bool == true {
+                return .continuing
+            }
+            return .stopped
+        }
+    }
+
+    private func prompt(_ date: Date, previous: Date?, task: inout OpenCodeSessionState) -> [AgentLogEntry] {
+        let expired: Bool
+        if let settled = task.settledAt {
+            expired = date.timeIntervalSince(settled) >= AgentLogParser.openCodeSettle
+        } else {
+            expired = task.writingReplyID.isEmpty && date.timeIntervalSince(previous ?? date) >= NotchAgentSupport.idleTurn
+        }
+        task.activePromptDate = date
+        task.settledAt = nil
+        if task.turnOpen && !expired { return [.turnActive(date)] }
+        let interrupted = task.turnOpen
+        task.turnOpen = true
+        task.turnStarted = date
+        if interrupted { return [.turnEnded(previous, completed: false, duration: nil), .turnBegan(date)] }
+        return [.turnBegan(date)]
+    }
+
+    private func close(_ task: inout OpenCodeSessionState, at date: Date, success: Bool,
+                       fallback: Date? = nil) -> AgentLogEntry {
+        let elapsed = (task.turnStarted ?? fallback).flatMap { date < $0 ? nil : date.timeIntervalSince($0) }
+        task.turnOpen = false
+        task.turnStarted = nil
+        task.activeUserMessageID = ""
+        task.settledAt = nil
+        return .turnEnded(date, completed: success, duration: elapsed)
+    }
+
+    private func reply(_ row: Row, session: String, task: inout OpenCodeSessionState) -> [AgentLogEntry] {
+        let phase = row.phase
+        if let completion = row.completed { task.lastActivity = max(completion, task.lastActivity ?? completion) }
+        if let settled = task.settledAt, row.date >= settled { task.settledAt = nil }
+
+        let belongs = row.parent.isEmpty || row.parent == task.activeUserMessageID
+        let seenReply = !row.id.isEmpty && task.completedAssistantMessageIDs.contains(row.id)
+        let seenParent = !row.parent.isEmpty && task.completedUserMessageIDs.contains(row.parent)
+        let advances = belongs && !seenReply && !seenParent
+        var events: [AgentLogEntry] = []
+
+        // A new prompt's answer overtaking a different unfinished response
+        // means the earlier task was interrupted before it could save an end.
+        let pending = task.writingReplyID
+        if task.turnOpen, belongs, !row.parent.isEmpty, !row.id.isEmpty, !pending.isEmpty, pending != row.id,
+           let latest = task.activePromptDate, let start = task.turnStarted, latest > start {
+            task.turnStarted = latest
+            events = [.turnEnded(nil, completed: false, duration: nil), .turnBegan(latest)]
+        }
+        if phase == .writing && !row.id.isEmpty {
+            task.writingReplyID = row.id
+        } else if pending == row.id {
+            task.writingReplyID = ""
+        }
+        if advances && !task.turnOpen {
+            task.turnOpen = true
+            task.turnStarted = row.date
+            events.append(.turnBegan(row.date))
+        }
+
+        // Replayed replies still update metering even when their turn has closed.
+        if let charge = openCodeUsage(row.fields, id: row.id, session: session, date: row.date,
+                                      model: task.model, project: task.project) {
+            events.append(charge)
+        }
+        switch phase {
+        case .stopped, .failed:
+            if advances {
+                events.append(close(&task, at: row.completed ?? row.updated, success: phase == .stopped, fallback: row.date))
+            }
+            if !row.id.isEmpty { remember(row.id, in: &task.completedAssistantMessageIDs) }
+            if !row.parent.isEmpty { remember(row.parent, in: &task.completedUserMessageIDs) }
+        case .writing, .continuing:
+            guard advances else { return events }
+            // Version 2 supplies explicit idle rows. Older steps settle after a grace period.
+            if let completed = row.completed, row.fields["version"] as? Int != 2 {
+                task.settledAt = completed
+                events.append(.turnSettled(completed))
+            } else {
+                events.append(.turnActive(row.completed ?? row.date))
+            }
+        }
+        return events
     }
 
     /// Keeps a bounded number of message ids a session has settled.
@@ -278,18 +234,8 @@ struct OpenCodeReader: AgentHarnessReader {
         // A model the list does not know costs what OpenCode recorded.
         // Local and free models record zero, which stays an estimate so
         // a price the list learns later still applies.
-        let cost: Double?
-        let isReported: Bool
-        if let calculated = priced.cost {
-            cost = calculated
-            isReported = false
-        } else if let recordedCost {
-            cost = recordedCost
-            isReported = recordedCost > 0
-        } else {
-            cost = nil
-            isReported = false
-        }
+        let cost = priced.cost ?? recordedCost
+        let isReported = priced.cost == nil && (recordedCost ?? 0) > 0
         let key = "opencode:\(session):\(id.isEmpty ? "\(date.timeIntervalSince1970)" : id)"
         let record = AgentUsageRecord(provider: .opencode, date: date, model: model, project: project,
                                       session: session, tokens: tokens, cost: cost, savings: priced.savings,

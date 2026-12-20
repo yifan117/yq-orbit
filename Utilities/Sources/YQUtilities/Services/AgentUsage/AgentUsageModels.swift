@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Unify streamed counter arithmetic.
 
 import Foundation
 
@@ -48,20 +49,26 @@ struct AgentTokens: Equatable {
     var prompt: Int { input + cacheWrite + cacheRead }
     var cacheHitRate: Double? { prompt > 0 ? Double(cacheRead) / Double(prompt) : nil }
 
-    static func += (lhs: inout AgentTokens, rhs: AgentTokens) {
-        lhs.input += rhs.input
-        lhs.cacheWrite += rhs.cacheWrite
-        lhs.cacheRead += rhs.cacheRead
-        lhs.output += rhs.output
-        lhs.reasoning += rhs.reasoning
+    /// Keep reasoning as a separate counter for all operations. It is already
+    /// included in output when computing the billable total.
+    private func combining(_ other: Self, using operation: (Int, Int) -> Int) -> Self {
+        Self(input: operation(input, other.input),
+             cacheWrite: operation(cacheWrite, other.cacheWrite),
+             cacheRead: operation(cacheRead, other.cacheRead),
+             output: operation(output, other.output),
+             reasoning: operation(reasoning, other.reasoning))
     }
 
-    /// Streamed replies are logged once per content block, and the earlier
-    /// blocks carry the output counted so far. The largest reading is final.
-    func merged(with other: AgentTokens) -> AgentTokens {
-        AgentTokens(input: max(input, other.input), cacheWrite: max(cacheWrite, other.cacheWrite),
-                    cacheRead: max(cacheRead, other.cacheRead), output: max(output, other.output),
-                    reasoning: max(reasoning, other.reasoning))
+    static func += (lhs: inout Self, rhs: Self) {
+        lhs = lhs.combining(rhs, using: +)
+    }
+
+    static func - (lhs: Self, rhs: Self) -> Self {
+        lhs.combining(rhs, using: -)
+    }
+
+    func merged(with other: Self) -> Self {
+        combining(other, using: max)
     }
 }
 
