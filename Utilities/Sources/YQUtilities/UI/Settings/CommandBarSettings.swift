@@ -37,28 +37,28 @@ struct CommandBarSettings: View {
     /// becomes the grid's key only through the offer; any other key, or one
     /// whose take-over is already agreed, arms at once.
     private var emojiShortcutBinding: Binding<Bool> {
-        Binding(get: { emojiShortcutEnabled },
-                set: { wanted in
-                    // The person moving the toggle is the answer the switched-off
-                    // reason was waiting for. The sync below can state it again
-                    // if the key still may not arm, and a sync that only observes
-                    // the written-off toggle no longer erases it.
-                    CommandBarService.shared.acknowledgeEmojiShortcutSwitchOff()
-                    guard wanted else {
-                        emojiShortcutEnabled = false
-                        return
-                    }
-                    let shortcut = GlobalShortcut.saved(for: DefaultsKey.commandBarEmojiShortcut,
-                                                        fallback: .commandBarEmojiDefault)
-                    if SystemShortcutTakeoverSupport.emojiShortcutMayArm(
-                        conflictsWithMacOS: SystemShortcutTakeover.conflictsWithMacOS(
-                            shortcut, for: .commandBarEmoji),
-                        takenOver: SystemShortcutTakeover.isTakenOver(DefaultsKey.commandBarEmojiShortcut, for: shortcut)) {
-                        emojiShortcutEnabled = true
-                    } else {
-                        pendingEmojiTakeOver = shortcut
-                    }
-                })
+        Binding(get: { emojiShortcutEnabled }, set: setEmojiShortcutEnabled)
+    }
+
+    private func setEmojiShortcutEnabled(_ enabled: Bool) {
+        // Acknowledge the last failure before a preference change can trigger
+        // registration and report a new one.
+        CommandBarService.shared.acknowledgeEmojiShortcutSwitchOff()
+        guard enabled else {
+            emojiShortcutEnabled = false
+            return
+        }
+
+        let key = DefaultsKey.commandBarEmojiShortcut
+        let shortcut = GlobalShortcut.saved(for: key, fallback: .commandBarEmojiDefault)
+        let conflict = SystemShortcutTakeover.conflictsWithMacOS(shortcut, for: .commandBarEmoji)
+        let approved = SystemShortcutTakeover.isTakenOver(key, for: shortcut)
+        guard SystemShortcutTakeoverSupport.emojiShortcutMayArm(
+            conflictsWithMacOS: conflict, takenOver: approved) else {
+            pendingEmojiTakeOver = shortcut
+            return
+        }
+        emojiShortcutEnabled = true
     }
 
     private var text: CommandBarFeatureStrings { FeatureStrings.commandBar(l10n.language) }

@@ -70,15 +70,19 @@ extension CommandBarLink {
     /// still loads. The list is decoded in one call, so a single missing key
     /// would otherwise throw and take every saved shortcut down with it.
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
-        kind = try container.decodeIfPresent(Kind.self, forKey: .kind) ?? .link
-        destination = try container.decodeIfPresent(String.self, forKey: .destination) ?? ""
-        runsWithoutArgument = try container.decodeIfPresent(Bool.self,
-                                                            forKey: .runsWithoutArgument) ?? false
-        runsDirectly = try container.decodeIfPresent(Bool.self,
-                                                     forKey: .runsDirectly) ?? false
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        // Apply only stored values over the normal defaults for a new link.
+        // A present field of the wrong type still fails the entire decode.
+        func restore<T: Decodable>(_ key: CodingKeys, into value: inout T) throws {
+            if let saved = try fields.decodeIfPresent(T.self, forKey: key) { value = saved }
+        }
+        self.init()
+        try restore(.id, into: &id)
+        try restore(.name, into: &name)
+        try restore(.kind, into: &kind)
+        try restore(.destination, into: &destination)
+        try restore(.runsWithoutArgument, into: &runsWithoutArgument)
+        try restore(.runsDirectly, into: &runsDirectly)
     }
 }
 

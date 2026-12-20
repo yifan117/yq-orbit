@@ -369,17 +369,21 @@ final class AppUpdatesService: ObservableObject {
                                mayQuery: @escaping () -> Bool,
                                operatingSystemVersion: String,
                                completion: @escaping (SourceResult) -> Void) {
-        storeEntries(for: candidates, country: country, preferStoreIDs: true, mayQuery: mayQuery) { entries in
-            let missing = candidates.filter { entries[$0.bundleID] == nil && $0.storeID != nil }
-            self.storeEntries(for: missing, country: country, preferStoreIDs: false, mayQuery: mayQuery) { fallback in
-                let merged = entries.merging(fallback) { first, _ in first }
-                completion(SourceResult(
-                    items: AppUpdatesSupport.appStoreUpdates(apps: candidates,
-                                                            storeVersions: merged,
-                                                            operatingSystemVersion: operatingSystemVersion),
-                    available: AppUpdatesSupport.hasStoreCoverage(bundleIDs: candidates.map(\.bundleID),
-                                                                 entries: merged),
-                    uncheckedApps: candidates.filter { merged[$0.bundleID] == nil }))
+        func finish(_ entries: [String: AppUpdatesSupport.StoreEntry]) {
+            let updates = AppUpdatesSupport.appStoreUpdates(apps: candidates, storeVersions: entries,
+                                                           operatingSystemVersion: operatingSystemVersion)
+            let complete = AppUpdatesSupport.hasStoreCoverage(bundleIDs: candidates.map(\.bundleID), entries: entries)
+            let missing = complete ? [] : candidates.filter { entries[$0.bundleID] == nil }
+            completion(SourceResult(items: updates, available: complete, uncheckedApps: missing))
+        }
+
+        storeEntries(for: candidates, country: country, preferStoreIDs: true, mayQuery: mayQuery) { primary in
+            // Only apps looked up by store ID have a second route. Keep the
+            // Mac-specific answer if a fallback reply also lists that bundle.
+            let retry = candidates.filter { $0.storeID != nil && primary[$0.bundleID] == nil }
+            guard !retry.isEmpty else { return finish(primary) }
+            self.storeEntries(for: retry, country: country, preferStoreIDs: false, mayQuery: mayQuery) { other in
+                finish(other.merging(primary) { _, mac in mac })
             }
         }
     }
@@ -677,21 +681,21 @@ final class AppUpdatesService: ObservableObject {
     }
 
     func update(_ item: AppUpdatesSupport.Item) {
+        // Validate the complete row so a stale click cannot update a newer scan.
         guard items.contains(item) else { return }
+        let destination: URL
         switch item.source {
         case .packageManager:
             guard let token = item.token else { return }
-            startUpgrade([token])
+            return startUpgrade([token])
         case .appStore:
-            if let page = item.storePage, let url = URL(string: page) {
-                handOff(url)
-            } else {
-                openAppStoreUpdates()
-            }
+            guard let page = item.storePage.flatMap(URL.init(string:)) else { return openAppStoreUpdates() }
+            destination = page
         case .onlineCatalog:
             guard let path = item.bundlePath else { return }
-            handOff(URL(fileURLWithPath: path))
+            destination = URL(fileURLWithPath: path)
         }
+        handOff(destination)
     }
 
     func openAppStoreUpdates() {

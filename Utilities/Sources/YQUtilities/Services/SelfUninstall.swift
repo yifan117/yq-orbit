@@ -235,17 +235,21 @@ enum SelfUninstall {
         let id = bundleID
         UserDefaults.standard.removePersistentDomain(forName: id)
         FinderNewFileExchange.removeSnapshot()
+
+        // Remove only this bundle's files. A missing entry must not skip the
+        // rest, including the two stores created automatically by URLSession.
+        let paths = [
+            "Library/Preferences/\(id).plist",
+            "Library/Saved Application State/\(id).savedState",
+            "Library/Application Support/\(id)",
+            "Library/Caches/\(id)",
+            "Library/HTTPStorages/\(id)",
+            "Library/HTTPStorages/\(id).binarycookies"
+        ]
         let home = NSHomeDirectory()
-        try? FileManager.default.removeItem(atPath: "\(home)/Library/Preferences/\(id).plist")
-        try? FileManager.default.removeItem(atPath: "\(home)/Library/Saved Application State/\(id).savedState")
-        // Clipboard images and any other app-owned data live here.
-        try? FileManager.default.removeItem(atPath: "\(home)/Library/Application Support/\(id)")
-        try? FileManager.default.removeItem(atPath: "\(home)/Library/Caches/\(id)")
-        // URLSession writes these on our behalf whenever the app talks to the
-        // network, so they exist without the app ever choosing the path.
-        try? FileManager.default.removeItem(atPath: "\(home)/Library/HTTPStorages/\(id)")
-        try? FileManager.default.removeItem(
-            atPath: "\(home)/Library/HTTPStorages/\(id).binarycookies")
+        for path in paths {
+            try? FileManager.default.removeItem(atPath: "\(home)/\(path)")
+        }
     }
 
     /// Moves the app's own bundle to the Trash after it quits, then quits. The

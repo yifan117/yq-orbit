@@ -100,18 +100,21 @@ final class DiskImageInstallerService {
 
     private func inspect(mountURL: URL) {
         guard mountObserver != nil else { return }
-        let path = mountURL.standardizedFileURL.resolvingSymlinksInPath().path
-        guard processingMounts.insert(path).inserted else { return }
+        let key = mountURL.standardizedFileURL.resolvingSymlinksInPath().path
+        guard processingMounts.insert(key).inserted else { return }
 
+        // Keep the reservation until the main queue accepts the result, even
+        // when no candidate was found or monitoring stopped during the scan.
+        let finish: (Candidate?) -> Void = { [weak self] result in
+            guard let self else { return }
+            self.processingMounts.remove(key)
+            guard self.mountObserver != nil, let result else { return }
+            self.pending.append(result)
+            self.presentNextCandidate()
+        }
         workQueue.async { [weak self] in
-            let candidate = self?.candidate(mountedAt: mountURL)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.processingMounts.remove(path)
-                guard self.mountObserver != nil, let candidate else { return }
-                self.pending.append(candidate)
-                self.presentNextCandidate()
-            }
+            let result = self?.candidate(mountedAt: mountURL)
+            DispatchQueue.main.async { finish(result) }
         }
     }
 

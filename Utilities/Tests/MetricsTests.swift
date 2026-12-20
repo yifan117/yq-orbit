@@ -212,6 +212,7 @@ struct MetricsTests {
                 OrbitLaunchingRegressionTests.run(suite)
                 OrbitPaletteRegressionTests.run(suite)
                 OrbitBarRegressionTests.run(suite)
+                OrbitLookupRegressionTests.run(suite)
             }),
             ("transient-paste", { TransientPasteTests.run(suite) }),
             ("notch-music", { NotchMusicExtrasTests.run(suite) }),

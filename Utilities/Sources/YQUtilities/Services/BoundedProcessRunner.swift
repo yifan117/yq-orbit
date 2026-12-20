@@ -218,36 +218,53 @@ enum BoundedProcessRunner {
                                           _ arguments: [String],
                                           environment: [String: String]?,
                                           output: Int32) throws -> pid_t {
+        // The spawn family returns errors directly. Never start a child with
+        // a partially configured descriptor table or signal disposition.
+        func check(_ result: Int32) throws {
+            if result != 0 { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EINVAL) }
+        }
+
         var attributes: posix_spawnattr_t?
-        posix_spawnattr_init(&attributes)
+        try check(posix_spawnattr_init(&attributes))
         defer { posix_spawnattr_destroy(&attributes) }
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT
-                                                    | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
-        var noSignals = sigset_t()
-        sigemptyset(&noSignals)
-        posix_spawnattr_setsigmask(&attributes, &noSignals)
-        var defaultSignals = sigset_t()
-        sigfillset(&defaultSignals)
-        sigdelset(&defaultSignals, SIGKILL)
-        sigdelset(&defaultSignals, SIGSTOP)
-        posix_spawnattr_setsigdefault(&attributes, &defaultSignals)
+        let session = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT
+        let signals = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF
+        try check(posix_spawnattr_setflags(&attributes, Int16(session | signals)))
+
+        var mask = sigset_t()
+        sigemptyset(&mask)
+        try check(posix_spawnattr_setsigmask(&attributes, &mask))
+        sigfillset(&mask)
+        for signal in [SIGKILL, SIGSTOP] { sigdelset(&mask, signal) }
+        try check(posix_spawnattr_setsigdefault(&attributes, &mask))
 
         var actions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&actions)
+        try check(posix_spawn_file_actions_init(&actions))
         defer { posix_spawn_file_actions_destroy(&actions) }
-        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO)
-        posix_spawn_file_actions_adddup2(&actions, output, STDERR_FILENO)
+        try check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0))
+        for stream in [STDOUT_FILENO, STDERR_FILENO] {
+            try check(posix_spawn_file_actions_adddup2(&actions, output, stream))
+        }
 
-        let argv = ([path] + arguments).map { strdup($0) } + [nil]
-        defer { argv.forEach { free($0) } }
-        let envp = (environment ?? ProcessInfo.processInfo.environment)
-            .map { strdup("\($0.key)=\($0.value)") } + [nil]
-        defer { envp.forEach { free($0) } }
+        let variables = environment ?? ProcessInfo.processInfo.environment
+        return try withSpawnStrings([path] + arguments) { argv in
+            try withSpawnStrings(variables.map { "\($0.key)=\($0.value)" }) { envp in
+                var pid: pid_t = 0
+                try check(posix_spawn(&pid, path, &actions, &attributes, argv, envp))
+                return pid
+            }
+        }
+    }
 
-        var pid: pid_t = 0
-        let error = posix_spawn(&pid, path, &actions, &attributes, argv, envp)
-        guard error == 0 else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EINVAL) }
-        return pid
+    private static func withSpawnStrings(_ strings: [String],
+                                         perform: ([UnsafeMutablePointer<CChar>?]) throws -> pid_t) throws -> pid_t {
+        var vector: [UnsafeMutablePointer<CChar>?] = []
+        defer { vector.forEach { free($0) } }
+        for string in strings {
+            guard let copy = strdup(string) else { throw POSIXError(.ENOMEM) }
+            vector.append(copy)
+        }
+        vector.append(nil)
+        return try perform(vector)
     }
 }

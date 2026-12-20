@@ -565,15 +565,22 @@ final class AppUninstaller: ObservableObject {
     /// Only apps with shared preferences need the folder and Spotlight scan;
     /// path-specific state can go without it, even while the bar is disabled.
     private static func removeCommandBarState(ofRemovedAppAt url: URL, bundleID: String?) {
-        let bundleIDs: Set<String> = bundleID.map {
-            CommandBarService.shared.hasStoredApplicationState(bundleID: $0) ? [$0] : []
-        } ?? []
+        let bundleIDs: Set<String>
+        if let bundleID, CommandBarService.shared.hasStoredApplicationState(bundleID: bundleID) {
+            bundleIDs = [bundleID]
+        } else {
+            bundleIDs = []
+        }
+
         DispatchQueue.global(qos: .utility).async {
             guard UninstallerSupport.isConfirmedAbsent(at: url) else { return }
-            let remaining: Set<String> = bundleIDs.isEmpty ? [] : Set(InstalledApps.installedApplications(
-                includeSystemApplications: true,
-                spotlightPaths: CommandBarService.spotlightApplicationPaths())
-                .compactMap(\.bundleID))
+            func installedBundleIDs() -> Set<String> {
+                let apps = InstalledApps.installedApplications(
+                    includeSystemApplications: true,
+                    spotlightPaths: CommandBarService.spotlightApplicationPaths())
+                return Set(apps.compactMap(\.bundleID))
+            }
+            let remaining: Set<String> = bundleIDs.isEmpty ? [] : installedBundleIDs()
             DispatchQueue.main.async {
                 // A reinstall while the scan was pending must keep its state.
                 guard UninstallerSupport.isConfirmedAbsent(at: url) else { return }

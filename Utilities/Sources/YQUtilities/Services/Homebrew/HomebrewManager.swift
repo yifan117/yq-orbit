@@ -347,24 +347,23 @@ final class HomebrewManager: ObservableObject {
     /// `HomebrewTerminalScript`), with no Automation consent involved;
     /// `opened` runs on the main thread once macOS has handed it over.
     private func openTerminal(command: String, opened: (() -> Void)? = nil) {
-        let script: URL
         do {
-            script = try HomebrewTerminalScript.write(command: command)
+            let script = try HomebrewTerminalScript.write(command: command)
+            // Cleanup and the caller's callback must survive the manager.
+            let finish: (Error?) -> Void = { [weak self] error in
+                if let error {
+                    // The terminal never took responsibility for deleting it.
+                    try? FileManager.default.removeItem(at: script)
+                    self?.errorMessage = error.localizedDescription
+                } else {
+                    opened?()
+                }
+            }
+            NSWorkspace.shared.open(script, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                DispatchQueue.main.async { finish(error) }
+            }
         } catch {
             errorMessage = error.localizedDescription
-            return
-        }
-        NSWorkspace.shared.open(script, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
-            DispatchQueue.main.async {
-                guard let error else {
-                    opened?()
-                    return
-                }
-                // Nothing ran the script, so nothing deleted it; a file that is
-                // already gone needs no report.
-                try? FileManager.default.removeItem(at: script)
-                self?.errorMessage = error.localizedDescription
-            }
         }
     }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Check eligibility before creating an uninstall row.
 
 import AppKit
 import Carbon.HIToolbox
@@ -1198,7 +1199,8 @@ enum CommandBarFeatureTests {
         let uninstallCatalogSource = (try? String(
             contentsOfFile: "Sources/YQUtilities/Services/CommandBar/CommandBarCatalog.swift",
             encoding: .utf8)) ?? ""
-        suite.expect(uninstallCatalogSource.contains("uninstallable.contains($0.id)")
+        suite.expect(uninstallCatalogSource.contains("guard !app.isSystem, app.bundleID != ownBundleID,")
+                && uninstallCatalogSource.contains("uninstallable.contains(app.id) else { return nil }")
                 && uninstallCatalogSource.contains("UninstallerSupport.selection(for: url) != nil"),
                "the uninstall browse and the Finder selection row offer only apps the uninstaller will take")
         let asciiSettingsSource = (try? String(

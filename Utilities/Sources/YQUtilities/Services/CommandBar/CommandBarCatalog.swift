@@ -1059,36 +1059,37 @@ enum CommandBarCatalog {
     /// unsaved work still gets to ask; the bar confirms first all the same.
     static func quitEntries(_ apps: [NSRunningApplication],
                             bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
-        // Two copies of one app run under one bundle id, and two rows sharing
-        // an id is undefined behaviour in a SwiftUI list. The first one wins.
-        var seen = Set<String>()
-        return apps.compactMap { app in
+        var identities = Set<String>()
+        var rows = [CommandBarEntry]()
+        for app in apps {
             guard let name = app.localizedName, !name.isEmpty,
-                  app.bundleIdentifier != Bundle.main.bundleIdentifier else { return nil }
+                  app.bundleIdentifier != Bundle.main.bundleIdentifier else { continue }
             let pid = app.processIdentifier
-            guard seen.insert(app.bundleIdentifier ?? String(pid)).inserted else { return nil }
-            return CommandBarEntry(
-                id: "quit.\(app.bundleIdentifier ?? String(pid))",
+            let identity = app.bundleIdentifier ?? String(pid)
+            guard identities.insert(identity).inserted else { continue }
+
+            rows.append(CommandBarEntry(
+                id: "quit.\(identity)",
                 title: String(format: bar.quitFormat, name),
                 subtitle: bar.kindApp,
                 keywords: String(format: FeatureStrings.commandBar(.enUS).quitFormat, name),
                 icon: app.bundleURL.map { .appIcon(path: $0.path) } ?? .symbol("xmark.circle"),
                 confirmationPrompt: String(format: bar.quitConfirmFormat, name),
                 countsUsage: app.bundleIdentifier != nil,
-                run: { _ in
-                    guard let running = NSRunningApplication(processIdentifier: pid),
-                          !running.isTerminated else {
-                        NSSound.beep()
-                        return
-                    }
-                    // An app with unsaved work answers a quit with a dialog.
-                    // Bringing it forward first means that dialog is seen
-                    // instead of waiting invisibly behind everything.
-                    running.activate()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                        running.terminate()
-                    }
-                })
+                run: { _ in requestQuit(pid) }))
+        }
+        return rows
+    }
+
+    private static func requestQuit(_ pid: pid_t) {
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+            NSSound.beep()
+            return
+        }
+        // Let the app surface any unsaved-work dialog in front of the bar.
+        app.activate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            app.terminate()
         }
     }
 
@@ -1123,20 +1124,23 @@ enum CommandBarCatalog {
                                  uninstallable: Set<String>,
                                  bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
         guard AppFeature.uninstaller.isAvailable,
-              UserDefaults.standard.bool(forKey: DefaultsKey.uninstallerCommandBarEnabled)
-        else { return [] }
+              UserDefaults.standard.bool(forKey: DefaultsKey.uninstallerCommandBarEnabled),
+              !uninstallable.isEmpty else { return [] }
+
         let ownBundleID = Bundle.main.bundleIdentifier
-        return apps.filter {
-            !$0.isSystem && $0.bundleID != ownBundleID && uninstallable.contains($0.id)
-        }.map { app in
-            CommandBarEntry(
-                id: "uninstall.\(app.id)",
-                stableKey: app.bundleID.map { "uninstall.bundle.\($0)" } ?? "uninstall.\(app.id)",
+        return apps.compactMap { app in
+            guard !app.isSystem, app.bundleID != ownBundleID,
+                  uninstallable.contains(app.id) else { return nil }
+            let rowID = "uninstall.\(app.id)"
+            let path = app.url.path
+            return CommandBarEntry(
+                id: rowID,
+                stableKey: app.bundleID.map { "uninstall.bundle.\($0)" } ?? rowID,
                 title: app.name,
                 subtitle: bar.kindApp,
                 keywords: app.alternateNames.joined(separator: " "),
-                icon: .appIcon(path: app.url.path),
-                revealPath: app.url.path,
+                icon: .appIcon(path: path),
+                revealPath: path,
                 uninstallAppURL: app.url,
                 run: { _ in })
         }
@@ -1497,36 +1501,36 @@ enum CommandBarCatalog {
         let service = CommandBarService.shared
         let typed = service.queryWhenRun.trimmingCharacters(in: .whitespaces)
         let argument = CommandBarLinks.trailingArgument(query: typed, name: link.name) ?? ""
-        // A script that needs something to work on asks for it rather than
-        // running on nothing; one marked as needing nothing just runs.
-        if argument.isEmpty, !link.runsWithoutArgument {
+        guard !argument.isEmpty || link.runsWithoutArgument else {
             service.prefill(link.name + " ")
             return
         }
-        if let cached = service.scriptRunner.cachedResult(linkID: link.id, argument: argument) {
-            copyAnswer(cached.text)
+
+        func deliver(_ answer: CommandBarScriptRunner.Result) {
+            copyAnswer(answer.text)
             service.hide()
-            return
         }
-        let savedLinks = CommandBarLinks.decode(
-            UserDefaults.standard.data(forKey: DefaultsKey.commandBarLinks))
+
+        let runner = service.scriptRunner
+        if let cached = runner.cachedResult(linkID: link.id, argument: argument) {
+            return deliver(cached)
+        }
+
+        // An inline answer owns its next Return. Only install a completion
+        // when this row won't be replaced by an answer.
+        let savedLinks = CommandBarLinks.decode(UserDefaults.standard.data(forKey: DefaultsKey.commandBarLinks))
         guard service.activeCategory != nil
                 || !CommandBarLinks.queryShowsAnswer(for: link, argument: argument,
                                                      query: typed, in: savedLinks) else {
-            service.scriptRunner.runNow(link: link, argument: argument)
+            runner.runNow(link: link, argument: argument)
             return
         }
-        let queryWhenActivated = service.query
-        let categoryWhenActivated = service.activeCategory
-        service.scriptRunner.runNow(link: link, argument: argument) { result in
-            // Opening a category or a row's actions, or being asked for a
-            // name or a value, can leave the field as it was, so the field
-            // alone cannot tell that the bar has moved on.
+        runner.runNow(link: link, argument: argument) {
+            [queryWhenActivated = service.query, categoryWhenActivated = service.activeCategory] result in
             guard case .search = service.mode,
                   service.activeCategory == categoryWhenActivated,
                   service.query == queryWhenActivated else { return }
-            copyAnswer(result.text)
-            service.hide()
+            deliver(result)
         }
     }
 
@@ -1645,55 +1649,34 @@ enum CommandBarCatalog {
     /// Enter copies it.
     static func answerEntry(for query: String, bar: CommandBarFeatureStrings, enabled: Bool = true) -> CommandBarEntry? {
         guard enabled else { return nil }
+
+        func answer(_ id: String, _ text: String, icon: CommandBarEntry.Icon,
+                    subtitle: String? = nil, expression: String? = nil) -> CommandBarEntry {
+            CommandBarEntry(id: id, title: text, subtitle: subtitle ?? bar.copyHint, icon: icon,
+                            isAnswer: true, reusableExpression: expression, countsUsage: false,
+                            run: { _ in copyAnswer(text) })
+        }
+
         if let result = CommandBarCalculator.evaluate(query) {
-            var expression = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            if expression.hasSuffix("=") { expression.removeLast() }
-            let completed = result.closingBrackets.isEmpty ? ""
-                : expression.trimmingCharacters(in: .whitespaces) + result.closingBrackets + " · "
-            return CommandBarEntry(
-                id: "math.result",
-                title: result.formatted,
-                subtitle: completed + bar.copyHint,
-                icon: .symbol("equal.square"),
-                isAnswer: true,
-                reusableExpression: result.reusableExpression,
-                countsUsage: false,
-                run: { _ in copyAnswer(result.formatted) })
+            var hint = bar.copyHint
+            if !result.closingBrackets.isEmpty {
+                var input = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                if input.hasSuffix("=") { input.removeLast() }
+                hint = input.trimmingCharacters(in: .whitespaces) + result.closingBrackets + " · " + hint
+            }
+            return answer("math.result", result.formatted, icon: .symbol("equal.square"),
+                          subtitle: hint, expression: result.reusableExpression)
         }
         if let converted = CommandBarColors.convert(query) {
-            return CommandBarEntry(
-                id: "color.result",
-                title: converted.formatted,
-                subtitle: bar.copyHint,
-                icon: .color(converted.color),
-                isAnswer: true,
-                countsUsage: false,
-                run: { _ in copyAnswer(converted.formatted) })
+            return answer("color.result", converted.formatted, icon: .color(converted.color))
         }
         if let color = ColorValue(text: query) {
-            let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            return CommandBarEntry(
-                id: "color.preview",
-                title: value,
-                subtitle: bar.copyHint,
-                icon: .color(color),
-                isAnswer: true,
-                countsUsage: false,
-                run: { _ in copyAnswer(value) })
+            return answer("color.preview", query.trimmingCharacters(in: .whitespacesAndNewlines),
+                          icon: .color(color))
         }
-        // Dates last: a sum and a conversion are stricter, and "3" alone must
-        // never become a date.
-        if let dated = CommandBarDates.evaluate(query) {
-            return CommandBarEntry(
-                id: "date.result",
-                title: dated.formatted,
-                subtitle: dated.detail,
-                icon: .symbol("calendar"),
-                isAnswer: true,
-                countsUsage: false,
-                run: { _ in copyAnswer(dated.formatted) })
-        }
-        return nil
+        // The date parser runs only after the stricter forms have declined.
+        guard let date = CommandBarDates.evaluate(query) else { return nil }
+        return answer("date.result", date.formatted, icon: .symbol("calendar"), subtitle: date.detail)
     }
 
     /// A row that opens what was typed as a web address, offered only when the
@@ -1809,26 +1792,24 @@ enum CommandBarCatalog {
             NSPasteboard.general.string(forType: .string)
         }, then: { raw in
             let s = L10n.shared.s
-            guard let raw,
-                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                QuickToolHUD.show(icon: "link", message: s.urlCleanerNoURL)
-                return
-            }
-            let cleaned = URLCleanerService.shared.clean(raw)
-            switch URLCleaning.outcome(for: cleaned, input: raw) {
+            let input = raw ?? ""
+            let empty = input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let cleaned = empty ? nil : URLCleanerService.shared.clean(input)
+            let message: String
+            switch URLCleaning.outcome(for: cleaned, input: input) {
             case .notAURL:
                 QuickToolHUD.show(icon: "link", message: s.urlCleanerNoURL)
+                return
             case .unchanged:
                 QuickToolHUD.show(icon: "checkmark.circle", message: s.urlCleanerNoChange)
+                return
             case .rewritten:
-                cleaned.map { URLCleanerService.shared.copy($0.url) }
-                QuickToolHUD.show(icon: "link", message: s.urlCleanerCleaned)
+                message = s.urlCleanerCleaned
             case .removed(let names):
-                cleaned.map { URLCleanerService.shared.copy($0.url) }
-                QuickToolHUD.show(icon: "link",
-                                  message: String(format: s.urlCleanerRemovedFormat,
-                                                  names.joined(separator: ", ")))
+                message = String(format: s.urlCleanerRemovedFormat, names.joined(separator: ", "))
             }
+            if let cleaned { URLCleanerService.shared.copy(cleaned.url) }
+            QuickToolHUD.show(icon: "link", message: message)
         })
     }
 

@@ -278,32 +278,24 @@ final class UpdateService: ObservableObject {
     /// writable by this user (standard account with the app in /Applications),
     /// the script runs through an admin prompt instead of failing silently.
     private func launchInstaller(dmgPath: String, offered: String?) {
-        let appPath = Bundle.main.bundlePath
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let fm = FileManager.default
-
-        guard let resultURL = Self.installResultURL, let expectedVersion = offered else {
-            abortInstall(dmgPath: dmgPath, offered: offered)
-            return
+        guard let result = Self.installResultURL, let version = offered else {
+            return abortInstall(dmgPath: dmgPath, offered: offered)
         }
-        try? fm.createDirectory(at: resultURL.deletingLastPathComponent(),
-                                withIntermediateDirectories: true)
-        try? fm.removeItem(at: resultURL)
-        try? fm.removeItem(at: resultURL.appendingPathExtension("progress"))
-
-        let appDirectory = (appPath as NSString).deletingLastPathComponent
-        let lastFailure = UserDefaults.standard.string(forKey: DefaultsKey.updateLastInstallFailure)
-        if fm.isWritableFile(atPath: appDirectory),
-           !UpdateInstallerSupport.shouldForceAdminInstall(afterFailureCode: lastFailure) {
-            launchUserInstaller(appPath: appPath, dmgPath: dmgPath, pid: pid,
-                                resultPath: resultURL.path, expectedVersion: expectedVersion)
-        } else {
-            // Either the folder is not writable, or the last attempt died at
-            // the copy/swap step: retry with admin rights instead of failing
-            // the same way twice.
-            launchAdminInstaller(appPath: appPath, dmgPath: dmgPath, pid: pid,
-                                 resultPath: resultURL.path, expectedVersion: expectedVersion)
+        let files = FileManager.default
+        try? files.createDirectory(at: result.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for marker in [result, result.appendingPathExtension("progress")] {
+            try? files.removeItem(at: marker)
         }
+
+        // Only the launch mechanism differs. Both routes must verify the same
+        // offered version and write back to the same marker.
+        let app = Bundle.main.bundlePath
+        let directory = (app as NSString).deletingLastPathComponent
+        let failure = UserDefaults.standard.string(forKey: DefaultsKey.updateLastInstallFailure)
+        let needsAdmin = !files.isWritableFile(atPath: directory)
+            || UpdateInstallerSupport.shouldForceAdminInstall(afterFailureCode: failure)
+        let launch = needsAdmin ? launchAdminInstaller : launchUserInstaller
+        launch(app, dmgPath, ProcessInfo.processInfo.processIdentifier, result.path, version)
     }
 
     private func launchUserInstaller(appPath: String, dmgPath: String, pid: Int32,
@@ -413,29 +405,28 @@ final class UpdateService: ObservableObject {
 
     private func consumeInstallResult() {
         guard let url = Self.installResultURL else { return }
-        // A leftover progress file means an installer died mid-run (or is
-        // still running right now); it is never a finished verdict.
-        try? FileManager.default.removeItem(at: url.appendingPathExtension("progress"))
+        // Progress alone is inconclusive. Consume only a readable verdict.
+        let files = FileManager.default
+        try? files.removeItem(at: url.appendingPathExtension("progress"))
         guard let marker = try? String(contentsOf: url, encoding: .utf8) else { return }
-        try? FileManager.default.removeItem(at: url)
-        guard let code = UpdateInstallerSupport.installFailureCode(fromMarker: marker) else {
-            // The swap finished: this launch IS the new version, so any
-            // remembered failure no longer applies.
-            UserDefaults.standard.removeObject(forKey: DefaultsKey.updateLastInstallFailure)
-            return
+        try? files.removeItem(at: url)
+
+        let key = DefaultsKey.updateLastInstallFailure
+        if let code = UpdateInstallerSupport.installFailureCode(fromMarker: marker) {
+            UserDefaults.standard.set(code, forKey: key)
+            reportInstallFailure(code)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
         }
-        // Remember the failing step so the next attempt can route around it
-        // (copy/swap failures retry through the admin prompt), and check
-        // again soon so the update offer comes right back instead of
-        // looking silently dropped.
-        UserDefaults.standard.set(code, forKey: DefaultsKey.updateLastInstallFailure)
-        let s = L10n.shared.s
-        Notifier.post(title: s.updateNotifyTitle,
-                      body: "\(s.updateInstallFailedBody) (\(code))")
-        if !AppInfo.isDeveloperBuild {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                self?.check(manual: false)
-            }
+    }
+
+    private func reportInstallFailure(_ code: String) {
+        let strings = L10n.shared.s
+        Notifier.post(title: strings.updateNotifyTitle, body: "\(strings.updateInstallFailedBody) (\(code))")
+        guard !AppInfo.isDeveloperBuild else { return }
+        // Restore the offer after launch without keeping the service alive.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            self?.check(manual: false)
         }
     }
 

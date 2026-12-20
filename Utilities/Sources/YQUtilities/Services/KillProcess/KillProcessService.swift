@@ -283,15 +283,19 @@ final class KillProcessService: ObservableObject {
 
     private static func attemptDirectKill(target: KillTarget, force: Bool) -> DirectKillResult {
         guard identityMatches(target) else { return .stale }
-        let pid = target.pid
-        if let running = NSRunningApplication(processIdentifier: pid),
-           !running.isTerminated, running.activationPolicy == .regular {
-            guard identityMatches(target) else { return .stale }
-            return (force ? running.forceTerminate() : running.terminate()) ? .killed : .failed
+        let application = NSRunningApplication(processIdentifier: target.pid).flatMap { app in
+            !app.isTerminated && app.activationPolicy == .regular ? app : nil
         }
         let signal = force ? SIGKILL : SIGTERM
+
+        // Resolving the application may have raced PID reuse. Revalidate
+        // immediately before either route, and never signal a refusing GUI app.
         guard identityMatches(target) else { return .stale }
-        if Darwin.kill(pid, signal) == 0 { return .killed }
+        if let application {
+            let accepted = force ? application.forceTerminate() : application.terminate()
+            return accepted ? .killed : .failed
+        }
+        guard Darwin.kill(target.pid, signal) != 0 else { return .killed }
         switch errno {
         case EPERM: return .needsAdmin
         case ESRCH: return .alreadyGone

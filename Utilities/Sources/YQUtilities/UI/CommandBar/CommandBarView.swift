@@ -1127,36 +1127,34 @@ struct CommandBarView: View {
     /// small floating window, so nothing here is rebuilt from scratch.
     @ViewBuilder
     private var uninstallHomebrewStatus: some View {
-        if uninstaller.homebrewCheckFailed {
-            UninstallerHomebrewFailureNote(onRetry: uninstaller.retryHomebrewCheck)
-                .padding(.horizontal, 17)
-        } else if let package = uninstaller.selectedHomebrewPackage {
-            if let status = homebrew.operationStatus,
-               status.action == .uninstall,
-               status.package?.id == package.id {
-                HomebrewOperationOutputView(homebrew: homebrew, output: .status(status), compact: true)
-                    .padding(.horizontal, 17)
-                if let tap = homebrew.untrustedTap {
-                    HomebrewTrustCard(tap: tap, compact: true)
-                        .padding(.horizontal, 17)
+        Group {
+            if uninstaller.homebrewCheckFailed {
+                UninstallerHomebrewFailureNote(onRetry: uninstaller.retryHomebrewCheck)
+            } else if let package = uninstaller.selectedHomebrewPackage {
+                if let status = homebrew.operationStatus, status.action == .uninstall,
+                   status.package?.id == package.id {
+                    HomebrewOperationOutputView(homebrew: homebrew, output: .status(status), compact: true)
+                    if let tap = homebrew.untrustedTap {
+                        HomebrewTrustCard(tap: tap, compact: true)
+                    }
+                    if let error = homebrew.errorMessage, !error.isEmpty {
+                        uninstallLabel(error, symbol: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                } else {
+                    let title = String(format: l10n.s.uninstallerHomebrewPackageFormat, package.displayName)
+                    uninstallLabel(title, symbol: "shippingbox").foregroundStyle(.secondary)
                 }
-                if let error = homebrew.errorMessage, !error.isEmpty {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 17)
-                }
-            } else {
-                Label(String(format: l10n.s.uninstallerHomebrewPackageFormat, package.displayName),
-                      systemImage: "shippingbox")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 17)
+                Divider()
             }
-            Divider().padding(.horizontal, 17)
         }
+        .padding(.horizontal, 17)
+    }
+
+    private func uninstallLabel(_ title: String, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.system(size: 9.5))
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var uninstallReviewHeader: some View {

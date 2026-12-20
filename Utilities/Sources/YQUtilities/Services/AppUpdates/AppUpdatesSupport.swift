@@ -614,35 +614,38 @@ enum AppUpdatesSupport {
                                installedBuild: String = "") -> String {
         let catalogVersion = withoutBuildLabel(catalogVersion)
         let installed = versionCore(installedVersion)
-        guard !installed.contains("-"),
-              let dash = catalogVersion.lastIndex(of: "-") else { return catalogVersion }
-        let release = catalogVersion[..<dash]
-        let build = catalogVersion[catalogVersion.index(after: dash)...]
-        let releaseParts = release.split(separator: ".", omittingEmptySubsequences: false)
-        func isNumber(_ part: Substring) -> Bool {
-            !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isNumber }
-        }
+        let fields = catalogVersion.split(separator: "-", omittingEmptySubsequences: false)
+        guard fields.count == 2, !installed.contains("-") else { return catalogVersion }
+        let releaseParts = fields[0].split(separator: ".", omittingEmptySubsequences: false)
+        let build = fields[1]
         guard build.count >= 3, isNumber(build),
               releaseParts.count > 1, releaseParts.allSatisfy(isNumber),
               parts(of: installed).dropFirst(releaseParts.count).allSatisfy({
                   $0.allSatisfy(\.isNumber) && stripLeadingZeros($0).isEmpty
               }) else { return catalogVersion }
-        // Only a build with as many digits as the catalog's counts the same
-        // way; a shorter or longer one ("21", a 13-digit timestamp) is some
-        // other number. A build written out in full ("4.0.4.4900") is this
-        // release followed by its build.
-        var ownBuild = installedBuild.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ownParts = ownBuild.split(separator: ".", omittingEmptySubsequences: false)
-        if ownParts.count == releaseParts.count + 1, ownParts.allSatisfy(isNumber),
-           zip(releaseParts, ownParts).allSatisfy({ compareDigits(String($0), String($1)) == .orderedSame }) {
-            ownBuild = String(ownParts[releaseParts.count])
-        }
-        if isNumber(Substring(ownBuild)),
+
+        if let ownBuild = buildCounter(installedBuild, for: releaseParts),
            stripLeadingZeros(ownBuild).count == stripLeadingZeros(String(build)).count,
            compareDigits(String(build), ownBuild) == .orderedDescending {
             return catalogVersion
         }
-        return String(release)
+        return String(fields[0])
+    }
+
+    private static func isNumber(_ part: Substring) -> Bool {
+        !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    // A dotted bundle build must repeat the release. For either form, compare
+    // only counters with matching significant widths (timestamps are common).
+    private static func buildCounter(_ installedBuild: String, for releaseParts: [Substring]) -> String? {
+        let trimmed = installedBuild.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ownParts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        if ownParts.count == releaseParts.count + 1, ownParts.allSatisfy(isNumber),
+           zip(releaseParts, ownParts).allSatisfy({ compareDigits(String($0), String($1)) == .orderedSame }) {
+            return String(ownParts[releaseParts.count])
+        }
+        return isNumber(trimmed[...]) ? trimmed : nil
     }
 
     /// A commit hash after the last dash ("3.6.7-dbc92f97") or build metadata
@@ -922,20 +925,25 @@ enum AppUpdatesSupport {
         enum CodingKeys: String, CodingKey { case quit, delete }
 
         init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            func strings(_ key: CodingKeys) -> [String] {
-                if let values = try? container.decode([String].self, forKey: key) { return values }
-                if let value = try? container.decode(String.self, forKey: key) { return [value] }
-                return []
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            quit = Self.values(.quit, in: fields)
+            appNames = Self.values(.delete, in: fields).compactMap(Self.applicationName)
+        }
+
+        private static func values(_ key: CodingKeys, in fields: KeyedDecodingContainer<CodingKeys>) -> [String] {
+            if let single = try? fields.decode(String.self, forKey: key) { return [single] }
+            return (try? fields.decode([String].self, forKey: key)) ?? []
+        }
+
+        // A package can identify its app solely through a literal deletion
+        // path. Patterns and nested paths do not identify a specific bundle.
+        private static func applicationName(_ path: String) -> String? {
+            guard path.hasSuffix(".app"), !path.contains(where: { "*?[]".contains($0) }) else { return nil }
+            let file = path as NSString
+            switch file.deletingLastPathComponent {
+            case "/Applications", "~/Applications": return file.lastPathComponent
+            default: return nil
             }
-            quit = strings(.quit)
-            // Installer packages often declare their app only in removal
-            // metadata. Accept a literal app in a standard application folder.
-            appNames = strings(.delete).filter {
-                let parent = ($0 as NSString).deletingLastPathComponent
-                return (parent == "/Applications" || parent == "~/Applications")
-                    && $0.hasSuffix(".app") && !$0.contains(where: { "*?[]".contains($0) })
-            }.map { ($0 as NSString).lastPathComponent }
         }
     }
 

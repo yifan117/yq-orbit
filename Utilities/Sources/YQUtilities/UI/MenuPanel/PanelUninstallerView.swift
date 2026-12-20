@@ -387,27 +387,26 @@ struct PanelUninstallerView: View {
 
     @ViewBuilder
     private var homebrewStatus: some View {
-        if uninstaller.homebrewCheckFailed {
+        switch UninstallerView.HomebrewStatus(uninstaller: uninstaller, homebrew: homebrew) {
+        case .hidden:
+            EmptyView()
+        case .failed:
             UninstallerHomebrewFailureNote { uninstaller.retryHomebrewCheck(host: scanHost) }
-        } else if let package = uninstaller.selectedHomebrewPackage {
-            if let status = homebrew.operationStatus,
-               status.action == .uninstall,
-               status.package?.id == package.id {
-                HomebrewOperationOutputView(homebrew: homebrew, output: .status(status), compact: true)
-                if let tap = homebrew.untrustedTap {
-                    HomebrewTrustCard(tap: tap, compact: true)
-                }
-                if let error = homebrew.errorMessage, !error.isEmpty {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } else {
-                Label(String(format: l10n.s.uninstallerHomebrewPackageFormat, package.displayName),
-                      systemImage: "shippingbox")
+        case .package(let name):
+            Label(String(format: l10n.s.uninstallerHomebrewPackageFormat, name), systemImage: "shippingbox")
+                .font(.system(size: 9.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Divider()
+        case .operation(let status):
+            HomebrewOperationOutputView(homebrew: homebrew, output: .status(status), compact: true)
+            if let tap = homebrew.untrustedTap {
+                HomebrewTrustCard(tap: tap, compact: true)
+            }
+            if let error = homebrew.errorMessage, !error.isEmpty {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Divider()
