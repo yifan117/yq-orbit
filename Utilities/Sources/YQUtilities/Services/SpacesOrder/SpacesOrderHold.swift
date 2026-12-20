@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Rebuilt Spaces transition selection, reconciliation and journal processing.
 
 import AppKit
 import Darwin
@@ -106,11 +107,16 @@ enum SpacesOrderSupport {
         }
 
         init?(encoded: String) {
-            let parts = encoded.split(separator: " ").map(String.init)
-            guard parts.count > 2, let pid = pid_t(parts[0]), let runs = DockState(rawValue: parts[1]) else { return nil }
-            let values = parts.dropFirst(2).map { token in Self.tokens.first { $0.value == token }?.key }
-            guard values.allSatisfy({ $0 != nil }) else { return nil }
-            self.init(dockPID: pid, dockRuns: runs, wrote: values.compactMap { $0 })
+            var parts = encoded.split(separator: " ").makeIterator()
+            guard let number = parts.next(), let pid = pid_t(number),
+                  let state = parts.next(), let running = DockState(rawValue: String(state)) else { return nil }
+            var writes: [SpacesRearrangeSetting] = []
+            while let field = parts.next() {
+                guard let entry = Self.tokens.first(where: { $0.value == field }) else { return nil }
+                writes.append(entry.key)
+            }
+            guard !writes.isEmpty else { return nil }
+            self.init(dockPID: pid, dockRuns: running, wrote: writes)
         }
     }
 
@@ -128,31 +134,25 @@ enum SpacesOrderSupport {
     static func step(wanted: Bool, current: SpacesRearrangeSetting, marker: String?,
                      dockRuns: DockState? = nil) -> Step {
         guard current != .unreadable else { return .none }
-        if let dockRuns {
-            let reads = DockState(current)
-            // Without a marker, or with one that put nothing aside, nothing is
-            // owed back, so the Dock only has to catch up with the preference.
-            let owesBack = marker != nil && marker != restoreOff
-            let target: DockState? = wanted ? .fixed : (owesBack ? .rearranging : reads)
-            if let reads, reads != dockRuns, reads == target { return .restart }
-            let next = step(wanted: wanted, current: current, marker: marker)
-            if next == .letGo, let marker { return .hold(marker: marker) }
-            return next
-        }
-        if wanted {
-            switch current {
-            case .off: return marker == nil ? .remember : .none
-            case .unsupported, .unreadable: return .none
-            case .absent, .on:
-                guard marker == nil else { return .letGo }
-                return .hold(marker: current == .absent ? restoreAbsent : restoreOn)
+        let restore = marker != nil && marker != restoreOff
+        // A journal describes the running Dock. Only restart when the
+        // preference on disk is already the intended final value.
+        if let dockRuns, let stored = DockState(current), stored != dockRuns {
+            if wanted ? stored == .fixed : (!restore || stored == .rearranging) {
+                return .restart
             }
         }
-        guard let marker else { return .none }
-        // Rearranging was already off when the feature turned on, so whatever
-        // it reads now is the user's own.
-        guard marker != restoreOff else { return .forget }
-        return current == .off ? .release(removeKey: marker == restoreAbsent) : .forget
+        switch (wanted, current, marker) {
+        case (false, _, nil): return .none
+        case (false, .off, _) where restore: return .release(removeKey: marker == restoreAbsent)
+        case (false, _, _): return .forget
+        case (true, .off, nil): return .remember
+        case (true, .absent, nil): return .hold(marker: restoreAbsent)
+        case (true, .on, nil): return .hold(marker: restoreOn)
+        case (true, .on, let saved?), (true, .absent, let saved?):
+            return dockRuns == nil ? .letGo : .hold(marker: saved)
+        default: return .none
+        }
     }
 }
 
@@ -393,78 +393,60 @@ final class SpacesOrderHold {
     }
 
     private func reconcileOnQueue(wanted: Bool, generation: UInt64) -> Bool {
-        guard generation == currentRequest() else { return false }
-        let resumesAfterFailedPublication = awaitingLetGoPersistence()
-        if resumesAfterFailedPublication && !wanted {
-            letGo(generation: generation)
-            return false
-        }
-        let current = system.read()
-        guard generation == currentRequest(), current != .unreadable else { return false }
-        if resumesAfterFailedPublication {
-            // Turning the feature back on is a new choice. Retire only the
-            // unfinished handoff, then preserve the setting this hold finds.
-            requestLock.lock()
-            guard generation == requestGeneration else {
+        while generation == currentRequest() {
+            let pending = awaitingLetGoPersistence()
+            if pending && !wanted {
+                letGo(generation: generation)
+                return false
+            }
+            let current = system.read()
+            guard generation == currentRequest(), current != .unreadable else { return false }
+            if pending {
+                // A fresh opt-in supersedes a failed publication. Verify
+                // ownership again under the lock before retiring it.
+                requestLock.lock()
+                let ownsRequest = generation == requestGeneration
+                if ownsRequest { pendingLetGoOwner = nil }
                 requestLock.unlock()
-                return false
+                guard ownsRequest else { return false }
+                clearMarker()
             }
-            pendingLetGoOwner = nil
-            requestLock.unlock()
-            clearMarker()
-        }
-        let marker = defaults.string(forKey: DefaultsKey.spacesOrderRestore)
-        let held = heldJournal(reads: current)
-        // A journal the Dock and the preference no longer bear out owes
-        // nothing: the Dock restarted and read the preference, or it applied a
-        // later change itself. That change is then read like any other.
-        if held == nil, defaults.object(forKey: DefaultsKey.spacesOrderRestartPending) != nil { saveJournal(nil) }
-        switch SpacesOrderSupport.step(wanted: wanted, current: current, marker: marker, dockRuns: held?.dockRuns) {
-        case .restart:
-            guard system.restartDock() else { return false }
-            saveJournal(nil)
-            // The Dock now runs what the preference says, so the usual step
-            // finishes the change.
-            return reconcileOnQueue(wanted: wanted, generation: generation)
-        case .none:
-            // The preference already says what the Dock runs, so a restart is
-            // not owed either.
-            if held != nil { saveJournal(nil) }
-            return true
-        case .hold(let restore):
-            // Saved before the system setting changes, so a crash in between
-            // still knows what to put back.
-            guard saveMarker(restore) else { return false }
-            let result = apply(rearranging: false, removeKey: false, current: current, held: held)
-            guard result.done else {
-                // A failed synchronization can still have changed the value.
-                // Only a confirmed unchanged value lets this new marker go.
-                if marker == nil, result.unchanged { clearMarker() }
-                return false
+            let marker = defaults.string(forKey: DefaultsKey.spacesOrderRestore)
+            let held = heldJournal(reads: current)
+            if held == nil && defaults.object(forKey: DefaultsKey.spacesOrderRestartPending) != nil {
+                saveJournal(nil)
             }
-            return true
-        case .remember:
-            guard saveMarker(SpacesOrderSupport.restoreOff) else { return false }
-            // The Dock already runs a fixed order, or the step would have
-            // restarted it first, so no restart is owed.
+            let step = SpacesOrderSupport.step(wanted: wanted, current: current, marker: marker,
+                                               dockRuns: held?.dockRuns)
+            switch step {
+            case .restart:
+                guard system.restartDock() else { return false }
+                saveJournal(nil)
+                continue // Re-read both the preference and request ownership.
+            case .letGo:
+                letGo(generation: generation)
+                return true
+            case .release(let remove):
+                let outcome = apply(rearranging: true, removeKey: remove, current: current, held: held)
+                if outcome.wrote { clearMarker() }
+                return outcome.done
+            case .hold(let saved):
+                guard saveMarker(saved) else { return false }
+                let outcome = apply(rearranging: false, removeKey: false, current: current, held: held)
+                // Only a known no-op can discard a newly reserved marker.
+                if !outcome.done && marker == nil && outcome.unchanged { clearMarker() }
+                return outcome.done
+            case .remember:
+                guard saveMarker(SpacesOrderSupport.restoreOff) else { return false }
+            case .forget:
+                clearMarker()
+            case .none:
+                break
+            }
             if held != nil { saveJournal(nil) }
-            return true
-        case .release(let removeKey):
-            let result = apply(rearranging: true, removeKey: removeKey, current: current, held: held)
-            // Once the user's setting is back in the preference nothing more is
-            // owed to them, so a later change of theirs stands. A restart the
-            // Dock still owes is left to the journal. Without the write the
-            // marker stays, so the next sync tries again.
-            if result.wrote { clearMarker() }
-            return result.done
-        case .forget:
-            clearMarker()
-            if held != nil { saveJournal(nil) }
-            return true
-        case .letGo:
-            letGo(generation: generation)
             return true
         }
+        return false
     }
 
     /// Only the toggle is published on main. Recovery stays on the serial
@@ -505,30 +487,24 @@ final class SpacesOrderHold {
     /// live request that could arrive after restoration or removal completed.
     private func apply(rearranging: Bool, removeKey: Bool, current: SpacesRearrangeSetting,
                        held: SpacesOrderSupport.RestartJournal?) -> (done: Bool, wrote: Bool, unchanged: Bool) {
-        let value: SpacesRearrangeSetting = removeKey ? .absent : (rearranging ? .on : .off)
-        // Saved before the preference changes, so an interruption before the
-        // write or before the restart is still recovered by the next sync. A
-        // Dock that still owes a restart runs what it ran; any other runs what
-        // the preference says now, the opposite of this change.
-        let dockRuns = held?.dockRuns ?? (rearranging ? .fixed : .rearranging)
-        guard saveJournal(SpacesOrderSupport.RestartJournal(dockPID: held?.dockPID ?? system.dockPID() ?? 0,
-                                                            dockRuns: dockRuns, wrote: (held?.wrote ?? []) + [value]))
-        else { return (false, false, true) }
-        guard system.write(removeKey ? nil : rearranging) else {
-            // A false synchronization result does not undo SetValue. Read it
-            // back before deciding whether this attempt changed anything.
-            let after = system.read()
-            if after == current { saveJournal(held) }
-            return (false, after == value, after == current)
+        let desired: SpacesRearrangeSetting = removeKey ? .absent : (rearranging ? .on : .off)
+        var journal = held ?? SpacesOrderSupport.RestartJournal(
+            dockPID: system.dockPID() ?? 0, dockRuns: rearranging ? .fixed : .rearranging, wrote: [])
+        journal.wrote.append(desired)
+        guard saveJournal(journal) else { return (false, false, true) }
+
+        if system.write(removeKey ? nil : rearranging) {
+            let needsRestart = SpacesOrderSupport.DockState(desired) != journal.dockRuns
+            let complete = !needsRestart || system.restartDock()
+            if complete { saveJournal(nil) }
+            return (complete, true, false)
         }
-        // A Dock that still runs this change needs no restart to read it.
-        guard SpacesOrderSupport.DockState(value) != dockRuns else {
-            saveJournal(nil)
-            return (true, true, false)
-        }
-        guard system.restartDock() else { return (false, true, false) }
-        saveJournal(nil)
-        return (true, true, false)
+        // Synchronisation failure is ambiguous. Preserve the new journal
+        // unless a read proves the preference has not changed.
+        let observed = system.read()
+        let unchanged = observed == current
+        if unchanged { saveJournal(held) }
+        return (false, observed == desired, unchanged)
     }
 
     private func saveMarker(_ value: String) -> Bool {

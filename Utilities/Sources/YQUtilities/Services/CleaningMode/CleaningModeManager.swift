@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ Software Solutions, 2026-12-20. Paired tap and feature lifetimes and rebuilt input routing.
+// YQ Software Solutions, 2026-12-20. Consume reusable cleaning panels once per display without shifting the panel list.
 
 import AppKit
 import ApplicationServices
@@ -306,20 +307,18 @@ final class CleaningModeManager: ObservableObject {
     // MARK: - Overlay
 
     private func showOverlays() {
-        let frames = NSScreen.screens.map(\.frame)
-        let targetFrames = frames.isEmpty
-            ? [NSRect(x: 0, y: 0, width: 800, height: 600)]
-            : frames
-        // Screen notifications can arrive in bursts even when the frames stay
-        // unchanged. Reuse those panels so the overlay never flashes or drops a click.
-        var reusable = overlays
-        overlays = targetFrames.map { frame in
-            if let index = reusable.firstIndex(where: { $0.frame == frame }) {
-                return reusable.remove(at: index)
-            }
-            return makeOverlay(frame: frame)
+        var frames = NSScreen.screens.map(\.frame)
+        if frames.isEmpty { frames.append(NSRect(x: 0, y: 0, width: 800, height: 600)) }
+        // Mirrored displays can share a frame. Consume each panel at most
+        // once, preserving display order and the first matching panel.
+        var remaining = overlays.map(Optional.some)
+        overlays = frames.map { frame in
+            guard let index = remaining.firstIndex(where: { $0?.frame == frame }),
+                  let panel = remaining[index] else { return makeOverlay(frame: frame) }
+            remaining[index] = nil
+            return panel
         }
-        reusable.forEach { $0.orderOut(nil) }
+        for case let panel? in remaining { panel.orderOut(nil) }
     }
 
     private func makeOverlay(frame: NSRect) -> NSPanel {

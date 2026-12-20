@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Separate hover query results from focus dispatch and track completion ownership.
 
 import AppKit
 import ApplicationServices
@@ -72,11 +73,8 @@ final class FocusFollowsMouseService {
     }
 
     private func start() {
-        guard !isRunning else {
-            preferencesDidChange()
-            return
-        }
-        delayMilliseconds = Self.savedDelay()
+        preferencesDidChange()
+        guard !isRunning else { return }
         guard let mouseMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged],
             handler: { [weak self] event in
@@ -87,17 +85,14 @@ final class FocusFollowsMouseService {
         self.mouseMonitor = mouseMonitor
 
         let workspaceCenter = NSWorkspace.shared.notificationCenter
-        observers.append(workspaceCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
-                                                      object: nil, queue: .main) { [weak self] _ in
-            self?.resetMovement()
-        })
-        observers.append(workspaceCenter.addObserver(forName: NSWorkspace.didWakeNotification,
-                                                      object: nil, queue: .main) { [weak self] _ in
-            self?.resetMovement()
-        })
-        observers.append(NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil, queue: .main) { [weak self] _ in self?.resetMovement() })
+        let resets = [(workspaceCenter, NSWorkspace.activeSpaceDidChangeNotification),
+                      (workspaceCenter, NSWorkspace.didWakeNotification),
+                      (NotificationCenter.default, NSApplication.didChangeScreenParametersNotification)]
+        observers = resets.map { center, name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.resetMovement()
+            }
+        }
         isRunning = true
     }
 
@@ -187,84 +182,77 @@ final class FocusFollowsMouseService {
                 clickThroughWindowIDs: clickThroughWindowIDs
             ) { self.target(at: evaluation.point, processID: $0, frontmostFinder: $0 == finderPID) }
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                guard let target else {
-                    self.finishEvaluation(evaluation, succeeded: false)
-                    return
-                }
-                let targetAppIsFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                    == target.processID
-                let isCurrent = { [weak self] in
-                    guard let self else { return false }
-                    return self.isRunning && self.nothingIsHeldDown
-                        && self.state.isCurrent(evaluation)
-                        && Self.receivingWindow(at: evaluation.point) == pointerWindowID
-                }
-                guard isCurrent(),
-                      let app = NSRunningApplication(processIdentifier: target.processID),
-                      app.activationPolicy == .regular, !app.isTerminated
-                else {
-                    self.finishEvaluation(evaluation, succeeded: false)
-                    return
-                }
-                guard FocusFollowsMouseSupport.shouldActivate(
-                    targetWindowID: target.windowID,
-                    focusedWindowID: target.focusedWindowID,
-                    focusedWindowBlocksTarget: target.focusedWindowBlocksTarget,
-                    focusedWindowSharesRoot: target.focusedWindowSharesRoot,
-                    targetAppIsFrontmost: targetAppIsFrontmost,
-                    focusIsOnDesktop: target.desktop != nil) else {
-                    self.finishEvaluation(evaluation, succeeded: true)
-                    return
-                }
-                // The window server reports a desktop switch only once
-                // its animation ends, so a target it still parks on a
-                // hidden Space is a switch in flight: the activator would
-                // travel there and macOS replays the slide. Hover never
-                // travels between desktops.
-                guard !SpaceWindowBridge.isParkedOnHiddenSpace(target.windowID) else {
-                    self.finishEvaluation(evaluation, succeeded: false)
-                    return
-                }
-                if let desktop = target.desktop {
-                    guard let context, target.windowID == pointerWindowID, context.finder == app,
-                          SpaceWindowBridge.isWindowOrderedIn(target.windowID) != false,
-                          !SpaceWindowBridge.isParkedOnHiddenSpace(desktop.id) else {
-                        self.finishEvaluation(evaluation, succeeded: false)
-                        return
-                    }
-                    self.focusFromDesktop(desktop, target: target, context: context,
-                                          evaluation: evaluation, isCurrent: isCurrent)
-                    return
-                }
-                guard UserDefaults.standard.bool(forKey: DefaultsKey.focusFollowsMouseRaise) else {
-                    let activation = WindowActivator.supersedePendingActivations(for: target.processID)
-                    SpaceWindowBridge.focusWithoutRaise(
-                        target.windowID, ownerPID: target.processID,
-                        replacing: targetAppIsFrontmost ? target.focusedWindowID : nil,
-                        while: { isCurrent() && WindowActivator.isCurrentActivation(activation) },
-                        canFocus: { [weak self] windowID in
-                            guard let self, self.isRunning, self.nothingIsHeldDown,
-                                  WindowActivator.isCurrentActivation(activation),
-                                  !app.isTerminated, !app.isHidden, AXIsProcessTrusted(),
-                                  UserDefaults.standard.bool(forKey: DefaultsKey.focusFollowsMouseEnabled),
-                                  !UserDefaults.standard.bool(forKey: DefaultsKey.focusFollowsMouseRaise)
-                            else { return false }
-                            return SpaceWindowBridge.isWindowOrderedIn(windowID) != false
-                                && !SpaceWindowBridge.isParkedOnHiddenSpace(windowID)
-                        },
-                        completion: { [weak self] succeeded in
-                            self?.finishEvaluation(evaluation, succeeded: succeeded)
-                        })
-                    return
-                }
-                WindowActivator.activate(pid: target.processID,
-                                         windowID: target.windowID,
-                                         appName: app.localizedName ?? "",
-                                         retry: false)
-                self.finishEvaluation(evaluation, succeeded: true)
+                self?.resolve(target, for: evaluation, pointerWindowID: pointerWindowID, context: context)
             }
         }
+    }
+
+    // Complete synchronous decisions here. Only an asynchronous focus operation
+    // takes ownership of the evaluation and finishes it through its callback.
+    private func resolve(_ target: Target?, for evaluation: FocusFollowsMouseEvaluation,
+                         pointerWindowID: CGWindowID, context: DesktopContext?) {
+        enum Resolution { case rejected, satisfied, transferred }
+        var outcome = Resolution.rejected
+        defer {
+            if outcome != .transferred { finishEvaluation(evaluation, succeeded: outcome == .satisfied) }
+        }
+        guard let target else { return }
+        let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processID
+        let current = { [weak self] in
+            guard let self, self.isRunning, self.nothingIsHeldDown,
+                  self.state.isCurrent(evaluation) else { return false }
+            return Self.receivingWindow(at: evaluation.point) == pointerWindowID
+        }
+        guard current(), let app = NSRunningApplication(processIdentifier: target.processID),
+              app.activationPolicy == .regular, !app.isTerminated else { return }
+        let needsFocus = FocusFollowsMouseSupport.shouldActivate(
+            targetWindowID: target.windowID,
+            focusedWindowID: target.focusedWindowID,
+            focusedWindowBlocksTarget: target.focusedWindowBlocksTarget,
+            focusedWindowSharesRoot: target.focusedWindowSharesRoot,
+            targetAppIsFrontmost: frontmost,
+            focusIsOnDesktop: target.desktop != nil)
+        guard needsFocus else {
+            outcome = .satisfied
+            return
+        }
+        // Never travel to another Space during an in-flight desktop transition.
+        guard !SpaceWindowBridge.isParkedOnHiddenSpace(target.windowID) else { return }
+        if let desktop = target.desktop {
+            guard let context, target.windowID == pointerWindowID, context.finder == app,
+                  SpaceWindowBridge.isWindowOrderedIn(target.windowID) != false,
+                  !SpaceWindowBridge.isParkedOnHiddenSpace(desktop.id) else { return }
+            outcome = .transferred
+            focusFromDesktop(desktop, target: target, context: context,
+                             evaluation: evaluation, isCurrent: current)
+        } else if UserDefaults.standard.bool(forKey: DefaultsKey.focusFollowsMouseRaise) {
+            WindowActivator.activate(pid: target.processID, windowID: target.windowID,
+                                     appName: app.localizedName ?? "", retry: false)
+            outcome = .satisfied
+        } else {
+            outcome = .transferred
+            focusInPlace(target, app: app, frontmost: frontmost, evaluation: evaluation, current: current)
+        }
+    }
+
+    private func focusInPlace(_ target: Target, app: NSRunningApplication, frontmost: Bool,
+                              evaluation: FocusFollowsMouseEvaluation, current: @escaping () -> Bool) {
+        let activation = WindowActivator.supersedePendingActivations(for: target.processID)
+        SpaceWindowBridge.focusWithoutRaise(
+            target.windowID, ownerPID: target.processID,
+            replacing: frontmost ? target.focusedWindowID : nil,
+            while: { current() && WindowActivator.isCurrentActivation(activation) },
+            canFocus: { [weak self] id in
+                guard let self, self.isRunning, self.nothingIsHeldDown,
+                      WindowActivator.isCurrentActivation(activation),
+                      !app.isTerminated, !app.isHidden, AXIsProcessTrusted() else { return false }
+                let defaults = UserDefaults.standard
+                return defaults.bool(forKey: DefaultsKey.focusFollowsMouseEnabled)
+                    && !defaults.bool(forKey: DefaultsKey.focusFollowsMouseRaise)
+                    && SpaceWindowBridge.isWindowOrderedIn(id) != false
+                    && !SpaceWindowBridge.isParkedOnHiddenSpace(id)
+            },
+            completion: { [weak self] success in self?.finishEvaluation(evaluation, succeeded: success) })
     }
 
     /// AppKit resolves the window that would receive a click, skipping
@@ -395,18 +383,20 @@ final class FocusFollowsMouseService {
         if frontmostFinder {
             // Resolve the ID and role from the same successful AXFocusedWindow
             // read. A second read could belong to a different window.
-            var owner: pid_t = 0
-            guard let focused = elementAttribute(application, kAXFocusedWindowAttribute as String),
-                  AXUIElementGetPid(focused, &owner) == .success, owner == processID,
-                  AXUIElementSetMessagingTimeout(focused, 0.25) == .success else { return nil }
+            func ownedElement(_ attribute: String) -> AXUIElement? {
+                var owner: pid_t = 0
+                guard let element = elementAttribute(application, attribute),
+                      AXUIElementGetPid(element, &owner) == .success, owner == processID,
+                      AXUIElementSetMessagingTimeout(element, 0.25) == .success else { return nil }
+                return element
+            }
+            guard let focused = ownedElement(kAXFocusedWindowAttribute as String) else { return nil }
             focusedWindowID = AXWindowResolver.windowID(for: focused)
             if focusedWindowID == nil {
                 guard FocusFollowsMouseSupport.focusedWindowIsDesktop(
                         .success, role: stringAttribute(focused, kAXRoleAttribute as String)),
                       stringAttribute(window, kAXSubroleAttribute as String) == kAXStandardWindowSubrole as String,
-                      let group = elementAttribute(application, kAXFocusedUIElementAttribute as String),
-                      AXUIElementGetPid(group, &owner) == .success, owner == processID,
-                      AXUIElementSetMessagingTimeout(group, 0.25) == .success,
+                      let group = ownedElement(kAXFocusedUIElementAttribute as String),
                       stringAttribute(group, kAXRoleAttribute as String) == kAXGroupRole as String,
                       let windows = DesktopFocus.windows(in: application),
                       windows.contains(where: { CFEqual($0, window) }),

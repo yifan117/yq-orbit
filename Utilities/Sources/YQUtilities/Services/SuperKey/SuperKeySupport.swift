@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Model key presses and plan keyboard mappings.
+// YQ Software Solutions, 2026-12-20. Derive modifier decoding from storage tokens and bind each retry iterator to its token.
 
 import Carbon.HIToolbox
 import Foundation
@@ -104,17 +105,14 @@ enum SuperKeySupport {
 
     static func modifiers(from storedValue: String?) -> GlobalShortcutModifiers {
         guard let storedValue else { return defaultModifiers }
-        var modifiers: GlobalShortcutModifiers = []
-        for token in storedValue.split(separator: "+", omittingEmptySubsequences: false) {
-            switch token {
-            case "control": modifiers.insert(.control)
-            case "option": modifiers.insert(.option)
-            case "shift": modifiers.insert(.shift)
-            case "command": modifiers.insert(.command)
-            default: return defaultModifiers
-            }
+        let tokens = storedValue.split(separator: "+", omittingEmptySubsequences: false)
+        let choices: [GlobalShortcutModifiers] = [.control, .option, .shift, .command]
+        var names = Set(tokens.map(String.init))
+        var result: GlobalShortcutModifiers = []
+        for flag in choices {
+            if let name = flag.storageTokens.first, names.remove(name) != nil { result.insert(flag) }
         }
-        return modifiers.hasPrimaryModifier ? modifiers : defaultModifiers
+        return names.isEmpty && result.hasPrimaryModifier ? result : defaultModifiers
     }
 
     static func storageValue(for modifiers: GlobalShortcutModifiers) -> String {
@@ -292,33 +290,31 @@ enum SuperKeySupport {
     /// or keyboard hotplug. Bluetooth and USB keyboards often finish attaching
     /// to `hidd` slightly after the initial notification. Never an idle timer.
     struct MappingReapplySchedule {
-        private var generation: UUID?
-        private var delays: ArraySlice<TimeInterval> = []
+        private struct SequenceState {
+            let token = UUID()
+            var remaining: IndexingIterator<[TimeInterval]>
+        }
+        private var active: SequenceState?
 
         mutating func restart(delays: [TimeInterval] = [0, 0.5, 1.5, 3.0]) -> UUID {
-            let token = UUID()
-            generation = token
-            self.delays = ArraySlice(delays)
-            return token
+            let sequence = SequenceState(remaining: delays.makeIterator())
+            active = sequence
+            return sequence.token
         }
 
         func isCurrent(_ token: UUID) -> Bool {
-            generation == token
+            active?.token == token
         }
 
         mutating func nextDelay(for token: UUID) -> TimeInterval? {
             guard isCurrent(token) else { return nil }
-            guard let delay = delays.popFirst() else {
-                cancel()
-                return nil
-            }
+            // Keep the token valid through execution of the last scheduled step.
+            let delay = active?.remaining.next()
+            if delay == nil { cancel() }
             return delay
         }
 
-        mutating func cancel() {
-            generation = nil
-            delays = []
-        }
+        mutating func cancel() { active = nil }
     }
 
     private static func isOwnedMapping(_ mapping: SuperKeyMapping,
@@ -330,16 +326,8 @@ enum SuperKeySupport {
     static func soloEffect(action: SuperKeySoloAction,
                            longHold: Bool,
                            repeated: Bool) -> SuperKeySoloAction {
-        switch action {
-        case .none:
-            return .none
-        case .escape:
-            return repeated ? .none : .escape
-        case .capsLock:
-            return repeated ? .none : .capsLock
-        case .inputSource:
-            return longHold ? .capsLock : .inputSource
-        }
+        if action == .inputSource { return longHold ? .capsLock : .inputSource }
+        return repeated ? .none : action
     }
 
     /// A missing UserKeyMapping is normal on a newly connected keyboard.
@@ -354,11 +342,9 @@ enum SuperKeySupport {
     }
 
     static func nextInputSourceID(currentID: String?, enabledIDs: [String]) -> String? {
-        guard enabledIDs.count > 1 else { return nil }
-        guard let currentID, let index = enabledIDs.firstIndex(of: currentID) else {
-            return enabledIDs.first
-        }
-        return enabledIDs[(index + 1) % enabledIDs.count]
+        guard enabledIDs.count >= 2 else { return nil }
+        let successors = enabledIDs.drop(while: { $0 != currentID }).dropFirst()
+        return successors.first ?? enabledIDs.first
     }
 
     // MARK: - What each event means

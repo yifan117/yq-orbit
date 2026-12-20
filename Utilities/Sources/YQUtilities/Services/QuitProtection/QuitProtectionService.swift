@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ Software Solutions, 2026-12-20. Rebuilt shortcut routing and confirmation scheduling.
+// YQ Software Solutions, 2026-12-20. Share switcher invalidation of pending confirmations and swallowed releases.
 
 import AppKit
 import CoreGraphics
@@ -368,17 +369,16 @@ final class QuitProtectionService: ObservableObject {
     private func deferToSwitcherIfNeeded() -> Bool {
         let ownership = AppSwitcher.shared.keyboardInputOwnership
         if ownership.isOwned { nativeSwitcherSessionActive = false }
-        let switcherOwnsInput = ownership.isOwned || nativeSwitcherSessionActive
-        let stalePending = pending.map {
-            $0.switcherSessionGeneration != ownership.generation
-        } ?? false
-        if switcherOwnsInput || stalePending {
-            if hasPressInFlight {
-                cancelPending()
-                swallowShortcut = nil
-            }
+        let reserved = ownership.isOwned || nativeSwitcherSessionActive
+        if hasPressInFlight, reserved || pending.map({ $0.switcherSessionGeneration != ownership.generation }) == true {
+            discardConfirmation()
         }
-        return switcherOwnsInput
+        return reserved
+    }
+
+    private func discardConfirmation() {
+        cancelPending()
+        swallowShortcut = nil
     }
 
     private func beginPending(shortcut: QuitProtectionShortcut,
@@ -538,8 +538,7 @@ final class QuitProtectionService: ObservableObject {
         let ownership = AppSwitcher.shared.keyboardInputOwnership
         guard !ownership.isOwned, !nativeSwitcherSessionActive,
               switcherSessionGeneration.map({ $0 == ownership.generation }) ?? true else {
-            cancelPending()
-            swallowShortcut = nil
+            discardConfirmation()
             return
         }
         let targetApp = targetProcessIdentifier.flatMap(NSRunningApplication.init(processIdentifier:))

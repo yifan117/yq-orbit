@@ -60,6 +60,7 @@ struct MetricsTests {
                 PointerScreenContract.run(suite)
                 OrbitInputRegressionTests.run(suite)
                 OrbitEventsRegressionTests.run(suite)
+                OrbitPointingRegressionTests.run(suite)
             }),
             ("scroll-modifier", {
                 ScrollHorizontalModifierTests.run(suite)
@@ -85,6 +86,7 @@ struct MetricsTests {
                 OrbitWindowsRefactorTests.run(suite)
                 OrbitLayoutRegressionTests.run(suite)
                 OrbitRoutingRegressionTests.run(suite)
+                OrbitArrangeRegressionTests.run(suite)
             }),
             ("media", { MediaFeatureTests.run(suite) }),
             ("media-layout", { MediaWorkspaceLayoutTests.run(suite) }),
@@ -327,6 +329,8 @@ struct MetricsTests {
                 SwitcherWindowCloseTests.run(suite)
                 WindowServerCaptureContract.run(suite)
                 OrbitSwitcherRegressionTests.run(suite)
+                OrbitActivationRegressionTests.run(suite)
+                OrbitSwitchingRegressionTests.run(suite)
             }),
             ("keep-awake", {
                 KeepAwakeCatalogContract.run(suite)

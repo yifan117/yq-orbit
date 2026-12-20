@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Separate thread launch decisions from publication and retire tap resources on scope exit.
 
 import ApplicationServices
 import Combine
@@ -61,41 +62,32 @@ final class KeyboardDebounceService: ObservableObject {
     }
 
     private func start() {
-        eventLock.withLock {
-            state.reset()
+        enum Launch {
+            case pending
+            case running(UInt)
+            case new(Thread)
         }
-
-        // The new thread is created and assigned to tapThread inside the same
-        // critical section as the decision: a stop() must never observe
-        // tapThread == nil while a start is committed, or it would reset
-        // shouldStopTapThread and let the new thread enable a tap whose
-        // "running" publish is then dropped as stale — a live tap with the
-        // feature showing disabled.
-        let startState = lifecycleLock.withLock { () -> (thread: Thread?, publishRunning: Bool, generation: UInt) in
+        eventLock.withLock { state.reset() }
+        let launch: Launch = lifecycleLock.withLock {
             if tapThread != nil {
-                if shouldStopTapThread {
-                    pendingStartAfterStop = true
-                    return (nil, false, lifecycleGeneration)
-                }
-                return (nil, true, lifecycleGeneration)
+                guard shouldStopTapThread else { return .running(lifecycleGeneration) }
+                pendingStartAfterStop = true
+                return .pending
             }
-            shouldStopTapThread = false
-            pendingStartAfterStop = false
             lifecycleGeneration &+= 1
             let generation = lifecycleGeneration
-            let thread = Thread { [weak self] in
-                self?.runEventTap(generation: generation)
-            }
-            thread.name = "YQUtilities Keyboard Debounce"
-            thread.qualityOfService = .userInteractive
-            tapThread = thread
-            return (thread, false, generation)
+            let worker = Thread { [weak self] in self?.runEventTap(generation: generation) }
+            worker.name = "YQUtilities Keyboard Debounce"
+            worker.qualityOfService = .userInteractive
+            shouldStopTapThread = false
+            pendingStartAfterStop = false
+            tapThread = worker
+            return .new(worker)
         }
-
-        if let thread = startState.thread {
-            thread.start()
-        } else if startState.publishRunning {
-            publishRunning(true, generation: startState.generation)
+        switch launch {
+        case .pending: break
+        case .running(let generation): publishRunning(true, generation: generation)
+        case .new(let worker): worker.start()
         }
     }
 
@@ -133,22 +125,17 @@ final class KeyboardDebounceService: ObservableObject {
     private func runEventTap(generation: UInt) {
         autoreleasepool {
             let runLoop = CFRunLoopGetCurrent()
-            lifecycleLock.withLock {
+            var refused = false
+            defer {
+                let restart = clearEventTapThread()
+                if restart && !refused { start() }
+                else { publishRunning(false, generation: generation) }
+            }
+            let cancelled = lifecycleLock.withLock {
                 tapRunLoop = runLoop
+                return shouldStopTapThread
             }
-
-            let shouldStopBeforeCreatingTap = lifecycleLock.withLock {
-                shouldStopTapThread
-            }
-            guard !shouldStopBeforeCreatingTap else {
-                let shouldRestart = clearEventTapThread()
-                if shouldRestart {
-                    start()
-                } else {
-                    publishRunning(false, generation: generation)
-                }
-                return
-            }
+            guard !cancelled else { return }
 
             let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
                 | CGEventMask(1 << CGEventType.keyUp.rawValue)
@@ -164,8 +151,7 @@ final class KeyboardDebounceService: ObservableObject {
                 },
                 userInfo: Unmanaged.passUnretained(self).toOpaque()
             ) else {
-                _ = clearEventTapThread()
-                publishRunning(false, generation: generation)
+                refused = true
                 return
             }
 
@@ -180,28 +166,15 @@ final class KeyboardDebounceService: ObservableObject {
                 state.reset()
             }
 
-            let shouldStop = lifecycleLock.withLock {
-                shouldStopTapThread
-            }
-            if shouldStop {
+            defer {
                 CGEvent.tapEnable(tap: tap, enable: false)
-            } else {
-                publishRunning(true, generation: generation)
-                CFRunLoopRun()
+                CFRunLoopRemoveSource(runLoop, source, .commonModes)
+                CFMachPortInvalidate(tap)
+                eventLock.withLock { state.reset() }
             }
-
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFRunLoopRemoveSource(runLoop, source, .commonModes)
-            CFMachPortInvalidate(tap)
-            eventLock.withLock {
-                state.reset()
-            }
-            let shouldRestart = clearEventTapThread()
-            if shouldRestart {
-                start()
-            } else {
-                publishRunning(false, generation: generation)
-            }
+            guard !lifecycleLock.withLock({ shouldStopTapThread }) else { return }
+            publishRunning(true, generation: generation)
+            CFRunLoopRun()
         }
     }
 
@@ -252,24 +225,20 @@ final class KeyboardDebounceService: ObservableObject {
 
         // Keys this app posts (a Quit Protection confirmation, text a snippet
         // retypes) follow a real press on purpose and are not chatter.
-        guard type == .keyDown || type == .keyUp, !OwnKeyEvent.isPosted(event) else {
-            return Unmanaged.passUnretained(event)
+        let kind: KeyboardDebounceState.EventKind
+        switch type {
+        case .keyDown: kind = .keyDown
+        case .keyUp: kind = .keyUp
+        default: return Unmanaged.passUnretained(event)
         }
-
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        guard !OwnKeyEvent.isPosted(event) else { return Unmanaged.passUnretained(event) }
+        let key = event.getIntegerValueField(.keyboardEventKeycode)
+        let repeated = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         let timestamp = EventTimestamp.nanoseconds(of: event)
-        let eventKind: KeyboardDebounceState.EventKind = type == .keyDown ? .keyDown : .keyUp
-        let shouldSuppress = eventLock.withLock {
-            state.shouldSuppress(keyCode: keyCode,
-                                 isAutoRepeat: isRepeat,
-                                 event: eventKind,
-                                 timestampNanoseconds: timestamp,
-                                 config: config)
+        let suppressed = eventLock.withLock {
+            state.shouldSuppress(keyCode: key, isAutoRepeat: repeated, event: kind,
+                                 timestampNanoseconds: timestamp, config: config)
         }
-        if shouldSuppress {
-            return nil
-        }
-        return Unmanaged.passUnretained(event)
+        return suppressed ? nil : Unmanaged.passUnretained(event)
     }
 }

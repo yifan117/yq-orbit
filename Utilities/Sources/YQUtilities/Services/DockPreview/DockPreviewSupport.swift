@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: Unify panel geometry and validate app identifiers in one pass.
+// Modified by YQ Software Solutions on 2026-12-20. Rebuilt permission gating and card navigation.
 
 import AppKit
 import CoreGraphics
@@ -410,19 +411,15 @@ enum DockPreviewSupport {
                              hasAccessibility: Bool,
                              hasScreenRecording: Bool,
                              preferences: DockPreviewPreferences?) -> DockPreviewAvailability {
-        guard enabled else {
-            return DockPreviewAvailability(canRun: false, blockedReason: nil)
+        let reason: DockPreviewBlockedReason?
+        switch (enabled, hasAccessibility, hasScreenRecording, preferences) {
+        case (false, _, _, _): reason = nil
+        case (_, false, _, _): reason = .missingAccessibility
+        case (_, _, false, _): reason = .missingScreenRecording
+        case (_, _, _, nil): reason = .dockUnavailable
+        default: reason = nil
         }
-        guard hasAccessibility else {
-            return DockPreviewAvailability(canRun: false, blockedReason: .missingAccessibility)
-        }
-        guard hasScreenRecording else {
-            return DockPreviewAvailability(canRun: false, blockedReason: .missingScreenRecording)
-        }
-        guard preferences != nil else {
-            return DockPreviewAvailability(canRun: false, blockedReason: .dockUnavailable)
-        }
-        return DockPreviewAvailability(canRun: true, blockedReason: nil)
+        return DockPreviewAvailability(canRun: enabled && reason == nil, blockedReason: reason)
     }
 
     static func panelFrame(anchor: CGRect,
@@ -569,18 +566,12 @@ enum DockPreviewSupport {
     static func adjacentWindowID(selectedWindowID: CGWindowID?,
                                  windowIDs: [CGWindowID],
                                  offset: Int) -> CGWindowID? {
-        guard !windowIDs.isEmpty else { return nil }
-        guard windowIDs.count > 1 else { return windowIDs.first }
-
-        let currentIndex: Int
-        if let selectedWindowID,
-           let index = windowIDs.firstIndex(of: selectedWindowID) {
-            currentIndex = index
-        } else {
-            currentIndex = offset < 0 ? 0 : -1
-        }
-        let nextIndex = (currentIndex + offset + windowIDs.count) % windowIDs.count
-        return windowIDs[nextIndex]
+        let count = windowIDs.count
+        guard count > 1 else { return windowIDs.first }
+        let slot = selectedWindowID.flatMap { windowIDs.firstIndex(of: $0) }
+        let start = slot ?? (offset < 0 ? 0 : count - 1)
+        let next = (start + offset % count) % count
+        return windowIDs[next < 0 ? next + count : next]
     }
 
     static func mouseDownDecision(isVisible: Bool,

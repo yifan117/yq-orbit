@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ Software Solutions, 2026-12-20. Index exception scopes by identity and isolate pointer-cache decisions.
+// YQ Software Solutions, 2026-12-20. Distinguish snapshot, initial observation and live refresh paths for source exceptions.
 
 import AppKit
 import Combine
@@ -198,17 +199,18 @@ final class MouseAppExceptions: ObservableObject {
             return
         }
 
-        if let runningApplications {
-            rebuildSourceProcesses(runningApplications())
-            return
-        }
-        if runningApplicationsObservation == nil {
+        // A provider supplies snapshots directly. Live observation supplies
+        // its own initial snapshot and only needs an explicit refresh on reuse.
+        switch (runningApplications, runningApplicationsObservation) {
+        case (let provider?, _):
+            rebuildSourceProcesses(provider())
+        case (nil, .some):
+            rebuildSourceProcesses(NSWorkspace.shared.runningApplications)
+        case (nil, nil):
             runningApplicationsObservation = NSWorkspace.shared.observe(
                 \.runningApplications, options: [.initial, .new]) { [weak self] workspace, _ in
                     self?.rebuildSourceProcesses(workspace.runningApplications)
-            }
-        } else {
-            rebuildSourceProcesses(NSWorkspace.shared.runningApplications)
+                }
         }
     }
 

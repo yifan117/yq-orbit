@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions, 20 December 2026. Separate focus delivery from failed-handoff recovery.
 
 import AppKit
 import ApplicationServices
@@ -583,32 +584,29 @@ enum SpaceWindowBridge {
             completion(false)
             return
         }
-        func restore(_ focused: CGWindowID?, _ listed: Set<CGWindowID>, after attempt: FocusAttempt? = nil) {
-            if listed.contains(oldID), canFocus(oldID),
-               FocusFollowsMouseSupport.shouldRestoreFocus(to: oldID, reportedFocusedWindowID: focused,
-                                                           appIsFrontmost: inFront()) {
-                // Never send a second down while a release is unconfirmed.
-                if attempt == .releaseFailed {
-                    postFocusRecord(oldID, ownerPID: ownerPID, gained: true)
-                } else {
-                    _ = makeKeyWithPress(oldID, ownerPID: ownerPID, handoff: true)
-                }
-            }
-            completion(false)
-        }
-        WindowActivator.readFocusWindows(for: ownerPID) { focused, listed in
-            guard isCurrent(), inFront(), canFocus(windowID), listed.contains(windowID),
-                  focused == nil || focused == oldID else {
-                restore(focused, listed)
-                return
-            }
-            let attempt = makeKeyWithPress(windowID, ownerPID: ownerPID, handoff: true)
-            if attempt == .delivered {
-                completion(true)
+        func recover(_ focus: CGWindowID?, _ listed: Set<CGWindowID>, releaseFailed: Bool) {
+            defer { completion(false) }
+            guard listed.contains(oldID), canFocus(oldID),
+                  FocusFollowsMouseSupport.shouldRestoreFocus(
+                      to: oldID, reportedFocusedWindowID: focus, appIsFrontmost: inFront()) else { return }
+            if releaseFailed {
+                // Never send a second press after a failed release.
+                postFocusRecord(oldID, ownerPID: ownerPID, gained: true)
             } else {
-                // The request itself may have moved focus. Never restore from
-                // the snapshot taken before that request.
-                WindowActivator.readFocusWindows(for: ownerPID) { restore($0, $1, after: attempt) }
+                _ = makeKeyWithPress(oldID, ownerPID: ownerPID, handoff: true)
+            }
+        }
+        WindowActivator.readFocusWindows(for: ownerPID) { focus, listed in
+            let eligible = isCurrent() && inFront() && canFocus(windowID)
+                && listed.contains(windowID) && (focus == nil || focus == oldID)
+            guard eligible else { return recover(focus, listed, releaseFailed: false) }
+            let outcome = makeKeyWithPress(windowID, ownerPID: ownerPID, handoff: true)
+            switch outcome {
+            case .delivered: completion(true)
+            case .failed, .releaseFailed:
+                WindowActivator.readFocusWindows(for: ownerPID) { now, windows in
+                    recover(now, windows, releaseFailed: outcome == .releaseFailed)
+                }
             }
         }
     }

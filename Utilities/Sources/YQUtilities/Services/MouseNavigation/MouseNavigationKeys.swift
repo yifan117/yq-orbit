@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ Software Solutions, 2026-12-20. Resolve the Command-plus fallback during the primary layout scan.
+// YQ Software Solutions, 2026-12-20. Publish navigation equivalents together after probing the current menu.
 
 import AppKit
 import Carbon.HIToolbox
@@ -55,27 +56,26 @@ enum MouseNavigationKeys {
             SettingsWindow.navigationItem(for: $0, in: mainMenu) == nil
         }) else { return }
         let host = NSMenuItem()
-        // The app's menu bar is visible while one of its own windows is
-        // focused, so the probe must never be drawable.
-        host.isHidden = true
         let menu = NSMenu()
-        let probes = MouseNavigationDirection.allCases.map { direction -> (MouseNavigationDirection, NSMenuItem) in
-            let item = NSMenuItem(title: "",
-                                  action: nil,
-                                  keyEquivalent: MouseNavigationSupport.commandCharacter(for: direction))
-            item.keyEquivalentModifierMask = .command
-            item.isHidden = true
-            menu.addItem(item)
-            return (direction, item)
+        let directions = MouseNavigationDirection.allCases
+        let items = directions.map { direction -> NSMenuItem in
+            let key = MouseNavigationSupport.commandCharacter(for: direction)
+            let probe = NSMenuItem(title: "", action: nil, keyEquivalent: key)
+            probe.keyEquivalentModifierMask = .command
+            probe.isHidden = true
+            menu.addItem(probe)
+            return probe
         }
+        host.isHidden = true
         host.submenu = menu
         mainMenu.addItem(host)
-
         DispatchQueue.main.async {
-            for (direction, item) in probes {
-                resolved[direction] = shortcut(of: item)
-            }
-            mainMenu.removeItem(host)
+            defer { mainMenu.removeItem(host) }
+            // Resolve both directions in the same menu snapshot. A failed
+            // probe drops the stale equivalent for that direction.
+            resolved = Dictionary(uniqueKeysWithValues: zip(directions, items).compactMap { direction, item in
+                shortcut(of: item).map { (direction, $0) }
+            })
         }
     }
 

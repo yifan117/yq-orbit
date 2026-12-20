@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026. Rebuild selection, layout, preview and activation logic.
+// Modified by YQ Software Solutions, 20 December 2026. Separate shortcut, session, cache and search decisions.
 
 import AppKit
 import ApplicationServices
@@ -50,6 +51,17 @@ struct SwitcherPendingSessionStart {
     var isSecureInputReplay = false
     var awaitsWindowSelection = false
     var activatingWindow: SwitcherItem?
+
+    /// A held chord extends its own session. A released chord already has a
+    /// destination and the following press starts a separate gesture.
+    mutating func absorbNavigation(scope requested: SwitcherSessionScope, reversed: Bool) -> Bool {
+        guard !commitWhenReady else { return false }
+        if scope == requested {
+            let movement = additionalNavigation + (reversed ? -1 : 1)
+            additionalNavigation = min(64, max(-64, movement))
+        }
+        return true
+    }
 
     var cancelsReleasedReplay: Bool {
         isSecureInputReplay && (scope == .frontmostApp || awaitsWindowSelection)
@@ -910,15 +922,21 @@ enum SwitcherSupport {
                                 isRegular: (App) -> Bool,
                                 isEmbeddedHelper: (App) -> Bool = { _ in false },
                                 resolve: (pid_t) -> App?) -> [App] {
-        var usable = apps.filter { pid($0) > 0 }
-        var known = Set(usable.map(pid))
-        for owner in windowOwnerPIDs where owner > 0 && !known.contains(owner) {
-            known.insert(owner)
-            if let app = resolve(owner), pid(app) == owner, isRegular(app) || isEmbeddedHelper(app) {
-                usable.append(app)
-            }
+        var seen = Set<pid_t>()
+        var result: [App] = []
+        for app in apps {
+            let owner = pid(app)
+            guard owner > 0 else { continue }
+            seen.insert(owner)
+            result.append(app)
         }
-        return usable
+        for owner in windowOwnerPIDs {
+            guard owner > 0, seen.insert(owner).inserted,
+                  let candidate = resolve(owner), pid(candidate) == owner,
+                  isRegular(candidate) || isEmbeddedHelper(candidate) else { continue }
+            result.append(candidate)
+        }
+        return result
     }
 
     static func usesIconRowLayout(iconRowMode: Bool, simpleMode: Bool) -> Bool {
@@ -961,12 +979,18 @@ enum SwitcherSupport {
     /// activation target; its remaining windows follow in MRU order.
     static func expandGroupedWindows(orderedWindows: [SwitcherItem],
                                      representatives: [SwitcherItem]) -> [SwitcherItem] {
-        let windowsByPID = Dictionary(grouping: orderedWindows, by: \.pid)
-        return representatives.flatMap { representative in
-            [representative] + (windowsByPID[representative.pid] ?? []).filter {
-                $0.id != representative.id
-            }
+        let selected = Set(representatives.map(\.pid))
+        var siblings: [pid_t: [SwitcherItem]] = [:]
+        for window in orderedWindows where selected.contains(window.pid) {
+            siblings[window.pid, default: []].append(window)
         }
+        var expanded: [SwitcherItem] = []
+        for entry in representatives {
+            expanded.append(entry)
+            guard let group = siblings[entry.pid] else { continue }
+            expanded.append(contentsOf: group.lazy.filter { $0.id != entry.id })
+        }
+        return expanded
     }
 
     /// A program that is not an app, such as the Java a game runs on, is
@@ -1017,9 +1041,12 @@ enum SwitcherSupport {
     /// Fresh focus can lead the independent use history. Promote only a source
     /// that survived the visibility rules; a source on another display stays out.
     static func orderedForSession(_ items: [SwitcherItem], currentID: String?) -> [SwitcherItem] {
-        guard let currentID, let index = items.firstIndex(where: { $0.id == currentID }) else { return items }
-        var ordered = items
-        ordered.insert(ordered.remove(at: index), at: 0)
+        guard let currentID, items.first?.id != currentID,
+              let index = items.firstIndex(where: { $0.id == currentID }) else { return items }
+        var ordered = [items[index]]
+        ordered.reserveCapacity(items.count)
+        ordered.append(contentsOf: items[..<index])
+        ordered.append(contentsOf: items[(index + 1)...])
         return ordered
     }
 
@@ -1028,10 +1055,13 @@ enum SwitcherSupport {
     /// windows, AX can still identify a minimized source window.
     static func needsFocusedWindowLookup(frontmostPID: pid_t,
                                          items: [SwitcherItem]) -> Bool {
-        let appPID = appPID(forFrontmost: frontmostPID, items: items)
-        return items.lazy.filter {
-            $0.pid == appPID && $0.windowID != nil && $0.isOnScreen && !$0.isMinimized
-        }.prefix(2).count != 1
+        let host = appPID(forFrontmost: frontmostPID, items: items)
+        var found = false
+        for item in items where item.pid == host && item.isOnScreen && !item.isMinimized && !item.isAppEntry {
+            if found { return true }
+            found = true
+        }
+        return !found
     }
 
     /// The regular app behind the process holding the keyboard. Multi-process
@@ -1063,23 +1093,20 @@ enum SwitcherSupport {
                                windowShortcut: GlobalShortcut,
                                allWindowsShortcut: GlobalShortcut? = nil)
         -> (shortcut: GlobalShortcut, scope: SwitcherSessionScope, reversed: Bool)? {
-        if appsShortcut.matches(event: event, allowingExtraShift: true) {
-            return (appsShortcut, .allApps,
-                    appsShortcut.shiftIsNavigationModifier && event.flags.contains(.maskShift))
+        func resolve(_ shortcut: GlobalShortcut, _ scope: SwitcherSessionScope)
+            -> (GlobalShortcut, SwitcherSessionScope, Bool)? {
+            let physical = shortcut.matches(event: event, allowingExtraShift: true)
+            guard physical || (scope == .frontmostApp && shortcut.matchesByCharacter(event: event)) else {
+                return nil
+            }
+            let step = windowNavigationDelta(positionalMatch: physical,
+                                             shiftIsNavigationModifier: shortcut.shiftIsNavigationModifier,
+                                             shiftHeld: event.flags.contains(.maskShift))
+            return (shortcut, scope, step < 0)
         }
-        let positional = windowShortcut.matches(event: event, allowingExtraShift: true)
-        if positional || windowShortcut.matchesByCharacter(event: event) {
-            return (windowShortcut, .frontmostApp,
-                    windowNavigationDelta(positionalMatch: positional,
-                                          shiftIsNavigationModifier: windowShortcut.shiftIsNavigationModifier,
-                                          shiftHeld: event.flags.contains(.maskShift)) < 0)
-        }
-        if let allWindowsShortcut,
-           allWindowsShortcut.matches(event: event, allowingExtraShift: true) {
-            return (allWindowsShortcut, .allWindows,
-                    allWindowsShortcut.shiftIsNavigationModifier && event.flags.contains(.maskShift))
-        }
-        return nil
+        return resolve(appsShortcut, .allApps)
+            ?? resolve(windowShortcut, .frontmostApp)
+            ?? allWindowsShortcut.flatMap { resolve($0, .allWindows) }
     }
 
     /// Where a window-scoped session starts. The foreground window sits first,
@@ -1112,14 +1139,15 @@ enum SwitcherSupport {
                                         executablePath: String?,
                                         localizedName: String?) -> Bool {
         guard bundleIdentifier == nil else { return false }
-        if let executablePath, !executablePath.isEmpty {
-            let components = executablePath.split(separator: "/")
-            guard let leaf = components.last else { return false }
-            return leaf.hasPrefix("wine")
-                || components.contains { $0.hasPrefix("winetemp-") }
+        guard let path = executablePath, !path.isEmpty else {
+            return localizedName?.hasPrefix("wine") == true
         }
-        guard let localizedName else { return false }
-        return localizedName.hasPrefix("wine")
+        var executable: Substring?
+        for component in path.split(separator: "/") {
+            if component.hasPrefix("winetemp-") { return true }
+            executable = component
+        }
+        return executable?.hasPrefix("wine") == true
     }
 
     /// Wine forwards a press to a game that captures the mouse even when the
@@ -1142,12 +1170,10 @@ enum SwitcherSupport {
     }
 
     static func isSupportedMediaApp(_ bundleIdentifier: String?) -> Bool {
-        guard let lower = bundleIdentifier?.lowercased() else { return false }
-        return lower.hasPrefix("com.adobe.audition")
-            || lower.hasPrefix("com.adobe.aftereffects")
-            || lower.hasPrefix("com.adobe.premiere")
-            || lower.hasPrefix("com.adobe.mediaencoder")
-            || lower.hasPrefix("com.adobe.characteranimator")
+        guard let identifier = bundleIdentifier?.lowercased() else { return false }
+        let families = ["com.adobe.audition", "com.adobe.aftereffects", "com.adobe.premiere",
+                        "com.adobe.mediaencoder", "com.adobe.characteranimator"]
+        return families.contains { identifier.hasPrefix($0) }
     }
 
     /// Whether an entry of an app's window list carries a window's role.
@@ -1271,24 +1297,31 @@ enum SwitcherSupport {
     static func visibleSelectionIndices(items: [SwitcherItem],
                                         limit: Int,
                                         frontmostPID: pid_t?) -> [Int] {
+        guard limit > 0 else { return [] }
         guard let frontmostPID else {
             return visibleSelectionIndices(appPIDs: items.map(\.pid), limit: limit)
         }
-        let appPID = appPID(forFrontmost: frontmostPID, items: items)
-        return Array(items.indices.filter { items[$0].pid == appPID }.prefix(max(0, limit)))
+        let host = appPID(forFrontmost: frontmostPID, items: items)
+        var matches: [Int] = []
+        for index in items.indices where items[index].pid == host {
+            matches.append(index)
+            if matches.count == limit { break }
+        }
+        return matches
     }
 
     /// Finds the regular app that contains an accessory helper bundle.
     static func embeddedHostPID(helperBundlePath: String,
                                 regularBundlePaths: [pid_t: String]) -> pid_t? {
-        let helperPath = URL(fileURLWithPath: helperBundlePath).standardizedFileURL.path
-        return regularBundlePaths
-            .filter { _, hostPath in
-                let normalizedHost = URL(fileURLWithPath: hostPath).standardizedFileURL.path
-                return helperPath.hasPrefix(normalizedHost + "/")
-            }
-            .max { lhs, rhs in lhs.value.count < rhs.value.count }?
-            .key
+        let helper = URL(fileURLWithPath: helperBundlePath).standardizedFileURL.path
+        var match: (pid: pid_t, length: Int)?
+        for (pid, path) in regularBundlePaths {
+            let length = path.count
+            guard length > (match?.length ?? -1) else { continue }
+            let directory = URL(fileURLWithPath: path).standardizedFileURL.path
+            if helper.hasPrefix(directory + "/") { match = (pid, length) }
+        }
+        return match?.pid
     }
 
     /// Picks Accessibility candidates before the enumerator checks activation
@@ -1298,13 +1331,15 @@ enum SwitcherSupport {
                                   embeddedHostPIDs: [pid_t: pid_t],
                                   ownPID: pid_t,
                                   filterPID: pid_t?) -> Set<pid_t> {
-        if let filterPID {
-            let embeddedPIDs = embeddedHostPIDs.compactMap { ownerPID, hostPID in
-                hostPID == filterPID ? ownerPID : nil
-            }
-            return Set([filterPID] + embeddedPIDs)
+        guard let host = filterPID else {
+            var owners = regularAppPIDs
+            owners.formUnion(embeddedHostPIDs.keys)
+            owners.remove(ownPID)
+            return owners
         }
-        return regularAppPIDs.union(embeddedHostPIDs.keys).subtracting([ownPID])
+        var family: Set<pid_t> = [host]
+        for (owner, parent) in embeddedHostPIDs where parent == host { family.insert(owner) }
+        return family
     }
 
     /// Picks the running apps that earn an entry of their own because the
@@ -1556,23 +1591,20 @@ enum SwitcherSupport {
     /// Downsamples a capture into a small alpha grid for classification.
     static func alphaGrid(of image: CGImage, gridSize: Int = captureAlphaGridSize) -> [Double]? {
         guard gridSize > 0 else { return nil }
-        let bytesPerPixel = 4
-        var data = [UInt8](repeating: 0, count: gridSize * gridSize * bytesPerPixel)
-        let drawn = data.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(data: buffer.baseAddress,
-                                          width: gridSize,
-                                          height: gridSize,
-                                          bitsPerComponent: 8,
-                                          bytesPerRow: gridSize * bytesPerPixel,
-                                          space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            else { return false }
-            context.interpolationQuality = .low
-            context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(gridSize), height: CGFloat(gridSize)))
-            return true
+        let rowBytes = gridSize * 4
+        guard let bitmap = CGContext(data: nil, width: gridSize, height: gridSize, bitsPerComponent: 8,
+                                     bytesPerRow: rowBytes, space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: gridSize, height: gridSize)
+        bitmap.clear(bounds)
+        bitmap.interpolationQuality = .low
+        bitmap.draw(image, in: bounds)
+        guard let pixels = bitmap.data else { return nil }
+        return withExtendedLifetime(bitmap) {
+            stride(from: 3, to: rowBytes * gridSize, by: 4).map { offset in
+                Double(pixels.load(fromByteOffset: offset, as: UInt8.self)) / 255
+            }
         }
-        guard drawn else { return nil }
-        return (0..<(gridSize * gridSize)).map { Double(data[$0 * bytesPerPixel + 3]) / 255.0 }
     }
 
     /// Whether a window capture looks like Stage Manager's strip rendering
@@ -1691,12 +1723,9 @@ enum SwitcherSupport {
                                   active: Set<CGWindowID>,
                                   lastTouched: [CGWindowID: TimeInterval],
                                   limit: Int) -> [CGWindowID] {
-        let overflow = ids.count - limit
-        guard overflow > 0 else { return [] }
-        return ids.filter { !active.contains($0) }
-            .sorted { (lastTouched[$0] ?? 0) < (lastTouched[$1] ?? 0) }
-            .prefix(overflow)
-            .map { $0 }
+        guard ids.count > limit else { return [] }
+        let candidates = ids.filter { !active.contains($0) }
+        return evictionOrder(candidates, lastTouched: lastTouched, total: ids.count, limit: limit) { _ in 1 }
     }
 
     /// Least-recently-used entries to evict until the cache's total bytes fit
@@ -1707,17 +1736,25 @@ enum SwitcherSupport {
                                        active: Set<CGWindowID>,
                                        lastTouched: [CGWindowID: TimeInterval],
                                        budget: Int) -> [CGWindowID] {
-        var total = sizes.values.reduce(0, +)
+        let total = sizes.values.reduce(0, +)
         guard total > budget else { return [] }
-        var victims: [CGWindowID] = []
-        let evictable = sizes.keys.filter { !active.contains($0) }
-            .sorted { (lastTouched[$0] ?? 0) < (lastTouched[$1] ?? 0) }
-        for id in evictable {
-            guard total > budget else { break }
-            total -= sizes[id] ?? 0
-            victims.append(id)
+        let candidates = sizes.keys.filter { !active.contains($0) }
+        return evictionOrder(candidates, lastTouched: lastTouched, total: total, limit: budget) { sizes[$0] ?? 0 }
+    }
+
+    private static func evictionOrder<IDs: Sequence>(_ candidates: IDs,
+                                                     lastTouched: [CGWindowID: TimeInterval],
+                                                     total: Int, limit: Int,
+                                                     cost: (CGWindowID) -> Int) -> [CGWindowID]
+        where IDs.Element == CGWindowID {
+        let oldestFirst = candidates.sorted { lastTouched[$0, default: 0] < lastTouched[$1, default: 0] }
+        var remaining = total
+        var count = 0
+        while remaining > limit && count < oldestFirst.count {
+            remaining -= cost(oldestFirst[count])
+            count += 1
         }
-        return victims
+        return Array(oldestFirst.prefix(count))
     }
 
     static func shouldNavigateBackwardOnShiftPress(shiftIsNavigationModifier: Bool,
@@ -1756,31 +1793,42 @@ enum SwitcherSupport {
                                       firstVisibleIndex: Int,
                                       visibleCount: Int,
                                       itemCount: Int) -> Int? {
-        let visible = max(1, visibleCount)
-        guard itemCount > visible else { return nil }
-        let first = clampedIconRowFirstVisibleIndex(itemCount: itemCount,
-                                                    visibleCount: visible,
-                                                    firstVisibleIndex: firstVisibleIndex)
-        let lastVisible = first + visible - 1
-        let hovered = min(max(0, hoveredIndex), itemCount - 1)
-        if hovered == lastVisible, lastVisible < itemCount - 1 { return 1 }
-        if hovered == first, first > 0 { return -1 }
-        return nil
+        guard let span = iconSpan(start: firstVisibleIndex, visible: visibleCount, count: itemCount),
+              span.count < itemCount else { return nil }
+        switch clampedSelection(hoveredIndex, count: itemCount) {
+        case span.upperBound where span.upperBound < itemCount - 1: return 1
+        case span.lowerBound where span.lowerBound > 0: return -1
+        default: return nil
+        }
     }
 
-    /// After an edge-hover step, highlight the newly revealed icon so the
-    /// pointer is still sitting on the last visible app of that side.
+    private static func iconSpan(start: Int, visible: Int, count: Int) -> ClosedRange<Int>? {
+        guard count > 0 else { return nil }
+        let width = min(count, max(1, visible))
+        let first = clampedIconRowFirstVisibleIndex(itemCount: count, visibleCount: width, firstVisibleIndex: start)
+        return first...(first + width - 1)
+    }
+
+    /// Moving the strip and moving the highlight are one operation. Both
+    /// must use the same item count, including when search narrows the list.
+    static func edgeHoverStep(hovered: Int, start: Int, visible: Int, count: Int)
+        -> (first: Int, highlighted: Int)? {
+        guard let delta = iconRowEdgeHoverDelta(hoveredIndex: hovered, firstVisibleIndex: start,
+                                                visibleCount: visible, itemCount: count) else { return nil }
+        let first = clampedIconRowFirstVisibleIndex(itemCount: count, visibleCount: visible,
+                                                    firstVisibleIndex: start + delta)
+        guard first != start else { return nil }
+        return (first, iconRowIndexAfterEdgeHoverStep(firstVisibleIndex: first, visibleCount: visible,
+                                                      itemCount: count, delta: delta))
+    }
+
+    /// Highlight the newly revealed icon under the pointer.
     static func iconRowIndexAfterEdgeHoverStep(firstVisibleIndex: Int,
                                                visibleCount: Int,
                                                itemCount: Int,
                                                delta: Int) -> Int {
-        let visible = max(1, visibleCount)
-        let first = clampedIconRowFirstVisibleIndex(itemCount: itemCount,
-                                                    visibleCount: visible,
-                                                    firstVisibleIndex: firstVisibleIndex)
-        guard itemCount > 0 else { return 0 }
-        if delta < 0 { return first }
-        return min(itemCount - 1, first + min(visible, itemCount) - 1)
+        guard let span = iconSpan(start: firstVisibleIndex, visible: visibleCount, count: itemCount) else { return 0 }
+        return delta < 0 ? span.lowerBound : span.upperBound
     }
 
     /// A Tab this close behind a Shift-press step is the same physical chord
@@ -1798,28 +1846,23 @@ enum SwitcherSupport {
                                          previewContentWidth _: CGFloat,
                                          previewSurfaceWidth: CGFloat,
                                          columns rawColumns: Int? = nil) -> SwitcherIconRowPreviewPlacement {
-        let appCount = max(1, rawAppCount)
-        let visibleIconCount = max(1, rawVisibleIconCount)
-        let selectedAppIndex = min(max(0, rawSelectedAppIndex), appCount - 1)
-        let contentWidth = max(appRowSurfaceWidth, previewSurfaceWidth)
-        guard previewSurfaceWidth < contentWidth else {
-            return SwitcherIconRowPreviewPlacement(contentWidth: contentWidth, leading: 0)
-        }
+        let width = max(appRowSurfaceWidth, previewSurfaceWidth)
+        let travel = width - previewSurfaceWidth
+        guard travel > 0 else { return .init(contentWidth: width, leading: 0) }
 
-        let rowLeading = max(0, (contentWidth - appRowSurfaceWidth) / 2) + SwitcherIconRowLayout.rowHorizontalPadding
-        let selectedCenterInRow: CGFloat
-        if appCount > visibleIconCount {
-            selectedCenterInRow = rowLeading + appRowContentWidth / 2
+        // Scrolling rows centre the preview. Wrapped rows follow the selected column.
+        let count = max(1, rawAppCount)
+        var centre = SwitcherIconRowLayout.rowHorizontalPadding
+        if count <= max(1, rawVisibleIconCount) {
+            let selected = clampedSelection(rawSelectedAppIndex, count: count)
+            let column = selected % max(1, rawColumns ?? count)
+            let tile = SwitcherIconRowLayout.appTileWidth
+            centre += tile / 2
+            centre += CGFloat(column) * (tile + SwitcherIconRowLayout.spacing)
         } else {
-            // A wrapped row puts the selection under its column, not its index.
-            let column = rawColumns.map { selectedAppIndex % max(1, $0) } ?? selectedAppIndex
-            selectedCenterInRow = rowLeading + SwitcherIconRowLayout.appTileWidth / 2
-                + CGFloat(column) * (SwitcherIconRowLayout.appTileWidth + SwitcherIconRowLayout.spacing)
+            centre += appRowContentWidth / 2
         }
-
-        let rawLeading = selectedCenterInRow - previewSurfaceWidth / 2
-        let clampedLeading = min(max(0, rawLeading), contentWidth - previewSurfaceWidth)
-        return SwitcherIconRowPreviewPlacement(contentWidth: contentWidth, leading: clampedLeading)
+        return .init(contentWidth: width, leading: min(travel, max(0, centre - previewSurfaceWidth / 2)))
     }
 
     static func shortcutHints(for switcherShortcut: GlobalShortcut,
@@ -1876,12 +1919,11 @@ enum SwitcherSupport {
                                          hasForegroundEntry: Bool,
                                          frontmostPID: pid_t?,
                                          reversed: Bool) -> Int {
-        guard !pids.isEmpty else { return 0 }
-        if reversed { return pids.count - 1 }
-        guard hasForegroundEntry else {
+        if !reversed && !hasForegroundEntry {
             return pids.firstIndex { $0 != frontmostPID } ?? 0
         }
-        return pids.count > 1 ? 1 : 0
+        return initialWindowScopedSelectionIndex(itemCount: pids.count, hasForegroundItem: hasForegroundEntry,
+                                                 reversed: reversed)
     }
 
     /// Column count for a wrapping card grid: keep the same number of rows
@@ -2012,15 +2054,10 @@ enum SwitcherSupport {
                                                        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
                                                        frontmostMatchesTargetBundle: Bool = false,
                                                        frontmostCanBeSystemPromotion: Bool = false) -> Bool {
-        guard targetIsMinimized,
-              let sourcePID,
-              let frontmostPID,
-              sourcePID != targetPID else { return false }
-        if frontmostPID == sourcePID { return false }
-        return frontmostPID == targetPID
-            || frontmostPID == ownPID
-            || frontmostMatchesTargetBundle
-            || frontmostCanBeSystemPromotion
+        guard targetIsMinimized, let frontmostPID, let sourcePID,
+              sourcePID != targetPID, sourcePID != frontmostPID else { return false }
+        return frontmostCanBeSystemPromotion || frontmostMatchesTargetBundle
+            || frontmostPID == targetPID || frontmostPID == ownPID
     }
 
     /// The three Accessibility-backed inputs are autoclosures because the
@@ -2038,19 +2075,12 @@ enum SwitcherSupport {
                                                              ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
                                                              frontmostMatchesTargetBundle: @autoclosure () -> Bool = false,
                                                              frontmostCanBeSystemPromotion: Bool = false) -> Bool {
-        guard let sourcePID,
-              sourcePID != targetPID else { return false }
-        if frontmostPID == sourcePID { return false }
-        let frontmostIsForeign = frontmostPID != nil
-            && frontmostPID != targetPID
-            && frontmostPID != ownPID
-            && !frontmostMatchesTargetBundle()
-        if frontmostIsForeign, !frontmostCanBeSystemPromotion { return false }
-        let targetIsMinimized = targetIsMinimized()
-        if frontmostIsForeign, !targetIsMinimized { return false }
-        if targetIsMinimized { return true }
-        guard let focusedWindowID = focusedWindowID() else { return false }
-        return focusedWindowID != targetWindowID
+        guard let sourcePID, sourcePID != targetPID, sourcePID != frontmostPID else { return false }
+        if let owner = frontmostPID, owner != targetPID, owner != ownPID, !frontmostMatchesTargetBundle() {
+            // A promoted third app needs positive evidence of minimisation.
+            return frontmostCanBeSystemPromotion && targetIsMinimized()
+        }
+        return targetIsMinimized() || focusedWindowID().map { $0 != targetWindowID } == true
     }
 
     static func shouldStageSourceBehindTarget(targetPID: pid_t,
@@ -2158,10 +2188,9 @@ enum SwitcherSupport {
                                         nativeShortcuts: [SwitcherNativeSymbolicHotKey: GlobalShortcut])
         -> Set<SwitcherNativeSymbolicHotKey> {
         guard takeOverSystemShortcuts else { return [] }
-        let ownedShortcuts = [appsShortcut, windowShortcut] + [allWindowsShortcut].compactMap { $0 }
-        return Set(nativeShortcuts.compactMap { id, nativeShortcut in
-            ownedShortcuts.contains { switcherShortcut($0, owns: nativeShortcut) } ? id : nil
-        })
+        let reserved = Set(secureInputHotKeyShortcuts(appsShortcut: appsShortcut, windowShortcut: windowShortcut,
+                                                       allWindowsShortcut: allWindowsShortcut))
+        return Set(nativeShortcuts.filter { reserved.contains($0.value) }.keys)
     }
 
     /// The raw ids the switcher wants switched off, resolved against the live
@@ -2203,18 +2232,20 @@ enum SwitcherSupport {
     static func frontmostAppRaisesFullscreen(windows: [NotchAppFullscreen.WindowInfo]?,
                                              frontmostPID: pid_t?, ownPID: pid_t,
                                              displays: [CGRect]) -> Bool? {
-        guard let windows, let frontmostPID, !displays.isEmpty,
-              displays.allSatisfy({ frame in
-                  !frame.isInfinite && frame.origin.x.isFinite && frame.origin.y.isFinite
-                      && frame.size.width.isFinite && frame.size.height.isFinite
-                      && frame.size.width > 0 && frame.size.height > 0
-              }) else { return nil }
-        guard frontmostPID != ownPID else { return false }
-        return windows.contains { window in
-            window.ownerPID == frontmostPID && window.layer >= NSWindow.Level.statusBar.rawValue
-                && window.layer != NotchAppFullscreen.draggingLayer && window.alpha > 0
-                && displays.contains { NotchAppFullscreen.covers(window.bounds, $0) }
+        guard let windows, let owner = frontmostPID, !displays.isEmpty else { return nil }
+        // Validate the whole snapshot before accepting a match on any one screen.
+        for display in displays {
+            guard !display.isInfinite, display.origin.x.isFinite, display.origin.y.isFinite,
+                  display.size.width.isFinite, display.size.width > 0,
+                  display.size.height.isFinite, display.size.height > 0 else { return nil }
         }
+        guard owner != ownPID else { return false }
+        for window in windows where window.ownerPID == owner {
+            guard window.alpha > 0, window.layer >= NSWindow.Level.statusBar.rawValue,
+                  window.layer != NotchAppFullscreen.draggingLayer else { continue }
+            if displays.contains(where: { NotchAppFullscreen.covers(window.bounds, $0) }) { return true }
+        }
+        return false
     }
 
     static func secureInputHotKeysWanted(canStartSession: Bool, capturingShortcut: Bool,
@@ -2303,18 +2334,6 @@ enum SwitcherSupport {
             registrations[id] = (ref, shortcut)
         }
         return registrations
-    }
-
-    /// Mirrors the event tap's `allowingExtraShift` match: Shift reverses a
-    /// shortcut that does not already require it, and WindowServer registers
-    /// the forward and reverse directions as separate symbolic hotkeys.
-    private static func switcherShortcut(_ shortcut: GlobalShortcut,
-                                         owns nativeShortcut: GlobalShortcut) -> Bool {
-        guard shortcut.keyCode == nativeShortcut.keyCode else { return false }
-        if shortcut.modifiers.contains(.shift) {
-            return shortcut.modifiers == nativeShortcut.modifiers
-        }
-        return nativeShortcut.modifiers.subtracting(.shift) == shortcut.modifiers
     }
 
     static func isCurrentActivationGeneration(_ scheduled: UInt64,
@@ -2467,13 +2486,32 @@ enum SwitcherSupport {
         return letter
     }
 
-    static func filteredSearchIDs(records: [SwitcherSearchRecord], query: String) -> [String] {
-        let tokens = normalizedSearchTokens(query)
-        guard !tokens.isEmpty else { return records.map(\.id) }
-        return records.compactMap { record in
-            let haystack = normalizedSearchText([record.title, record.appName])
-            return tokens.allSatisfy { haystack.contains($0) } ? record.id : nil
+    static func refreshedTitles(_ items: [SwitcherItem], from updates: [SwitcherItem]) -> [SwitcherItem]? {
+        // Only the final report for an ID is authoritative, including when a
+        // different process has taken that number since this session opened.
+        var latest: [String: SwitcherItem] = [:]
+        for update in updates { latest[update.id] = update }
+        var revised = items
+        var changed = false
+        for (offset, original) in items.enumerated() {
+            guard let report = latest[original.id],
+                  report.pid == original.pid && report.windowOwnerPID == original.windowOwnerPID,
+                  report.title != original.title else { continue }
+            revised[offset].title = report.title
+            changed = true
         }
+        return changed ? revised : nil
+    }
+
+    static func filteredSearchIDs(records: [SwitcherSearchRecord], query: String) -> [String] {
+        let terms = normalizedSearchTokens(query)
+        guard !terms.isEmpty else { return records.map(\.id) }
+        var results: [String] = []
+        for record in records {
+            let text = normalizedSearchText([record.title, record.appName])
+            if terms.allSatisfy({ text.contains($0) }) { results.append(record.id) }
+        }
+        return results
     }
 
     static func searchSelectionIndex(itemIDs: [String],

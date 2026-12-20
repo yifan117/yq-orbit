@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Separate discovery, refresh snapshots and publication.
 
 import AppKit
 
@@ -137,26 +138,29 @@ final class SwitcherWindowInventory {
                              NSWorkspace.didWakeNotification]
         observers = notifications.map { name in
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                guard let self else { return }
-                if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
-                    if name == NSWorkspace.didTerminateApplicationNotification {
-                        self.remove(pid: app.processIdentifier)
-                    }
-                    if name == NSWorkspace.didActivateApplicationNotification {
-                        self.unlistedFocus = nil
-                        self.groupedSources.removeValue(forKey: app.processIdentifier)
-                    }
-                    self.invalidate(pid: app.processIdentifier)
-                } else if name == NSWorkspace.activeSpaceDidChangeNotification {
-                    self.checkSpaces(notified: true)
-                } else {
-                    self.invalidate()
-                }
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                self?.workspaceChanged(name, pid: app?.processIdentifier)
             }
         }
         screenObservers = observeScreenChanges()
         needsFullRefresh = true
         refresh()
+    }
+
+    private func workspaceChanged(_ name: Notification.Name, pid: pid_t?) {
+        guard let pid else {
+            if name == NSWorkspace.activeSpaceDidChangeNotification { checkSpaces(notified: true) }
+            else { invalidate() }
+            return
+        }
+        switch name {
+        case NSWorkspace.didTerminateApplicationNotification: remove(pid: pid)
+        case NSWorkspace.didActivateApplicationNotification:
+            unlistedFocus = nil
+            groupedSources[pid] = nil
+        default: break
+        }
+        invalidate(pid: pid)
     }
 
     private func observeScreenChanges(in center: NotificationCenter = .default) -> [NSObjectProtocol] {
@@ -228,9 +232,14 @@ final class SwitcherWindowInventory {
         // An older scan may publish while this shortcut's confirmation is queued.
         if let request = emptySelectionRefresh, request.generation == generation, !request.completed { return nil }
         let appPID = SwitcherSupport.appPID(forFrontmost: frontmostPID, items: remembered.items)
-        let focused = confirmedFocus ?? WindowUseTracker.shared.windows.first { id in
-            remembered.items.contains { $0.windowID == id && $0.pid == appPID && $0.isOnScreen && !$0.isMinimized }
+        func recentVisibleWindow() -> CGWindowID? {
+            let eligible = Set(remembered.items.compactMap { item -> CGWindowID? in
+                guard item.pid == appPID, item.isOnScreen, !item.isMinimized else { return nil }
+                return item.windowID
+            })
+            return WindowUseTracker.shared.windows.first(where: eligible.contains)
         }
+        let focused = confirmedFocus ?? recentVisibleWindow()
         let list = SwitcherWindowSelection.select(
             remembered: remembered,
             scope: scope,
@@ -262,23 +271,29 @@ final class SwitcherWindowInventory {
 
     var currentSpaceRevision: Int { spaces.revision }
 
+    private func discoverySnapshot() -> [UUID: CGWindowID] {
+        var snapshot = discoveriesForRefresh
+        for (window, ticket) in pendingWindowIDs { snapshot[ticket] = window }
+        return snapshot
+    }
+
     func groupedSource(frontmostPID: pid_t, representative: SwitcherItem) -> GroupedSource? {
         guard let fallback = representative.windowID else { return nil }
         let tracker = WindowUseTracker.shared
-        let hasDiscovery = !pendingWindowIDs.isEmpty || !discoveriesForRefresh.isEmpty
-        guard hasDiscovery || tracker.windows.first != fallback else { return nil }
-        var discoveries = discoveriesForRefresh
-        for (id, ticket) in pendingWindowIDs { discoveries[ticket] = id }
+        let discoveries = discoverySnapshot()
+        guard !discoveries.isEmpty || tracker.windows.first != fallback else { return nil }
         let focus = tracker.frontAppFocus(for: frontmostPID, appPID: representative.pid)
-        let source = GroupedSource(representative: representative, frontmostPID: frontmostPID, discoveries: discoveries)
-        if let unlistedFocus, unlistedFocus.frontmostPID == frontmostPID,
-           focus.latest?.confirmation == unlistedFocus.observation {
-            source.observedWindowID = discoveries[unlistedFocus.ticket]
-        } else if let observed = focus.latest, observed.wasObserved, observed.windowID != fallback,
-                  focus.windowID == observed.windowID || discoveries.values.contains(observed.windowID) {
-            // An unrelated discovery can still be pending when AX has already observed the source.
-            source.observedWindowID = observed.windowID
+        func observedSource() -> CGWindowID? {
+            if let pending = unlistedFocus, pending.frontmostPID == frontmostPID,
+               pending.observation == focus.latest?.confirmation {
+                return discoveries[pending.ticket]
+            }
+            guard let last = focus.latest, last.wasObserved, last.windowID != fallback,
+                  focus.windowID == last.windowID || discoveries.values.contains(last.windowID) else { return nil }
+            return last.windowID
         }
+        let source = GroupedSource(representative: representative, frontmostPID: frontmostPID, discoveries: discoveries)
+        source.observedWindowID = observedSource()
         guard source.pendingRequest != nil else { return nil }
         // onReady can open the session inside the scan that first lists the source.
         source.confirm(in: remembered.items, axFocus: remembered.focusedWindowIDsByOwner[frontmostPID],
@@ -293,33 +308,39 @@ final class SwitcherWindowInventory {
                                resume: @escaping (_ needsFocus: Bool) -> Void) -> Bool {
         // onReady will retry against the first snapshot if there is no discovery to wait for yet.
         guard isReady || !pendingWindowIDs.isEmpty || !discoveriesForRefresh.isEmpty else { return false }
-        let appPID = remembered.items.first { $0.windowOwnerPID == frontmostPID || $0.pid == frontmostPID }?.pid
-        let focus = WindowUseTracker.shared.frontAppFocus(for: frontmostPID, appPID: appPID)
-        if let observed = focus.latest, observed.wasObserved,
-           !remembered.items.contains(where: { $0.windowID == observed.windowID }),
-           pendingWindowIDs[observed.windowID] == nil, !discoveriesForRefresh.values.contains(observed.windowID) {
-            // An excluded inspector can remain focused across shortcut presses.
-            let probe = FocusProbe(frontmostPID: frontmostPID, confirmation: observed.confirmation, spaceRevision: spaces.revision)
-            if lastFocusProbe != probe {
-                lastFocusProbe = probe
-                discoveriesForRefresh[UUID()] = observed.windowID
-                invalidate(pid: appPID)
-            }
-        }
-        guard !pendingWindowIDs.isEmpty || !discoveriesForRefresh.isEmpty else { return false }
-        let ids = Set(pendingWindowIDs.keys).union(discoveriesForRefresh.values)
-        let tickets = Set(pendingWindowIDs.values).union(discoveriesForRefresh.keys)
+        probeUnlistedFocus(frontmostPID)
+
+        // Freeze both the tickets and the window IDs at key-down. Further
+        // discoveries belong to another selection.
+        let snapshot = discoverySnapshot()
+        guard !snapshot.isEmpty else { return false }
+        let tickets = Set(snapshot.keys)
+        let ids = Set(snapshot.values)
         discoveryWait = (tickets, isPending, { [weak self] in
             guard let self else { return }
-            let pid = SwitcherSupport.appPID(forFrontmost: frontmostPID, items: self.remembered.items)
-            let newSourceCandidate = self.remembered.items.contains {
-                $0.pid == pid && $0.isOnScreen && !$0.isMinimized && $0.windowID.map(ids.contains) == true
+            let items = self.remembered.items
+            let pid = SwitcherSupport.appPID(forFrontmost: frontmostPID, items: items)
+            let newSource = items.contains { item in
+                guard item.pid == pid, item.isOnScreen, !item.isMinimized, let id = item.windowID else { return false }
+                return ids.contains(id)
             }
-            resume(newSourceCandidate && SwitcherSupport.needsFocusedWindowLookup(frontmostPID: frontmostPID,
-                                                                                  items: self.remembered.items))
+            resume(newSource && SwitcherSupport.needsFocusedWindowLookup(frontmostPID: frontmostPID, items: items))
         })
         if pendingRefresh != nil { invalidatePendingRefresh() }
         return true
+    }
+
+    private func probeUnlistedFocus(_ pid: pid_t) {
+        let host = remembered.items.first { $0.windowOwnerPID == pid || $0.pid == pid }?.pid
+        guard let focus = WindowUseTracker.shared.frontAppFocus(for: pid, appPID: host).latest,
+              focus.wasObserved, pendingWindowIDs[focus.windowID] == nil,
+              !discoveriesForRefresh.values.contains(focus.windowID),
+              !remembered.items.contains(where: { $0.windowID == focus.windowID }) else { return }
+        let probe = FocusProbe(frontmostPID: pid, confirmation: focus.confirmation, spaceRevision: spaces.revision)
+        guard probe != lastFocusProbe else { return }
+        lastFocusProbe = probe
+        discoveriesForRefresh[UUID()] = focus.windowID
+        invalidate(pid: host)
     }
 
     private func finishDiscoveries(_ tickets: Set<UUID>) {
@@ -372,6 +393,17 @@ final class SwitcherWindowInventory {
             lastChange = now
         }
 
+        enum Action {
+            case skip, read, schedule(TimeInterval)
+        }
+
+        func change(at time: TimeInterval, pending: Bool) -> Action {
+            defer { lastChange = time }
+            if pending { return .skip }
+            if time - lastChange >= 0.5 || time >= nextRead { return .read }
+            return trailing == nil ? .schedule(nextRead - time) : .skip
+        }
+
         deinit { trailing?.cancel() }
     }
 
@@ -396,18 +428,17 @@ final class SwitcherWindowInventory {
             invalidate(appPID: item.pid)
             return
         }
-        let gap = now - burst.lastChange
-        burst.lastChange = now
-        guard !needsFullRefresh, !pendingPIDs.contains(item.pid) else { return }
-        // A quiet window starts fresh, even if a sibling window is spinning.
-        guard gap < 0.5, now < burst.nextRead else { invalidate(appPID: item.pid); return }
-        guard burst.trailing == nil else { return }
-        let work = DispatchWorkItem { [weak self, weak burst] in
-            guard let burst else { return }
-            self?.invalidate(appPID: burst.pid)
+        switch burst.change(at: now, pending: needsFullRefresh || pendingPIDs.contains(item.pid)) {
+        case .skip: return
+        case .read: invalidate(appPID: item.pid)
+        case .schedule(let delay):
+            let work = DispatchWorkItem { [weak self, weak burst] in
+                guard let burst else { return }
+                self?.invalidate(appPID: burst.pid)
+            }
+            burst.trailing = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
-        burst.trailing = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + (burst.nextRead - now), execute: work)
     }
 
     func invalidate(pid: pid_t? = nil) {
@@ -423,52 +454,45 @@ final class SwitcherWindowInventory {
     }
 
     private func receive(_ event: SwitcherWindowEvents.Event) {
-        let windowID: CGWindowID
+        func isLocal(_ id: CGWindowID) -> Bool {
+            NSApp.windows.contains { SwitcherWindowEvents.matchesWindowNumber($0.windowNumber, windowID: id) }
+        }
+        func known(_ id: CGWindowID) -> SwitcherItem? { remembered.items.first { $0.windowID == id } }
+
         switch event {
-        case .spacesChanged:
-            checkSpaces(notified: true)
-            return
-        case .membershipChanged:
-            invalidate()
-            return
+        case .spacesChanged: checkSpaces(notified: true)
+        case .membershipChanged: invalidate()
+        case .changed(let id):
+            guard !isLocal(id) else { return }
+            if let item = known(id) { invalidate(pid: item.pid) }
+            else { discover(id) }
+        case .focused(let id):
+            guard !isLocal(id) else { return }
+            unlistedFocus = nil
+            if let item = known(id) {
+                guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                      front == item.pid || front == item.windowOwnerPID else { return }
+                recordFocusBurst(id, pid: front)
+            } else {
+                discover(id)
+                guard let ticket = pendingWindowIDs[id],
+                      let front = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+                let observation = WindowUseTracker.shared.frontAppFocus(for: front).latest?.confirmation
+                unlistedFocus = (ticket, front, observation)
+            }
         case .destroyed(let id):
-            titleBursts.removeValue(forKey: id)
+            // Even local destruction must clear focus history before notifying clients.
+            titleBursts[id] = nil
             WindowUseTracker.shared.recordDestroyedWindow(id)
             discardFocusBurst(id)
             for source in groupedSources.values where source.observedWindowID == id { source.observedWindowID = nil }
             onRemoval?(.window(id))
-            windowID = id
-        case .changed(let id), .focused(let id):
-            windowID = id
-        }
-        guard !NSApp.windows.contains(where: { SwitcherWindowEvents.matchesWindowNumber($0.windowNumber, windowID: windowID) }) else {
-            return
-        }
-        let item = remembered.items.first { $0.windowID == windowID }
-        switch event {
-        case .focused:
-            unlistedFocus = nil
-            if let item,
-               let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
-               item.pid == frontPID || item.windowOwnerPID == frontPID {
-                recordFocusBurst(windowID, pid: frontPID)
-            } else if item == nil {
-                discover(windowID)
-                if let ticket = pendingWindowIDs[windowID],
-                   let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
-                    unlistedFocus = (ticket, pid, WindowUseTracker.shared.frontAppFocus(for: pid).latest?.confirmation)
-                }
-            }
-        case .destroyed:
-            destroyedDuringRefresh.insert(windowID)
-            remembered.items.removeAll { $0.windowID == windowID }
-            remembered.observedWindowIDs.remove(windowID)
+            guard !isLocal(id) else { return }
+            let item = known(id)
+            destroyedDuringRefresh.insert(id)
+            remembered.items.removeAll { $0.windowID == id }
+            remembered.observedWindowIDs.remove(id)
             if let item { invalidate(pid: item.pid) }
-        case .changed:
-            if let item { invalidate(pid: item.pid) }
-            else { discover(windowID) }
-        case .spacesChanged, .membershipChanged:
-            break
         }
     }
 
@@ -549,19 +573,21 @@ final class SwitcherWindowInventory {
             let regular = owner.flatMap { NSRunningApplication(processIdentifier: $0) }?.activationPolicy == .regular
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.lifetime == generation else { return }
-                self.pendingWindowIDs.removeValue(forKey: windowID)
-                if self.emptySelectionRefresh?.discoveries.remove(windowID) != nil,
-                   self.emptySelectionRefresh?.discoveries.isEmpty == true {
-                    self.invalidate()
-                }
-                guard layer == 0, let owner, owner != ProcessInfo.processInfo.processIdentifier else {
-                    self.finishDiscoveries([ticket])
-                    return
-                }
-                self.discoveriesForRefresh[ticket] = windowID
-                self.invalidate(pid: regular ? owner : nil)
+                self.acceptDiscovery(ticket, windowID: windowID, owner: layer == 0 ? owner : nil, regular: regular)
             }
         }
+    }
+
+    private func acceptDiscovery(_ ticket: UUID, windowID: CGWindowID, owner: pid_t?, regular: Bool) {
+        pendingWindowIDs[windowID] = nil
+        if emptySelectionRefresh?.discoveries.remove(windowID) != nil,
+           emptySelectionRefresh?.discoveries.isEmpty == true { invalidate() }
+        guard let owner, owner != ProcessInfo.processInfo.processIdentifier else {
+            finishDiscoveries([ticket])
+            return
+        }
+        discoveriesForRefresh[ticket] = windowID
+        invalidate(pid: regular ? owner : nil)
     }
 
     private func remove(pid: pid_t) {
@@ -570,16 +596,17 @@ final class SwitcherWindowInventory {
         onRemoval?(.process(pid))
         terminatedDuringRefresh.insert(pid)
         recordTerminatedWindows(of: pid, in: remembered)
-        let removed = remembered.items.filter { $0.pid == pid || $0.windowOwnerPID == pid }
-        let affectedPIDs = Set(removed.map(\.pid))
-        remembered.items.removeAll { $0.pid == pid || $0.windowOwnerPID == pid }
-        for item in removed {
-            if let windowID = item.windowID {
-                destroyedDuringRefresh.insert(windowID)
-                remembered.observedWindowIDs.remove(windowID)
-                discardFocusBurst(windowID)
-            }
+        var affectedPIDs = Set<pid_t>()
+        var retired: [CGWindowID] = []
+        remembered.items.removeAll { item in
+            guard item.pid == pid || item.windowOwnerPID == pid else { return false }
+            affectedPIDs.insert(item.pid)
+            if let id = item.windowID { retired.append(id) }
+            return true
         }
+        destroyedDuringRefresh.formUnion(retired)
+        remembered.observedWindowIDs.subtract(retired)
+        retired.forEach(discardFocusBurst)
         for affectedPID in affectedPIDs { invalidate(pid: affectedPID) }
     }
 
@@ -592,77 +619,86 @@ final class SwitcherWindowInventory {
         for id in ids { WindowUseTracker.shared.recordDestroyedWindow(id) }
     }
 
+    /// Each scan consumes only the work that was pending when it started.
+    /// A later change to the same PID must survive for the following scan.
+    private struct Scan {
+        let revision: Int
+        let selection: EmptySelectionRefresh?
+        let discoveries: Set<UUID>
+        let pids: Set<pid_t>?
+        let desktop: WindowEnumerator.Snapshot
+
+        func read(cancelled: @escaping () -> Bool) -> WindowEnumerator.WindowList? {
+            guard !cancelled() else { return nil }
+            let snapshot = WindowEnumerator.Snapshot(
+                accessibilityGranted: desktop.accessibilityGranted, runningApps: WindowEnumerator.runningApplications(),
+                ownWindowTitles: desktop.ownWindowTitles, screenFrames: desktop.screenFrames,
+                displayIDsByUUID: desktop.displayIDsByUUID)
+            guard let pids else {
+                return WindowEnumerator.rememberSwitcherWindows(snapshot: snapshot, isCancelled: cancelled)
+            }
+            var list = WindowEnumerator.WindowList(items: [], sourceItems: [])
+            for pid in pids {
+                guard !cancelled() else { return nil }
+                let part = WindowEnumerator.rememberSwitcherWindows(snapshot: snapshot, filterPID: pid,
+                                                                    isCancelled: cancelled)
+                list.items.append(contentsOf: part.items.filter { $0.pid == pid })
+                list.observedWindowIDs.formUnion(part.observedWindowIDs)
+                list.nativeFullscreenWindowIDs.formUnion(part.nativeFullscreenWindowIDs)
+                list.bundleIdentifiers.merge(part.bundleIdentifiers) { $1 }
+                list.accessibilityElements.merge(part.accessibilityElements) { $1 }
+                list.focusedWindowIDsByOwner.merge(part.focusedWindowIDsByOwner) { $1 }
+                list.activationSnapshot = part.activationSnapshot
+            }
+            return list
+        }
+    }
+
     private func refresh() {
-        guard let generation = lifetime, !refreshInFlight,
-              needsFullRefresh || !pendingPIDs.isEmpty else { return }
+        guard let generation = lifetime, !refreshInFlight, needsFullRefresh || !pendingPIDs.isEmpty else { return }
         pendingRefresh = nil
-        let spaceRevision = spaces.revision
-        let sessionRefresh = emptySelectionRefresh
-        let discoveries = Set(discoveriesForRefresh.keys)
+        let revision = spaces.revision
+        let selection = emptySelectionRefresh
+        let tickets = Set(discoveriesForRefresh.keys)
         let pids = needsFullRefresh ? nil : pendingPIDs
-        // Only a scan starting after the notification covers it. Changes
-        // during the scan must still get a follow-up, even for the same app.
-        let nextTitleRead = ProcessInfo.processInfo.systemUptime + 2
+        let nextRead = ProcessInfo.processInfo.systemUptime + 2
         for burst in titleBursts.values where pids?.contains(burst.pid) != false {
             burst.trailing?.cancel()
             burst.trailing = nil
-            burst.nextRead = nextTitleRead
+            burst.nextRead = nextRead
         }
         needsFullRefresh = false
         pendingPIDs = []
         destroyedDuringRefresh = []
         terminatedDuringRefresh = []
         refreshInFlight = true
-        let appKitSnapshot = WindowEnumerator.snapshot(includingRunningApps: false)
-        let isCancelled: () -> Bool = { [weak self] in
+        let scan = Scan(revision: revision, selection: selection, discoveries: tickets, pids: pids,
+                        desktop: WindowEnumerator.snapshot(includingRunningApps: false))
+        let cancelled = { [weak self] in
             guard let self else { return true }
             return self.lifetimeLock.withLock { self.lifetime != generation }
         }
         queue.async { [weak self] in
-            guard !isCancelled() else { return }
-            let snapshot = WindowEnumerator.Snapshot(
-                accessibilityGranted: appKitSnapshot.accessibilityGranted,
-                runningApps: WindowEnumerator.runningApplications(),
-                ownWindowTitles: appKitSnapshot.ownWindowTitles,
-                screenFrames: appKitSnapshot.screenFrames,
-                displayIDsByUUID: appKitSnapshot.displayIDsByUUID)
-            let result: WindowEnumerator.WindowList
-            if let pids {
-                var combined = WindowEnumerator.WindowList(items: [], sourceItems: [])
-                for pid in pids {
-                    guard !isCancelled() else { return }
-                    let part = WindowEnumerator.rememberSwitcherWindows(snapshot: snapshot, filterPID: pid, isCancelled: isCancelled)
-                    combined.items += part.items.filter { $0.pid == pid }
-                    combined.bundleIdentifiers.merge(part.bundleIdentifiers) { _, new in new }
-                    combined.nativeFullscreenWindowIDs.formUnion(part.nativeFullscreenWindowIDs)
-                    combined.observedWindowIDs.formUnion(part.observedWindowIDs)
-                    combined.accessibilityElements.merge(part.accessibilityElements) { _, new in new }
-                    combined.focusedWindowIDsByOwner.merge(part.focusedWindowIDsByOwner) { _, new in new }
-                    combined.activationSnapshot = part.activationSnapshot
-                }
-                result = combined
-            } else {
-                result = WindowEnumerator.rememberSwitcherWindows(snapshot: snapshot, isCancelled: isCancelled)
-            }
+            guard let result = scan.read(cancelled: cancelled) else { return }
             DispatchQueue.main.async {
-                guard let self, !isCancelled() else { return }
-                self.refreshInFlight = false
-                for pid in self.terminatedDuringRefresh { self.recordTerminatedWindows(of: pid, in: result) }
-                guard self.spaces.revision == spaceRevision else {
-                    self.refresh()
-                    return
-                }
-                if pids == nil, let sessionRefresh, sessionRefresh.discoveries.isEmpty,
-                   self.emptySelectionRefresh == sessionRefresh {
-                    self.emptySelectionRefresh?.completed = true
-                }
-                // onReady can be the shortcut's first turn on main, before its queued key handler.
-                self.adopt(result, replacing: pids, discoveries: discoveries)
-                for ticket in discoveries { self.discoveriesForRefresh.removeValue(forKey: ticket) }
-                self.finishDiscoveries(discoveries)
-                if self.needsFullRefresh || !self.pendingPIDs.isEmpty { self.invalidatePendingRefresh() }
+                guard let self, !cancelled() else { return }
+                self.complete(scan, with: result)
             }
         }
+    }
+
+    private func complete(_ scan: Scan, with result: WindowEnumerator.WindowList) {
+        refreshInFlight = false
+        for pid in terminatedDuringRefresh { recordTerminatedWindows(of: pid, in: result) }
+        guard spaces.revision == scan.revision else { refresh(); return }
+        if scan.pids == nil, let request = scan.selection, request.discoveries.isEmpty,
+           request == emptySelectionRefresh {
+            emptySelectionRefresh?.completed = true
+        }
+        adopt(result, replacing: scan.pids, discoveries: scan.discoveries)
+        for ticket in scan.discoveries { discoveriesForRefresh[ticket] = nil }
+        finishDiscoveries(scan.discoveries)
+        if needsFullRefresh || !pendingPIDs.isEmpty { invalidatePendingRefresh() }
     }
 
     private func invalidatePendingRefresh() {
@@ -693,13 +729,18 @@ final class SwitcherWindowInventory {
         }
         let refreshedItems = updated.items
         if let pids {
-            let retained = remembered.items.filter { !pids.contains($0.pid) }
-            updated.items = retained + updated.items
-            updated.bundleIdentifiers = remembered.bundleIdentifiers.merging(updated.bundleIdentifiers) { _, new in new }
-            let retainedIDs = Set(retained.compactMap(\.windowID))
-            updated.observedWindowIDs.formUnion(retainedIDs)
-            updated.nativeFullscreenWindowIDs.formUnion(remembered.nativeFullscreenWindowIDs.intersection(retainedIDs))
-            updated.accessibilityElements.merge(remembered.accessibilityElements.filter { retainedIDs.contains($0.key) }) { new, _ in new }
+            var retained: [SwitcherItem] = []
+            for item in remembered.items where !pids.contains(item.pid) {
+                retained.append(item)
+                guard let id = item.windowID else { continue }
+                updated.observedWindowIDs.insert(id)
+                if remembered.nativeFullscreenWindowIDs.contains(id) { updated.nativeFullscreenWindowIDs.insert(id) }
+                if updated.accessibilityElements[id] == nil {
+                    updated.accessibilityElements[id] = remembered.accessibilityElements[id]
+                }
+            }
+            updated.items.insert(contentsOf: retained, at: 0)
+            updated.bundleIdentifiers.merge(remembered.bundleIdentifiers) { current, _ in current }
         }
         let currentIDs = Set(updated.items.compactMap(\.windowID))
         titleBursts = titleBursts.filter { currentIDs.contains($0.key) }

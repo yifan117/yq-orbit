@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: Share panel layout and minimise retries, and route hover transitions by zone.
+// Modified by YQ Software Solutions on 2026-12-20. Unified close confirmation and reworked pointer, menu and Dock hit handling.
 
 import AppKit
 import ApplicationServices
@@ -268,33 +269,25 @@ final class DockPreviewService: ObservableObject {
     }
 
     private func close(_ item: SwitcherItem, quitAppOnClose: Bool) {
-        guard isVisible, let session = currentSession, session.isCurrent,
-              windows.contains(item),
-              let windowID = item.windowID
-        else { return }
-
-        DockPreviewSupport.performCloseAction(
-            quitAppOnClose: quitAppOnClose,
-            requestQuit: { [weak self] in
-                let accepted = requestDockPreviewApplicationQuit(session.app)
-                guard self?.currentSession === session else { return accepted }
-                if accepted { self?.endSession() }
-                return accepted
-            },
-            closeWindow: {
-                guard currentSession === session, session.isCurrent else { return }
-                WindowActivator.closeWindowIncludingHiddenState(item) { [weak self] didClose in
-                    guard didClose, let self, self.currentSession === session else { return }
-                    if self.selectedWindowID == windowID {
-                        self.selectedWindowID = nil
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-                        guard let self, self.currentSession === session else { return }
-                        self.finishClosing(item, windowID: windowID, attempt: 0)
-                    }
+        guard isVisible, let session = currentSession, session.isCurrent, windows.contains(item),
+              let id = item.windowID else { return }
+        let quit = { [weak self] in
+            let accepted = requestDockPreviewApplicationQuit(session.app)
+            guard self?.currentSession === session else { return accepted }
+            if accepted { self?.endSession() }
+            return accepted
+        }
+        DockPreviewSupport.performCloseAction(quitAppOnClose: quitAppOnClose, requestQuit: quit) {
+            guard currentSession === session, session.isCurrent else { return }
+            WindowActivator.closeWindowIncludingHiddenState(item) { [weak self] closed in
+                guard closed, let self, self.currentSession === session else { return }
+                if self.selectedWindowID == id { self.selectedWindowID = nil }
+                session.afterClose { [weak self] in
+                    guard self?.currentSession === session else { return }
+                    self?.finishClosing(item, windowID: id, attempt: 0)
                 }
             }
-        )
+        }
     }
 
     func toggleMinimized(_ item: SwitcherItem) {
@@ -359,28 +352,20 @@ final class DockPreviewService: ObservableObject {
         guard isDraggingWindow else { return }
         isDraggingWindow = false
         DockPreviewDragGhost.shared.end()
-
-        guard sessionIsCurrent, item.windowID != nil else {
-            endSession()
-            return
+        func place() -> Bool {
+            guard sessionIsCurrent, item.windowID != nil else { return false }
+            let pointer = NSEvent.mouseLocation
+            let display = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.withMouse
+            let corner = DockPreviewSupport.dragOrigin(pointer: pointer, windowSize: item.frame.size,
+                                                       visibleFrame: display?.visibleFrame ?? .zero)
+            return WindowActivator.place(item, origin: axPoint(fromAppKit: corner), pointer: pointer)
         }
-        let pointer = NSEvent.mouseLocation
-        let visibleFrame = (NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) }
-            ?? NSScreen.withMouse)?.visibleFrame ?? .zero
-        let origin = axPoint(fromAppKit: DockPreviewSupport.dragOrigin(
-            pointer: pointer,
-            windowSize: item.frame.size,
-            visibleFrame: visibleFrame
-        ))
-        let moved = WindowActivator.place(item, origin: origin, pointer: pointer)
+        let moved = place()
         endSession()
-        if moved {
-            WindowActivator.activate(
-                item,
-                handoffSourcePID: NSWorkspace.shared.frontmostApplication?.processIdentifier
-            )
-            WindowActivator.focusPlacedWindow(item)
-        }
+        guard moved else { return }
+        let source = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        WindowActivator.activate(item, handoffSourcePID: source)
+        WindowActivator.focusPlacedWindow(item)
     }
 
     func togglePinned() {
@@ -464,35 +449,27 @@ final class DockPreviewService: ObservableObject {
     }
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        let forwarded = Unmanaged.passUnretained(event)
+        let point: CGPoint
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            return Unmanaged.passUnretained(event)
-        }
-
-        let point = event.location
-        // The tap sees every mouse move on the whole screen, and nearly all of
-        // them happen far from the Dock with nothing open — paying a closure
-        // allocation and a main-queue hop for each one keeps the CPU warm all
-        // day. The tap's run-loop source lives on the main run loop, so this
-        // callback already runs on the main thread and may read panel state
-        // and settle those moves synchronously for free.
-        if type == .mouseMoved {
+            return forwarded
+        case .mouseMoved:
+            point = event.location
             if discardFarMouseMove(axPoint: point) {
                 cancelPendingMove()
-                return Unmanaged.passUnretained(event)
+                return forwarded
             }
-            guard admitMouseMove(axPoint: point) else {
-                return Unmanaged.passUnretained(event)
-            }
-        } else {
+            guard admitMouseMove(axPoint: point) else { return forwarded }
+        default:
+            point = event.location
             cancelPendingMove()
         }
-        let generation = pointerEventGeneration
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.pointerEventGeneration == generation else { return }
-            self.handleOnMain(type: type, axPoint: point)
+        DispatchQueue.main.async { [weak self, generation = pointerEventGeneration] in
+            if self?.pointerEventGeneration == generation { self?.handleOnMain(type: type, axPoint: point) }
         }
-        return Unmanaged.passUnretained(event)
+        return forwarded
     }
 
     /// The synchronous twin of handleMouseMoved's cheapest path: no session on
@@ -653,27 +630,21 @@ final class DockPreviewService: ObservableObject {
     }
 
     private func scheduleHideIfStillOutside() {
-        guard !isPinned, !isDraggingWindow else { return }
-        guard pendingHide == nil else { return }
+        guard !isPinned, !isDraggingWindow, pendingHide == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingHide = nil
-            guard let point = self.lastAppKitMousePoint,
-                  let axPoint = self.lastAXMousePoint else {
-                self.endSession()
-                return
+            let zone: Zone
+            if let point = self.lastAppKitMousePoint, let raw = self.lastAXMousePoint {
+                zone = self.currentZone(point: point, axPoint: raw)
+            } else {
+                zone = .outside
             }
-            switch self.currentZone(point: point, axPoint: axPoint) {
-            case .panel, .openingPath:
-                return
-            case .ownIcon:
-                // Closes only once the panel was actually used; an unentered
-                // panel keeps resting on its opener icon.
-                if self.hasEnteredPanel { self.endSession() }
-            case .otherIcon(let hit):
-                self.scheduleHover(hit, delay: DockPreviewSupport.switchDelay)
-            case .outside:
-                self.endSession()
+            switch zone {
+            case .otherIcon(let hit): self.scheduleHover(hit, delay: DockPreviewSupport.switchDelay)
+            case .ownIcon where self.hasEnteredPanel: self.endSession()
+            case .outside: self.endSession()
+            case .panel, .openingPath, .ownIcon: break
             }
         }
         pendingHide = work
@@ -879,45 +850,24 @@ final class DockPreviewService: ObservableObject {
     }
 
     private func finishClosing(_ item: SwitcherItem, windowID: CGWindowID, attempt: Int) {
-        guard isVisible, let session = currentSession, session.isCurrent,
-              session.pid == item.pid,
-              windows.contains(where: { $0.windowID == windowID })
-        else { return }
-
-        let refreshed = WindowEnumerator.listWindows(for: item.pid, maximumCount: 12)
-        guard currentSession === session else { return }
-        guard !refreshed.contains(where: { $0.windowID == windowID }) else {
-            guard attempt < 2 else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let self, self.currentSession === session else { return }
-                self.finishClosing(item, windowID: windowID, attempt: attempt + 1)
-            }
-            return
+        guard isVisible, let session = currentSession, session.isCurrent, session.pid == item.pid,
+              windows.contains(where: { $0.windowID == windowID }) else { return }
+        let gone = session.confirmClosed(windowID, for: item.pid, attempt: attempt,
+                                         valid: { currentSession === session }) { [weak self] in
+            guard self?.currentSession === session else { return }
+            self?.finishClosing(item, windowID: windowID, attempt: attempt + 1)
         }
-
-        applyClosedWindowRemoval(windowID)
+        if gone { applyClosedWindowRemoval(windowID) }
     }
 
     private func applyClosedWindowRemoval(_ closedWindowID: CGWindowID) {
-        let state = DockPreviewSupport.closeState(
-            afterRemoving: closedWindowID,
-            windowIDs: windows.compactMap(\.windowID),
-            selectedWindowID: selectedWindowID
-        )
-        let remaining = Set(state.remainingWindowIDs)
-
-        windows = windows.filter { item in
-            guard let windowID = item.windowID else { return false }
-            return remaining.contains(windowID)
-        }
-        previews = previews.filter { remaining.contains($0.key) }
+        let state = DockPreviewSupport.closeState(afterRemoving: closedWindowID,
+            windowIDs: windows.compactMap(\.windowID), selectedWindowID: selectedWindowID)
+        windows.removeAll { $0.windowID == nil || $0.windowID == closedWindowID }
+        let live = Set(state.remainingWindowIDs)
+        previews = previews.filter { live.contains($0.key) }
         selectedWindowID = state.selectedWindowID
-
-        if state.shouldEndSession {
-            endSession()
-        } else {
-            resizePanelForCurrentWindows()
-        }
+        if state.shouldEndSession { endSession() } else { resizePanelForCurrentWindows() }
     }
 
     // MARK: - Panel
@@ -949,44 +899,42 @@ final class DockPreviewService: ObservableObject {
     private func observePanelMenu() {
         guard menuObservers.isEmpty else { return }
         let center = NotificationCenter.default
-        let begin = center.addObserver(forName: NSMenu.didBeginTrackingNotification,
-                                       object: nil, queue: .main) { [weak self] note in
+        let begin = center.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil,
+                                       queue: .main) { [weak self] notification in
             guard let self, self.isRunning, let panel = self.panel, panel.isVisible,
                   !self.isDraggingWindow, self.trackingMenu == nil,
-                  let menu = note.object as? NSMenu, menu.supermenu == nil else { return }
-            if let window = NSApp.currentEvent?.window {
-                guard window === panel else { return }
-            } else {
-                guard panel.isDispatchingContextClick || panel.menu === menu
-                    || panel.contentView?.menu === menu else { return }
+                  let menu = notification.object as? NSMenu, menu.supermenu == nil else { return }
+
+            // An event identifies the sender when available. A programmatic
+            // menu also needs evidence that it belongs to this panel.
+            let local = (NSApp.currentEvent?.window).map { $0 === panel }
+                ?? (panel.isDispatchingContextClick || panel.menu === menu || panel.contentView?.menu === menu)
+            guard local, menu !== NSApp.mainMenu else { return }
+            for other in NSApp.windows where other !== panel {
+                if other.menu === menu || other.contentView?.menu === menu { return }
             }
-            // currentEvent can still be the last click in the hover panel
-            // when another window opens its own menu programmatically.
-            guard menu !== NSApp.mainMenu, !NSApp.windows.contains(where: {
-                $0 !== panel && ($0.menu === menu || $0.contentView?.menu === menu)
-            }) else { return }
             self.trackingMenu = menu
             self.hasEnteredPanel = true
             self.cancelPendingHide()
             self.cancelPendingHover()
             self.cancelPendingMove()
         }
-        let end = center.addObserver(forName: NSMenu.didEndTrackingNotification,
-                                     object: nil, queue: .main) { [weak self, weak begin] note in
-            guard let self, let begin, self.menuObservers.first === begin,
-                  let menu = note.object as? NSMenu, menu === self.trackingMenu else { return }
-            // Discard the queued selection click. AppKit can end tracking
-            // before sending the action, so let that action use its session
-            // before looking up the icon under the now stationary pointer.
+
+        let end = center.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil,
+                                     queue: .main) { [weak self, weak begin] notification in
+            guard let self, let begin, begin === self.menuObservers.first,
+                  let menu = notification.object as? NSMenu, self.trackingMenu === menu else { return }
             self.pointerEventGeneration &+= 1
             self.cancelPendingMove()
             self.trackingMenu = nil
-            let generation = self.pointerEventGeneration
-            RunLoop.main.perform(inModes: [.default]) { [weak self, weak begin] in
+            // The menu action runs before the next ordinary run-loop turn.
+            // Both observer and pointer ownership must survive that turn.
+            RunLoop.main.perform(inModes: [.default]) { [weak self, weak begin, stamp = self.pointerEventGeneration] in
                 guard let self, let begin, self.menuObservers.first === begin,
-                      self.pointerEventGeneration == generation,
-                      self.isRunning, self.isVisible, self.trackingMenu == nil else { return }
-                self.handleMouseMoved(self.axPoint(fromAppKit: NSEvent.mouseLocation))
+                      stamp == self.pointerEventGeneration, self.isRunning && self.isVisible,
+                      self.trackingMenu == nil else { return }
+                let location = self.axPoint(fromAppKit: NSEvent.mouseLocation)
+                self.handleMouseMoved(location)
             }
         }
         menuObservers = [begin, end]
@@ -1207,54 +1155,36 @@ final class DockPreviewService: ObservableObject {
     // MARK: - Dock hit testing
 
     private func dockHit(at axPoint: CGPoint) -> DockHit? {
-        guard let preferences = cachedPreferences ?? readDockPreferences(),
-              let dockPID = dockProcessID()
-        else { return nil }
-
-        // Asked only when a pass-through overlay covers the Dock, since only
-        // the system-wide element can tell whose it is. Its answer is reused
-        // when it turns out to be the Dock's.
-        var overlayHit: AXUIElement?
-        func systemWideHitProcessID() -> pid_t? {
-            guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),
-                                                   Float(axPoint.x), Float(axPoint.y),
-                                                   &overlayHit) == .success else { return nil }
-            return overlayHit.flatMap { pid(of: $0) }
+        guard let preferences = cachedPreferences ?? readDockPreferences(), let owner = dockProcessID() else {
+            return nil
         }
+        var verified: AXUIElement?
+        // An overlapping window requires a system hit test. Reuse the
+        // element so a second lookup cannot select a different tile.
+        let owns = DockClickSupport.dockOwnsPoint(axPoint, windows: WindowServerSupport.onScreenWindows(),
+            dockProcessID: owner, dockLayer: Int(CGWindowLevelForKey(.dockWindow)), ownProcessID: getpid()) {
+                let status = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),
+                                                              Float(axPoint.x), Float(axPoint.y), &verified)
+                guard status == .success, let verified else { return nil }
+                return self.pid(of: verified)
+            }
+        guard owns, let hit = verified ?? dockElement(at: axPoint, dockPID: owner) else { return nil }
 
-        guard DockClickSupport.dockOwnsPoint(
-            axPoint,
-            windows: WindowServerSupport.onScreenWindows(),
-            dockProcessID: dockPID,
-            dockLayer: Int(CGWindowLevelForKey(.dockWindow)),
-            ownProcessID: getpid(),
-            accessibilityHitProcessID: systemWideHitProcessID
-        ), let element = overlayHit ?? dockElement(at: axPoint, dockPID: dockPID) else { return nil }
-
-        // Resolving by bundle comes first, for the whole chain. Only a tile
-        // names a process, while the labels below read the same across the
-        // tiles of an app that runs as several processes: letting a label match
-        // answer first would collapse those tiles onto one instance and, by
-        // returning here, keep the tile itself from ever being asked. Taking
-        // the frame from the element that resolved also pins the panel to the
-        // icon rather than to whatever sat under the pointer inside it.
-        let chain = elementAndParents(from: element).filter { pid(of: $0) == dockPID }
-        for candidate in chain {
-            switch DockTileResolver.resolution(forTile: candidate) {
-            case .instance(let app):
-                guard let frame = appKitFrame(of: candidate) else { continue }
-                return DockHit(app: app, iconFrame: frame, preferences: preferences)
-            case .unpaired:
-                return nil
-            case .unknown:
-                continue
+        let chain = elementAndParents(from: hit).filter { pid(of: $0) == owner }
+        // A known unpaired tile is conclusive. Labels can be ambiguous
+        // between processes and are only a fallback for the entire chain.
+        for node in chain {
+            let resolution = DockTileResolver.resolution(forTile: node)
+            if case .unpaired = resolution { return nil }
+            if case .instance(let instance) = resolution, let icon = appKitFrame(of: node) {
+                return DockHit(app: instance, iconFrame: icon, preferences: preferences)
             }
         }
-        for candidate in chain {
-            guard let frame = appKitFrame(of: candidate),
-                  let app = applicationByLabel(forDockElement: candidate)
-            else { continue }
-            return DockHit(app: app, iconFrame: frame, preferences: preferences)
+        for node in chain {
+            guard let icon = appKitFrame(of: node) else { continue }
+            if let match = applicationByLabel(forDockElement: node) {
+                return DockHit(app: match, iconFrame: icon, preferences: preferences)
+            }
         }
         return nil
     }
@@ -1448,6 +1378,21 @@ fileprivate final class DockPreviewTarget {
         pid = app.processIdentifier
     }
 
+    func afterClose(_ completion: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: completion)
+    }
+
+    // Both panel types wait for the app to publish a new inventory. AX can
+    // re-enter the run loop, so recheck ownership before acting on it.
+    func confirmClosed(_ id: CGWindowID, for pid: pid_t, attempt: Int,
+                       valid: () -> Bool, retry: @escaping () -> Void) -> Bool {
+        let observed = WindowEnumerator.listWindows(for: pid, maximumCount: 12)
+        guard valid() else { return false }
+        if observed.allSatisfy({ $0.windowID != id }) { return true }
+        if attempt < 2 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: retry) }
+        return false
+    }
+
     static func inventory(for pid: pid_t) -> [SwitcherItem] {
         let items = WindowEnumerator.listWindowsForDockPreview(for: pid, maximumCount: 12)
         let creation = UserDefaults.standard.bool(forKey: DefaultsKey.dockPreviewOrderByCreation)
@@ -1601,27 +1546,19 @@ final class DockPreviewPinnedPanel: ObservableObject, Identifiable {
     }
 
     private func close(_ item: SwitcherItem, quitAppOnClose: Bool) {
-        guard canUseTarget(), windows.contains(item),
-              let windowID = item.windowID
-        else { return }
-
-        DockPreviewSupport.performCloseAction(
-            quitAppOnClose: quitAppOnClose,
-            requestQuit: { [weak self, target] in
-                let accepted = requestDockPreviewApplicationQuit(target.app)
-                if accepted { self?.closePreviewPanel() }
-                return accepted
-            },
-            closeWindow: {
-                guard canUseTarget() else { return }
-                WindowActivator.closeWindowIncludingHiddenState(item) { [weak self] didClose in
-                    guard didClose else { return }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-                        self?.finishClosing(item, windowID: windowID, attempt: 0)
-                    }
-                }
+        guard canUseTarget(), windows.contains(item), let id = item.windowID else { return }
+        let quit = { [weak self, target] in
+            let accepted = requestDockPreviewApplicationQuit(target.app)
+            if accepted { self?.closePreviewPanel() }
+            return accepted
+        }
+        DockPreviewSupport.performCloseAction(quitAppOnClose: quitAppOnClose, requestQuit: quit) {
+            guard canUseTarget() else { return }
+            WindowActivator.closeWindowIncludingHiddenState(item) { [weak self] closed in
+                guard closed else { return }
+                self?.target.afterClose { [weak self] in self?.finishClosing(item, windowID: id, attempt: 0) }
             }
-        )
+        }
     }
 
     func toggleMinimized(_ item: SwitcherItem) {
@@ -1735,27 +1672,15 @@ final class DockPreviewPinnedPanel: ObservableObject, Identifiable {
 
     private func finishClosing(_ item: SwitcherItem, windowID: CGWindowID, attempt: Int) {
         guard canUseTarget(), windows.contains(where: { $0.windowID == windowID }) else { return }
-
-        let refreshed = WindowEnumerator.listWindows(for: item.pid, maximumCount: 12)
-        guard !invalidated else { return }
-        guard !refreshed.contains(where: { $0.windowID == windowID }) else {
-            guard attempt < 2 else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.finishClosing(item, windowID: windowID, attempt: attempt + 1)
-            }
-            return
+        let gone = target.confirmClosed(windowID, for: item.pid, attempt: attempt,
+                                        valid: { !invalidated }) { [weak self] in
+            self?.finishClosing(item, windowID: windowID, attempt: attempt + 1)
         }
-
+        guard gone else { return }
         windows.removeAll { $0.windowID == windowID }
         previews.removeValue(forKey: windowID)
-        if selectedWindowID == windowID {
-            selectedWindowID = windows.first?.windowID
-        }
-        if windows.isEmpty {
-            closePreviewPanel()
-        } else {
-            resizePanel()
-        }
+        if selectedWindowID == windowID { selectedWindowID = windows.first?.windowID }
+        if windows.isEmpty { closePreviewPanel() } else { resizePanel() }
     }
 
     private func resizePanel() {

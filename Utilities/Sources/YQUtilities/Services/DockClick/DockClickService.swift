@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: Separate Dock press decisions, action dispatch and bounded menu inspection.
+// Modified by YQ Software Solutions on 2026-12-20. Shared minimized-state repairs and rebuilt batch restore focus selection.
 
 import AppKit
 import ApplicationServices
@@ -356,37 +357,34 @@ final class DockClickService {
         cancelSweep(pid: pid)
         let work = DispatchWorkItem { [weak self] in
             self?.pendingSweeps.removeValue(forKey: pid)
-            // Read before hopping off the main thread: whether the app kept
-            // the front seat decides if a swept straggler may take focus.
-            let appIsFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-            let value: CFBoolean = minimized ? kCFBooleanTrue : kCFBooleanFalse
+            let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            let focus = frontmost && !minimized ? refocus : nil
             DispatchQueue.global(qos: .userInteractive).async {
-                // != also sweeps windows whose state cannot be read (nil):
-                // setting an already-correct state is a no-op, while skipping
-                // an unreadable one leaves Java app windows behind (#200).
-                var sweptRestoreStraggler = false
-                for window in targets where Self.isMinimized(window) != minimized {
-                    AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, value)
-                    sweptRestoreStraggler = !minimized
-                }
-                // A straggler the sweep re-opened animates in on top of the
-                // window the restore pinned focus to, splitting stacking and
-                // focus again (issue #357) — re-pin, but only while the app is
-                // still frontmost, so a user who moved elsewhere during the
-                // settle delay is never yanked back. `refocus` is nil when the
-                // restore could not name a front window; correcting toward a
-                // guess would be the same mistake, so the stacking is left
-                // alone.
-                guard sweptRestoreStraggler, appIsFrontmost,
-                      let front = refocus, Self.isMinimized(front) == false else { return }
-                let app = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(app, 0.35)
-                AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, front)
-                AXUIElementPerformAction(front, kAXRaiseAction as CFString)
+                guard Self.correctWindowStates(targets, minimized: minimized),
+                      let focus, Self.isMinimized(focus) == false else { return }
+                // A late restore can obscure the known front window.
+                let root = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(root, 0.35)
+                AXUIElementSetAttributeValue(root, kAXFocusedWindowAttribute as CFString, focus)
+                AXUIElementPerformAction(focus, kAXRaiseAction as CFString)
             }
         }
         pendingSweeps[pid] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    // Unreadable states also require a write. Report whether the sweep
+    // attempted any repair so an idle batch never changes focus.
+    @discardableResult
+    private static func correctWindowStates(_ windows: [AXUIElement], minimized: Bool) -> Bool {
+        let value: CFBoolean = minimized ? kCFBooleanTrue : kCFBooleanFalse
+        var attempted = false
+        for window in windows {
+            if isMinimized(window) == minimized { continue }
+            attempted = true
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, value)
+        }
+        return attempted
     }
 
     /// Disarms the app's pending sweep and drops it, so a cancelled work item
@@ -407,36 +405,22 @@ final class DockClickService {
     }
 
     private func postMinimizeAll(pid: pid_t, fallbackWindows: [AXUIElement], actionTime: CFAbsoluteTime) {
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            // Pressing the app's own Minimize All menu item beats synthesizing
-            // ⌥⌘M: it targets the right app even if focus shifts, skips every
-            // event tap in between, and is layout-independent (kVK_ANSI_M is a
-            // physical key — on AZERTY it doesn't type an M at all).
-            switch Self.handleMinimizeMenu(pid: pid) {
-            case .performed:
-                // A short beat later, windows an untruthful or plain-Minimize
-                // action left up get the per-window set after all. The menu
-                // walk above can take longer than the whole toggle gap, so
-                // this has to re-check that the minimize is still the app's
-                // current action: firing it blind would re-minimize a batch a
-                // restore click had already brought back, with nothing left
-                // to undo it.
-                DispatchQueue.main.asyncAfter(deadline: .now() + DockClickSupport.minimizeMenuVerifyDelay) {
-                    guard let self, self.lastAction[pid]?.time == actionTime else { return }
-                    DispatchQueue.global(qos: .userInteractive).async {
-                        for window in fallbackWindows where Self.isMinimized(window) != true {
-                            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString,
-                                                         kCFBooleanTrue)
-                        }
-                    }
-                }
-            case .shortcutUnsafe:
+        let worker = DispatchQueue.global(qos: .userInteractive)
+        worker.async { [weak self] in
+            let outcome = Self.handleMinimizeMenu(pid: pid)
+            guard case .performed = outcome else {
                 Self.setMinimized(true, windows: fallbackWindows)
-            case .unavailable:
-                Self.setMinimized(true, windows: fallbackWindows)
-                DispatchQueue.main.async {
-                    Self.postMinimizeAllShortcut()
+                if case .unavailable = outcome {
+                    DispatchQueue.main.async { Self.postMinimizeAllShortcut() }
                 }
+                return
+            }
+            // An application can accept a menu action but leave some
+            // windows open. A newer click supersedes this verification.
+            let due = DispatchTime.now() + DockClickSupport.minimizeMenuVerifyDelay
+            DispatchQueue.main.asyncAfter(deadline: due) {
+                guard let self, self.lastAction[pid]?.time == actionTime else { return }
+                worker.async { Self.correctWindowStates(fallbackWindows, minimized: true) }
             }
         }
     }
@@ -577,53 +561,40 @@ final class DockClickService {
                                     frontToBack: [CGWindowID],
                                     actionTime: CFAbsoluteTime) {
         guard !targets.isEmpty else {
-            // An AX-blind app (issue #200) reaches a restore with nothing to
-            // restore: its windows never made it into either list. The click
-            // was swallowed, so the Dock will not act either — bring the app
-            // forward or the icon looks dead.
             Self.activate(pid: pid)
             return
         }
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            let axApp = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(axApp, 0.35)
+            let root = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(root, 0.35)
             let ids = targets.map { AXWindowResolver.windowID(for: $0) }
-            // Without a captured order (the app was minimized by other means)
-            // the app's own main window is the best guess at where the user
-            // left off.
-            let preferredFront = frontToBack.isEmpty
-                ? DockAccessibility.element(axApp, kAXMainWindowAttribute as String)
-                    .flatMap(AXWindowResolver.windowID)
-                : nil
-            let sequence = DockClickSupport.restoreSequence(ids: ids,
-                                                            frontToBack: frontToBack,
-                                                            preferredFront: preferredFront)
-            guard let frontSlot = sequence.last else {
+            var fallback: CGWindowID?
+            if frontToBack.isEmpty, let main = DockAccessibility.element(root, kAXMainWindowAttribute as String) {
+                fallback = AXWindowResolver.windowID(for: main)
+            }
+            let slots = DockClickSupport.restoreSequence(ids: ids, frontToBack: frontToBack, preferredFront: fallback)
+            guard let last = slots.last else {
                 Self.activate(pid: pid)
                 return
             }
-            let ordered = sequence.map { targets[$0] }
-            let available = Set(ids.compactMap { $0 })
-            let known = frontToBack.first(where: available.contains) ?? preferredFront
-            let front = targets[frontSlot]
-            // Only force focus when the last restoration matches evidence
-            // from the captured stack or the app's main window.
-            let pinnedFront = known.flatMap { ids[frontSlot] == $0 ? front : nil }
-            ordered.dropLast().forEach(Self.restore)
-            Self.activate(pid: pid)
-            Self.restore(front)
-            if let pinnedFront {
-                AXUIElementSetAttributeValue(axApp, kAXMainWindowAttribute as CFString, pinnedFront)
-                AXUIElementSetAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, pinnedFront)
+            // The restore sequence puts all unknown windows first. Its
+            // last ID therefore suffices to establish whether focus is known.
+            let pinned = ids[last].flatMap { id in
+                (frontToBack.contains(id) || id == fallback) ? targets[last] : nil
             }
-
+            let ordered = slots.map { targets[$0] }
+            for window in ordered.dropLast() { Self.restore(window) }
+            Self.activate(pid: pid)
+            Self.restore(targets[last])
+            if let pinned {
+                for key in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+                    AXUIElementSetAttributeValue(root, key as CFString, pinned)
+                }
+            }
             DispatchQueue.main.async {
-                // Only the click that started this walk may schedule its
-                // sweep: if another action for the app clicked in meanwhile,
-                // its sweep owns the direction now.
                 guard let self, self.lastAction[pid]?.time == actionTime else { return }
                 self.scheduleSweep(pid: pid, targets: ordered, minimized: false,
-                                   delay: DockClickSupport.restoreSweepDelay, refocus: pinnedFront)
+                                   delay: DockClickSupport.restoreSweepDelay, refocus: pinned)
             }
         }
     }
@@ -782,13 +753,10 @@ final class DockClickService {
     /// order. AX-free and cheap, and the only place the real stacking can be
     /// read: the AX windows array does not reliably report it.
     private static func onScreenWindowIDs(pid: pid_t) -> [CGWindowID] {
-        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                    kCGNullWindowID) as? [[String: Any]] else { return [] }
-        return info.compactMap { entry -> CGWindowID? in
+        WindowServerSupport.onScreenWindowInfo().compactMap { entry in
             guard entry[kCGWindowOwnerPID as String] as? pid_t == pid,
-                  entry[kCGWindowLayer as String] as? Int == 0,
-                  let number = entry[kCGWindowNumber as String] as? CGWindowID else { return nil }
-            return number
+                  entry[kCGWindowLayer as String] as? Int == 0 else { return nil }
+            return entry[kCGWindowNumber as String] as? CGWindowID
         }
     }
 

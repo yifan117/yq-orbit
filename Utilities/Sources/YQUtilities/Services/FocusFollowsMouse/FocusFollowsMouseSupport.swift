@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ Software Solutions, 2026-12-20. Associate retry timing with the active hover evaluation.
+// YQ Software Solutions, 2026-12-20. Share visibility and geometry filtering between window and desktop hit tests.
 
 import ApplicationServices
 import CoreGraphics
@@ -25,30 +26,28 @@ enum FocusFollowsMouseSupport {
                                     clickThroughWindowIDs: Set<CGWindowID>,
                                     query: (pid_t) -> Result?) -> Result? {
         guard pointerWindowID != kCGNullWindowID else { return nil }
-        for window in windows {
-            guard let bounds = WindowServerSupport.bounds(from: window),
-                  bounds.contains(point),
-                  (window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0
-            else { continue }
-
-            guard let processID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  processID > 0 else { return nil }
-            if processID == ownProcessID {
-                guard let windowID = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                      clickThroughWindowIDs.contains(windowID) else { return nil }
-                continue
+        // Select in server order. An opaque local window or an unknown owner
+        // blocks the query even if the receiving window appears further down.
+        for info in windows where coversPointer(info, at: point) {
+            let owner = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+            switch owner {
+            case ...0: return nil
+            case ownProcessID:
+                guard let id, clickThroughWindowIDs.contains(id) else { return nil }
+            default:
+                if id != pointerWindowID { continue }
+                guard let layer = info[kCGWindowLayer as String] as? NSNumber,
+                      MouseAppExceptionSupport.appWindowLayers.contains(layer.intValue) else { return nil }
+                return query(owner)
             }
-            guard (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value == pointerWindowID
-            else { continue }
-            // The Dock, the menu bar, a banner and the desktop are not what
-            // hover follows, and neither is the app behind them, since the
-            // pointer is on them and not on it.
-            guard let layer = (window[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  MouseAppExceptionSupport.appWindowLayers.contains(layer)
-            else { return nil }
-            return query(processID)
         }
         return nil
+    }
+
+    private static func coversPointer(_ info: [String: Any], at point: CGPoint) -> Bool {
+        let opacity = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+        return opacity > 0 && WindowServerSupport.bounds(from: info)?.contains(point) == true
     }
 
     static func shouldActivate(targetWindowID: CGWindowID,
@@ -119,8 +118,7 @@ enum FocusFollowsMouseSupport {
         for info in windows {
             guard (info[kCGWindowOwnerPID as String] as? pid_t) == ownerPID,
                   (info[kCGWindowLayer as String] as? Int) == level,
-                  (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
-                  WindowServerSupport.bounds(from: info)?.contains(point) == true,
+                  coversPointer(info, at: point),
                   let id = info[kCGWindowNumber as String] as? CGWindowID, id != kCGNullWindowID
             else { continue }
             return id

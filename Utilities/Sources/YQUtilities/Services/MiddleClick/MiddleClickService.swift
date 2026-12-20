@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ Software Solutions, 2026-12-20. Separate tap measurement, press ownership and frame sampling.
+// YQ Software Solutions, 2026-12-20. Roll back partial hotplug registrations and snapshot release ownership under the lock.
 
 import AppKit
 import ApplicationServices
@@ -105,11 +106,11 @@ final class MiddleClickService: ObservableObject {
                                                     defaults: defaults).contains(where: \.trackpadTap),
             middleClickTapFingers: tap)
         tapStateLock.withLock { middleClickOn = enabled }
-        stateLock.lock()
-        tapFingers = tap
-        radialMenuTapFingers = radialMenuTap
-        resetTapCandidateLocked()
-        stateLock.unlock()
+        stateLock.withLock {
+            tapFingers = tap
+            radialMenuTapFingers = radialMenuTap
+            resetTapCandidateLocked()
+        }
         refreshDragGestureConflict()
         if SessionActivitySupport.tapShouldRun(
             featureWanted: enabled || radialMenuTap > 0,
@@ -142,15 +143,16 @@ final class MiddleClickService: ObservableObject {
     /// conflict belong on the main thread, never in the path of a click. A
     /// stale answer refreshes behind the press and applies to the next one.
     private func dragGestureEnabled(now: TimeInterval) -> Bool {
-        dragLock.lock()
-        let cache = dragGestureCache
-        let needsRefresh = now - cache.readAt > 2 && !dragGestureRefreshScheduled
-        if needsRefresh { dragGestureRefreshScheduled = true }
-        dragLock.unlock()
-        if needsRefresh {
+        let snapshot = dragLock.withLock { () -> (enabled: Bool, refresh: Bool) in
+            let stale = now - dragGestureCache.readAt > 2
+            guard stale, !dragGestureRefreshScheduled else { return (dragGestureCache.enabled, false) }
+            dragGestureRefreshScheduled = true
+            return (dragGestureCache.enabled, true)
+        }
+        if snapshot.refresh {
             DispatchQueue.main.async { [weak self] in self?.refreshDragGestureConflict() }
         }
-        return cache.enabled
+        return snapshot.enabled
     }
 
     private static func systemThreeFingerDragEnabled() -> Bool {
@@ -180,16 +182,13 @@ final class MiddleClickService: ObservableObject {
             return
         }
 
+        let buttons: [CGEventType] = [.leftMouseDown, .leftMouseUp, .leftMouseDragged,
+                                      .rightMouseDown, .rightMouseUp, .rightMouseDragged]
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: CGEventMask(1 << CGEventType.leftMouseDown.rawValue)
-                | CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
-                | CGEventMask(1 << CGEventType.leftMouseDragged.rawValue)
-                | CGEventMask(1 << CGEventType.rightMouseDown.rawValue)
-                | CGEventMask(1 << CGEventType.rightMouseUp.rawValue)
-                | CGEventMask(1 << CGEventType.rightMouseDragged.rawValue),
+            eventsOfInterest: buttons.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) },
             callback: { _, type, event, userInfo in
                 guard let userInfo else { return Unmanaged.passUnretained(event) }
                 let service = Unmanaged<MiddleClickService>.fromOpaque(userInfo).takeUnretainedValue()
@@ -235,12 +234,12 @@ final class MiddleClickService: ObservableObject {
             lastTransformEnd = nil
             suppressedButtonSequence = false
         }
-        stateLock.lock()
-        fingerCount = 0
-        lastFrameUptime = 0
-        fingerCountSince = 0
-        resetTapCandidateLocked()
-        stateLock.unlock()
+        stateLock.withLock {
+            fingerCount = 0
+            lastFrameUptime = 0
+            fingerCountSince = 0
+            resetTapCandidateLocked()
+        }
         isRunning = false
         touchDeviceMissing = false
     }
@@ -298,6 +297,13 @@ final class MiddleClickService: ObservableObject {
         IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
         let context = Unmanaged.passUnretained(self).toOpaque()
         var iterators: [io_iterator_t] = []
+        var installed = false
+        defer {
+            if !installed {
+                for iterator in iterators { IOObjectRelease(iterator) }
+                IONotificationPortDestroy(port)
+            }
+        }
         for notification in [kIOFirstMatchNotification, kIOTerminatedNotification] {
             var iterator: io_iterator_t = 0
             let result = IOServiceAddMatchingNotification(
@@ -317,8 +323,6 @@ final class MiddleClickService: ObservableObject {
             )
             guard result == KERN_SUCCESS else {
                 if iterator != 0 { IOObjectRelease(iterator) }
-                for registered in iterators { IOObjectRelease(registered) }
-                IONotificationPortDestroy(port)
                 return
             }
             // Drain the existing devices or the notification never arms.
@@ -329,6 +333,7 @@ final class MiddleClickService: ObservableObject {
         }
         hotplugPort = port
         hotplugIterators = iterators
+        installed = true
     }
 
     private func removeObservers() {
@@ -384,16 +389,13 @@ final class MiddleClickService: ObservableObject {
             // Nothing is synthesized over an app on the exception list.
             guard !MouseAppExceptions.shared.excludesPointerTarget(.middleClick, at: position) else { return }
             let source = CGEventSource(stateID: .hidSystemState)
-            guard let down = CGEvent(mouseEventSource: source,
-                                     mouseType: .otherMouseDown,
-                                     mouseCursorPosition: position,
-                                     mouseButton: .center),
-                  let up = CGEvent(mouseEventSource: source,
-                                   mouseType: .otherMouseUp,
-                                   mouseCursorPosition: position,
-                                   mouseButton: .center) else { return }
-            down.setIntegerValueField(.mouseEventClickState, value: 1)
-            up.setIntegerValueField(.mouseEventClickState, value: 1)
+            func click(_ type: CGEventType) -> CGEvent? {
+                let event = CGEvent(mouseEventSource: source, mouseType: type,
+                                    mouseCursorPosition: position, mouseButton: .center)
+                event?.setIntegerValueField(.mouseEventClickState, value: 1)
+                return event
+            }
+            guard let down = click(.otherMouseDown), let up = click(.otherMouseUp) else { return }
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
             self.tapStateLock.withLock {
@@ -522,16 +524,15 @@ final class MiddleClickService: ObservableObject {
     /// A transformed down must always get its matching middle-button up, even
     /// when the native release was lost or the event tap is being torn down.
     private func releaseHeldMiddleButton() {
-        tapStateLock.lock()
-        suppressedButtonSequence = false
-        guard middleButtonHeld else {
-            tapStateLock.unlock()
-            return
+        let release = tapStateLock.withLock { () -> (held: Bool, pid: pid_t?) in
+            suppressedButtonSequence = false
+            guard middleButtonHeld else { return (false, nil) }
+            defer { middleButtonTargetPID = nil }
+            middleButtonHeld = false
+            return (true, middleButtonTargetPID)
         }
-        middleButtonHeld = false
-        let targetPID = middleButtonTargetPID
-        middleButtonTargetPID = nil
-        tapStateLock.unlock()
+        guard release.held else { return }
+        let targetPID = release.pid
         let position = CGEvent(source: nil)?.location ?? .zero
         let event = CGEvent(mouseEventSource: CGEventSource(stateID: .hidSystemState),
                             mouseType: .otherMouseUp,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ Software Solutions, 2026-12-20. Use transactional journal updates and stop matching at a second fallback device.
+// YQ Software Solutions, 2026-12-20. Collect verified restores before pruning the journal and defer fallback property reads.
 
 import Darwin
 import Foundation
@@ -18,26 +19,22 @@ enum MouseAccelerationRecovery {
 
     static func restorePending(using client: IOHIDEventSystemClient,
                                preservingConnectedEntries: Bool = false) -> Bool {
-        guard var journal = loadJournal(),
-              let services = services(using: client) else { return false }
-
-        var servicesByID: [UInt64: IOHIDServiceClient] = [:]
-        for service in services {
-            guard let id = registryID(of: service) else { continue }
-            servicesByID[id] = service
+        guard var journal = loadJournal(), let devices = services(using: client) else { return false }
+        let indexed = devices.reduce(into: [UInt64: IOHIDServiceClient]()) { result, device in
+            if let id = registryID(of: device) { result[id] = device }
         }
-        let reservedRegistryIDs = Set(journal.entries.map(\.registryID))
-        let connectedDevices = preservingConnectedEntries ? servicesByID.compactMapValues(identity(of:)) : [:]
-
-        for entry in journal.entriesToRestore(preserving: connectedDevices) {
-            guard let service = service(for: entry,
-                                        in: services,
-                                        servicesByID: servicesByID,
-                                        reservedRegistryIDs: reservedRegistryIDs) else { continue }
-            if setAndVerify(entry.original, key: entry.key, on: service) {
-                journal.remove(registryID: entry.registryID)
+        let connected = preservingConnectedEntries ? indexed.compactMapValues(identity(of:)) : [:]
+        // Reserve all original IDs for the entire pass. A successful restore
+        // must not make its device eligible for a second entry's fallback.
+        let reserved = Set(journal.entries.map(\.registryID))
+        var restored = Set<UInt64>()
+        for entry in journal.entriesToRestore(preserving: connected) {
+            if let device = service(for: entry, in: devices, servicesByID: indexed, reservedRegistryIDs: reserved),
+               restore(entry, on: device) {
+                restored.insert(entry.registryID)
             }
         }
+        journal.entries.removeAll { restored.contains($0.registryID) }
         return writeJournal(journal) && journal.entries.isEmpty
     }
 
@@ -108,18 +105,12 @@ enum MouseAccelerationRecovery {
     static func captureEntry(for service: IOHIDServiceClient,
                              registryID: UInt64,
                              identity: MouseAccelerationDeviceIdentity) -> MouseAccelerationRecoveryEntry? {
-        if let value = storedValue(for: MouseAccelerationSupport.linearScalingKey, on: service) {
-            return MouseAccelerationRecoveryEntry(registryID: registryID,
-                                                  identity: identity,
-                                                  key: MouseAccelerationSupport.linearScalingKey,
-                                                  original: value)
+        func capture(_ key: String) -> MouseAccelerationRecoveryEntry? {
+            storedValue(for: key, on: service).map {
+                MouseAccelerationRecoveryEntry(registryID: registryID, identity: identity, key: key, original: $0)
+            }
         }
-        let key = accelerationKey(for: service)
-        guard let value = storedValue(for: key, on: service) else { return nil }
-        return MouseAccelerationRecoveryEntry(registryID: registryID,
-                                              identity: identity,
-                                              key: key,
-                                              original: value)
+        return capture(MouseAccelerationSupport.linearScalingKey) ?? capture(accelerationKey(for: service))
     }
 
     static func applyTarget(for entry: MouseAccelerationRecoveryEntry,
@@ -165,20 +156,18 @@ enum MouseAccelerationRecovery {
     @discardableResult
     private static func writeJournal(_ journal: MouseAccelerationRecoveryJournal) -> Bool {
         guard let url = journalURL else { return false }
-        if journal.entries.isEmpty {
-            if FileManager.default.fileExists(atPath: url.path) {
-                do {
-                    try FileManager.default.removeItem(at: url)
-                } catch {
-                    return false
-                }
+        do {
+            if journal.entries.isEmpty {
+                let manager = FileManager.default
+                if manager.fileExists(atPath: url.path) { try manager.removeItem(at: url) }
+                return true
             }
-            return true
+            guard let container = PrivateFileStore.containerURL,
+                  PrivateFileStore.createDirectory(at: container) else { return false }
+            return PrivateFileStore.write(try JSONEncoder().encode(journal), to: url)
+        } catch {
+            return false
         }
-        guard let container = PrivateFileStore.containerURL,
-              PrivateFileStore.createDirectory(at: container),
-              let data = try? JSONEncoder().encode(journal) else { return false }
-        return PrivateFileStore.write(data, to: url)
     }
 
     private static func currentBootTime() -> Int64? {

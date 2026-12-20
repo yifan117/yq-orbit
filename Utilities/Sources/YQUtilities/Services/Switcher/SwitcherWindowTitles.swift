@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Separate registration work from main-thread title subscriptions.
 
 import AppKit
 import ApplicationServices
@@ -26,61 +27,77 @@ final class SwitcherWindowTitles {
     }
 
     func update(_ current: [CGWindowID: AXUIElement]) {
-        if generation == nil { lifecycleLock.withLock { generation = UUID() } }
-        var grouped: [pid_t: [CGWindowID: AXUIElement]] = [:]
+        let session = lifecycleLock.withLock {
+            let active = generation ?? UUID()
+            generation = active
+            return active
+        }
+        var owners: [pid_t: [CGWindowID: AXUIElement]] = [:]
         for (id, element) in current {
             var pid: pid_t = 0
-            guard AXUIElementGetPid(element, &pid) == .success else { continue }
-            grouped[pid, default: [:]][id] = element
+            if AXUIElementGetPid(element, &pid) == .success { owners[pid, default: [:]][id] = element }
         }
-        for pid in Set(elements.keys).subtracting(grouped.keys) { remove(pid: pid) }
-        for (pid, windows) in grouped {
-            if let previous = elements[pid], previous.count == windows.count,
-               windows.allSatisfy({ id, element in previous[id].map { CFEqual($0, element) } == true }) {
-                continue
-            }
+        for pid in Array(elements.keys) where owners[pid] == nil { remove(pid: pid) }
+        for (pid, windows) in owners {
+            if let old = elements[pid], old.count == windows.count,
+               old.allSatisfy({ id, element in windows[id].map { CFEqual(element, $0) } == true }) { continue }
             elements[pid] = windows
-            let request = UUID()
-            let generation = generation
-            pending[pid] = request
+            let ticket = UUID()
+            pending[pid] = ticket
             queue.async { [self] in
-                func active() -> Bool { lifecycleLock.withLock { self.generation == generation } }
-                guard active() else { return }
-                func register(_ operation: () -> AXError) -> AXError {
-                    let result = operation()
-                    guard result == .cannotComplete, active() else { return result }
-                    return operation()
-                }
-                var created: AXObserver?
-                let result = register { AXObserverCreate(pid, Self.callback, &created) }
-                let observer = result == .success ? created : nil
-                var accepted = Set<CGWindowID>()
-                if let observer {
-                    let context = Unmanaged.passUnretained(self).toOpaque()
-                    for (id, element) in windows {
-                        guard active() else { return }
-                        AXUIElementSetMessagingTimeout(element, 0.1)
-                        let added = register {
-                            AXObserverAddNotification(observer, element, kAXTitleChangedNotification as CFString, context)
-                        }
-                        if added == .success || added == .notificationAlreadyRegistered { accepted.insert(id) }
-                    }
-                }
-                DispatchQueue.main.async { [self, accepted] in
-                    guard self.generation == generation, pending[pid] == request else { return }
-                    detach(pid: pid)
-                    pending.removeValue(forKey: pid)
-                    let previouslyObserved = observed.updateValue(accepted, forKey: pid) ?? []
-                    if let observer, !accepted.isEmpty {
-                        observers[pid] = observer
-                        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-                        // A newly covered window may have been renamed since the snapshot.
-                        // Compare window IDs so fresh AX handles from that reread cannot trigger another.
-                        if !accepted.isSubset(of: previouslyObserved) { onChange?(pid, nil) }
-                    }
+                guard let result = subscribe(pid, windows: windows, session: session) else { return }
+                DispatchQueue.main.async { [self] in
+                    guard generation == session, pending[pid] == ticket else { return }
+                    install(result, for: pid)
                 }
             }
         }
+    }
+
+    private struct Subscription {
+        var observer: AXObserver?
+        var ids: Set<CGWindowID> = []
+    }
+
+    // A failed registration still replaces the previous observer. A stopped
+    // session discards its work entirely.
+    private func subscribe(_ pid: pid_t, windows: [CGWindowID: AXUIElement], session: UUID) -> Subscription? {
+        func active() -> Bool { lifecycleLock.withLock { generation == session } }
+        func attempt(_ body: () -> AXError) -> AXError {
+            let first = body()
+            return first == .cannotComplete && active() ? body() : first
+        }
+        guard active() else { return nil }
+        var observer: AXObserver?
+        guard attempt({ AXObserverCreate(pid, Self.callback, &observer) }) == .success, let observer
+        else { return Subscription() }
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        var result = Subscription(observer: observer)
+        for (id, element) in windows {
+            guard active() else { return nil }
+            AXUIElementSetMessagingTimeout(element, 0.1)
+            let status = attempt {
+                AXObserverAddNotification(observer, element, kAXTitleChangedNotification as CFString, context)
+            }
+            switch status {
+            case .success, .notificationAlreadyRegistered: result.ids.insert(id)
+            default: break
+            }
+        }
+        return result
+    }
+
+    private func install(_ subscription: Subscription, for pid: pid_t) {
+        detach(pid: pid)
+        pending[pid] = nil
+        let previous = observed.updateValue(subscription.ids, forKey: pid) ?? []
+        guard !subscription.ids.isEmpty, let observer = subscription.observer else { return }
+        observers[pid] = observer
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        // Only newly covered IDs need reconciliation. Replacing an AX handle
+        // for the same window must not start another read.
+        if !subscription.ids.subtracting(previous).isEmpty { onChange?(pid, nil) }
     }
 
     /// WindowServer can list a window before AX supplies an element for it.

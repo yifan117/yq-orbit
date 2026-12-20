@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Model request completion, admission and preflight explicitly.
 
 import Foundation
 import os
@@ -98,12 +99,7 @@ final class WindowServerCaptureQueue: @unchecked Sendable {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard request.install(continuation) else { return }
-                let accepted = lock.withLock {
-                    guard acceptsTurns(at: now()), waitingForOtherCaptures || pendingCount == 0 else { return false }
-                    pendingCount += 1
-                    return true
-                }
-                guard accepted else {
+                guard reserve(waiting: waitingForOtherCaptures) else {
                     request.finish(nil)
                     return
                 }
@@ -124,8 +120,16 @@ final class WindowServerCaptureQueue: @unchecked Sendable {
         }
     }
 
-    /// Paused, or a turn that has not come back: the system is stalling, and
-    /// a capture waiting behind it would only add another check.
+    private func reserve(waiting: Bool) -> Bool {
+        lock.withLock {
+            guard acceptsTurns(at: now()) else { return false }
+            if !waiting && pendingCount != 0 { return false }
+            pendingCount += 1
+            return true
+        }
+    }
+
+    /// A stalled call keeps its place even after its caller gives up.
     private func acceptsTurns(at time: TimeInterval) -> Bool {
         guard time >= pausedUntil else { return false }
         guard let turnStartedAt else { return true }
@@ -140,14 +144,18 @@ final class WindowServerCaptureQueue: @unchecked Sendable {
     /// answer is old. Nil leaves the turn without a capture.
     private func beginTurn(unlessCancelled cancelled: () -> Bool) -> TimeInterval? {
         guard !cancelled() else { return nil }
-        let checkIsDue = lock.withLock { () -> Bool? in
+        enum Admission { case paused, preflight, ready }
+        let admission: Admission = lock.withLock {
             let time = now()
-            guard time >= pausedUntil else { return nil }
+            if time < pausedUntil { return .paused }
             turnStartedAt = time
-            return promptCheckAt.map { time - $0 >= Self.permissionCheckLifetime } ?? true
+            if let last = promptCheckAt, time - last < Self.permissionCheckLifetime { return .ready }
+            return .preflight
         }
-        guard let checkIsDue else { return nil }
-        if checkIsDue {
+        switch admission {
+        case .paused: return nil
+        case .ready: break
+        case .preflight:
             let asked = now()
             checkPermission()
             let answered = now()
@@ -195,28 +203,39 @@ final class WindowServerCaptureQueue: @unchecked Sendable {
 
     private final class Request<Value>: @unchecked Sendable {
         private let lock = NSLock()
-        private var continuation: CheckedContinuation<Value?, Never>?
-        private var finished = false
+        private enum State {
+            case pending
+            case waiting(CheckedContinuation<Value?, Never>)
+            case finished
+        }
+        private var state = State.pending
 
-        var isFinished: Bool { lock.withLock { finished } }
+        var isFinished: Bool {
+            lock.withLock {
+                if case .finished = state { return true }
+                return false
+            }
+        }
 
         func install(_ continuation: CheckedContinuation<Value?, Never>) -> Bool {
-            let installed = lock.withLock {
-                guard !finished else { return false }
-                self.continuation = continuation
+            let accepted = lock.withLock {
+                guard case .pending = state else { return false }
+                state = .waiting(continuation)
                 return true
             }
-            if !installed { continuation.resume(returning: nil) }
-            return installed
+            if !accepted { continuation.resume(returning: nil) }
+            return accepted
         }
 
         func finish(_ value: Value?) {
-            let continuation = lock.withLock {
-                finished = true
-                defer { self.continuation = nil }
-                return self.continuation
+            // Cancellation can win before installation, while queued or
+            // during capture. Only the first finisher gets a continuation.
+            let prior = lock.withLock {
+                let prior = state
+                state = .finished
+                return prior
             }
-            continuation?.resume(returning: value)
+            if case let .waiting(reply) = prior { reply.resume(returning: value) }
         }
     }
 }

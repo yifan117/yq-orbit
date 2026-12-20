@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ Software Solutions, 2026-12-20. Centralise event mask changes and drain transitions for presses in flight.
+// YQ Software Solutions, 2026-12-20. Separate side-wheel capture from shortcut dispatch and decode both axes consistently.
 
 import AppKit
 import ApplicationServices
@@ -483,27 +484,21 @@ final class MouseButtonShortcutService: ObservableObject {
 
         // A capture is independent of mappings. An excluded or unmapped
         // packet outside capture must not extend the burst.
-        let binding: GlobalShortcut?
         if isCapturing {
-            binding = nil
-        } else {
-            guard let shortcut = mappings[input],
-                  !MouseAppExceptions.shared.excludesActionTarget(
-                    .buttonShortcuts, at: event.location,
-                    sourceProcessID: event.getIntegerValueField(.eventSourceUnixProcessID))
-            else { return Unmanaged.passUnretained(event) }
-            binding = shortcut
-        }
-        guard sideWheelGesture.shouldFire(input, at: UInt64(event.timestamp)) else { return nil }
-        if let binding {
-            post(binding)
-        } else {
+            guard sideWheelGesture.shouldFire(input, at: UInt64(event.timestamp)) else { return nil }
             // The Settings row can tear down the tap as soon as it hears.
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCapturing else { return }
                 self.lastInputSeen = input
             }
+            return nil
         }
+        guard let shortcut = mappings[input],
+              !MouseAppExceptions.shared.excludesActionTarget(
+                .buttonShortcuts, at: event.location,
+                sourceProcessID: event.getIntegerValueField(.eventSourceUnixProcessID))
+        else { return Unmanaged.passUnretained(event) }
+        if sideWheelGesture.shouldFire(input, at: UInt64(event.timestamp)) { post(shortcut) }
         return nil
     }
 
@@ -529,19 +524,17 @@ final class MouseButtonShortcutService: ObservableObject {
         // ones that fired, are the turned ones. Reading the same here keeps
         // every saved shortcut on the direction it had.
         let wheel = ScrollInverter.directionApplied(to: event)
+        func axis(_ lines: CGEventField, _ fixed: CGEventField, _ points: CGEventField)
+            -> (line: Double, fixedPoint: Double, point: Double) {
+            (Double(wheel.getIntegerValueField(lines)), wheel.getDoubleValueField(fixed),
+             Double(wheel.getIntegerValueField(points)))
+        }
         return MouseButtonShortcutSupport.sideWheelInput(
             isContinuous: traits.isContinuous,
-            vertical: (
-                line: Double(wheel.getIntegerValueField(.scrollWheelEventDeltaAxis1)),
-                fixedPoint: wheel.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1),
-                point: Double(wheel.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
-            ),
-            horizontal: (
-                line: Double(wheel.getIntegerValueField(.scrollWheelEventDeltaAxis2)),
-                fixedPoint: wheel.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
-                point: Double(wheel.getIntegerValueField(.scrollWheelEventPointDeltaAxis2))
-            )
-        )
+            vertical: axis(.scrollWheelEventDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1,
+                           .scrollWheelEventPointDeltaAxis1),
+            horizontal: axis(.scrollWheelEventDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2,
+                             .scrollWheelEventPointDeltaAxis2))
     }
 
     /// The shortcut goes out as a virtual key plus the flags a real press of

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ Software Solutions, 2026-12-20. Model contact sequences independently of the event tap.
+// YQ Software Solutions, 2026-12-20. Evaluate tap eligibility separately from duration, motion and typing limits.
 
 import Foundation
 
@@ -87,14 +88,12 @@ enum MiddleClickSupport {
                               systemDragGestureEnabled: Bool,
                               tapFingers: Int,
                               secondsSinceLastKeyDown: TimeInterval = .infinity) -> Bool {
-        guard tapFingers == 3 || tapFingers == 4 else { return false }
-        guard !exceededFingerCount, !buttonPressedDuring, !positionUnavailable else { return false }
-        guard secondsSinceLastKeyDown >= tapKeyboardIdle else { return false }
-        guard duration > 0, duration <= tapMaxDuration else { return false }
-        guard maxMovement <= tapMovementLimit else { return false }
-        guard maxSpreadChange <= tapSpreadChangeLimit else { return false }
-        if tapFingers == 3, systemDragGestureEnabled { return false }
-        return true
+        let available = systemDragGestureEnabled ? 4...4 : 3...4
+        guard available.contains(tapFingers),
+              !exceededFingerCount && !buttonPressedDuring && !positionUnavailable else { return false }
+        let withinTime = duration > 0 && duration <= tapMaxDuration
+        let stationary = maxMovement <= tapMovementLimit && maxSpreadChange <= tapSpreadChangeLimit
+        return withinTime && stationary && secondsSinceLastKeyDown >= tapKeyboardIdle
     }
 
     struct TapSequence {

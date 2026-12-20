@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20 for window placement and repeat actions.
+// Modified by YQ Software Solutions on 2026-12-20. Indexed active windows by process and unified undo stack consumption.
 
 import CoreGraphics
 import Darwin
@@ -838,35 +839,32 @@ struct WindowLayoutWindowKey: Hashable {
 /// The window server supplies numeric IDs without asking every application
 /// for AX windows. Only the current target also has a confirmed AX identity.
 struct WindowLayoutActiveWindows {
-    private struct WindowIdentifier: Hashable {
-        let processID: pid_t
-        let windowID: CGWindowID
+    private struct Process {
+        var ids: Set<CGWindowID> = []
+        var started: TimeInterval?
     }
-
-    private var visibleWindows = Set<WindowIdentifier>()
-    private var processStarts: [pid_t: TimeInterval] = [:]
+    private var processes = [pid_t: Process]()
     private var current: WindowLayoutWindowKey?
 
-    var isEmpty: Bool { visibleWindows.isEmpty }
+    var isEmpty: Bool { processes.isEmpty }
 
     mutating func insert(processID: pid_t, windowID: CGWindowID,
                          processLaunchTime: TimeInterval?) {
-        visibleWindows.insert(WindowIdentifier(processID: processID, windowID: windowID))
-        if let processLaunchTime { processStarts[processID] = processLaunchTime }
+        processes[processID, default: Process()].ids.insert(windowID)
+        if let processLaunchTime { processes[processID]?.started = processLaunchTime }
     }
-
     mutating func insert(_ key: WindowLayoutWindowKey) {
         current = key
         insert(processID: key.processID, windowID: key.windowID, processLaunchTime: key.processLaunchTime)
     }
 
     func contains(_ key: WindowLayoutWindowKey) -> Bool {
-        if let saved = key.processLaunchTime, let observed = processStarts[key.processID],
-           saved != observed { return false }
-        if let current, current.processID == key.processID && current.windowID == key.windowID {
-            return current == key
+        guard let owner = processes[key.processID], owner.ids.contains(key.windowID) else { return false }
+        if let saved = key.processLaunchTime, let observed = owner.started, saved != observed { return false }
+        guard let exact = current, exact.processID == key.processID, exact.windowID == key.windowID else {
+            return true
         }
-        return visibleWindows.contains(WindowIdentifier(processID: key.processID, windowID: key.windowID))
+        return key == exact
     }
 }
 
@@ -880,42 +878,29 @@ struct WindowLayoutHistory {
     var isEmpty: Bool { framesByWindow.isEmpty }
 
     mutating func record(_ frame: WindowLayoutFrame, for window: WindowLayoutWindowKey) {
-        var frames = framesByWindow[window] ?? []
-        frames.append(frame)
-        if frames.count > Self.perWindowLimit {
-            frames.removeFirst(frames.count - Self.perWindowLimit)
+        if framesByWindow[window]?.count == Self.perWindowLimit {
+            framesByWindow[window]?.removeFirst()
         }
-        framesByWindow[window] = frames
+        framesByWindow[window, default: []].append(frame)
     }
 
     mutating func popPrevious(for window: WindowLayoutWindowKey,
                               current: WindowLayoutFrame) -> WindowLayoutFrame? {
-        guard var frames = framesByWindow[window] else { return nil }
-        defer {
-            if frames.isEmpty {
-                framesByWindow.removeValue(forKey: window)
-            } else {
-                framesByWindow[window] = frames
-            }
-        }
-        while let previous = frames.popLast() {
-            if !previous.isClose(to: current, tolerance: 1) {
-                return previous
-            }
-        }
-        return nil
+        consume(for: window) { !$0.isClose(to: current, tolerance: 1) }
     }
 
     mutating func discardLatest(for window: WindowLayoutWindowKey) {
-        guard var frames = framesByWindow[window] else { return }
-        frames.removeLast()
-        if frames.isEmpty {
-            framesByWindow.removeValue(forKey: window)
-        } else {
-            framesByWindow[window] = frames
-        }
+        _ = consume(for: window) { _ in true }
     }
 
+    // Remove the matching entry and everything newer in one operation.
+    private mutating func consume(for window: WindowLayoutWindowKey,
+                                  matching accepts: (WindowLayoutFrame) -> Bool) -> WindowLayoutFrame? {
+        guard let entries = framesByWindow.removeValue(forKey: window),
+              let index = entries.lastIndex(where: accepts) else { return nil }
+        if index > 0 { framesByWindow[window] = Array(entries[..<index]) }
+        return entries[index]
+    }
     mutating func removeStaleWindows(keeping activeWindows: WindowLayoutActiveWindows) {
         framesByWindow = framesByWindow.filter { activeWindows.contains($0.key) }
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ Software Solutions, 2026-12-20. Separate journal acquisition, application and rollback for each device.
+// YQ Software Solutions, 2026-12-20. Use the same session and power checks when scheduling and applying a device refresh.
 
 import AppKit
 import Foundation
@@ -79,15 +80,11 @@ final class MouseAccelerationService {
             _ = MouseAccelerationRecovery.restorePending()
         }
         client = nil
-        if let recoveryGuard {
-            _ = recoveryGuard.stop()
-            self.recoveryGuard = nil
-        }
-        let hasPendingRecovery = MouseAccelerationRecovery.hasPendingEntries()
-        if hasPendingRecovery {
-            recoveryGuard = MouseAccelerationGuard.start()
-        }
-        return !hasPendingRecovery
+        _ = recoveryGuard?.stop()
+        recoveryGuard = nil
+        guard MouseAccelerationRecovery.hasPendingEntries() else { return true }
+        recoveryGuard = MouseAccelerationGuard.start()
+        return false
     }
 
     private func applyLinearMode() {
@@ -147,8 +144,12 @@ final class MouseAccelerationService {
         service.scheduleDeviceReapplication()
     }
 
+    private var canReapply: Bool {
+        client != nil && featureWanted && sessionIsActive && systemIsAwake
+    }
+
     private func scheduleDeviceReapplication() {
-        guard client != nil, featureWanted, sessionIsActive, systemIsAwake else { return }
+        guard canReapply else { return }
         reapplyWork?.cancel()
         scheduleDeviceReapplication(for: reapplySchedule.restart())
     }
@@ -158,19 +159,20 @@ final class MouseAccelerationService {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.reapplySchedule.isCurrent(token) else { return }
             self.reapplyWork = nil
-            guard self.client != nil, self.featureWanted,
-                  self.sessionIsActive, self.systemIsAwake else { return }
-            // Physical-device callbacks can precede the event-system service, and
-            // its initial settings can arrive later still. Read a fresh service list.
-            let client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
-            self.client = client
-            _ = MouseAccelerationRecovery.restorePending(using: client,
-                                                          preservingConnectedEntries: true)
-            self.applyLinearMode()
-            self.scheduleDeviceReapplication(for: token)
+            self.refreshDevices(for: token)
         }
         reapplyWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func refreshDevices(for token: UUID) {
+        guard canReapply else { return }
+        // A hotplug notification can precede the event-system service.
+        let snapshot = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
+        client = snapshot
+        _ = MouseAccelerationRecovery.restorePending(using: snapshot, preservingConnectedEntries: true)
+        applyLinearMode()
+        scheduleDeviceReapplication(for: token)
     }
 
     private func startDeviceObservation() {

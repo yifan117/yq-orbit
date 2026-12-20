@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20.
+// Modified by YQ Software Solutions on 2026-12-20. Reworked edge splits, drag classification, title bar restoration and button tracking.
 
 import CoreGraphics
 import Foundation
@@ -474,20 +475,17 @@ struct WindowEdgeSnapLayout: Equatable {
     /// default back, and picking the count an edge already has keeps its
     /// placements.
     mutating func setPartCount(_ count: Int, for zone: WindowEdgeSnapZone) {
-        guard count != actions(for: zone).count else { return }
-        let parts: [WindowLayoutAction]
-        switch (count, zone.isHorizontalEdge) {
-        case (1, _): parts = [zone.defaultAction]
-        case (2, true): parts = [.leftHalf, .rightHalf]
-        case (3, true): parts = [.leftThird, .centerThird, .rightThird]
-        case (4, true): parts = [.leftQuarter, .leftMiddleQuarter, .rightMiddleQuarter, .rightQuarter]
-        case (2, false): parts = [.topHalf, .bottomHalf]
-        case (3, false): parts = [.topThird, .middleThird, .bottomThird]
-        case (4, false): parts = [.topQuarter, .upperMiddleQuarter, .lowerMiddleQuarter, .bottomQuarter]
-        default: return
-        }
-        guard parts.count <= zone.maximumParts else { return }
-        set(parts, for: zone)
+        guard (1...zone.maximumParts).contains(count), count != actions(for: zone).count else { return }
+        let columns: [[WindowLayoutAction]] = [
+            [.leftHalf, .rightHalf], [.leftThird, .centerThird, .rightThird],
+            [.leftQuarter, .leftMiddleQuarter, .rightMiddleQuarter, .rightQuarter]
+        ]
+        let rows: [[WindowLayoutAction]] = [
+            [.topHalf, .bottomHalf], [.topThird, .middleThird, .bottomThird],
+            [.topQuarter, .upperMiddleQuarter, .lowerMiddleQuarter, .bottomQuarter]
+        ]
+        let splits = zone.isHorizontalEdge ? columns : rows
+        set(count == 1 ? [zone.defaultAction] : splits[count - 2], for: zone)
     }
 
     /// Where a placement puts a window on a 16:10 screen, as fractions of it
@@ -649,19 +647,20 @@ enum WindowEdgeSnapSupport {
                               pointerStart: CGPoint,
                               pointerNow: CGPoint,
                               screenFrame: CGRect?) -> CGRect {
-        let ratio = snapped.width > 0
-            ? min(max((pointerStart.x - snapped.minX) / snapped.width, 0), 1)
-            : 0.5
-        let grabY = min(max(pointerStart.y - snapped.minY, 0), restoreSize.height)
-        var origin = CGPoint(x: pointerNow.x - ratio * restoreSize.width,
-                             y: pointerNow.y - grabY)
-        if let screenFrame {
-            if restoreSize.width <= screenFrame.width {
-                origin.x = min(max(origin.x, screenFrame.minX), screenFrame.maxX - restoreSize.width)
-            }
-            origin.y = max(origin.y, screenFrame.minY)
+        func limited(_ offset: CGFloat, to span: CGFloat) -> CGFloat {
+            min(max(offset, 0), span)
         }
-        return CGRect(origin: origin, size: restoreSize)
+        let fraction = snapped.width > 0 ? limited((pointerStart.x - snapped.minX) / snapped.width, to: 1) : 0.5
+        let down = limited(pointerStart.y - snapped.minY, to: restoreSize.height)
+        var result = CGRect(origin: pointerNow, size: restoreSize)
+        result.origin.x -= restoreSize.width * fraction
+        result.origin.y -= down
+        guard let screen = screenFrame else { return result }
+        result.origin.y = max(result.origin.y, screen.minY)
+        // Leave oversized windows under the grab point.
+        guard restoreSize.width <= screen.width else { return result }
+        result.origin.x = min(max(result.origin.x, screen.minX), screen.maxX - restoreSize.width)
+        return result
     }
 
     static var isSystemTopWindowOverviewDragEnabled: Bool {
@@ -710,25 +709,19 @@ enum WindowEdgeSnapSupport {
                          currentFrame: CGRect,
                          pointerStart: CGPoint,
                          pointerNow: CGPoint) -> WindowEdgeDragClassification {
-        let sizeChanged = abs(currentFrame.width - initialFrame.width) > sizeTolerance
-            || abs(currentFrame.height - initialFrame.height) > sizeTolerance
-        if sizeChanged, sharesPerpendicularEdges(initialFrame, currentFrame) {
+        let dw = abs(currentFrame.width - initialFrame.width)
+        let dh = abs(currentFrame.height - initialFrame.height)
+        if (dw > sizeTolerance || dh > sizeTolerance) && sharesPerpendicularEdges(initialFrame, currentFrame) {
             return .resizing
         }
-
-        let windowDelta = CGPoint(x: currentFrame.minX - initialFrame.minX,
-                                  y: currentFrame.minY - initialFrame.minY)
-        let pointerDelta = CGPoint(x: pointerNow.x - pointerStart.x,
-                                   y: pointerNow.y - pointerStart.y)
-        let windowDistance = hypot(windowDelta.x, windowDelta.y)
-        guard windowDistance > movementThreshold else { return .waiting }
-
-        let pointerDistance = hypot(pointerDelta.x, pointerDelta.y)
-        guard pointerDistance > movementThreshold else { return .unrelated }
-        let alignment = (windowDelta.x * pointerDelta.x + windowDelta.y * pointerDelta.y)
-            / (windowDistance * pointerDistance)
-        let ratio = windowDistance / pointerDistance
-        return alignment >= 0.6 && ratio >= 0.2 && ratio <= 1.8 ? .moving : .unrelated
+        let travel = CGVector(dx: currentFrame.minX - initialFrame.minX, dy: currentFrame.minY - initialFrame.minY)
+        let moved = hypot(travel.dx, travel.dy)
+        guard moved > movementThreshold else { return .waiting }
+        let input = CGVector(dx: pointerNow.x - pointerStart.x, dy: pointerNow.y - pointerStart.y)
+        let dragged = hypot(input.dx, input.dy)
+        guard dragged > movementThreshold, (0.2...1.8).contains(moved / dragged) else { return .unrelated }
+        let dot = travel.dx * input.dx + travel.dy * input.dy
+        return dot / (moved * dragged) >= 0.6 ? .moving : .unrelated
     }
 
     /// Resolves the hot zone under an AppKit-coordinate pointer. Screen frames
@@ -946,20 +939,19 @@ struct WindowDirectionalModifierButtons {
     }
 
     mutating func observe(_ type: CGEventType, buttonNumber: Int64) {
-        let button: Int64
-        let isDown: Bool
+        let index: Int64
         switch type {
-        case .leftMouseDown: (button, isDown) = (0, true)
-        case .leftMouseUp: (button, isDown) = (0, false)
-        case .rightMouseDown: (button, isDown) = (1, true)
-        case .rightMouseUp: (button, isDown) = (1, false)
-        case .otherMouseDown: (button, isDown) = (buttonNumber, true)
-        case .otherMouseUp: (button, isDown) = (buttonNumber, false)
+        case .leftMouseDown, .leftMouseUp: index = 0
+        case .rightMouseDown, .rightMouseUp: index = 1
+        case .otherMouseDown, .otherMouseUp: index = buttonNumber
         default: return
         }
-        guard (0..<32).contains(button) else { return }
-        let bit = UInt32(1) << Int(button)
-        if isDown { mask |= bit } else { mask &= ~bit }
+        guard index >= 0 && index < 32 else { return }
+        let bit = UInt32(1) << index
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown: mask |= bit
+        default: mask &= ~bit
+        }
     }
 }
 

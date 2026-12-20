@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Separate journal transactions from keyboard cleanup.
+// YQ Software Solutions, 2026-12-20. Separate recovery enumeration from primary keyboard discovery and bound guard shutdown.
 
 import Darwin
 import Foundation
@@ -59,18 +60,17 @@ enum SuperKeyMappingGuard {
         /// command without ever holding termination indefinitely.
         func stop() -> Bool {
             try? input.close()
-            var didFinish = finished.wait(
-                timeout: .now() + SuperKeyMappingGuard.commandTimeout + 1
-            ) == .success
-            if !didFinish {
+            // A forced exit cannot confirm cleanup, even if the child exits successfully in the race.
+            let deadline = DispatchTime.now() + SuperKeyMappingGuard.commandTimeout + 1
+            if finished.wait(timeout: deadline) == .timedOut {
                 process.terminate()
-                didFinish = finished.wait(timeout: .now() + 0.5) == .success
+                if finished.wait(timeout: .now() + 0.5) == .timedOut {
+                    kill(process.processIdentifier, SIGKILL)
+                    _ = finished.wait(timeout: .now() + 0.5)
+                    return false
+                }
             }
-            if !didFinish {
-                kill(process.processIdentifier, SIGKILL)
-                _ = finished.wait(timeout: .now() + 0.5)
-            }
-            return didFinish && process.terminationStatus == EXIT_SUCCESS
+            return process.terminationStatus == EXIT_SUCCESS
         }
     }
 
@@ -398,24 +398,25 @@ enum SuperKeyMappingGuard {
         guard let services = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] else {
             return nil
         }
-        func registryID(_ service: IOHIDServiceClient) -> UInt64? {
-            validatedRegistryID(IOHIDServiceClientGetRegistryID(service))
+        // Recovery targets known IDs even if primary usage is no longer readable.
+        if let ownedIDs {
+            return services.compactMap { service in
+                guard let id = validatedRegistryID(IOHIDServiceClientGetRegistryID(service)),
+                      ownedIDs.contains(id) else { return nil }
+                return (service, id)
+            }
         }
-        var keyboards: [(keyboard: IOHIDServiceClient, id: UInt64)] = []
+        var result: [(keyboard: IOHIDServiceClient, id: UInt64)] = []
         for service in services {
-            // An already identified service may lose its classification.
-            // Unrelated missing metadata cannot block a targeted clear.
-            if let ownedIDs {
-                if let id = registryID(service), ownedIDs.contains(id) { keyboards.append((service, id)) }
-                continue
-            }
-            guard let keyboard = primaryKeyboard(service) else { return nil }
-            if keyboard {
-                guard let id = registryID(service) else { return nil }
-                keyboards.append((service, id))
+            switch primaryKeyboard(service) {
+            case false?: continue
+            case nil: return nil
+            case true?:
+                guard let id = validatedRegistryID(IOHIDServiceClientGetRegistryID(service)) else { return nil }
+                result.append((service, id))
             }
         }
-        return keyboards
+        return result
     }
 
     /// Retire each claim as soon as a valid table shows it is gone,

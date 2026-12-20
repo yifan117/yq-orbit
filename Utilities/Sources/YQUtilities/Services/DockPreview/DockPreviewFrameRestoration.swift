@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: Index pre-hold window bounds by owner and window number.
+// Modified by YQ Software Solutions on 2026-12-20. Separated retryable work area changes from stale activation requests.
 
 import AppKit
 
@@ -68,21 +69,23 @@ struct DockPreviewFrameRestoration {
 
     private static func restore(_ item: SwitcherItem, original: CGRect, screen: Screen,
                                 heldVisibleFrame: CGRect, isCurrent: @escaping () -> Bool, attempt: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0.15 : 0.05)) {
-            guard isCurrent(), let currentScreen = Self.screen(screen.id),
-                  axFrame(currentScreen.frame) == screen.frame,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid,
-                  WindowActivator.focusedWindowID(for: item.windowOwnerPID) == item.windowID
-            else { return }
-            guard axFrame(currentScreen.visibleFrame) == screen.visibleFrame else {
-                if attempt < 15 {
-                    restore(item, original: original, screen: screen,
-                            heldVisibleFrame: heldVisibleFrame, isCurrent: isCurrent, attempt: attempt + 1)
-                }
+        let delay: TimeInterval = attempt == 0 ? 0.15 : 0.05
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard isCurrent(), let display = Self.screen(screen.id), axFrame(display.frame) == screen.frame else {
                 return
             }
-            WindowActivator.restoreFrameAfterDockHold(item, original: original,
-                                                      heldVisibleFrame: heldVisibleFrame)
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            guard front == item.pid, WindowActivator.focusedWindowID(for: item.windowOwnerPID) == item.windowID
+            else { return }
+
+            // Only a work area that has yet to expand can become eligible
+            // later. Identity or screen changes above consume the request.
+            if axFrame(display.visibleFrame) == screen.visibleFrame {
+                WindowActivator.restoreFrameAfterDockHold(item, original: original, heldVisibleFrame: heldVisibleFrame)
+            } else if attempt < 15 {
+                restore(item, original: original, screen: screen, heldVisibleFrame: heldVisibleFrame,
+                        isCurrent: isCurrent, attempt: attempt + 1)
+            }
         }
     }
 

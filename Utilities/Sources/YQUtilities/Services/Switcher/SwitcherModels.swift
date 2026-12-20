@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026. Revise icon resolution and window state copies.
+// Modified by YQ Software Solutions, 20 December 2026. Share title comparison across window detail and accessibility labels.
 
 import AppKit
 import CoreGraphics
@@ -128,27 +129,27 @@ struct SwitcherItem: Identifiable, Equatable {
     /// titled after its own app would only repeat the line above it, which is
     /// the same rule `displaySubtitle` already applies the other way round.
     func windowDetail(noOpenWindow: String) -> String? {
-        if isAppEntry { return noOpenWindow }
-        return displaySubtitle == nil ? nil : displayTitle
+        guard !isAppEntry else { return noOpenWindow }
+        return distinctLabels?.title
     }
 
     /// Secondary label used when the window title does not already identify the
     /// app. This keeps crowded switcher grids readable without repeating text.
     var displaySubtitle: String? {
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanAppName = appName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanAppName.isEmpty,
-              !cleanTitle.isEmpty,
-              cleanTitle.caseInsensitiveCompare(cleanAppName) != .orderedSame
-        else { return nil }
-        return cleanAppName
+        distinctLabels?.app
+    }
+
+    // Compare cleaned names, but keep the window's original text for presentation.
+    private var distinctLabels: (title: String, app: String)? {
+        let app = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let window = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !window.isEmpty && !app.isEmpty else { return nil }
+        return window.caseInsensitiveCompare(app) == .orderedSame ? nil : (title, app)
     }
 
     var accessibilityTitle: String {
-        if let displaySubtitle {
-            return "\(displayTitle), \(displaySubtitle)"
-        }
-        return displayTitle
+        guard let labels = distinctLabels else { return displayTitle }
+        return "\(labels.title), \(labels.app)"
     }
 
     /// Whether this entry stands for the app itself because it has no window
