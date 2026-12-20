@@ -442,17 +442,20 @@ enum ShelfFileResolution {
     static func isLocalFile(_ url: URL) -> Bool {
         guard url.isFileURL, url.path.hasPrefix("/"),
               url.query(percentEncoded: true) == nil, url.fragment(percentEncoded: true) == nil else { return false }
-        // An invalid host, user or port can look absent after decoding.
-        // Only an empty authority or localhost may precede the local path.
+
+        // Match the raw authority including its terminating slash. A decoded
+        // nil host can also mean malformed credentials or a malformed port.
         let resource = url.absoluteString.dropFirst("file:".count)
-        if resource.hasPrefix("//") {
-            let authority = resource.dropFirst(2).prefix { $0 != "/" }
-            guard authority.isEmpty || authority == "localhost" else { return false }
+        if resource.hasPrefix("//"), !resource.hasPrefix("///"), !resource.hasPrefix("//localhost/") {
+            return false
         }
-        // URL.path preserves encoded NUL and slash as literal filename text.
-        let encoded = url.path(percentEncoded: true)
-        guard let decoded = encoded.removingPercentEncoding else { return false }
-        return !decoded.utf8.contains(0) && !encoded.contains("%2F") && !encoded.contains("%2f")
+
+        // A literal %252F is a valid filename. Check separators before
+        // decoding once for invalid UTF-8 and embedded NULs.
+        let path = url.path(percentEncoded: true)
+        guard !path.contains("%2F"), !path.contains("%2f"),
+              let decoded = path.removingPercentEncoding else { return false }
+        return !decoded.utf8.contains(0)
     }
 
     /// Keep the native reference intact from the identity check to NSWorkspace.
@@ -845,17 +848,21 @@ enum ShelfMenuSupport {
                                    },
                                    limit: Int = 40) -> [ShelfMenuApplication] {
         guard let first = urls.first else { return [] }
-        var common = Set(applicationsFor(first))
-        for url in urls.dropFirst() {
-            common.formIntersection(applicationsFor(url))
+        let candidates = urls.dropFirst().reduce(into: Set(applicationsFor(first))) { shared, file in
+            shared.formIntersection(applicationsFor(file))
         }
-        let rows = common.filter { fileExists($0.path) }
-            .map { (url: $0, name: displayName($0.path)) }
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        return rows.prefix(limit).map { row in
-            ShelfMenuApplication(url: row.url, name: row.name,
-                                 icon: sizedIcon(icon(row.url)))
+        let installed = candidates.filter { fileExists($0.path) }
+        var choices = installed.map { (url: $0, name: displayName($0.path)) }
+        choices.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+        // Resolve images only after ranking, even when several bundles
+        // present the same name.
+        var rows: [ShelfMenuApplication] = []
+        for choice in choices.prefix(limit) {
+            let image = sizedIcon(icon(choice.url))
+            rows.append(ShelfMenuApplication(url: choice.url, name: choice.name, icon: image))
         }
+        return rows
     }
 
     /// Launch Services may return a shared image, so resize a copy rather than
@@ -1100,20 +1107,23 @@ struct ShelfTooltipStrings {
     enum Form { case one, few, many }
 
     func form(for count: Int) -> Form {
-        let magnitude = abs(count)
+        // Reduce to the number that controls agreement, then apply the
+        // same one/few cutoffs to both three-form languages.
+        let number: UInt
         switch agreement {
         case .oneAndMany:
-            return magnitude == 1 ? .one : .many
+            return count.magnitude == 1 ? .one : .many
         case .byWholeNumber:
-            if magnitude == 1 { return .one }
-            return (2...4).contains(magnitude) ? .few : .many
+            number = count.magnitude
         case .byLastDigits:
-            if (11...14).contains(magnitude % 100) { return .many }
-            switch magnitude % 10 {
-            case 1: return .one
-            case 2, 3, 4: return .few
-            default: return .many
-            }
+            let ending = count.magnitude % 100
+            guard !(11...14).contains(ending) else { return .many }
+            number = ending % 10
+        }
+        switch number {
+        case 1: return .one
+        case 2...4: return .few
+        default: return .many
         }
     }
 }
@@ -1173,37 +1183,28 @@ enum ShelfTooltipSupport {
     /// in practice) still returns a plain string rather than crashing or
     /// leaving a dangling colon with nothing after it.
     static func text(forPile breakdown: ShelfTooltipPileBreakdown, strings: ShelfTooltipStrings) -> String {
+        typealias Row = (count: Int, one: String, few: String, many: String)
+        let rows: [Row] = [
+            (breakdown.images, strings.imageSingular, strings.imageFew, strings.imagePlural),
+            (breakdown.files, strings.fileSingular, strings.fileFew, strings.filePlural),
+            (breakdown.notes, strings.noteSingular, strings.noteFew, strings.notePlural),
+            (breakdown.links, strings.linkSingular, strings.linkFew, strings.linkPlural)
+        ]
         var parts: [String] = []
-        func worded(_ count: Int, _ one: String, _ few: String, _ many: String) -> String {
-            switch strings.form(for: count) {
-            case .one: return String(format: one, count)
-            case .few: return String(format: few, count)
-            case .many: return String(format: many, count)
+        for row in rows where row.count > 0 {
+            let format: String
+            switch strings.form(for: row.count) {
+            case .one: format = row.one
+            case .few: format = row.few
+            case .many: format = row.many
             }
+            parts.append(String(format: format, row.count))
         }
-        if breakdown.images > 0 {
-            parts.append(worded(breakdown.images,
-                                strings.imageSingular, strings.imageFew, strings.imagePlural))
-        }
-        if breakdown.files > 0 {
-            parts.append(worded(breakdown.files,
-                                strings.fileSingular, strings.fileFew, strings.filePlural))
-        }
-        if breakdown.notes > 0 {
-            parts.append(worded(breakdown.notes,
-                                strings.noteSingular, strings.noteFew, strings.notePlural))
-        }
-        if breakdown.links > 0 {
-            parts.append(worded(breakdown.links,
-                                strings.linkSingular, strings.linkFew, strings.linkPlural))
-        }
-        // A pile always holds two or more, so the items count only ever needs
-        // the middle form or the last one.
-        let itemsText = strings.form(for: breakdown.total) == .few
-            ? String(format: strings.itemsFew, breakdown.total)
-            : String(format: strings.itemsFormat, breakdown.total)
-        guard !parts.isEmpty else { return itemsText }
-        return "\(itemsText): \(parts.joined(separator: ", "))"
+        // The total has no separate singular form.
+        let total = breakdown.total
+        let heading = strings.form(for: total) == .few ? strings.itemsFew : strings.itemsFormat
+        let title = String(format: heading, total)
+        return parts.isEmpty ? title : title + ": " + parts.joined(separator: ", ")
     }
 }
 
@@ -1259,26 +1260,32 @@ enum ShelfEdgeDragSupport {
     /// counts either, so parking over a Dock icon to drop there doesn't
     /// also peek the shelf.
     static func match(at point: CGPoint, screens: [ShelfEdgeScreen], distance: CGFloat) -> ShelfEdgeMatch? {
-        let ordered = screens.enumerated().sorted {
-            distanceSquared(from: point, to: $0.element.frame) < distanceSquared(from: point, to: $1.element.frame)
-        }
-        for (index, screen) in ordered {
+        // Rank only eligible matches. Strict improvement preserves display
+        // order at a tie, including points inside overlapping screens.
+        var nearest: (match: ShelfEdgeMatch, squared: CGFloat)?
+        for (index, screen) in screens.enumerated() {
             let frame = screen.frame
             guard frame.width > 0, frame.height > 0,
                   point.x >= frame.minX - distance, point.x <= frame.maxX + distance,
-                  point.y >= frame.minY - distance, point.y <= frame.maxY + distance
-            else { continue }
-            let others = screens.enumerated().compactMap { $0.offset == index ? nil : $0.element.frame }
-            let nearLeft = point.x <= frame.minX + distance
-                && point.x >= screen.visibleFrame.minX
-                && !hasNeighbor(at: CGPoint(x: frame.minX - distance - 1, y: point.y), frames: others)
-            if nearLeft { return ShelfEdgeMatch(edge: .left, screen: frame) }
-            let nearRight = point.x >= frame.maxX - distance
-                && point.x <= screen.visibleFrame.maxX
-                && !hasNeighbor(at: CGPoint(x: frame.maxX + distance + 1, y: point.y), frames: others)
-            if nearRight { return ShelfEdgeMatch(edge: .right, screen: frame) }
+                  point.y >= frame.minY - distance, point.y <= frame.maxY + distance else { continue }
+
+            let squared = distanceSquared(from: point, to: frame)
+            if let nearest, squared >= nearest.squared { continue }
+            let left = point.x >= screen.visibleFrame.minX && point.x <= frame.minX + distance
+            let right = point.x <= screen.visibleFrame.maxX && point.x >= frame.maxX - distance
+            guard left || right else { continue }
+
+            let others = screens.indices.compactMap { $0 == index ? nil : screens[$0].frame }
+            func exposed(_ x: CGFloat) -> Bool {
+                !hasNeighbor(at: CGPoint(x: x, y: point.y), frames: others)
+            }
+            if left && exposed(frame.minX - distance - 1) {
+                nearest = (ShelfEdgeMatch(edge: .left, screen: frame), squared)
+            } else if right && exposed(frame.maxX + distance + 1) {
+                nearest = (ShelfEdgeMatch(edge: .right, screen: frame), squared)
+            }
         }
-        return nil
+        return nearest?.match
     }
 
     /// Whether the point is still within `distance` of the same edge and
@@ -1535,17 +1542,22 @@ enum ShelfPersistenceSupport {
     /// lost an entry that way comes back as `.partial`, not `.items`.
     static func load(_ data: Data?) -> ShelfStoreLoad {
         guard let data else { return .items([]) }
-        guard let decoded = try? JSONDecoder().decode([FailableShelfPersistedItem].self,
-                                                      from: data) else { return .unreadable }
-        let items = decoded.compactMap(\.value)
-        // A stored list where nothing survived is a shelf this build cannot
-        // read (a downgrade past a format change), not one the user emptied.
-        if !decoded.isEmpty, items.isEmpty { return .unreadable }
-        // Counted rather than read off `decoded.count`: an entry can also drop
-        // itself inside a batch, and its payload file is as real as a top-level
-        // one's. The blob kept still points at every dropped entry's file.
-        let stored = storedEntryCount(try? JSONSerialization.jsonObject(with: data))
-        return stored == readEntryCount(items) ? .items(items) : .partial(items)
+        do {
+            let entries = try JSONDecoder().decode([FailableShelfPersistedItem].self, from: data)
+            guard !entries.isEmpty else { return .items([]) }
+
+            let recovered = entries.compactMap(\.value)
+            guard !recovered.isEmpty else { return .unreadable }
+            guard recovered.count == entries.count else { return .partial(recovered) }
+
+            // Even a surviving batch may have lost children. Only a complete
+            // tree is safe to write back over the original store.
+            let tree = try? JSONSerialization.jsonObject(with: data)
+            guard storedEntryCount(tree) == readEntryCount(recovered) else { return .partial(recovered) }
+            return .items(recovered)
+        } catch {
+            return .unreadable
+        }
     }
 
     /// Entries the blob describes at every depth, readable or not.

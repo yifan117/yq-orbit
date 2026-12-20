@@ -93,17 +93,14 @@ enum MouseNavigationKeys {
     /// The key macOS left on an item declaring one of the commands, or nil
     /// when the item carries none.
     private static func shortcut(of item: NSMenuItem) -> Shortcut? {
-        guard let character = MouseNavigationSupport
-            .sanitizedCommandCharacter(item.keyEquivalent) else { return nil }
-        let mask = item.keyEquivalentModifierMask
-        return Shortcut(
-            character: character,
-            menuModifiers: MouseNavigationSupport.menuModifiers(
-                shift: mask.contains(.shift),
-                option: mask.contains(.option),
-                control: mask.contains(.control),
-                command: mask.contains(.command),
-                character: character))
+        MouseNavigationSupport.sanitizedCommandCharacter(item.keyEquivalent).map { key in
+            let flags = item.keyEquivalentModifierMask
+            let modifiers = MouseNavigationSupport.menuModifiers(
+                shift: flags.contains(.shift), option: flags.contains(.option),
+                control: flags.contains(.control), command: flags.contains(.command),
+                character: key)
+            return Shortcut(character: key, menuModifiers: modifiers)
+        }
     }
 
     /// Forgets the answer, so the declared brackets stand in again until the

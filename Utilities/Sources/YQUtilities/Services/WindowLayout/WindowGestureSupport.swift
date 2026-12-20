@@ -1001,22 +1001,27 @@ enum WindowDirectionalModifierStartupGuard {
         isCurrent: () -> Bool = { true },
         lookupTarget: () -> Value?
     ) -> WindowDirectionalModifierStartupOutcome<Value> {
-        func canContinue() -> Bool {
+        func stillEligible() -> Bool {
             guard isCurrent() else { return false }
-            let pointerInputSinceArm = armedAt.map {
-                currentSnapshot().hasPointerInput(since: $0)
-            } ?? false
+            let interrupted: Bool
+            if let armedAt {
+                interrupted = currentSnapshot().hasPointerInput(since: armedAt)
+            } else {
+                interrupted = false
+            }
             return WindowDirectionalModifierInputPolicy.canBegin(
-                mouseButtonPressed: mouseButtonPressed(),
-                pointerInputSinceArm: pointerInputSinceArm)
+                mouseButtonPressed: mouseButtonPressed(), pointerInputSinceArm: interrupted)
         }
 
-        guard canContinue() else { return .cancelled }
+        // Each synchronous operation can admit new input. A failed operation
+        // owns its error, while a successful one needs a fresh custody check.
+        guard stillEligible() else { return .cancelled }
         guard startObserving() else { return .observationFailed }
-        guard canContinue() else { return .cancelled }
-        guard let target = lookupTarget() else { return .targetUnavailable }
-        guard canContinue() else { return .cancelled }
-        return .ready(target)
+        guard stillEligible() else { return .cancelled }
+        switch lookupTarget() {
+        case nil: return .targetUnavailable
+        case .some(let target): return stillEligible() ? .ready(target) : .cancelled
+        }
     }
 }
 

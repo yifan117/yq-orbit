@@ -131,21 +131,28 @@ struct RadialMenuView: View {
     @ViewBuilder
     private var discMaterial: some View {
 #if compiler(>=6.2)
-        if #available(macOS 26.0, *), liquidGlassEnabled, !reduceTransparency {
+        if #available(macOS 26.0, *), let opacity = glassTintOpacity {
             Circle()
                 .fill(Color.clear)
                 .glassEffect(.regular, in: Circle())
-                .overlay(Circle().fill(PanelSurface.baseFill(for: colorScheme).opacity(colorScheme == .light ? 0.35 : 0.45)))
+                .overlay(Circle().fill(PanelSurface.baseFill(for: colorScheme).opacity(opacity)))
         } else {
-            Circle()
-                .fill(.regularMaterial)
-                .overlay(Circle().fill(PanelSurface.baseFill(for: colorScheme)))
+            materialDisc
         }
 #else
+        materialDisc
+#endif
+    }
+
+    private var glassTintOpacity: Double? {
+        guard liquidGlassEnabled, !reduceTransparency else { return nil }
+        return colorScheme == .light ? 0.35 : 0.45
+    }
+
+    private var materialDisc: some View {
         Circle()
             .fill(.regularMaterial)
             .overlay(Circle().fill(PanelSurface.baseFill(for: colorScheme)))
-#endif
     }
 
     /// A hairline between one slice and the next. Almost invisible on its own,
@@ -448,40 +455,43 @@ enum RadialMenuIconStore {
 extension RadialMenuItem {
     func displayName(_ text: RadialMenuFeatureStrings,
                      nowPlayingState: RadialNowPlayingState? = nil) -> String {
-        if !name.isEmpty { return name }
+        guard name.isEmpty else { return name }
         switch kind {
         case .app, .file:
             return RadialMenuIconStore.fileName(for: payload)
         case .url:
-            let normalized = RadialMenuSupport.normalizedURL(payload) ?? payload
-            return URL(string: normalized)?.host ?? payload
+            let address = RadialMenuSupport.normalizedURL(payload) ?? payload
+            return URL(string: address)?.host ?? payload
         case .shortcut:
             return GlobalShortcut(storageValue: payload)?.displayString ?? text.kindShortcut
         case .tool:
             guard let tool else { return text.kindTool }
-            return tool.feature.hubTitle(L10n.shared.s, hub: FeatureStrings.hub(L10n.shared.language))
+            let localization = L10n.shared
+            return tool.feature.hubTitle(localization.s, hub: FeatureStrings.hub(localization.language))
         case .quickToggle:
             return quickToggle?.radialTitle ?? FeatureStrings.quickToggles(L10n.shared.language).pageTitle
         case .windowLayout:
-            guard let windowLayoutAction else {
-                return FeatureStrings.windowLayout(L10n.shared.language).title
-            }
-            return windowLayoutAction.title(FeatureStrings.windowLayout(L10n.shared.language))
+            let labels = FeatureStrings.windowLayout(L10n.shared.language)
+            return windowLayoutAction?.title(labels) ?? labels.title
         case .media:
-            switch mediaKey {
-            case .playPause: return text.mediaPlayPause
-            case .previousTrack: return text.mediaPrevious
-            case .nextTrack: return text.mediaNext
-            case .nowPlaying:
-                switch nowPlayingState {
-                case let .some(.playing(snapshot)): return snapshot.radialLabel ?? text.mediaNowPlaying
-                case .some(.nothingPlaying): return text.mediaNothingPlaying
-                case .some(.loading), .none: return text.mediaNowPlaying
-                }
-            case nil: return text.kindMedia
-            }
+            return mediaTitle(text, state: nowPlayingState)
         case .submenu:
             return text.kindSubmenu
+        }
+    }
+
+    private func mediaTitle(_ text: RadialMenuFeatureStrings, state: RadialNowPlayingState?) -> String {
+        switch mediaKey {
+        case .playPause: return text.mediaPlayPause
+        case .previousTrack: return text.mediaPrevious
+        case .nextTrack: return text.mediaNext
+        case nil: return text.kindMedia
+        case .nowPlaying: break
+        }
+        switch state {
+        case .playing(let track): return track.radialLabel ?? text.mediaNowPlaying
+        case .nothingPlaying: return text.mediaNothingPlaying
+        case .loading, nil: return text.mediaNowPlaying
         }
     }
 

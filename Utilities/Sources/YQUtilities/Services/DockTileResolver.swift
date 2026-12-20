@@ -119,18 +119,20 @@ enum DockTileResolver {
     private static func tiles(in items: [AXUIElement],
                               bundlePath: String,
                               including tile: AXUIElement) -> TileList {
-        var list = TileList()
-        for item in items {
-            if !CFEqual(item, tile) {
-                let read = readURL(item)
-                if !read.answered { list.complete = false }
-                guard read.url?.standardizedFileURL.path == bundlePath else { continue }
-            }
-            let running = readRunning(item)
-            if !running.answered { list.complete = false }
-            if running.isRunning { list.tiles.append(item) }
+        func belongsToBundle(_ item: AXUIElement, complete: inout Bool) -> Bool {
+            if CFEqual(item, tile) { return true }
+            let path = readURL(item)
+            if !path.answered { complete = false }
+            return path.url?.standardizedFileURL.path == bundlePath
         }
-        return list
+
+        var result = TileList()
+        for item in items where belongsToBundle(item, complete: &result.complete) {
+            let status = readRunning(item)
+            result.complete = result.complete && status.answered
+            if status.isRunning { result.tiles.append(item) }
+        }
+        return result
     }
 
     /// A tile's element, compared the way the accessibility API compares them.

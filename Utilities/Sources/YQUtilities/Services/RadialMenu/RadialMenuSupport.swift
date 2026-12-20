@@ -1041,25 +1041,22 @@ enum RadialMenuFaviconFetcher {
     /// Runs on a background task, calls completion on main queue.
     static func fetchFavicon(for rawURL: String, completion: @escaping (Result<Data, Error>) -> Void) {
         guard let url = faviconURL(for: rawURL) else {
-            DispatchQueue.main.async {
-                completion(.failure(FaviconError.invalidURL))
-            }
+            DispatchQueue.main.async { completion(.failure(FaviconError.invalidURL)) }
             return
         }
-        FaviconDownload(url: url, byteLimit: maxDownloadBytes) { result in
-            DispatchQueue.main.async {
-                guard case let .success(data) = result,
-                      sourceDimensionsAreSafe(data),
-                      let image = NSImage(data: data),
-                      image.size.width > 0, image.size.height > 0,
-                      let pngData = scaledPNGData(from: image)
-                else {
-                    completion(.failure(FaviconError.notFound))
-                    return
-                }
-                completion(.success(pngData))
-            }
-        }.start()
+        let download = FaviconDownload(url: url, byteLimit: maxDownloadBytes) { result in
+            DispatchQueue.main.async { completion(iconResult(from: result)) }
+        }
+        download.start()
+    }
+
+    // Decode only after checking the source bounds. Hide transport and
+    // image-format errors behind the same missing-icon result in Settings.
+    private static func iconResult(from download: Result<Data, Error>) -> Result<Data, Error> {
+        guard case let .success(bytes) = download, sourceDimensionsAreSafe(bytes),
+              let image = NSImage(data: bytes), image.size.width > 0, image.size.height > 0,
+              let png = scaledPNGData(from: image) else { return .failure(FaviconError.notFound) }
+        return .success(png)
     }
 
     static func faviconURL(for rawURL: String) -> URL? {

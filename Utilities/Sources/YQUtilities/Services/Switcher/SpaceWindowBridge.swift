@@ -455,25 +455,27 @@ enum SpaceWindowBridge {
     static func frontWindow(_ windowID: CGWindowID, ownerPID: pid_t) -> Bool {
         guard let setFrontProcess, let processForPID else { return false }
         let app = NSRunningApplication(processIdentifier: ownerPID)
-        let usesClick = SwitcherSupport.usesActivationClick(executablePath: app?.executableURL?.path,
-                                                          localizedName: app?.localizedName)
-        guard !usesClick || postEventRecord != nil else { return false }
-        var psn = ProcessSerialNumber()
-        guard processForPID(ownerPID, &psn) == noErr else { return false }
+        let requiresPress = SwitcherSupport.usesActivationClick(executablePath: app?.executableURL?.path,
+                                                               localizedName: app?.localizedName)
+        // Check the entire delivery path before changing the front process.
+        if requiresPress && postEventRecord == nil { return false }
+        var process = ProcessSerialNumber()
         let userGenerated: UInt32 = 0x200
-        guard setFrontProcess(&psn, windowID, userGenerated) == .success else { return false }
-        guard usesClick else { return true }
+        guard processForPID(ownerPID, &process) == noErr,
+              setFrontProcess(&process, windowID, userGenerated) == .success else { return false }
+        if !requiresPress { return true }
+
         guard let postEventRecord else { return false }
-        var targetID = windowID
-        var record = [UInt8](repeating: 0, count: 0x100)
-        record[0x04] = 0xf8 // declared record length
-        record[0x3a] = 0x10
-        withUnsafeBytes(of: &targetID) { record.replaceSubrange(0x3c..<0x3c + $0.count, with: $0) }
-        // Window-relative location, far past the bottom-right of any window.
-        var farPoint = CGPoint(x: 300_000, y: 300_000)
-        withUnsafeBytes(of: &farPoint) { record.replaceSubrange(0x20..<0x20 + $0.count, with: $0) }
-        record[0x08] = 0x01 // left mouse down alone makes the window key
-        return postEventRecord(&psn, &record) == .success
+        // Only a down event is needed here. Keep its window coordinates off content.
+        var press = [UInt8](repeating: 0, count: 0x100)
+        press[0x04] = 0xf8
+        press[0x08] = 0x01
+        press[0x3a] = 0x10
+        press.withUnsafeMutableBytes { bytes in
+            bytes.storeBytes(of: CGPoint(x: 300_000, y: 300_000), toByteOffset: 0x20, as: CGPoint.self)
+            bytes.storeBytes(of: windowID, toByteOffset: 0x3c, as: CGWindowID.self)
+        }
+        return postEventRecord(&process, &press) == .success
     }
 
     /// Hands the keyboard to a window and leaves the stacking order alone,
@@ -620,18 +622,21 @@ enum SpaceWindowBridge {
     private static func makeKeyWithPress(_ windowID: CGWindowID, ownerPID: pid_t, handoff: Bool) -> FocusAttempt {
         guard let app = NSRunningApplication(processIdentifier: ownerPID),
               !app.isTerminated, !app.isHidden else { return .failed }
-        let gained = handoff ? postFocusRecord(windowID, ownerPID: ownerPID, gained: true) : nil
-        var psn = ProcessSerialNumber()
-        let userGenerated: UInt32 = 0x200
-        guard let setFrontProcess, let processForPID,
-              processForPID(ownerPID, &psn) == noErr,
-              setFrontProcess(&psn, windowID, userGenerated) == .success else {
-            let delivered = gained ?? postFocusRecord(windowID, ownerPID: ownerPID, gained: true)
-            return delivered ? .delivered : .failed
+
+        func gainFocus() -> FocusAttempt {
+            postFocusRecord(windowID, ownerPID: ownerPID, gained: true) ? .delivered : .failed
         }
-        guard SwitcherSupport.usesActivationClick(executablePath: app.executableURL?.path,
-                                                  localizedName: app.localizedName) else { return .delivered }
-        return postKeyPress(windowID, psn: &psn)
+        let priorGain = handoff ? gainFocus() : nil
+        var process = ProcessSerialNumber()
+        let userGenerated: UInt32 = 0x200
+        if let setFrontProcess, let processForPID,
+           processForPID(ownerPID, &process) == noErr,
+           setFrontProcess(&process, windowID, userGenerated) == .success {
+            let needsPress = SwitcherSupport.usesActivationClick(executablePath: app.executableURL?.path,
+                                                                localizedName: app.localizedName)
+            return needsPress ? postKeyPress(windowID, psn: &process) : .delivered
+        }
+        return priorGain ?? gainFocus()
     }
 
     /// Both the screen and the window coordinates must miss the content

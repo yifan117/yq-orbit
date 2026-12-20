@@ -577,12 +577,13 @@ struct ScrollSpeedPreferences {
                           isExcepted: @autoclosure () -> Bool,
                           targetsOwnWindow: @autoclosure () -> Bool) -> ScrollHorizontalModifier? {
         guard let modifier, modifier.isHeldAlone(in: event.flags) else { return nil }
-        if !ScrollWheelAxisDelta(event, axis: .horizontal).hasMovement {
-            guard horizontalModifier != modifier,
-                  ScrollWheelAxisDelta(event, axis: .vertical).hasMovement else { return nil }
-        }
-        guard !isExcepted(), !targetsOwnWindow() else { return nil }
-        return modifier
+        // Native horizontal movement (including diagonals) never needs
+        // conversion. Only inspect the vertical axis if speed can claim it.
+        let horizontal = ScrollWheelAxisDelta(event, axis: .horizontal)
+        guard horizontal.hasMovement ||
+                (horizontalModifier != modifier && ScrollWheelAxisDelta(event, axis: .vertical).hasMovement)
+        else { return nil }
+        return isExcepted() || targetsOwnWindow() ? nil : modifier
     }
 }
 

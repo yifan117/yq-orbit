@@ -507,20 +507,14 @@ final class AppSwitcher: ObservableObject {
         autoreleasepool {
             let runLoop = CFRunLoopGetCurrent()
             lifecycleLock.withLock { tapRunLoop = runLoop }
-
-            let shouldStopBeforeCreatingTap = lifecycleLock.withLock { shouldStopTapThread }
-            guard !shouldStopBeforeCreatingTap else {
+            guard !lifecycleLock.withLock({ shouldStopTapThread }) else {
                 finishEventTapThread()
                 return
             }
 
-            let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
-                | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
-                | CGEventMask(1 << CGEventType.leftMouseDown.rawValue)
-                | CGEventMask(1 << CGEventType.rightMouseDown.rawValue)
-                | CGEventMask(1 << CGEventType.otherMouseDown.rawValue)
-                | CGEventMask(1 << CGEventType.otherMouseUp.rawValue)
-                | CGEventMask(1 << CGEventType.scrollWheel.rawValue)
+            let events: [CGEventType] = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown,
+                                         .otherMouseDown, .otherMouseUp, .scrollWheel]
+            let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
             guard let tap = CGEvent.tapCreate(
                 tap: .cgSessionEventTap,
                 place: .headInsertEventTap,
@@ -528,8 +522,8 @@ final class AppSwitcher: ObservableObject {
                 eventsOfInterest: mask,
                 callback: { _, type, event, userInfo in
                     guard let userInfo else { return Unmanaged.passUnretained(event) }
-                    let switcher = Unmanaged<AppSwitcher>.fromOpaque(userInfo).takeUnretainedValue()
-                    return switcher.route(type: type, event: event)
+                    let owner = Unmanaged<AppSwitcher>.fromOpaque(userInfo).takeUnretainedValue()
+                    return owner.route(type: type, event: event)
                 },
                 userInfo: Unmanaged.passUnretained(self).toOpaque()
             ) else {
@@ -544,22 +538,23 @@ final class AppSwitcher: ObservableObject {
                 runLoopSource = source
             }
             CFRunLoopAddSource(runLoop, source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-
-            let shouldStop = lifecycleLock.withLock { shouldStopTapThread }
-            if shouldStop {
+            defer {
                 CGEvent.tapEnable(tap: tap, enable: false)
-            } else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.applyNativeHotkeySuppressionIfTapLive()
-                }
-                CFRunLoopRun()
+                CFRunLoopRemoveSource(runLoop, source, .commonModes)
+                CFMachPortInvalidate(tap)
+                finishEventTapThread()
             }
 
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFRunLoopRemoveSource(runLoop, source, .commonModes)
-            CFMachPortInvalidate(tap)
-            finishEventTapThread()
+            CGEvent.tapEnable(tap: tap, enable: true)
+            // A stop may have raced creation, before removeTap could see the port.
+            guard !lifecycleLock.withLock({ shouldStopTapThread }) else {
+                CGEvent.tapEnable(tap: tap, enable: false)
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.applyNativeHotkeySuppressionIfTapLive()
+            }
+            CFRunLoopRun()
         }
     }
 
@@ -820,25 +815,26 @@ final class AppSwitcher: ObservableObject {
     }
 
     private func finishEventTapThread(creationFailed: Bool = false) {
-        let completion = lifecycleLock.withLock { () -> (shouldRestart: Bool, generation: UInt) in
-            let shouldRestart = pendingStartAfterStop
+        let followUp = lifecycleLock.withLock { () -> (generation: UInt, restart: Bool)? in
             tap = nil
             runLoopSource = nil
             tapRunLoop = nil
             tapThread = nil
             shouldStopTapThread = false
-            pendingStartAfterStop = false
-            return (shouldRestart, tapLifecycleGeneration)
+            defer { pendingStartAfterStop = false }
+            guard creationFailed || pendingStartAfterStop else { return nil }
+            return (tapLifecycleGeneration, pendingStartAfterStop)
         }
-        guard creationFailed || completion.shouldRestart else { return }
+        guard let followUp else { return }
         DispatchQueue.main.async { [weak self] in
-            // A suspension or a new install supersedes work left by this thread.
-            guard let self, self.lifecycleLock.withLock({ self.tapLifecycleGeneration == completion.generation })
-            else { return }
+            guard let self else { return }
+            // A new installation or suspension owns the hotkeys from then on.
+            let current = self.lifecycleLock.withLock { self.tapLifecycleGeneration }
+            guard current == followUp.generation else { return }
             if creationFailed { self.restoreNativeHotkeys() }
-            if completion.shouldRestart, self.routeLock.withLock({ self.routeCanStartSession }), self.tapIsWanted {
-                self.installTap()
-            }
+            guard followUp.restart, self.routeLock.withLock({ self.routeCanStartSession }),
+                  self.tapIsWanted else { return }
+            self.installTap()
         }
     }
 
@@ -2144,19 +2140,25 @@ final class AppSwitcher: ObservableObject {
     private func resumePendingCommitAfterClose() {
         guard commitPendingForClose, closingItemIDs.isEmpty, sessionActive else { return }
         let generation = routeLock.withLock { sessionStartGeneration }
-        if windows.indices.contains(selectedIndex) {
-            let item = windows[selectedIndex]
-            let valid = sessionCloseTargets[item.id]?.isCurrent == true
-            guard routeLock.withLock({ routeHasInteractiveSession && !routeTapRecoveryPending && sessionStartGeneration == generation })
-            else { return }
-            guard valid, Permissions.shared.accessibility, selectedItemID == item.id,
-                  sessionOrigin?.removals.contains(where: { $0.removes(item) }) != true else {
-                cancelSession()
-                return
-            }
+        func resume() {
+            commitPendingForClose = false
+            commitSession()
         }
-        commitPendingForClose = false
-        commitSession()
+
+        // commitSession owns the empty-selection path.
+        guard windows.indices.contains(selectedIndex) else { return resume() }
+        let candidate = windows[selectedIndex]
+        let targetIsCurrent = sessionCloseTargets[candidate.id]?.isCurrent == true
+        // Looking up the target can yield to tap recovery or a new session.
+        let stillInteractive = routeLock.withLock {
+            sessionStartGeneration == generation && routeHasInteractiveSession && !routeTapRecoveryPending
+        }
+        guard stillInteractive else { return }
+        guard targetIsCurrent, Permissions.shared.accessibility, selectedItemID == candidate.id,
+              sessionOrigin?.removals.contains(where: { $0.removes(candidate) }) != true else {
+            return cancelSession()
+        }
+        resume()
     }
 
     private func cancelSession() {
@@ -2208,17 +2210,23 @@ final class AppSwitcher: ObservableObject {
     }
 
     private func refreshSessionPreviews(for list: [SwitcherItem], generation: UInt64) {
-        guard capturesPreviews, sessionActive,
-              routeLock.withLock({ sessionStartGeneration == generation }) else { return }
+        let isCurrent = { [weak self] in
+            guard let self else { return false }
+            return self.routeLock.withLock {
+                self.routeSessionActive && self.sessionStartGeneration == generation
+            }
+        }
+        guard capturesPreviews, isCurrent() else { return }
         previewCaptureTask?.cancel()
         previewCaptureTask = WindowPreviewProvider.shared.refreshPreviews(
             for: list, maxPixelSize: 640 * PreviewSizing.switcherScale,
             excludedAppsKey: DefaultsKey.switcherPreviewExcludedApps
         ) { [weak self] windowID, image in
-            guard let self, self.sessionActive,
-                  self.routeLock.withLock({ self.sessionStartGeneration == generation }),
-                  self.sessionItems.contains(where: { $0.previewWindowID == windowID }) else { return }
-            self.enqueuePreviewUpdate(windowID: windowID, image: image)
+            guard let self, isCurrent() else { return }
+            // A close can change membership without changing the generation.
+            if self.sessionItems.contains(where: { $0.previewWindowID == windowID }) {
+                self.enqueuePreviewUpdate(windowID: windowID, image: image)
+            }
         }
     }
 

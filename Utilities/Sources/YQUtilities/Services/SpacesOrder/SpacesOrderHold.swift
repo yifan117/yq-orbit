@@ -332,27 +332,30 @@ final class SpacesOrderHold {
     }
 
     private func watch(_ enabled: Bool) {
-        guard enabled == watchTokens.isEmpty else { return }
-        guard enabled else {
-            watchTokens.forEach { $0.center.removeObserver($0.token) }
-            watchTokens = []
+        if !enabled {
+            for (center, token) in watchTokens { center.removeObserver(token) }
+            watchTokens.removeAll()
             return
         }
-        let moments: [(NotificationCenter, Notification.Name)] = [
-            (NSWorkspace.shared.notificationCenter, NSWorkspace.activeSpaceDidChangeNotification),
-            (NotificationCenter.default, NSApplication.didBecomeActiveNotification),
-        ]
-        watchTokens = moments.map { center, name in
-            (center: center, token: center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
-                guard let self else { return }
-                let generation = self.currentRequest()
-                self.queue.async { [weak self] in
-                    guard let self, !self.watchTokens.isEmpty else { return }
-                    // Keep watching until the reply is accepted. A newer
-                    // request may discard a reply already waiting on main.
-                    _ = self.letGoIfRearrangingReturnedOnQueue(generation: generation)
-                }
-            })
+        guard watchTokens.isEmpty else { return }
+
+        func observe(_ name: Notification.Name, on center: NotificationCenter) {
+            let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.scheduleRearrangementCheck()
+            }
+            watchTokens.append((center, token))
+        }
+        observe(NSWorkspace.activeSpaceDidChangeNotification, on: NSWorkspace.shared.notificationCenter)
+        observe(NSApplication.didBecomeActiveNotification, on: .default)
+    }
+
+    private func scheduleRearrangementCheck() {
+        // Capture the request at delivery, before a newer sync can overtake
+        // this check. Only the serial queue may inspect the registrations.
+        let generation = currentRequest()
+        queue.async { [weak self] in
+            guard let self, !self.watchTokens.isEmpty else { return }
+            _ = self.letGoIfRearrangingReturnedOnQueue(generation: generation)
         }
     }
 

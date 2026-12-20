@@ -1266,18 +1266,22 @@ enum WindowEnumerator {
 
         func error(for attribute: Attribute) -> AXError {
             guard result == .success else { return result }
-            guard values.indices.contains(attribute.rawValue) else { return .noValue }
-            let value = values[attribute.rawValue] as CFTypeRef
-            if CFGetTypeID(value) == CFNullGetTypeID() { return .noValue }
-            if CFGetTypeID(value) == AXValueGetTypeID() {
-                let axValue = value as! AXValue
-                if AXValueGetType(axValue) == .axError {
-                    var error = AXError.failure
-                    AXValueGetValue(axValue, .axError, &error)
-                    return error
-                }
+            let index = attribute.rawValue
+            guard values.indices.contains(index) else { return .noValue }
+
+            let entry = values[index] as CFTypeRef
+            switch CFGetTypeID(entry) {
+            case CFNullGetTypeID():
+                return .noValue
+            case AXValueGetTypeID():
+                let payload = entry as! AXValue
+                guard AXValueGetType(payload) == .axError else { return .success }
+                var failure = AXError.failure
+                AXValueGetValue(payload, .axError, &failure)
+                return failure
+            default:
+                return .success
             }
-            return .success
         }
 
         func value(_ attribute: Attribute) -> Any? {

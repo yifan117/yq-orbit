@@ -334,23 +334,22 @@ enum WindowActivator {
         guard AXIsProcessTrusted() else {
             return FocusedWindowReading(windowID: nil, axError: nil, outcome: .notReadUntrusted)
         }
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.35)
-        var value: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value)
-        guard result == .success else {
-            return FocusedWindowReading(windowID: nil, axError: result, outcome: .readFailed)
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.35)
+        var response: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &response)
+
+        // Only successful reads can supply a window, even if AX left a value on failure.
+        func classify() -> (CGWindowID?, FocusedWindowOutcome) {
+            guard status == .success else { return (nil, .readFailed) }
+            guard let response, CFGetTypeID(response) == AXUIElementGetTypeID() else {
+                return (nil, .noFocusedWindow)
+            }
+            let id = AXWindowResolver.windowID(for: response as! AXUIElement)
+            return (id, id == nil ? .noWindowID : .focusedWindow)
         }
-        guard let value,
-              CFGetTypeID(value) == AXUIElementGetTypeID()
-        else {
-            return FocusedWindowReading(windowID: nil, axError: result, outcome: .noFocusedWindow)
-        }
-        let window = value as! AXUIElement
-        guard let windowID = AXWindowResolver.windowID(for: window) else {
-            return FocusedWindowReading(windowID: nil, axError: result, outcome: .noWindowID)
-        }
-        return FocusedWindowReading(windowID: windowID, axError: result, outcome: .focusedWindow)
+        let (id, outcome) = classify()
+        return FocusedWindowReading(windowID: id, axError: status, outcome: outcome)
     }
 
     /// A window can still be under the pointer and even be reported as
@@ -765,20 +764,18 @@ enum WindowActivator {
         func scheduleFocusWindow(windowID: CGWindowID,
                                  ownerPID: pid_t,
                                  fallsBackToCooperativeActivation: Bool) {
+            func recoverOnMain() {
+                guard isCurrent(), isActivationTargetFrontmost(app, windowOwnerPID: ownerPID) else { return }
+                activateAppCooperatively(app, allWindows: false)
+            }
+
             activationAXQueue.async {
                 guard isCurrent() else { return }
-                let focused = focusWindow(windowID: windowID,
-                                          pid: ownerPID,
-                                          makeAppFrontmost: false,
-                                          generation: generation,
-                                          writeGuard: writeGuard)
-                guard !focused, fallsBackToCooperativeActivation, isCurrent() else { return }
-                activationMainQueue.async {
-                    guard isCurrent(),
-                          isActivationTargetFrontmost(app, windowOwnerPID: ownerPID) else { return }
-                    activateAppCooperatively(app,
-                                              allWindows: false)
-                }
+                if focusWindow(windowID: windowID, pid: ownerPID, makeAppFrontmost: false,
+                               generation: generation, writeGuard: writeGuard) { return }
+                // Only a private activation that succeeded can still need this fallback.
+                guard fallsBackToCooperativeActivation, isCurrent() else { return }
+                activationMainQueue.async { recoverOnMain() }
             }
         }
 
@@ -1593,37 +1590,30 @@ enum WindowActivator {
                                    sourcePID: pid_t?,
                                    state: SwitcherWindowFocusRetryState,
                                    writeGuard: SwitcherActivationWriteGuard) {
-        // The generation here is looked up by app, not handed over by the
-        // hop: it is a fallback, and it is never the session's own number.
+        // A hop follows the app's current activation, independent of the session counter.
         let generation = activationGeneration(for: appPID)
-        guard isCurrentActivation(generation), writeGuard.isActive,
-              let app = NSRunningApplication(processIdentifier: appPID),
-              !app.isTerminated else {
-            return
-        }
-        // Travelling fronts whatever tops each desktop on the way, so this
-        // pass judges the app's own focus rather than who is in front.
-        guard shouldContinueFocusRetry(windowID: windowID,
-                                       targetPID: appPID,
-                                       targetWindowOwnerPID: windowOwnerPID,
-                                       sourcePID: sourcePID,
-                                       state: state,
-                                       ignoresForeground: true,
-                                       generation: generation) else {
+        func mayWrite() -> Bool { isCurrentActivation(generation) && writeGuard.isActive }
+
+        guard mayWrite(), let app = NSRunningApplication(processIdentifier: appPID),
+              !app.isTerminated else { return }
+
+        // Intermediate desktops can change the foreground during travel. Only
+        // a rejected focus retry ends the entire sequence of delayed writes.
+        let retry = shouldContinueFocusRetry(
+            windowID: windowID, targetPID: appPID, targetWindowOwnerPID: windowOwnerPID,
+            sourcePID: sourcePID, state: state, ignoresForeground: true, generation: generation
+        )
+        guard retry else {
             writeGuard.invalidate()
             return
         }
-        prepareWindowForActivation(windowID: windowID,
-                                   pid: windowOwnerPID,
-                                   generation: generation,
-                                   writeGuard: writeGuard)
-        guard isCurrentActivation(generation), writeGuard.isActive else { return }
-        activateApp(app,
-                    plan: SwitcherSupport.activationPlan(targetsSpecificWindow: true),
-                    windowID: windowID,
-                    windowOwnerPID: windowOwnerPID,
-                    generation: generation,
-                    writeGuard: writeGuard)
+
+        prepareWindowForActivation(windowID: windowID, pid: windowOwnerPID,
+                                   generation: generation, writeGuard: writeGuard)
+        guard mayWrite() else { return }
+        let plan = SwitcherSupport.activationPlan(targetsSpecificWindow: true)
+        activateApp(app, plan: plan, windowID: windowID, windowOwnerPID: windowOwnerPID,
+                    generation: generation, writeGuard: writeGuard)
     }
 
     /// Finds the Accessibility element of one window of an app.
@@ -2091,23 +2081,22 @@ fileprivate final class SwitcherWindowMinimizeRestore {
             return
         }
         if minimizeIntentObserved {
-            WindowActivator.restoreSourceAfterTargetMinimizeIntent(self,
-                                                                   keepPending: true,
+            WindowActivator.restoreSourceAfterTargetMinimizeIntent(self, keepPending: true,
                                                                    allowSystemPromotion: true)
             return
         }
-        let activatedMatchesTargetBundle = app.processIdentifier == targetWindowOwnerPID
-            || matchesTargetBundle(app)
-        guard !SwitcherSupport.shouldKeepMinimizeRestoreObserver(targetPID: targetPID,
-                                                                 sourcePID: sourcePID,
-                                                                 activatedPID: app.processIdentifier,
-                                                                 activatedMatchesTargetBundle: activatedMatchesTargetBundle) else {
-            if activatedMatchesTargetBundle {
-                restoreAfterTargetBundleActivation()
-            }
-            return
+
+        let pid = app.processIdentifier
+        let belongsToTarget = pid == targetWindowOwnerPID || matchesTargetBundle(app)
+        let keep = SwitcherSupport.shouldKeepMinimizeRestoreObserver(
+            targetPID: targetPID, sourcePID: sourcePID, activatedPID: pid,
+            activatedMatchesTargetBundle: belongsToTarget
+        )
+        if !keep {
+            WindowActivator.cancelPendingMinimizeRestore()
+        } else if belongsToTarget {
+            restoreAfterTargetBundleActivation()
         }
-        WindowActivator.cancelPendingMinimizeRestore()
     }
 
 }

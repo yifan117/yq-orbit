@@ -196,20 +196,27 @@ final class MouseNavigationService: ObservableObject {
         let generation = webHandlerRefreshGeneration
         webHandlerRefreshWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.eventTap?.isInstalled == true,
-                  self.webHandlerRefreshGeneration == generation else { return }
+            guard let self, self.canRefreshWebHandlers(generation) else { return }
             self.webHandlerRefreshWork = nil
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                let handlers = MouseNavigationService.registeredWebURLHandlers()
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.eventTap?.isInstalled == true,
-                          self.webHandlerRefreshGeneration == generation else { return }
-                    self.webURLHandlers = handlers
-                }
-            }
+            self.lookupWebHandlers(generation)
         }
         webHandlerRefreshWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func canRefreshWebHandlers(_ generation: Int) -> Bool {
+        eventTap?.isInstalled == true && webHandlerRefreshGeneration == generation
+    }
+
+    private func lookupWebHandlers(_ generation: Int) {
+        // A newer notification can arrive while Launch Services is busy.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let handlers = MouseNavigationService.registeredWebURLHandlers()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.canRefreshWebHandlers(generation) else { return }
+                self.webURLHandlers = handlers
+            }
+        }
     }
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -388,29 +395,29 @@ final class MouseNavigationService: ObservableObject {
     /// refuses AXPress.
     private func pressMenuItem(shortcuts: [MouseNavigationKeys.Shortcut],
                                in app: NSRunningApplication, press: SwallowedPress) -> MenuPressOutcome {
-        let application = AXUIElementCreateApplication(app.processIdentifier)
-        // A busy target must not hold YQUtilities's main thread for AX's
-        // multi-second default timeout. Child menu elements get the same
-        // bound as they are traversed below.
-        AXUIElementSetMessagingTimeout(application, 0.35)
-        var search = MenuSearch(shortcuts: shortcuts)
-        if let menuBar: AXUIElement = attribute(kAXMenuBarAttribute, from: application, search: &search) {
-            findMenuItems(in: menuBar, depth: 0, search: &search)
+        let search = searchMenu(of: app, for: shortcuts)
+        guard let target = MouseNavigationSupport.itemToPress(
+            enabled: search.enabledMatches, disabled: search.disabledMatches, searchedInFull: search.answeredInFull
+        ) else {
+            let sawDisabled = search.disabledMatches.contains { !$0.isEmpty }
+            return .missed(MouseNavigationSupport.miss(sawDisabledItem: sawDisabled,
+                                                       answeredInFull: search.answeredInFull))
         }
-        guard let target = MouseNavigationSupport.itemToPress(enabled: search.enabledMatches,
-                                                              disabled: search.disabledMatches,
-                                                              searchedInFull: search.answeredInFull) else {
-            return .missed(MouseNavigationSupport.miss(
-                sawDisabledItem: search.disabledMatches.contains { !$0.isEmpty },
-                answeredInFull: search.answeredInFull))
-        }
+        // A menu read can outlive the press, even with bounded AX timeouts.
         guard press.isCurrent else { return .missed(.unanswered) }
-        guard AXUIElementPerformAction(target.item, kAXPressAction as CFString) == .success else {
-            // Only an item that read enabled falls back to its shortcut. One
-            // that read disabled may really be off.
-            return target.readEnabled ? .pressFailed(shortcuts[target.shortcut]) : .missed(.disabled)
+        if AXUIElementPerformAction(target.item, kAXPressAction as CFString) == .success { return .pressed }
+        guard target.readEnabled else { return .missed(.disabled) }
+        return .pressFailed(shortcuts[target.shortcut])
+    }
+
+    private func searchMenu(of app: NSRunningApplication, for shortcuts: [MouseNavigationKeys.Shortcut]) -> MenuSearch {
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.35)
+        var search = MenuSearch(shortcuts: shortcuts)
+        if let bar: AXUIElement = attribute(kAXMenuBarAttribute, from: root, search: &search) {
+            findMenuItems(in: bar, depth: 0, search: &search)
         }
-        return .pressed
+        return search
     }
 
     private func findMenuItems(in element: AXUIElement, depth: Int, search: inout MenuSearch) {

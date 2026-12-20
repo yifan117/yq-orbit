@@ -4240,9 +4240,15 @@ enum PointerInputFeatureTests {
             // belongs to the rearm guard, so inspect its condition as well.
             if code.contains("case .tapDisabledByTimeout, .tapDisabledByUserInput:") {
                 let condition = String(timeoutClause.prefix { $0 != "{" })
-                suite.expect(condition.contains("if !drainingNativeKeys, SessionActivity.shared.isActive, AXIsProcessTrusted(), let tap")
-                        && rearm.contains("CGEvent.tapEnable(tap: tap, enable: true)"),
-                       "\(tapOwner) only re-arms an authorised, active tap outside the key drain")
+                if tapOwner.hasSuffix("/WindowLayoutService.swift") {
+                    suite.expect(condition.contains("if SessionActivity.shared.isActive, AXIsProcessTrusted(), let pointerTap")
+                            && rearm.contains("CGEvent.tapEnable(tap: pointerTap, enable: true)"),
+                           "\(tapOwner) only re-arms the pointer tap in an active, authorised session")
+                } else {
+                    suite.expect(condition.contains("if !drainingNativeKeys, SessionActivity.shared.isActive, AXIsProcessTrusted(), let tap")
+                            && rearm.contains("CGEvent.tapEnable(tap: tap, enable: true)"),
+                           "\(tapOwner) only re-arms an authorised, active tap outside the key drain")
+                }
                 rearm = condition + rearm
             }
             let usesSwitcherPolicy = tapOwner.hasSuffix("/AppSwitcher.swift") && rearm.contains("if self.tapIsWanted,")

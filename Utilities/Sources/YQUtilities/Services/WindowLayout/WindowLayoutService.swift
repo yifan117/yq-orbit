@@ -455,16 +455,19 @@ final class WindowLayoutService: ObservableObject {
     /// Removes histories whose process or window no longer exists. This runs
     /// only for an explicit layout action, never from a timer or input tap.
     private func pruneWindowState(keeping current: WindowLayoutWindowKey) {
-        // A fresh session has nothing to prune, and the window-server and
-        // launch-time lookups below cost more than the placement itself.
-        guard !frameHistory.isEmpty || !lastActions.isEmpty
-                || !settledFrames.isEmpty || !restoreFrames.isEmpty else { return }
-        guard var activeWindows = activeWindows() else { return }
-        activeWindows.insert(current)
-        frameHistory.removeStaleWindows(keeping: activeWindows)
-        lastActions = lastActions.filter { activeWindows.contains($0.key) }
-        settledFrames = settledFrames.filter { activeWindows.contains($0.key) }
-        restoreFrames = restoreFrames.filter { activeWindows.contains($0.key) }
+        // Avoid querying the window server on the first placement. A failed
+        // query is inconclusive and must leave every cache intact.
+        let empty = frameHistory.isEmpty && lastActions.isEmpty && settledFrames.isEmpty && restoreFrames.isEmpty
+        guard !empty, var live = activeWindows() else { return }
+        live.insert(current)
+
+        func prune<Value>(_ cache: inout [WindowLayoutWindowKey: Value]) {
+            cache = cache.filter { live.contains($0.key) }
+        }
+        frameHistory.removeStaleWindows(keeping: live)
+        prune(&lastActions)
+        prune(&settledFrames)
+        prune(&restoreFrames)
     }
 
     private func activeWindows() -> WindowLayoutActiveWindows? {
@@ -960,23 +963,25 @@ final class WindowLayoutService: ObservableObject {
     private func handlePointerTapEvent(proxy: CGEventTapProxy?,
                                        type: CGEventType,
                                        event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
             if SessionActivity.shared.isActive, AXIsProcessTrusted(), let pointerTap {
                 CGEvent.tapEnable(tap: pointerTap, enable: true)
             } else {
                 DispatchQueue.main.async { [weak self] in self?.syncWithPreferences() }
             }
+        default:
+            break
         }
 
-        // Edge snapping observes the press and release even when the gesture takes
-        // custody. They cancel the previous drag and delimit macOS Option tiling.
-        if pointerTapDemand.contains(.edgeSnap), WindowLayoutPointerDemand.edgeSnap.observes(type) {
-            observeEdgeSnapEvent(type: type, event: event)
+        // Both consumers need interruption events. Re-read demand after
+        // edge handling, which may have ended a gesture.
+        func observes(_ feature: WindowLayoutPointerDemand) -> Bool {
+            pointerTapDemand.contains(feature) && feature.observes(type)
         }
-        if pointerTapDemand.contains(.gesture), WindowLayoutPointerDemand.gesture.observes(type) {
-            return handleGestureEvent(proxy: proxy, type: type, event: event)
-        }
-        return Unmanaged.passUnretained(event)
+        if observes(.edgeSnap) { observeEdgeSnapEvent(type: type, event: event) }
+        guard observes(.gesture) else { return Unmanaged.passUnretained(event) }
+        return handleGestureEvent(proxy: proxy, type: type, event: event)
     }
 
     /// The idle observer can never delay input. It passively watches chords

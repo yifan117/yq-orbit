@@ -115,21 +115,18 @@ final class RadialNowPlayingService {
     private func installMonitors(for panel: NSPanel) {
         removeMonitors()
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        if let monitor = NSEvent.addLocalMonitorForEvents(matching: clicks, handler: { [weak self, weak panel] event in
-            guard let self, let panel else { return event }
-            if event.window !== panel { self.dismissDetails() }
+        let dismiss: () -> Void = { [weak self] in self?.dismissDetails() }
+        let local = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak panel] event in
+            if let panel, panel !== event.window { dismiss() }
             return event
-        }) { eventMonitors.append(monitor) }
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] _ in
-            DispatchQueue.main.async { self?.dismissDetails() }
-        }) { eventMonitors.append(monitor) }
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.dismissDetails()
         }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: clicks) { _ in
+            DispatchQueue.main.async { dismiss() }
+        }
+        eventMonitors = [local, global].compactMap { $0 }
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { _ in dismiss() }
     }
 
     private func removeMonitors() {
@@ -286,31 +283,32 @@ enum RadialNowPlayingApplication {
     /// rarely holds activation when one is clicked. Since macOS 14 a bare
     /// request from an inactive app is refused, and the player stayed behind.
     static func open(_ snapshot: RadialNowPlayingSnapshot) {
-        if let application = runningApplication(for: snapshot) {
-            // A helper takes no activation; the handoff would leave YQUtilities in front.
-            guard application.activationPolicy == .regular else { return }
-            // Read before the unhide below: a hidden player's windows come back with it.
-            let showsNoWindow = !application.isHidden && !hasWindowOnScreen(pid: application.processIdentifier)
-            if application.isHidden { application.unhide() }
-            ActivationHandoff.yield(to: application)
-            if !application.activate(from: NSRunningApplication.current, options: [.activateAllWindows]) {
-                application.activate(options: [.activateAllWindows])
-            }
-            // Like a Dock click, a player that keeps playing with its window
-            // closed shows one again, the way the App Switcher reopens a
-            // windowless app. Activation alone would leave nothing to see.
-            if showsNoWindow, let url = application.bundleURL {
-                let configuration = NSWorkspace.OpenConfiguration()
-                configuration.activates = false
-                configuration.addsToRecentItems = false
-                configuration.promptsUserIfNeeded = false
-                NSWorkspace.shared.openApplication(at: url, configuration: configuration)
-            }
+        guard let player = runningApplication(for: snapshot) else {
+            guard let bundle = snapshot.appBundleIdentifier,
+                  let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) else { return }
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
             return
         }
-        guard let identifier = snapshot.appBundleIdentifier,
-              let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else { return }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        // Helpers cannot accept a handoff. Do not launch their bundle as a fallback.
+        guard player.activationPolicy == .regular else { return }
+
+        // Unhiding restores the player's windows. Only a visible, windowless
+        // player needs a second, non-activating request after the handoff.
+        let needsWindow = !player.isHidden && !hasWindowOnScreen(pid: player.processIdentifier)
+        // Visibility can change while the window list is read.
+        if player.isHidden { player.unhide() }
+        ActivationHandoff.yield(to: player)
+        let options: NSApplication.ActivationOptions = [.activateAllWindows]
+        if !player.activate(from: NSRunningApplication.current, options: options) {
+            player.activate(options: options)
+        }
+
+        guard needsWindow, let url = player.bundleURL else { return }
+        let reopen = NSWorkspace.OpenConfiguration()
+        reopen.activates = false
+        reopen.addsToRecentItems = false
+        reopen.promptsUserIfNeeded = false
+        NSWorkspace.shared.openApplication(at: url, configuration: reopen)
     }
 
     /// Whether the player has a window on the current Space. One on another

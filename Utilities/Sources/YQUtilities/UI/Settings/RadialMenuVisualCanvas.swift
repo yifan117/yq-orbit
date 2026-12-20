@@ -286,52 +286,58 @@ struct RadialMenuVisualCanvas: View {
 
     @ViewBuilder
     private var hubContent: some View {
-        if let target = targetIndex, items.indices.contains(target) {
+        let mode = hubMode
+        switch mode {
+        case .swap(let item):
             VStack(spacing: 2) {
-                Image(systemName: "arrow.triangle.swap")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(profileColor)
-                Text(items[target].displayName(text))
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
+                hubIcon("arrow.triangle.swap", size: 13)
+                hubTitle(item, size: 9)
             }
             .padding(.horizontal, 4)
-        } else if let index = hoveredIndex, items.indices.contains(index) {
-            let item = items[index]
+        case .preview(let item):
             VStack(spacing: 1) {
-                Text(item.displayName(text))
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
+                hubTitle(item, size: 10)
                 Text(kindLabel(for: item))
                     .font(.system(size: 8, weight: .medium))
                     .foregroundStyle(.white.opacity(0.6))
             }
             .padding(.horizontal, 6)
-        } else if openSubmenu != nil {
+        case .back, .add:
+            let back = mode == .back
             VStack(spacing: 3) {
-                Image(systemName: "chevron.backward")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(profileColor)
-                Text(text.backButton)
-                    .font(.system(size: 9, weight: .medium))
+                hubIcon(back ? "chevron.backward" : "plus", size: back ? 12 : 14)
+                Text(back ? text.backButton : text.addButton)
+                    .font(.system(size: back ? 9 : 8, weight: .medium))
                     .foregroundStyle(.white.opacity(0.7))
             }
-        } else if items.isEmpty {
-            VStack(spacing: 3) {
-                Image(systemName: "plus")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(profileColor)
-                Text(text.addButton)
-                    .font(.system(size: 8, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.7))
-            }
-        } else {
+        case .brand:
             BrandMark(width: 28, tint: Color.white.opacity(0.85))
         }
+    }
+
+    private enum HubMode: Equatable {
+        case swap(RadialMenuItem), preview(RadialMenuItem), back, add, brand
+    }
+
+    private var hubMode: HubMode {
+        if let targetIndex, items.indices.contains(targetIndex) { return .swap(items[targetIndex]) }
+        if let hoveredIndex, items.indices.contains(hoveredIndex) { return .preview(items[hoveredIndex]) }
+        if openSubmenu != nil { return .back }
+        return items.isEmpty ? .add : .brand
+    }
+
+    private func hubIcon(_ symbol: String, size: CGFloat) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: size, weight: .bold))
+            .foregroundStyle(profileColor)
+    }
+
+    private func hubTitle(_ item: RadialMenuItem, size: CGFloat) -> some View {
+        Text(item.displayName(text))
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(.white)
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
     }
 
     // MARK: - Floating Dragged Chip

@@ -264,41 +264,49 @@ final class FocusFollowsMouseService {
 
     private func focusFromDesktop(_ desktop: DesktopFocus, target: Target, context: DesktopContext,
                                   evaluation: FocusFollowsMouseEvaluation, isCurrent: @escaping () -> Bool) {
-        func allowed() -> Bool {
-            isRunning && nothingIsHeldDown && !context.finder.isTerminated && !context.finder.isHidden
-                && SessionActivity.shared.isActive && AppFeature.focusFollowsMouse.isAvailable
-                && UserDefaults.standard.bool(forKey: DefaultsKey.focusFollowsMouseEnabled)
-                && AXIsProcessTrusted() && DesktopContext.current(generation: sessionGeneration) == context
-        }
-        guard allowed() else {
+        guard acceptsDesktopFocus(context) else {
             finishEvaluation(evaluation, succeeded: false)
             return
         }
+
         let activation = WindowActivator.supersedePendingActivations(for: target.processID)
         func canFocus(_ id: CGWindowID) -> Bool {
-            // The desktop is verified by its visible surface on the worker.
-            // Ordering after a focus loss is not proof that it is still there.
-            allowed() && WindowActivator.isCurrentActivation(activation)
-                && (id == desktop.id || SpaceWindowBridge.isWindowOrderedIn(id) != false)
-                && !SpaceWindowBridge.isParkedOnHiddenSpace(id)
+            guard acceptsDesktopFocus(context), WindowActivator.isCurrentActivation(activation) else { return false }
+            // The worker verifies the desktop by its visible surface. Its
+            // ordering can change as a result of our own focus-loss record.
+            if id != desktop.id, SpaceWindowBridge.isWindowOrderedIn(id) == false { return false }
+            return !SpaceWindowBridge.isParkedOnHiddenSpace(id)
         }
-        if context.raise {
-            // The switcher can search remote Spaces and restore minimized
-            // windows. Raise only this still-published window of the active Finder.
-            queryQueue.async {
-                let verified = desktop.verify(afterLoss: false)
-                let ready = verified.focused && verified.listed && DispatchQueue.main.sync {
-                    isCurrent() && canFocus(target.windowID)
-                }
-                let raised = ready && AXUIElementPerformAction(desktop.target, kAXRaiseAction as CFString) == .success
-                DispatchQueue.main.async { self.finishEvaluation(evaluation, succeeded: raised) }
-            }
+
+        guard context.raise else {
+            SpaceWindowBridge.focusWithoutRaise(
+                target.windowID, ownerPID: target.processID, replacing: desktop.id,
+                readDesktopFocus: desktop.readAfterLoss, while: isCurrent, canFocus: canFocus,
+                completion: { [weak self] success in self?.finishEvaluation(evaluation, succeeded: success) })
             return
         }
-        SpaceWindowBridge.focusWithoutRaise(
-            target.windowID, ownerPID: target.processID, replacing: desktop.id,
-            readDesktopFocus: desktop.readAfterLoss, while: isCurrent, canFocus: canFocus,
-            completion: { [weak self] succeeded in self?.finishEvaluation(evaluation, succeeded: succeeded) })
+
+        // Revalidate on main between the worker's last read and the AX action.
+        // Never ask the switcher to restore a window or visit another Space.
+        queryQueue.async {
+            func raiseIfVerified() -> Bool {
+                let check = desktop.verify(afterLoss: false)
+                guard check.focused, check.listed,
+                      DispatchQueue.main.sync(execute: { isCurrent() && canFocus(target.windowID) })
+                else { return false }
+                return AXUIElementPerformAction(desktop.target, kAXRaiseAction as CFString) == .success
+            }
+            let success = raiseIfVerified()
+            DispatchQueue.main.async { self.finishEvaluation(evaluation, succeeded: success) }
+        }
+    }
+
+    private func acceptsDesktopFocus(_ context: DesktopContext) -> Bool {
+        guard isRunning, nothingIsHeldDown, !context.finder.isTerminated, !context.finder.isHidden,
+              SessionActivity.shared.isActive, AppFeature.focusFollowsMouse.isAvailable,
+              UserDefaults.standard.bool(forKey: DefaultsKey.focusFollowsMouseEnabled),
+              AXIsProcessTrusted() else { return false }
+        return DesktopContext.current(generation: sessionGeneration) == context
     }
 
     /// Finder exposes its desktop as a scroll area without a window ID.

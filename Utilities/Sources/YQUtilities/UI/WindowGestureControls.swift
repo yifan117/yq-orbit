@@ -115,28 +115,24 @@ struct WindowEdgeSnapZonePicker: View {
     /// One zone: a single area, or the areas of a split edge side by side
     /// along the top and bottom and stacked along the sides.
     private func zoneCell(_ zone: WindowEdgeSnapZone) -> some View {
-        let isOn = !disabledZones.contains(zone)
         let actions = layout.actions(for: zone)
         let place = zoneName(zone)
-        let areas = ForEach(actions.indices, id: \.self) { part in
-            WindowEdgeSnapAreaButton(action: actions[part],
-                                     isOn: isOn,
-                                     // Areas of a split edge also say which one they are.
-                                     place: actions.count > 1 ? "\(place) \(part + 1)/\(actions.count)" : place,
-                                     title: actions[part].title(text),
-                                     compact: compact) {
-                menu(for: zone, part: part)
-            }
-        }
-        return Group {
-            if zone.isVerticalEdge {
-                VStack(spacing: partSpacing) { areas }
-            } else {
-                HStack(spacing: partSpacing) { areas }
+        let enabled = !disabledZones.contains(zone)
+        let stack = zone.isVerticalEdge
+            ? AnyLayout(VStackLayout(spacing: partSpacing))
+            : AnyLayout(HStackLayout(spacing: partSpacing))
+        return stack {
+            ForEach(actions.indices, id: \.self) { part in
+                let action = actions[part]
+                WindowEdgeSnapAreaButton(action: action, isOn: enabled,
+                                         place: areaName(place, part: part, count: actions.count),
+                                         title: action.title(text), compact: compact) {
+                    menu(for: zone, part: part)
+                }
             }
         }
         .overlay(alignment: .topTrailing) {
-            if !isOn {
+            if !enabled {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: compact ? 7 : 9, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -145,6 +141,11 @@ struct WindowEdgeSnapZonePicker: View {
                     .accessibilityHidden(true)
             }
         }
+    }
+
+    private func areaName(_ place: String, part: Int, count: Int) -> String {
+        guard count > 1 else { return place }
+        return "\(place) \(part + 1)/\(count)"
     }
 
     /// Where the zone sits on the map, named like the same spot on the

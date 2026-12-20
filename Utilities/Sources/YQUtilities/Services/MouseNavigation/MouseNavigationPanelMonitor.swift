@@ -136,17 +136,25 @@ final class MouseNavigationPanelMonitor {
             }
         }
         func element(_ name: String, of parent: AXUIElement, hostedControl: Bool = false) throws -> AXUIElement? {
+            // Only the absence of the attribute is optional. A malformed
+            // value or an unreadable PID must invalidate the entire snapshot.
+            func identify(_ value: CFTypeRef) throws -> (AXUIElement, pid_t) {
+                guard CFGetTypeID(value) == AXUIElementGetTypeID() else { throw ReadError.unavailable }
+                let element = value as! AXUIElement
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else { throw ReadError.unavailable }
+                return (element, pid)
+            }
             guard let value = try attribute(name, of: parent) else { return nil }
-            guard CFGetTypeID(value) == AXUIElementGetTypeID() else { throw ReadError.unavailable }
-            let result = value as! AXUIElement
-            var owner: pid_t = 0
-            guard AXUIElementGetPid(result, &owner) == .success, owner > 0 else { throw ReadError.unavailable }
-            // A native panel can host a control from another process. Never
-            // query that process or use it to establish the panel's identity.
-            if owner != pid && hostedControl { return nil }
-            guard owner == pid, AXUIElementSetMessagingTimeout(result, 0.03) == .success
-            else { throw ReadError.unavailable }
-            return result
+            let (child, owner) = try identify(value)
+            guard owner == pid else {
+                // Foreign controls inside a known panel are optional. Never
+                // configure or follow them into the hosting process.
+                if hostedControl { return nil }
+                throw ReadError.unavailable
+            }
+            guard AXUIElementSetMessagingTimeout(child, 0.03) == .success else { throw ReadError.unavailable }
+            return child
         }
         func parentWindow(of sheet: AXUIElement) throws -> AXUIElement? {
             try element(kAXWindowAttribute, of: sheet) ?? element(kAXParentAttribute, of: sheet)

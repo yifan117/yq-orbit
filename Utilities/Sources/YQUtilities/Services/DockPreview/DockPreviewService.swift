@@ -1658,16 +1658,23 @@ final class DockPreviewPinnedPanel: ObservableObject, Identifiable {
                                         missingPreview: Bool) {
         guard !invalidated, windowIDsChanged || missingPreview else { return }
 
-        previewCaptureTask?.cancel()
-        let task = previewProvider.refreshPreviews(
-            for: items, maxPixelSize: 420 * PreviewSizing.scale,
-            excludedAppsKey: DefaultsKey.windowPreviewExcludedApps
-        ) { [weak self] windowID, image in
-            guard let self, self.canUseTarget(),
-                  self.windows.contains(where: { $0.previewWindowID == windowID }) else { return }
-            self.previews[windowID] = image
+        let receive: (CGWindowID, CGImage) -> Void = { [weak self] id, image in
+            guard let self, self.canUseTarget() else { return }
+            if self.windows.contains(where: { $0.previewWindowID == id }) {
+                self.previews[id] = image
+            }
         }
-        if invalidated { task?.cancel() } else { previewCaptureTask = task }
+        previewCaptureTask?.cancel()
+        let replacement = previewProvider.refreshPreviews(
+            for: items, maxPixelSize: 420 * PreviewSizing.scale,
+            excludedAppsKey: DefaultsKey.windowPreviewExcludedApps, onUpdate: receive
+        )
+        // Cached images may arrive inline and close the panel during refresh.
+        guard !invalidated else {
+            replacement?.cancel()
+            return
+        }
+        previewCaptureTask = replacement
     }
 
     private func finishClosing(_ item: SwitcherItem, windowID: CGWindowID, attempt: Int) {

@@ -873,20 +873,23 @@ final class SuperKeyService: ObservableObject {
     /// Only a known absence can skip the full mapping check.
     private static func hasKeyboardService() -> Bool? {
         let client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
-        defer { withExtendedLifetime(client) {} }
-        guard let services = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] else { return nil }
-        for service in services where IOHIDServiceClientConformsTo(
-            service, UInt32(kHIDPage_GenericDesktop), UInt32(kHIDUsage_GD_Keyboard)
-        ) != 0 {
-            // A mouse with keyboard buttons can also conform to Keyboard.
-            // Match keyboards by primary usage.
-            guard let page = IOHIDServiceClientCopyProperty(service, kIOHIDPrimaryUsagePageKey as CFString) as? NSNumber,
-                  let usage = IOHIDServiceClientCopyProperty(service, kIOHIDPrimaryUsageKey as CFString) as? NSNumber
-            else { return nil }
-            if page.uint32Value == UInt32(kHIDPage_GenericDesktop),
-               usage.uint32Value == UInt32(kHIDUsage_GD_Keyboard) { return true }
+        return withExtendedLifetime(client) {
+            guard let services = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] else { return nil }
+            let page = UInt32(kHIDPage_GenericDesktop)
+            let keyboard = UInt32(kHIDUsage_GD_Keyboard)
+            for service in services {
+                guard IOHIDServiceClientConformsTo(service, page, keyboard) != 0 else { continue }
+                // Composite mice can conform too. An incomplete primary
+                // usage leaves presence unknown, even if more services follow.
+                func primary(_ key: CFString) -> UInt32? {
+                    (IOHIDServiceClientCopyProperty(service, key) as? NSNumber)?.uint32Value
+                }
+                guard let primaryPage = primary(kIOHIDPrimaryUsagePageKey as CFString),
+                      let usage = primary(kIOHIDPrimaryUsageKey as CFString) else { return nil }
+                if (primaryPage, usage) == (page, keyboard) { return true }
+            }
+            return false
         }
-        return false
     }
 
     private func finishStart() {

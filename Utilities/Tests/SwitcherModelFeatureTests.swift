@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Check wheel subscription, event mask and routing.
 // YQ Software Solutions, 20 December 2026. Verify dialog filtering, status clicks and panel handoffs.
 
 import AppKit
@@ -148,7 +149,12 @@ enum SwitcherModelFeatureTests {
                 .joined(separator: "\n")
         }
         let switcher = code("Sources/YQUtilities/Services/Switcher/AppSwitcher.swift")
-        suite.expect(switcher.contains("CGEventType.scrollWheel.rawValue") && switcher.contains("case .scrollWheel:"),
+        let subscription = switcher.components(separatedBy: "let events: [CGEventType] = [")
+            .dropFirst().first?.components(separatedBy: "]").first ?? ""
+        suite.expect(subscription.contains(".scrollWheel")
+                     && switcher.contains("let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }")
+                     && switcher.contains("eventsOfInterest: mask")
+                     && switcher.contains("case .scrollWheel:"),
                      "the switcher subscribes to and handles scroll-wheel events")
         for path in ["Sources/YQUtilities/Services/SmoothScrollService.swift",
                      "Sources/YQUtilities/Services/MouseButtons/MouseButtonShortcutService.swift"] {

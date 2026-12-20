@@ -183,18 +183,18 @@ final class WindowPreviewProvider {
     static func captureViaWindowServer(_ windowID: CGWindowID,
                                        waitingForOtherCaptures: Bool = true) async -> CGImage? {
         guard windowServerConnection != 0, let capture = windowServerCapture else { return nil }
+
+        func firstImage(in results: CFArray) -> CGImage? {
+            guard let object = (results as NSArray).firstObject,
+                  CFGetTypeID(object as CFTypeRef) == CGImage.typeID else { return nil }
+            let image = object as! CGImage
+            return min(image.width, image.height) > 1 ? image : nil
+        }
+
         return await windowServerCaptures.capture(waitingForOtherCaptures: waitingForOtherCaptures) {
-            var id = UInt32(windowID)
-            guard let array = capture(windowServerConnection, &id, 1, windowServerCaptureOptions)?
-                .takeRetainedValue(),
-                CFArrayGetCount(array) > 0,
-                let value = CFArrayGetValueAtIndex(array, 0)
-            else { return nil }
-            let candidate = unsafeBitCast(value, to: CFTypeRef.self)
-            guard CFGetTypeID(candidate) == CGImage.typeID else { return nil }
-            let image = unsafeBitCast(candidate, to: CGImage.self)
-            guard image.width > 1, image.height > 1 else { return nil }
-            return image
+            var id = windowID
+            let results = capture(windowServerConnection, &id, 1, windowServerCaptureOptions)
+            return results.flatMap { firstImage(in: $0.takeRetainedValue()) }
         }
     }
 

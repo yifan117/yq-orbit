@@ -64,6 +64,7 @@ struct MetricsTests {
                 OrbitInputRegressionTests.run(suite)
                 OrbitEventsRegressionTests.run(suite)
                 OrbitPointingRegressionTests.run(suite)
+                OrbitPieRegressionTests.run(suite)
             }),
             ("scroll-modifier", {
                 ScrollHorizontalModifierTests.run(suite)
@@ -91,6 +92,7 @@ struct MetricsTests {
                 OrbitLayoutRegressionTests.run(suite)
                 OrbitRoutingRegressionTests.run(suite)
                 OrbitArrangeRegressionTests.run(suite)
+                OrbitTilesRegressionTests.run(suite)
             }),
             ("media", {
                 MediaFeatureTests.run(suite)

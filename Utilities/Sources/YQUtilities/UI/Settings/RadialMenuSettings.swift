@@ -507,20 +507,19 @@ struct RadialMenuSettings: View {
     /// rows name it. The other wheels come from this page's own list, and
     /// everything else from the same checks those rows run.
     private func shortcutConflictTitle(_ shortcut: GlobalShortcut, excluding profileID: UUID) -> String? {
-        if let other = RadialMenuSupport.profile(using: shortcut, in: profiles, excluding: profileID) {
-            return other.displayName(text)
-        }
-        if let role = GlobalShortcutRole.conflict(for: shortcut, excluding: .radialMenu) {
-            return role.title(l10n.s)
-        }
-        if let title = WindowLayoutService.shared.shortcutConflictTitle(shortcut) {
-            return title
-        }
-        guard AppFeature.commandBar.isAvailable,
-              let row = CommandBarRowShortcuts.key(for: shortcut, in: CommandBarService.shared.rowShortcuts)
-        else { return nil }
-        return CommandBarService.shared.entryTitle(forStableKey: row)
-            ?? FeatureStrings.commandBar(l10n.language).namedTitle
+        // Resolve the first owner only. The edited list can differ from the
+        // saved profiles, so skip radial menus in the global registry.
+        RadialMenuSupport.profile(using: shortcut, in: profiles, excluding: profileID)?.displayName(text)
+            ?? GlobalShortcutRole.conflict(for: shortcut, excluding: .radialMenu)?.title(l10n.s)
+            ?? WindowLayoutService.shared.shortcutConflictTitle(shortcut)
+            ?? commandBarConflictTitle(shortcut)
+    }
+
+    private func commandBarConflictTitle(_ shortcut: GlobalShortcut) -> String? {
+        guard AppFeature.commandBar.isAvailable else { return nil }
+        let bar = CommandBarService.shared
+        guard let row = CommandBarRowShortcuts.key(for: shortcut, in: bar.rowShortcuts) else { return nil }
+        return bar.entryTitle(forStableKey: row) ?? FeatureStrings.commandBar(l10n.language).namedTitle
     }
 
     private func requestAccessibilityIfNeeded(_ on: Bool) {

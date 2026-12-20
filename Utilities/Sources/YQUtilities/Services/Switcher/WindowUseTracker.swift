@@ -120,11 +120,13 @@ final class WindowUseTracker {
     /// Resolve that use at its original position, behind any newer activations.
     func confirmSwitchSource(_ window: CGWindowID, replacing previous: CGWindowID, for request: WindowFocusHistory.Request) {
         stateLock.withLock {
-            guard recording, window != previous, let anchor = windowHistory.firstIndex(of: previous),
-                  focusHistory.focus(window, for: request) else { return }
-            if let position = windowHistory.firstIndex(of: window) {
-                guard position > anchor else { return }
-                windowHistory.remove(at: position)
+            guard recording, window != previous, let anchor = windowHistory.firstIndex(of: previous) else { return }
+            // Resolve the request even if this window has already been used again.
+            guard focusHistory.focus(window, for: request),
+                  !windowHistory[..<anchor].contains(window) else { return }
+
+            if let older = windowHistory[anchor...].firstIndex(of: window) {
+                windowHistory.remove(at: older)
             }
             windowHistory.insert(window, at: anchor)
             if windowHistory.count > WindowUseOrder.limit { windowHistory.removeLast() }
