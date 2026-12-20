@@ -537,22 +537,23 @@ final class ScreenRecorderService: ObservableObject {
     }
 
     func prepareForSelection() -> Bool {
-        guard !isTerminating, AppFeature.screenRecorder.isAvailable, !isFinishing,
-              session == nil, countdown == nil, !isAwaitingMicrophone,
-              !isPreparingRecording else { return false }
-        guard Permissions.shared.screenRecording else {
-            Permissions.shared.requestScreenRecording()
-            return false
-        }
-        guard Permissions.shared.accessibility else {
-            Permissions.shared.requestAccessibility()
-            return false
-        }
-        guard RecorderSupport.canStart(freeBytes: RecorderTakeStore.shared.freeBytes()) else {
+        guard !isTerminating, AppFeature.screenRecorder.isAvailable else { return false }
+        let busy = isFinishing || session != nil || countdown != nil
+            || isAwaitingMicrophone || isPreparingRecording
+        guard !busy else { return false }
+
+        // Ask for just the first missing permission before probing the take volume.
+        let permissions = Permissions.shared
+        if !permissions.screenRecording {
+            permissions.requestScreenRecording()
+        } else if !permissions.accessibility {
+            permissions.requestAccessibility()
+        } else if RecorderSupport.canStart(freeBytes: RecorderTakeStore.shared.freeBytes()) {
+            return true
+        } else {
             reportNoSpace()
-            return false
         }
-        return true
+        return false
     }
 
     func record(_ region: RecorderSupport.Region,
@@ -641,44 +642,52 @@ final class ScreenRecorderService: ObservableObject {
     // MARK: - Recording
 
     private func beginRecording(region: RecorderSupport.Region, generation: Int) {
-        guard pendingStartIsAuthorized(generation), session == nil,
-              !isFinishing, let take = RecorderTakeStore.shared.makeTake() else {
-            indicator?.hide()
-            indicator = nil
-            QuickToolHUD.show(icon: "record.circle", message: strings.recordFailed)
+        // Recheck the same reservation after asynchronous writer preparation.
+        let ownsStart = { [weak self] in
+            guard let self else { return false }
+            return self.pendingStartIsAuthorized(generation) && self.session == nil && !self.isFinishing
+        }
+
+        let fail = { [weak self] (take: RecorderTakeStore.Take?) in
+            guard let self else { return }
+            self.indicator?.hide()
+            self.indicator = nil
+            if let take { RecorderTakeStore.shared.delete(take) }
+            QuickToolHUD.show(icon: "record.circle", message: self.strings.recordFailed)
+        }
+
+        guard ownsStart(), let take = RecorderTakeStore.shared.makeTake() else {
+            fail(nil)
             return
         }
         let defaults = UserDefaults.standard
-        let frameRate = RecorderSupport.sanitizedFrameRate(
-            defaults.integer(forKey: DefaultsKey.recorderFrameRate))
-        let capturesSystemAudio = defaults.bool(forKey: DefaultsKey.recorderSystemAudio)
-        let capturesMicrophone = defaults.bool(forKey: DefaultsKey.recorderMicrophone)
+        let rate = RecorderSupport.sanitizedFrameRate(defaults.integer(forKey: DefaultsKey.recorderFrameRate))
+        let systemAudio = defaults.bool(forKey: DefaultsKey.recorderSystemAudio)
+        let microphone = defaults.bool(forKey: DefaultsKey.recorderMicrophone)
             && Permissions.shared.microphone == .granted
-        let pauseClock = RecorderPauseClock()
-        isPreparingRecording = true
-        RecorderWriter.prepare(url: take.videoURL, pixelSize: region.pixelSize, frameRate: frameRate,
-                               capturesSystemAudio: capturesSystemAudio,
-                               capturesMicrophone: capturesMicrophone, pauseClock: pauseClock) { [weak self] writer in
-            guard let self, self.pendingStartIsAuthorized(generation), self.session == nil,
-                  !self.isFinishing else {
+        let clock = RecorderPauseClock()
+
+        let prepared: (RecorderWriter?) -> Void = { [weak self] writer in
+            guard let self, ownsStart() else {
+                // The indicator and preparation flag may already belong to a newer take.
                 writer?.cancel()
                 RecorderTakeStore.shared.delete(take)
                 return
             }
             self.isPreparingRecording = false
             guard let writer else {
-                self.indicator?.hide()
-                self.indicator = nil
-                RecorderTakeStore.shared.delete(take)
-                QuickToolHUD.show(icon: "record.circle", message: self.strings.recordFailed)
+                fail(take)
                 return
             }
-            let session = RecorderSession(take: take, region: region, writer: writer,
-                                          pauseClock: pauseClock, capturesSystemAudio: capturesSystemAudio,
-                                          capturesMicrophone: capturesMicrophone)
-            self.startPreparedRecording(session, frameRate: frameRate,
-                                        capturesSystemAudio: capturesSystemAudio, generation: generation)
+            let video = RecorderSession(take: take, region: region, writer: writer, pauseClock: clock,
+                                        capturesSystemAudio: systemAudio, capturesMicrophone: microphone)
+            self.startPreparedRecording(video, frameRate: rate, capturesSystemAudio: systemAudio,
+                                        generation: generation)
         }
+        isPreparingRecording = true
+        RecorderWriter.prepare(url: take.videoURL, pixelSize: region.pixelSize, frameRate: rate,
+                               capturesSystemAudio: systemAudio, capturesMicrophone: microphone,
+                               pauseClock: clock, completion: prepared)
     }
 
     private func startPreparedRecording(_ session: RecorderSession, frameRate: Int,
@@ -792,13 +801,11 @@ final class ScreenRecorderService: ObservableObject {
     func togglePause() {
         guard isRecording, let session else { return }
         let now = CACurrentMediaTime()
-        if session.isPaused {
-            guard session.resume(at: now) else { return }
-            isPaused = false
-        } else {
-            guard session.pause(at: now) else { return }
-            isPaused = true
-        }
+        let pause = !session.isPaused
+        let changed = pause ? session.pause(at: now) : session.resume(at: now)
+        guard changed else { return }
+
+        isPaused = pause
         elapsedSeconds = Int(session.elapsed(at: now))
         indicator?.update(elapsed: RecorderSupport.elapsedLabel(seconds: elapsedSeconds))
         indicator?.update(paused: isPaused)
@@ -810,20 +817,22 @@ final class ScreenRecorderService: ObservableObject {
     /// makes it slow enough that it can never ride the main thread: only the
     /// decision to stop comes back.
     private func checkDiskSpace() {
-        guard !isCheckingDisk, let asked = session?.take.id else { return }
+        guard !isCheckingDisk, let takeID = session?.take.id else { return }
         isCheckingDisk = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let low = RecorderSupport.shouldStopForDisk(
-                freeBytes: RecorderTakeStore.shared.freeBytes())
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.isCheckingDisk = false
-                // The answer belongs to the recording that asked for it: one
-                // that lands late says nothing about the one running now.
-                guard low, self.isRecording, self.session?.take.id == asked else { return }
-                self.stop(reason: self.strings.stoppedNoSpaceHUD)
+            let bytes = RecorderTakeStore.shared.freeBytes()
+            let low = RecorderSupport.shouldStopForDisk(freeBytes: bytes)
+            DispatchQueue.main.async { [weak self] in
+                self?.finishDiskCheck(for: takeID, low: low)
             }
         }
+    }
+
+    private func finishDiskCheck(for takeID: UUID, low: Bool) {
+        // Even a stale result frees the slot for the next recording's check.
+        isCheckingDisk = false
+        guard low, isRecording, session?.take.id == takeID else { return }
+        stop(reason: strings.stoppedNoSpaceHUD)
     }
 
     // MARK: - Stopping

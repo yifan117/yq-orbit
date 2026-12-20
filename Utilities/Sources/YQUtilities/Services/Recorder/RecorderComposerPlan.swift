@@ -226,43 +226,41 @@ extension RecorderComposer {
                                         canvas: CGSize,
                                         card: CGRect,
                                         corner: CGFloat) -> CIImage? {
+        let bounds = CGRect(origin: .zero, size: canvas)
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil,
-                                      width: Int(canvas.width),
-                                      height: Int(canvas.height),
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: space,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+              let plate = CGContext(data: nil, width: Int(canvas.width), height: Int(canvas.height),
+                                    bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
 
-        context.setFillColor(CGColor(gray: 0, alpha: 1))
-        context.fill(CGRect(origin: .zero, size: canvas))
-        drawFill(style: style, in: context, canvas: canvas)
-        if style.blur > 0, let background = context.makeImage() {
-            let bounds = CGRect(origin: .zero, size: canvas)
-            let blurred = ScreenshotRenderer.blurredBackdrop(
-                background, factor: CGFloat(style.blur))
-            context.clear(bounds)
-            context.draw(blurred, in: bounds)
+        // Even a missing or partially transparent backdrop starts over black.
+        plate.setFillColor(CGColor(gray: 0, alpha: 1))
+        plate.fill(bounds)
+        drawFill(style: style, in: plate, canvas: canvas)
+        if style.blur > 0, let fill = plate.makeImage() {
+            let replacement = ScreenshotRenderer.blurredBackdrop(fill, factor: CGFloat(style.blur))
+            plate.clear(bounds)
+            plate.draw(replacement, in: bounds)
         }
 
-        if corner > 0 || style.kind != .none {
-            // The recording sits on the background rather than in it, and a
-            // soft shadow is the whole difference between the two.
-            context.saveGState()
-            context.setShadow(offset: CGSize(width: 0, height: -min(canvas.height * 0.012, 26)),
-                              blur: min(canvas.height * 0.045, 90),
-                              color: CGColor(gray: 0, alpha: 0.42))
-            context.setFillColor(CGColor(gray: 0, alpha: 1))
-            context.addPath(CGPath(roundedRect: card,
-                                   cornerWidth: corner,
-                                   cornerHeight: corner,
-                                   transform: nil))
-            context.fillPath()
-            context.restoreGState()
+        if style.kind != .none || corner > 0 {
+            drawCardShadow(in: plate, card: card, radius: corner, canvasHeight: canvas.height)
         }
-        return context.makeImage().map { CIImage(cgImage: $0) }
+        return plate.makeImage().map { CIImage(cgImage: $0) }
+    }
+
+    private static func drawCardShadow(in plate: CGContext, card: CGRect, radius: CGFloat,
+                                       canvasHeight: CGFloat) {
+        let offset = CGSize(width: 0, height: -min(26, 0.012 * canvasHeight))
+        let silhouette = CGPath(roundedRect: card, cornerWidth: radius,
+                                cornerHeight: radius, transform: nil)
+        plate.saveGState()
+        defer { plate.restoreGState() }
+        plate.setShadow(offset: offset, blur: min(90, 0.045 * canvasHeight),
+                        color: CGColor(gray: 0, alpha: 0.42))
+        plate.setFillColor(CGColor(gray: 0, alpha: 1))
+        plate.addPath(silhouette)
+        plate.fillPath()
     }
 
     private static func drawFill(style: ScreenshotSupport.BackdropStyle,

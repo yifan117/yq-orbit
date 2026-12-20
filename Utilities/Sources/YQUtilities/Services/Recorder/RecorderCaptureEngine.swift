@@ -356,13 +356,18 @@ final class RecorderMicrophoneCapture: NSObject,
     }
 
     func stop() async {
-        await withCheckedContinuation { continuation in
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             queue.async { [self] in
-                observers.forEach(NotificationCenter.default.removeObserver)
+                defer {
+                    targetClock = nil
+                    done.resume()
+                }
+                // Disconnect failure notifications before stopping the session.
+                let center = NotificationCenter.default
+                for token in observers { center.removeObserver(token) }
                 observers.removeAll()
-                if session.isRunning { session.stopRunning() }
-                targetClock = nil
-                continuation.resume()
+                guard session.isRunning else { return }
+                session.stopRunning()
             }
         }
     }
@@ -459,17 +464,21 @@ extension RecorderCaptureEngine: SCStreamOutput {
 
 extension RecorderCaptureEngine: SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let shouldReport = lifecycleLock.withLock { () -> Bool in
-            guard lifecycle.acceptsSamples, self.stream === stream else { return false }
-            lifecycle.stop()
-            self.stream = nil
-            return true
-        }
-        guard shouldReport else { return }
-        let failure = Self.failure(for: error)
+        guard endUnexpectedly(stream) else { return }
+        let reason = Self.failure(for: error)
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.delegate?.captureEngine(self, didStopWith: failure)
+            guard let engine = self else { return }
+            engine.delegate?.captureEngine(engine, didStopWith: reason)
+        }
+    }
+
+    // Only the first error for the current stream can win against an explicit stop.
+    private func endUnexpectedly(_ candidate: SCStream) -> Bool {
+        lifecycleLock.withLock {
+            guard stream === candidate, lifecycle.acceptsSamples else { return false }
+            lifecycle.stop()
+            stream = nil
+            return true
         }
     }
 }

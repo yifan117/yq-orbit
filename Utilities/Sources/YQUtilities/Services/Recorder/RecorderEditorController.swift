@@ -198,29 +198,34 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     }
 
     private func loadThumbnails() {
-        let url = take.videoURL
-        let times = RecorderSupport.filmstripTimes(duration: duration, count: 14)
-        guard !times.isEmpty else { return }
-        thumbnailTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 240, height: 240)
-            // The strip is a rough map of the recording, not a frame-accurate
-            // ruler, so a generous tolerance buys a much faster load.
-            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
-            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
-            var images: [CGImage] = []
-            for seconds in times {
-                if Task.isCancelled { return }
-                let time = CMTime(seconds: seconds, preferredTimescale: 600)
-                guard let image = try? await generator.image(at: time).image else { continue }
-                images.append(image)
-            }
-            let result = images
-            await MainActor.run { [weak self] in
-                self?.thumbnails = result
+        let samples = RecorderSupport.filmstripTimes(duration: duration, count: 14)
+        guard !samples.isEmpty else { return }
+        thumbnailTask = Task.detached(priority: .userInitiated) { [weak self, url = take.videoURL] in
+            guard let strip = await RecorderEditorModel.filmstrip(at: url, samples: samples) else { return }
+            await MainActor.run { [weak self] in self?.thumbnails = strip }
+        }
+    }
+
+    // Cancellation discards the strip. An unreadable sample leaves a gap;
+    // even an empty, completed strip replaces the previous thumbnails.
+    private static func filmstrip(at url: URL, samples: [Double]) async -> [CGImage]? {
+        let reader = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        reader.appliesPreferredTrackTransform = true
+        reader.maximumSize = CGSize(width: 240, height: 240)
+        let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
+        reader.requestedTimeToleranceBefore = tolerance
+        reader.requestedTimeToleranceAfter = tolerance
+
+        var strip: [CGImage] = []
+        strip.reserveCapacity(samples.count)
+        for sample in samples {
+            guard !Task.isCancelled else { return nil }
+            let time = CMTime(seconds: sample, preferredTimescale: tolerance.timescale)
+            if let frame = try? await reader.image(at: time) {
+                strip.append(frame.image)
             }
         }
+        return strip
     }
 
     // MARK: - Playback
@@ -450,28 +455,30 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     }
 
     func applyPreset(_ preset: RecorderEditPreset) {
-        guard !isUpdatingPreset, duration > 0 else { return }
+        guard duration > 0, !isUpdatingPreset else { return }
+        // Preserve the distinction between a legacy preset and one that
+        // explicitly clears images. Neither needs to copy files.
         guard let images = preset.images, !images.isEmpty else {
             finishApplyingPreset(preset)
             return
         }
+
         isUpdatingPreset = true
         let store = RecorderPresetImageStore()
-        let take = self.take
-        let duration = self.duration
-        Task { @MainActor [weak self] in
-            let restored = await Task.detached(priority: .userInitiated) {
-                store.restore(images, into: take, duration: duration)
+        Task { @MainActor [weak self, take, duration] in
+            let prepared = await Task.detached(priority: .userInitiated) { () -> RecorderEditPreset? in
+                guard let copies = store.restore(images, into: take, duration: duration) else { return nil }
+                var local = preset
+                local.images = copies
+                return local
             }.value
             guard let self else { return }
             self.isUpdatingPreset = false
-            guard let restored else {
+            if let prepared {
+                self.finishApplyingPreset(prepared)
+            } else {
                 self.reportPresetImageFailure()
-                return
             }
-            var prepared = preset
-            prepared.images = restored
-            self.finishApplyingPreset(prepared)
         }
     }
 
@@ -546,12 +553,18 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     private func persistEditPresets(_ presets: [RecorderEditPreset]) -> Bool {
         guard let data = try? JSONEncoder().encode(presets) else { return false }
         UserDefaults.standard.set(data, forKey: DefaultsKey.recorderEditorPresets)
-        let retainedPaths = Set(presets.flatMap { $0.images ?? [] }.map(\.path))
-        let retiredImages = editPresets.flatMap { $0.images ?? [] }
-            .filter { !retainedPaths.contains($0.path) }
+
+        // Files can be shared by several presets. Compare paths against the
+        // committed snapshot, preserving the old order for cleanup.
+        let retained = Set(presets.lazy.flatMap { $0.images ?? [] }.map(\.path))
+        let retired = editPresets.reduce(into: [RecorderImageOverlay]()) { result, preset in
+            for image in preset.images ?? [] where !retained.contains(image.path) {
+                result.append(image)
+            }
+        }
         editPresets = presets
         DispatchQueue.global(qos: .utility).async {
-            RecorderPresetImageStore().remove(retiredImages)
+            RecorderPresetImageStore().remove(retired)
         }
         return true
     }
@@ -1182,21 +1195,16 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     /// edge; one too small to be an area leaves the blur where it was.
     func pickBlurArea(from first: CGPoint, to second: CGPoint, in viewSize: CGSize) {
         defer { endPickingBlurArea() }
-        guard let id = selectedBlurID,
-              let start = RecorderSupport.unitPoint(at: first, in: viewSize,
-                                                    sourceSize: sourceSize),
-              let end = RecorderSupport.unitPoint(at: second, in: viewSize,
-                                                  sourceSize: sourceSize),
-              let rect = RecorderBlurRegion.normalizedRect(from: start, to: end)
-        else { return }
-        beginInteraction()
-        var next = document
-        next.blurs = next.blurs.map { item -> RecorderBlurRegion in
-            guard item.id == id else { return item }
-            return RecorderBlurRegion(id: item.id, start: item.start, end: item.end, rect: rect,
+        func project(_ point: CGPoint) -> CGPoint? {
+            RecorderSupport.unitPoint(at: point, in: viewSize, sourceSize: sourceSize)
+        }
+        guard let id = selectedBlurID, let start = project(first), let end = project(second),
+              let rect = RecorderBlurRegion.normalizedRect(from: start, to: end) else { return }
+
+        edit(\.blurs, id: id) { item in
+            item = RecorderBlurRegion(id: item.id, start: item.start, end: item.end, rect: rect,
                                       strength: item.strength)
         }
-        applyDuringInteraction(next)
         commitZoomEdit()
     }
 
@@ -1284,25 +1292,25 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         isExporting = true
         exportProgress = 0
         exportPhase = .saving
-        let exporter = RecorderExporter()
-        self.exporter = exporter
-        let document = document
-        let take = take
-        Task { @MainActor [weak self] in
-            let failure = await exporter.export(take: take,
-                                                document: document,
-                                                output: output,
-                                                to: destination) { value in
-                DispatchQueue.main.async { [weak self] in
-                    self?.exportProgress = value
-                }
+        let worker = RecorderExporter()
+        exporter = worker
+
+        Task { @MainActor [weak self, document, take] in
+            let failure = await worker.export(take: take, document: document,
+                                              output: output, to: destination) { [weak self] value in
+                DispatchQueue.main.async { [weak self] in self?.exportProgress = value }
             }
             guard let self else { return }
-            self.isExporting = false
-            self.exporter = nil
-            if failure == nil, rememberDestination { self.lastExportedURL = destination }
+            self.finishExport(savedURL: failure == nil && rememberDestination ? destination : nil)
             completion(failure)
         }
+    }
+
+    // The completion can immediately start another export or claim the clipboard.
+    private func finishExport(savedURL: URL?) {
+        isExporting = false
+        exporter = nil
+        if let savedURL { lastExportedURL = savedURL }
     }
 
     func share(_ duration: RecordingShareDuration,
@@ -1640,26 +1648,24 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
         model.export(output, to: destination, rememberDestination: rememberDestination) {
             [weak self] failure in
             guard let self else { return }
-            switch failure {
-            case nil:
-                // The window stays: exports are slow and plural, and a person
-                // who just made a video often wants the GIF of it too.
-                if rememberDestination { self.exported = true }
-                RecentCaptureService.shared.recordRecording(at: destination)
-                if let onSuccess {
-                    onSuccess(destination)
-                } else {
-                    QuickToolHUD.show(
-                        icon: "record.circle",
-                        message: String(format: self.strings.savedHUDFormat,
-                                        destination.deletingLastPathComponent().lastPathComponent))
-                }
-            case .cancelled:
-                break
-            default:
+            if let failure {
+                guard failure != .cancelled else { return }
                 NSSound.beep()
                 QuickToolHUD.show(icon: "record.circle", message: self.strings.exportFailed)
+                return
             }
+
+            // A clipboard export still enters Recents, but only publication
+            // can mark that recording safe to discard.
+            if rememberDestination { self.exported = true }
+            RecentCaptureService.shared.recordRecording(at: destination)
+            guard let onSuccess else {
+                let folder = destination.deletingLastPathComponent().lastPathComponent
+                QuickToolHUD.show(icon: "record.circle",
+                                  message: String(format: self.strings.savedHUDFormat, folder))
+                return
+            }
+            onSuccess(destination)
         }
     }
 

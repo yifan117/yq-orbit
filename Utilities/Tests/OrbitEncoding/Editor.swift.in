@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// YQ modification 2026-12-20 — In-memory editor boundaries and export sequencing.
+
+import Foundation
+import CoreGraphics
+import CoreMedia
+import CoreImage
+import ImageIO
+
+enum RecorderSupport {}
+enum ScreenshotSupport {}
+struct Take { let videoURL: URL }
+struct AVURLAsset { let url: URL }
+final class AVAssetImageGenerator {
+    init(asset: AVURLAsset) { self.asset = asset }
+    let asset: AVURLAsset
+    var appliesPreferredTrackTransform = false
+    var maximumSize = CGSize.zero
+    var requestedTimeToleranceBefore = CMTime.zero, requestedTimeToleranceAfter = CMTime.zero
+    func image(at time: CMTime) async throws -> (image: Int, actualTime: CMTime) {
+        precondition(appliesPreferredTrackTransform && maximumSize == CGSize(width: 240, height: 240))
+        precondition(requestedTimeToleranceBefore.seconds == 0.5 && requestedTimeToleranceAfter.seconds == 0.5)
+        if time.seconds == 2.5 { throw RecorderExporter.Failure.readFailed }
+        return (Int(time.seconds), time)
+    }
+}
+
+struct RecorderImageOverlay: Codable, Equatable { let path: String }
+struct RecorderEditPreset: Codable, Equatable {
+    var images: [RecorderImageOverlay]?
+    var zoom = 1.0
+}
+struct RecorderPresetImageStore {
+    static let removed = AsyncStream<[RecorderImageOverlay]>.makeStream()
+    func remove(_ images: [RecorderImageOverlay]) { Self.removed.continuation.yield(images) }
+    func restore(_ images: [RecorderImageOverlay], into take: Take, duration: Double) -> [RecorderImageOverlay]? {
+        guard images.first?.path != "missing" else { return nil }
+        return images.map { .init(path: "copy-\($0.path)-\(duration)") }
+    }
+}
+enum DefaultsKey { static let recorderEditorPresets = "test" }
+final class UserDefaults {
+    static let standard = UserDefaults()
+    var data: Data?
+    func set(_ value: Data, forKey key: String) { data = value }
+}
+
+struct RecorderEditDocument { var blurs: [RecorderBlurRegion] = [] }
+final class RecorderExporter {
+    var count: Int?
+    func export(take: Take, document: RecorderEditDocument, output: Output,
+                to destination: URL, progress: @escaping (Double) -> Void) async -> Failure? {
+        count = document.blurs.count
+        progress(0.75)
+        return output == .video ? .writeFailed : nil
+    }
+}
+
+final class RecorderEditorModel {
+    typealias CGImage = Int
+    let take = Take(videoURL: URL(fileURLWithPath: "/fixture/clip"))
+    var duration = 0.0, thumbnailTask: Task<Void, Never>?, thumbnails: [Int] = []
+    var sourceSize = CGSize(width: 200, height: 100)
+    var document = RecorderEditDocument(), selectedBlurID: UUID?
+    var events: [String] = []
+    func revise(_ change: (inout RecorderEditDocument) -> Void) { events.append("revise"); change(&document) }
+    func commitZoomEdit() { events.append("commit") }
+    func endPickingBlurArea() { events.append("end") }
+
+    var isUpdatingPreset = false, editPresets: [RecorderEditPreset] = []
+    let applied = AsyncStream<RecorderEditPreset?>.makeStream()
+    func reportPresetImageFailure() { precondition(!isUpdatingPreset); applied.continuation.yield(nil) }
+    func finishApplyingPreset(_ preset: RecorderEditPreset) {
+        precondition(!isUpdatingPreset)
+        applied.continuation.yield(preset)
+    }
+
+    var isExporting = false, exportProgress = 1.0, exportPhase = ExportPhase.uploading
+    var lastExportedURL: URL?, exporter: RecorderExporter?
+    func pause() { events.append("pause") }
+
+    @MainActor func check(_ suite: TestSuite) async {
+        loadThumbnails()
+        applyPreset(.init())
+        suite.expect(thumbnailTask == nil && !isUpdatingPreset, "no work for an empty take")
+        duration = 14
+        loadThumbnails()
+        await thumbnailTask?.value
+        suite.expect(thumbnails == Array(0..<14).filter { $0 != 2 }, "skip a failed frame without reordering")
+
+        let id = UUID(), size = CGSize(width: 100, height: 100)
+        selectedBlurID = id
+        document.blurs = [.init(id: id, start: 0, end: 4, strength: 5), .init(start: 1, end: 2),
+                          .init(id: id, start: 3, end: 5, strength: 2)]
+        let untouched = document.blurs[1]
+        pickBlurArea(from: .zero, to: CGPoint(x: 0.5, y: 100), in: size)
+        pickBlurArea(from: CGPoint(x: 75, y: 100), to: CGPoint(x: 25, y: 0), in: size)
+        suite.expect(events == ["end", "revise", "commit", "end"], "only a usable drag commits")
+        let rect = CGRect(x: 0.25, y: 0, width: 0.5, height: 1)
+        suite.expect(document.blurs == [.init(id: id, start: 0, end: 4, rect: rect, strength: 5), untouched,
+                                        .init(id: id, start: 3, end: 5, rect: rect, strength: 2)],
+                     "reverse letterbox drag updates matching areas and preserves strength")
+
+        var results = applied.stream.makeAsyncIterator()
+        for preset in [RecorderEditPreset(), .init(images: [])] {
+            applyPreset(preset)
+            suite.expect(await results.next()! == preset, "legacy and empty image lists stay distinct")
+        }
+        applyPreset(.init(images: [.init(path: "missing")]))
+        applyPreset(.init())
+        suite.expect(await results.next()! == nil, "restore failure unlocks without applying another preset")
+        let shared = RecorderImageOverlay(path: "shared")
+        let saved = RecorderEditPreset(images: [shared])
+        applyPreset(saved)
+        duration = 28
+        let restored = await results.next() ?? nil
+        suite.expect(restored?.images == [.init(path: "copy-shared-14.0")], "restore uses captured duration")
+        let old = RecorderImageOverlay(path: "old")
+        editPresets = [.init(images: [shared, old])]
+        suite.expect(!persistEditPresets([.init(zoom: .nan)]) && editPresets[0].images == [shared, old]
+                     && UserDefaults.standard.data == nil, "failed encoding keeps the previous snapshot")
+        suite.expect(persistEditPresets([saved]), "valid preset saves")
+        var removed = RecorderPresetImageStore.removed.stream.makeAsyncIterator()
+        let decoded = try? JSONDecoder().decode([RecorderEditPreset].self, from: UserDefaults.standard.data ?? Data())
+        suite.expect(await removed.next() == [old] && editPresets == [saved] && decoded == [saved],
+                     "the stored and visible snapshots agree and retained paths survive cleanup")
+
+        let target = take.videoURL
+        for (output, name, remember) in [(RecorderExporter.Output.gif, "gif", true),
+                                          (.video, "mp4", true), (.gif, "copy", false)] {
+            let originalCount = document.blurs.count
+            var worker: RecorderExporter?
+            await withCheckedContinuation { done in
+                export(output, to: target.appendingPathExtension(name), rememberDestination: remember) { failure in
+                    suite.expect(failure == (output == .gif ? nil : .writeFailed) && !self.isExporting
+                                 && self.exporter == nil && self.lastExportedURL == target.appendingPathExtension("gif"),
+                                 "completion sees idle state and the most recent successful URL")
+                    done.resume()
+                }
+                worker = exporter
+                document.blurs.append(untouched)
+                export(.gif, to: target) { _ in suite.expect(false, "busy request ran") }
+                suite.expect(isExporting && exportProgress == 0 && exportPhase == .saving, "busy before returning")
+            }
+            suite.expect(worker?.count == originalCount, "a running export keeps its original document")
+        }
+    }
+}
+
+final class RecorderExportActionFixture {
+    final class Model {
+        var completion: ((RecorderExporter.Failure?) -> Void)?
+        func export(_ output: RecorderExporter.Output, to destination: URL, rememberDestination: Bool,
+                    completion: @escaping (RecorderExporter.Failure?) -> Void) { self.completion = completion }
+    }
+    let model = Model(), strings = (savedHUDFormat: "Saved %@", exportFailed: "failed")
+    var exported = false
+    enum NSSound { static func beep() {} }
+    enum QuickToolHUD { static func show(icon: String, message: String) {} }
+    struct RecentCaptureService {
+        static let shared = RecentCaptureService()
+        func recordRecording(at url: URL) {}
+    }
+}
+
+@main enum EncodingChecks {
+    @MainActor static func main() async throws {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) {
+            fatalError("Timed out waiting for an editor callback")
+        }
+        let suite = TestSuite()
+        OrbitEncodingRegressionTests.run(suite)
+        try Fast.check(suite)
+        Plate.check(suite)
+        await RecorderEditorModel().check(suite)
+        suite.finish()
+    }
+}

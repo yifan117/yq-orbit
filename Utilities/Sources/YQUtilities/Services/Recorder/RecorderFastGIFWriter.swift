@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 — Separate shared pipelines from the per-export render target.
 // YQ modification 2026-12-20: Pair previews with sources, refine ordered palettes and distribute compression dynamically.
 
 import AVFoundation
@@ -33,26 +34,24 @@ final class RecorderFastGIFWriter {
 
     init?(writer: RecorderGIFWriter, size: CGSize, sourceByteLimit: Int = 400_000_000,
           isCancelled: @escaping @Sendable () -> Bool) {
-        guard sourceByteLimit > 0, size.width.isFinite, size.height.isFinite,
-              size.width >= 1, size.height >= 1,
-              size.width <= 8192, size.height <= 8192,
-              let resources = Resources.shared else { return nil }
-        let width = Int(size.width), height = Int(size.height)
-        guard CGFloat(width) == size.width, CGFloat(height) == size.height,
-              width * height <= 67_108_864 else { return nil }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
-        descriptor.usage = [.shaderRead, .shaderWrite, .renderTarget]
-        descriptor.storageMode = .private
-        guard let texture = resources.device.makeTexture(descriptor: descriptor) else { return nil }
-        self.resources = resources
+        let side = 1...8192
+        guard sourceByteLimit > 0,
+              let width = Int(exactly: size.width), side.contains(width),
+              let height = Int(exactly: size.height), side.contains(height),
+              let resources = Resources.shared,
+              let texture = resources.makeTexture(width: width, height: height) else { return nil }
+
         self.writer = writer
+        self.resources = resources
         self.texture = texture
         self.width = width
         self.height = height
-        self.isCancelled = isCancelled
         self.sourceByteLimit = sourceByteLimit
-        framesPerBatch = min(16, max(1, 120_000_000 / (width * height)))
+        self.isCancelled = isCancelled
+        // Each index occupies one byte. The side limits cap a single
+        // frame at 8192² bytes, independently of the source buffer budget.
+        let indexedBytesPerFrame = width * height
+        framesPerBatch = min(16, max(1, 120_000_000 / indexedBytesPerFrame))
     }
 
     deinit { inFlight?.wait() }
@@ -88,9 +87,9 @@ final class RecorderFastGIFWriter {
     }
 
     private func drain() throws {
-        guard let job = inFlight else { return }
+        // A failed write can leave a partial batch on disk. Never retry it.
         defer { inFlight = nil }
-        let frames = try job.frames()
+        guard let frames = try inFlight?.frames() else { return }
         try checkCancellation()
         try writer.appendEncodedFrames(frames)
     }
@@ -251,18 +250,32 @@ final class RecorderFastGIFWriter {
         let mapping: MTLComputePipelineState
 
         private init?() {
-            guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
-                  let library = try? device.makeLibrary(source: Self.source, options: nil),
-                  let lookup = library.makeFunction(name: "make_lookup"),
-                  let mapping = library.makeFunction(name: "map_pixels"),
-                  let lookupPipeline = try? device.makeComputePipelineState(function: lookup),
-                  let mappingPipeline = try? device.makeComputePipelineState(function: mapping)
-            else { return nil }
+            guard let device = MTLCreateSystemDefaultDevice(),
+                  let queue = device.makeCommandQueue(),
+                  let kernels = try? Self.pipelines(on: device) else { return nil }
+
             self.device = device
             self.queue = queue
             context = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
-            self.lookup = lookupPipeline
-            self.mapping = mappingPipeline
+            lookup = kernels.lookup
+            mapping = kernels.mapping
+        }
+
+        private static func pipelines(on device: MTLDevice) throws
+            -> (lookup: MTLComputePipelineState, mapping: MTLComputePipelineState) {
+            let library = try device.makeLibrary(source: source, options: nil)
+            guard let lookup = library.makeFunction(name: "make_lookup"),
+                  let mapping = library.makeFunction(name: "map_pixels") else { throw Failure.unavailable }
+            return try (device.makeComputePipelineState(function: lookup),
+                        device.makeComputePipelineState(function: mapping))
+        }
+
+        func makeTexture(width: Int, height: Int) -> MTLTexture? {
+            let target = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+            target.storageMode = .private
+            target.usage = [.shaderRead, .shaderWrite, .renderTarget]
+            return device.makeTexture(descriptor: target)
         }
 
         private static let source = """

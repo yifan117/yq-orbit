@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 // YQ modification 2026-12-20 — Share app tap installation and reader loss handling.
 
 import Accelerate
@@ -171,20 +172,24 @@ final class RecorderSystemAudioTap: @unchecked Sendable {
 
     @available(macOS 14.4, *)
     private init?(queue: DispatchQueue, pid: pid_t?) {
+        guard let own = Self.processObject(for: ProcessInfo.processInfo.processIdentifier) else {
+            return nil
+        }
         self.queue = queue
         self.pid = pid
-        guard let ownProcess = Self.processObject(for: ProcessInfo.processInfo.processIdentifier)
-        else { return nil }
-        self.ownProcess = ownProcess
-        // Listed once, so the tap is built from the processes just checked.
-        let gathered = pid.map { Self.processObjects(for: $0, excluding: ownProcess) }
-        if gathered?.isEmpty == true {
-            // Nothing of the app reaches the audio system yet, so it is
-            // silent until one of its processes connects.
-            awaitingApp = true
+        ownProcess = own
+
+        guard let pid else {
+            guard buildTap() else { return nil }
             return
         }
-        guard buildTap(around: gathered) else { return nil }
+        // Use one snapshot for both the decision and the tap's process list.
+        let sources = Self.processObjects(for: pid, excluding: own)
+        if sources.isEmpty {
+            awaitingApp = true
+        } else if !buildTap(around: sources) {
+            return nil
+        }
     }
 
     /// One app's processes for a recording of its window, `gathered` when
@@ -240,17 +245,15 @@ final class RecorderSystemAudioTap: @unchecked Sendable {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
                 self.clock = clock
-                if !stopped {
-                    if !awaitingApp {
-                        // Read before the first cycle, so the head of the
-                        // file already has its level.
-                        followProcesses()
-                        buildPipeline()
-                    }
-                    watchDefaultOutputDevice()
-                    watchProcessList()
+                // The process watch can install a reader immediately. Report its final state.
+                defer { continuation.resume(returning: aggregateID != 0 || awaitingApp) }
+                guard !stopped else { return }
+                if !awaitingApp {
+                    followProcesses()
+                    buildPipeline()
                 }
-                continuation.resume(returning: aggregateID != 0 || awaitingApp)
+                watchDefaultOutputDevice()
+                watchProcessList()
             }
         }
     }
@@ -388,20 +391,21 @@ final class RecorderSystemAudioTap: @unchecked Sendable {
     /// rebuild itself raises settle instead of looping.
     private func rebuildPipelineIfChanged() {
         guard !stopped, aggregateID != 0 else { return }
-        let hostChanged = Self.hostDeviceUID() != hostDeviceUID
-        let rateChanged = Self.nominalSampleRate(of: aggregateID) != sampleRate
-        guard hostChanged || rateChanged else { return }
-        if let onDeviceChange {
+        let route = (Self.hostDeviceUID(), Self.nominalSampleRate(of: aggregateID))
+        guard route != (hostDeviceUID, sampleRate) else { return }
+
+        switch onDeviceChange {
+        case let interrupt?:
+            // Mark before delivery so even a reentrant notification is harmless.
             guard !deviceChangeReported else { return }
             deviceChangeReported = true
-            onDeviceChange()
-            return
+            interrupt()
+        case nil:
+            teardownPipeline()
+            buildPipeline()
+            // Without an aggregate no further rate change can reach this reader.
+            if aggregateID == 0 { onReaderLost?() }
         }
-        teardownPipeline()
-        buildPipeline()
-        // Nothing came back, and with no aggregate left this tap can no longer
-        // see a later change, so the rest of the recording needs the stream.
-        if aggregateID == 0 { onReaderLost?() }
     }
 
     /// A browser makes its sound in a helper process that comes and goes with
@@ -542,15 +546,15 @@ final class RecorderSystemAudioTap: @unchecked Sendable {
                                 tapID: AudioObjectID) {
         guard aggregateID != 0 || tapID != 0 else { return }
         teardownQueue.async {
-            if aggregateID != 0 {
-                if let ioProc {
-                    AudioDeviceDestroyIOProcID(aggregateID, ioProc)
+            // A standalone tap still needs releasing. A hosted one must outlive its device.
+            defer {
+                if tapID != 0, #available(macOS 14.4, *) {
+                    AudioHardwareDestroyProcessTap(tapID)
                 }
-                AudioHardwareDestroyAggregateDevice(aggregateID)
             }
-            if tapID != 0, #available(macOS 14.4, *) {
-                AudioHardwareDestroyProcessTap(tapID)
-            }
+            guard aggregateID != 0 else { return }
+            if let ioProc { AudioDeviceDestroyIOProcID(aggregateID, ioProc) }
+            AudioHardwareDestroyAggregateDevice(aggregateID)
         }
     }
 
@@ -613,35 +617,28 @@ final class RecorderSystemAudioTap: @unchecked Sendable {
                                      format: CMAudioFormatDescription,
                                      timescale: CMTimeScale,
                                      time: CMTime) -> CMSampleBuffer? {
-        let frames = MixerRender.frames(bytes: buffer.mDataByteSize, channels: buffer.mNumberChannels)
-        guard frames > 0 else { return nil }
+        let count = MixerRender.frames(bytes: buffer.mDataByteSize, channels: buffer.mNumberChannels)
+        guard count > 0, let sample = makeAudioSample(format: format, frames: count,
+                                                      timescale: timescale, start: time) else { return nil }
+        var source = AudioBufferList(mNumberBuffers: 1, mBuffers: buffer)
+        let copied = CMSampleBufferSetDataBufferFromAudioBufferList(
+            sample, blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault, flags: 0, bufferList: &source)
+        return copied == noErr ? sample : nil
+    }
+
+    // All PCM frames share one duration. Keep the timing entry on the stack in the IO callback.
+    private static func makeAudioSample(format: CMAudioFormatDescription, frames: Int,
+                                        timescale: CMTimeScale, start: CMTime) -> CMSampleBuffer? {
         var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: timescale),
-                                        presentationTimeStamp: time,
-                                        decodeTimeStamp: .invalid)
-        var sampleBuffer: CMSampleBuffer?
-        guard CMSampleBufferCreate(allocator: kCFAllocatorDefault,
-                                   dataBuffer: nil,
-                                   dataReady: false,
-                                   makeDataReadyCallback: nil,
-                                   refcon: nil,
-                                   formatDescription: format,
-                                   sampleCount: frames,
-                                   sampleTimingEntryCount: 1,
-                                   sampleTimingArray: &timing,
-                                   sampleSizeEntryCount: 0,
-                                   sampleSizeArray: nil,
-                                   sampleBufferOut: &sampleBuffer) == noErr,
-              let sampleBuffer
-        else { return nil }
-        var list = AudioBufferList(mNumberBuffers: 1, mBuffers: buffer)
-        guard CMSampleBufferSetDataBufferFromAudioBufferList(
-            sampleBuffer,
-            blockBufferAllocator: kCFAllocatorDefault,
-            blockBufferMemoryAllocator: kCFAllocatorDefault,
-            flags: 0,
-            bufferList: &list) == noErr
-        else { return nil }
-        return sampleBuffer
+                                        presentationTimeStamp: start, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        let status = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: false,
+            makeDataReadyCallback: nil, refcon: nil, formatDescription: format,
+            sampleCount: frames, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sample)
+        return status == noErr ? sample : nil
     }
 
     // MARK: - Audio system

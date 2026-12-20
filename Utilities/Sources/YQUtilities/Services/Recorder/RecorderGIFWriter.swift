@@ -254,21 +254,21 @@ final class RecorderGIFWriter {
         case .none, .noneSkipFirst, .noneSkipLast: return false
         default: break
         }
+
+        // Only coverage affects disposal. Draw one byte per pixel and clear
+        // conservatively if Quartz cannot produce a coverage plane.
         let width = image.width, height = image.height
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
-            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height,
-                                          bitsPerComponent: 8, bytesPerRow: width * 4,
-                                          space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            else { return false }
-            context.setBlendMode(.copy)
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
+        var coverage = [UInt8](repeating: 0, count: width * height)
+        return coverage.withUnsafeMutableBytes { bytes in
+            guard let mask = CGContext(data: bytes.baseAddress, width: width, height: height,
+                                       bitsPerComponent: 8, bytesPerRow: width,
+                                       space: CGColorSpaceCreateDeviceGray(),
+                                       bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue)
+            else { return true }
+            mask.setBlendMode(.copy)
+            mask.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return bytes.contains { $0 != .max }
         }
-        // Unknown is treated as transparent: clearing is always correct.
-        guard drawn else { return true }
-        return stride(from: 3, to: pixels.count, by: 4).contains { pixels[$0] < 255 }
     }
 
     private struct Picture {
