@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Share disk ejection controls while preserving separate eligibility rules.
 // Modified by YQ Software Solutions on 2026-12-20: resolve selection once and present available SMART fields in order.
 
 import AppKit
@@ -360,40 +361,37 @@ struct DiskSection: View {
 
     @ViewBuilder
     private func protectionBlock(disk: DiskDeviceReading, editing: Bool) -> some View {
-        if !diskProtection {
-            PanelHiddenItemRow(title: l10n.s.monitorItemDiskProtection,
-                               systemImage: "eject",
-                               isVisible: $diskProtection)
-        } else {
+        let title = l10n.s.monitorItemDiskProtection
+        if diskProtection {
+            let canEject = disk.canEject
             VStack(alignment: .leading, spacing: 7) {
-                blockHeader(l10n.s.monitorItemDiskProtection, editing: editing, visible: $diskProtection)
+                blockHeader(title, editing: editing, visible: $diskProtection)
                 HStack(spacing: 7) {
-                    Button {
-                        protection.eject(disk)
-                    } label: {
-                        Label(l10n.s.diskEject, systemImage: "eject.fill")
-                            .font(.system(size: 10.5, weight: .medium))
+                    ejectButton(l10n.s.diskEject, enabled: canEject && protection.state(for: disk) != .ejecting) {
+                        self.protection.eject(disk)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!disk.canEject || protection.state(for: disk) == .ejecting)
-
-                    Button {
-                        protection.ejectAll(disks)
-                    } label: {
-                        Label(l10n.s.diskEjectAll, systemImage: "eject.fill")
-                            .font(.system(size: 10.5, weight: .medium))
+                    ejectButton(l10n.s.diskEjectAll, enabled: !ejectableDisks.isEmpty) {
+                        self.protection.ejectAll(self.disks)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(ejectableDisks.isEmpty)
                 }
-                Text(disk.canEject ? ejectCaption(for: disk) : l10n.s.diskNoExternal)
+                Text(canEject ? ejectCaption(for: disk) : l10n.s.diskNoExternal)
                     .font(.system(size: 9.5))
-                    .foregroundStyle(disk.canEject ? ejectCaptionColor(for: disk) : .secondary)
+                    .foregroundStyle(canEject ? ejectCaptionColor(for: disk) : .secondary)
                     .lineLimit(2)
             }
+        } else {
+            PanelHiddenItemRow(title: title, systemImage: "eject", isVisible: $diskProtection)
         }
+    }
+
+    private func ejectButton(_ title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: "eject.fill")
+                .font(.system(size: 10.5, weight: .medium))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(!enabled)
     }
 
     private func ejectCaption(for disk: DiskDeviceReading) -> String {

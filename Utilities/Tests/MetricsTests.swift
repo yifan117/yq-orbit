@@ -38,6 +38,8 @@ struct MetricsTests {
                 OrbitMonitorRegressionTests.run(suite)
                 OrbitThermalRegressionTests.run(suite)
                 OrbitEnergyRegressionTests.run(suite)
+                OrbitCoolingRegressionTests.run(suite)
+                OrbitSamplingRegressionTests.run(suite)
             }),
             ("clipboard", {
                 ClipboardFeatureTests.run(suite)
@@ -303,6 +305,7 @@ struct MetricsTests {
                 OrbitExternalRegressionTests.run(suite)
                 OrbitDimmingRegressionTests.run(suite)
                 OrbitLightingRegressionTests.run(suite)
+                OrbitScreensRegressionTests.run(suite)
             }),
             ("speaker-volume", {
                 DisplaySpeakerVolumeTests.run(suite)

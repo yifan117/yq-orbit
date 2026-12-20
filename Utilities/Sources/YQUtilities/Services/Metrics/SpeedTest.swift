@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate latency probe timing from serial progress updates.
 // Modified by YQ Software Solutions on 2026-12-20: own transfer timing and byte counts together and centralise cancellation.
 
 import Combine
@@ -118,29 +119,39 @@ final class SpeedTest: NSObject, ObservableObject {
 
     private func measureLatency(remaining: Int, best: Double) {
         guard remaining > 0 else {
-            let value = best == .greatestFiniteMagnitude ? nil : best
-            DispatchQueue.main.async { self.latencyMs = value }
+            DispatchQueue.main.async {
+                self.latencyMs = best == .greatestFiniteMagnitude ? nil : best
+            }
             startTransfer(.download)
             return
         }
-        let url = URL(string: "\(host)/__down?bytes=0")!
-        let started = clock()
-        let generation = self.generation
-        task = session.dataTask(with: url) { [weak self] _, response, error in
+
+        let endpoint = URL(string: "\(host)/__down?bytes=0")!
+        let start = clock()
+        let probe = session.dataTask(with: endpoint) { [weak self, generation] _, response, error in
             guard let self else { return }
-            let rtt = (self.clock() - started) * 1000
-            // Continue on the delegate queue so the transfer window is set
-            // there too — otherwise the byte-counting delegate could miss it.
+            // Measure before the queue hop so time waiting to commit the sample is excluded.
+            let milliseconds = (self.clock() - start) * 1_000
             self.queue.addOperation {
-                guard self.generation == generation else { return }
-                guard error == nil, Self.isSuccessful(response) else {
-                    self.fail(error ?? URLError(.badServerResponse))
-                    return
-                }
-                self.measureLatency(remaining: remaining - 1, best: min(best, rtt))
+                guard generation == self.generation else { return }
+                self.completeProbe(response, error: error, milliseconds: milliseconds,
+                                   remaining: remaining, best: best)
             }
         }
-        task?.resume()
+        task = probe
+        probe.resume()
+    }
+
+    // Stay on the delegate queue through the transition to byte counting.
+    private func completeProbe(_ response: URLResponse?, error: Error?, milliseconds: Double,
+                               remaining: Int, best: Double) {
+        if let error {
+            fail(error)
+        } else if Self.isSuccessful(response) {
+            measureLatency(remaining: remaining - 1, best: min(best, milliseconds))
+        } else {
+            fail(URLError(.badServerResponse))
+        }
     }
 
     // MARK: - Download / upload (delegate tasks), time-boxed

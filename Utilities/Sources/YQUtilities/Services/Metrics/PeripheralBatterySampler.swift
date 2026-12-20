@@ -172,24 +172,22 @@ final class PeripheralBatterySampler {
     }
 
     private static func readMatchingServices(named className: String) -> [PeripheralBatteryDevice] {
-        guard let matching = IOServiceMatching(className) else { return [] }
         var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+        guard let query = IOServiceMatching(className),
+              IOServiceGetMatchingServices(kIOMainPortDefault, query, &iterator) == KERN_SUCCESS else {
             return []
         }
         defer { IOObjectRelease(iterator) }
 
         var devices: [PeripheralBatteryDevice] = []
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
-            if let properties = properties(for: service),
-               let device = device(from: properties, service: service) {
-                devices.append(device)
-            }
-            IOObjectRelease(service)
-            service = IOIteratorNext(iterator)
+        while true {
+            let entry = IOIteratorNext(iterator)
+            guard entry != 0 else { return devices }
+            defer { IOObjectRelease(entry) }
+            guard let attributes = properties(for: entry),
+                  let battery = device(from: attributes, service: entry) else { continue }
+            devices.append(battery)
         }
-        return devices
     }
 
     private static func properties(for service: io_object_t) -> [String: Any]? {
@@ -354,24 +352,17 @@ private final class BluetoothBatteryRead: NSObject, PeripheralBluetoothReading, 
         peripheral.readValue(for: characteristic)
     }
 
-    func peripheral(_ peripheral: CBPeripheral,
-                    didUpdateValueFor characteristic: CBCharacteristic,
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard !finished, !cancellation.isCancelled else { return }
         defer { complete(peripheral) }
-        guard error == nil,
-              characteristic.uuid == Self.batteryLevel,
-              let data = characteristic.value,
-              data.count == 1,
-              let name = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !name.isEmpty else {
-            return
-        }
-        let percent = Int(data[data.startIndex])
-        guard percent <= 100 else { return }
-        readings.append(BluetoothBatteryReading(id: peripheral.identifier.uuidString,
-                                                name: name,
-                                                percent: percent))
+        guard error == nil, characteristic.uuid == Self.batteryLevel,
+              let value = characteristic.value, value.count == 1,
+              let level = value.first, level <= 100 else { return }
+
+        let name = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let name, !name.isEmpty else { return }
+        readings.append(.init(id: peripheral.identifier.uuidString, name: name, percent: Int(level)))
     }
 
     private func complete(_ peripheral: CBPeripheral) {

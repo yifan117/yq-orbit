@@ -295,15 +295,21 @@ final class ExtraBrightnessService: ObservableObject {
         nativeCaptureCheckPending = true
         let generation = nativeCaptureGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let captureWindows = ExtraBrightnessSupport.nativeCaptureWindowNumbers()
+            let windows = ExtraBrightnessSupport.nativeCaptureWindowNumbers()
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.nativeCaptureGeneration == generation else { return }
-                self.nativeCaptureCheckPending = false
-                let active = ExtraBrightnessSupport.nativeCaptureSelectorReceivesInput(captureWindows)
-                guard self.nativeCaptureActive != active else { return }
-                self.nativeCaptureActive = active
-                self.renderIfNeeded()
+                self?.finishNativeCaptureCheck(windows, generation: generation)
             }
+        }
+    }
+
+    @MainActor private func finishNativeCaptureCheck(_ windows: Set<Int>, generation: Int) {
+        // A stale completion must leave the newer generation's pending flag alone.
+        guard generation == nativeCaptureGeneration else { return }
+        nativeCaptureCheckPending = false
+        let receivesInput = ExtraBrightnessSupport.nativeCaptureSelectorReceivesInput(windows)
+        if receivesInput != nativeCaptureActive {
+            nativeCaptureActive = receivesInput
+            renderIfNeeded()
         }
     }
 

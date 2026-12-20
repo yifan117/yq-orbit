@@ -467,23 +467,27 @@ final class BrightnessService: ObservableObject {
     /// value. The Quick toggles switch keeps to `setKeyboardLightEnabled`,
     /// which restores the last level rather than naming one.
     func setKeyboardLightLevel(_ level: Float) {
-        guard keyboardLightEnabled != nil,
-              let target = BrightnessSupport.sliderKeyboardLightLevel(level)
-        else { return }
-        keyboardLightLevel = target
-        keyboardLightEnabled = target > 0
-        // A step with no drag around it (VoiceOver, arrow keys) settles now.
-        if keyboardDragStart == nil, target > 0 { lastKeyboardLightLevel = target }
-        guard keyboardLevelWork == nil else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.keyboardLevelWork = nil
-            self.commitKeyboardLightLevel()
+        guard keyboardLightEnabled != nil, let target = BrightnessSupport.sliderKeyboardLightLevel(level) else {
+            return
         }
-        keyboardLevelWork = work
-        // One frame of folding; a real throttle if a drag ever outruns the
-        // private setter by more than this.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60.0, execute: work)
+
+        let isOn = target > 0
+        keyboardLightLevel = target
+        keyboardLightEnabled = isOn
+        // A drag settles its own restore point on release. Single steps settle immediately.
+        if isOn && keyboardDragStart == nil { lastKeyboardLightLevel = target }
+
+        // Keep the first deadline. The pending write reads the latest published level.
+        if keyboardLevelWork == nil {
+            let write = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.keyboardLevelWork = nil
+                self.commitKeyboardLightLevel()
+            }
+            keyboardLevelWork = write
+            let frame: TimeInterval = 1 / 60
+            DispatchQueue.main.asyncAfter(deadline: .now() + frame, execute: write)
+        }
     }
 
     private func commitKeyboardLightLevel() {
@@ -565,17 +569,21 @@ final class BrightnessService: ObservableObject {
     /// Observe native keys without consuming them. A bounded, coalesced read
     /// follows the system's own adjustment and never predicts a percentage.
     private func scheduleKeyboardLightNotice() {
-        guard keyboardNoticeWork == nil, NotchSupport.routes(.keyboardLight),
-              SessionActivity.shared.isActive, keyboardLightBridge != nil else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.keyboardNoticeWork = nil
-            guard NotchSupport.routes(.keyboardLight), SessionActivity.shared.isActive else { return }
-            self.refreshKeyboardLight()
-            if let level = self.keyboardLightLevel { self.showKeyboardLightNotice(level) }
-        }
-        keyboardNoticeWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+        guard keyboardNoticeWork == nil, keyboardNoticesAllowed, keyboardLightBridge != nil else { return }
+        let read = DispatchWorkItem { [weak self] in self?.deliverKeyboardLightNotice() }
+        keyboardNoticeWork = read
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80), execute: read)
+    }
+
+    private var keyboardNoticesAllowed: Bool {
+        NotchSupport.routes(.keyboardLight) && SessionActivity.shared.isActive
+    }
+
+    private func deliverKeyboardLightNotice() {
+        keyboardNoticeWork = nil
+        guard keyboardNoticesAllowed else { return }
+        refreshKeyboardLight()
+        if let keyboardLightLevel { showKeyboardLightNotice(keyboardLightLevel) }
     }
 
     /// Read at the press, not from the last value this app wrote. Control
@@ -1235,15 +1243,16 @@ final class BrightnessService: ObservableObject {
 
     private func restoreDeferredDisplays(retryFailures: Bool = false) {
         guard !displayPowerIsSuspended else { return }
-        for id in deferredRestoration.candidates(lidClosed: Self.lidClosed(),
-                                                 retryFailures: retryFailures) {
-            let unmanaged = deferredRestoration.externalRequest(for: id) != nil
+        let candidates = deferredRestoration.candidates(lidClosed: Self.lidClosed(), retryFailures: retryFailures)
+        for id in candidates {
+            // Restoration consumes the request. Capture ownership before trying it.
+            let managed = deferredRestoration.externalRequest(for: id) == nil
             guard restoreDisplay(id) == .success else { continue }
-            if !unmanaged {
-                stateLock.lock()
-                managedDisabledIDs.remove(id)
-                managedDisabledDisplays.removeValue(forKey: id)
-                stateLock.unlock()
+            if managed {
+                stateLock.withLock {
+                    managedDisabledIDs.remove(id)
+                    managedDisabledDisplays[id] = nil
+                }
                 Self.forgetDisplaySwitchedOff(id)
             }
             refresh(force: true)
@@ -1402,21 +1411,24 @@ final class BrightnessService: ObservableObject {
 
     private static func forgetDisplaySwitchedOff(_ id: CGDirectDisplayID) {
         let defaults = UserDefaults.standard
-        let stored = defaults.array(forKey: DefaultsKey.displaysSwitchedOff) as? [Int] ?? []
-        let remaining = stored.filter { $0 != Int(id) }
-        if remaining.isEmpty {
-            defaults.removeObject(forKey: DefaultsKey.displaysSwitchedOff)
-            defaults.removeObject(forKey: DefaultsKey.displaysSwitchedOffFingerprints)
+        let idsKey = DefaultsKey.displaysSwitchedOff
+        let identitiesKey = DefaultsKey.displaysSwitchedOffFingerprints
+        var ids = defaults.array(forKey: idsKey) as? [Int] ?? []
+        ids.removeAll { $0 == Int(id) }
+
+        // Drop the ID first. No identity should survive an empty recovery list.
+        var identities: [String: String] = [:]
+        if ids.isEmpty {
+            defaults.removeObject(forKey: idsKey)
         } else {
-            defaults.set(remaining, forKey: DefaultsKey.displaysSwitchedOff)
-            var fingerprints = defaults.dictionary(forKey: DefaultsKey.displaysSwitchedOffFingerprints)
-                as? [String: String] ?? [:]
-            fingerprints.removeValue(forKey: String(id))
-            if fingerprints.isEmpty {
-                defaults.removeObject(forKey: DefaultsKey.displaysSwitchedOffFingerprints)
-            } else {
-                defaults.set(fingerprints, forKey: DefaultsKey.displaysSwitchedOffFingerprints)
-            }
+            defaults.set(ids, forKey: idsKey)
+            identities = defaults.dictionary(forKey: identitiesKey) as? [String: String] ?? [:]
+            identities[String(id)] = nil
+        }
+        if identities.isEmpty {
+            defaults.removeObject(forKey: identitiesKey)
+        } else {
+            defaults.set(identities, forKey: identitiesKey)
         }
     }
 
@@ -1472,52 +1484,51 @@ final class BrightnessService: ObservableObject {
     private func syncKeyTap() {
         guard !tapsAreSuspended() else { return }
         let defaults = UserDefaults.standard
-        let wantsKeyRouting = defaults.bool(forKey: DefaultsKey.brightnessKeysEnabled)
-        // An island away in full screen, or set to stay hidden until hover
-        // without showing activity, shows no notices while closed, so its
-        // keys keep the system's own feedback. The plain key tap runs on its
-        // own thread and keeps this sample; the island asks for a new one
-        // when full screen hides it.
-        let wantsBrightnessOSD = BrightnessSupport.overlayReplacesNative(
+        let followsPointer = defaults.bool(forKey: DefaultsKey.brightnessKeysEnabled)
+        // A hidden island leaves system feedback intact. Resample on visibility changes.
+        let replacesOSD = BrightnessSupport.overlayReplacesNative(
             overlayEnabled: defaults.bool(forKey: DefaultsKey.brightnessOSDEnabled),
             islandRoutes: NotchSupport.routes(.brightness),
             islandShowsNotices: NotchService.shared.acceptsSystemFeedback
                 && !NotchSupport.hidesNoticesUntilHover(in: defaults)) && brightnessOSDSupported
-        let wantsKeyboardLight = NotchSupport.routes(.keyboardLight) && keyboardLightBridge != nil
-        if !wantsKeyboardLight || !SessionActivity.shared.isActive {
-            keyboardNoticeWork?.cancel(); keyboardNoticeWork = nil
+
+        let observesKeyboard = NotchSupport.routes(.keyboardLight) && keyboardLightBridge != nil
+        if !observesKeyboard || !SessionActivity.shared.isActive {
+            keyboardNoticeWork?.cancel()
+            keyboardNoticeWork = nil
         }
-        let keyStep = self.keyStep
-        let wantsFinerSteps = keyStep != .standard
-        let wanted = SessionActivitySupport.tapShouldRun(
-            featureWanted: (running && (wantsKeyRouting || wantsBrightnessOSD || wantsFinerSteps))
-                || wantsKeyboardLight,
+
+        let step = keyStep
+        let answersBrightness = BrightnessSupport.answersPlainBrightnessKeys(
+            followsPointer: followsPointer, overlayReplacesNative: replacesOSD, finerSteps: step != .standard)
+        let needsTap = SessionActivitySupport.tapShouldRun(
+            featureWanted: (running && answersBrightness) || observesKeyboard,
             accessibilityGranted: AXIsProcessTrusted(),
             sessionIsActive: SessionActivity.shared.isActive)
-        if wanted { installKeyTap() } else { removeKeyTap() }
-        // Other keyboards send brightness as plain key presses. Their
-        // keystroke tap is only earned when this app answers a brightness key
-        // instead of the system: the pointer decides the target, an overlay
-        // or the island stands in for the system's own, or a finer step.
-        if wanted, running, BrightnessSupport.answersPlainBrightnessKeys(followsPointer: wantsKeyRouting,
-                                                                          overlayReplacesNative: wantsBrightnessOSD,
-                                                                          finerSteps: wantsFinerSteps) {
-            let hotKeys = UserDefaults(suiteName: "com.apple.symbolichotkeys")?
-                .dictionary(forKey: "AppleSymbolicHotKeys")
-            let adjusts = BrightnessSupport.functionKeysAdjustBrightness(symbolicHotKeys: hotKeys)
-            let overlayReplaces = wantsBrightnessOSD
-            let systemTarget = systemKeyTarget?.id
-            keyThreadLock.withLock {
-                functionKeysAdjustBrightness = adjusts
-                overlayReplacesNativeOSD = overlayReplaces
-                functionKeysFollowPointer = wantsKeyRouting
-                functionKeySystemTarget = systemTarget
-                functionKeyStep = keyStep
-            }
-            installFunctionKeyTap()
-        } else {
+        guard needsTap else {
+            removeKeyTap()
             removeFunctionKeyTap()
+            return
         }
+        installKeyTap()
+
+        // Keyboard light observation alone never justifies a plain keystroke tap.
+        guard running && answersBrightness else {
+            removeFunctionKeyTap()
+            return
+        }
+        let shortcuts = UserDefaults(suiteName: "com.apple.symbolichotkeys")?
+            .dictionary(forKey: "AppleSymbolicHotKeys")
+        let enabled = BrightnessSupport.functionKeysAdjustBrightness(symbolicHotKeys: shortcuts)
+        let target = systemKeyTarget?.id
+        keyThreadLock.withLock {
+            functionKeysAdjustBrightness = enabled
+            overlayReplacesNativeOSD = replacesOSD
+            functionKeysFollowPointer = followsPointer
+            functionKeySystemTarget = target
+            functionKeyStep = step
+        }
+        installFunctionKeyTap()
     }
 
     /// The display the system's own brightness keys move: the built-in panel,
@@ -3411,16 +3422,22 @@ final class BrightnessService: ObservableObject {
         request.confirmed { [weak self] in
             guard let self, let output = request.output, PreciseVolumeRollerService.volumeFeedbackEnabled else { return }
             self.confirmOutputUID(output.uid, for: output.id, requiresDefault: false) { uid in
+                guard let uid, request.isCurrent, self.acceptsSpeakerTarget(target, requiresKeys: requiresKeys) else {
+                    return
+                }
+                // Snapshot only the route owned by this edit. Hardware checks must run outside the lock.
                 let id = target.displayID
-                guard let uid, request.isCurrent, self.acceptsSpeakerTarget(target, requiresKeys: requiresKeys),
-                      let route = self.stateLock.withLock({
-                          self.speakerSliderIntents[target.path] === request ? self.audioRoutes[id] : nil
-                      }), route.path == target.path,
-                      confirmation.endpoint.matches(route.sliderEndpoint, confirmedOwnWrite: confirmation.wrote),
+                let route = self.stateLock.withLock { () -> AudioRoute? in
+                    guard self.speakerSliderIntents[target.path] === request else { return nil }
+                    return self.audioRoutes[id]
+                }
+                guard let route, route.path == target.path else { return }
+                let live = route.sliderEndpoint
+                guard confirmation.endpoint.matches(live, confirmedOwnWrite: confirmation.wrote),
                       Self.restorationDisplayFingerprint(id) == route.fingerprint,
                       CGDisplayIsActive(id) != 0, CGDisplayIsAsleep(id) == 0 else { return }
-                if let entryID = route.sliderEndpoint.registryEntryID ?? confirmation.endpoint.registryEntryID,
-                   !Self.speakerEndpointIsConnected(entryID) { return }
+                let entry = live.registryEntryID ?? confirmation.endpoint.registryEntryID
+                guard entry == nil || Self.speakerEndpointIsConnected(entry) else { return }
                 PreciseVolumeRollerService.playVolumeFeedback(on: uid)
             }
         }
@@ -3737,26 +3754,26 @@ final class BrightnessService: ObservableObject {
     /// Only a display output controlled through DDC needs a name. An empty
     /// name keeps it eligible for a rescan without identifying a monitor.
     private static func defaultOutputDevice() -> (id: AudioObjectID, monitorName: String?)? {
-        guard let deviceID = AppVolumeMixer.defaultOutputDeviceID() else { return nil }
-        var transport: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyTransportType,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transport) == noErr,
-              BrightnessSupport.isDisplayAudioTransport(transport),
-              !AppVolumeMixer.hasSettableOutputVolume(for: deviceID) else {
-            return (deviceID, nil)
+        guard let device = AppVolumeMixer.defaultOutputDeviceID() else { return nil }
+
+        func read<Value>(_ selector: AudioObjectPropertySelector, into value: inout Value) -> Bool {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            var size = UInt32(MemoryLayout<Value>.size)
+            return withUnsafeMutablePointer(to: &value) { buffer in
+                AudioObjectGetPropertyData(device, &address, 0, nil, &size, buffer) == noErr
+            }
         }
-        // CoreAudio hands the name over already retained, so it is taken as
-        // such rather than read into a bridged CFString and leaked.
+
+        var transport: UInt32 = 0
+        guard read(kAudioDevicePropertyTransportType, into: &transport),
+              BrightnessSupport.isDisplayAudioTransport(transport),
+              !AppVolumeMixer.hasSettableOutputVolume(for: device) else { return (device, nil) }
+
+        // A failed name read leaves a display eligible for probing. CoreAudio transfers ownership.
         var name: Unmanaged<CFString>?
-        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        address.mSelector = kAudioObjectPropertyName
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &name) == noErr,
-              let name else { return (deviceID, "") }
-        return (deviceID, name.takeRetainedValue() as String)
+        guard read(kAudioObjectPropertyName, into: &name), let name else { return (device, "") }
+        return (device, name.takeRetainedValue() as String)
     }
 
     // MARK: - Speaker probing (work queue)
@@ -4024,36 +4041,30 @@ private final class KeyboardLightBridge {
     private let suspendSelector = NSSelectorFromString("suspendIdleDimming:forKeyboard:")
 
     init?() {
-        guard let framework = Bundle(
-            path: "/System/Library/PrivateFrameworks/CoreBrightness.framework"),
-              framework.load(),
-              let clientClass = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type
-        else { return nil }
+        let path = "/System/Library/PrivateFrameworks/CoreBrightness.framework"
+        guard Bundle(path: path)?.load() == true,
+              let clientType = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type else { return nil }
+        let client = clientType.init()
 
-        let client = clientClass.init()
-        let copySelector = NSSelectorFromString("copyKeyboardBacklightIDs")
-        let builtInSelector = NSSelectorFromString("isKeyboardBuiltIn:")
-        guard let copyIDs: CopyIDsFn = Self.implementation(
-            client, selector: copySelector, as: CopyIDsFn.self),
-              let isBuiltIn: IsBuiltInFn = Self.implementation(
-                client, selector: builtInSelector, as: IsBuiltInFn.self),
-              let getBrightness: GetBrightnessFn = Self.implementation(
-                client, selector: getSelector, as: GetBrightnessFn.self),
-              let setBrightness: SetBrightnessFn = Self.implementation(
-                client, selector: setSelector, as: SetBrightnessFn.self),
-              let suspendIdleDimming: SuspendIdleDimmingFn = Self.implementation(
-                client, selector: suspendSelector, as: SuspendIdleDimmingFn.self),
-              let ids = copyIDs(client, copySelector)?.takeRetainedValue() as? [NSNumber],
-              let keyboardID = ids.map(\.uint64Value).first(where: {
-                  isBuiltIn(client, builtInSelector, $0).boolValue
-              })
-        else { return nil }
+        func resolve<T>(_ selector: Selector) -> T? {
+            Self.implementation(client, selector: selector, as: T.self)
+        }
+        let copy = NSSelectorFromString("copyKeyboardBacklightIDs")
+        let builtIn = NSSelectorFromString("isKeyboardBuiltIn:")
+        guard let list: CopyIDsFn = resolve(copy), let check: IsBuiltInFn = resolve(builtIn),
+              let get: GetBrightnessFn = resolve(getSelector),
+              let set: SetBrightnessFn = resolve(setSelector),
+              let suspend: SuspendIdleDimmingFn = resolve(suspendSelector) else { return nil }
 
+        // Enumerate only after validating the complete interface. The copy is owned by the caller.
+        guard let numbers = list(client, copy)?.takeRetainedValue() as? [NSNumber],
+              let id = numbers.lazy.map(\.uint64Value).first(where: { check(client, builtIn, $0).boolValue })
+        else { return nil }
         self.client = client
-        self.keyboardID = keyboardID
-        self.getBrightness = getBrightness
-        self.setBrightnessValue = setBrightness
-        self.suspendIdleDimming = suspendIdleDimming
+        keyboardID = id
+        getBrightness = get
+        setBrightnessValue = set
+        suspendIdleDimming = suspend
     }
 
     func brightness() -> Float {

@@ -67,50 +67,56 @@ struct MonitorAlertsControls: View {
     private var tiles: some View {
         VStack(alignment: .leading, spacing: 12) {
             LazyVGrid(columns: monitorTokenColumns, spacing: 8) {
-                if AppFeature.monitorCPU.isAvailable {
-                    alertToken(text.cpu, symbol: "cpu", isOn: $alertCPU,
-                               limit: .init(label: text.cpuThreshold, value: $alertCPUThreshold,
-                                            range: 50...100, step: 5, formatValue: { "\($0)%" }))
-                    alertToken(text.cpuTemperature, symbol: "thermometer.medium", isOn: $alertCPUTemperature,
-                               limit: .init(label: text.cpuTemperatureThreshold, value: $alertCPUTemperatureThreshold,
-                                            range: 70...105, step: 5, formatValue: formattedTemperature))
-                }
-                if AppFeature.monitorMemory.isAvailable {
-                    alertToken(text.memory, symbol: "memorychip", isOn: $alertMemory, limit: nil)
-                }
-                if AppFeature.monitorDisk.isAvailable {
-                    alertToken(text.disk, symbol: "internaldrive", isOn: $alertDisk,
-                               limit: .init(label: text.diskThreshold, value: $alertDiskFreePercent,
-                                            range: 5...30, step: 5, formatValue: { "\($0)%" }))
-                }
-                if AppFeature.monitorPower.isAvailable, PowerSampler.hasInternalBattery {
-                    alertToken(text.batteryTemperature, symbol: "thermometer.high", isOn: $alertBatteryTemperature,
-                               limit: .init(label: text.batteryTemperatureThreshold,
-                                            value: $alertBatteryTemperatureThreshold,
-                                            range: 30...50, step: 5, formatValue: formattedTemperature))
-                    alertToken(text.battery, symbol: "battery.25percent", isOn: $alertBattery,
-                               limit: .init(label: text.batteryThreshold, value: $alertBatteryPercent,
-                                            range: 5...50, step: 5, formatValue: { "\($0)%" }))
-                }
+                availableAlertTokens
             }
             .monitorTokenGroup()
             SettingsRow(symbol: "bell.badge", title: text.cooldown) {
-                cooldownPicker
-                    .labelsHidden()
-                    .fixedSize()
+                cooldownPicker.labelsHidden().fixedSize()
             }
             .disabled(!repeatSettingApplies)
             if notificationsDenied, anyAlertEnabled {
-                Text(text.notificationsDenied)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                alertCaption(text.notificationsDenied, style: .orange)
             }
-            Text(text.caption)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            alertCaption(text.caption, style: .secondary)
         }
+    }
+
+    private func alertCaption(_ message: String, style: some ShapeStyle) -> some View {
+        Text(message)
+            .font(.caption)
+            .foregroundStyle(style)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var availableAlertTokens: some View {
+        if AppFeature.monitorCPU.isAvailable {
+            thresholdToken(text.cpu, symbol: "cpu", enabled: $alertCPU,
+                           label: text.cpuThreshold, value: $alertCPUThreshold, range: 50...100)
+            thresholdToken(text.cpuTemperature, symbol: "thermometer.medium", enabled: $alertCPUTemperature,
+                           label: text.cpuTemperatureThreshold, value: $alertCPUTemperatureThreshold,
+                           range: 70...105, format: formattedTemperature)
+        }
+        if AppFeature.monitorMemory.isAvailable {
+            alertToken(text.memory, symbol: "memorychip", isOn: $alertMemory, limit: nil)
+        }
+        if AppFeature.monitorDisk.isAvailable {
+            thresholdToken(text.disk, symbol: "internaldrive", enabled: $alertDisk,
+                           label: text.diskThreshold, value: $alertDiskFreePercent, range: 5...30)
+        }
+        if AppFeature.monitorPower.isAvailable, PowerSampler.hasInternalBattery {
+            thresholdToken(text.batteryTemperature, symbol: "thermometer.high", enabled: $alertBatteryTemperature,
+                           label: text.batteryTemperatureThreshold, value: $alertBatteryTemperatureThreshold,
+                           range: 30...50, format: formattedTemperature)
+            thresholdToken(text.battery, symbol: "battery.25percent", enabled: $alertBattery,
+                           label: text.batteryThreshold, value: $alertBatteryPercent, range: 5...50)
+        }
+    }
+
+    private func thresholdToken(_ title: String, symbol: String, enabled: Binding<Bool>,
+                                label: String, value: Binding<Int>, range: ClosedRange<Int>,
+                                format: @escaping (Int) -> String = { "\($0)%" }) -> some View {
+        let limit = Limit(label: label, value: value, range: range, step: 5, formatValue: format)
+        return alertToken(title, symbol: symbol, isOn: enabled, limit: limit)
     }
 
     private struct Limit {

@@ -462,11 +462,12 @@ struct WindowEdgeSnapLayout: Equatable {
     }
 
     mutating func setAction(_ action: WindowLayoutAction, for zone: WindowEdgeSnapZone, part: Int) {
-        var actions = actions(for: zone)
-        guard actions.indices.contains(part) else { return }
-        actions[part] = action
-        guard Self.accepts(actions, for: zone) else { return }
-        set(actions, for: zone)
+        // Replacing one part preserves the validated split and every other placement.
+        guard WindowEdgeSnapPlacementGroup.placements.contains(action) else { return }
+        var split = actions(for: zone)
+        guard split.indices.contains(part), split[part] != action else { return }
+        split[part] = action
+        set(split, for: zone)
     }
 
     /// A split edge starts with the screen's equal columns along the top or

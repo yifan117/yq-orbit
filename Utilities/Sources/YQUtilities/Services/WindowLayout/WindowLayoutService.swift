@@ -1720,16 +1720,18 @@ final class WindowLayoutService: ObservableObject {
     }
 
     private func edgeSnapWindowIsEligible(_ drag: WindowEdgeSnapDrag) -> Bool {
-        guard let app = NSRunningApplication(processIdentifier: drag.key.processID),
-              !app.isTerminated,
-              drag.key.application.isEqual(app),
-              !WindowLayoutIgnoredApps.shared.contains(bundleID: app.bundleIdentifier,
-                                                       executablePath: app.executableURL?.path)
-        else { return false }
-        if let saved = drag.key.processLaunchTime,
-           let observed = WindowLayoutProcessStartTime(of: drag.key.processID),
-           saved != observed { return false }
-        return AXWindowResolver.windowID(for: drag.window) == drag.key.windowID
+        let owner = drag.key
+        guard let app = NSRunningApplication(processIdentifier: owner.processID),
+              !app.isTerminated, owner.application.isEqual(app) else { return false }
+        let ignored = WindowLayoutIgnoredApps.shared.contains(
+            bundleID: app.bundleIdentifier, executablePath: app.executableURL?.path)
+        guard !ignored else { return false }
+
+        // A missing process sample leaves the app and AX identities authoritative.
+        if let launch = owner.processLaunchTime, let current = WindowLayoutProcessStartTime(of: owner.processID) {
+            guard launch == current else { return false }
+        }
+        return AXWindowResolver.windowID(for: drag.window) == owner.windowID
     }
 
     private func finishSnappedWindowRestore(_ drag: inout WindowEdgeSnapDrag, pointer: CGPoint) {
@@ -2173,18 +2175,14 @@ final class WindowLayoutService: ObservableObject {
         down.location = point ?? pending.origin
         down.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         down.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
-        // Posted through the tap it is leaving, which places it ahead of
-        // the event this callback is about to return.
-        if let proxy {
-            if MainHandledTap.post(down, through: proxy) { return }
-            // The callback stopped waiting for this handler, so the event it
-            // held has gone on without the press. Behind its own release the
-            // press would stay down with nothing left to lift it.
-            guard CGEventSource.buttonState(.combinedSessionState,
-                                            button: pending.button == .primary ? .left : .right)
-            else { return }
+
+        // Prefer the callback so the press arrives before its release. After
+        // a timeout only a still-held physical button can safely be replayed.
+        if let proxy, MainHandledTap.post(down, through: proxy) { return }
+        let button: CGMouseButton = pending.button == .primary ? .left : .right
+        if proxy == nil || CGEventSource.buttonState(.combinedSessionState, button: button) {
+            down.post(tap: .cgSessionEventTap)
         }
-        down.post(tap: .cgSessionEventTap)
     }
 
     /// Window frames are written here, never on the thread that answers the

@@ -86,20 +86,21 @@ final class SMCClient {
     }
 
     func writeBytes(_ bytes: [UInt8], to key: Key) throws {
-        guard key.dataSize > 0, key.dataSize <= 32,
-              bytes.count == Int(key.dataSize) else {
-            throw WriteError.invalidPayload
+        var request = SMCParamStruct()
+        try withUnsafeMutableBytes(of: &request.bytes) { payload in
+            guard !bytes.isEmpty, bytes.count == Int(key.dataSize), bytes.count <= payload.count else {
+                throw WriteError.invalidPayload
+            }
+            payload.copyBytes(from: bytes)
         }
-        var input = SMCParamStruct()
-        input.key = key.code
-        input.keyInfo.dataSize = key.dataSize
-        input.data8 = Self.cmdWriteKey
-        withUnsafeMutableBytes(of: &input.bytes) { destination in
-            destination.copyBytes(from: bytes)
-        }
-        let (result, output) = invoke(&input)
-        guard result == kIOReturnSuccess else { throw WriteError.transport(result) }
-        guard output.result == 0 else { throw WriteError.controller(output.result) }
+        request.data8 = Self.cmdWriteKey
+        request.key = key.code
+        request.keyInfo.dataSize = key.dataSize
+
+        let (transport, reply) = invoke(&request)
+        // A failed transport leaves the controller result undefined.
+        guard transport == kIOReturnSuccess else { throw WriteError.transport(transport) }
+        if reply.result != 0 { throw WriteError.controller(reply.result) }
     }
 
     /// Looks up a single key by its 4-character code, returning its size and type

@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// Modified by YQ Software Solutions, 20 December 2026.
+
+import Foundation
+import SwiftUI
+
+// All OS calls terminate in the enclosing fixture. The registration callback
+// is queued explicitly so its timing can be checked without a live run loop.
+final class Registration {
+    enum Status { case notRegistered, notFound, requiresApproval, enabled, unknown }
+    enum DispatchQueue {
+        static let main = Queue()
+        final class Queue {
+            var jobs: [() -> Void] = []
+            func async(_ job: @escaping () -> Void) { jobs.append(job) }
+        }
+    }
+    typealias UserDefaults = FanControlResumeContract.UserDefaults
+    static let helperVersion = "bundled"
+    static let shared = Registration()
+    static let appService = Registration()
+    var status = Status.notRegistered
+    var after: Status?
+    var attempts = 0
+    var refreshes = 0
+    func refresh() { refreshes += 1 }
+    func register() throws {
+        attempts += 1
+        status = after!
+        if status != .enabled { throw FanControlErrorCode.helperUnavailable }
+    }
+    static func check(_ suite: TestSuite) {
+        let store = UserDefaults.standard
+        let key = DefaultsKey.fanControlHelperVersion
+        let queue = DispatchQueue.main
+        func verify(_ initial: Status, after: Status? = nil, remembered: Bool, ready: Bool) {
+            store.set("old", forKey: key)
+            appService.status = initial
+            appService.after = after
+            appService.attempts = 0
+            shared.refreshes = 0
+            let result = restoreRegistrationAfterFailedRemoval()
+            suite.expect(result == ready && store.string(forKey: key) == (remembered ? helperVersion : nil)
+                         && appService.attempts == (after == nil ? 0 : 1), "registration result for \(initial)")
+            suite.expect(shared.refreshes == 0 && queue.jobs.count == 1, "schedule one refresh after reconciliation")
+            queue.jobs.forEach { $0() }
+            queue.jobs.removeAll()
+            suite.expect(shared.refreshes == 1, "refresh the retained app")
+        }
+        verify(.notRegistered, after: .enabled, remembered: true, ready: true)
+        verify(.notFound, after: .requiresApproval, remembered: true, ready: false)
+        verify(.notFound, after: .notRegistered, remembered: false, ready: false)
+        verify(.requiresApproval, remembered: true, ready: false)
+        verify(.enabled, remembered: true, ready: true)
+        verify(.unknown, remembered: false, ready: false)
+    }
+}
+
+extension Transport.WriteError: Equatable {}
+
+final class Transport {
+    typealias kern_return_t = Int32
+    let kIOReturnSuccess: Int32 = 0
+    static let cmdWriteKey: UInt8 = 6
+    var requests: [SMCParamStruct] = []
+    var result: Int32 = 0
+    var reply = SMCParamStruct()
+    func invoke(_ input: inout SMCParamStruct) -> (Int32, SMCParamStruct) {
+        requests.append(input)
+        return (result, reply)
+    }
+    func check(_ suite: TestSuite) {
+        func write(_ size: UInt32, _ bytes: [UInt8]) -> WriteError? {
+            let key = Key(code: 17, name: "test", dataSize: size, dataType: "ui8 ")
+            do { try writeBytes(bytes, to: key); return nil }
+            catch { return error as? WriteError }
+        }
+        for (size, bytes): (UInt32, [UInt8]) in [(0, []), (1, []), (1, [1, 2]), (33, Array(0...32))] {
+            suite.expect(write(size, bytes) == .invalidPayload, "reject invalid size before invoking the controller")
+        }
+        suite.expect(requests.isEmpty, "invalid writes never reach the transport")
+        for data: [UInt8] in [[250], Array(0..<32)] {
+            suite.expect(write(UInt32(data.count), data) == nil, "valid SMC payload")
+            guard let request = requests.last else { suite.expect(false, "missing request"); return }
+            let bytes = withUnsafeBytes(of: request.bytes) { Array($0) }
+            suite.expect(request.key == 17 && request.keyInfo.dataSize == data.count && request.data8 == 6
+                         && bytes == data + Array(repeating: 0, count: 32 - data.count), "SMC layout and padding")
+        }
+        reply.result = 23
+        result = -7
+        suite.expect(write(1, [0]) == .transport(-7), "transport error takes priority")
+        result = 0
+        suite.expect(write(1, [0]) == .controller(23), "controller code is preserved")
+        suite.expect(requests.count == 4, "one invocation per validated write")
+    }
+}
+
+enum Registry {
+    typealias io_iterator_t = Int
+    typealias PeripheralBatteryDevice = Int
+    static let kIOMainPortDefault = 0, KERN_SUCCESS = 0
+    static var entries = [1, 2, 3, 4, 0]
+    static var released: [Int] = []
+    static func IOServiceMatching(_ name: String) -> String? { name.isEmpty ? nil : name }
+    static func IOServiceGetMatchingServices(_ port: Int, _ query: String, _ handle: inout Int) -> Int {
+        handle = 10
+        return query == "available" ? 0 : -1
+    }
+    static func IOIteratorNext(_ handle: Int) -> Int {
+        precondition(handle == 10 && released.count == 5 - entries.count)
+        return entries.removeFirst()
+    }
+    static func IOObjectRelease(_ handle: Int) { released.append(handle) }
+    static func properties(for handle: Int) -> Int? { handle == 2 ? nil : handle }
+    static func device(from properties: Int, service: Int) -> Int? { service == 3 ? nil : properties }
+    static func check(_ suite: TestSuite) {
+        suite.expect(readMatchingServices(named: "").isEmpty && readMatchingServices(named: "error").isEmpty
+                     && released.isEmpty, "failed queries acquire no handles")
+        suite.expect(readMatchingServices(named: "available") == [1, 4] && released == [1, 2, 3, 4, 10],
+                     "release skipped entries, retain discovery order and release the iterator last")
+    }
+}
+
+final class Reader {
+    struct CBPeripheral {
+        let identifier = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        var name: String?
+    }
+    struct CBCharacteristic { var uuid: Int; var value: Data? }
+    static let batteryLevel = 1
+    var finished = false
+    struct Cancellation { var isCancelled = false }
+    var cancellation = Cancellation()
+    var readings: [BluetoothBatteryReading] = []
+    var completed: [Int] = []
+    func complete(_ peripheral: CBPeripheral) { completed.append(readings.count) }
+    func check(_ suite: TestSuite) {
+        let device = CBPeripheral(name: " Pad\n")
+        func sample(_ data: Data?, id: Int = 1, name: String? = device.name, error: Error? = nil) {
+            peripheral(.init(name: name), didUpdateValueFor: .init(uuid: id, value: data), error: error)
+        }
+        sample(Data([0]))
+        sample(Data([4, 100]).dropFirst())
+        sample(Data([101]))
+        sample(Data([2, 3]))
+        sample(nil)
+        sample(Data([7]), name: "  ")
+        sample(Data([8]), id: 2)
+        sample(Data([9]), error: FanControlErrorCode.controlFailed)
+        cancellation.isCancelled = true
+        sample(Data([10]))
+        cancellation.isCancelled = false
+        finished = true
+        sample(Data([11]))
+        suite.expect(readings == [0, 100].map { .init(id: device.identifier.uuidString, name: "Pad", percent: $0) },
+                     "accept a single valid byte including both endpoints and nonzero data offsets")
+        suite.expect(completed == [1, 2, 2, 2, 2, 2, 2, 2], "complete after decoding unless cancelled or finished")
+    }
+}
+
+struct Card {
+    var systemControlUnconfirmed = false
+    var snapshot = FanControlSnapshot.empty
+    let strings = (controlUnconfirmed: "pending", systemControl: "auto", manualControl: "fixed", customCurve: "curve")
+    let temperatureUnit = "C"
+    enum MetricFormat {
+        static func temperature(_ value: Double, unit: String) -> String { "\(Int(value))\(unit)" }
+    }
+    mutating func check(_ suite: TestSuite) {
+        systemControlUnconfirmed = true
+        suite.expect(statusText == "pending", "handoff overrides automatic status")
+        systemControlUnconfirmed = false
+        suite.expect(statusText == "auto", "idle fans")
+        snapshot.isCooling = true
+        suite.expect(statusText == "fixed · 100%", "legacy active snapshot defaults")
+        let curve = FanControlConfiguration.defaultCurve
+        snapshot.configuration = .curve([curve])
+        snapshot.coolingLevel = 35
+        snapshot.temperatures = [.init(source: .hottestGPU, celsius: 71)]
+        suite.expect(statusText == "curve · 35%", "no unrelated temperature")
+        snapshot.temperatures?.append(.init(source: curve.sensor, celsius: 50))
+        suite.expect(statusText == "curve · 50C · 35%", "one matching sensor shows its formatted value")
+        snapshot.configuration?.curves.append(curve)
+        suite.expect(statusText == "curve · 35%", "multiple curves have no unique temperature")
+        snapshot.configuration?.mode = .system
+        suite.expect(statusText == "auto", "explicit system mode wins even on a cooling snapshot")
+    }
+}
+
+extension LazyVGrid {
+    func monitorTokenGroup() -> some View { self }
+}
+
+@MainActor final class Alerts {
+    enum AppFeature {
+        case monitorCPU, monitorDisk, monitorMemory, monitorPower
+        static var available: Set<Self> = []
+        var isAvailable: Bool { Self.available.contains(self) }
+    }
+    enum PowerSampler { static var hasInternalBattery = false }
+    @propertyWrapper struct Sample<T> {
+        let wrappedValue: T
+        var projectedValue: Binding<T> { .constant(wrappedValue) }
+    }
+    @Sample var alertCPU = true
+    @Sample var alertMemory = false
+    @Sample var alertDisk = true
+    @Sample var alertBattery = false
+    @Sample var alertCPUTemperature = false
+    @Sample var alertBatteryTemperature = true
+    @Sample var alertCPUThreshold = 90
+    @Sample var alertCPUTemperatureThreshold = 95
+    @Sample var alertDiskFreePercent = 10
+    @Sample var alertBatteryTemperatureThreshold = 40
+    @Sample var alertBatteryPercent = 15
+    let text = (cpu: "cpu", memory: "memory", disk: "disk", battery: "battery", cpuTemperature: "chip",
+                batteryTemperature: "cell", cpuThreshold: "", cpuTemperatureThreshold: "", diskThreshold: "",
+                batteryThreshold: "", batteryTemperatureThreshold: "", cooldown: "", notificationsDenied: "", caption: "")
+    let monitorTokenColumns = [GridItem()]
+    let repeatSettingApplies = false, notificationsDenied = false, anyAlertEnabled = false
+    let cooldownPicker = EmptyView()
+    func SettingsRow(symbol: String, title: String, content: () -> some View) -> some View { content() }
+    func formattedTemperature(_ value: Int) -> String { "\(value)C" }
+    var items: [String] = []
+    private func alertToken(_ title: String, symbol: String, isOn: Binding<Bool>, limit: Limit?) -> some View {
+        let summary = limit.map { "\($0.range) \($0.step) \($0.formatValue($0.value.wrappedValue))" } ?? "-"
+        items.append("\(title) \(isOn.wrappedValue) \(summary)")
+        return EmptyView()
+    }
+    func check(_ suite: TestSuite) {
+        AppFeature.available = [.monitorCPU, .monitorMemory, .monitorDisk, .monitorPower]
+        _ = tiles
+        suite.expect(items == ["cpu true 50...100 5 90%", "chip false 70...105 5 95C",
+                               "memory false -", "disk true 5...30 5 10%"], "desktop limits and ordering")
+        items.removeAll()
+        AppFeature.available = [.monitorPower]
+        PowerSampler.hasInternalBattery = true
+        _ = tiles
+        suite.expect(items == ["cell true 30...50 5 40C", "battery false 5...50 5 15%"], "battery-only limits")
+        items.removeAll()
+        AppFeature.available = []
+        _ = tiles
+        suite.expect(items.isEmpty, "an internal battery alone does not enable power alerts")
+    }
+}
+
+@main enum CoolingChecks {
+    @MainActor static func main() {
+        let suite = TestSuite()
+        OrbitCoolingRegressionTests.run(suite)
+        Registration.check(suite)
+        Transport().check(suite)
+        Registry.check(suite)
+        Reader().check(suite)
+        var card = Card()
+        card.check(suite)
+        Alerts().check(suite)
+        FanControlHardwareContract.run(suite)
+        FanControlRecoveryContract.run(suite)
+        suite.finish()
+    }
+}

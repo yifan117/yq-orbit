@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate network poll scheduling and limit identity checks to cached rows.
 // YQ modification 2026-12-20 — Aggregate per-owner process and network readings and scope accelerator resources.
 // Modified by YQ Software Solutions on 2026-12-20: unify process sampling reservations and counter baselines.
 
@@ -290,26 +291,27 @@ final class ProcessUsageService {
 
     private func scheduleNetworkSample(generation: Int, delay: TimeInterval) {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.networkSamplerIsCurrent(generation) else { return }
-            guard self.networkLeaseIsCurrent() else {
-                self.stopNetworkSampler()
-                return
-            }
-            let sampleStartedAt: UInt64? = AppFeature.killProcess.isAvailable ? mach_absolute_time() : nil
-            let samples = NetworkProcessSupport.currentActivitySamples()
-            guard self.networkSamplerIsCurrent(generation) else { return }
-            guard self.networkLeaseIsCurrent() else {
-                self.stopNetworkSampler()
-                return
-            }
-            self.publishNetworkSamples(samples, sampleStartedAt: sampleStartedAt)
-            guard self.networkLeaseIsCurrent() else {
-                self.stopNetworkSampler()
-                return
-            }
-            self.scheduleNetworkSample(generation: generation,
-                                       delay: NetworkProcessSamplingPolicy.sampleInterval)
+            self?.sampleNetworkActivity(generation: generation)
         }
+    }
+
+    private func sampleNetworkActivity(generation: Int) {
+        func checkLease() -> Bool {
+            if networkLeaseIsCurrent() { return true }
+            stopNetworkSampler()
+            return false
+        }
+
+        // A superseded poll must leave the replacement sampler alone. Check
+        // ownership before consulting the lease on both sides of the slow read.
+        guard networkSamplerIsCurrent(generation), checkLease() else { return }
+        let cutoff = AppFeature.killProcess.isAvailable ? mach_absolute_time() : nil
+        let activity = NetworkProcessSupport.currentActivitySamples()
+        guard networkSamplerIsCurrent(generation), checkLease() else { return }
+        publishNetworkSamples(activity, sampleStartedAt: cutoff)
+
+        guard checkLease() else { return }
+        scheduleNetworkSample(generation: generation, delay: NetworkProcessSamplingPolicy.sampleInterval)
     }
 
     private func networkSamplerIsCurrent(_ generation: Int) -> Bool {
@@ -568,16 +570,20 @@ final class ProcessUsageService {
     private func withForceQuitIdentity(_ rows: [ProcessUsage],
                                        sampleStartedAt: UInt64?,
                                        unsafeOwners: Set<pid_t>) -> [ProcessUsage] {
-        guard AppFeature.killProcess.isAvailable, let sampleStartedAt else { return rows }
-        return rows.enumerated().map { index, row in
-            guard index < maximumCachedRows, !unsafeOwners.contains(row.pid),
-                  let startedAt = KillProcessService.startTime(for: row.pid),
-                  Self.processExisted(row.pid, before: sampleStartedAt) else { return row }
-            return ProcessUsage(pid: row.pid, name: row.name, value: row.value,
-                                networkDownBytesPerSec: row.networkDownBytesPerSec,
-                                networkUpBytesPerSec: row.networkUpBytesPerSec,
-                                startedAt: startedAt)
+        guard AppFeature.killProcess.isAvailable, let cutoff = sampleStartedAt else { return rows }
+        var result = rows
+        for index in rows.indices.prefix(maximumCachedRows) {
+            let row = rows[index]
+            if unsafeOwners.contains(row.pid) { continue }
+            // Verify the PID after the start-time lookup to catch reuse during that lookup.
+            guard let identity = KillProcessService.startTime(for: row.pid),
+                  Self.processExisted(row.pid, before: cutoff) else { continue }
+            result[index] = ProcessUsage(pid: row.pid, name: row.name, value: row.value,
+                                         networkDownBytesPerSec: row.networkDownBytesPerSec,
+                                         networkUpBytesPerSec: row.networkUpBytesPerSec,
+                                         startedAt: identity)
         }
+        return result
     }
 
     /// Kernel boot-relative time avoids wall-clock changes during a sample.

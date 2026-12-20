@@ -341,23 +341,22 @@ struct FanControlCardContent: View {
 
     private var statusText: String {
         if systemControlUnconfirmed { return strings.controlUnconfirmed }
-        guard snapshot.isCooling else { return strings.systemControl }
-        let level = snapshot.coolingLevel ?? FanControlPolicy.defaultCoolingLevel
-        switch snapshot.configuration?.mode ?? .manual {
-        case .system:
-            return strings.systemControl
-        case .manual:
-            return "\(strings.manualControl) · \(level)%"
+        let configuration = snapshot.configuration
+        let activeMode = snapshot.isCooling ? (configuration?.mode ?? .manual) : .system
+        var parts: [String]
+        switch activeMode {
+        case .system: return strings.systemControl
+        case .manual: parts = [strings.manualControl]
         case .curve:
-            let activeCurves = snapshot.configuration?.curves ?? []
-            let temperature = activeCurves.count == 1
-                ? snapshot.temperatures?.first { $0.source == activeCurves[0].sensor }?.celsius
-                : nil
-            if let temperature {
-                return "\(strings.customCurve) · \(MetricFormat.temperature(temperature, unit: temperatureUnit)) · \(level)%"
+            parts = [strings.customCurve]
+            // Only a single curve has an unambiguous temperature to display.
+            if let curves = configuration?.curves, curves.count == 1, let curve = curves.first,
+               let reading = snapshot.temperatures?.first(where: { $0.source == curve.sensor }) {
+                parts.append(MetricFormat.temperature(reading.celsius, unit: temperatureUnit))
             }
-            return "\(strings.customCurve) · \(level)%"
         }
+        parts.append("\(snapshot.coolingLevel ?? FanControlPolicy.defaultCoolingLevel)%")
+        return parts.joined(separator: " · ")
     }
 
     private var stateMessage: String? {

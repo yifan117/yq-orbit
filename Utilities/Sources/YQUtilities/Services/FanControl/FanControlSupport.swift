@@ -458,14 +458,20 @@ enum FanControlPolicy {
                               verificationFailures: Int,
                               temperatureFailures: Int = 0,
                               thermalState: ProcessInfo.ThermalState) -> FanControlStopReason? {
-        if let endsAt, now >= endsAt { return .timeLimit }
+        // A session ending normally takes precedence over faults on the same tick.
+        if let deadline = endsAt, deadline <= now { return .timeLimit }
         if heartbeatAge > heartbeatLimit { return .heartbeatLost }
-        if verificationFailures >= verificationFailureLimit { return .hardwareChanged }
-        if temperatureFailures >= temperatureFailureLimit { return .temperatureUnavailable }
-        if thermalState == .serious || thermalState == .critical {
-            return .thermalPressure
+
+        // Prefer a lost target over missing telemetry when both fail together.
+        switch (verificationFailures, temperatureFailures) {
+        case (verificationFailureLimit..., _): return .hardwareChanged
+        case (_, temperatureFailureLimit...): return .temperatureUnavailable
+        default: break
         }
-        return nil
+        switch thermalState {
+        case .serious, .critical: return .thermalPressure
+        default: return nil
+        }
     }
 }
 

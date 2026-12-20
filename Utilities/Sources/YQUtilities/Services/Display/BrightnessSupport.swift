@@ -114,9 +114,8 @@ enum BrightnessSupport {
 
         func level(for id: UInt32, fingerprint: String) -> Double? {
             guard online[id] == fingerprint else { return nil }
-            if let level = local[id] { return level }
-            guard canReconnect(fingerprint) else { return nil }
-            return saved.first { $0.key == fingerprint }?.level
+            // Ambiguity rules apply only when crossing connections.
+            return local[id] ?? (canReconnect(fingerprint) ? saved.first { $0.key == fingerprint }?.level : nil)
         }
 
         mutating func record(_ level: Double, for id: UInt32, fingerprint: String) {
@@ -840,13 +839,11 @@ enum BrightnessSupport {
     /// switched on, so an absent entry means yes; a user who turned them off
     /// in the system's keyboard shortcuts gets them left alone.
     static func functionKeysAdjustBrightness(symbolicHotKeys: [String: Any]?) -> Bool {
-        guard let symbolicHotKeys else { return true }
-        for identifier in ["53", "54"] {
-            guard let entry = symbolicHotKeys[identifier] as? [String: Any] else { continue }
-            if let enabled = entry["enabled"] as? Bool, !enabled { return false }
-            if let enabled = entry["enabled"] as? NSNumber, !enabled.boolValue { return false }
+        ["53", "54"].allSatisfy { key in
+            let shortcut = symbolicHotKeys?[key] as? [String: Any]
+            // Property lists bridge Boolean values and numeric flags to NSNumber.
+            return (shortcut?["enabled"] as? NSNumber)?.boolValue ?? true
         }
-        return true
     }
 
     /// Plain brightness key presses reach the system unless this app answers

@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+
+import Foundation
+// Keep the display queries below unambiguous.
+import enum CoreGraphics.CGMouseButton
+import enum CoreGraphics.CGEventSourceStateID
+import enum CoreGraphics.CGEventTapLocation
+import enum CoreGraphics.CGEventField
+import CoreAudio
+import ObjectiveC.runtime
+
+enum DefaultsKey {
+    static let ddcVolumeStep = "step", ddcVolumeMinimum = "min", ddcVolumeMaximum = "max"
+    static let brightnessKeysEnabled = "keys", brightnessOSDEnabled = "osd"
+}
+
+// The real selector resolver sees only these test classes.
+struct Bundle {
+    init?(path: String) {}
+    func load() -> Bool { true }
+}
+func NSClassFromString(_ name: String) -> AnyClass? { Keyboard.client }
+final class Keyboard: NSObject {
+    static var client: NSObject.Type = NSObject.self
+    static var builtIn: Set<UInt64> = []
+    static var probes: [UInt64] = []
+    @objc func copyKeyboardBacklightIDs() -> NSArray { [5, 6, 7] }
+    @objc func isKeyboardBuiltIn(_ id: UInt64) -> Bool {
+        Self.probes.append(id)
+        return Self.builtIn.contains(id)
+    }
+    @objc(brightnessForKeyboard:) func brightness(_ id: UInt64) -> Float { Float(id) }
+    @objc(setBrightness:fadeSpeed:commit:forKeyboard:)
+    func set(_ level: Float, speed: Int32, commit: Bool, id: UInt64) -> Bool { true }
+    @objc(suspendIdleDimming:forKeyboard:) func suspend(_ on: Bool, id: UInt64) -> Bool { true }
+
+    static func check(_ suite: TestSuite) {
+        suite.expect(KeyboardLightBridge() == nil, "missing selectors disable the bridge")
+        client = Keyboard.self
+        suite.expect(KeyboardLightBridge() == nil && probes == [5, 6, 7], "external keyboards are ineligible")
+        probes = []
+        builtIn = [6, 7]
+        suite.expect(KeyboardLightBridge()?.brightness() == 6 && probes == [5, 6], "stop at the first internal keyboard")
+    }
+}
+
+final class DispatchQueue {
+    static let main = DispatchQueue(), worker = DispatchQueue()
+    static func global(qos: DispatchQoS.QoSClass) -> DispatchQueue { worker }
+    var jobs: [() -> Void] = []
+    func async(execute job: @escaping () -> Void) { jobs.append(job) }
+    func asyncAfter(deadline: DispatchTime, execute work: DispatchWorkItem) {
+        jobs.append { if !work.isCancelled { work.perform() } }
+    }
+    func next() { jobs.removeFirst()() }
+}
+
+final class Keys {
+    final class Light {
+        var writes: [Float] = []
+        var succeeds = true
+        func brightness() -> Float { 0.25 }
+        func setBrightness(_ level: Float) -> Bool { writes.append(level); return succeeds }
+    }
+    var keyboardLightBridge: Light? = Light()
+    var keyboardLightEnabled: Bool? = true
+    var keyboardLightLevel: Float? = 1
+    var keyboardDragStart: Float??
+    var lastKeyboardLightLevel: Float = 1
+    var keyboardLevelWork: DispatchWorkItem?, keyboardNoticeWork: DispatchWorkItem?
+    var notices: [Float] = []
+    func showKeyboardLightNotice(_ value: Float) { notices.append(value) }
+
+    struct UserDefaults {
+        static let standard = UserDefaults(suiteName: "")!
+        init?(suiteName: String) {}
+        func bool(forKey key: String) -> Bool { false }
+        func dictionary(forKey key: String) -> [String: Any]? { ["54": ["enabled": false]] }
+    }
+    enum NotchSupport {
+        case brightness, keyboardLight
+        static func routes(_ feature: Self) -> Bool { true }
+        static func hidesNoticesUntilHover(in defaults: UserDefaults) -> Bool { true }
+    }
+    final class SessionActivity {
+        static let shared = SessionActivity()
+        var isActive = true
+    }
+    enum NotchService {
+        static let shared = NotchService.self
+        static let acceptsSystemFeedback = true
+    }
+    var running = true, suspended = false, trusted = true
+    let brightnessOSDSupported = true, keyThreadLock = NSLock()
+    var keyStep = BrightnessSupport.KeyStep.standard, functionKeyStep = BrightnessSupport.KeyStep.standard
+    var functionKeysAdjustBrightness = true, overlayReplacesNativeOSD = true, functionKeysFollowPointer = true
+    var functionKeySystemTarget: UInt32?
+    struct Screen { let id: UInt32 = 4 }
+    var systemKeyTarget: Screen? = Screen()
+    var taps: [String] = []
+    func tapsAreSuspended() -> Bool { suspended }
+    func AXIsProcessTrusted() -> Bool { trusted }
+    func installKeyTap() { taps.append("+media") }
+    func removeKeyTap() { taps.append("-media") }
+    func installFunctionKeyTap() { taps.append("+plain") }
+    func removeFunctionKeyTap() { taps.append("-plain") }
+
+    func check(_ suite: TestSuite) {
+        let queue = DispatchQueue.main
+        keyboardLightEnabled = nil
+        setKeyboardLightLevel(0.4)
+        keyboardLightEnabled = true
+        setKeyboardLightLevel(.nan)
+        suite.expect(queue.jobs.isEmpty && keyboardLightLevel == 1, "discard invalid levels before scheduling")
+        setKeyboardLightLevel(0.6)
+        keyboardDragStart = .some(nil)
+        setKeyboardLightLevel(0.2)
+        setKeyboardLightLevel(-1)
+        suite.expect(queue.jobs.count == 1 && keyboardLightEnabled == false && lastKeyboardLightLevel == 0.6,
+                     "publish each step but keep the pre-drag restore point")
+        queue.next()
+        suite.expect(keyboardLightBridge?.writes == [0] && notices == [0], "commit the last clamped value once")
+        keyboardLightBridge?.succeeds = false
+        setKeyboardLightLevel(2)
+        queue.next()
+        suite.expect(keyboardLightLevel == 0.25 && notices == [0], "failed commit unlocks readback without a notice")
+        scheduleKeyboardLightNotice()
+        scheduleKeyboardLightNotice()
+        suite.expect(queue.jobs.count == 1, "coalesce native key repeats")
+        SessionActivity.shared.isActive = false
+        queue.next()
+        suite.expect(notices == [0] && keyboardNoticeWork == nil, "session change suppresses queued notice")
+        SessionActivity.shared.isActive = true
+        scheduleKeyboardLightNotice()
+        queue.next()
+        suite.expect(notices == [0, 0.25], "show measured brightness after the session resumes")
+        syncKeyTap()
+        suite.expect(taps == ["+media", "-plain"], "hidden island observes keyboard light alone")
+        keyStep = .quarter
+        syncKeyTap()
+        suite.expect(taps.suffix(2) == ["+media", "+plain"] && functionKeySystemTarget == 4 &&
+                     functionKeyStep == .quarter && !functionKeysAdjustBrightness &&
+                     !overlayReplacesNativeOSD && !functionKeysFollowPointer, "publish the full finer-step snapshot")
+        scheduleKeyboardLightNotice()
+        suspended = true
+        syncKeyTap()
+        suite.expect(taps.count == 4 && keyboardNoticeWork != nil, "suspension leaves pending work untouched")
+        suspended = false
+        keyboardLightBridge = nil
+        trusted = false
+        syncKeyTap()
+        queue.next()
+        suite.expect(taps.suffix(2) == ["-media", "-plain"] && notices == [0, 0.25] &&
+                     keyboardNoticeWork == nil, "revoke taps and cancel unavailable keyboard feedback")
+    }
+}
+
+final class Capture {
+    var screensAsleep = true, nativeCaptureActive = false, nativeCaptureCheckPending = false
+    var nativeCaptureGeneration = 0, renders = 0
+    func renderIfNeeded() { renders += 1 }
+    enum ExtraBrightnessSupport {
+        static var checks = 0
+        static func nativeCaptureWindowNumbers() -> Set<Int> { [12] }
+        @MainActor static func nativeCaptureSelectorReceivesInput(_ numbers: Set<Int>) -> Bool {
+            checks += 1
+            return numbers == [12]
+        }
+    }
+    func check(_ suite: TestSuite) {
+        let worker = DispatchQueue.worker, main = DispatchQueue.main
+        checkNativeCapture()
+        screensAsleep = false
+        checkNativeCapture()
+        checkNativeCapture()
+        suite.expect(worker.jobs.count == 1, "one outstanding capture lookup while awake")
+        worker.next()
+        nativeCaptureGeneration += 1
+        nativeCaptureCheckPending = false
+        checkNativeCapture()
+        main.next()
+        suite.expect(nativeCaptureCheckPending && ExtraBrightnessSupport.checks == 0,
+                     "a stale result cannot clear the new request or test input")
+        for _ in 0..<2 {
+            checkNativeCapture()
+            worker.next()
+            main.next()
+        }
+        suite.expect(!nativeCaptureCheckPending && nativeCaptureActive && renders == 1 &&
+                     ExtraBrightnessSupport.checks == 2, "only a capture transition renders")
+    }
+}
+
+func CGDisplayIsActive(_ id: UInt32) -> UInt32 { 1 }
+func CGDisplayIsAsleep(_ id: UInt32) -> UInt32 { Audio.sleeping ? 1 : 0 }
+
+final class Audio {
+    enum AppVolumeMixer {
+        static var device: UInt32?
+        static var settable = false
+        static func defaultOutputDeviceID() -> UInt32? { device }
+        static func hasSettableOutputVolume(for id: UInt32) -> Bool { settable }
+    }
+    static var sleeping = false
+    static var transport = kAudioDeviceTransportTypeUSB
+    static var name: String?
+    static var reads: [UInt32] = []
+    static func AudioObjectGetPropertyData(_ device: UInt32, _ address: inout AudioObjectPropertyAddress,
+                                           _ count: UInt32, _ input: UnsafeRawPointer?, _ size: inout UInt32,
+                                           _ output: UnsafeMutableRawPointer) -> OSStatus {
+        reads.append(address.mSelector)
+        switch address.mSelector {
+        case kAudioDevicePropertyTransportType:
+            precondition(size == MemoryLayout<UInt32>.size)
+            output.storeBytes(of: transport, as: UInt32.self)
+        case kAudioObjectPropertyName:
+            guard let name else { return -1 }
+            precondition(size == MemoryLayout<Unmanaged<CFString>?>.size)
+            output.assumingMemoryBound(to: Unmanaged<CFString>?.self).pointee = .passRetained(name as CFString)
+        default: return -1
+        }
+        return noErr
+    }
+
+    enum PreciseVolumeRollerService {
+        static let volumeFeedbackEnabled = true
+        static var played: [String] = []
+        static func playVolumeFeedback(on uid: String) { played.append(uid) }
+    }
+    let stateLock = NSLock()
+    private var audioRoutes: [UInt32: AudioRoute] = [:]
+    var speakerSliderIntents: [String: SpeakerSliderFeedback.Request] = [:]
+    var complete: ((String?) -> Void)?
+    func confirmOutputUID(_ uid: String, for device: UInt32, requiresDefault: Bool,
+                          completion: @escaping (String?) -> Void) {
+        precondition(!requiresDefault && device == 42 && uid == "headphones")
+        complete = completion
+    }
+    func acceptsSpeakerTarget(_ target: BrightnessSupport.SpeakerTarget, requiresKeys: Bool) -> Bool { !requiresKeys }
+    static func restorationDisplayFingerprint(_ id: UInt32) -> String { "panel" }
+    static func speakerEndpointIsConnected(_ id: UInt64?) -> Bool { id == 10 }
+
+    func check(_ suite: TestSuite) {
+        suite.expect(Self.defaultOutputDevice() == nil && Self.reads.isEmpty, "no output means no property reads")
+        AppVolumeMixer.device = 42
+        suite.expect(Self.defaultOutputDevice()?.id == 42 && Self.reads == [kAudioDevicePropertyTransportType],
+                     "leave USB output with the system")
+        Self.transport = kAudioDeviceTransportTypeHDMI
+        AppVolumeMixer.settable = true
+        suite.expect(Self.defaultOutputDevice()?.monitorName == nil && Self.reads.count == 2,
+                     "a settable display needs no name")
+        AppVolumeMixer.settable = false
+        suite.expect(Self.defaultOutputDevice()?.monitorName == "", "retry unresolved monitor names")
+        Self.name = "Studio"
+        suite.expect(Self.defaultOutputDevice()?.monitorName == "Studio", "consume a retained display name")
+
+        let target = BrightnessSupport.SpeakerTarget(displayID: 3, path: "A")
+        let slider = SpeakerSliderFeedback { (42, "headphones") }
+        let route = AudioRoute(path: "A", fingerprint: "panel", service: NSObject(), registryEntryID: 10,
+                               chipAddress: 1, hasNativeMute: false, unmutesLeavingZero: false)
+        audioRoutes[3] = route
+        enum Change { case revoked, sleep, none }
+        for change in [Change.revoked, .sleep, .none] {
+            slider.editingChanged(true)
+            let request = slider.request()
+            speakerSliderIntents["A"] = request
+            confirmSliderWrite(request, target: target, requiresKeys: false, confirmation: (route.sliderEndpoint, true))
+            suite.expect(complete == nil, "held slider defers device validation")
+            slider.editingChanged(false)
+            if change == .revoked { speakerSliderIntents["A"] = nil }
+            Self.sleeping = change == .sleep
+            suite.expect(complete != nil, "release starts the output lookup")
+            complete?("headphones")
+            complete = nil
+            suite.expect(PreciseVolumeRollerService.played == (change == .none ? ["headphones"] : []),
+                         "revalidate the intent and display after the asynchronous device lookup")
+        }
+    }
+}
+
+final class Windows {
+    final class App: NSObject {
+        var isTerminated = false
+        let bundleIdentifier = "test"
+        let executableURL: URL? = nil
+    }
+    let app = App()
+    func NSRunningApplication(processIdentifier: Int) -> App? { app }
+    enum WindowLayoutIgnoredApps {
+        static let shared = WindowLayoutIgnoredApps.self
+        static var ignored = false
+        static func contains(bundleID: String, executablePath: String?) -> Bool { ignored }
+    }
+    struct Key {
+        let application: NSObject
+        let processID = 8, windowID = 4, processLaunchTime: Double? = 10
+    }
+    struct WindowEdgeSnapDrag { let key: Key, window: Int }
+    var launch: Double?
+    func WindowLayoutProcessStartTime(of id: Int) -> Double? { launch }
+    enum AXWindowResolver {
+        static func windowID(for window: Int) -> Int { window }
+    }
+
+    typealias CGEventTapProxy = Int
+    static let syntheticEventMarker: Int64 = 77
+    final class Event {
+        var location = CGPoint.zero, timestamp: UInt64 = 0, marker: Int64 = 0, posts = 0
+        func setIntegerValueField(_ field: CGEventField, value: Int64) { marker = value }
+        func post(tap: CGEventTapLocation) { posts += 1 }
+    }
+    struct Pending {
+        enum Button { case primary, secondary }
+        let down: Event, button: Button
+        let origin = CGPoint(x: 2, y: 4)
+    }
+    var pendingGesture: Pending?
+    enum MainHandledTap {
+        static func post(_ event: Event, through proxy: Int) -> Bool { proxy == 1 }
+    }
+    enum CGEventSource {
+        static var buttons: [CGMouseButton] = []
+        static func buttonState(_ state: CGEventSourceStateID, button: CGMouseButton) -> Bool {
+            buttons.append(button)
+            return button == .right
+        }
+    }
+    func clock_gettime_nsec_np(_ clock: clockid_t) -> UInt64 { 99 }
+
+    func check(_ suite: TestSuite) {
+        let drag = WindowEdgeSnapDrag(key: Key(application: app), window: 4)
+        suite.expect(edgeSnapWindowIsEligible(drag), "missing kernel sample can still use matching app and AX ID")
+        launch = 11
+        suite.expect(!edgeSnapWindowIsEligible(drag), "reject PID reuse")
+        launch = 10
+        suite.expect(!edgeSnapWindowIsEligible(.init(key: drag.key, window: 5)), "reject replacement AX window")
+        WindowLayoutIgnoredApps.ignored = true
+        suite.expect(!edgeSnapWindowIsEligible(drag), "respect changed exclusions mid-drag")
+
+        let release = CGPoint(x: 8, y: 9)
+        let cases: [(Int?, Pending.Button, Int)] = [(nil, .primary, 1), (1, .secondary, 0),
+                                                  (0, .primary, 0), (0, .secondary, 1)]
+        for (proxy, button, posts) in cases {
+            let press = Pending(down: Event(), button: button)
+            pendingGesture = press
+            flushPending(proxy: proxy, at: proxy == nil ? nil : release)
+            suite.expect(press.down.posts == posts && pendingGesture == nil && press.down.timestamp == 99 &&
+                         press.down.marker == 77 && press.down.location == (proxy == nil ? press.origin : release),
+                         "consume and stamp once, suppress a late press behind its own release")
+        }
+        suite.expect(CGEventSource.buttons == [.left, .right], "only a timed out callback samples button state")
+    }
+}
+
+let suite = TestSuite()
+OrbitScreensRegressionTests.run(suite)
+Keyboard.check(suite)
+Keys().check(suite)
+let capture = Capture()
+capture.check(suite)
+Audio().check(suite)
+Windows().check(suite)
+suite.finish()

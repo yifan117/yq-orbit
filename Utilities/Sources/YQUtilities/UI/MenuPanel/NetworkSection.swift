@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Render both speed columns and decide graph visibility from one snapshot.
 // Modified by YQ Software Solutions on 2026-12-20: use per-panel process sampling and cancel stale reads.
 
 import SwiftUI
@@ -150,11 +151,8 @@ struct NetworkSection: View {
 
     @ViewBuilder
     private func speedBlock(editing: Bool) -> some View {
-        if !netSpeed {
-            PanelHiddenItemRow(title: l10n.s.monitorItemNetSpeed,
-                               systemImage: "arrow.down",
-                               isVisible: $netSpeed)
-        } else {
+        if netSpeed {
+            let snapshot = monitor.snapshot
             VStack(alignment: .leading, spacing: 10) {
                 if editing {
                     HStack {
@@ -162,22 +160,26 @@ struct NetworkSection: View {
                         PanelInlineHideButton(isVisible: $netSpeed)
                     }
                 }
-                HStack(spacing: 10) {
-                    rateColumn(icon: "arrow.down",
-                               label: l10n.s.networkDownload,
-                               value: monitor.snapshot.netDownBytesPerSec,
-                               color: .accentColor)
-                    Divider().frame(height: 28)
-                    rateColumn(icon: "arrow.up",
-                               label: l10n.s.networkUpload,
-                               value: monitor.snapshot.netUpBytesPerSec,
-                               color: PanelMetricColor.green(for: colorScheme))
-                    speedUnitToggle
-                }
-                if showGraph, monitor.snapshot.netDownHistory.count >= 2 {
+                speedReadings(snapshot)
+                if showGraph && snapshot.netDownHistory.count >= 2 {
                     graph
                 }
             }
+        } else {
+            PanelHiddenItemRow(title: l10n.s.monitorItemNetSpeed,
+                               systemImage: "arrow.down",
+                               isVisible: $netSpeed)
+        }
+    }
+
+    private func speedReadings(_ snapshot: SystemSnapshot) -> some View {
+        HStack(spacing: 10) {
+            rateColumn(icon: "arrow.down", label: l10n.s.networkDownload,
+                       value: snapshot.netDownBytesPerSec, color: .accentColor)
+            Divider().frame(height: 28)
+            rateColumn(icon: "arrow.up", label: l10n.s.networkUpload,
+                       value: snapshot.netUpBytesPerSec, color: PanelMetricColor.green(for: colorScheme))
+            speedUnitToggle
         }
     }
 

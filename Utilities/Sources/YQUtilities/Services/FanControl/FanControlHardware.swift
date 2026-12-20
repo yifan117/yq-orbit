@@ -263,13 +263,11 @@ final class FanControlHardware {
     // MARK: - Discovery
 
     private func fanCount() throws -> Int {
-        guard let key = client.key(named: "FNum"),
-              let value = client.readValue(key) else {
-            throw FanControlHardwareError.noFans
-        }
-        guard let count = FanControlPolicy.fanCount(from: value) else {
-            throw value == 0 ? FanControlHardwareError.noFans
-                             : FanControlHardwareError.unsupported
+        // A zero count and an absent sensor both describe a fanless machine.
+        let reported = client.key(named: "FNum").flatMap(client.readValue)
+        guard let reported, reported != 0 else { throw FanControlHardwareError.noFans }
+        guard let count = FanControlPolicy.fanCount(from: reported) else {
+            throw FanControlHardwareError.unsupported
         }
         return count
     }

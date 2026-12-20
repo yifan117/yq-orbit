@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Share sampling demand transitions and isolate power and CPU reads.
 // YQ modification 2026-12-20 — Build demand by available metric family and share sampling and cache policy.
 // Modified by YQ Software Solutions on 2026-12-20. Scope GPU statistics reads to one accelerator at a time.
 
@@ -268,19 +269,21 @@ final class SystemMonitor: ObservableObject {
     /// It removes the normal background sampling delay after unplugging,
     /// charging changes or a newly calculated time-to-empty value.
     private func installPowerSourceObserver() {
-        let context = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        powerSourceRunLoopSource = IOPSNotificationCreateRunLoopSource({ context in
-            guard let context else { return }
-            let monitor = Unmanaged<SystemMonitor>.fromOpaque(context).takeUnretainedValue()
-            DispatchQueue.main.async {
-                guard monitor.shouldRun,
-                      monitor.currentPlan(defaults: .standard).needPower else { return }
-                monitor.refresh(forcing: [.power, .powerDraw])
-            }
-        }, context)?.takeRetainedValue()
-        if let powerSourceRunLoopSource {
-            CFRunLoopAddSource(CFRunLoopGetMain(), powerSourceRunLoopSource, .defaultMode)
-        }
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let source = IOPSNotificationCreateRunLoopSource({ pointer in
+            guard let pointer else { return }
+            let owner = Unmanaged<SystemMonitor>.fromOpaque(pointer).takeUnretainedValue()
+            DispatchQueue.main.async { owner.powerSourceDidChange() }
+        }, context)
+        powerSourceRunLoopSource = source?.takeRetainedValue()
+        guard let installed = powerSourceRunLoopSource else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), installed, .defaultMode)
+    }
+
+    private func powerSourceDidChange() {
+        // Demand may have changed while the notification was queued.
+        guard shouldRun, currentPlan(defaults: .standard).needPower else { return }
+        refresh(forcing: [.power, .powerDraw])
     }
 
     /// Independent from the menu panel, so either surface can close without
@@ -383,37 +386,30 @@ final class SystemMonitor: ObservableObject {
 
     /// Toggles continuous light sampling for the menu bar metrics.
     func setMenuBarActive(_ active: Bool) {
-        runOnMain { [weak self] in
-            guard let self else { return }
-            guard active != menuBarActive else {
-                if active { resyncIfPlanChanged() }
-                return
-            }
-            menuBarActive = active
-            if active {
-                ensureTimer()
-                refresh()
-            } else {
-                stopTimerIfIdle()
-            }
-        }
+        setSamplingActive(active, for: \.menuBarActive)
     }
 
     /// Optional alert rules can keep only the necessary samplers alive even when
     /// no monitor UI is visible and no metric is pinned to the menu bar.
     func setAlertsActive(_ active: Bool) {
+        setSamplingActive(active, for: \.alertsActive)
+    }
+
+    private func setSamplingActive(_ active: Bool, for flag: ReferenceWritableKeyPath<SystemMonitor, Bool>) {
         runOnMain { [weak self] in
             guard let self else { return }
-            guard active != alertsActive else {
-                if active { resyncIfPlanChanged() }
-                return
-            }
-            alertsActive = active
-            if active {
+            switch (self[keyPath: flag], active) {
+            case (false, true):
+                self[keyPath: flag] = true
                 ensureTimer()
                 refresh()
-            } else {
+            case (true, false):
+                self[keyPath: flag] = false
                 stopTimerIfIdle()
+            case (true, true):
+                resyncIfPlanChanged()
+            case (false, false):
+                break
             }
         }
     }
@@ -1040,36 +1036,36 @@ final class SystemMonitor: ObservableObject {
     /// slept) the old ticks only serve as a baseline: their average over the
     /// whole gap is not a current reading and must not reach the history.
     private func readCPUUsage(now: TimeInterval) -> Double? {
-        var info = host_cpu_load_info()
-        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.stride / MemoryLayout<integer_t>.stride)
-        // mach_host_self() returns a send right the caller owns; release it or each
-        // call leaks a mach port (this runs on every sampling tick).
-        let host = mach_host_self()
-        defer { mach_port_deallocate(mach_task_self_, host) }
-        let kr = withUnsafeMutablePointer(to: &info) { ptr in
-            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics(host, HOST_CPU_LOAD_INFO, $0, &count)
+        func readTicks() -> (busy: UInt64, total: UInt64, time: TimeInterval)? {
+            let host = mach_host_self()
+            defer { mach_port_deallocate(mach_task_self_, host) }
+            var load = host_cpu_load_info()
+            let words = MemoryLayout<host_cpu_load_info>.stride / MemoryLayout<integer_t>.stride
+            var count = mach_msg_type_number_t(words)
+            let status = withUnsafeMutablePointer(to: &load) { buffer in
+                buffer.withMemoryRebound(to: integer_t.self, capacity: words) { output in
+                    host_statistics(host, HOST_CPU_LOAD_INFO, output, &count)
+                }
             }
+            guard status == KERN_SUCCESS else { return nil }
+            let (user, system, idle, nice) = load.cpu_ticks
+            let busy = UInt64(user) + UInt64(system) + UInt64(nice)
+            return (busy, busy + UInt64(idle), now)
         }
-        guard kr == KERN_SUCCESS else { return nil }
 
-        let user = UInt64(info.cpu_ticks.0)
-        let system = UInt64(info.cpu_ticks.1)
-        let idle = UInt64(info.cpu_ticks.2)
-        let nice = UInt64(info.cpu_ticks.3)
-        let busy = user + system + nice
-        let total = busy + idle
-
-        defer { previousCPUTicks = (busy, total, now) }
-        guard let previous = previousCPUTicks, total > previous.total else { return nil }
+        // A failed read preserves the baseline. Every successful read replaces it.
+        guard let current = readTicks() else { return nil }
+        let previous = previousCPUTicks
+        previousCPUTicks = current
+        guard let previous, current.total > previous.total else { return nil }
         guard now - previous.time <= 12.5 else {
-            // The held value and its read time predate the gap: drop them so the
-            // UI and the CPU alert wait for a fresh reading, as after launch.
             lastCPUUsage = nil
             lastCPUUsageReadAt = nil
             return nil
         }
-        return Double(busy - previous.busy) / Double(total - previous.total)
+        let elapsed = current.total - previous.total
+        let active = current.busy - previous.busy
+        return Double(active) / Double(elapsed)
     }
 
     // MARK: - GPU usage

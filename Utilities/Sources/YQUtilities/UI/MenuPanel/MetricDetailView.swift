@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Share detail typography and isolate inline value rendering.
 // Modified by YQ Software Solutions on 2026-12-20: share process loading and compute metric headlines from a single snapshot.
 
 import AppKit
@@ -551,43 +552,42 @@ struct MetricDetailView: View {
 
     @ViewBuilder
     private func detailRow(_ row: MetricDetailRow) -> some View {
+        let title = Text(row.title)
+            .font(.system(size: 10.5))
+            .foregroundStyle(.secondary)
         if row.wrapsValue {
             VStack(alignment: .leading, spacing: 2) {
-                Text(row.title)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                Text(row.value)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.primary)
+                title
+                detailValue(row)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else {
             HStack(spacing: 8) {
-                if let symbolName = row.symbolName {
-                    Image(systemName: symbolName)
+                if let symbol = row.symbolName {
+                    Image(systemName: symbol)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                         .frame(width: 14)
                 }
-                Text(row.title)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                title.lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
-                if row.showsPressure, case .memory = kind {
+                if kind == .memory && row.showsPressure {
                     PressureIndicator(pressure: monitor.snapshot.memoryPressure)
                 } else {
-                    Text(row.value)
-                        .font(.system(size: 11, weight: .medium))
+                    detailValue(row)
                         .monospacedDigit()
-                        .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
             }
         }
+    }
+
+    private func detailValue(_ row: MetricDetailRow) -> some View {
+        Text(row.value)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.primary)
     }
 
     private func row(id: String? = nil,
