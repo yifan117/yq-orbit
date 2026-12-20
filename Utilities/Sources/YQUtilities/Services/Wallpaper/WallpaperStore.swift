@@ -43,19 +43,16 @@ enum WallpaperStore {
 
     // move a pristine system-side bak into App Support once (older builds)
     static func migrateLegacyBackupIfNeeded() {
-        let backup = backupURL
-        let legacy = legacySystemBackupURL
-        guard !FileManager.default.fileExists(atPath: backup.path),
-              FileManager.default.fileExists(atPath: legacy.path)
-        else { return }
-        let parent = backup.deletingLastPathComponent()
-        _ = PrivateFileStore.createDirectory(at: parent)
-        do {
-            try FileManager.default.copyItem(at: legacy, to: backup)
-            try? FileManager.default.removeItem(at: legacy)
-        } catch {
-            // leave legacy in place for a later apply/migrate
-        }
+        let destination = backupURL
+        let files = FileManager.default
+        guard !files.fileExists(atPath: destination.path) else { return }
+        let source = legacySystemBackupURL
+        guard files.fileExists(atPath: source.path) else { return }
+
+        // A concurrent migration may win. Only the successful copier cleans up.
+        _ = PrivateFileStore.createDirectory(at: destination.deletingLastPathComponent())
+        guard (try? files.copyItem(at: source, to: destination)) != nil else { return }
+        try? files.removeItem(at: source)
     }
 
     @discardableResult

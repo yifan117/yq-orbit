@@ -223,22 +223,24 @@ struct FeedbackView: View {
         isSending = true
         errorMessage = nil
         Task {
+            defer { isSending = false }
             do {
-                try await FeedbackService.shared.submit(
-                    kind: kind,
-                    message: message,
-                    diagnostics: includeDiagnostics ? diagnostics : nil
-                )
-                wasSent = true
-                message = ""
-            } catch FeedbackError.rateLimited {
-                errorMessage = strings.rateLimitError
-            } catch FeedbackError.unavailable {
-                errorMessage = strings.unavailableError
+                let report = includeDiagnostics ? diagnostics : nil
+                try await FeedbackService.shared.submit(kind: kind, message: message, diagnostics: report)
             } catch {
-                errorMessage = strings.genericError
+                errorMessage = submissionErrorText(error)
+                return
             }
-            isSending = false
+            wasSent = true
+            message = ""
+        }
+    }
+
+    private func submissionErrorText(_ error: Error) -> String {
+        switch error {
+        case FeedbackError.rateLimited: return strings.rateLimitError
+        case FeedbackError.unavailable: return strings.unavailableError
+        default: return strings.genericError
         }
     }
 }

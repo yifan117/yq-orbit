@@ -82,6 +82,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Updated command actions and search, app update decisions and cleanup.
 
+**20 December 2026 · YQ Software Solutions.** Refactored menu panels, status summaries, app handback and settings navigation.
+
 **20 December 2026 · YQ Software Solutions.** Reworked lifecycle, power, input and window targeting helpers. Added tests for appearance changes, battery estimates, cleaning mode and capture decisions.
 
 **20 December 2026 · YQ Software Solutions.** Updated language selection, settings and support routines. Added regression checks for capture labels and preferences.

@@ -1616,22 +1616,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     /// Windows the app has ordered out (minimized, or kept after a close) do
     /// not make activation travel, so they are left out.
     private func handbackWouldSwitchDesktop(to pid: pid_t) -> Bool {
-        guard SpaceWindowBridge.canResolveSpaces,
-              let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements],
-                                                    kCGNullWindowID) as? [[String: Any]]
+        guard SpaceWindowBridge.canResolveSpaces else { return false }
+        let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
+        guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
         else { return false }
-        let windowSpaces: [[UInt64]] = info.compactMap { window in
-            guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
-                  (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-                  let number = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value
-            else { return nil }
-            let windowID = CGWindowID(number)
-            guard SpaceWindowBridge.isWindowOrderedIn(windowID) != false else { return nil }
-            return SpaceWindowBridge.spaces(of: windowID)
+
+        var spaces: [[UInt64]] = []
+        for window in windows {
+            guard let id = normalWindowID(window, ownedBy: pid) else { continue }
+            // Unknown ordering still permits a Space lookup.
+            if SpaceWindowBridge.isWindowOrderedIn(id) == false { continue }
+            spaces.append(SpaceWindowBridge.spaces(of: id))
         }
         return StatusItemAnchorSupport.handbackWouldSwitchDesktop(
-            windowSpaces: windowSpaces,
-            visibleSpaces: SpaceWindowBridge.topology()?.visibleSpaces)
+            windowSpaces: spaces, visibleSpaces: SpaceWindowBridge.topology()?.visibleSpaces)
+    }
+
+    private func normalWindowID(_ info: [String: Any], ownedBy pid: pid_t) -> CGWindowID? {
+        func number(_ key: CFString) -> NSNumber? { info[key as String] as? NSNumber }
+        guard number(kCGWindowOwnerPID)?.int32Value == pid,
+              number(kCGWindowLayer)?.intValue == 0 else { return nil }
+        return number(kCGWindowNumber)?.uint32Value
     }
 
     /// What the panel was holding open only for as long as it was on screen.

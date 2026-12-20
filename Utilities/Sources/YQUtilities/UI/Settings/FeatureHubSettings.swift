@@ -397,30 +397,35 @@ struct FeatureHubSettings: View {
     /// Closing a group removes its feature rows until the user reopens it.
     private func groupCard(_ group: FeatureGroup) -> some View {
         let members = AppFeature.features(in: group)
-        let installed = members.filter(\.isAvailable).count
+        let installed = members.lazy.filter(\.isAvailable).count
+        let expansion = groupExpansion(group)
         return SettingsCard {
-            DisclosureGroup(isExpanded: Binding(
-                get: { expandedGroups.contains(group) },
-                set: { expanded in
-                    if expanded { expandedGroups.insert(group) }
-                    else { expandedGroups.remove(group) }
-                }
-            )) {
-                if expandedGroups.contains(group) {
+            DisclosureGroup(isExpanded: expansion) {
+                if expansion.wrappedValue {
                     featureRows(members)
-                    if group == .monitor,
-                       !FeatureVisibilitySupport.monitorFeatures.contains(where: \.isAvailable) {
-                        Text(hub.monitorAllOffNote)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    if group == .monitor { monitorAvailabilityNote }
                 }
             } label: {
                 groupHeader(group, installed: installed, total: members.count)
             }
         }
         .id(group)
+    }
+
+    private func groupExpansion(_ group: FeatureGroup) -> Binding<Bool> {
+        Binding(get: { expandedGroups.contains(group) }, set: { open in
+            if open { expandedGroups.insert(group) }
+            else { expandedGroups.remove(group) }
+        })
+    }
+
+    @ViewBuilder private var monitorAvailabilityNote: some View {
+        if !FeatureVisibilitySupport.monitorFeatures.contains(where: \.isAvailable) {
+            Text(hub.monitorAllOffNote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func groupHeader(_ group: FeatureGroup, installed: Int, total: Int) -> some View {

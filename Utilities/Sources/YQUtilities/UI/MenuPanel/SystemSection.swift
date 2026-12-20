@@ -267,19 +267,19 @@ struct SystemSection: View {
     @ViewBuilder
     private func breakdownList(for kind: BreakdownKind) -> some View {
         if expanded == kind {
+            let rows = breakdownRows
+            let indent: CGFloat = 38
             VStack(alignment: .leading, spacing: 4) {
-                if breakdownRows.isEmpty {
-                    Text(breakdownIsLoading ? l10n.s.breakdownMeasuring : emptyBreakdownText(for: kind))
+                if rows.isEmpty {
+                    let hint = breakdownIsLoading ? l10n.s.breakdownMeasuring : emptyBreakdownText(for: kind)
+                    Text(hint)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
-                        .padding(.leading, 38)
-                } else {
-                    ForEach(breakdownRows) { row in
-                        ProcessUsageRow(row: row,
-                                        value: breakdownValue(row, for: kind),
-                                        iconSize: 14,
-                                        leadingPadding: 38)
-                    }
+                        .padding(.leading, indent)
+                }
+                ForEach(rows) { row in
+                    ProcessUsageRow(row: row, value: breakdownValue(row, for: kind),
+                                    iconSize: 14, leadingPadding: indent)
                 }
             }
         }
@@ -298,36 +298,35 @@ struct SystemSection: View {
 
     @ViewBuilder
     private func temperatureGrid(editing: Bool) -> some View {
-        if !sysTemps {
-            PanelHiddenItemRow(title: l10n.s.temperatures,
-                               systemImage: "thermometer.medium",
-                               isVisible: $sysTemps)
-        } else {
+        let title = l10n.s.temperatures
+        if sysTemps {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    subsectionLabel(l10n.s.temperatures)
+                    subsectionLabel(title)
                     Spacer(minLength: 0)
-                    if editing {
-                        PanelInlineHideButton(isVisible: $sysTemps)
-                    }
+                    if editing { PanelInlineHideButton(isVisible: $sysTemps) }
                 }
-                HStack(spacing: 8) {
-                    if cpuAvailable {
-                        temperatureCell(icon: "cpu", label: l10n.s.cpuLabel,
-                                        value: monitor.snapshot.cpuTemperature)
-                    }
-                    if gpuAvailable {
-                        temperatureCell(icon: "memorychip", label: l10n.s.gpuLabel,
-                                        value: monitor.snapshot.gpuTemperature)
-                    }
-                }
-                if monitor.snapshot.cpuTemperature == nil,
-                   monitor.snapshot.gpuTemperature == nil {
-                    Text(l10n.s.monitorUnavailable)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                }
+                temperatureReadings
             }
+        } else {
+            PanelHiddenItemRow(title: title, systemImage: "thermometer.medium", isVisible: $sysTemps)
+        }
+    }
+
+    @ViewBuilder private var temperatureReadings: some View {
+        let sample = monitor.snapshot
+        HStack(spacing: 8) {
+            if cpuAvailable {
+                temperatureCell(icon: "cpu", label: l10n.s.cpuLabel, value: sample.cpuTemperature)
+            }
+            if gpuAvailable {
+                temperatureCell(icon: "memorychip", label: l10n.s.gpuLabel, value: sample.gpuTemperature)
+            }
+        }
+        if sample.cpuTemperature == nil && sample.gpuTemperature == nil {
+            Text(l10n.s.monitorUnavailable)
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
         }
     }
 

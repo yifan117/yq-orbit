@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import Foundation
 import os.log
@@ -63,31 +64,38 @@ enum Notifier {
                              categoryIdentifier: String?,
                              userInfo: [AnyHashable: Any],
                              completion: ((Bool) -> Void)? = nil) {
-        func finish(accepted: Bool) {
-            guard let completion else { return }
-            DispatchQueue.main.async { completion(accepted) }
+        func report(_ accepted: Bool) {
+            if let completion {
+                DispatchQueue.main.async { completion(accepted) }
+            }
         }
 
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in
-            guard settings.authorizationStatus == .authorized
-                || settings.authorizationStatus == .provisional else {
-                log.notice("notification dropped: authorization status \(settings.authorizationStatus.rawValue)")
-                finish(accepted: false)
-                return
-            }
-            let content = UNMutableNotificationContent()
-            content.title = title
-            content.body = body
-            if let categoryIdentifier { content.categoryIdentifier = categoryIdentifier }
-            content.userInfo = userInfo
-            let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-            center.add(request) { error in
-                if let error {
-                    log.error("notification delivery failed: \(error.localizedDescription, privacy: .public)")
+            let status = settings.authorizationStatus
+            switch status {
+            case .authorized, .provisional:
+                let request = makeRequest(title: title, body: body, category: categoryIdentifier, info: userInfo)
+                center.add(request) { error in
+                    if let error {
+                        log.error("notification delivery failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                    report(error == nil)
                 }
-                finish(accepted: error == nil)
+            default:
+                log.notice("notification dropped: authorization status \(status.rawValue)")
+                report(false)
             }
         }
+    }
+
+    private static func makeRequest(title: String, body: String, category: String?,
+                                    info: [AnyHashable: Any]) -> UNNotificationRequest {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        if let category { content.categoryIdentifier = category }
+        content.userInfo = info
+        return UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
     }
 }

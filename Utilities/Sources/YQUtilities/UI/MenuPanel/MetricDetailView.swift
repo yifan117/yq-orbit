@@ -521,22 +521,16 @@ struct MetricDetailView: View {
     }
 
     private var summaryColor: Color {
+        let tint: (ColorScheme) -> Color
         switch kind {
-        case .cpu, .network:
-            return .accentColor
-        case .gpu:
-            return PanelMetricColor.cyan(for: colorScheme)
-        case .memory:
-            return PanelMetricColor.mint(for: colorScheme)
-        case .disk:
-            return PanelMetricColor.yellow(for: colorScheme)
-        case .battery:
-            return PanelMetricColor.green(for: colorScheme)
-        case .power:
-            return PanelMetricColor.orange(for: colorScheme)
-        case .fan, .connectedDevices:
-            return PanelMetricColor.cyan(for: colorScheme)
+        case .cpu, .network: return .accentColor
+        case .gpu, .fan, .connectedDevices: tint = PanelMetricColor.cyan(for:)
+        case .memory: tint = PanelMetricColor.mint(for:)
+        case .disk: tint = PanelMetricColor.yellow(for:)
+        case .battery: tint = PanelMetricColor.green(for:)
+        case .power: tint = PanelMetricColor.orange(for:)
         }
+        return tint(colorScheme)
     }
 
     private var emptyProcessText: String {

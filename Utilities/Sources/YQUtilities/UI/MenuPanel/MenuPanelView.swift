@@ -2216,60 +2216,55 @@ struct PanelToggleRow: View {
 
     private var rowContent: some View {
         HStack(spacing: PanelRowMetrics.iconSpacing) {
-            if isEditing && showsDragHandle {
-                PanelDragHandle()
-            }
+            if isEditing && showsDragHandle { PanelDragHandle() }
             Image(systemName: systemImage)
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(iconColor)
                 .frame(width: PanelRowMetrics.iconWidth)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isHiddenInEditor ? Color.secondary : Color.primary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let badge {
-                        PanelBetaBadge(text: badge)
-                    }
-                }
-                if showsCaption {
-                    Text(caption)
-                        .font(.system(size: 10))
-                        .foregroundStyle(captionColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if isActive, let activeText {
-                    Label(activeText, systemImage: "checkmark.circle.fill")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.green)
-                        .lineLimit(1)
-                }
+                toggleDescription
                 if needsAttention, let permissionAction {
-                    Button {
-                        permissionAction()
-                    } label: {
-                        Label(permissionButtonTitle ?? "", systemImage: "hand.raised.fill")
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    rowButton(permissionButtonTitle ?? "", symbol: "hand.raised.fill", action: permissionAction)
                 }
                 if !isEditing, let accessoryTitle, let accessoryAction {
-                    Button {
-                        accessoryAction()
-                    } label: {
-                        Label(accessoryTitle, systemImage: "arrow.up.forward.square")
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    rowButton(accessoryTitle, symbol: "arrow.up.forward.square", action: accessoryAction)
                 }
             }
             Spacer(minLength: 0)
             trailingControl
         }
+    }
+
+    @ViewBuilder private var toggleDescription: some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isHiddenInEditor ? Color.secondary : Color.primary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            if let badge { PanelBetaBadge(text: badge) }
+        }
+        if showsCaption {
+            Text(caption)
+                .font(.system(size: 10))
+                .foregroundStyle(captionColor)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if isActive, let activeText {
+            Label(activeText, systemImage: "checkmark.circle.fill")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.green)
+                .lineLimit(1)
+        }
+    }
+
+    private func rowButton(_ text: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(text, systemImage: symbol)
+                .font(.system(size: 9.5, weight: .semibold))
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
     }
 
     @ViewBuilder
@@ -2871,29 +2866,25 @@ struct KeepAwakeCard: View {
 
     @ViewBuilder
     private var automationSummaryBadges: some View {
-        if !keepAwakeExternalDisplay,
-           !keepAwakeConnectedToPower,
-           !keepAwakeRunningApps,
-           !keepAwakePauseWhenLocked {
+        let icons = automationIcons
+        if icons.isEmpty {
             Text(automationStrings.automationOff)
                 .font(.system(size: 9.5, weight: .medium))
                 .foregroundStyle(.tertiary)
         } else {
             HStack(spacing: 4) {
-                if keepAwakeExternalDisplay {
-                    automationSystemBadge("display")
-                }
-                if keepAwakeConnectedToPower {
-                    automationSystemBadge("powerplug.fill")
-                }
-                if keepAwakeRunningApps {
-                    automationSystemBadge("app.fill")
-                }
-                if keepAwakePauseWhenLocked {
-                    automationSystemBadge("lock.fill")
-                }
+                ForEach(icons, id: \.self) { automationSystemBadge($0) }
             }
         }
+    }
+
+    private var automationIcons: [String] {
+        var icons: [String] = []
+        if keepAwakeExternalDisplay { icons.append("display") }
+        if keepAwakeConnectedToPower { icons.append("powerplug.fill") }
+        if keepAwakeRunningApps { icons.append("app.fill") }
+        if keepAwakePauseWhenLocked { icons.append("lock.fill") }
+        return icons
     }
 
     private func automationSystemBadge(_ icon: String) -> some View {
@@ -2956,55 +2947,65 @@ struct KeepAwakeCard: View {
 
     private var statusLine: some View {
         Group {
-            if awake.isActive {
-                if awake.sessionTrigger == .automation || awake.waitingForPower {
-                    Text(automationStrings.activeStatus(for: awake.activeAutomationConditions,
-                                                        waitingForPower: awake.waitingForPower))
-                } else if let end = awake.endDate {
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        Text("\(l10n.s.keepAwakeEndsIn) \(Self.remainingText(until: end))")
-                    }
-                } else {
-                    Text(l10n.s.keepAwakeUntilDisabled)
+            switch sessionStatus {
+            case .message(let text):
+                Text(text)
+            case .countdown(let end):
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text("\(l10n.s.keepAwakeEndsIn) \(Self.remainingText(until: end))")
                 }
-            } else {
-                Text(l10n.s.keepAwakeNormalRules)
             }
         }
         .font(.system(size: 11))
         .foregroundStyle(.secondary)
     }
 
+    private enum SessionStatus {
+        case message(String)
+        case countdown(Date)
+    }
+
+    private var sessionStatus: SessionStatus {
+        guard awake.isActive else { return .message(l10n.s.keepAwakeNormalRules) }
+        if awake.sessionTrigger == .automation || awake.waitingForPower {
+            return .message(automationStrings.activeStatus(for: awake.activeAutomationConditions,
+                                                           waitingForPower: awake.waitingForPower))
+        }
+        guard let end = awake.endDate else { return .message(l10n.s.keepAwakeUntilDisabled) }
+        return .countdown(end)
+    }
+
     private func durationChip(_ minutes: Int) -> some View {
         let selected = showsSessionPick && awake.sessionMinutes == minutes
+        let end = selected ? awake.endDate : nil
         return Button {
-            if selected {
-                awake.toggle()
-            } else {
+            guard selected else {
                 awake.activate(minutes: minutes)
+                return
             }
+            awake.toggle()
         } label: {
-            // Every timed chip reserves "0:00:00", so ViewThatFits measures the
-            // countdown and neither a start nor an extend can overflow the row.
-            ZStack {
-                Text(DurationPicker.shortTitle(for: minutes, l10n.s, l10n.language))
-                if minutes > 0 {
-                    Text("0:00:00").hidden()
-                }
-            }
-                .opacity(selected && awake.endDate != nil ? 0 : 1)
-                .overlay {
-                    if selected, let end = awake.endDate {
-                        TimelineView(.periodic(from: .now, by: 1)) { _ in
-                            Text(Self.countdownText(until: end))
-                                .fixedSize()
-                        }
-                    }
-                }
+            durationLabel(minutes, countdownTo: end)
         }
         .buttonStyle(KeepAwakeChipStyle(isSelected: selected))
         .accessibilityLabel(DurationPicker.title(for: minutes, l10n.s))
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func durationLabel(_ minutes: Int, countdownTo end: Date?) -> some View {
+        // Keep the same measured width when the countdown replaces the title.
+        ZStack {
+            Text(DurationPicker.shortTitle(for: minutes, l10n.s, l10n.language))
+            if minutes > 0 { Text("0:00:00").hidden() }
+        }
+        .opacity(end == nil ? 1 : 0)
+        .overlay {
+            if let end {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(Self.countdownText(until: end)).fixedSize()
+                }
+            }
+        }
     }
 
     private var untilChip: some View {

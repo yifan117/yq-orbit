@@ -290,10 +290,7 @@ struct SettingsView: View {
     private func sidebar(searchResults: SearchResultsSnapshot) -> some View {
 #if compiler(>=6.2)
         if #available(macOS 27, *) {
-            sidebarList(searchResults: searchResults)
-                .searchable(text: $searchQuery,
-                            placement: .sidebar,
-                            prompt: l10n.s.settingsSearchPlaceholder)
+            searchableSidebar(searchResults)
                 .scrollEdgeEffectStyle(.hard, for: .top)
         } else if #available(macOS 26, *) {
             VStack(spacing: 0) {
@@ -301,17 +298,16 @@ struct SettingsView: View {
                 sidebarList(searchResults: searchResults)
             }
         } else {
-            sidebarList(searchResults: searchResults)
-                .searchable(text: $searchQuery,
-                            placement: .sidebar,
-                            prompt: l10n.s.settingsSearchPlaceholder)
+            searchableSidebar(searchResults)
         }
 #else
-        sidebarList(searchResults: searchResults)
-            .searchable(text: $searchQuery,
-                        placement: .sidebar,
-                        prompt: l10n.s.settingsSearchPlaceholder)
+        searchableSidebar(searchResults)
 #endif
+    }
+
+    private func searchableSidebar(_ results: SearchResultsSnapshot) -> some View {
+        sidebarList(searchResults: results)
+            .searchable(text: $searchQuery, placement: .sidebar, prompt: l10n.s.settingsSearchPlaceholder)
     }
 
     private var hasSearchQuery: Bool {

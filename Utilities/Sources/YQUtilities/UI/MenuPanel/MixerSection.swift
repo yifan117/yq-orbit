@@ -294,89 +294,84 @@ struct MixerSection: View {
     }
 
     private var microphonePicker: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Label {
-                    Text(l10n.s.mixerInputTitle)
-                        .font(.system(size: 11.5, weight: .medium))
-                } icon: {
-                    Image(systemName: "mic.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .frame(width: 16)
-                }
-                .foregroundStyle(.secondary)
-
-                Spacer(minLength: 6)
-
-                Picker(l10n.s.mixerInputTooltip, selection: inputSelectionBinding) {
-                    Text(l10n.s.mixerOutputDefault)
-                        .tag(MixerRoutingSupport.systemDefaultSelectionID)
-                    ForEach(inputManager.inputDevices) { device in
-                        Text(inputDeviceTitle(device))
-                            .tag(device.uid)
-                    }
-                    if !audioPriority.inputPriorityEnabled,
-                       let selected = inputManager.preferredInputDeviceUID,
-                       inputManager.preferredUnavailable {
-                        Text(l10n.s.mixerInputUnavailable)
-                            .tag(selected)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .controlSize(.small)
-                .frame(width: 164)
-                .disabled(inputManager.inputDevices.isEmpty)
-                .help(l10n.s.mixerInputTooltip)
-            }
-
+        let devices = inputManager.inputDevices
+        let fallback = !audioPriority.inputPriorityEnabled && inputManager.preferredUnavailable
+        return VStack(alignment: .leading, spacing: 4) {
+            microphoneRoute(devices, missingUID: fallback ? inputManager.preferredInputDeviceUID : nil)
             if let volume = inputManager.inputVolume {
-                let valueLabel = MixerRoutingSupport.inputPercentText(forVolume: volume)
-                HStack(spacing: 8) {
-                    Image(systemName: volume == 0 ? "mic.slash.fill" : "mic.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16)
+                microphoneGain(volume)
+                    .disabled(micMute.isMuted)
+            }
+            microphoneMessages(noDevices: devices.isEmpty, fallback: fallback)
+        }
+    }
 
-                    MixerVolumeSlider(value: inputVolumeBinding,
-                                      normalTint: normalSliderTint,
-                                      boostTint: normalSliderTint,
-                                      isBoosting: false,
-                                      accentRevision: accentRevision,
-                                      glassEnabled: glassEnabled,
-                                      maximum: 1,
-                                      accessibilityLabel: l10n.s.mixerInputTitle,
-                                      valueLabel: valueLabel)
-
-                    EditableVolumePercent(currentPercent: MixerRoutingSupport.displayPercent(forVolume: volume),
-                                          maximumPercent: 100,
-                                          width: 36,
-                                          editorID: "microphone-input",
-                                          editingID: $editingVolumeID,
-                                          accessibilityLabel: l10n.s.mixerInputTitle,
-                                          valueLabel: valueLabel, inputVolume: volume) {
-                        Text(valueLabel)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    } onCommit: {
-                        inputManager.setInputVolume($0)
-                    }
+    private func microphoneRoute(_ devices: [MixerInputDevice], missingUID: String?) -> some View {
+        HStack(spacing: 8) {
+            Label {
+                Text(l10n.s.mixerInputTitle)
+                    .font(.system(size: 11.5, weight: .medium))
+            } icon: {
+                microphoneIcon(muted: false)
+            }
+            .foregroundStyle(.secondary)
+            Spacer(minLength: 6)
+            Picker(l10n.s.mixerInputTooltip, selection: inputSelectionBinding) {
+                Text(l10n.s.mixerOutputDefault).tag(MixerRoutingSupport.systemDefaultSelectionID)
+                ForEach(devices) { device in
+                    Text(inputDeviceTitle(device)).tag(device.uid)
                 }
-                .disabled(micMute.isMuted)
+                if let missingUID { Text(l10n.s.mixerInputUnavailable).tag(missingUID) }
             }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .frame(width: 164)
+            .disabled(devices.isEmpty)
+            .help(l10n.s.mixerInputTooltip)
+        }
+    }
 
-            if inputManager.inputDevices.isEmpty {
-                inputMessage(l10n.s.mixerInputNoDevices, systemImage: "mic.slash")
-            } else if !audioPriority.inputPriorityEnabled, inputManager.preferredUnavailable {
-                inputMessage(l10n.s.mixerInputFallback, systemImage: "mic.badge.xmark")
-            } else if let lastError = inputManager.lastError {
-                inputMessage(String(format: l10n.s.mixerInputErrorFormat, lastError),
-                             systemImage: "exclamationmark.triangle")
+    private func microphoneIcon(muted: Bool) -> some View {
+        Image(systemName: muted ? "mic.slash.fill" : "mic.fill")
+            .font(.system(size: 10.5, weight: .semibold))
+            .frame(width: 16)
+    }
+
+    private func microphoneGain(_ volume: Double) -> some View {
+        let title = l10n.s.mixerInputTitle
+        let valueLabel = MixerRoutingSupport.inputPercentText(forVolume: volume)
+        return HStack(spacing: 8) {
+            microphoneIcon(muted: volume == 0).foregroundStyle(.secondary)
+            MixerVolumeSlider(value: inputVolumeBinding,
+                              normalTint: normalSliderTint, boostTint: normalSliderTint,
+                              isBoosting: false, accentRevision: accentRevision,
+                              glassEnabled: glassEnabled, maximum: 1,
+                              accessibilityLabel: title, valueLabel: valueLabel)
+            EditableVolumePercent(currentPercent: MixerRoutingSupport.displayPercent(forVolume: volume),
+                                  maximumPercent: 100, width: 36,
+                                  editorID: "microphone-input", editingID: $editingVolumeID,
+                                  accessibilityLabel: title, valueLabel: valueLabel, inputVolume: volume) {
+                Text(valueLabel)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            } onCommit: {
+                inputManager.setInputVolume($0)
             }
-            if let warning = micMute.warning {
-                inputMessage(warning.message, systemImage: "exclamationmark.triangle")
-            }
+        }
+    }
+
+    @ViewBuilder private func microphoneMessages(noDevices: Bool, fallback: Bool) -> some View {
+        if noDevices {
+            inputMessage(l10n.s.mixerInputNoDevices, systemImage: "mic.slash")
+        } else if fallback {
+            inputMessage(l10n.s.mixerInputFallback, systemImage: "mic.badge.xmark")
+        } else if let error = inputManager.lastError {
+            inputMessage(String(format: l10n.s.mixerInputErrorFormat, error), systemImage: "exclamationmark.triangle")
+        }
+        if let warning = micMute.warning {
+            inputMessage(warning.message, systemImage: "exclamationmark.triangle")
         }
     }
 
@@ -451,33 +446,41 @@ struct MixerSection: View {
 
     @ViewBuilder
     private var rowList: some View {
+        // Re-evaluate the order during drag and again at drop. Apps can disappear
+        // or change pin groups while the pointer is moving.
+        let currentIDs = { visibleApps.compactMap(\.persistenceID) }
+        let canMove: (String, String) -> Bool = { source, target in
+            let ids = currentIDs()
+            guard ids.contains(source), ids.contains(target) else { return false }
+            let order = arrangement
+            return order.isPinned(source) == order.isPinned(target)
+        }
+        let notifyDrag: (Bool) -> Void = { active in
+            guard inNotch else { return }
+            NotchService.shared.fileDragChanged(active, internalDrag: true)
+        }
+
         ForEach(visibleApps) { app in
+            let id = app.persistenceID
             MixerRow(app: app,
                      normalTint: normalSliderTint,
                      accentRevision: accentRevision,
                      glassEnabled: glassEnabled,
                      editingVolumeID: $editingVolumeID,
-                     isPinned: arrangement.isPinned(app.persistenceID),
-                     togglePin: { updateArrangement { $0.togglePin(app.persistenceID ?? "") } },
+                     isPinned: arrangement.isPinned(id),
+                     togglePin: { updateArrangement { $0.togglePin(id ?? "") } },
                      moveUp: moveAction(for: app, offset: -1),
                      moveDown: moveAction(for: app, offset: 1))
                 .modifier(MixerAppReorderModifier(
-                    id: app.persistenceID,
+                    id: id,
                     icon: ResponsibleProcess.icon(for: app.ownerPid, pointSize: 32),
                     draggingID: $draggingAppID,
                     target: $dropTarget,
-                    dragChanged: { active in
-                        if inNotch { NotchService.shared.fileDragChanged(active, internalDrag: true) }
-                    },
-                    canMove: { source, target in
-                        let ids = visibleApps.compactMap(\.persistenceID)
-                        return ids.contains(source) && ids.contains(target)
-                            && arrangement.isPinned(source) == arrangement.isPinned(target)
-                    },
+                    dragChanged: notifyDrag,
+                    canMove: canMove,
                     move: { source, target, after in
                         updateArrangement {
-                            $0.move(source, to: target, after: after,
-                                    visibleIDs: visibleApps.compactMap(\.persistenceID))
+                            $0.move(source, to: target, after: after, visibleIDs: currentIDs())
                         }
                     }))
         }

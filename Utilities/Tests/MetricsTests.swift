@@ -283,6 +283,7 @@ struct MetricsTests {
                 NotchSettingsChoiceTests.run(suite)
                 MonitorTokenTests.run(suite)
                 OrbitSettingsRegressionTests.run(suite)
+                OrbitStatusRegressionTests.run(suite)
             }),
             ("feature-hub-layout", { FeatureHubLayoutTests.run(suite) }),
             ("display-restoration", {

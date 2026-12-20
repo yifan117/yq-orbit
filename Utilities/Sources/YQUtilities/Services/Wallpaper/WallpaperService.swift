@@ -411,31 +411,33 @@ final class WallpaperService: ObservableObject {
 
     private func remember(urls: [URL]) {
         for url in urls {
-            var isDir: ObjCBool = false
-            let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-            if exists && !isDir.boolValue && !WallpaperSupport.isStillImageURL(url) {
-                continue
-            }
-            guard let data = try? url.bookmarkData(options: .withSecurityScope,
-                                                   includingResourceValuesForKeys: nil,
-                                                   relativeTo: nil)
-            else { continue }
-            let path = url.standardizedFileURL.path
-            // drop older bookmarks that resolve to the same path (Data blobs differ)
-            ownBookmarks.removeAll { existing in
-                resolveBookmark(existing)?.standardizedFileURL.path == path
-            }
-            ownBookmarks.append(data)
-            // re-adding clears a prior hide of this path (and children if folder)
-            excludedOwnPaths.remove(path)
-            if exists && isDir.boolValue {
-                excludedOwnPaths = excludedOwnPaths.filter { !$0.hasPrefix(path + "/") }
-            }
+            guard let source = bookmarkSource(url) else { continue }
+            // Bookmark bytes can change even when the resolved path is identical.
+            ownBookmarks.removeAll { resolveBookmark($0)?.standardizedFileURL.path == source.path }
+            ownBookmarks.append(source.data)
+            revealSource(at: source.path, includingChildren: source.directory)
         }
         persistBookmarks()
         persistExclusions()
         rebuildOwnSources()
         refresh(forceAppleRescan: false)
+    }
+
+    private func bookmarkSource(_ url: URL) -> (data: Data, path: String, directory: Bool)? {
+        var directory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &directory)
+        if exists && !directory.boolValue && !WallpaperSupport.isStillImageURL(url) { return nil }
+        guard let data = try? url.bookmarkData(options: .withSecurityScope,
+                                               includingResourceValuesForKeys: nil, relativeTo: nil)
+        else { return nil }
+        return (data, url.standardizedFileURL.path, exists && directory.boolValue)
+    }
+
+    private func revealSource(at path: String, includingChildren: Bool) {
+        excludedOwnPaths.remove(path)
+        guard includingChildren else { return }
+        let prefix = path + "/"
+        excludedOwnPaths = excludedOwnPaths.filter { !$0.hasPrefix(prefix) }
     }
 
     func removeOwnSource(_ source: OwnSource) {
