@@ -56,11 +56,13 @@ struct MetricsTests {
                 PointerDisplayLookupContract.run(suite)
                 SuperKeyTapContract.run(suite)
                 PointerScreenContract.run(suite)
+                OrbitInputRegressionTests.run(suite)
             }),
             ("scroll-modifier", {
                 ScrollHorizontalModifierTests.run(suite)
                 ScrollZoomFocusTests.run(suite)
                 DragSelectionWheelTests.run(suite)
+                OrbitScrollingRegressionTests.run(suite)
             }),
             ("scroll-speed", { ScrollSpeedTests.run(suite) }),
             ("linear-scroll", { LinearScrollTapTests.run(suite) }),
@@ -232,6 +234,7 @@ struct MetricsTests {
                 QuitProtectionHUD.progressChecks(suite)
                 QuitProtectionRoutingContract.QuitProtectionService.routingChecks(suite)
                 QuitProtectionRoutingContract.QuitProtectionService.tapRecoveryChecks(suite)
+                OrbitSessionRegressionTests.run(suite)
             }),
             ("scratchpad", { ScratchpadMarkTests.run { suite.expect($0, $1) } }),
             ("recording", {

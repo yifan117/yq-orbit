@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Represent axis commitment and horizontal cooldown in a single gesture state.
 
 import CoreGraphics
 import Foundation
@@ -79,68 +80,63 @@ enum MouseSpacesGestureSupport {
     /// again continues where it left off. Lowering `spaceStep` is the knob for
     /// a small screen.
     struct Tracker {
-        private(set) var axis: Axis?
-        /// True once the press has done something. The release of such a press
-        /// belongs to the gesture; a press that never fired is still a click.
-        private(set) var didFire = false
+        private enum Phase {
+            case measuring(vertical: CGFloat)
+            case sliding(lastStep: TimeInterval)
+            case overview
+        }
 
+        private var phase = Phase.measuring(vertical: 0)
         private var lastPoint: CGPoint
-        private var accumulatedX: CGFloat = 0
-        private var accumulatedY: CGFloat = 0
-        private var lastFiredAt: TimeInterval?
+        private var horizontal: CGFloat = 0
+
+        var axis: Axis? {
+            switch phase {
+            case .measuring: return nil
+            case .sliding: return .horizontal
+            case .overview: return .vertical
+            }
+        }
+
+        var didFire: Bool { axis != nil }
 
         init(origin: CGPoint) {
             lastPoint = origin
         }
 
-        /// Takes the next pointer position and answers with the action it
-        /// completed, if any. Below the thresholds this returns nil every
-        /// time, which is what keeps a short drag an ordinary click.
         mutating func advance(to point: CGPoint, now: TimeInterval) -> Action? {
             guard point.x.isFinite, point.y.isFinite else { return nil }
-            let deltaX = point.x - lastPoint.x
-            let deltaY = point.y - lastPoint.y
+            let previous = lastPoint
             lastPoint = point
-            accumulatedX += deltaX
-            accumulatedY += deltaY
+            horizontal += point.x - previous.x
 
-            guard let resolved = axis ?? committedAxis() else { return nil }
-            switch resolved {
-            case .vertical:
-                axis = .vertical
-                // An overview is a toggle: saying it twice in one press would
-                // open it and close it again.
-                guard !didFire else { return nil }
-                didFire = true
-                return accumulatedY < 0 ? .missionControl : .appExpose
-            case .horizontal:
-                axis = .horizontal
-                if let lastFiredAt, now - lastFiredAt < MouseSpacesGestureSupport.spaceRepeatCooldown {
-                    accumulatedX = min(max(accumulatedX, -MouseSpacesGestureSupport.bankedTravelLimit),
-                                       MouseSpacesGestureSupport.bankedTravelLimit)
+            switch phase {
+            case .overview:
+                return nil
+            case .measuring(let distance):
+                let vertical = distance + (point.y - previous.y)
+                let x = abs(horizontal) / spaceStep
+                let y = abs(vertical) / overviewStep
+                if !(x >= 1 && x >= y) {
+                    guard y >= 1 else {
+                        phase = .measuring(vertical: vertical)
+                        return nil
+                    }
+                    phase = .overview
+                    return vertical < 0 ? .missionControl : .appExpose
+                }
+            case .sliding(let lastStep):
+                if now - lastStep < spaceRepeatCooldown {
+                    horizontal = min(max(horizontal, -bankedTravelLimit), bankedTravelLimit)
                     return nil
                 }
-                guard abs(accumulatedX) >= MouseSpacesGestureSupport.spaceStep else { return nil }
-                let goesLeft = accumulatedX < 0
-                // The surplus carries over, so an even drag keeps an even
-                // rhythm instead of losing whatever overshot the threshold.
-                accumulatedX += goesLeft ? MouseSpacesGestureSupport.spaceStep
-                                         : -MouseSpacesGestureSupport.spaceStep
-                lastFiredAt = now
-                didFire = true
-                return goesLeft ? .spaceLeft : .spaceRight
             }
-        }
 
-        /// Which axis, if either, has travelled far enough to claim the press.
-        /// Whichever threshold is crossed first wins; a drag that crosses both
-        /// in the same step is read as the one that went further past its own.
-        private func committedAxis() -> Axis? {
-            let horizontal = abs(accumulatedX) / MouseSpacesGestureSupport.spaceStep
-            let vertical = abs(accumulatedY) / MouseSpacesGestureSupport.overviewStep
-            if horizontal >= 1, horizontal >= vertical { return .horizontal }
-            if vertical >= 1 { return .vertical }
-            return nil
+            guard abs(horizontal) >= spaceStep else { return nil }
+            phase = .sliding(lastStep: now)
+            let step = horizontal < 0 ? -spaceStep : spaceStep
+            horizontal -= step
+            return step < 0 ? .spaceLeft : .spaceRight
         }
     }
 

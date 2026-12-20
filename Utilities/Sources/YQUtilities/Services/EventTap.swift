@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Keep the served source and port in one installation.
 
 import CoreGraphics
 import Foundation
@@ -68,8 +69,12 @@ final class EventTap {
     /// down, so the owner can release it before syncing again.
     private let onRearmRefused: ((EventTap) -> Void)?
     private let lock = NSLock()
-    private var port: CFMachPort?
-    private var source: CFRunLoopSource?
+    private struct Installation {
+        let port: CFMachPort
+        let source: CFRunLoopSource
+    }
+
+    private var installation: Installation?
 
     /// `rearm` is asked on every disabling notice while the tap is owned. It
     /// has to be cheap and thread-safe for the thread serving the tap.
@@ -96,7 +101,7 @@ final class EventTap {
     @discardableResult
     func install() -> Bool {
         guard lifetime.isActive else { return false }
-        guard lock.withLock({ port }) == nil else { return true }
+        if isInstalled { return true }
         guard let created = creation.port(
             location,
             place,
@@ -110,44 +115,35 @@ final class EventTap {
             Unmanaged.passUnretained(self).toOpaque()
         ) else { return false }
 
-        // A port no run loop serves would still be enabled and would make the
-        // window server wait for an answer on every event. Nothing can be
-        // served from it, so it is switched off and handed back, and
-        // installation fails instead of reporting a tap that will never see
-        // an event.
-        guard let createdSource = creation.source(created) else {
-            creation.setEnabled(created, false)
-            MainHandledTap.retire(created, source: nil)
+        // No event can be answered without a run-loop source.
+        guard let source = creation.source(created) else {
+            retire(created, source: nil)
             return false
         }
-        lock.withLock {
-            port = created
-            source = createdSource
-        }
-        MainHandledTap.serve(createdSource)
+        lock.withLock { installation = Installation(port: created, source: source) }
+        MainHandledTap.serve(source)
         creation.setEnabled(created, true)
         return true
+    }
+
+    private func retire(_ port: CFMachPort, source: CFRunLoopSource?) {
+        creation.setEnabled(port, false)
+        MainHandledTap.retire(port, source: source)
     }
 
     /// Switches the tap off and hands its port back. The lifetime ends before
     /// the switch-off, so the notice that switch-off produces is not mistaken
     /// for one more reason to re-arm. Safe to call twice.
     func stop() {
-        let (port, source) = lock.withLock { () -> (CFMachPort?, CFRunLoopSource?) in
-            let current = (self.port, self.source)
-            self.port = nil
-            self.source = nil
-            return current
+        let detached = lock.withLock {
+            defer { installation = nil }
+            return installation
         }
-        guard lifetime.stop() || port != nil else { return }
-        if let port {
-            creation.setEnabled(port, false)
-            MainHandledTap.retire(port, source: source)
-        }
+        lifetime.stop()
+        if let detached { retire(detached.port, source: detached.source) }
     }
 
-    /// Whether this tap is in the event chain.
-    var isInstalled: Bool { lock.withLock { port != nil } }
+    var isInstalled: Bool { lock.withLock { installation != nil } }
 
     /// Whether this tap can still enter the event chain. A tap its re-arm
     /// policy refused has ended its lifetime even though its port is handed
@@ -161,7 +157,7 @@ final class EventTap {
         }
         switch lifetime.recovery() {
         case .rearm:
-            if let port = lock.withLock({ self.port }) {
+            if let port = lock.withLock({ installation?.port }) {
                 creation.setEnabled(port, true)
             }
         case .tearDown:

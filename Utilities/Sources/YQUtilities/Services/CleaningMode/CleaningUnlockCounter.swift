@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Modelled Escape streaks and decoded system key fields.
 
 import Foundation
 
@@ -14,8 +15,12 @@ struct CleaningUnlockCounter {
     /// one; a longer gap restarts the count.
     let pressWindow: TimeInterval
 
-    private(set) var progress = 0
-    private var lastKeyTime: TimeInterval = -.greatestFiniteMagnitude
+    private struct Streak {
+        let count: Int
+        let lastPress: TimeInterval
+    }
+    private var streak: Streak?
+    var progress: Int { streak?.count ?? 0 }
 
     init(requiredKeyCode: Int64, threshold: Int, pressWindow: TimeInterval) {
         self.requiredKeyCode = requiredKeyCode
@@ -27,25 +32,18 @@ struct CleaningUnlockCounter {
     /// auto-repeat events, which never count. Returns true once `progress` reaches
     /// the threshold, signalling the caller to unlock.
     mutating func registerKeyDown(code: Int64, time: TimeInterval, isRepeat: Bool) -> Bool {
-        guard !isRepeat else { return false }
+        if isRepeat { return false }
         guard code == requiredKeyCode else {
-            progress = 0
-            lastKeyTime = -.greatestFiniteMagnitude
+            reset()
             return false
         }
-        if time - lastKeyTime <= pressWindow {
-            progress += 1
-        } else {
-            progress = 1
-        }
-        lastKeyTime = time
-        return progress >= threshold
+        let previous = streak.flatMap { time - $0.lastPress <= pressWindow ? $0.count : nil }
+        let count = (previous ?? 0) + 1
+        streak = Streak(count: count, lastPress: time)
+        return count >= threshold
     }
 
-    mutating func reset() {
-        progress = 0
-        lastKeyTime = -.greatestFiniteMagnitude
-    }
+    mutating func reset() { streak = nil }
 }
 
 struct CleaningSystemKeyEvent: Equatable {
@@ -62,25 +60,21 @@ struct CleaningSystemKeyEvent: Equatable {
     let isRepeat: Bool
 
     static func decode(subtype: Int, data1: Int) -> CleaningSystemKeyEvent? {
-        switch subtype {
-        case auxiliaryControlButtonsSubtype:
-            return decodeAuxiliaryControl(data1: data1)
-        case powerKeySubtype:
-            return CleaningSystemKeyEvent(code: syntheticKeyCodeBase + Int64(powerKeySubtype),
-                                          isKeyDown: true,
-                                          isRepeat: false)
-        default:
-            return nil
+        if subtype == powerKeySubtype {
+            return Self(code: syntheticKeyCodeBase + Int64(powerKeySubtype), isKeyDown: true, isRepeat: false)
         }
-    }
+        guard subtype == auxiliaryControlButtonsSubtype else { return nil }
 
-    private static func decodeAuxiliaryControl(data1: Int) -> CleaningSystemKeyEvent? {
-        let raw = UInt32(truncatingIfNeeded: data1)
-        let keyCode = Int64((raw >> 16) & 0xffff)
-        let state = Int((raw >> 8) & 0xff)
-        guard state == keyDownState || state == keyUpState else { return nil }
-        return CleaningSystemKeyEvent(code: syntheticKeyCodeBase + keyCode,
-                                      isKeyDown: state == keyDownState,
-                                      isRepeat: (raw & 0x1) != 0)
+        // Bits 16...31 carry an unsigned key number. The next byte is a
+        // transition code and the low bit marks repeat, even on release.
+        let key = UInt16(truncatingIfNeeded: data1 >> 16)
+        let state = Int(UInt8(truncatingIfNeeded: data1 >> 8))
+        let down: Bool
+        switch state {
+        case keyDownState: down = true
+        case keyUpState: down = false
+        default: return nil
+        }
+        return Self(code: syntheticKeyCodeBase + Int64(key), isKeyDown: down, isRepeat: data1 & 1 == 1)
     }
 }

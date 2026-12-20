@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate journal transactions from keyboard cleanup.
 
 import Darwin
 import Foundation
@@ -152,60 +153,105 @@ enum SuperKeyMappingGuard {
                   lease != nil || flock(folder, LOCK_EX | LOCK_NB) == 0 else { return nil }
             if forActivation { lease = folder }
 
-            var fd = openat(folder, name, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
-            defer { if fd >= 0 { close(fd) } }
-            var recorded = Set<UInt64>()
-            let save = Save { value, confirm in
-                guard value.boot == boot, let data = try? JSONEncoder().encode(value),
-                      data.count <= Self.limit else { return false }
+            guard let journal = Journal(folder: folder, name: name, boot: boot) else { return nil }
+            defer { journal.finish() }
+            return body(boot, journal.current, Save(commit: journal.save))
+        }
+
+        // A transaction owns the verified file descriptor until it is
+        // superseded or the caller leaves the directory lock.
+        private final class Journal {
+            let folder: Int32
+            let name: String
+            let boot: UUID
+            private var descriptor: Int32?
+            private(set) var current: Ownership?
+            private var closed = false
+
+            init?(folder: Int32, name: String, boot: UUID) {
+                self.folder = folder
+                self.name = name
+                self.boot = boot
+                let fd = openat(folder, name, O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_RDWR)
+                if fd < 0 {
+                    guard errno == ENOENT else { return nil }
+                    return
+                }
+                guard let value = Self.read(fd), value.boot == boot else {
+                    close(fd)
+                    return nil
+                }
+                descriptor = fd
+                if value.ids.isEmpty {
+                    _ = unlinkat(folder, name, 0)
+                } else {
+                    current = value
+                }
+            }
+
+            private static func read(_ fd: Int32) -> Ownership? {
+                var metadata = stat()
+                guard fstat(fd, &metadata) == 0,
+                      (metadata.st_mode & S_IFMT) == S_IFREG,
+                      metadata.st_uid == getuid(), metadata.st_nlink == 1,
+                      metadata.st_mode & 0o077 == 0,
+                      (1...Store.limit).contains(Int(metadata.st_size)) else { return nil }
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                guard let bytes = try? handle.read(upToCount: Store.limit + 1),
+                      bytes.count == metadata.st_size,
+                      let value = try? JSONDecoder().decode(Ownership.self, from: bytes),
+                      value.ids.isDisjoint(with: [0, UInt64.max]) else { return nil }
+                return value
+            }
+
+            func finish() {
+                closed = true
+                if let descriptor { close(descriptor) }
+                descriptor = nil
+            }
+
+            func save(_ value: Ownership, confirm: () -> Bool) -> Bool {
+                guard !closed, value.boot == boot,
+                      let bytes = try? JSONEncoder().encode(value), bytes.count <= Store.limit else { return false }
+
                 if value.ids.isEmpty {
                     if unlinkat(folder, name, 0) == 0 || errno == ENOENT {
-                        if fd >= 0 { close(fd) }
-                        fd = -1
-                        recorded = []
+                        if let descriptor { close(descriptor) }
+                        descriptor = nil
+                        current = nil
                         return true
                     }
-                } else {
-                    let temporary = UUID().uuidString
-                    let file = openat(folder, temporary, O_CREAT | O_RDWR | O_EXCL | O_CLOEXEC, 0o600)
-                    if file >= 0 {
-                        if data.withUnsafeBytes({ write(file, $0.baseAddress, $0.count) }) == data.count,
-                           confirm(), renameat(folder, temporary, folder, name) == 0 {
-                            if fd >= 0 { close(fd) }
-                            fd = file
-                            recorded = value.ids
-                            return true
-                        }
-                        if unlinkat(folder, temporary, 0) != 0 { _ = ftruncate(file, 0) }
-                        close(file)
-                    }
+                } else if let replacement = publish(bytes, confirm: confirm) {
+                    if let descriptor { close(descriptor) }
+                    descriptor = replacement
+                    current = value
+                    return true
                 }
-                // Losing directory write permission must not leave stale
-                // authority for the child. Invalidate the already verified
-                // file first. A failed rewrite can never regrant a retired ID.
-                guard fd >= 0, value.ids.isStrictSubset(of: recorded),
-                      fstat(fd, &info) == 0, info.st_nlink == 1, ftruncate(fd, 0) == 0,
-                      data.withUnsafeBytes({ pwrite(fd, $0.baseAddress, $0.count, 0) }) == data.count
+
+                // If directory permissions changed, only retire IDs. Truncating
+                // first prevents a partial write from restoring old authority.
+                guard let descriptor, let current, value.ids.isStrictSubset(of: current.ids) else { return false }
+                var metadata = stat()
+                guard fstat(descriptor, &metadata) == 0, metadata.st_nlink == 1,
+                      ftruncate(descriptor, 0) == 0,
+                      bytes.withUnsafeBytes({ pwrite(descriptor, $0.baseAddress, $0.count, 0) }) == bytes.count
                 else { return false }
-                recorded = value.ids
+                self.current = value
                 return true
             }
 
-            guard fd >= 0 else { return errno == ENOENT ? body(boot, nil, save) : nil }
-            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-                  info.st_nlink == 1, info.st_uid == getuid(), info.st_mode & 0o077 == 0,
-                  info.st_size > 0, info.st_size <= Self.limit else { return nil }
-            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-            guard let data = try? file.read(upToCount: Self.limit + 1), data.count == info.st_size,
-                  let saved = try? JSONDecoder().decode(Ownership.self, from: data),
-                  saved.boot == boot,
-                  !saved.ids.contains(0), !saved.ids.contains(UInt64.max) else { return nil }
-            recorded = saved.ids
-            if recorded.isEmpty {
-                _ = unlinkat(folder, name, 0)
-                return body(boot, nil, save)
+            private func publish(_ bytes: Data, confirm: () -> Bool) -> Int32? {
+                let temporary = UUID().uuidString
+                let candidate = openat(folder, temporary, O_EXCL | O_CREAT | O_CLOEXEC | O_RDWR, 0o600)
+                guard candidate >= 0 else { return nil }
+                let count = bytes.withUnsafeBytes { write(candidate, $0.baseAddress, $0.count) }
+                guard count == bytes.count, confirm(), renameat(folder, temporary, folder, name) == 0 else {
+                    if unlinkat(folder, temporary, 0) != 0 { _ = ftruncate(candidate, 0) }
+                    close(candidate)
+                    return nil
+                }
+                return candidate
             }
-            return body(boot, saved, save)
         }
     }
 
@@ -379,43 +425,46 @@ enum SuperKeyMappingGuard {
                                            refresh: (UInt64) -> KeyboardAccess<Keyboard>? = { _ in nil },
                                            save: (Set<UInt64>) -> Bool = { _ in true }) -> Set<UInt64>? {
         guard let keyboards = access.listed(confirming: ownedIDs) else { return nil }
-        var pending = ownedIDs
         let pair = SuperKeyMapping(source: source.usage, destination: SuperKeySupport.triggerUsage)
-        for entry in keyboards where pending.contains(entry.id) {
-            var client = access
-            var keyboard = entry.keyboard
-            guard var table = client.confirmedTable(keyboard) else { continue }
-            if case .absent = table {
-                // Verify the same keyboard through an independent client
-                // before a missing property can retire its claim. Never
-                // carry a confirmed absence into another session.
-                guard let fresh = refresh(entry.id),
-                      let match = fresh.snapshot()?.first(where: { $0.id == entry.id }),
-                      fresh.isKeyboard(match.keyboard),
-                      let observed = fresh.confirmedTable(match.keyboard) else { continue }
-                client = fresh
-                keyboard = match.keyboard
-                table = observed
+
+        func verify(_ keyboard: Keyboard, table: Table, client: KeyboardAccess<Keyboard>) -> Bool {
+            guard table.mappings.contains(pair) else { return true }
+            // Re-read immediately before editing to retain concurrent foreign changes.
+            guard case .value(let latest) = client.table(keyboard) else { return false }
+            let remaining = latest.filter { $0 != pair }
+            if latest.count == remaining.count { return true }
+            let wrote = client.write(keyboard, remaining)
+            switch client.confirmedTable(keyboard) {
+            case .value(let readback): return !readback.contains(pair)
+            case .absent: return wrote && remaining.isEmpty
+            case nil: return false
             }
-            defer { withExtendedLifetime(client) {} }
-            if table.mappings.contains(pair) {
-                guard case .value(let current) = client.table(keyboard) else { continue }
-                if current.contains(pair) {
-                    let wanted = current.filter { $0 != pair }
-                    let accepted = client.write(keyboard, wanted)
-                    switch client.confirmedTable(keyboard) {
-                    case .value(let actual) where !actual.contains(pair): break
-                    case .absent where accepted && wanted.isEmpty: break
-                    default: continue
-                    }
-                }
-            }
-            pending.remove(entry.id)
-            guard save(pending) else { return ownedIDs }
         }
-        let gone = pending.subtracting(keyboards.map(\.id)).filter(access.departed)
-        if !gone.isEmpty {
-            pending.subtract(gone)
+
+        func confirmedClient(_ keyboard: Keyboard, id: UInt64) -> KeyboardAccess<Keyboard>? {
+            guard let table = access.confirmedTable(keyboard) else { return nil }
+            if case .value = table {
+                return verify(keyboard, table: table, client: access) ? access : nil
+            }
+            // An absent property needs an independent view of this exact keyboard.
+            guard let client = refresh(id),
+                  let entry = client.snapshot()?.first(where: { $0.id == id }),
+                  client.isKeyboard(entry.keyboard),
+                  let observed = client.confirmedTable(entry.keyboard),
+                  verify(entry.keyboard, table: observed, client: client) else { return nil }
+            return client
+        }
+
+        var pending = ownedIDs
+        var missing = ownedIDs
+        for (keyboard, id) in keyboards {
+            guard missing.remove(id) != nil, let client = confirmedClient(keyboard, id: id) else { continue }
+            pending.remove(id)
+            guard withExtendedLifetime(client, { save(pending) }) else { return ownedIDs }
+        }
+        let departed = missing.filter(access.departed)
+        if !departed.isEmpty {
+            pending.subtract(departed)
             guard save(pending) else { return ownedIDs }
         }
         return pending

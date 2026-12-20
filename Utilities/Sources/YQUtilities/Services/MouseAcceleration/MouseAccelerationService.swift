@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Separate journal acquisition, application and rollback for each device.
 
 import AppKit
 import Foundation
@@ -100,35 +101,21 @@ final class MouseAccelerationService {
             guard let id = MouseAccelerationRecovery.registryID(of: service),
                   let identity = MouseAccelerationRecovery.identity(of: service) else { continue }
 
-            let entry: MouseAccelerationRecoveryEntry
-            if let existing = journal.entry(registryID: id, identity: identity) {
-                entry = existing
-            } else {
-                let unresolvedIdentity = identity.canMatchAcrossRegistryIDs
-                    && journal.entries.contains { $0.identity.matches(identity) }
-                guard !journal.entries.contains(where: { $0.registryID == id }),
-                      !unresolvedIdentity,
-                      ensureRecoveryGuard(),
-                      let captured = MouseAccelerationRecovery.captureEntry(
-                          for: service,
-                          registryID: id,
-                          identity: identity
-                      ),
-                      MouseAccelerationRecovery.record(captured, in: &journal) else {
-                    continue
-                }
-                entry = captured
-            }
-
-            guard ensureRecoveryGuard() else {
-                pauseAndRestore()
-                return
-            }
-            guard MouseAccelerationRecovery.applyTarget(for: entry, to: service) else {
-                if MouseAccelerationRecovery.restore(entry, on: service) {
-                    _ = MouseAccelerationRecovery.remove(registryID: id, from: &journal)
-                }
+            switch journal.ownership(of: id, identity: identity) {
+            case .unresolved:
                 continue
+            case .existing(let entry):
+                guard ensureRecoveryGuard() else {
+                    pauseAndRestore()
+                    return
+                }
+                apply(entry, to: service, journal: &journal)
+            case .available:
+                guard ensureRecoveryGuard(),
+                      let original = MouseAccelerationRecovery.captureEntry(
+                        for: service, registryID: id, identity: identity),
+                      MouseAccelerationRecovery.record(original, in: &journal) else { continue }
+                apply(original, to: service, journal: &journal)
             }
         }
 
@@ -136,6 +123,14 @@ final class MouseAccelerationService {
             _ = recoveryGuard.stop()
             self.recoveryGuard = nil
         }
+    }
+
+    private func apply(_ entry: MouseAccelerationRecoveryEntry, to service: IOHIDServiceClient,
+                       journal: inout MouseAccelerationRecoveryJournal) {
+        if MouseAccelerationRecovery.applyTarget(for: entry, to: service) { return }
+        // Leave the recovery record intact until rollback is verified.
+        guard MouseAccelerationRecovery.restore(entry, on: service) else { return }
+        _ = MouseAccelerationRecovery.remove(registryID: entry.registryID, from: &journal)
     }
 
     private func ensureRecoveryGuard() -> Bool {
@@ -218,29 +213,31 @@ final class MouseAccelerationService {
     private func installLifecycleObservers() {
         guard lifecycleObservers.isEmpty else { return }
         let center = NSWorkspace.shared.notificationCenter
-        lifecycleObservers = [
-            center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification,
-                               object: nil, queue: .main) { [weak self] _ in
-                self?.sessionIsActive = false
-                self?.pauseAndRestore()
-            },
-            center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification,
-                               object: nil, queue: .main) { [weak self] _ in
-                self?.sessionIsActive = true
-                self?.startIfAllowed()
-            },
-            center.addObserver(forName: NSWorkspace.willSleepNotification,
-                               object: nil, queue: .main) { [weak self] _ in
-                self?.systemIsAwake = false
-                self?.pauseAndRestore()
-            },
-            center.addObserver(forName: NSWorkspace.didWakeNotification,
-                               object: nil, queue: .main) { [weak self] _ in
-                self?.systemIsAwake = true
-                self?.startIfAllowed()
-            },
+        let notifications = [
+            NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification,
+            NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
         ]
+        lifecycleObservers = notifications.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.transition(on: name)
+            }
+        }
         sessionIsActive = Self.currentSessionIsActive()
+    }
+
+    private func transition(on event: Notification.Name) {
+        switch event {
+        case NSWorkspace.sessionDidResignActiveNotification: sessionIsActive = false
+        case NSWorkspace.sessionDidBecomeActiveNotification: sessionIsActive = true
+        case NSWorkspace.willSleepNotification: systemIsAwake = false
+        case NSWorkspace.didWakeNotification: systemIsAwake = true
+        default: return
+        }
+        if sessionIsActive && systemIsAwake {
+            startIfAllowed()
+        } else {
+            pauseAndRestore()
+        }
     }
 
     private func removeLifecycleObservers() {

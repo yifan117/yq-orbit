@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Share lazy enclosing-app traversal between picker and running-process identities.
 
 import CoreGraphics
 import Foundation
@@ -259,18 +260,25 @@ enum MouseAppExceptionSupport {
         // Walked inside one: only the bundle's own executable is reported by
         // the identifier, so anything deeper keeps its own path.
         let picked = executablePathIdentity(url.path)
-        var candidate = url.deletingLastPathComponent()
-        while candidate.path != "/" {
-            if candidate.pathExtension.caseInsensitiveCompare("app") == .orderedSame,
-               let bundle = Bundle(url: candidate),
-               executablePathIdentity(bundle.executableURL?.path) == picked {
+        for bundle in enclosingApplications(startingAt: url.deletingLastPathComponent()) {
+            if executablePathIdentity(bundle.executableURL?.path) == picked {
                 return bundle.bundleIdentifier ?? picked
             }
-            let parent = candidate.deletingLastPathComponent()
-            guard parent != candidate else { break }
-            candidate = parent
         }
         return picked
+    }
+
+    // The picker stops at the first matching executable. Source tracking
+    // also needs outer applications when the process is a nested helper.
+    static func enclosingApplications(startingAt url: URL) -> some Sequence<Bundle> {
+        sequence(first: url) { current in
+            guard current.path != "/" else { return nil }
+            let parent = current.deletingLastPathComponent()
+            return parent == current ? nil : parent
+        }.lazy.compactMap { candidate -> Bundle? in
+            guard candidate.pathExtension.caseInsensitiveCompare("app") == .orderedSame else { return nil }
+            return Bundle(url: candidate)
+        }
     }
 
     static func sourceProcessID(_ rawValue: Int64) -> Int32? {

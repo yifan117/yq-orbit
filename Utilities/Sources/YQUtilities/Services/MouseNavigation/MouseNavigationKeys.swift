@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Resolve the Command-plus fallback during the primary layout scan.
 
 import AppKit
 import Carbon.HIToolbox
@@ -138,22 +139,23 @@ enum MouseNavigationKeys {
     /// Command map. Resolve the same modifiers the caller will actually post.
     static func keyStroke(for character: String, layout: Data,
                            command: Bool) -> (keyCode: CGKeyCode, needsShift: Bool)? {
-        // Plain keys first: a shortcut that needs Shift is a worse match than
-        // the same character sitting on a key of its own.
-        for needsShift in [false, true] {
-            for keyCode in UInt16(0)...127
-                where keyCode != UInt16(kVK_ANSI_KeypadPlus) && keyCode != UInt16(kVK_ANSI_KeypadMinus)
-                    && producedCharacter(from: layout, keyCode: keyCode, shift: needsShift, command: command) == character {
-                return (CGKeyCode(keyCode), needsShift)
+        // Examine each map once. Remember the first Equal in case the
+        // Command map gives no explicit Plus, even with Shift held.
+        let allowEqual = command && character == "+"
+        var equal: CGKeyCode?
+        for shifted in [false, true] {
+            for key in CGKeyCode(0)...127 {
+                switch Int(key) {
+                case kVK_ANSI_KeypadPlus, kVK_ANSI_KeypadMinus: continue
+                default: break
+                }
+                guard let output = producedCharacter(from: layout, keyCode: key, shift: shifted,
+                                                      command: command) else { continue }
+                if output == character { return (key, shifted) }
+                if allowEqual && equal == nil && output == "=" { equal = key }
             }
         }
-        // The US Command table suppresses Shift for punctuation and reports
-        // "=" for Shift-Command-Equal too. Standard zoom-in uses that key;
-        // resolve Equal in the Command map, never in the typing layout.
-        if command, character == "+", let equal = keyStroke(for: "=", layout: layout, command: true) {
-            return (equal.keyCode, true)
-        }
-        return nil
+        return equal.map { ($0, true) }
     }
 
     private static func producedCharacter(from layout: Data, keyCode: UInt16, shift: Bool, command: Bool) -> String? {

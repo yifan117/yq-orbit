@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Choose the HID watch transition in one critical section.
 
 import CoreGraphics
 import Foundation
@@ -47,27 +48,38 @@ final class ScrollWheelHIDStage {
     /// away. A failed create gets one more try half a second later, as the
     /// wheel taps' own do, and again on the next request.
     func setWatching(_ wanted: Bool, for client: Client) {
-        let (port, source) = lock.withLock { () -> (CFMachPort?, CFRunLoopSource?) in
+        // Choose one transition under the lock. Run-loop calls stay outside
+        // it because the callback itself needs this lock to record a tick.
+        enum Transition {
+            case install
+            case retire(CFMachPort, CFRunLoopSource?)
+            case unchanged
+        }
+        let transition: Transition = lock.withLock {
             if wanted {
                 clients.insert(client)
-            } else {
-                clients.remove(client)
+                return tap == nil ? .install : .unchanged
             }
-            guard clients.isEmpty, tap != nil else { return (nil, nil) }
-            let current = (tap, runLoopSource)
+            clients.remove(client)
+            guard clients.isEmpty, let port = tap else { return .unchanged }
+            let source = runLoopSource
             tap = nil
             runLoopSource = nil
             ledger.reset()
-            return current
+            return .retire(port, source)
         }
-        if let port {
+
+        switch transition {
+        case .unchanged: return
+        case .retire(let port, let source):
             CGEvent.tapEnable(tap: port, enable: false)
-            if let source {
-                PointerTapRunLoop.remove(source, invalidating: port)
-            }
-            return
+            if let source { PointerTapRunLoop.remove(source, invalidating: port) }
+        case .install:
+            install()
         }
-        guard wanted, lock.withLock({ tap == nil }) else { return }
+    }
+
+    private func install() {
         guard let created = CGEvent.tapCreate(
             tap: .cghidEventTap,
             place: .tailAppendEventTap,

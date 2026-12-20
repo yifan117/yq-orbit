@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Use full-width tick conversion with a single-word fast path.
 
 import CoreGraphics
 import Darwin
@@ -42,12 +43,15 @@ enum EventTimestamp {
     /// `ticks * numer / denom`, rounded down like the system's own conversion
     /// and saturating instead of trapping on a nonsense timestamp.
     static func nanoseconds(ticks: UInt64, timebase: Timebase) -> UInt64 {
-        guard timebase.denom > 0 else { return ticks }
-        let whole = (ticks / timebase.denom).multipliedReportingOverflow(by: timebase.numer)
-        let part = (ticks % timebase.denom).multipliedReportingOverflow(by: timebase.numer)
-        guard !whole.overflow, !part.overflow else { return .max }
-        let sum = whole.partialValue.addingReportingOverflow(part.partialValue / timebase.denom)
-        return sum.overflow ? .max : sum.partialValue
+        let divisor = timebase.denom
+        guard divisor != 0 else { return ticks }
+        let product = ticks.multipliedFullWidth(by: timebase.numer)
+        if product.high == 0 { return product.low / divisor }
+        // A high word at least as large as the divisor would overflow the quotient.
+        // Preserve saturation on invalid timebases whose fractional product overflows.
+        guard product.high < divisor,
+              !(ticks % divisor).multipliedReportingOverflow(by: timebase.numer).overflow else { return .max }
+        return divisor.dividingFullWidth(product).quotient
     }
 
     private static func distance(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {

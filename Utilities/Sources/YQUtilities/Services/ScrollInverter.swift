@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Route annotated events through the shared wheel processing rules.
 
 import AppKit
 import Combine
@@ -38,12 +39,7 @@ final class ScrollInverter: ObservableObject {
     /// a remote screen or sits over an app excepted from Scroll Direction
     /// comes back as it was.
     static func directionApplied(to event: CGEvent) -> CGEvent {
-        let traits = ScrollWheelEventTraits(
-            isContinuous: event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0,
-            momentumPhase: event.getIntegerValueField(.scrollWheelEventMomentumPhase),
-            scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase),
-            scrollCount: event.getIntegerValueField(.scrollWheelEventScrollCount)
-        )
+        let traits = ScrollWheelEventTraits(event)
         let direction = ScrollDirectionPreferences(defaults: UserDefaults.standard)
         guard direction.invertVertical || direction.invertHorizontal,
               ScrollWheelSupport.isMouseWheel(traits, secondsSinceLastGesturePhase: nil),
@@ -241,7 +237,7 @@ final class ScrollInverter: ObservableObject {
             }
             pinchZoomLock.withLock {
                 if let modifier = zoomState.pinchModifier,
-                   event.flags.intersection([.maskShift, .maskAlternate, .maskControl, .maskCommand]) != modifier.flag {
+                   !modifier.isHeldAlone(in: event.flags) {
                     endPinchZoomLocked()
                 }
             }
@@ -265,22 +261,8 @@ final class ScrollInverter: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        let traits = ScrollWheelEventTraits(
-            isContinuous: event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0,
-            momentumPhase: event.getIntegerValueField(.scrollWheelEventMomentumPhase),
-            scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase),
-            scrollCount: event.getIntegerValueField(.scrollWheelEventScrollCount)
-        )
-        let timestamp = EventTimestamp.nanoseconds(of: event)
-        let secondsSinceGesturePhase = lastGesturePhaseTimestamp.map {
-            Double(timestamp &- $0) / 1_000_000_000.0
-        }
-        if traits.momentumPhase != 0 || traits.scrollPhase != 0 {
-            lastGesturePhaseTimestamp = timestamp
-        }
-
-        guard ScrollWheelSupport.isMouseWheel(traits,
-                                              secondsSinceLastGesturePhase: secondsSinceGesturePhase)
+        let traits = ScrollWheelEventTraits(event)
+        guard traits.isWheel(at: EventTimestamp.nanoseconds(of: event), lastPhase: &lastGesturePhaseTimestamp)
         else { return Unmanaged.passUnretained(event) }
 
         let defaults = UserDefaults.standard
@@ -319,32 +301,10 @@ final class ScrollInverter: ObservableObject {
                     sourceProcessID: sourceProcessID)
             })
         if let linesPerNotch {
-            // Capture both axes before any set: writing a line delta makes the
-            // system rederive its point and fixed-point fields.
-            let rawVertical = ScrollWheelAxisDelta(event, axis: .vertical)
-            let rawHorizontal = ScrollWheelAxisDelta(event, axis: .horizontal)
-            let linearVertical = ScrollWheelSupport.linearDelta(
-                rawVertical, isContinuous: traits.isContinuous,
-                linesPerNotch: linesPerNotch, speedMultiplier: speedMultiplier, carry: linearCarryVertical)
-            let linearHorizontal = ScrollWheelSupport.linearDelta(
-                rawHorizontal, isContinuous: traits.isContinuous,
-                linesPerNotch: linesPerNotch, speedMultiplier: speedMultiplier, carry: linearCarryHorizontal)
-            linearCarryVertical = linearVertical.carry
-            linearCarryHorizontal = linearHorizontal.carry
-            // A fraction of a notch is carried into the next event rather
-            // than delivered as an event that moves nothing.
-            if rawVertical.hasMovement || rawHorizontal.hasMovement,
-               !linearVertical.delta.hasMovement, !linearHorizontal.delta.hasMovement {
-                return nil
-            }
-            // Every axis that moves is written back, even when the capped line
-            // matches the one already there: a discrete event's line is what
-            // the system rederives the other fields from, so writing it is
-            // what takes a high-resolution wheel's leftover fraction out.
-            ScrollWheelSupport.writeLinear(
-                vertical: rawVertical.hasMovement ? linearVertical.delta : nil,
-                horizontal: rawHorizontal.hasMovement ? linearHorizontal.delta : nil,
-                to: event, isContinuous: traits.isContinuous)
+            guard ScrollWheelSupport.applyLinear(to: event, continuous: traits.isContinuous,
+                                                 lines: linesPerNotch, speed: speedMultiplier,
+                                                 verticalCarry: &linearCarryVertical,
+                                                 horizontalCarry: &linearCarryHorizontal) else { return nil }
         } else {
             // A fraction belongs to the active linear stream. Do not let it
             // reappear after an excepted app or an off/uninstalled interval.

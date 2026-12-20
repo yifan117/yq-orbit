@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Separate device ownership decisions from HID writes and use a token-bound retry cursor.
 
 import Foundation
 
@@ -60,6 +61,27 @@ struct MouseAccelerationRecoveryJournal: Codable, Equatable {
         }
     }
 
+    enum Ownership {
+        case existing(MouseAccelerationRecoveryEntry)
+        case available
+        case unresolved
+    }
+
+    // The original value must survive hotplug and registry ID reuse. An
+    // exact match takes precedence even if another entry shares a serial.
+    func ownership(of id: UInt64, identity: MouseAccelerationDeviceIdentity) -> Ownership {
+        var blocked = false
+        for entry in entries {
+            if entry.registryID == id {
+                if entry.identity.matches(identity) { return .existing(entry) }
+                blocked = true
+            } else if identity.canMatchAcrossRegistryIDs && entry.identity.matches(identity) {
+                blocked = true
+            }
+        }
+        return blocked ? .unresolved : .available
+    }
+
     mutating func upsert(_ entry: MouseAccelerationRecoveryEntry) {
         entries.removeAll { $0.registryID == entry.registryID }
         entries.append(entry)
@@ -73,32 +95,32 @@ struct MouseAccelerationRecoveryJournal: Codable, Equatable {
 
 /// A short settling window after hotplug, never a repeating idle timer.
 struct MouseAccelerationReapplySchedule {
-    private var generation: UUID?
-    private var delays: ArraySlice<TimeInterval> = []
+    private static let intervals: [TimeInterval] = [0, 0.25, 0.75, 1.5, 2.5]
+    private var pending: (token: UUID, index: Int)?
 
     mutating func restart() -> UUID {
         let token = UUID()
-        generation = token
-        delays = [0, 0.25, 0.75, 1.5, 2.5]
+        pending = (token, 0)
         return token
     }
 
     func isCurrent(_ token: UUID) -> Bool {
-        generation == token
+        pending?.token == token
     }
 
     mutating func nextDelay(for token: UUID) -> TimeInterval? {
-        guard isCurrent(token) else { return nil }
-        guard let delay = delays.popFirst() else {
+        guard let cursor = pending, cursor.token == token else { return nil }
+        guard cursor.index < Self.intervals.count else {
             cancel()
             return nil
         }
-        return delay
+        // Keep the token live through the last scheduled callback.
+        pending = (token, cursor.index + 1)
+        return Self.intervals[cursor.index]
     }
 
     mutating func cancel() {
-        generation = nil
-        delays = []
+        pending = nil
     }
 }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Make cleanup escalation and the forced-exit failure path explicit.
 
 import Darwin
 import Foundation
@@ -47,18 +48,22 @@ enum MouseAccelerationGuard {
 
         func stop() -> Bool {
             try? input.close()
-            var didFinish = finished.wait(
-                timeout: .now() + MouseAccelerationGuard.cleanupTimeout + 1
-            ) == .success
-            if !didFinish {
-                process.terminate()
-                didFinish = finished.wait(timeout: .now() + 0.5) == .success
+            // Only a voluntary exit or a graceful termination can
+            // confirm successful cleanup. Killing the helper cannot.
+            if exited(within: MouseAccelerationGuard.cleanupTimeout + 1) {
+                return process.terminationStatus == EXIT_SUCCESS
             }
-            if !didFinish {
-                kill(process.processIdentifier, SIGKILL)
-                _ = finished.wait(timeout: .now() + 0.5)
+            process.terminate()
+            if exited(within: 0.5) {
+                return process.terminationStatus == EXIT_SUCCESS
             }
-            return didFinish && process.terminationStatus == EXIT_SUCCESS
+            kill(process.processIdentifier, SIGKILL)
+            _ = exited(within: 0.5)
+            return false
+        }
+
+        private func exited(within seconds: TimeInterval) -> Bool {
+            finished.wait(timeout: .now() + seconds) == .success
         }
     }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Unify wheel conversion, gesture state and target lookup.
 
 import Foundation
 import CoreGraphics
@@ -73,45 +74,47 @@ struct ScrollZoomPreferences: Equatable {
 }
 
 struct ScrollZoomGestureState {
+    private struct Pinch: Equatable {
+        let key: ScrollHorizontalModifier
+        let origin: CGPoint
+    }
+
+    private var active: Pinch?
     private(set) var preferences: ScrollZoomPreferences?
-    private(set) var pinchModifier: ScrollHorizontalModifier?
-    private(set) var pinchLocation: CGPoint?
-    private var acceptsEvents = false
+    private var armed: ScrollZoomPreferences?
+    var pinchModifier: ScrollHorizontalModifier? { active?.key }
+    var pinchLocation: CGPoint? { active?.origin }
 
     mutating func update(_ preferences: ScrollZoomPreferences) -> Bool {
-        guard self.preferences != preferences else { return false }
+        guard preferences != self.preferences else { return false }
+        let ended = stop()
         self.preferences = preferences
-        acceptsEvents = false
-        return endPinch()
+        return ended
     }
 
-    mutating func start() { acceptsEvents = preferences?.isEnabled == true }
+    mutating func start() {
+        armed = preferences?.isEnabled == true ? preferences : nil
+    }
 
     mutating func stop() -> Bool {
-        acceptsEvents = false
         preferences = nil
+        armed = nil
         return endPinch()
     }
 
-    func accepts(_ preferences: ScrollZoomPreferences) -> Bool {
-        acceptsEvents && self.preferences == preferences
-    }
+    func accepts(_ preferences: ScrollZoomPreferences) -> Bool { armed == preferences }
 
     mutating func beginPinch(_ modifier: ScrollHorizontalModifier, at point: CGPoint) -> (endPrevious: Bool, begin: Bool) {
-        // AppKit latches a gesture to its starting view. A moved pointer may
-        // be over another view even inside the same window.
-        let changed = pinchModifier != modifier || pinchLocation != point
-        let endPrevious = changed && pinchModifier != nil
-        pinchModifier = modifier
-        pinchLocation = point
-        return (endPrevious, changed)
+        // Moving to another view needs a new AppKit gesture even within one window.
+        let next = Pinch(key: modifier, origin: point)
+        defer { active = next }
+        guard active != next else { return (false, false) }
+        return (active != nil, true)
     }
 
     mutating func endPinch() -> Bool {
-        guard pinchModifier != nil else { return false }
-        pinchModifier = nil
-        pinchLocation = nil
-        return true
+        defer { active = nil }
+        return active != nil
     }
 }
 
@@ -152,6 +155,25 @@ struct ScrollWheelEventTraits: Equatable {
     let scrollCount: Int64
 }
 
+extension ScrollWheelEventTraits {
+    init(_ event: CGEvent) {
+        isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+        scrollPhase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+        momentumPhase = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+        scrollCount = event.getIntegerValueField(.scrollWheelEventScrollCount)
+    }
+
+    // Each tap owns its own history. Read the previous phase before advancing it.
+    func isWheel(at timestamp: UInt64, lastPhase: inout UInt64?) -> Bool {
+        defer {
+            if scrollPhase != 0 || momentumPhase != 0 { lastPhase = timestamp }
+        }
+        return ScrollWheelSupport.isMouseWheel(self, secondsSinceLastGesturePhase: lastPhase.map {
+            Double(timestamp &- $0) / 1_000_000_000
+        })
+    }
+}
+
 struct ScrollWheelInversionPlan: Equatable {
     let vertical: Bool
     let horizontal: Bool
@@ -167,11 +189,42 @@ struct ScrollWheelAxisDelta: Equatable {
     var hasMovement: Bool { line != 0 || point != 0 || fixedPoint != 0 }
 }
 
+private extension ScrollWheelAxis {
+    var fields: (line: CGEventField, point: CGEventField, fixed: CGEventField) {
+        switch self {
+        case .vertical:
+            return (.scrollWheelEventDeltaAxis1, .scrollWheelEventPointDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1)
+        case .horizontal:
+            return (.scrollWheelEventDeltaAxis2, .scrollWheelEventPointDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2)
+        }
+    }
+}
+
 extension ScrollWheelAxisDelta {
     init(_ event: CGEvent, axis: ScrollWheelAxis) {
-        line = event.getIntegerValueField(axis == .vertical ? .scrollWheelEventDeltaAxis1 : .scrollWheelEventDeltaAxis2)
-        point = event.getIntegerValueField(axis == .vertical ? .scrollWheelEventPointDeltaAxis1 : .scrollWheelEventPointDeltaAxis2)
-        fixedPoint = event.getDoubleValueField(axis == .vertical ? .scrollWheelEventFixedPtDeltaAxis1 : .scrollWheelEventFixedPtDeltaAxis2)
+        let fields = axis.fields
+        line = event.getIntegerValueField(fields.line)
+        point = event.getIntegerValueField(fields.point)
+        fixedPoint = event.getDoubleValueField(fields.fixed)
+    }
+
+    func cappedLines(continuous: Bool, linesPerNotch: Int) -> Double {
+        let ticks = continuous
+            ? ScrollWheelSupport.continuousTicks(fixedPointDelta: fixedPoint, pointDelta: Double(point))
+            : ScrollWheelSupport.discreteTicks(line: line, fixedPoint: fixedPoint, point: point)
+        return ScrollWheelSupport.linearLines(ticks: ticks, linesPerNotch: linesPerNotch)
+    }
+
+    fileprivate func scaled(by factor: Int64) -> Self? {
+        guard factor != 1, hasMovement else { return nil }
+        return Self(line: Int64(Int16(clamping: line * factor)),
+                    point: Int64(Int32(clamping: point * factor)),
+                    fixedPoint: fixedPoint * Double(factor))
+    }
+
+    fileprivate func writePrecision(to event: CGEvent, axis: ScrollWheelAxis) {
+        event.setIntegerValueField(axis.fields.point, value: point)
+        event.setDoubleValueField(axis.fields.fixed, value: fixedPoint)
     }
 }
 
@@ -227,12 +280,8 @@ enum ScrollWheelSupport {
 
     /// Movement on the vertical axis only, as a plain mouse wheel sends it.
     static func isVerticalOnly(_ event: CGEvent) -> Bool {
-        (event.getIntegerValueField(.scrollWheelEventDeltaAxis1) != 0
-            || event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) != 0
-            || event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) != 0)
-            && event.getIntegerValueField(.scrollWheelEventDeltaAxis2) == 0
-            && event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == 0
-            && event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2) == 0
+        ScrollWheelAxisDelta(event, axis: .vertical).hasMovement
+            && !ScrollWheelAxisDelta(event, axis: .horizontal).hasMovement
     }
 
     /// The signed distance from either wheel axis, but only while the selected
@@ -241,13 +290,10 @@ enum ScrollWheelSupport {
     static func zoomDelta(_ event: CGEvent, modifier: ScrollHorizontalModifier,
                           axis: ScrollWheelAxis) -> Double? {
         guard modifier.isHeldAlone(in: event.flags) else { return nil }
-        let fields: (CGEventField, CGEventField, CGEventField) = axis == .vertical
-            ? (.scrollWheelEventDeltaAxis1, .scrollWheelEventPointDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1)
-            : (.scrollWheelEventDeltaAxis2, .scrollWheelEventPointDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2)
-        let line = event.getIntegerValueField(fields.0)
-        let point = event.getDoubleValueField(fields.1)
-        let fixed = event.getDoubleValueField(fields.2)
-        return zoomDelta(point: point, fixed: fixed, line: line)
+        let fields = axis.fields
+        return zoomDelta(point: event.getDoubleValueField(fields.point),
+                         fixed: event.getDoubleValueField(fields.fixed),
+                         line: event.getIntegerValueField(fields.line))
     }
 
     static func zoomDelta(point: Double, fixed: Double, line: Int64) -> Double? {
@@ -267,17 +313,15 @@ enum ScrollWheelSupport {
     /// Moves a vertical-only event to the horizontal axis, keeping its sign
     /// as Shift does.
     static func moveVerticalToHorizontal(_ event: CGEvent) {
-        let line = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
-        let point = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
-        let fixed = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        let delta = ScrollWheelAxisDelta(event, axis: .vertical)
         // Line writes can rederive pixel fields; restore the captured precision
         // only after both line axes have been written.
         event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: 0)
-        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: line)
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: delta.line)
         event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: 0)
-        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: fixed)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: delta.fixedPoint)
         event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: 0)
-        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: point)
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: delta.point)
     }
 
     /// A mouse wheel only turns vertically, so a strip that scrolls only
@@ -311,33 +355,14 @@ enum ScrollWheelSupport {
             invertHorizontal: invertHorizontal
         )
         let factor = Int64(speedMultiplier)
-        let verticalFactor = plan.vertical ? -factor : factor
-        let horizontalFactor = plan.horizontal ? -factor : factor
-        let changeVertical = vertical.hasMovement && verticalFactor != 1
-        let changeHorizontal = horizontal.hasMovement && horizontalFactor != 1
-        if changeVertical {
-            event.setIntegerValueField(.scrollWheelEventDeltaAxis1,
-                                       value: Int64(Int16(clamping: vertical.line * verticalFactor)))
-        }
-        if changeHorizontal {
-            event.setIntegerValueField(.scrollWheelEventDeltaAxis2,
-                                       value: Int64(Int16(clamping: horizontal.line * horizontalFactor)))
-        }
-        // A slow discrete notch can carry one line but just one point. Multiplying
-        // that line alone would replace its precise distance with a full line's pixels.
-        let preservePrecision = speedMultiplier != 1 || isContinuous || redirected
-        if changeVertical && (preservePrecision || vertical.line == 0) {
-            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1,
-                                       value: Int64(Int32(clamping: vertical.point * verticalFactor)))
-            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1,
-                                      value: vertical.fixedPoint * Double(verticalFactor))
-        }
-        if changeHorizontal && (preservePrecision || horizontal.line == 0) {
-            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2,
-                                       value: Int64(Int32(clamping: horizontal.point * horizontalFactor)))
-            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2,
-                                      value: horizontal.fixedPoint * Double(horizontalFactor))
-        }
+        let up = vertical.scaled(by: plan.vertical ? -factor : factor)
+        let across = horizontal.scaled(by: plan.horizontal ? -factor : factor)
+        // Quartz can regenerate both point fields on a line write. Restore
+        // precision only for pixel input, redirects, boosts and fractional ticks.
+        writeLinear(vertical: up, horizontal: across, to: event, isContinuous: false)
+        let restore = isContinuous || redirected || speedMultiplier != 1
+        if restore || vertical.line == 0 { up?.writePrecision(to: event, axis: .vertical) }
+        if restore || horizontal.line == 0 { across?.writePrecision(to: event, axis: .horizontal) }
     }
 
     /// The list is front to back in Quartz coordinates. Do not restrict layers:
@@ -463,25 +488,38 @@ extension ScrollWheelSupport {
                             linesPerNotch: Int,
                             speedMultiplier: Int = 1,
                             carry: Double) -> (delta: ScrollWheelAxisDelta, carry: Double) {
-        let ticks = isContinuous
-            ? continuousTicks(fixedPointDelta: delta.fixedPoint, pointDelta: Double(delta.point))
-            : discreteTicks(line: delta.line, fixedPoint: delta.fixedPoint, point: delta.point)
-        // Scale each fraction before rounding it. The next tick may arrive
-        // with a different modifier.
-        let lines = linearLines(ticks: ticks, linesPerNotch: linesPerNotch) * Double(speedMultiplier)
-        let kept = SmoothScrollSupport.carry(carry, continuing: lines)
-        if isContinuous {
-            let points = SmoothScrollSupport.wholePixels(lines * pointsPerLine,
-                                                         carry: kept * pointsPerLine)
-            let wholeLines = points.pixels / pointsPerLine
-            return (ScrollWheelAxisDelta(line: Int64(wholeLines.rounded(.towardZero)),
-                                         point: Int64(points.pixels),
-                                         fixedPoint: wholeLines),
-                    points.carry / pointsPerLine)
+        // Quantise once in the receiver's units, then return the residual in lines.
+        let lines = delta.cappedLines(continuous: isContinuous, linesPerNotch: linesPerNotch)
+            * Double(speedMultiplier)
+        let units = isContinuous ? pointsPerLine : 1
+        let residual = SmoothScrollSupport.carry(carry, continuing: lines)
+        let step = SmoothScrollSupport.wholePixels(lines * units, carry: residual * units)
+        let delivered = step.pixels / units
+        return (.init(line: Int64(delivered),
+                      point: isContinuous ? Int64(step.pixels) : 0,
+                      fixedPoint: isContinuous ? delivered : 0), step.carry / units)
+    }
+
+    // A false result means the event moved neither axis far enough to emit.
+    static func applyLinear(to event: CGEvent, continuous: Bool, lines: Int, speed: Int,
+                            verticalCarry: inout Double, horizontalCarry: inout Double) -> Bool {
+        func quantize(_ input: ScrollWheelAxisDelta, _ carry: inout Double) -> ScrollWheelAxisDelta {
+            let result = linearDelta(input, isContinuous: continuous, linesPerNotch: lines,
+                                     speedMultiplier: speed, carry: carry)
+            carry = result.carry
+            return result.delta
         }
-        let wholeLines = SmoothScrollSupport.wholePixels(lines, carry: kept)
-        return (ScrollWheelAxisDelta(line: Int64(wholeLines.pixels), point: 0, fixedPoint: 0),
-                wholeLines.carry)
+
+        let y = ScrollWheelAxisDelta(event, axis: .vertical)
+        let x = ScrollWheelAxisDelta(event, axis: .horizontal)
+        let up = quantize(y, &verticalCarry)
+        let across = quantize(x, &horizontalCarry)
+        // A change of units can turn an existing fraction into whole pixels.
+        // Check both results for emission, but only write axes with fresh input.
+        guard !y.hasMovement && !x.hasMovement || up.hasMovement || across.hasMovement else { return false }
+        writeLinear(vertical: y.hasMovement ? up : nil, horizontal: x.hasMovement ? across : nil,
+                    to: event, isContinuous: continuous)
+        return true
     }
 
     /// Writes linear scrolling's fields into a wheel event; an axis passed as
@@ -493,14 +531,8 @@ extension ScrollWheelSupport {
         if let vertical { event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: vertical.line) }
         if let horizontal { event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: horizontal.line) }
         guard isContinuous else { return }
-        if let vertical {
-            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: vertical.point)
-            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: vertical.fixedPoint)
-        }
-        if let horizontal {
-            event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: horizontal.point)
-            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: horizontal.fixedPoint)
-        }
+        vertical?.writePrecision(to: event, axis: .vertical)
+        horizontal?.writePrecision(to: event, axis: .horizontal)
     }
 }
 
@@ -608,9 +640,12 @@ struct ScrollWheelHIDStageLedger {
         guard sourceProcessID != 0 else { return true }
         guard raw != 0 else { return false }
         let nanoseconds = EventTimestamp.nanoseconds(raw: raw, nowTicks: nowTicks, timebase: timebase)
-        return timestamps.contains { noted in
-            noted != 0 && (noted >= nanoseconds ? noted - nanoseconds : nanoseconds - noted) <= Self.tolerance
-        }
+        // Search recent arrivals first without assuming timestamp order.
+        let lower = nanoseconds > Self.tolerance ? nanoseconds - Self.tolerance : 1
+        let upper = min(nanoseconds, UInt64.max - Self.tolerance) + Self.tolerance
+        let range = lower...upper
+        return timestamps[..<next].reversed().contains(where: range.contains)
+            || timestamps[next...].reversed().contains(where: range.contains)
     }
 
     mutating func reset() {
@@ -642,19 +677,31 @@ final class ScrollWheelTargetCache {
     }
 
     private struct Snapshot {
-        let windows: [Window]
-        let target: Int?
+        let hit: Window?
+        let blockers: [CGRect]
         let point: CGPoint
         let resolvedAt: TimeInterval
 
-        func holds(_ point: CGPoint, now: TimeInterval) -> Bool {
-            guard now >= resolvedAt, now - resolvedAt < ScrollWheelTargetCache.resolveLifetime else { return false }
-            if point == self.point { return true }
-            guard target != nil else { return false }
-            return windows.firstIndex { $0.frame.contains(point) } == target
+        init(windows: [Window], point: CGPoint, resolvedAt: TimeInterval) {
+            self.point = point
+            self.resolvedAt = resolvedAt
+            // Only windows above the hit can invalidate it as the pointer moves.
+            guard let index = windows.firstIndex(where: { $0.frame.contains(point) }) else {
+                hit = nil
+                blockers = []
+                return
+            }
+            hit = windows[index]
+            blockers = windows[..<index].map(\.frame)
         }
 
-        var isOwn: Bool { target.map { windows[$0].isOwn } ?? false }
+        func holds(_ point: CGPoint, now: TimeInterval) -> Bool {
+            guard (0..<ScrollWheelTargetCache.resolveLifetime).contains(now - resolvedAt) else { return false }
+            if self.point == point { return true }
+            return hit?.frame.contains(point) == true && !blockers.contains { $0.contains(point) }
+        }
+
+        var isOwn: Bool { hit?.isOwn == true }
     }
 
     private let lock = NSLock()
@@ -666,9 +713,10 @@ final class ScrollWheelTargetCache {
     private var ownWindows: [OwnWindow] = []
     private var orderedWindowIDs: [CGWindowID] = []
     private var snapshot: Snapshot?
+    private var ignored = Set<CGWindowID>()
 
     var clickThroughWindowIDs: Set<CGWindowID> {
-        lock.withLock { Set(ownWindows.filter(\.ignoresMouseEvents).map(\.id)) }
+        lock.withLock { ignored }
     }
 
     init(ownProcessID: Int32, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
@@ -685,6 +733,7 @@ final class ScrollWheelTargetCache {
             generation &+= 1
             snapshot = nil
             if !enabled {
+                ignored.removeAll()
                 ownWindows = []
                 orderedWindowIDs = []
             }
@@ -695,6 +744,7 @@ final class ScrollWheelTargetCache {
     func update(ownWindows: [OwnWindow], orderedWindowIDs: [CGWindowID]) {
         lock.withLock {
             guard enabled, self.ownWindows != ownWindows || self.orderedWindowIDs != orderedWindowIDs else { return }
+            ignored = Set(ownWindows.lazy.filter(\.ignoresMouseEvents).map(\.id))
             self.ownWindows = ownWindows
             self.orderedWindowIDs = orderedWindowIDs
             generation &+= 1
@@ -711,13 +761,12 @@ final class ScrollWheelTargetCache {
             let state = lock.withLock { () -> (answer: Bool?, generation: UInt64, clickThrough: Set<CGWindowID>) in
                 guard enabled else { return (false, generation, []) }
                 if let snapshot, snapshot.holds(point, now: time) { return (snapshot.isOwn, generation, []) }
-                return (nil, generation, Set(ownWindows.filter(\.ignoresMouseEvents).map(\.id)))
+                return (nil, generation, ignored)
             }
             if let answer = state.answer { return answer }
             let windows = Self.windows(in: lookup(), ownProcessID: ownProcessID,
                                        clickThroughWindowIDs: state.clickThrough)
-            let resolved = Snapshot(windows: windows, target: windows.firstIndex { $0.frame.contains(point) },
-                                    point: point, resolvedAt: time)
+            let resolved = Snapshot(windows: windows, point: point, resolvedAt: time)
             let answer = lock.withLock { () -> Bool? in
                 guard enabled else { return false }
                 guard generation == state.generation else { return nil }

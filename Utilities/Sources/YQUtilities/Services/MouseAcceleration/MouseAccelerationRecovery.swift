@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Use transactional journal updates and stop matching at a second fallback device.
 
 import Darwin
 import Foundation
@@ -46,19 +47,22 @@ enum MouseAccelerationRecovery {
 
     static func record(_ entry: MouseAccelerationRecoveryEntry,
                        in journal: inout MouseAccelerationRecoveryJournal) -> Bool {
-        var updated = journal
-        updated.upsert(entry)
-        guard writeJournal(updated) else { return false }
-        journal = updated
-        return true
+        update(&journal) { $0.upsert(entry) }
     }
 
     static func remove(registryID: UInt64,
                        from journal: inout MouseAccelerationRecoveryJournal) -> Bool {
-        var updated = journal
-        updated.remove(registryID: registryID)
-        guard writeJournal(updated) else { return false }
-        journal = updated
+        update(&journal) { $0.remove(registryID: registryID) }
+    }
+
+    // Keep the in-memory view aligned with the durable journal even if
+    // the store refuses the change.
+    private static func update(_ journal: inout MouseAccelerationRecoveryJournal,
+                               edit: (inout MouseAccelerationRecoveryJournal) -> Void) -> Bool {
+        var candidate = journal
+        edit(&candidate)
+        guard writeJournal(candidate) else { return false }
+        journal = candidate
         return true
     }
 
@@ -149,12 +153,12 @@ enum MouseAccelerationRecovery {
             try? FileManager.default.removeItem(at: url)
             return MouseAccelerationRecoveryJournal(bootTime: bootTime, entries: [])
         }
-        let registryIDs = journal.entries.map(\.registryID)
-        guard Set(registryIDs).count == registryIDs.count,
-              journal.entries.allSatisfy({
-                  MouseAccelerationSupport.validatedRegistryID($0.registryID) != nil
-                      && MouseAccelerationSupport.isRestorableKey($0.key)
-              }) else { return nil }
+        var seen = Set<UInt64>()
+        for item in journal.entries {
+            guard MouseAccelerationSupport.validatedRegistryID(item.registryID) != nil,
+                  MouseAccelerationSupport.isRestorableKey(item.key),
+                  seen.insert(item.registryID).inserted else { return nil }
+        }
         return journal
     }
 
@@ -208,14 +212,15 @@ enum MouseAccelerationRecovery {
             return exact
         }
         guard entry.identity.canMatchAcrossRegistryIDs else { return nil }
-        let matches = services.filter { service in
-            guard isMouse(service),
-                  let registryID = registryID(of: service),
-                  !reservedRegistryIDs.contains(registryID),
-                  let liveIdentity = identity(of: service) else { return false }
-            return entry.identity.matches(liveIdentity)
+        var candidate: IOHIDServiceClient?
+        for service in services where isMouse(service) {
+            guard let id = registryID(of: service), !reservedRegistryIDs.contains(id),
+                  let identity = identity(of: service), entry.identity.matches(identity) else { continue }
+            // A second plausible recipient makes restoration unsafe.
+            guard candidate == nil else { return nil }
+            candidate = service
         }
-        return matches.count == 1 ? matches[0] : nil
+        return candidate
     }
 
     private static func storedValue(for key: String,

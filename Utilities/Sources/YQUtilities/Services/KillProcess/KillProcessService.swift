@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Reworked process snapshots, ordering and action scheduling.
 
 import AppKit
 import Darwin
@@ -64,13 +65,16 @@ final class KillProcessService: ObservableObject {
     /// otherwise.
     @Published private(set) var hasLoadedOnce = false
 
-    private let cacheLock = NSLock()
+    // Refresh admission and publication both run on the main queue.
     private var lastRefresh: TimeInterval = 0
     private let cacheFreshSeconds: TimeInterval = 3
 
-    private var restartObserver: NSObjectProtocol?
-    private var pendingRestartPID: pid_t?
-    private var pendingRestartURL: URL?
+    private struct Restart {
+        let pid: pid_t
+        let url: URL
+        let observer: NSObjectProtocol
+    }
+    private var pendingRestart: Restart?
 
     private init() {
         sortBy = SortBy(rawValue: UserDefaults.standard.string(forKey: DefaultsKey.killProcessSortBy) ?? "cpu") ?? .cpu
@@ -79,26 +83,23 @@ final class KillProcessService: ObservableObject {
     }
 
     var sortedEntries: [KillProcessEntry] {
+        // Select the column once. Equal metrics and names always use ascending PID.
         let ascending = sortAscending
-        return entries.sorted { lhs, rhs in
-            switch sortBy {
-            case .cpu:
-                return KillProcessSupport.numberComesBefore(lhs.cpuPercent, rhs.cpuPercent,
-                                                            lhsPID: lhs.pid, rhsPID: rhs.pid,
-                                                            ascending: ascending)
-            case .memory:
-                return KillProcessSupport.numberComesBefore(lhs.memoryBytes, rhs.memoryBytes,
-                                                            lhsPID: lhs.pid, rhsPID: rhs.pid,
-                                                            ascending: ascending)
-            case .name:
-                return KillProcessSupport.nameComesBefore(lhs.name, rhs.name,
-                                                          lhsPID: lhs.pid, rhsPID: rhs.pid,
-                                                          ascending: ascending)
-            case .pid:
-                return KillProcessSupport.numberComesBefore(Double(lhs.pid), Double(rhs.pid),
-                                                            lhsPID: lhs.pid, rhsPID: rhs.pid,
-                                                            ascending: ascending)
+        let metric: KeyPath<KillProcessEntry, Double>
+        switch sortBy {
+        case .name:
+            return entries.sorted {
+                KillProcessSupport.nameComesBefore($0.name, $1.name, lhsPID: $0.pid,
+                                                    rhsPID: $1.pid, ascending: ascending)
             }
+        case .pid:
+            return entries.sorted { ascending ? $0.pid < $1.pid : $0.pid > $1.pid }
+        case .memory: metric = \.memoryBytes
+        case .cpu: metric = \.cpuPercent
+        }
+        return entries.sorted {
+            KillProcessSupport.numberComesBefore($0[keyPath: metric], $1[keyPath: metric],
+                                                  lhsPID: $0.pid, rhsPID: $1.pid, ascending: ascending)
         }
     }
 
@@ -143,11 +144,7 @@ final class KillProcessService: ObservableObject {
             return
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
-        cacheLock.lock()
-        let fresh = !force && now - lastRefresh < cacheFreshSeconds
-        cacheLock.unlock()
-        guard !fresh else {
+        if !force && ProcessInfo.processInfo.systemUptime - lastRefresh < cacheFreshSeconds {
             completion?()
             return
         }
@@ -155,36 +152,64 @@ final class KillProcessService: ObservableObject {
         isRefreshing = true
         let grouped = groupRelated
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let rows = Self.snapshot(grouped: grouped)
-            DispatchQueue.main.async {
-                guard let self else {
-                    completion?()
-                    return
-                }
-                // A failed or empty `ps` call (transient - a timeout under
-                // load, a hiccup) must never wipe a list that was already
-                // showing good data; only a genuine snapshot replaces it.
-                if let rows {
-                    self.entries = rows
-                    self.hasLoadedOnce = true
-                }
-                self.isRefreshing = false
-                self.cacheLock.lock()
-                self.lastRefresh = ProcessInfo.processInfo.systemUptime
-                self.cacheLock.unlock()
+            let snapshot = Self.snapshot(grouped: grouped)
+            DispatchQueue.main.async { [weak self] in
+                self?.publish(snapshot)
                 completion?()
             }
         }
     }
 
+    private func publish(_ snapshot: [KillProcessEntry]?) {
+        // Keep the last good list through a failed read. Throttle retries too.
+        if let snapshot {
+            entries = snapshot
+            hasLoadedOnce = true
+        }
+        isRefreshing = false
+        lastRefresh = ProcessInfo.processInfo.systemUptime
+    }
+
     // MARK: - Kill
+
+    /// Resolve tree membership on the worker. A failed root identity check
+    /// aborts the entire request before reading the descendant table.
+    private enum Selection {
+        case targets([KillTarget])
+        case tree(KillTarget)
+
+        func resolve() -> [KillTarget]? {
+            switch self {
+            case .targets(let targets):
+                return targets
+            case .tree(let root):
+                guard KillProcessService.identityMatches(root) else { return nil }
+                let children = KillProcessService.descendants(of: root.pid)
+                var targets: [KillTarget] = []
+                for pid in children where !KillProcessService.isProtected(pid: pid) {
+                    if let child = KillProcessService.currentTarget(pid: pid) {
+                        targets.append(child)
+                    }
+                }
+                targets.reverse()
+                targets.append(root)
+                return targets
+            }
+        }
+    }
+
+    private func submit(_ selection: Selection, name: String, force: Bool,
+                        completion: (() -> Void)? = nil) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let targets = selection.resolve() else { return }
+            let removed = self.killBatch(targets, force: force, adminPromptProcessName: name)
+            self.finishKill(removed: removed, completion: completion)
+        }
+    }
 
     func kill(_ entry: KillProcessEntry, force: Bool) {
         guard !entry.isProtected, let target = Self.target(for: entry) else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let removed = self.killBatch([target], force: force, adminPromptProcessName: entry.name)
-            self.finishKill(removed: removed)
-        }
+        submit(.targets([target]), name: entry.name, force: force)
     }
 
     /// Kills a process identified by its pid, name, and kernel start time.
@@ -199,36 +224,21 @@ final class KillProcessService: ObservableObject {
             return
         }
         let target = KillTarget(pid: pid, startedAt: startedAt)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let removed = self.killBatch([target], force: force, adminPromptProcessName: name)
-            self.finishKill(removed: removed, completion: completion)
-        }
+        submit(.targets([target]), name: name, force: force, completion: completion)
     }
 
-    /// Kills every currently listed process sharing this exact name.
     func killAll(named name: String, force: Bool) {
-        let targets = entries.filter { $0.name == name && !$0.isProtected }
-            .compactMap(Self.target(for:))
-        guard !targets.isEmpty else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let removed = self.killBatch(targets, force: force, adminPromptProcessName: name)
-            self.finishKill(removed: removed)
+        let targets = entries.compactMap { row -> KillTarget? in
+            guard row.name == name, !row.isProtected else { return nil }
+            return Self.target(for: row)
         }
+        guard !targets.isEmpty else { return }
+        submit(.targets(targets), name: name, force: force)
     }
 
-    /// Kills a process together with every descendant, deepest first, so a
-    /// parent never outlives children it might otherwise try to restart.
     func killTree(_ entry: KillProcessEntry, force: Bool) {
         guard !entry.isProtected, let root = Self.target(for: entry) else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            guard Self.identityMatches(root) else { return }
-            let descendants = Self.descendants(of: entry.pid)
-                .filter { !Self.isProtected(pid: $0) }
-                .compactMap(Self.currentTarget(pid:))
-            let targets = Array(descendants.reversed()) + [root]
-            let removed = self.killBatch(targets, force: force, adminPromptProcessName: entry.name)
-            self.finishKill(removed: removed)
-        }
+        submit(.tree(root), name: entry.name, force: force)
     }
 
     /// Sends the direct-kill signal to every pid, then escalates every pid
@@ -341,49 +351,36 @@ final class KillProcessService: ObservableObject {
               let url = entry.bundleURL,
               let target = Self.target(for: entry) else { return }
         cancelPendingRestart()
-        pendingRestartPID = entry.pid
-        pendingRestartURL = url
-        restartObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let observer = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification,
             object: nil, queue: .main
         ) { [weak self] note in
-            guard let terminated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  terminated.processIdentifier == self?.pendingRestartPID else { return }
-            self?.completeRestart()
+            guard let self, let request = self.pendingRestart,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.processIdentifier == request.pid else { return }
+            self.cancelPendingRestart()
+            NSWorkspace.shared.openApplication(at: request.url, configuration: NSWorkspace.OpenConfiguration()) {
+                [weak self] _, _ in self?.refresh(force: true)
+            }
         }
+        pendingRestart = Restart(pid: entry.pid, url: url, observer: observer)
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Self.attemptDirectKill(target: target, force: false)
-            switch result {
+            switch Self.attemptDirectKill(target: target, force: false) {
+            case .killed, .alreadyGone: return
             case .failed, .needsAdmin, .stale:
-                DispatchQueue.main.async { self?.cancelPendingRestart() }
-            case .killed, .alreadyGone:
-                break
+                DispatchQueue.main.async { [weak self] in self?.cancelPendingRestart() }
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-            guard self?.pendingRestartPID == entry.pid else { return }
-            self?.cancelPendingRestart()
-        }
-    }
-
-    private func completeRestart() {
-        guard let url = pendingRestartURL else {
-            cancelPendingRestart()
-            return
-        }
-        cancelPendingRestart()
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, _ in
-            self?.refresh(force: true)
+            if self?.pendingRestart?.pid == entry.pid { self?.cancelPendingRestart() }
         }
     }
 
     private func cancelPendingRestart() {
-        if let restartObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(restartObserver)
-        }
-        restartObserver = nil
-        pendingRestartPID = nil
-        pendingRestartURL = nil
+        guard let request = pendingRestart else { return }
+        NSWorkspace.shared.notificationCenter.removeObserver(request.observer)
+        pendingRestart = nil
     }
 
     // MARK: - Protected Processes
@@ -444,67 +441,75 @@ final class KillProcessService: ObservableObject {
         return (grouped ? groupedByApp(rows) : rows).sorted { $0.cpuPercent > $1.cpuPercent }
     }
 
-    /// Lines look like "  437     1  12.5  20480 /System/Library/.../WindowServer".
-    private static func parsePS(_ output: String) -> [KillProcessEntry] {
-        var rows: [KillProcessEntry] = []
-        for line in output.split(separator: "\n").dropFirst() {
-            let columns = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
-            guard columns.count == 5,
-                  let pid = pid_t(columns[0]), pid > 0,
-                  let ppid = pid_t(columns[1]),
-                  let cpu = Double(columns[2])
-            else { continue }
-            let rss = Double(columns[3]) ?? 0
-            let commandPath = String(columns[4]).trimmingCharacters(in: .whitespaces)
-            let shortName = commandPath.contains("/")
-                ? (commandPath as NSString).lastPathComponent : commandPath
-            let running = NSRunningApplication(processIdentifier: pid)
-            let startedAt = currentStartTime(pid: pid,
-                                             expectedParent: ppid,
-                                             expectedPath: commandPath)
-            let isProt = isProtected(pid: pid, name: shortName, path: commandPath)
-                || startedAt == nil
-            rows.append(KillProcessEntry(
-                pid: pid,
-                ppid: ppid,
-                name: ResponsibleProcess.displayName(pid: pid, fallback: shortName),
-                path: commandPath,
-                cpuPercent: cpu,
-                memoryBytes: rss * 1024,
-                isRegularApp: running?.activationPolicy == .regular,
-                bundleURL: running?.bundleURL,
-                groupedCount: 1,
-                isProtected: isProt,
-                startedAt: startedAt))
+    /// Only the first four fields are space-delimited. The executable path
+    /// occupies the remainder and can itself contain spaces.
+    private struct Sample {
+        let pid: pid_t
+        let parent: pid_t
+        let path: String
+        let cpu: Double
+        let bytes: Double
+
+        init?(_ line: Substring) {
+            let fields = line.split(separator: " ", maxSplits: 4)
+            guard fields.count == 5, let process = pid_t(fields[0]), process > 0,
+                  let parent = pid_t(fields[1]), let percent = Double(fields[2]) else { return nil }
+            pid = process
+            self.parent = parent
+            cpu = percent
+            bytes = (Double(fields[3]) ?? 0) * 1024
+            path = fields[4].trimmingCharacters(in: .whitespaces)
         }
-        return rows
     }
 
-    /// Folds helper processes under the app responsible for them, summing
-    /// their CPU/memory - the same grouping `ProcessUsageService` applies to
-    /// the resource breakdown, reused here via `ResponsibleProcess`.
-    private static func groupedByApp(_ rows: [KillProcessEntry]) -> [KillProcessEntry] {
-        var byOwner: [pid_t: [KillProcessEntry]] = [:]
-        for row in rows {
-            byOwner[ResponsibleProcess.owner(of: row.pid), default: []].append(row)
+    private static func parsePS(_ output: String) -> [KillProcessEntry] {
+        output.split(separator: "\n").dropFirst().compactMap { line in
+            guard let sample = Sample(line) else { return nil }
+            let name = sample.path.contains("/") ? (sample.path as NSString).lastPathComponent : sample.path
+            let app = NSRunningApplication(processIdentifier: sample.pid)
+            let start = currentStartTime(pid: sample.pid, expectedParent: sample.parent, expectedPath: sample.path)
+            return entry(pid: sample.pid, parent: sample.parent, name: name, path: sample.path,
+                         cpu: sample.cpu, bytes: sample.bytes, count: 1, app: app, start: start)
         }
-        return byOwner.compactMap { owner, members in
-            guard let primary = members.first(where: { $0.pid == owner }) else { return nil }
-            let running = NSRunningApplication(processIdentifier: owner)
-            let isProt = isProtected(pid: owner, name: primary.name, path: primary.path)
-                || primary.startedAt == nil
-            return KillProcessEntry(
-                pid: owner,
-                ppid: primary.ppid,
-                name: ResponsibleProcess.displayName(pid: owner, fallback: primary.name),
-                path: primary.path,
-                cpuPercent: members.reduce(0) { $0 + $1.cpuPercent },
-                memoryBytes: members.reduce(0) { $0 + $1.memoryBytes },
-                isRegularApp: running?.activationPolicy == .regular,
-                bundleURL: running?.bundleURL,
-                groupedCount: members.count,
-                isProtected: isProt,
-                startedAt: primary.startedAt)
+    }
+
+    private static func entry(pid: pid_t, parent: pid_t, name: String, path: String,
+                              cpu: Double, bytes: Double, count: Int,
+                              app: NSRunningApplication?, start: UInt64?) -> KillProcessEntry {
+        let protected = isProtected(pid: pid, name: name, path: path) || start == nil
+        return KillProcessEntry(
+            pid: pid, ppid: parent, name: ResponsibleProcess.displayName(pid: pid, fallback: name),
+            path: path, cpuPercent: cpu, memoryBytes: bytes, isRegularApp: app?.activationPolicy == .regular,
+            bundleURL: app?.bundleURL, groupedCount: count, isProtected: protected, startedAt: start)
+    }
+
+    /// Helpers may precede the owner. Retain only the owner's identity and
+    /// running totals, so grouping never needs a second list of all helpers.
+    private struct Group {
+        var primary: KillProcessEntry?
+        var cpu = 0.0
+        var bytes = 0.0
+        var count = 0
+
+        mutating func include(_ row: KillProcessEntry, owner: pid_t) {
+            if row.pid == owner && primary == nil { primary = row }
+            cpu += row.cpuPercent
+            bytes += row.memoryBytes
+            count += 1
+        }
+    }
+
+    private static func groupedByApp(_ rows: [KillProcessEntry]) -> [KillProcessEntry] {
+        var groups = [pid_t: Group]()
+        for row in rows {
+            let owner = ResponsibleProcess.owner(of: row.pid)
+            groups[owner, default: Group()].include(row, owner: owner)
+        }
+        return groups.values.compactMap { group in
+            guard let owner = group.primary else { return nil }
+            return entry(pid: owner.pid, parent: owner.ppid, name: owner.name, path: owner.path,
+                         cpu: group.cpu, bytes: group.bytes, count: group.count,
+                         app: NSRunningApplication(processIdentifier: owner.pid), start: owner.startedAt)
         }
     }
 }

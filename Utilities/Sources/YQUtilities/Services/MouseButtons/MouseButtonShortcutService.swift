@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 2026-12-20. Centralise event mask changes and drain transitions for presses in flight.
 
 import AppKit
 import ApplicationServices
@@ -168,38 +169,44 @@ final class MouseButtonShortcutService: ObservableObject {
         syncWithPreferences()
     }
 
+    // A mask change and a normal stop both keep the old tap until the
+    // last claimed Up. Only a mask change requests a replacement.
+    private func retireWhenReleased(restart: Bool) {
+        setWheelInterest(false)
+        restartAfterDrain = restart
+        guard tap != nil, !consumedButtons.isEmpty else {
+            tearDownTap()
+            return
+        }
+        isDraining = true
+        isRunning = false
+    }
+
+    private func setWheelInterest(_ interested: Bool) {
+        Self.hasActiveSideWheelInterest = interested
+        MouseAppExceptions.shared.setSourceTracking(interested, for: .buttonShortcuts)
+    }
+
     private func start() {
-        if tap != nil, tapIncludesSideWheel != wantsSideWheelEvents {
+        if tap != nil && tapIncludesSideWheel != wantsSideWheelEvents {
             if !consumedButtons.isEmpty {
-                Self.hasActiveSideWheelInterest = false
-                MouseAppExceptions.shared.setSourceTracking(false, for: .buttonShortcuts)
-                isDraining = true
-                restartAfterDrain = true
-                isRunning = false
+                retireWhenReleased(restart: true)
                 return
             }
             tearDownTap()
         }
-        guard tap == nil else {
-            Self.hasActiveSideWheelInterest = wantsSideWheelEvents
-            MouseAppExceptions.shared.setSourceTracking(wantsSideWheelEvents, for: .buttonShortcuts)
-            isRunning = true
-            return
-        }
-        guard AXIsProcessTrusted() else {
-            Self.hasActiveSideWheelInterest = false
-            MouseAppExceptions.shared.setSourceTracking(false, for: .buttonShortcuts)
-            isRunning = false
-            return
-        }
+        if tap == nil { installTap() }
+        setWheelInterest(tap != nil && wantsSideWheelEvents)
+        isRunning = tap != nil
+    }
+
+    private func installTap() {
+        guard AXIsProcessTrusted() else { return }
         // The session tap runs after the HID-level navigation tap, which
         // already lets a button this feature claims pass through whole.
-        var mask = (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
-            | (CGEventMask(1) << CGEventType.otherMouseUp.rawValue)
-            | (CGEventMask(1) << CGEventType.otherMouseDragged.rawValue)
-        if wantsSideWheelEvents {
-            mask |= CGEventMask(1) << CGEventType.scrollWheel.rawValue
-        }
+        var types: [CGEventType] = [.otherMouseDown, .otherMouseUp, .otherMouseDragged]
+        if wantsSideWheelEvents { types.append(.scrollWheel) }
+        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         guard let tap = MainHandledTap.create(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -213,9 +220,6 @@ final class MouseButtonShortcutService: ObservableObject {
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
             tapIncludesSideWheel = false
-            Self.hasActiveSideWheelInterest = false
-            MouseAppExceptions.shared.setSourceTracking(false, for: .buttonShortcuts)
-            isRunning = false
             return
         }
         self.tap = tap
@@ -224,32 +228,14 @@ final class MouseButtonShortcutService: ObservableObject {
         runLoopSource = source
         MainHandledTap.serve(source)
         CGEvent.tapEnable(tap: tap, enable: true)
-        Self.hasActiveSideWheelInterest = wantsSideWheelEvents
-        MouseAppExceptions.shared.setSourceTracking(wantsSideWheelEvents, for: .buttonShortcuts)
-        isRunning = true
     }
 
     private func stop() {
-        Self.hasActiveSideWheelInterest = false
-        MouseAppExceptions.shared.setSourceTracking(false, for: .buttonShortcuts)
-        restartAfterDrain = false
-        // A button whose Down this tap consumed must have its Up consumed by
-        // the same tap, or the app under the pointer receives half a click.
-        // With a claimed button still physically held, the tap stays alive
-        // in drain mode until the release arrives (handle() finishes the
-        // teardown), instead of dying between the halves. This also covers
-        // ending a capture right after the first press.
-        if !consumedButtons.isEmpty, tap != nil {
-            isDraining = true
-            isRunning = false
-            return
-        }
-        tearDownTap()
+        retireWhenReleased(restart: false)
     }
 
     private func tearDownTap(replayPendingSpacesPress: Bool = true) {
-        Self.hasActiveSideWheelInterest = false
-        MouseAppExceptions.shared.setSourceTracking(false, for: .buttonShortcuts)
+        setWheelInterest(false)
         // A press still held back has to go back to the app before the tap
         // holding it disappears, or that click is simply lost.
         if replayPendingSpacesPress {
@@ -384,25 +370,18 @@ final class MouseButtonShortcutService: ObservableObject {
             }
         }
 
-        // Up and Drag follow their Down's decision, so a mapping edited
-        // mid-press can never split a gesture in half.
-        guard consumedButtons.contains(button) else {
-            return Unmanaged.passUnretained(event)
+        // Only the release can relinquish ownership, even when Settings
+        // has stopped capture or deleted the binding in the meantime.
+        guard type == .otherMouseUp else {
+            return consumedButtons.contains(button) ? nil : Unmanaged.passUnretained(event)
         }
-        if type == .otherMouseUp {
-            consumedButtons.remove(button)
-            // The drain existed only for this release; finishing outside the
-            // callback keeps the mach port teardown off the tap's own stack.
-            if isDraining, consumedButtons.isEmpty {
-                let shouldRestart = restartAfterDrain
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.isDraining, self.consumedButtons.isEmpty else { return }
-                    self.tearDownTap()
-                    if shouldRestart {
-                        self.syncWithPreferences()
-                    }
-                }
-            }
+        guard consumedButtons.remove(button) != nil else { return Unmanaged.passUnretained(event) }
+        guard isDraining, consumedButtons.isEmpty else { return nil }
+        let shouldRestart = restartAfterDrain
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isDraining, self.consumedButtons.isEmpty else { return }
+            self.tearDownTap()
+            if shouldRestart { self.syncWithPreferences() }
         }
         return nil
     }
@@ -495,35 +474,36 @@ final class MouseButtonShortcutService: ObservableObject {
     /// annotated stage, after this session tap, so a tick taken here never
     /// reaches them.
     private func handleSideWheel(_ event: CGEvent) -> Unmanaged<CGEvent>? {
-        if AppSwitcher.shared.scrollNavigationActive {
+        guard !AppSwitcher.shared.scrollNavigationActive, Self.hasActiveSideWheelInterest, !isDraining else {
             return Unmanaged.passUnretained(event)
         }
-        guard Self.hasActiveSideWheelInterest,
-              !isDraining,
-              event.getIntegerValueField(.eventSourceUserData) != ScrollWheelSupport.syntheticTag,
-              event.getIntegerValueField(.eventSourceUserData) != ScrollWheelSupport.horizontalRedirectTag,
-              let input = sideWheelInput(for: event) else {
-            return Unmanaged.passUnretained(event)
-        }
-        let timestamp = UInt64(event.timestamp)
+        let tag = event.getIntegerValueField(.eventSourceUserData)
+        guard tag != ScrollWheelSupport.syntheticTag, tag != ScrollWheelSupport.horizontalRedirectTag,
+              let input = sideWheelInput(for: event) else { return Unmanaged.passUnretained(event) }
+
+        // A capture is independent of mappings. An excluded or unmapped
+        // packet outside capture must not extend the burst.
+        let binding: GlobalShortcut?
         if isCapturing {
-            guard sideWheelGesture.shouldFire(input, at: timestamp) else { return nil }
-            // Report after the tap callback returns so Settings can stop and
-            // tear down this tap without invalidating its current stack.
+            binding = nil
+        } else {
+            guard let shortcut = mappings[input],
+                  !MouseAppExceptions.shared.excludesActionTarget(
+                    .buttonShortcuts, at: event.location,
+                    sourceProcessID: event.getIntegerValueField(.eventSourceUnixProcessID))
+            else { return Unmanaged.passUnretained(event) }
+            binding = shortcut
+        }
+        guard sideWheelGesture.shouldFire(input, at: UInt64(event.timestamp)) else { return nil }
+        if let binding {
+            post(binding)
+        } else {
+            // The Settings row can tear down the tap as soon as it hears.
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCapturing else { return }
                 self.lastInputSeen = input
             }
-            return nil
         }
-        guard let shortcut = mappings[input] else { return Unmanaged.passUnretained(event) }
-        let sourceProcessID = event.getIntegerValueField(.eventSourceUnixProcessID)
-        if MouseAppExceptions.shared.excludesActionTarget(
-            .buttonShortcuts, at: event.location, sourceProcessID: sourceProcessID) {
-            return Unmanaged.passUnretained(event)
-        }
-        guard sideWheelGesture.shouldFire(input, at: timestamp) else { return nil }
-        post(shortcut)
         return nil
     }
 
