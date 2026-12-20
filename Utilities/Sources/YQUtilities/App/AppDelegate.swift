@@ -1090,29 +1090,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         removePopoverDismissMonitor()
         popoverCloseIsAppRequested = true
         popoverIsClosing = true
-        popover.animates = false
-        popover.close()
-        popover.animates = true
+        closePopoverWithoutAnimation()
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self, weak button] in
             guard let self else {
                 MenuPanelFocus.shared.setSwitchingMetricAnchor(false)
                 return
             }
-            guard let button else {
+            func finishSwitch() {
                 self.popoverIsSwitchingAnchor = false
                 MenuPanelFocus.shared.setSwitchingMetricAnchor(false)
-                if !self.popover.isShown {
-                    self.statusController.setMicBadgeHeld(false)
-                    self.endPanelActivationTracking()
-                }
+            }
+
+            if let button {
+                MenuPanelFocus.shared.focus(detailKind)
+                self.showPopover(anchor: button, anchorRect: anchorRect, animate: false, activate: false)
+                // Keep the hold through the presentation callbacks.
+                DispatchQueue.main.async { finishSwitch() }
                 return
             }
-            MenuPanelFocus.shared.focus(detailKind)
-            self.showPopover(anchor: button, anchorRect: anchorRect, animate: false, activate: false)
-            DispatchQueue.main.async {
-                self.popoverIsSwitchingAnchor = false
-                MenuPanelFocus.shared.setSwitchingMetricAnchor(false)
-            }
+
+            finishSwitch()
+            guard !self.popover.isShown else { return }
+            self.statusController.setMicBadgeHeld(false)
+            self.endPanelActivationTracking()
         }
     }
 

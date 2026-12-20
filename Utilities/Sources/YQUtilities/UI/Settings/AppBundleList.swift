@@ -150,29 +150,22 @@ struct AppBundleList<Accessory: View>: View {
 
     private var appPickerSheet: some View {
         let listed = Set(bundleIDs)
+        func dismissPicker() { showingAppPicker = false }
+
+        // A running app may already have an identity. Resolve files only as
+        // a fallback and enforce the same policy on both selection paths.
+        func select(_ url: URL, explicitIdentity: String? = nil) {
+            dismissPicker()
+            guard let identity = explicitIdentity ?? MouseAppExceptionSupport.pickedIdentity(for: url),
+                  acceptsExecutables || !MouseAppExceptionSupport.isExecutablePathIdentity(identity) else { return }
+            onAdd(identity)
+        }
+
         return AppPickerView(canBrowseApplications: reachesEveryApp,
-                             acceptsExecutables: acceptsExecutables) {
-            showingAppPicker = false
-        } onSelect: { url in
-            // Closed first: a file with nothing to be named by is nothing to
-            // add, but the sheet still did its job and has to go away.
-            showingAppPicker = false
-            // What the picked file will be reported as once it runs (#1009),
-            // which is a bundle identifier or a path depending on the file,
-            // never on which of the two the sheet was pointed at. A list that
-            // takes only apps drops a path rather than storing an entry its
-            // own matcher would ignore.
-            guard let identity = MouseAppExceptionSupport.pickedIdentity(for: url),
-                  acceptsExecutables
-                      || !MouseAppExceptionSupport.isExecutablePathIdentity(identity) else { return }
-            onAdd(identity)
-        } onSelectApp: { app in
-            showingAppPicker = false
-            guard let identity = app.explicitIdentity ?? MouseAppExceptionSupport.pickedIdentity(for: app.url),
-                  acceptsExecutables
-                      || !MouseAppExceptionSupport.isExecutablePathIdentity(identity) else { return }
-            onAdd(identity)
-        } loadApps: {
+                             acceptsExecutables: acceptsExecutables,
+                             onCancel: dismissPicker,
+                             onSelect: { select($0) },
+                             onSelectApp: { select($0.url, explicitIdentity: $0.explicitIdentity) }) {
             InstalledApps.installedBundleApplications(excluding: listed,
                                                        includeRunningApplications: reachesEveryApp,
                                                        acceptsExecutables: acceptsExecutables)

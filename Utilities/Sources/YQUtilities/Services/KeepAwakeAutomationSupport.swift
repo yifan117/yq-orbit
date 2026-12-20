@@ -50,19 +50,21 @@ enum KeepAwakeAutomationSupport {
     /// while docked. On confirmed battery power the cutoff needs no display list.
     static func lidSleepIsAllowed(systemAllowsSleep: Bool?, externalDisplayConnected: Bool?,
                                   connectedToPower: Bool?, assertions: [[String: Any]]?) -> Bool {
-        guard systemAllowsSleep == true, let assertions,
-              connectedToPower == false || externalDisplayConnected == false else { return false }
-        return !assertions.contains { assertion in
-            switch assertion["AssertType"] as? String {
-            case "UserIsActive", "DisplayWake", "PreventSystemSleep", nil: break
-            default: return false
-            }
-            let appliesToLid = assertion["AppliesOnLidClose"] as? Bool == true
-                || assertion["ProcessingHotPlug"] as? Bool == true
-            // Missing levels on a lid-specific assertion are not proof that
-            // the protection is inactive. Released assertions have level zero.
-            return appliesToLid && assertion["AssertLevel"] as? Int != 0
-        }
+        guard systemAllowsSleep == true, let assertions else { return false }
+        // A confirmed negative on either input rules out powered docking.
+        guard connectedToPower == false || externalDisplayConnected == false else { return false }
+        return !assertions.contains(where: blocksLidSleep)
+    }
+
+    private static let lidWakeTypes: Set<String> = ["UserIsActive", "DisplayWake", "PreventSystemSleep"]
+
+    private static func blocksLidSleep(_ assertion: [String: Any]) -> Bool {
+        // Ignore known idle-only types. Untyped assertions can still carry lid flags.
+        if let type = assertion["AssertType"] as? String, !lidWakeTypes.contains(type) { return false }
+        let appliesToLid = assertion["AppliesOnLidClose"] as? Bool == true
+            || assertion["ProcessingHotPlug"] as? Bool == true
+        // Only an explicit zero proves that a lid assertion was released.
+        return appliesToLid && assertion["AssertLevel"] as? Int != 0
     }
 
     static func isScreenLocked(sessionDictionary: [String: Any]?) -> Bool {

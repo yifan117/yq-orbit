@@ -211,19 +211,8 @@ struct QuickLauncherView: View {
     /// tile in view.
     @ViewBuilder private var grid: some View {
         if let notchSize, !launcher.isEditing {
-            let rows = NotchLayout.railRows(count: launcher.visibleItems.count,
-                                            perRow: NotchLayout.railCapacity(width: notchSize.width, itemWidth: NotchLayout.toolWidth,
-                                                                             spacing: NotchLayout.toolSpacing),
-                                            rowHeight: NotchLayout.toolHeight, spacing: NotchLayout.toolSpacing, height: notchSize.height)
-            let titleInset = NotchLayout.toolTitleInset(count: launcher.visibleItems.count, rows: rows, width: notchSize.width)
-            NotchRail(items: launcher.visibleItems, rows: rows, itemWidth: NotchLayout.toolWidth, width: notchSize.width,
-                      spacing: NotchLayout.toolSpacing, leastSpacing: NotchLayout.toolLeastSpacing,
-                      rowSpacing: NotchLayout.toolSpacing,
-                      scrollTarget: launcher.keyboardIndex.flatMap { index in
-                          launcher.visibleItems.indices.contains(index) ? launcher.visibleItems[index].id : nil
-                      }) { item in
-                cell(item, titleInset: titleInset).frame(height: NotchLayout.toolHeight)
-            }
+            // Resolve sizing and keyboard focus against the same visible list.
+            toolRail(launcher.visibleItems, size: notchSize)
         } else {
             LazyVGrid(columns: columns, spacing: notchSize == nil ? 10 : 6) {
                 ForEach(launcher.visibleItems) { item in
@@ -235,6 +224,21 @@ struct QuickLauncherView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func toolRail(_ items: [QuickLauncherItem], size: CGSize) -> some View {
+        let spacing = NotchLayout.toolSpacing
+        let capacity = NotchLayout.railCapacity(width: size.width, itemWidth: NotchLayout.toolWidth,
+                                               spacing: spacing)
+        let rows = NotchLayout.railRows(count: items.count, perRow: capacity, rowHeight: NotchLayout.toolHeight,
+                                        spacing: spacing, height: size.height)
+        let titleInset = NotchLayout.toolTitleInset(count: items.count, rows: rows, width: size.width)
+        let target = launcher.keyboardIndex.flatMap { items.indices.contains($0) ? items[$0].id : nil }
+        return NotchRail(items: items, rows: rows, itemWidth: NotchLayout.toolWidth, width: size.width,
+                         spacing: spacing, leastSpacing: NotchLayout.toolLeastSpacing,
+                         rowSpacing: spacing, scrollTarget: target) { item in
+            cell(item, titleInset: titleInset).frame(height: NotchLayout.toolHeight)
         }
     }
 

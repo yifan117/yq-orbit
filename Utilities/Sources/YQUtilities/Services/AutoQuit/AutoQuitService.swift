@@ -381,23 +381,23 @@ final class AutoQuitService: ObservableObject {
         let windows = standardWindows(of: appElement, pid: pid, deadline: deadline) { window in
             if watch(window: window, observer: observer, refcon: refcon, deadline: deadline) { watchedWindows += 1 }
         }.windows
-        // The window-server scan is only needed when Accessibility handed us
-        // nothing.
+        updateWindowWatch(pid: pid, windows: windows, watchedWindows: watchedWindows, deadline: deadline)
+    }
+
+    private func updateWindowWatch(pid: pid_t, windows: [AXUIElement], watchedWindows: Int,
+                                   deadline: TimeInterval) {
+        // A server-only window establishes eligibility but still lacks a destroy notification.
         let serverWindow = windows.isEmpty ? hasWindowServerUserWindow(pid: pid) : nil
         let foundUserWindow = !windows.isEmpty || serverWindow == true
-        if foundUserWindow {
-            hadWindows[pid] = true
-        }
-        // Every user window needs a destroy notification. Accessibility can
-        // list none despite the window server seeing one, or an individual
-        // registration can fail after the list succeeds. An app that has never
-        // yet shown any window also retries during its initial watch window so
-        // apps creating windows asynchronously on launch are caught.
-        if ProcessInfo.processInfo.systemUptime >= deadline
-            || AutoQuitSupport.needsWindowWatchRetry(registeredWindows: watchedWindows,
-                                                     listedWindows: windows.count,
-                                                     foundUserWindow: foundUserWindow,
-                                                     hadPriorWindows: hadWindows[pid] == true) {
+        if foundUserWindow { hadWindows[pid] = true }
+
+        // Check the budget after the fallback lookup. A partial scan can look fully covered.
+        let expired = ProcessInfo.processInfo.systemUptime >= deadline
+        let needsRetry = expired || AutoQuitSupport.needsWindowWatchRetry(registeredWindows: watchedWindows,
+                                                                         listedWindows: windows.count,
+                                                                         foundUserWindow: foundUserWindow,
+                                                                         hadPriorWindows: hadWindows[pid] == true)
+        if needsRetry {
             scheduleWindowWatchRetry(pid: pid)
         } else {
             windowWatchRetries[pid] = nil
@@ -405,26 +405,27 @@ final class AutoQuitService: ObservableObject {
     }
 
     private func scheduleWindowWatchRetry(pid: pid_t) {
-        var retry = windowWatchRetries[pid]
+        let retry = windowWatchRetries[pid]
             ?? WindowWatchRetryState(origin: .now(), attemptsScheduled: 0, pendingTimerID: nil)
         guard retry.pendingTimerID == nil,
               retry.attemptsScheduled < Self.windowWatchRetryOffsets.count else { return }
+
+        // Reserve the attempt before enqueueing. Late callbacks never move the round's origin.
         let attempt = retry.attemptsScheduled
         let timerID = UUID()
-        retry.attemptsScheduled += 1
-        retry.pendingTimerID = timerID
-        windowWatchRetries[pid] = retry
-        DispatchQueue.main.asyncAfter(
-            deadline: retry.origin + Self.windowWatchRetryOffsets[attempt]
-        ) { [weak self] in
-            guard let self, self.running,
-                  var retry = self.windowWatchRetries[pid],
-                  retry.pendingTimerID == timerID,
-                  let observer = self.observers[pid] else { return }
-            retry.pendingTimerID = nil
-            self.windowWatchRetries[pid] = retry
-            self.refreshWindows(pid: pid, observer: observer)
+        windowWatchRetries[pid] = WindowWatchRetryState(
+            origin: retry.origin, attemptsScheduled: attempt + 1, pendingTimerID: timerID)
+        DispatchQueue.main.asyncAfter(deadline: retry.origin + Self.windowWatchRetryOffsets[attempt]) { [weak self] in
+            self?.retryWindowWatch(pid: pid, timerID: timerID)
         }
+    }
+
+    private func retryWindowWatch(pid: pid_t, timerID: UUID) {
+        // A change of Space or successful scan may already have retired this timer.
+        guard running, let retry = windowWatchRetries[pid], retry.pendingTimerID == timerID,
+              let observer = observers[pid] else { return }
+        windowWatchRetries[pid]?.pendingTimerID = nil
+        refreshWindows(pid: pid, observer: observer)
     }
 
     private func rearmWindowWatchRetries() {

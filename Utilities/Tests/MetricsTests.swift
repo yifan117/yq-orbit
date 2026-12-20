@@ -302,6 +302,7 @@ struct MetricsTests {
                 OrbitSettingsRegressionTests.run(suite)
                 OrbitStatusRegressionTests.run(suite)
                 OrbitSystemuiRegressionTests.run(suite)
+                OrbitAnchorsRegressionTests.run(suite)
             }),
             ("feature-hub-layout", { FeatureHubLayoutTests.run(suite) }),
             ("display-restoration", {
@@ -415,6 +416,7 @@ struct MetricsTests {
                 MenuPanelToggleLabelContract.run(suite)
                 KeepAwakeLidSleepTests.run { suite.expect($0, $1) }
                 KeepAwakeTimerHandoffTests.run { suite.expect($0, $1) }
+                OrbitHousekeepingRegressionTests.run(suite)
             }),
             ("wallpaper", {
                 WallpaperContract.run(suite)
