@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 // YQ modification 2026-12-20 — Share lane transactions, preview candidate cuts and seek through one time map.
 
 import AVFoundation
@@ -350,26 +351,24 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     }
 
     private func documentDidChange(from previous: RecorderEditDocument) {
-        // Undo, a look or a preset can take the selected zoom away. A
-        // selection left pointing at nothing turns aiming into a click that
-        // does nothing; clearing it also ends aiming and restores the preview.
-        if let selectedZoomID, zoom(selectedZoomID) == nil { self.selectedZoomID = nil }
-        // The same goes for a blur whose area is being drawn.
-        if let selectedBlurID, !document.blurs.contains(where: { $0.id == selectedBlurID }) {
-            self.selectedBlurID = nil
+        // Restoring history can remove a picker target even when undo is suppressed.
+        func reconcileSelection() {
+            if let id = selectedZoomID, zoom(id) == nil { selectedZoomID = nil }
+            guard let id = selectedBlurID, !document.blurs.contains(where: { $0.id == id }) else { return }
+            selectedBlurID = nil
             endPickingBlurArea()
         }
+
+        reconcileSelection()
         guard !suppressUndo, previous != document else { return }
         undoStack.append(previous)
         redoStack.removeAll()
         persist()
-        if previous.affectsTiming(document) {
-            rebuildComposition()
-        } else if previous.affectsAudio(document) {
-            applyAudioMix()
-        } else if previous.affectsPicture(document) {
-            rebuildPreview()
-        }
+
+        // Compound edits run only the highest-priority update.
+        if previous.affectsTiming(document) { return rebuildComposition() }
+        if previous.affectsAudio(document) { return applyAudioMix() }
+        if previous.affectsPicture(document) { rebuildPreview() }
     }
 
     /// The preview is the export, one frame at a time: the same composer draws
@@ -488,31 +487,32 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     }
 
     func savePreset(named name: String) {
-        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, !isUpdatingPreset else { return }
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isUpdatingPreset, !title.isEmpty else { return }
         isUpdatingPreset = true
         let snapshot = document
         let store = RecorderPresetImageStore()
         Task { @MainActor [weak self] in
-            let images = await Task.detached(priority: .userInitiated) {
+            let captured = await Task.detached(priority: .userInitiated) {
                 store.capture(snapshot.images)
             }.value
-            guard let self else {
-                if let images { store.remove(images) }
+            let editor = self
+            editor?.isUpdatingPreset = false
+            guard let captured else {
+                editor?.reportPresetImageFailure()
                 return
             }
-            self.isUpdatingPreset = false
-            guard let images else {
-                self.reportPresetImageFailure()
-                return
+
+            // Transfer ownership only on a successful commit. A closed
+            // editor and a failed write share the same rollback.
+            if let editor {
+                var preset = snapshot
+                preset.images = captured
+                editor.loadEditPresets()
+                if editor.savePreset(named: title, document: preset) { return }
             }
-            var prepared = snapshot
-            prepared.images = images
-            self.loadEditPresets()
-            if !self.savePreset(named: clean, document: prepared) {
-                store.remove(images)
-                self.reportPresetImageFailure()
-            }
+            store.remove(captured)
+            editor?.reportPresetImageFailure()
         }
     }
 
@@ -973,25 +973,24 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     }
 
     func selectLaneItem(_ kind: RecorderZoomLane.Kind, id: UUID?) {
-        switch kind {
-        case .zoom:
-            selectedZoomID = id
-        case .text:
-            selectedTextID = id
-        case .image:
-            selectedImageID = id
-        case .blur:
-            selectedBlurID = id
+        func set(_ lane: RecorderZoomLane.Kind, to value: UUID?) {
+            switch lane {
+            case .zoom: selectedZoomID = value
+            case .text: selectedTextID = value
+            case .image: selectedImageID = value
+            case .blur: selectedBlurID = value
+            }
         }
+
+        // Publish the target first. Clearing a single lane leaves the cut
+        // and other lanes alone, while a new selection is exclusive.
+        set(kind, to: id)
         if id != nil {
             cutSelection = nil
-            if kind != .zoom { selectedZoomID = nil }
-            if kind != .text { selectedTextID = nil }
-            if kind != .image { selectedImageID = nil }
-            if kind != .blur { selectedBlurID = nil }
+            for lane in [RecorderZoomLane.Kind.zoom, .text, .image, .blur] where lane != kind {
+                set(lane, to: nil)
+            }
         }
-        // Drawing an area belongs to the blur that was selected; once that
-        // selection is gone, so is the drawing.
         if selectedBlurID == nil { endPickingBlurArea() }
     }
 
@@ -1514,19 +1513,21 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
             QuickToolHUD.show(icon: "record.circle", message: strings.exportFailed)
             return
         }
-        run(.gif, to: destination, rememberDestination: false) { [weak self] url in
+
+        let publish: (URL) -> Void = { [weak self] url in
             guard let self else { return }
             let publication = self.model.beginClipboardPublication()
-            // A long recording's GIF takes a while to check, so it goes on
-            // the pasteboard's own lane instead of the main thread.
+            // Check cancellation both before decoding and at the point
+            // where the pasteboard would be replaced.
+            let allowed = { !publication.isCancelled }
             GeneralPasteboardAccess.shared.async({
-                guard !publication.isCancelled else { return false }
-                return RecorderGIFClipboard.publish(fileURL: url) { !publication.isCancelled }
-            }) { [weak self] published in
+                allowed() && RecorderGIFClipboard.publish(fileURL: url, shouldPublish: allowed)
+            }, then: { [weak self] published in
                 guard let self, self.model.completeClipboardPublication(publication) else { return }
                 self.finishClipboardPublication(published, deletesRecording: deletesRecording)
-            }
+            })
         }
+        run(.gif, to: destination, rememberDestination: false, onSuccess: publish)
     }
 
     func copyAndDelete() {
@@ -1599,28 +1600,37 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
     }
 
     private func copyDestination(fileExtension: String) -> URL? {
-        let manager = FileManager.default
-        guard let base = manager.urls(for: .cachesDirectory, in: .userDomainMask).first,
-              let bundleID = Bundle.main.bundleIdentifier
-        else { return nil }
-        let folder = base.appendingPathComponent(bundleID, isDirectory: true)
+        let files = FileManager.default
+        guard let cache = files.urls(for: .cachesDirectory, in: .userDomainMask).first,
+              let identifier = Bundle.main.bundleIdentifier else { return nil }
+        let folder = cache.appendingPathComponent(identifier, isDirectory: true)
             .appendingPathComponent("Copied Recordings", isDirectory: true)
-        guard (try? manager.createDirectory(at: folder, withIntermediateDirectories: true)) != nil
-        else { return nil }
-        if let files = try? manager.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: [.contentModificationDateKey]) {
-            let cutoff = Date().addingTimeInterval(-24 * 3600)
-            for file in files where (try? file.resourceValues(
-                forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantFuture < cutoff {
-                try? manager.removeItem(at: file)
-            }
+        do {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        } catch {
+            return nil
         }
-        let name = ScreenshotSupport.fileName(prefix: strings.fileNamePrefix,
-                                              date: Date(), fileExtension: fileExtension)
-        let unique = ScreenshotSupport.uniqueFileName(name) { candidate in
-            manager.fileExists(atPath: folder.appendingPathComponent(candidate).path)
+
+        removeExpiredCopies(in: folder, using: files)
+        let proposed = ScreenshotSupport.fileName(prefix: strings.fileNamePrefix,
+                                                  date: Date(), fileExtension: fileExtension)
+        let available = ScreenshotSupport.uniqueFileName(proposed) {
+            files.fileExists(atPath: folder.appendingPathComponent($0).path)
         }
-        return folder.appendingPathComponent(unique)
+        return folder.appendingPathComponent(available)
+    }
+
+    private func removeExpiredCopies(in folder: URL, using files: FileManager) {
+        // Cleanup is best effort. A missing date never proves a file is old.
+        let key = URLResourceKey.contentModificationDateKey
+        guard let copies = try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [key])
+        else { return }
+        let cutoff = Date().addingTimeInterval(-24 * 3600)
+        for copy in copies {
+            guard let modified = try? copy.resourceValues(forKeys: [key]).contentModificationDate,
+                  modified < cutoff else { continue }
+            try? files.removeItem(at: copy)
+        }
     }
 
     private func run(_ output: RecorderExporter.Output,

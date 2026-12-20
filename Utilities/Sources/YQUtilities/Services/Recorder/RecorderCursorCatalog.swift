@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 // YQ modification 2026-12-20: Store cursor shapes in capture order and upgrade their bitmap slots in place.
 
 import AppKit
@@ -149,42 +150,28 @@ final class RecorderCursorCatalog {
                                   bytesPerRow: Int,
                                   rect: CGRect,
                                   hotSpot: CGPoint) -> Shape? {
-        let width = Int(rect.width)
-        var height = Int(rect.height)
-        guard width > 0, height > 0 else { return nil }
+        // Check the stride and frame capacity before multiplying either dimension.
+        guard let width = Int(exactly: rect.width.rounded(.towardZero)),
+              let rows = Int(exactly: rect.height.rounded(.towardZero)),
+              width > 0, rows > 0, bytesPerRow / 4 >= width else { return nil }
+        // Animated cursors stack square frames vertically. Keep the first
+        // frame, including any padding at the end of each BGRA row.
+        let height = rows.isMultiple(of: width) ? width : rows
+        guard height <= buffer.count / bytesPerRow else { return nil }
+        let pixels = Data(buffer.prefix(height * bytesPerRow))
+        let format = CGBitmapInfo.byteOrder32Little.union(
+            CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue))
+        guard let provider = CGDataProvider(data: pixels as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGImage(width: width, height: height,
+                                  bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: bytesPerRow, space: space, bitmapInfo: format,
+                                  provider: provider, decode: nil, shouldInterpolate: true,
+                                  intent: .defaultIntent) else { return nil }
 
-        // An animated pointer arrives as a vertical strip of frames: the wait
-        // spinner comes back as one column of thirty. Taking the whole strip
-        // would paint a smear down the video, so only the first frame is kept.
-        if height >= width * 2, height % width == 0 {
-            height = width
-        }
-
-        let needed = bytesPerRow * height
-        guard needed <= buffer.count else { return nil }
-        guard let provider = CGDataProvider(data: Data(buffer.prefix(needed)) as CFData),
-              let space = CGColorSpace(name: CGColorSpace.sRGB)
-        else { return nil }
-        // Premultiplied BGRA, top row first, exactly as the window server
-        // hands it over.
-        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue
-                                | CGBitmapInfo.byteOrder32Little.rawValue)
-        guard let image = CGImage(width: width,
-                                  height: height,
-                                  bitsPerComponent: 8,
-                                  bitsPerPixel: 32,
-                                  bytesPerRow: bytesPerRow,
-                                  space: space,
-                                  bitmapInfo: info,
-                                  provider: provider,
-                                  decode: nil,
-                                  shouldInterpolate: true,
-                                  intent: .defaultIntent)
-        else { return nil }
-        return Shape(image: image,
-                     size: CGSize(width: width, height: height),
-                     hotSpot: CGPoint(x: min(hotSpot.x, CGFloat(width)),
-                                      y: min(hotSpot.y, CGFloat(height))))
+        let size = CGSize(width: image.width, height: image.height)
+        let anchor = CGPoint(x: min(hotSpot.x, size.width), y: min(hotSpot.y, size.height))
+        return Shape(image: image, size: size, hotSpot: anchor)
     }
 
     /// A sharper copy of the same shape, when AppKit happens to have one.

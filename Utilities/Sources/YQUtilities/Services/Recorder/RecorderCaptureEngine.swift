@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 // YQ modification 2026-12-20 — Separate stream configuration from startup and share cancellation cleanup.
 
 import AVFoundation
@@ -259,32 +260,39 @@ final class RecorderAudioDeviceWatch: @unchecked Sendable {
     private func observe(_ selector: AudioObjectPropertySelector) -> Bool {
         let address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
                                                  mElement: kAudioObjectPropertyElementMain)
-        let system = AudioObjectID(kAudioObjectSystemObject)
-        func device() -> AudioObjectID? {
-            var property = address
-            var id = AudioObjectID(0)
-            var size = UInt32(MemoryLayout.size(ofValue: id))
-            return AudioObjectGetPropertyData(system, &property, 0, nil, &size, &id) == noErr ? id : nil
-        }
-        guard let original = device() else { return false }
+        guard let baseline = Self.defaultDevice(at: address) else { return false }
+
         let check = { [weak self] in
-            guard let current = device(), current != original else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                let callback = self.lock.withLock {
-                    defer { self.onChange = nil }
-                    return self.onChange
-                }
-                callback?()
-            }
+            guard let device = Self.defaultDevice(at: address), device != baseline else { return }
+            DispatchQueue.main.async { [weak self] in self?.deliverDeviceChange() }
         }
         let listener: AudioObjectPropertyListenerBlock = { _, _ in check() }
         var property = address
-        guard AudioObjectAddPropertyListenerBlock(system, &property, Self.queue, listener) == noErr else { return false }
+        let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
+                                                         &property, Self.queue, listener)
+        guard status == noErr else { return false }
         listeners.append((address, listener))
-        // The default could have changed between the baseline and registration.
-        check()
+        check() // Cover a change during registration.
         return true
+    }
+
+    private static func defaultDevice(at address: AudioObjectPropertyAddress) -> AudioObjectID? {
+        var property = address
+        var value: AudioObjectID = 0
+        var bytes = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &property,
+                                                0, nil, &bytes, &value)
+        return status == noErr ? value : nil
+    }
+
+    private func deliverDeviceChange() {
+        // Input and output share one notification. Stop can still withdraw
+        // it while delivery is queued, and the callback can itself call stop.
+        let callback = lock.withLock {
+            defer { onChange = nil }
+            return onChange
+        }
+        callback?()
     }
 
     func stop() {
@@ -324,26 +332,27 @@ final class RecorderMicrophoneCapture: NSObject,
     private var observers: [NSObjectProtocol] = []
 
     func start(synchronizingTo clock: CMClock) async -> Bool {
-        await withCheckedContinuation { continuation in
+        await withCheckedContinuation { reply in
             queue.async { [self] in
-                guard configureIfNeeded() else {
-                    continuation.resume(returning: false)
-                    return
-                }
-                targetClock = clock
-                if observers.isEmpty {
-                    for name in [AVCaptureSession.runtimeErrorNotification,
-                                 AVCaptureSession.wasInterruptedNotification] {
-                        observers.append(NotificationCenter.default.addObserver(
-                            forName: name, object: session, queue: .main) { [weak self] _ in
-                                self?.onUnavailable?()
-                            })
-                    }
-                }
-                session.startRunning()
-                continuation.resume(returning: session.isRunning)
+                reply.resume(returning: startOnQueue(clock))
             }
         }
+    }
+
+    private func startOnQueue(_ clock: CMClock) -> Bool {
+        guard configureIfNeeded() else { return false }
+        targetClock = clock
+        if observers.isEmpty {
+            let failures = [AVCaptureSession.runtimeErrorNotification,
+                            AVCaptureSession.wasInterruptedNotification]
+            observers = failures.map { name in
+                NotificationCenter.default.addObserver(forName: name, object: session, queue: .main) {
+                    [weak self] _ in self?.onUnavailable?()
+                }
+            }
+        }
+        session.startRunning()
+        return session.isRunning
     }
 
     func stop() async {
@@ -361,15 +370,28 @@ final class RecorderMicrophoneCapture: NSObject,
     deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 
     private func configureIfNeeded() -> Bool {
-        if configured { return true }
-        guard let device = AVCaptureDevice.default(for: .audio),
-              let input = try? AVCaptureDeviceInput(device: device)
-        else { return false }
+        if !configured {
+            guard let microphone = AVCaptureDevice.default(for: .audio),
+                  let input = try? AVCaptureDeviceInput(device: microphone) else { return false }
+            configured = connect(input, to: Self.microphoneOutput())
+        }
+        return configured
+    }
 
+    private func connect(_ input: AVCaptureDeviceInput, to output: AVCaptureAudioDataOutput) -> Bool {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        // Preflight both ends before mutating the session so a retry starts clean.
+        guard session.canAddInput(input), session.canAddOutput(output) else { return false }
+        session.addInput(input)
+        session.addOutput(output)
+        output.setSampleBufferDelegate(self, queue: queue)
+        return true
+    }
+
+    private static func microphoneOutput() -> AVCaptureAudioDataOutput {
+        // Interleaved Float32 for every device, retaining its rate and channels.
         let output = AVCaptureAudioDataOutput()
-        // USB microphones can expose integer PCM while the audio system runs
-        // in Float32. Request one representation before handing samples off,
-        // leaving the device's sample rate and channel layout intact.
         output.audioSettings = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVLinearPCMBitDepthKey: 32,
@@ -377,14 +399,7 @@ final class RecorderMicrophoneCapture: NSObject,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false,
         ]
-        session.beginConfiguration()
-        defer { session.commitConfiguration() }
-        guard session.canAddInput(input), session.canAddOutput(output) else { return false }
-        session.addInput(input)
-        session.addOutput(output)
-        output.setSampleBufferDelegate(self, queue: queue)
-        configured = true
-        return true
+        return output
     }
 
     func captureOutput(_ output: AVCaptureOutput,
@@ -408,24 +423,23 @@ extension RecorderCaptureEngine: SCStreamOutput {
     func stream(_ stream: SCStream,
                 didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
-        guard lifecycleLock.withLock({
+        let active = lifecycleLock.withLock {
             lifecycle.acceptsSamples && self.stream === stream
-        }),
-              CMSampleBufferIsValid(sampleBuffer),
-              let clock = stream.synchronizationClock else { return }
-        let kind: Kind
-        switch type {
-        case .screen:
-            guard Self.carriesPixels(sampleBuffer) else { return }
-            kind = .video
-        case .audio:
-            kind = .systemAudio
-        default:
-            return
         }
-        guard let synchronized = RecorderSampleTiming.converted(sampleBuffer,
-            from: clock, to: CMClockGetHostTimeClock()) else { return }
-        delegate?.captureEngine(self, didOutput: synchronized, of: kind)
+        guard active, CMSampleBufferIsValid(sampleBuffer),
+              let source = stream.synchronizationClock,
+              let kind = Self.sampleKind(type, buffer: sampleBuffer),
+              let sample = RecorderSampleTiming.converted(sampleBuffer, from: source,
+                                                           to: CMClockGetHostTimeClock()) else { return }
+        delegate?.captureEngine(self, didOutput: sample, of: kind)
+    }
+
+    private static func sampleKind(_ type: SCStreamOutputType, buffer: CMSampleBuffer) -> Kind? {
+        switch type {
+        case .audio: return .systemAudio
+        case .screen: return carriesPixels(buffer) ? .video : nil
+        default: return nil
+        }
     }
 
     /// A screen buffer only counts when the display actually changed and the

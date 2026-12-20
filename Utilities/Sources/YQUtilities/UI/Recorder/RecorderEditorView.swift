@@ -234,56 +234,49 @@ struct RecorderEditorView: View {
     }
 
     private var stage: some View {
-        GeometryReader { proxy in
+        let bounds = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return GeometryReader { proxy in
             ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color.black.opacity(0.72))
+                bounds.fill(Color.black.opacity(0.72))
                 PlayerSurface(player: model.player)
-                if model.isAimingZoom {
-                    // Aiming is a single click on the picture, and the overlay
-                    // is what says so: the pointer becomes a crosshair and the
-                    // next click is the aim.
-                    Color.black.opacity(0.001)
-                        .contentShape(Rectangle())
-                        .onTapGesture { location in
-                            model.aim(at: location, in: proxy.size)
-                        }
-                    VStack {
-                        Text(strings.zoomPickSpotHint)
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(.regularMaterial,
-                                        in: Capsule())
-                            .padding(.top, 10)
-                        Spacer()
-                    }
-                    .allowsHitTesting(false)
-                }
-                if model.isPickingBlurArea {
-                    blurPicker(in: proxy.size)
-                }
+                if model.isAimingZoom { zoomPicker(in: proxy.size) }
+                if model.isPickingBlurArea { blurPicker(in: proxy.size) }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(bounds)
             .overlay {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                bounds.strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
-        .onTapGesture {
-            guard !model.isAimingZoom, !model.isPickingBlurArea else { return }
-            // Clicking the picture puts a selected zoom or blur down before it
-            // does anything else, so there is always a way out of it.
-            if model.selectedZoomID != nil {
-                model.selectZoom(nil)
-            } else if model.selectedBlurID != nil {
-                model.selectLaneItem(.blur, id: nil)
-            } else {
-                model.togglePlay()
-            }
+        .onTapGesture(perform: handleStageTap)
+    }
+
+    @ViewBuilder
+    private func zoomPicker(in size: CGSize) -> some View {
+        Color.black.opacity(0.001)
+            .contentShape(Rectangle())
+            .onTapGesture { location in model.aim(at: location, in: size) }
+        VStack {
+            Text(strings.zoomPickSpotHint)
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.top, 10)
+            Spacer()
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func handleStageTap() {
+        guard !model.isAimingZoom, !model.isPickingBlurArea else { return }
+        // A tap releases one selection before it can control playback.
+        switch (model.selectedZoomID, model.selectedBlurID) {
+        case (.some, _): model.selectZoom(nil)
+        case (.none, .some): model.selectLaneItem(.blur, id: nil)
+        case (.none, .none): model.togglePlay()
         }
     }
 

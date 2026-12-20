@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 // YQ modification 2026-12-20 — Stage capture startup and unwind only the sources attempted by a session.
 
 import AVFoundation
@@ -612,28 +613,28 @@ final class ScreenRecorderService: ObservableObject {
 
     private func tickCountdown(region: RecorderSupport.Region, generation: Int) {
         guard pendingStartIsAuthorized(generation) else { return }
-        guard countdownRemaining > 0 else {
+        if countdownRemaining <= 0 {
             countdown = nil
             QuickToolHUD.endCountdown(for: .recording)
             beginRecording(region: region, generation: generation)
             return
         }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.countdown != nil, self.pendingStartGeneration == generation else { return }
-            guard self.pendingStartIsAuthorized(generation) else {
+
+        // A timer and its HUD button own the same pending start. Neither
+        // may act on the recording itself or a later countdown.
+        enum Event { case tick, cancel }
+        let handle: (Event) -> Void = { [weak self] event in
+            guard let self, self.pendingStartGeneration == generation, self.countdown != nil else { return }
+            guard event == .tick, self.pendingStartIsAuthorized(generation) else {
                 self.invalidatePendingStart()
                 return
             }
             self.countdownRemaining -= 1
             self.tickCountdown(region: region, generation: generation)
         }
+        let work = DispatchWorkItem { handle(.tick) }
         countdown = work
-        QuickToolHUD.showCountdown(countdownRemaining, for: .recording) { [weak self] in
-            // Only this start's countdown: a late click must never stop the
-            // recording it was counting down to.
-            guard let self, self.countdown != nil, self.pendingStartGeneration == generation else { return }
-            self.invalidatePendingStart()
-        }
+        QuickToolHUD.showCountdown(countdownRemaining, for: .recording) { handle(.cancel) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
@@ -1004,20 +1005,17 @@ final class ScreenRecorderService: ObservableObject {
                                  completion: @escaping (Bool) -> Void) {
         guard !isTerminating else { return }
         pendingAudioWork.enter()
-        Task.detached(priority: .utility) { [weak self, pendingAudioWork] in
-            let succeeded: Bool
-            do {
-                try await work()
-                succeeded = true
-            } catch {
-                succeeded = false
-            }
-            RecorderWriter.onMainRunLoop {
-                defer { pendingAudioWork.leave() }
-                guard let self, !self.isTerminating else { return }
-                completion(succeeded)
-                self.refreshRecoverableAudio()
-            }
+        // The lease outlives the service and includes the main-loop handoff,
+        // even when termination suppresses delivery of the result.
+        let finish: (Bool) -> Void = { [weak self, pendingAudioWork] succeeded in
+            defer { pendingAudioWork.leave() }
+            guard let self, !self.isTerminating else { return }
+            completion(succeeded)
+            self.refreshRecoverableAudio()
+        }
+        Task.detached(priority: .utility) {
+            let succeeded = (try? await work()) != nil
+            RecorderWriter.onMainRunLoop { finish(succeeded) }
         }
     }
 

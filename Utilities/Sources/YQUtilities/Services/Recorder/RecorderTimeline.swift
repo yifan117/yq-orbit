@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 // YQ modification 2026-12-20 — Share trimmed intervals and zoom editing constraints.
 // YQ modification 2026-12-20 — Reuse the compiled time map for editor seeks through cut regions.
 
@@ -294,22 +295,20 @@ enum RecorderTimeline {
                                   existing: [ZoomSegment],
                                   duration: Double) -> (start: Double, end: Double)? {
         guard duration > minimumSegment else { return nil }
-        let ordered = existing.sorted { $0.start < $1.start }
-        var start = max(0, min(time, duration - minimumSegment))
-        // The gap the playhead is standing in.
-        var limit = duration
-        for segment in ordered {
-            if segment.end <= start { continue }
-            if segment.start <= start {
-                // Standing inside a zoom: the new one starts where it ends.
-                start = segment.end
-                continue
-            }
-            limit = segment.start
-            break
+        var cursor = max(0, min(time, duration - minimumSegment))
+        func fit(before boundary: Double) -> (start: Double, end: Double)? {
+            guard boundary - cursor >= minimumSegment else { return nil }
+            return (cursor, min(boundary, cursor + addedSegmentLength))
         }
-        guard limit - start >= minimumSegment else { return nil }
-        return (start: start, end: min(limit, start + addedSegmentLength))
+
+        // Walk through the whole cluster touching the playhead. The first
+        // gap is decisive, even if a later one would be more comfortable.
+        for zoom in existing.sorted(by: { $0.start < $1.start }) {
+            if zoom.end <= cursor { continue }
+            guard zoom.start <= cursor else { return fit(before: zoom.start) }
+            cursor = zoom.end
+        }
+        return fit(before: duration)
     }
 
     /// Moving a whole segment, kept inside the recording and off its

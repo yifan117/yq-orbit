@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 // YQ modification 2026-12-20 — Unify capture shutdown, pause accounting and axis constraints.
 
 import Accelerate
@@ -702,13 +703,15 @@ enum RecorderSupport {
     /// was there in a single step. False means nothing was moved and whatever
     /// was at the destination is still there, untouched.
     static func commitExport(from staged: URL, to destination: URL) -> Bool {
-        let manager = FileManager.default
+        let files = FileManager.default
+        guard files.fileExists(atPath: destination.path) else {
+            // If somebody creates the destination after the check, let the
+            // move fail. We have no permission to replace that new file.
+            return (try? files.moveItem(at: staged, to: destination)) != nil
+        }
         do {
-            if manager.fileExists(atPath: destination.path) {
-                _ = try manager.replaceItemAt(destination, withItemAt: staged)
-            } else {
-                try manager.moveItem(at: staged, to: destination)
-            }
+            // A successful replacement need not return a resulting URL.
+            _ = try files.replaceItemAt(destination, withItemAt: staged)
             return true
         } catch {
             return false
