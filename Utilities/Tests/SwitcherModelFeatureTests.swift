@@ -2590,10 +2590,10 @@ enum SwitcherModelFeatureTests {
         // decision above is made consciously, never by omission.
         let releasePlist = NSDictionary(contentsOfFile: "Resources/Info.plist")
         let plistVersion = (releasePlist?["CFBundleShortVersionString"] as? String) ?? ""
-        suite.expect(plistVersion == "0.2.12-beta.22" && AppInfo.managedByOrbit,
+        suite.expect(plistVersion == "0.2.13-beta.23" && AppInfo.managedByOrbit,
                "the managed companion has the Orbit release version and no upstream release prompt")
         let plistBuild = (releasePlist?["CFBundleVersion"] as? String) ?? ""
-        suite.expect(plistBuild == "45",
+        suite.expect(plistBuild == "46",
                "every app version needs its own incremented bundle build")
         suite.expect(UpdateHighlightsInfo.releaseVersion == "3.4.0",
                "the stable release has its own tour marker without changing the installed version")

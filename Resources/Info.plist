@@ -5,7 +5,7 @@
 	<key>CFBundleExecutable</key>
 	<string>Orbit</string>
 	<key>CFBundleGetInfoString</key>
-	<string>Orbit 0.2.12 Beta 22 (45) · Notch and playback controls</string>
+	<string>Orbit 0.2.13 Beta 23 (46) · Discover in Orbit Utilities</string>
 	<key>CFBundleIconFile</key>
 	<string>Orbit</string>
 	<key>CFBundleIdentifier</key>
@@ -26,9 +26,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.12</string>
+	<string>0.2.13</string>
 	<key>CFBundleVersion</key>
-	<string>45</string>
+	<string>46</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>
