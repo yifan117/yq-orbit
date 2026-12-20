@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// Modified by YQ Software Solutions, 20 December 2026.
+
+import Foundation
+
+// Record which counter and baseline each mount contributes before presentation sorting.
+final class ActivityProbe {
+    static func readCounters() -> [String: DiskIOCounters] {
+        ["first": .init(read: 10, written: 20), "second": .init(read: 30, written: 40)]
+    }
+
+    static func mountedVolumes() -> [MountedVolume] {
+        ["Z", "B", "A", "C"].map { name in
+            MountedVolume(name: name, mountPath: "/" + name, totalBytes: 100, freeBytes: 30,
+                          usedBytes: 70, isInternal: false, isRemovable: false, isEjectable: false)
+        }
+    }
+
+    func metadata(for volume: MountedVolume, now: TimeInterval, refresh: Bool) -> DiskMetadata {
+        precondition(now == 4 && !refresh)
+        switch volume.name {
+        case "Z": return DiskMetadata(bsdName: "slice", wholeDisk: "whole", ioCounterIDs: ["x", "first", "second"])
+        case "B": return DiskMetadata(bsdName: "slice", wholeDisk: "whole")
+        case "A": return DiskMetadata(bsdName: "slice")
+        default: return DiskMetadata()
+        }
+    }
+
+    var keys: [String] = []
+    func ratesAndTotals(for id: String, counters: DiskIOCounters, now: TimeInterval)
+        -> (readBytesPerSec: Double?, writeBytesPerSec: Double?, totalRead: UInt64?, totalWritten: UInt64?) {
+        keys.append(id)
+        return (Double(counters.read) / now, Double(counters.written) / now, counters.read, counters.written)
+    }
+
+    func check(_ suite: TestSuite) {
+        let devices = sample(now: 4, refreshMetadata: false).devices
+        suite.expect(keys == ["first", "whole", "slice", "/C"], "resolve baseline keys before display sorting")
+        suite.expect(devices.map(\.name) == ["A", "B", "C", "Z"] && devices.map(\.ioCounterID) == [nil, nil, nil, "first"],
+                     "only matched counters are published")
+        suite.expect(devices.map(\.totalReadBytes) == [0, 0, 0, 10] && devices.last?.totalWrittenBytes == 20
+                     && devices.last?.readBytesPerSec == 2.5 && devices.last?.writeBytesPerSec == 5,
+                     "transfer independent rates and totals from the first available counter")
+    }
+}

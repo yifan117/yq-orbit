@@ -94,6 +94,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Updated clipboard placement, Finder move retries, Shelf merges and dismissal.
 
+**20 December 2026 · YQ Software Solutions.** Reworked disk sampling and alert completion handling.
+
 **20 December 2026 · YQ Software Solutions.** Reworked launch behaviour, popover placement, Awake controls, keyboard services and scratchpad storage.
 
 **20 December 2026 · YQ Software Solutions.** Updated local usage tracking, provider preferences, account discovery and refresh handling.

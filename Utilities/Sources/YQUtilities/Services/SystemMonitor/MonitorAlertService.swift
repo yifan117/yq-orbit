@@ -221,16 +221,19 @@ struct DiskAlertGate {
     }
 
     mutating func finish(_ alert: Alert, accepted: Bool, now: Date) {
-        guard pending.remove(alert.volumeID) != nil else { return }
-        // Keep cooldowns through a brief unmount without retaining every volume
-        // ever seen. Only notification attempts need to prune this history.
-        history = history.filter { $0.value.repeatAfter > now || $0.value.retryAfter > now }
+        guard let id = pending.remove(alert.volumeID) else { return }
+        // Retain active deadlines even across unmounts. Prune only at delivery time.
+        history = history.filter { max($0.value.repeatAfter, $0.value.retryAfter) > now }
+        history[id] = deliveryHistory(for: alert, accepted: accepted, now: now)
+    }
+
+    private func deliveryHistory(for alert: Alert, accepted: Bool, now: Date) -> History {
         if accepted {
-            history[alert.volumeID] = History(repeatAfter: now.addingTimeInterval(6 * 60 * 60),
-                                              wasCritical: alert.isCritical)
-        } else {
-            // Avoid polling denied permissions on every sampler tick.
-            history[alert.volumeID, default: History()].retryAfter = now.addingTimeInterval(60)
+            return History(repeatAfter: now.addingTimeInterval(6 * 60 * 60), wasCritical: alert.isCritical)
         }
+        // A denied escalation must not reset the earlier warning's cooldown.
+        var previous = history[alert.volumeID] ?? History()
+        previous.retryAfter = now.addingTimeInterval(60)
+        return previous
     }
 }

@@ -55,37 +55,35 @@ final class DiskSampler {
 
     func sample(now: TimeInterval, refreshMetadata: Bool = true) -> DiskReading {
         let counters = Self.readCounters()
-        let devices = Self.mountedVolumes().map { volume -> DiskDeviceReading in
-            let metadata = metadata(for: volume, now: now, refresh: refreshMetadata)
-            let wholeDisk = metadata.wholeDisk
-            let counter = Self.bestCounter(from: metadata.ioCounterIDs, counters: counters)
-            let ioCounters = counter?.counters ?? DiskIOCounters()
-            let diskID = counter?.id ?? wholeDisk ?? metadata.bsdName ?? volume.mountPath
-            let rates = ratesAndTotals(for: diskID, counters: ioCounters, now: now)
-            let isInternal = metadata.isInternal ?? volume.isInternal
-            let isRemovable = metadata.isRemovable ?? volume.isRemovable
-            let isEjectable = (metadata.isEjectable ?? volume.isEjectable) || (!isInternal && isRemovable)
-            return DiskDeviceReading(id: volume.mountPath,
-                                     name: volume.name,
-                                     mountPath: volume.mountPath,
-                                     volumeUUID: volume.volumeUUID,
-                                     bsdName: metadata.bsdName,
-                                     wholeDisk: wholeDisk,
-                                     ioCounterID: counter?.id,
-                                     fileSystem: metadata.fileSystem
-                                         ?? DiskSupport.fileSystemLabel(type: volume.fileSystemType),
-                                     totalBytes: volume.totalBytes,
-                                     freeBytes: volume.freeBytes,
-                                     purgeableBytes: volume.purgeableBytes,
-                                     usedBytes: volume.usedBytes,
-                                     isInternal: isInternal,
-                                     isRemovable: isRemovable,
-                                     isEjectable: isEjectable,
-                                     smart: metadata.smart,
-                                     readBytesPerSec: rates.readBytesPerSec,
-                                     writeBytesPerSec: rates.writeBytesPerSec,
-                                     totalReadBytes: rates.totalRead,
-                                     totalWrittenBytes: rates.totalWritten)
+
+        // A mount keeps its own capacity and identity even when several volumes
+        // share a physical counter. Only a matched counter supplies ioCounterID.
+        func attachActivity(to device: inout DiskDeviceReading, candidates: [String]) {
+            let match = Self.bestCounter(from: candidates, counters: counters)
+            let key = match?.id ?? device.wholeDisk ?? device.bsdName ?? device.mountPath
+            let rates = ratesAndTotals(for: key, counters: match?.counters ?? DiskIOCounters(), now: now)
+            device.ioCounterID = match?.id
+            device.readBytesPerSec = rates.readBytesPerSec
+            device.writeBytesPerSec = rates.writeBytesPerSec
+            device.totalReadBytes = rates.totalRead
+            device.totalWrittenBytes = rates.totalWritten
+        }
+
+        let devices = Self.mountedVolumes().map { volume in
+            let info = metadata(for: volume, now: now, refresh: refreshMetadata)
+            let isInternal = info.isInternal ?? volume.isInternal
+            let isRemovable = info.isRemovable ?? volume.isRemovable
+            let isEjectable = (info.isEjectable ?? volume.isEjectable) || (!isInternal && isRemovable)
+            var device = DiskDeviceReading(
+                id: volume.mountPath, name: volume.name, mountPath: volume.mountPath,
+                volumeUUID: volume.volumeUUID, bsdName: info.bsdName, wholeDisk: info.wholeDisk,
+                fileSystem: info.fileSystem ?? DiskSupport.fileSystemLabel(type: volume.fileSystemType),
+                totalBytes: volume.totalBytes, freeBytes: volume.freeBytes,
+                purgeableBytes: volume.purgeableBytes, usedBytes: volume.usedBytes,
+                isInternal: isInternal, isRemovable: isRemovable, isEjectable: isEjectable,
+                smart: info.smart)
+            attachActivity(to: &device, candidates: info.ioCounterIDs)
+            return device
         }
         return DiskReading(devices: devices.sorted(by: sortVolumes))
     }

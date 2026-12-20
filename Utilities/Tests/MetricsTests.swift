@@ -40,6 +40,8 @@ struct MetricsTests {
                 OrbitEnergyRegressionTests.run(suite)
                 OrbitCoolingRegressionTests.run(suite)
                 OrbitSamplingRegressionTests.run(suite)
+                OrbitSensorsRegressionTests.run(suite)
+                OrbitReadingsRegressionTests.run(suite)
             }),
             ("clipboard", {
                 ClipboardFeatureTests.run(suite)
