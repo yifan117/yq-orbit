@@ -283,32 +283,30 @@ final class MediaService: ObservableObject {
 
     private func run(_ tool: MediaTool, workspace: MediaWorkspaceSelection?,
                      _ work: @escaping (UUID, MediaCancellationToken) throws -> Void) {
-        let id = UUID()
-        let token = MediaCancellationToken()
-        lock.lock()
-        // The UI can deliver two actions before SwiftUI redraws its disabled buttons.
-        guard operationID == nil else {
-            lock.unlock()
-            return
+        // A second button press can arrive before SwiftUI displays the busy state.
+        let reservation: (UUID, MediaCancellationToken)? = lock.withLock {
+            guard operationID == nil else { return nil }
+            let id = UUID()
+            let token = MediaCancellationToken()
+            operationID = id
+            self.token = token
+            self.workspace = workspace
+            return (id, token)
         }
-        self.workspace = workspace
-        self.operationID = id
-        self.token = token
-        lock.unlock()
+        guard let (id, token) = reservation else { return }
         publish(.running(progress: 0, message: tool.rawValue), operationID: id)
 
         queue.async { [weak self] in
+            let outcome: MediaServiceState
             do {
                 try work(id, token)
-            } catch let failure as MediaFailureBox {
-                self?.publish(.failed(failure.failure), operationID: id)
+                return // Each tool publishes its own result.
+            } catch let error as MediaFailureBox {
+                outcome = .failed(error.failure)
             } catch {
-                if token.isCancelled {
-                    self?.publish(.cancelled, operationID: id)
-                } else {
-                    self?.publish(.failed(.failed(error.localizedDescription)), operationID: id)
-                }
+                outcome = token.isCancelled ? .cancelled : .failed(.failed(error.localizedDescription))
             }
+            self?.publish(outcome, operationID: id)
         }
     }
 
@@ -958,27 +956,22 @@ final class MediaService: ObservableObject {
                                    includeGeometry: Bool,
                                    token: MediaCancellationToken) throws -> VideoMetadata {
         try runAsync(token: token) {
-            let tracks = try await asset.loadTracks(withMediaType: .video)
-            guard let track = tracks.first else { throw MediaFailureBox(.noVideoTrack) }
-
+            guard let video = try await asset.loadTracks(withMediaType: .video).first else {
+                throw MediaFailureBox(.noVideoTrack)
+            }
             let duration = try await asset.load(.duration).seconds
             guard includeGeometry else {
                 return VideoMetadata(duration: duration, displaySize: .zero, geometry: nil)
             }
 
-            let naturalSize = try await track.load(.naturalSize)
-            let preferredTransform = try await track.load(.preferredTransform)
-            let frameRate = Double(try await track.load(.nominalFrameRate))
-            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-            let transformed = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
-            let displaySize = CGSize(width: abs(transformed.width), height: abs(transformed.height))
-            return VideoMetadata(duration: duration,
-                                 displaySize: displaySize,
-                                 geometry: VideoGeometry(videoTrack: track,
-                                                         audioTracks: audioTracks,
-                                                         naturalSize: naturalSize,
-                                                         preferredTransform: preferredTransform,
-                                                         frameRate: frameRate))
+            let (size, transform, rate) = try await video.load(
+                .naturalSize, .preferredTransform, .nominalFrameRate)
+            let geometry = VideoGeometry(
+                videoTrack: video,
+                audioTracks: try await asset.loadTracks(withMediaType: .audio),
+                naturalSize: size, preferredTransform: transform, frameRate: Double(rate))
+            let bounds = CGRect(origin: .zero, size: size).applying(transform).standardized
+            return VideoMetadata(duration: duration, displaySize: bounds.size, geometry: geometry)
         }
     }
 

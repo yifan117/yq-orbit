@@ -572,27 +572,27 @@ final class ScreenRecorderService: ObservableObject {
                                   wantsMicrophone: Bool,
                                   generation: Int) {
         guard pendingStartIsAuthorized(generation) else { return }
-        guard wantsMicrophone else {
-            startCountdown(for: region, generation: generation)
-            return
+
+        let proceed: (Bool) -> Void = { [weak self] unavailable in
+            guard let self else { return }
+            if unavailable {
+                QuickToolHUD.show(icon: "mic.slash", message: self.strings.microphoneUnavailableHUD)
+            }
+            self.startCountdown(for: region, generation: generation)
         }
-        switch Permissions.shared.microphone {
-        case .granted:
-            startCountdown(for: region, generation: generation)
+
+        switch wantsMicrophone ? Permissions.shared.microphone : nil {
+        case nil, .granted:
+            proceed(false)
+        case .denied, .unknown:
+            proceed(true)
         case .undetermined:
             isAwaitingMicrophone = true
             Permissions.shared.requestMicrophone { [weak self] granted in
                 guard let self, self.pendingStartIsAuthorized(generation) else { return }
                 self.isAwaitingMicrophone = false
-                if !granted {
-                    QuickToolHUD.show(icon: "mic.slash",
-                                      message: self.strings.microphoneUnavailableHUD)
-                }
-                self.startCountdown(for: region, generation: generation)
+                proceed(!granted)
             }
-        case .denied, .unknown:
-            QuickToolHUD.show(icon: "mic.slash", message: strings.microphoneUnavailableHUD)
-            startCountdown(for: region, generation: generation)
         }
     }
 
@@ -829,33 +829,38 @@ final class ScreenRecorderService: ObservableObject {
 
     func stop(reason: String? = nil, interrupted: Bool = false) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { [weak self] in self?.stop(reason: reason, interrupted: interrupted) }
+            DispatchQueue.main.async { [weak self] in
+                self?.stop(reason: reason, interrupted: interrupted)
+            }
             return
         }
         guard let session, !isFinishing else {
             if isPreparingRecording { invalidatePendingStart() }
             return
         }
-        let cancelsAudioStartup = session.isAudioOnly && !isRecording && !interrupted
+
+        // Ending the surfaces clears recording state. Snapshot the user's intent first.
+        let cancelled = !interrupted && session.isAudioOnly && !isRecording
+        let complete: (Bool) -> Void = { [weak self] written in
+            self?.finishStop(session, written: written, cancelsAudioStartup: cancelled, reason: reason)
+        }
         isFinishing = true
         invalidatePendingStart()
         endRecordingSurfaces()
 
-        if session.isAudioOnly {
-            pendingAudioWork.enter()
-            // Quit may already be in an AppKit modal loop nested in a main-queue
-            // callback, including when the user pressed Stop just before Quit.
-            Task.detached(priority: .userInitiated) { [weak self, pendingAudioWork] in
-                let written = await session.stop()
-                RecorderWriter.onMainRunLoop {
-                    defer { pendingAudioWork.leave() }
-                    self?.finishStop(session, written: written, cancelsAudioStartup: cancelsAudioStartup, reason: reason)
-                }
-            }
-        } else {
-            Task { @MainActor [weak self] in
-                let written = await session.stop()
-                self?.finishStop(session, written: written, cancelsAudioStartup: false, reason: reason)
+        guard session.isAudioOnly else {
+            Task { @MainActor in complete(await session.stop()) }
+            return
+        }
+
+        // Quit can pump a modal run loop while the main queue is still occupied.
+        let pending = pendingAudioWork
+        pending.enter()
+        Task.detached(priority: .userInitiated) {
+            let written = await session.stop()
+            RecorderWriter.onMainRunLoop {
+                defer { pending.leave() }
+                complete(written)
             }
         }
     }

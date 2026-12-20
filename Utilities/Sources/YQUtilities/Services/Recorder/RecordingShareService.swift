@@ -178,16 +178,22 @@ final class RecordingShareService: ObservableObject {
     }
 
     private func loadRecords() throws -> [RecordingShareRecord] {
-        guard let file = storageDirectory?.appendingPathComponent("records.json") else {
-            throw RecordingShareError.localStorage
-        }
-        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        guard let directory = storageDirectory else { throw RecordingShareError.localStorage }
+        let index = directory.appendingPathComponent("records.json")
+        let contents: Data
         do {
-            let data = try Data(contentsOf: file)
-            return try decoder.decode([RecordingShareRecord].self, from: data)
+            contents = try Data(contentsOf: index)
         } catch {
-            throw RecordingShareError.localStorage
+            // First use has no index. Never treat a present but unreadable
+            // index as empty and overwrite the saved deletion tokens.
+            if FileManager.default.fileExists(atPath: index.path) {
+                throw RecordingShareError.localStorage
+            }
+            return []
         }
+        guard let records = try? decoder.decode([RecordingShareRecord].self, from: contents)
+        else { throw RecordingShareError.localStorage }
+        return records
     }
 
     private func saveRecords(_ records: [RecordingShareRecord]) throws {

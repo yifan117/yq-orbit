@@ -46,16 +46,19 @@ struct RecorderBlurRegion: Codable, Equatable, Identifiable, RecorderTimelineBlo
     /// Blurs saved before the strength existed open at the strength they
     /// were drawn with.
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(UUID.self, forKey: .id)
-        start = try container.decode(Double.self, forKey: .start)
-        end = try container.decode(Double.self, forKey: .end)
-        x = try container.decode(Double.self, forKey: .x)
-        y = try container.decode(Double.self, forKey: .y)
-        width = try container.decode(Double.self, forKey: .width)
-        height = try container.decode(Double.self, forKey: .height)
-        strength = try container.decodeIfPresent(Int.self, forKey: .strength)
-            ?? ScreenshotSupport.BlurStrength.defaultLevel
+        // Decode the stored coordinates verbatim. CGRect accessors can turn a
+        // malformed negative extent into a positive one before sanitization.
+        struct StoredRegion: Decodable {
+            let id: UUID
+            let start, end: Double
+            let x, y, width, height: Double
+            let strength: Int?
+        }
+        let stored = try StoredRegion(from: decoder)
+        id = stored.id
+        (start, end) = (stored.start, stored.end)
+        (x, y, width, height) = (stored.x, stored.y, stored.width, stored.height)
+        strength = stored.strength ?? ScreenshotSupport.BlurStrength.defaultLevel
     }
 
     var duration: Double { max(0, end - start) }

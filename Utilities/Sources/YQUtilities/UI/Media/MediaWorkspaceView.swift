@@ -581,79 +581,86 @@ struct MediaWorkspaceView: View {
     }
 
     private func resultCard(_ result: MediaResult) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(l10n.s.mediaCompleted, systemImage: "checkmark.circle.fill")
-                .font(.system(size: compact ? 10.5 : 11.5, weight: .semibold))
-                .foregroundStyle(.green)
-            if let outputURL = result.outputURL {
-                Text(result.imageBatchItems.count > 1 ? batchSummary(result) : String(format: l10n.s.mediaResultSavedFormat, outputURL.lastPathComponent))
-                    .font(.system(size: compact ? 10 : 11))
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                Text(String(format: l10n.s.mediaResultSizeFormat,
+        let strings = l10n.s
+        let isBatch = result.imageBatchItems.count > 1
+        let bodySize: CGFloat = compact ? 10 : 11
+
+        func failurePreview() -> String {
+            var lines: [String] = []
+            for item in result.imageBatchItems {
+                guard let error = item.failure else { continue }
+                lines.append("\(item.inputURL.lastPathComponent): \(message(for: error))")
+                if lines.count == 3 { break }
+            }
+            return lines.joined(separator: "\n")
+        }
+
+        @ViewBuilder func savedFile(_ url: URL) -> some View {
+            let title = isBatch ? batchSummary(result)
+                : String(format: strings.mediaResultSavedFormat, url.lastPathComponent)
+            Text(title)
+                .font(.system(size: bodySize))
+                .lineLimit(2)
+                .truncationMode(.middle)
+
+            Group {
+                Text(String(format: strings.mediaResultSizeFormat,
                             ByteCountFormatter.string(fromByteCount: result.originalBytes, countStyle: .file),
                             ByteCountFormatter.string(fromByteCount: result.outputBytes, countStyle: .file)))
-                    .font(.system(size: compact ? 9.5 : 10.5))
-                    .foregroundStyle(.secondary)
-                if let delta = resultSizeDelta(result) {
-                    Text(delta)
-                        .font(.system(size: compact ? 9.5 : 10.5))
-                        .foregroundStyle(.secondary)
-                }
-                if MediaSupport.outputGrew(originalBytes: result.originalBytes,
-                                           outputBytes: result.outputBytes) {
-                    Text(l10n.s.mediaResultGrewCaption)
-                        .font(.system(size: compact ? 9.5 : 10.5))
-                        .foregroundStyle(.secondary)
-                }
-                if result.failedCount > 0 {
-                    Text(result.imageBatchItems.compactMap { item in
-                        item.failure.map { "\(item.inputURL.lastPathComponent): \(message(for: $0))" }
-                    }.prefix(3).joined(separator: "\n"))
-                        .font(.system(size: compact ? 9 : 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
+                if let delta = resultSizeDelta(result) { Text(delta) }
+                if MediaSupport.outputGrew(originalBytes: result.originalBytes, outputBytes: result.outputBytes) {
+                    Text(strings.mediaResultGrewCaption)
                 }
             }
+            .font(.system(size: bodySize - 0.5))
+            .foregroundStyle(.secondary)
+
+            let failures = failurePreview()
+            if !failures.isEmpty {
+                Text(failures)
+                    .font(.system(size: bodySize - 1))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+            }
+        }
+
+        func actions() -> some View {
+            HStack(spacing: 8) {
+                if let file = result.outputURL {
+                    Button(strings.mediaOpenInFinder, systemImage: "folder") {
+                        let files = result.outputURLs.isEmpty ? [file] : result.outputURLs
+                        NSWorkspace.shared.activateFileViewerSelecting(files)
+                    }
+                }
+                if let text = result.text {
+                    Button(strings.mediaCopyText, systemImage: "doc.on.doc") { copy(text) }
+                }
+                if isBatch {
+                    Button(imageText.copySummary, systemImage: "doc.on.doc") { copy(batchSummaryText(result)) }
+                }
+                Button(strings.mediaRunAgain, systemImage: "arrow.clockwise") {
+                    if workspace.matches(result) { run() }
+                }
+                .disabled(serviceIsRunning)
+            }
+            .controlSize(.small)
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Label(strings.mediaCompleted, systemImage: "checkmark.circle.fill")
+                .font(.system(size: bodySize + 0.5, weight: .semibold))
+                .foregroundStyle(.green)
+            if let url = result.outputURL { savedFile(url) }
             if let text = result.text {
-                Text(text.isEmpty ? l10n.s.mediaEmptyText : text)
-                    .font(.system(size: compact ? 10 : 11, design: .monospaced))
+                Text(text.isEmpty ? strings.mediaEmptyText : text)
+                    .font(.system(size: bodySize, design: .monospaced))
                     .lineLimit(compact ? 5 : 8)
                     .textSelection(.enabled)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(0.045)))
             }
-            HStack(spacing: 8) {
-                if let outputURL = result.outputURL {
-                    Button {
-                        NSWorkspace.shared.activateFileViewerSelecting(result.outputURLs.isEmpty ? [outputURL] : result.outputURLs)
-                    } label: {
-                        Label(l10n.s.mediaOpenInFinder, systemImage: "folder")
-                    }
-                }
-                if let text = result.text {
-                    Button {
-                        copy(text)
-                    } label: {
-                        Label(l10n.s.mediaCopyText, systemImage: "doc.on.doc")
-                    }
-                }
-                if result.imageBatchItems.count > 1 {
-                    Button {
-                        copy(batchSummaryText(result))
-                    } label: {
-                        Label(imageText.copySummary, systemImage: "doc.on.doc")
-                    }
-                }
-                Button {
-                    if workspace.matches(result) { run() }
-                } label: {
-                    Label(l10n.s.mediaRunAgain, systemImage: "arrow.clockwise")
-                }
-                .disabled(serviceIsRunning)
-            }
-            .controlSize(.small)
+            actions()
         }
         .panelCard()
     }

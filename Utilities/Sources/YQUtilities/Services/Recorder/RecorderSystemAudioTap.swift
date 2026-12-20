@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Share app tap installation and reader loss handling.
 
 import Accelerate
 import AVFoundation
@@ -412,16 +413,22 @@ final class RecorderSystemAudioTap: @unchecked Sendable {
     private func rebuildTapIfProcessesChanged() {
         guard !stopped, let pid, #available(macOS 14.4, *) else { return }
         let current = Self.processObjects(for: pid, excluding: ownProcess)
-        if awaitingApp {
-            guard !current.isEmpty, clock != nil else { return }
+
+        func installTap() {
             awaitingApp = false
             if buildTap(around: current) {
                 followProcesses()
                 buildPipeline()
             }
             if aggregateID == 0 { onReaderLost?() }
+        }
+
+        if awaitingApp {
+            guard clock != nil, !current.isEmpty else { return }
+            installTap()
             return
         }
+
         guard aggregateID != 0,
               RecorderSupport.rebuildsAppTap(tapped: Set(tapped), current: Set(current)) else { return }
         teardownPipeline()
@@ -430,11 +437,7 @@ final class RecorderSystemAudioTap: @unchecked Sendable {
         tapID = 0
         levelWatch?.stop()
         levelWatch = nil
-        if buildTap(around: current) {
-            followProcesses()
-            buildPipeline()
-        }
-        if aggregateID == 0 { onReaderLost?() }
+        installTap()
     }
 
     private func watchProcessList() {

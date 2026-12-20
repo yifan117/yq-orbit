@@ -61,39 +61,27 @@ final class RecorderCursorCatalog {
     private let connection: Int32
 
     init() {
-        // dlsym rather than a link: none of this is published, so a macOS that
-        // stops vending it has to degrade quietly instead of failing to launch.
-        let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
-                            RTLD_LAZY)
-        func symbol(_ name: String) -> UnsafeMutableRawPointer? {
-            guard let handle else { return nil }
-            return dlsym(handle, name)
+        // The returned C function pointers must stay valid for the catalog's lifetime.
+        let framework = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+                               RTLD_LAZY)
+        func resolve<Function>(_ name: String, as type: Function.Type) -> Function? {
+            guard let framework, let address = dlsym(framework, name) else { return nil }
+            return unsafeBitCast(address, to: type)
         }
-        seedFunction = symbol("CGSCurrentCursorSeed").map {
-            unsafeBitCast($0, to: SeedFunction.self)
-        }
-        visibleFunction = symbol("CGCursorIsVisible").map {
-            unsafeBitCast($0, to: VisibleFunction.self)
-        }
-        sizeFunction = symbol("CGSGetGlobalCursorDataSize").map {
-            unsafeBitCast($0, to: SizeFunction.self)
-        }
-        dataFunction = symbol("CGSGetGlobalCursorData").map {
-            unsafeBitCast($0, to: DataFunction.self)
-        }
-        connection = symbol("CGSMainConnectionID").map {
-            unsafeBitCast($0, to: ConnectionFunction.self)()
-        } ?? 0
-        isAvailable = seedFunction != nil && sizeFunction != nil
-            && dataFunction != nil && connection != 0
 
-        if let scaleSymbol = symbol("CGSGetCursorScale") {
-            var value: Float = 1
-            let function = unsafeBitCast(scaleSymbol, to: ScaleFunction.self)
-            if function(connection, &value) == 0, value.isFinite, value > 0 {
-                systemScale = min(4, max(1, Double(value)))
-            }
-        }
+        seedFunction = resolve("CGSCurrentCursorSeed", as: SeedFunction.self)
+        visibleFunction = resolve("CGCursorIsVisible", as: VisibleFunction.self)
+        sizeFunction = resolve("CGSGetGlobalCursorDataSize", as: SizeFunction.self)
+        dataFunction = resolve("CGSGetGlobalCursorData", as: DataFunction.self)
+        let mainConnection = resolve("CGSMainConnectionID", as: ConnectionFunction.self)
+        connection = mainConnection?() ?? 0
+        isAvailable = connection != 0 && seedFunction != nil && sizeFunction != nil && dataFunction != nil
+
+        // Visibility and scaling are optional even when bitmap capture works.
+        var scale: Float = 1
+        guard let readScale = resolve("CGSGetCursorScale", as: ScaleFunction.self),
+              readScale(connection, &scale) == 0, scale.isFinite, scale > 0 else { return }
+        systemScale = Double(min(max(scale, 1), 4))
     }
 
     // MARK: - Per sample

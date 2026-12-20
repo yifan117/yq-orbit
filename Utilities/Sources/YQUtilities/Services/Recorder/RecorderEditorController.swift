@@ -125,21 +125,26 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
 
     private func load() {
         Task { @MainActor [weak self] in
-            guard let self,
-                  let seconds = try? await self.sourceAsset.load(.duration)
-            else { return }
-            self.duration = max(0, CMTimeGetSeconds(seconds))
-            if let track = try? await self.sourceAsset.loadTracks(withMediaType: .video).first {
-                let naturalSize = (try? await track.load(.naturalSize)) ?? .zero
-                let preferredTransform = (try? await track.load(.preferredTransform)) ?? .identity
-                self.sourceSize = RecorderSupport.videoGeometry(
-                    naturalSize: naturalSize,
-                    preferredTransform: preferredTransform).size
-                self.sourceFrameRate = await RecorderCaptureRate.frameRate(of: track)
+            guard let self else { return }
+            let asset = self.sourceAsset
+            guard let length = try? await asset.load(.duration) else { return }
+            self.duration = max(0, length.seconds)
+
+            // Geometry fields are independent. A missing transform should still
+            // leave the track's natural dimensions available to the editor.
+            if let video = try? await asset.loadTracks(withMediaType: .video).first {
+                async let size = try? video.load(.naturalSize)
+                async let transform = try? video.load(.preferredTransform)
+                let (dimensions, rotation) = await (size, transform)
+                let geometry = RecorderSupport.videoGeometry(
+                    naturalSize: dimensions ?? .zero, preferredTransform: rotation ?? .identity)
+                self.sourceSize = geometry.size
+                self.sourceFrameRate = await RecorderCaptureRate.frameRate(of: video)
             }
-            let audioTracks = await RecorderAudioSource.tracks(in: self.sourceAsset)
-            self.audioSources = Set(audioTracks.keys)
-            self.loadAudioWaveforms(audioTracks)
+
+            let audio = await RecorderAudioSource.tracks(in: asset)
+            self.audioSources = Set(audio.keys)
+            self.loadAudioWaveforms(audio)
             self.document = self.document.sanitized(duration: self.duration)
             self.generateZoomsIfNeeded()
             self.loadThumbnails()
@@ -372,40 +377,40 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     /// Rebuilt after a beat so dragging a slider does not thrash it.
     fileprivate func rebuildPreview() {
         previewTask?.cancel()
-        // While an area is being drawn the stage shows the recording as
-        // captured; whatever changed meanwhile is drawn when the drawing ends.
-        guard duration > 0, sourceSize.width > 0, !isPickingBlurArea, !isAimingZoom else { return }
-        let document = document
-        let track = pointerTrack
-        let sourceSize = sourceSize
-        let frameRate = sourceFrameRate
-        let duration = duration
-        previewTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            guard !Task.isCancelled, let self, let item = self.player.currentItem else { return }
-            guard let plan = RecorderComposer.makePlan(document: document,
-                                                       track: track,
-                                                       sourceSize: sourceSize,
-                                                       frameRate: frameRate,
-                                                       duration: duration) else {
-                item.videoComposition = nil
+        guard !isPickingBlurArea, !isAimingZoom, duration > 0, sourceSize.width > 0 else { return }
+
+        // Freeze the edit now, but target the player's item after the debounce.
+        previewTask = Task { @MainActor [weak self, document, pointerTrack, sourceSize,
+                                         sourceFrameRate, duration] in
+            do {
+                try await Task.sleep(nanoseconds: 120_000_000)
+                try Task.checkCancellation()
+                guard let self, let item = self.player.currentItem else { return }
+
+                let plan = RecorderComposer.makePlan(document: document, track: pointerTrack,
+                                                     sourceSize: sourceSize, frameRate: sourceFrameRate,
+                                                     duration: duration)
+                guard let plan else {
+                    item.videoComposition = nil
+                    return
+                }
+
+                let asset = item.asset
+                let tracks = try await asset.loadTracks(withMediaType: .video)
+                try Task.checkCancellation()
+                guard let video = tracks.first else { return }
+                let renderer = RecorderComposer(plan: plan)
+                let preview = await RecorderComposer.videoComposition(
+                    track: video, asset: asset,
+                    duration: CMTime(seconds: duration, preferredTimescale: 600),
+                    frameRate: sourceFrameRate, composer: renderer,
+                    sourceSize: sourceSize, outputSize: renderer.canvasSize)
+                try Task.checkCancellation()
+                item.videoComposition = preview
+            } catch {
+                // Cancellation or an unreadable track leaves the last preview in place.
                 return
             }
-            let composer = RecorderComposer(plan: plan)
-            let asset = item.asset
-            guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first,
-                  !Task.isCancelled
-            else { return }
-            let composition = await RecorderComposer.videoComposition(
-                track: videoTrack,
-                asset: asset,
-                duration: CMTime(seconds: duration, preferredTimescale: 600),
-                frameRate: frameRate,
-                composer: composer,
-                sourceSize: sourceSize,
-                outputSize: composer.canvasSize)
-            guard !Task.isCancelled else { return }
-            item.videoComposition = composition
         }
     }
 
@@ -1308,57 +1313,44 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         isExporting = true
         exportProgress = 0
         exportPhase = .compressing
-        let exporter = RecorderExporter()
-        self.exporter = exporter
-        let document = document
-        let take = take
-        shareTask = Task { @MainActor [weak self] in
-            let result = await exporter.exportForSharing(
-                take: take,
-                document: document) { value in
-                    DispatchQueue.main.async { [weak self] in
-                        self?.exportProgress = value
-                    }
-                }
+        let worker = RecorderExporter()
+        exporter = worker
+
+        shareTask = Task { @MainActor [weak self, take, document] in
+            let (artifact, failure) = await worker.exportForSharing(take: take, document: document) {
+                [weak self] progress in
+                DispatchQueue.main.async { [weak self] in self?.exportProgress = progress }
+            }
             guard let self else {
-                result.artifact?.discard()
+                artifact?.discard()
                 return
             }
-            if let failure = result.failure {
-                self.finishSharing()
-                switch failure {
-                case .cancelled:
-                    completion(.failure(.cancelled))
-                case .tooLargeForSharing:
-                    completion(.failure(.tooLarge))
-                default:
-                    completion(.failure(.failed))
+
+            // Resolve the exporter response before transferring ownership to the uploader.
+            let outcome: Result<RecordingShareRecord, ShareFailure>
+            switch (failure, artifact) {
+            case (.cancelled?, _):
+                outcome = .failure(.cancelled)
+            case (.tooLargeForSharing?, _):
+                outcome = .failure(.tooLarge)
+            case (.some, _), (nil, nil):
+                outcome = .failure(.failed)
+            case (nil, let file?) where Task.isCancelled:
+                file.discard()
+                outcome = .failure(.cancelled)
+            case (nil, let file?):
+                self.exportPhase = .uploading
+                self.exportProgress = 1
+                do {
+                    let link = try await RecordingShareService.shared.createLink(artifact: file,
+                                                                                duration: duration)
+                    outcome = .success(link)
+                } catch {
+                    outcome = .failure(Task.isCancelled ? .cancelled : .failed)
                 }
-                return
             }
-            guard let artifact = result.artifact else {
-                self.finishSharing()
-                completion(.failure(.failed))
-                return
-            }
-            if Task.isCancelled {
-                artifact.discard()
-                self.finishSharing()
-                completion(.failure(.cancelled))
-                return
-            }
-            self.exportPhase = .uploading
-            self.exportProgress = 1
-            do {
-                let record = try await RecordingShareService.shared.createLink(
-                    artifact: artifact,
-                    duration: duration)
-                self.finishSharing()
-                completion(.success(record))
-            } catch {
-                self.finishSharing()
-                completion(.failure(Task.isCancelled ? .cancelled : .failed))
-            }
+            self.finishSharing()
+            completion(outcome)
         }
     }
 

@@ -401,14 +401,23 @@ final class RecorderTakeStore: @unchecked Sendable {
     /// Eligible abandoned and incomplete takes expire. Recoverable audio runs
     /// through the same filesystem discovery the settings view uses.
     func sweep(keeping owned: Set<UUID> = [], now: Date = Date()) async {
-        for take in takes() where !owned.contains(take.id) {
+        // Apply the age policy once to a snapshot. Only unfinished takes
+        // need a second metadata read to date the folder itself.
+        let candidates = takes().filter { !owned.contains($0.id) }
+        let dates = candidates.map { take in
             let finished = finishedAt(take)
-            let created = try? take.folder.resourceValues(forKeys: [.creationDateKey]).creationDate
-            guard !RecorderSupport.orphanTakeIDs([(take.id, finished, created)], now: now).isEmpty,
-                  let descriptor = try? lease(take) else { continue }
+            let created = finished == nil
+                ? try? take.folder.resourceValues(forKeys: [.creationDateKey]).creationDate
+                : nil
+            return (id: take.id, finishedAt: finished, createdAt: created)
+        }
+        let expired = Set(RecorderSupport.orphanTakeIDs(dates, now: now))
+        for (take, snapshot) in zip(candidates, dates) where expired.contains(take.id) {
+            guard let descriptor = try? lease(take) else { continue }
             defer { close(descriptor) }
-            guard finishedAt(take) == finished, await audioStatus(take) == .other,
-                  ownsFolder(take), finishedAt(take) == finished else { continue }
+            // A writer may have finished either before the lease or during inspection.
+            guard finishedAt(take) == snapshot.finishedAt, await audioStatus(take) == .other,
+                  ownsFolder(take), finishedAt(take) == snapshot.finishedAt else { continue }
             try? manager.removeItem(at: take.folder)
         }
     }

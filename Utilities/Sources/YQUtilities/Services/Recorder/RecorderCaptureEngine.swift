@@ -199,25 +199,28 @@ final class RecorderCaptureEngine: NSObject {
     private static func filter(for region: RecorderSupport.Region,
                                in content: SCShareableContent,
                                excluding windowNumbers: [Int]) -> SCContentFilter? {
-        if let windowID = region.windowID,
-           let window = content.windows.first(where: { $0.windowID == windowID }) {
-            return SCContentFilter(desktopIndependentWindow: window)
+        let windows = content.windows
+        if let target = region.windowID, let match = windows.first(where: { $0.windowID == target }) {
+            return SCContentFilter(desktopIndependentWindow: match)
         }
-        guard let display = content.displays.first(where: { $0.displayID == region.displayID })
-        else { return nil }
-        let excluded = Set(windowNumbers.map { CGWindowID($0) })
-        let ownPID = NSRunningApplication.current.processIdentifier
-        let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
-        guard let ownApplication = content.applications.first(where: { $0.processID == ownPID })
-                ?? ownWindows.compactMap(\.owningApplication).first else { return nil }
-        let exceptedIDs = RecorderSupport.exceptedOwnWindowIDs(
-            ownWindowIDs: Set(ownWindows.map(\.windowID)),
-            protectedWindowIDs: excluded
-        )
-        let ordinaryWindows = ownWindows.filter { exceptedIDs.contains($0.windowID) }
-        return SCContentFilter(display: display,
-                               excludingApplications: [ownApplication],
-                               exceptingWindows: ordinaryWindows)
+
+        // Display capture excludes the whole app, including future overlays. Admit
+        // only ordinary windows present in this snapshot, in their original order.
+        guard let display = content.displays.first(where: { $0.displayID == region.displayID }) else {
+            return nil
+        }
+        let pid = NSRunningApplication.current.processIdentifier
+        let protected = Set(windowNumbers.lazy.map { CGWindowID($0) })
+        var application = content.applications.first { $0.processID == pid }
+        var exceptions: [SCWindow] = []
+        for window in windows {
+            guard let owner = window.owningApplication, owner.processID == pid else { continue }
+            if application == nil { application = owner }
+            if !protected.contains(window.windowID) { exceptions.append(window) }
+        }
+        guard let application else { return nil }
+        return SCContentFilter(display: display, excludingApplications: [application],
+                               exceptingWindows: exceptions)
     }
 
     private static func failure(for error: Error) -> RecorderFailure {
