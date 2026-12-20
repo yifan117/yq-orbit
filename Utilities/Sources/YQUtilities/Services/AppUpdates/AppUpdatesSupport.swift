@@ -654,17 +654,19 @@ enum AppUpdatesSupport {
     /// of it counts. A plain number after a plus ("3.22.3+105") is a build and
     /// is compared like one after a dash.
     private static func withoutBuildLabel(_ version: String) -> String {
-        var version = version
-        if let plus = version.firstIndex(of: "+"), version[..<plus].contains(where: \.isNumber) {
-            let metadata = version[version.index(after: plus)...]
-            version = !metadata.isEmpty && metadata.allSatisfy({ $0.isASCII && $0.isNumber })
-                ? String(version[..<plus]) + "-" + metadata : String(version[..<plus])
-        }
-        guard let dash = version.lastIndex(of: "-") else { return version }
-        let label = version[version.index(after: dash)...]
+        let release = normalizingPlusBuild(version)
+        guard let dash = release.lastIndex(of: "-") else { return release }
+        let label = release[release.index(after: dash)...]
         let isHash = label.count >= 7 && label.allSatisfy { "0123456789abcdef".contains($0) }
             && label.contains(where: \.isLetter) && label.contains(where: \.isNumber)
-        return isHash ? String(version[..<dash]) : version
+        return isHash ? String(release[..<dash]) : release
+    }
+
+    private static func normalizingPlusBuild(_ version: String) -> String {
+        guard let plus = version.firstIndex(of: "+"),
+              version[..<plus].contains(where: \.isNumber) else { return version }
+        let metadata = version[version.index(after: plus)...]
+        return isNumber(metadata) ? String(version[..<plus]) + "-" + metadata : String(version[..<plus])
     }
 
     /// The version and build a new project starts with, or a version of only
@@ -749,19 +751,24 @@ enum AppUpdatesSupport {
     /// so does a bundle that reports a dash of its own.
     static func catalogOnlyAddsUnreportedParts(_ catalogVersion: String, installedVersion: String) -> Bool {
         let installed = versionCore(installedVersion)
-        guard !installed.contains("-"), let installedParts = numericParts(installed) else { return false }
-        guard let dash = catalogVersion.lastIndex(of: "-") else {
-            guard let catalogParts = numericParts(catalogVersion) else { return false }
-            let addsBuild = catalogParts.count == installedParts.count + 1
-                && stripLeadingZeros(catalogParts[installedParts.count]).count >= 3
-            return (catalogParts.count >= installedParts.count + 2 || addsBuild)
-                && zip(installedParts, catalogParts).allSatisfy { compareDigits($0, $1) == .orderedSame }
+        let fields = catalogVersion.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let release = String(fields[0])
+        guard let installedParts = numericParts(installed),
+              let catalogParts = numericParts(release) else { return false }
+
+        // A dash revision belongs to a whole release, where trailing zeros are equivalent.
+        if fields.count == 2 {
+            let suffix = fields[1]
+            guard catalogParts.count > 1 else { return false }
+            return (1...2).contains(suffix.count) && suffix.allSatisfy { $0.isASCII && $0.isNumber }
+                && compare(release, installed) == .orderedSame
         }
-        let release = String(catalogVersion[..<dash])
-        let suffix = catalogVersion[catalogVersion.index(after: dash)...]
-        return (1...2).contains(suffix.count) && suffix.allSatisfy { $0.isASCII && $0.isNumber }
-            && (numericParts(release)?.count ?? 0) > 1
-            && compare(release, installed) == .orderedSame
+
+        // For a dotted extension, every reported component must match in place.
+        let addsBuild = catalogParts.count == installedParts.count + 1
+            && stripLeadingZeros(catalogParts[installedParts.count]).count >= 3
+        return (catalogParts.count >= installedParts.count + 2 || addsBuild)
+            && zip(installedParts, catalogParts).allSatisfy { compareDigits($0, $1) == .orderedSame }
     }
 
     /// A catalog number the bundle cannot be placed against: a version with

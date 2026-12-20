@@ -1222,12 +1222,20 @@ enum CommandBarCatalog {
     /// and no permission: nothing here polls or stays alive.
     static func systemAnswerEntries(_ s: Strings,
                                     bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
-        var entries: [CommandBarEntry] = []
+        func answer(_ id: String, title: String, detail: String, symbol: String,
+                    value: String, copy: String) -> CommandBarEntry {
+            CommandBarEntry(id: "answer." + id, title: title, subtitle: detail,
+                            icon: .symbol(symbol), answerValue: value, countsUsage: false,
+                            run: { _ in copyAnswer(copy) })
+        }
 
+        func percentage(_ part: UInt64, of total: UInt64) -> String {
+            let rounded = (Double(part) / Double(total) * 100).rounded()
+            return "\(Int(rounded))%"
+        }
+
+        var entries: [CommandBarEntry] = []
         if let battery = cachedBattery {
-            let value = "\(battery.percent)%"
-            // The row said "Plugged" beside a battery drawn without its bolt;
-            // text and icon now answer from the same reading.
             let state = BatteryPowerSupport.state(isCharging: battery.isCharging,
                                                   externalConnected: battery.isOnExternalPower,
                                                   hasBattery: true)
@@ -1237,50 +1245,31 @@ enum CommandBarCatalog {
             case .externalPower: detail = bar.answerBatteryPlugged
             case .onBattery, .unavailable: detail = bar.answerBatteryLabel
             }
-            entries.append(CommandBarEntry(
-                id: "answer.battery",
-                title: bar.answerBatteryLabel,
-                subtitle: detail,
-                icon: .symbol(state == .onBattery ? "battery.75" : "battery.100.bolt"),
-                answerValue: value,
-                countsUsage: false,
-                run: { _ in copyAnswer(value) }))
+            let value = "\(battery.percent)%"
+            entries.append(answer("battery", title: bar.answerBatteryLabel, detail: detail,
+                                  symbol: state == .onBattery ? "battery.75" : "battery.100.bolt",
+                                  value: value, copy: value))
         }
 
-        if AppFeature.monitorMemory.isAvailable,
-           let memory = cachedMemory, memory.total > 0 {
+        if AppFeature.monitorMemory.isAvailable, let memory = cachedMemory, memory.total > 0 {
             let metric = Defaults.sanitizedMonitorMemoryMetric(
                 UserDefaults.standard.string(forKey: DefaultsKey.monitorMemoryMetric) ?? "")
-            let selected = MetricFormat.selectedMemory(used: memory.used,
-                                                       app: memory.appUsed,
-                                                       metric: metric)
+            let selected = MetricFormat.selectedMemory(used: memory.used, app: memory.appUsed, metric: metric)
             let used = MetricFormat.bytes(min(selected, memory.total))
             let total = MetricFormat.bytes(memory.total)
-            let percent = Int((Double(selected) / Double(memory.total) * 100).rounded())
-            entries.append(CommandBarEntry(
-                id: "answer.memory",
-                title: metric == "app" ? s.memoryMetricApp : bar.answerMemoryLabel,
-                subtitle: String(format: bar.answerMemoryFormat, used, total),
-                icon: .symbol("memorychip"),
-                answerValue: "\(percent)%",
-                countsUsage: false,
-                run: { _ in copyAnswer("\(used) / \(total)") }))
+            entries.append(answer("memory", title: metric == "app" ? s.memoryMetricApp : bar.answerMemoryLabel,
+                                  detail: String(format: bar.answerMemoryFormat, used, total),
+                                  symbol: "memorychip", value: percentage(selected, of: memory.total),
+                                  copy: "\(used) / \(total)"))
         }
 
         if let storage = cachedBootVolumeSpace {
             let free = MetricFormat.diskBytes(storage.free)
             let total = MetricFormat.diskBytes(storage.total)
-            // The chip carries the headline, the caption the detail: repeating
-            // the same number twice on one row reads as a mistake.
-            let freePercent = Int((Double(storage.free) / Double(storage.total) * 100).rounded())
-            entries.append(CommandBarEntry(
-                id: "answer.storage",
-                title: bar.answerStorageLabel,
-                subtitle: String(format: bar.answerStorageFormat, free, total),
-                icon: .symbol("internaldrive"),
-                answerValue: "\(freePercent)%",
-                countsUsage: false,
-                run: { _ in copyAnswer(free) }))
+            entries.append(answer("storage", title: bar.answerStorageLabel,
+                                  detail: String(format: bar.answerStorageFormat, free, total),
+                                  symbol: "internaldrive", value: percentage(storage.free, of: storage.total),
+                                  copy: free))
         }
         return entries
     }
@@ -1406,28 +1395,27 @@ enum CommandBarCatalog {
     static func linkEntries(_ links: [CommandBarLink],
                             bar: CommandBarFeatureStrings) -> [CommandBarEntry] {
         links.map { link in
-            CommandBarEntry(
+            let takesArgument = link.takesArgument
+            let hint: String
+            let perform: (CommandBarLink) -> Void
+            switch link.kind {
+            case .script:
+                hint = link.runsWithoutArgument ? bar.scriptBareSearchHint : bar.scriptSearchHint
+                perform = runScript
+            case .link, .place:
+                hint = takesArgument ? bar.linkSearchHint : bar.kindLink
+                perform = open
+            }
+            return CommandBarEntry(
                 id: "link.\(link.id.uuidString)",
                 title: link.name,
-                subtitle: link.kind == .script
-                    ? (link.runsWithoutArgument ? bar.scriptBareSearchHint : bar.scriptSearchHint)
-                    : (link.takesArgument ? bar.linkSearchHint : bar.kindLink),
+                subtitle: hint,
                 keywords: bar.kindLink,
                 icon: .symbol(link.kind.symbolName),
-                // A saved search, or a script, may still need to be told what
-                // to look for, and it cannot ask from behind a closed panel.
-                keepsBarOpen: link.takesArgument,
-                // Only a search or a script reads the words that follow its
-                // name; a plain site or folder opens the same either way.
-                takesArgument: link.takesArgument,
+                keepsBarOpen: takesArgument,
+                takesArgument: takesArgument,
                 revealPath: CommandBarLinks.revealPath(for: link),
-                run: { _ in
-                    if link.kind == .script {
-                        runScript(link)
-                    } else {
-                        open(link)
-                    }
-                })
+                run: { _ in perform(link) })
         }
     }
 

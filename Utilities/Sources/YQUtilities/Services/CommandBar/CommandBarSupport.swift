@@ -839,12 +839,15 @@ enum CommandBarQueryHabits {
                       preparedQuery: PreparedQuery,
                       store: Store,
                       now: Double) -> Int {
-        preparedQuery.keys.reduce(0) { best, queryKey in
-            guard let use = store[queryKey.digest]?[resultID] else { return best }
-            let learned = CommandBarUsage.boost(for: use, now: now) * 5
-                + queryKey.specificity * 6
-            return max(best, min(learned, 720))
+        let ceiling = 720
+        var best = 0
+        for (digest, specificity) in preparedQuery.keys {
+            guard let use = store[digest]?[resultID] else { continue }
+            let score = 5 * CommandBarUsage.boost(for: use, now: now) + 6 * specificity
+            if score >= ceiling { return ceiling }
+            best = max(best, score)
         }
+        return best
     }
 
     static func removing(resultID: String, from store: Store) -> Store {

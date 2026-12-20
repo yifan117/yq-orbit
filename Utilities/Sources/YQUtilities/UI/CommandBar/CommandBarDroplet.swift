@@ -57,21 +57,14 @@ final class CommandBarDroplet {
         guard !Self.reducesMotion else { revealed(0); return }
         let current = generation
         falling = true
-        let field = CGRect(x: bar.minX, y: bar.maxY - CommandBarView.fieldHeight,
-                           width: bar.width, height: CommandBarView.fieldHeight)
-        let area = Self.area(island: island, reaching: field)
-        let local = Self.local(area)
-        let edge = CommandBarDropletMotion.rootDepth
-        let centerX = island.midX - area.minX
-        let fieldRect = local(field)
-        let icon = CGPoint(x: fieldRect.minX + 16 + CommandBarDropletMotion.mascotSize / 2, y: fieldRect.midY)
-        let motion = CommandBarDropletMotion.drop(edge: edge, centerX: centerX, field: fieldRect, icon: icon)
+        let flight = Flight(.drop, island: island, bar: bar)
+        let motion = flight.motion
         let begin = CACurrentMediaTime()
-        fall = (motion, edge, centerX, begin)
+        fall = (motion, flight.edge, flight.centerX, begin)
         reveal = revealed
-        prepare(in: area, look: look, mood: .surprised)
+        prepare(in: flight.area, look: look, mood: .surprised)
         mascot.turn(to: .idle, at: begin + motion.landing)
-        play(motion, edge: edge, centerX: centerX, begin: begin, completion: nil)
+        play(motion, edge: flight.edge, centerX: flight.centerX, begin: begin, completion: nil)
         // The bar takes over once the shape has all but arrived, and the
         // drop fades through the last of its swing on top of it.
         CATransaction.begin()
@@ -133,21 +126,41 @@ final class CommandBarDroplet {
             return
         }
         let current = generation
-        let field = CGRect(x: bar.minX, y: bar.maxY - CommandBarView.fieldHeight,
-                           width: bar.width, height: CommandBarView.fieldHeight)
-        let area = Self.area(island: island, reaching: bar)
-        let local = Self.local(area)
-        let edge = CommandBarDropletMotion.rootDepth
-        let centerX = island.midX - area.minX
-        let fieldRect = local(field)
-        let icon = CGPoint(x: fieldRect.minX + 16 + CommandBarDropletMotion.mascotSize / 2, y: fieldRect.midY)
-        let motion = CommandBarDropletMotion.retract(edge: edge, centerX: centerX, bar: local(bar), field: fieldRect, icon: icon)
-        prepare(in: area, look: look, mood: mood)
-        play(motion, edge: edge, centerX: centerX, begin: CACurrentMediaTime()) { [weak self] in
+        let flight = Flight(.retract, island: island, bar: bar)
+        prepare(in: flight.area, look: look, mood: mood)
+        play(flight.motion, edge: flight.edge, centerX: flight.centerX, begin: CACurrentMediaTime()) { [weak self] in
             guard let self, self.generation == current else { return }
             self.panel?.orderOut(nil)
             // Back in the island, it hops out to rest there again.
             NotchService.shared.setMascotInBar(false, homecoming: mood)
+        }
+    }
+
+    // Both directions use the same field and mascot anchor in the flipped overlay.
+    // Only the return flight needs room to fold the entire results list.
+    private struct Flight {
+        enum Direction { case drop, retract }
+
+        let area: CGRect
+        let edge = CommandBarDropletMotion.rootDepth
+        let centerX: CGFloat
+        let motion: CommandBarDropletMotion
+
+        init(_ direction: Direction, island: CGRect, bar: CGRect) {
+            let height = CommandBarView.fieldHeight
+            let field = CGRect(x: bar.minX, y: bar.maxY - height, width: bar.width, height: height)
+            area = CommandBarDroplet.area(island: island, reaching: direction == .drop ? field : bar)
+            centerX = island.midX - area.minX
+
+            let local = CommandBarDroplet.local(area)
+            let input = local(field)
+            let icon = CGPoint(x: input.minX + 16 + CommandBarDropletMotion.mascotSize / 2, y: input.midY)
+            switch direction {
+            case .drop:
+                motion = .drop(edge: edge, centerX: centerX, field: input, icon: icon)
+            case .retract:
+                motion = .retract(edge: edge, centerX: centerX, bar: local(bar), field: input, icon: icon)
+            }
         }
     }
 
