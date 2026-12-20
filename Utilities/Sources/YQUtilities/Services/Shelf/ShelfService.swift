@@ -433,46 +433,49 @@ final class ShelfService: ObservableObject {
     }
 
     private func registerHotkey() {
-        let shortcut = GlobalShortcut.saved(for: DefaultsKey.shelfShortcut,
-                                            fallback: .shelfDefault)
-        if hotKeyRef != nil, registeredShortcut == shortcut { return }
+        let key = DefaultsKey.shelfShortcut
+        let shortcut = GlobalShortcut.saved(for: key, fallback: .shelfDefault)
+        guard hotKeyRef == nil || registeredShortcut != shortcut else { return }
         unregisterHotkey()
+
+        // Carbon shares this dispatcher with other features. Use the same
+        // identity for registration and for filtering incoming presses.
+        enum ShelfKey {
+            static let identity = EventHotKeyID(signature: 0x5655_5348, id: 2) // VUSH
+
+            static func accepts(_ event: EventRef) -> Bool {
+                var pressed = EventHotKeyID()
+                let status = GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                               EventParamType(typeEventHotKeyID), nil,
+                                               MemoryLayout<EventHotKeyID>.size, nil, &pressed)
+                return status == noErr && pressed.signature == identity.signature && pressed.id == identity.id
+            }
+        }
+
+        let dispatcher = GetEventDispatcherTarget()
         if hotKeyHandler == nil {
-            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                     eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(GetEventDispatcherTarget(), { _, event, userData -> OSStatus in
-                guard let userData else { return OSStatus(eventNotHandledErr) }
-                var id = EventHotKeyID()
-                if let event {
-                    GetEventParameter(event, EventParamName(kEventParamDirectObject),
-                                      EventParamType(typeEventHotKeyID), nil,
-                                      MemoryLayout<EventHotKeyID>.size, nil, &id)
-                }
-                // Not our hotkey: hand it back so the keep-awake handler on the
-                // same dispatch target still receives its shortcut. Returning noErr
-                // would swallow it.
-                guard id.signature == 0x5655_5348, id.id == 2
-                else { return OSStatus(eventNotHandledErr) }
-                let service = Unmanaged<ShelfService>.fromOpaque(userData).takeUnretainedValue()
-                DispatchQueue.main.async { service.handleShortcut() }
+            let callback: EventHandlerUPP = { _, event, context in
+                guard let context, let event, ShelfKey.accepts(event) else { return OSStatus(eventNotHandledErr) }
+                let owner = Unmanaged<ShelfService>.fromOpaque(context).takeUnretainedValue()
+                DispatchQueue.main.async { owner.handleShortcut() }
                 return noErr
-            }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
+            }
+            var press = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            InstallEventHandler(dispatcher, callback, 1, &press, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
         }
-        let id = EventHotKeyID(signature: 0x5655_5348, id: 2) // 'VUSH'
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(shortcut.carbonKeyCode,
-                                         shortcut.carbonModifiers,
-                                         id, GetEventDispatcherTarget(), 0, &ref)
-        if status == noErr, let ref {
-            hotKeyRef = ref
-            registeredShortcut = shortcut
-            hotkeyRegistrationFailed = false
-            SystemShortcutTakeover.claim(DefaultsKey.shelfShortcut, shortcut: shortcut)
-        } else {
-            hotKeyRef = nil
-            registeredShortcut = nil
+
+        var registration: EventHotKeyRef?
+        let status = RegisterEventHotKey(shortcut.carbonKeyCode, shortcut.carbonModifiers,
+                                         ShelfKey.identity, dispatcher, 0, &registration)
+        guard status == noErr, let registration else {
+            // unregisterHotkey already cleared both fields.
             hotkeyRegistrationFailed = true
+            return
         }
+        hotKeyRef = registration
+        registeredShortcut = shortcut
+        hotkeyRegistrationFailed = false
+        SystemShortcutTakeover.claim(key, shortcut: shortcut)
     }
 
     /// Lets go of the global key while a shortcut field is listening, so the
@@ -492,9 +495,32 @@ final class ShelfService: ObservableObject {
 
     private func startDragMonitor() {
         guard mouseMonitor == nil else { return }
+
+        func track(_ service: ShelfService, _ event: NSEvent) {
+            // A drag may arrive without a down, or lose its up to another
+            // window. The watchdog must cover both presentation routes.
+            if service.dragGesture == .idle { service.beginDragGesture(with: event) }
+            if !service.dragBeganInDock { service.dragBeganInDock = service.eventBelongsToDock(event) }
+            defer { service.startDockedWatchdog() }
+
+            if NotchSupport.routesShelf() {
+                if service.automaticOpenAllowed && service.isContentDragActive() {
+                    NotchService.shared.fileDragChanged(true)
+                }
+                return
+            }
+
+            let settings = UserDefaults.standard
+            if settings.bool(forKey: DefaultsKey.shelfShakeToOpen) { service.handleDrag(event) }
+            if settings.bool(forKey: DefaultsKey.shelfShiftToOpen) { service.handleShiftDrag(event) }
+            if settings.bool(forKey: DefaultsKey.shelfDropZoneEnabled) { service.handleDragForDock(event) }
+            if settings.bool(forKey: DefaultsKey.shelfEdgeDragEnabled) { service.handleDragForEdge(at: event.timestamp) }
+        }
+
         closeDragGesture()
         dragBeganInDock = false
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+        let events: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
             guard let self else { return }
             switch event.type {
             case .leftMouseDown:
@@ -505,36 +531,7 @@ final class ShelfService: ObservableObject {
                 self.endDockedDrag()
                 self.endEdgePeekDrag()
             default:
-                if self.dragGesture == .idle {
-                    self.beginDragGesture(with: event)
-                }
-                self.dragBeganInDock = self.dragBeganInDock || self.eventBelongsToDock(event)
-                if NotchSupport.routesShelf() {
-                    if self.automaticOpenAllowed, self.isContentDragActive() {
-                        NotchService.shared.fileDragChanged(true)
-                    }
-                    self.startDockedWatchdog()
-                    return
-                }
-                let defaults = UserDefaults.standard
-                if defaults.bool(forKey: DefaultsKey.shelfShakeToOpen) {
-                    self.handleDrag(event)
-                }
-                if defaults.bool(forKey: DefaultsKey.shelfShiftToOpen) {
-                    self.handleShiftDrag(event)
-                }
-                if defaults.bool(forKey: DefaultsKey.shelfDropZoneEnabled) {
-                    self.handleDragForDock(event)
-                }
-                if defaults.bool(forKey: DefaultsKey.shelfEdgeDragEnabled) {
-                    self.handleDragForEdge(at: event.timestamp)
-                }
-                // Every open gesture gets the button watchdog, not just one
-                // that engaged the drop zone: a mouse-up swallowed by the
-                // drag machinery or one of our own windows would otherwise
-                // leave the gesture open with a stale baseline, and the next
-                // orphan window-move drag would read as fresh content.
-                self.startDockedWatchdog()
+                track(self, event)
             }
         }
     }
@@ -561,32 +558,28 @@ final class ShelfService: ObservableObject {
     /// Detects a back-and-forth shake of the pointer during a drag: enough
     /// horizontal direction reversals and travel in a short window.
     private func handleDrag(_ event: NSEvent) {
-        let t = event.timestamp
-        shakeSamples.append((t, NSEvent.mouseLocation.x))
-        shakeSamples.removeAll { t - $0.t > 0.5 }
-        guard shakeSamples.count >= 5 else { return }
+        let now = event.timestamp
+        shakeSamples.append((now, NSEvent.mouseLocation.x))
+        shakeSamples.removeAll { now - $0.t > 0.5 }
+        guard shakeSamples.count >= 5, now - lastSummon > 1 else { return }
 
-        var reversals = 0
-        var travel: CGFloat = 0
-        var lastDirection = 0
-        for i in 1..<shakeSamples.count {
-            let dx = shakeSamples[i].x - shakeSamples[i - 1].x
-            travel += abs(dx)
-            let direction = dx > 6 ? 1 : (dx < -6 ? -1 : 0)
-            if direction != 0 {
-                if lastDirection != 0, direction != lastDirection { reversals += 1 }
-                lastDirection = direction
-            }
+        // Small steps contribute distance without changing the last stroke.
+        var movingRight: Bool?
+        var turns = 0
+        var distance: CGFloat = 0
+        for (start, end) in zip(shakeSamples, shakeSamples.dropFirst()) {
+            let step = end.x - start.x
+            distance += abs(step)
+            guard abs(step) > 6 else { continue }
+            let right = step > 0
+            if let movingRight, right != movingRight { turns += 1 }
+            movingRight = right
         }
-        if reversals >= 3, travel > 220, t - lastSummon > 1.0 {
-            // Only when content is actually being dragged — not when a window is
-            // being moved (nothing droppable, so the shelf shouldn't appear).
-            guard isContentDragActive() else { return }
-            guard automaticOpenAllowed else { return }
-            lastSummon = t
-            shakeSamples.removeAll()
-            DispatchQueue.main.async { [weak self] in self?.summon() }
-        }
+
+        guard turns >= 3, distance > 220, isContentDragActive(), automaticOpenAllowed else { return }
+        lastSummon = now
+        shakeSamples.removeAll()
+        DispatchQueue.main.async { [weak self] in self?.summon() }
     }
 
     /// Opens the shelf at the cursor when Shift goes down during a content
@@ -2482,27 +2475,29 @@ final class ShelfService: ObservableObject {
     }
 
     private func restoredItem(from persisted: ShelfPersistedItem) -> Item? {
+        let title = persisted.title.isEmpty ? nil : persisted.title
+        func leaf(_ payload: Item.Payload, icon: String, fallback: @autoclosure () -> String) -> Item {
+            Item(id: persisted.id, payload: payload, title: title ?? fallback(),
+                 icon: symbol(icon), isImage: false)
+        }
+
         switch persisted.kind {
         case .file:
-            guard let file = persisted.restoredFile else { return nil }
-            return fileItem(for: file,
-                            title: persisted.title.isEmpty ? nil : persisted.title,
-                            deferImageThumbnail: true)
+            return persisted.restoredFile.map { fileItem(for: $0, title: title, deferImageThumbnail: true) }
         case .text:
             guard let text = persisted.text else { return nil }
-            let firstLine = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? text
-            let title = persisted.title.isEmpty ? String(firstLine.prefix(48)) : persisted.title
-            return Item(id: persisted.id, payload: .text(text), title: title,
-                        icon: symbol("doc.plaintext"), isImage: false)
+            func preview() -> String {
+                let content = text.drop(while: \.isNewline)
+                if content.isEmpty { return String(text.prefix(48)) }
+                return String(content.prefix(48).prefix { !$0.isNewline })
+            }
+            return leaf(.text(text), icon: "doc.plaintext", fallback: preview())
         case .link:
-            guard let raw = persisted.url, let url = URL(string: raw) else { return nil }
-            let title = persisted.title.isEmpty ? (url.host ?? url.absoluteString) : persisted.title
-            return Item(id: persisted.id, payload: .link(url), title: title,
-                        icon: symbol("link"), isImage: false)
+            guard let url = persisted.url.flatMap(URL.init(string:)) else { return nil }
+            return leaf(.link(url), icon: "link", fallback: url.host ?? url.absoluteString)
         case .batch:
-            let children = (persisted.children ?? []).compactMap { restoredItem(from: $0) }
-            guard !children.isEmpty else { return nil }
-            guard children.count > 1 else { return children[0] }
+            guard let children = persisted.children?.compactMap(restoredItem(from:)) else { return nil }
+            if children.count < 2 { return children.first }
             return batchItem(id: persisted.id, children: children)
         }
     }
@@ -2541,36 +2536,31 @@ final class ShelfService: ObservableObject {
     /// selection it keeps toggling, so the shortcut still closes the shelf.
     func handleShortcut() {
         guard shortcutMayAddFinderSelection,
-              NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder"
-        else {
+              NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {
             shortcutSelectionRequests.invalidate()
             toggle()
             return
         }
+
         let ticket = shortcutSelectionRequests.begin()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let urls = FinderBridge.selectionURLs()
+            let selection = FinderBridge.selectionURLs()
             DispatchQueue.main.async {
                 guard let self else { return }
-                switch self.shortcutSelectionRequests.resolve(
-                    ticket, urls: urls, stillAllowed: self.shortcutMayAddFinderSelection,
-                    shelvedPaths: self.shelvedFilePaths) {
-                case .discard:
-                    return
-                case .toggle:
-                    self.toggle()
-                case let .add(urls):
-                    // A selection larger than the shelf holds is refused before
-                    // every file gets an icon, a thumbnail and a bookmark on the
-                    // main thread only to be thrown away.
-                    guard ShelfPersistenceSupport.canAdd(existingLeaves: self.itemCount,
-                                                         newLeaves: urls.count) else {
+                let outcome = self.shortcutSelectionRequests.resolve(
+                    ticket, urls: selection, stillAllowed: self.shortcutMayAddFinderSelection,
+                    shelvedPaths: self.shelvedFilePaths)
+                guard outcome != .discard else { return }
+                if case let .add(files) = outcome {
+                    // Check capacity before creating any bookmarks or icons.
+                    if !ShelfPersistenceSupport.canAdd(existingLeaves: self.itemCount, newLeaves: files.count) {
                         NSSound.beep()
-                        self.toggle()
+                    } else if self.addFiles(files) {
+                        self.summon()
                         return
                     }
-                    if self.addFiles(urls) { self.summon() } else { self.toggle() }
                 }
+                self.toggle()
             }
         }
     }

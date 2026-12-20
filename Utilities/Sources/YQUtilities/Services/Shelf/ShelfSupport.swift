@@ -398,35 +398,37 @@ enum ShelfFileResolution {
         /// Every consumer that can update the tile must verify the move,
         /// including actions that never open the file themselves.
         fileprivate func verifiedReference(to target: URL, refreshed: Data? = nil) -> NSURL? {
-            let keys: Set<URLResourceKey> = [.fileIdentifierKey, .volumeUUIDStringKey, .creationDateKey]
+            let identity: [URLResourceKey] = [.volumeUUIDStringKey, .creationDateKey, .fileIdentifierKey]
             guard let bookmark, let reference = ShelfFileResolution.fileReference(to: target),
-                  let current = try? reference.resourceValues(forKeys: Array(keys)) else { return nil }
+                  let values = try? reference.resourceValues(forKeys: identity),
+                  let volume = values[.volumeUUIDStringKey] as? String,
+                  let created = values[.creationDateKey] as? Date else { return nil }
+            let fileID = (values[.fileIdentifierKey] as? NSNumber)?.uint64Value
 
-            func matches(_ data: Data) -> Bool {
-                guard let saved = URL.resourceValues(forKeys: keys.union([.pathKey]), fromBookmarkData: data),
-                      let created = saved.creationDate, current[.creationDateKey] as? Date == created,
-                      let volume = saved.volumeUUIDString, current[.volumeUUIDStringKey] as? String == volume else { return false }
-                if let identifier = saved.fileIdentifier {
-                    return identifier == (current[.fileIdentifierKey] as? NSNumber)?.uint64Value
+            // A path can change hands during renewal. Check both snapshots
+            // against the same native reference before allowing either use.
+            var snapshots = [bookmark]
+            if let refreshed, refreshed != bookmark { snapshots.append(refreshed) }
+            let keys = Set(identity + [.pathKey])
+            for data in snapshots {
+                guard let saved = URL.resourceValues(forKeys: keys, fromBookmarkData: data),
+                      saved.volumeUUIDString == volume, saved.creationDate == created else { return nil }
+                if let id = saved.fileIdentifier {
+                    guard fileID == id else { return nil }
+                    continue
                 }
-                // Older bookmarks lack an explicit file ID. Foundation can
-                // return the new occupant of the original path as stale.
+
+                // Legacy bookmarks need an independent resolution. A stale
+                // result is evidence of a move only with a distinct old path.
                 var stale = false
-                guard let resolved = try? URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting],
-                                              relativeTo: nil, bookmarkDataIsStale: &stale),
-                      ShelfFileResolution.fileReference(to: resolved) == reference else { return false }
-                // Restore can already have followed a rename. A stale
-                // bookmark pointing to the same old path is ambiguous.
+                guard let destination = try? URL(resolvingBookmarkData: data,
+                                                  options: [.withoutUI, .withoutMounting],
+                                                  relativeTo: nil, bookmarkDataIsStale: &stale),
+                      ShelfFileResolution.fileReference(to: destination) == reference else { return nil }
                 if stale {
-                    guard let originalPath = saved.path, originalPath != resolved.path else { return false }
+                    guard let path = saved.path, path != destination.path else { return nil }
                 }
-                return true
             }
-
-            guard matches(bookmark) else { return nil }
-            // A temporary replacement may have occupied the new path when
-            // resolution made the bookmark that will be saved with the tile.
-            if let refreshed, refreshed != bookmark, !matches(refreshed) { return nil }
             return reference
         }
     }
@@ -1464,17 +1466,29 @@ extension ShelfPersistedItem {
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(id: try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
-                  kind: try container.decode(Kind.self, forKey: .kind),
-                  title: try container.decodeIfPresent(String.self, forKey: .title) ?? "",
-                  text: try container.decodeIfPresent(String.self, forKey: .text),
-                  url: try container.decodeIfPresent(String.self, forKey: .url),
-                  path: try container.decodeIfPresent(String.self, forKey: .path),
-                  bookmark: try container.decodeIfPresent(Data.self, forKey: .bookmark),
-                  children: try container.decodeIfPresent([FailableShelfPersistedItem].self, forKey: .children)?
-                      .compactMap(\.value),
-                  pinned: try container.decodeIfPresent(Bool.self, forKey: .pinned))
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        func optional<T: Decodable>(_ key: CodingKeys) throws -> T? {
+            try fields.decodeIfPresent(T.self, forKey: key)
+        }
+
+        // Decode children one at a time. Preserve an explicit empty array,
+        // even when every child belongs to a newer format.
+        func readChildren() throws -> [ShelfPersistedItem]? {
+            guard fields.contains(.children), try !fields.decodeNil(forKey: .children) else { return nil }
+            var list = try fields.nestedUnkeyedContainer(forKey: .children)
+            var children: [ShelfPersistedItem] = []
+            while !list.isAtEnd {
+                if let item = try list.decode(FailableShelfPersistedItem.self).value {
+                    children.append(item)
+                }
+            }
+            return children
+        }
+
+        try self.init(id: optional(.id) ?? UUID(), kind: fields.decode(Kind.self, forKey: .kind),
+                      title: optional(.title) ?? "", text: optional(.text), url: optional(.url),
+                      path: optional(.path), bookmark: optional(.bookmark),
+                      children: readChildren(), pinned: optional(.pinned))
     }
 }
 

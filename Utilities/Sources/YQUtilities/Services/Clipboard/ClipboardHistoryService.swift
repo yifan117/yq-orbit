@@ -348,42 +348,30 @@ final class ClipboardHistoryService: ObservableObject {
     }
 
     func togglePin(_ entry: ClipboardHistoryEntry) {
-        guard let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
-        let previousEntries = entries
-        // entries.remove(at:) below drops the entry for a moment before it is
-        // reinserted, and entries' own didSet reconciles latestPasteboardEntry
-        // against whatever is there right then — so if this is the entry it
-        // points to, that intermediate absence nils it out and nothing here
-        // sets it back, since a pin change is not a new promoted copy.
-        // Restored by looking it up again once the move actually lands.
-        let previousPasteboardEntry = latestPasteboardEntry
-        var updated = entries.remove(at: index)
-        let pinning = !updated.isPinned
-        if updated.isPinned {
-            updated = ClipboardHistoryEditing.unpinned(updated)
-            entries.insert(updated, at: firstRecentIndex)
+        let original = entries
+        guard let index = original.firstIndex(where: { $0.id == entry.id }) else { return }
+        let preview = latestPasteboardEntry
+        var moved = original[index]
+        if moved.isPinned {
+            moved = ClipboardHistoryEditing.unpinned(moved)
         } else {
-            updated.pinnedAt = Date()
-            entries.insert(updated, at: 0)
+            moved.pinnedAt = Date()
         }
-        normalizeEntryOrder()
-        trimToLimit()
-        let reverted: Bool
-        if entries.contains(where: { $0.id == entry.id }),
-           ClipboardHistoryEditing.preservesPinnedEntries(from: previousEntries, in: entries),
-           !pinning || ClipboardHistoryEditing.pinnedEntriesFit(entries, byteLimit: encodedHistoryByteLimit) {
-            reverted = false
-        } else {
-            entries = previousEntries
-            reverted = true
+
+        // Publish both groups together. The preview observer must never see
+        // the row disappear during a move between groups.
+        var pins: [ClipboardHistoryEntry] = moved.isPinned ? [moved] : []
+        var recent: [ClipboardHistoryEntry] = moved.isPinned ? [] : [moved]
+        for position in original.indices where position != index {
+            let row = original[position]
+            if row.isPinned { pins.append(row) } else { recent.append(row) }
         }
-        if let current = previousPasteboardEntry, current.id == entry.id {
-            latestPasteboardEntry = entries.first {
-                $0.id == current.id && $0.text == current.text
-            }
+        entries = pins + recent
+        if !keepEdit(of: moved.id, from: original), let preview,
+           preview.id == moved.id, preview.text == moved.text {
+            // Trimming can drop the moved row before keepEdit rolls back.
+            latestPasteboardEntry = original[index]
         }
-        guard !reverted else { return }
-        save()
     }
 
     func remove(_ entry: ClipboardHistoryEntry) {
@@ -604,22 +592,27 @@ final class ClipboardHistoryService: ObservableObject {
                                         onDeferredResults: (() -> Void)?) {
         guard candidates.contains(where: \.isIndexTruncated) else { return }
         let snapshot = entries
-        deferredSearchWork[surface] = Task.detached(priority: .utility) { [weak self] in
-            do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
-            let complete = ClipboardHistorySearch.rankedIndexes(candidates: candidates, matching: query,
+        let finish: @MainActor ([ClipboardHistoryEntry]?) -> Void = { [weak self] replacement in
+            guard let self, !Task.isCancelled, self.entriesStamp == stamp,
+                  var cache = self.filterCache[surface], cache.query == query, cache.imageLabel == imageLabel
+            else { return }
+            self.deferredSearchWork.removeValue(forKey: surface)
+            guard let replacement else { return }
+            cache.result = replacement
+            self.filterCache[surface] = cache
+            self.objectWillChange.send()
+            onDeferredResults?()
+        }
+
+        deferredSearchWork[surface] = Task.detached(priority: .utility) {
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            let order = ClipboardHistorySearch.rankedIndexes(
+                candidates: candidates, matching: query,
                 completeText: { snapshot[$0].searchableText(imageLabel: imageLabel) },
                 isCancelled: { Task.isCancelled })
             guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, !Task.isCancelled, self.entriesStamp == stamp,
-                      let cache = self.filterCache[surface], cache.query == query, cache.imageLabel == imageLabel
-                else { return }
-                self.deferredSearchWork[surface] = nil
-                guard complete != indexedRanking else { return }
-                self.filterCache[surface] = (query, stamp, imageLabel, complete.map { self.entries[$0] })
-                self.objectWillChange.send()
-                onDeferredResults?()
-            }
+            // Resolve indexes against the same snapshot that was ranked, off main.
+            await finish(order == indexedRanking ? nil : order.map { snapshot[$0] })
         }
     }
 
@@ -713,30 +706,32 @@ final class ClipboardHistoryService: ObservableObject {
     }
 
     func editImage(_ entry: ClipboardHistoryEntry) {
-        if let url = ClipboardHistoryImageSupport.copiedImageFileURL(entry) {
-            guard AppFeature.screenshot.isAvailable else { return }
+        guard AppFeature.screenshot.isAvailable else { return }
+        func dismissHistory() {
             hideHistoryWindow()
             (NSApp.delegate as? AppDelegate)?.closePopover()
-            ScreenshotService.shared.editImage(at: url)
-            return
         }
-        guard entry.kind == .image, AppFeature.screenshot.isAvailable,
-              let directory = ClipboardImageStore.directory else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let capture = autoreleasepool {
-                ClipboardHistoryImageSupport.editorImage(for: entry, directory: directory)
-                    .flatMap { ScreenshotService.imageCapture(from: $0) }
-            }
-            DispatchQueue.main.async {
-                guard AppFeature.screenshot.isAvailable else { return }
-                guard let capture else {
-                    NSSound.beep()
-                    return
+
+        switch entry.kind {
+        case .text:
+            return
+        case .files:
+            guard let file = ClipboardHistoryImageSupport.copiedImageFileURL(entry) else { return }
+            dismissHistory()
+            ScreenshotService.shared.editImage(at: file)
+        case .image:
+            guard let directory = ClipboardImageStore.directory else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let capture = autoreleasepool { () -> ScreenshotSelectionController.Capture? in
+                    guard let image = ClipboardHistoryImageSupport.editorImage(for: entry, directory: directory)
+                    else { return nil }
+                    return ScreenshotService.imageCapture(from: image)
                 }
-                self.hideHistoryWindow()
-                (NSApp.delegate as? AppDelegate)?.closePopover()
-                NotchService.shared.perform {
-                    ScreenshotService.shared.openEditor(with: capture)
+                DispatchQueue.main.async {
+                    guard AppFeature.screenshot.isAvailable else { return }
+                    guard let capture else { return NSSound.beep() }
+                    dismissHistory()
+                    NotchService.shared.perform { ScreenshotService.shared.openEditor(with: capture) }
                 }
             }
         }
@@ -1225,43 +1220,46 @@ final class ClipboardHistoryService: ObservableObject {
     }
 
     private func registerHotkey() {
-        let shortcut = GlobalShortcut.saved(for: DefaultsKey.clipboardHistoryShortcut,
-                                            fallback: .clipboardDefault)
-        if hotKeyRef != nil, registeredShortcut == shortcut { return }
+        enum HistoryKey {
+            static let identifier = EventHotKeyID(signature: 0x5655_434C, id: 3) // VUCL
+        }
+        let key = DefaultsKey.clipboardHistoryShortcut
+        let wanted = GlobalShortcut.saved(for: key, fallback: .clipboardDefault)
+        guard hotKeyRef == nil || registeredShortcut != wanted else { return }
         unregisterHotkey()
+
+        let dispatcher = GetEventDispatcherTarget()
         if hotKeyHandler == nil {
-            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                     eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(GetEventDispatcherTarget(), { _, event, userData -> OSStatus in
-                guard let userData else { return OSStatus(eventNotHandledErr) }
-                var id = EventHotKeyID()
-                if let event {
-                    GetEventParameter(event, EventParamName(kEventParamDirectObject),
-                                      EventParamType(typeEventHotKeyID), nil,
-                                      MemoryLayout<EventHotKeyID>.size, nil, &id)
-                }
-                guard id.signature == 0x5655_434C, id.id == 3
-                else { return OSStatus(eventNotHandledErr) }
-                let service = Unmanaged<ClipboardHistoryService>.fromOpaque(userData).takeUnretainedValue()
-                DispatchQueue.main.async { service.toggleHistoryWindow() }
+            var press = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                      eventKind: UInt32(kEventHotKeyPressed))
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            InstallEventHandler(dispatcher, { _, event, context in
+                let ignored = OSStatus(eventNotHandledErr)
+                guard let event, let context else { return ignored }
+                var received = EventHotKeyID()
+                let status = GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                               EventParamType(typeEventHotKeyID), nil,
+                                               MemoryLayout<EventHotKeyID>.size, nil, &received)
+                guard status == noErr, received.signature == HistoryKey.identifier.signature,
+                      received.id == HistoryKey.identifier.id else { return ignored }
+                let owner = Unmanaged<ClipboardHistoryService>.fromOpaque(context).takeUnretainedValue()
+                DispatchQueue.main.async { owner.toggleHistoryWindow() }
                 return noErr
-            }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &hotKeyHandler)
+            }, 1, &press, context, &hotKeyHandler)
         }
-        let id = EventHotKeyID(signature: 0x5655_434C, id: 3) // 'VUCL'
-        var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(shortcut.carbonKeyCode,
-                                         shortcut.carbonModifiers,
-                                         id, GetEventDispatcherTarget(), 0, &ref)
-        if status == noErr, let ref {
-            hotKeyRef = ref
-            registeredShortcut = shortcut
-            shortcutRegistrationFailed = false
-            SystemShortcutTakeover.claim(DefaultsKey.clipboardHistoryShortcut, shortcut: shortcut)
-        } else {
-            hotKeyRef = nil
-            registeredShortcut = nil
+
+        // unregisterHotkey cleared both fields. Publish a replacement only
+        // when Carbon returned a usable registration.
+        var registration: EventHotKeyRef?
+        let result = RegisterEventHotKey(wanted.carbonKeyCode, wanted.carbonModifiers,
+                                         HistoryKey.identifier, dispatcher, 0, &registration)
+        guard result == noErr, let registration else {
             shortcutRegistrationFailed = true
+            return
         }
+        hotKeyRef = registration
+        registeredShortcut = wanted
+        SystemShortcutTakeover.claim(key, shortcut: wanted)
     }
 
     /// Lets go of the global key while a shortcut field is listening, so the
@@ -1471,47 +1469,46 @@ final class ClipboardHistoryService: ObservableObject {
     func pasteQuickEntryAsPlainText(_ entry: ClipboardHistoryEntry, presentation: UUID) {
         guard canPastePlainText(entry, presentation: presentation),
               let app = pasteTargetApp, let pid = plainPasteTargetPID,
-              panel?.isVisible == true, panel?.attachedSheet == nil, !shelfIsSlidingOut,
-              !captureState.needsBaseline, !copyInFlight
-        else { NSSound.beep(); return }
+              let panel, panel.isVisible, panel.attachedSheet == nil,
+              !shelfIsSlidingOut, !captureState.needsBaseline, !copyInFlight
+        else { return NSSound.beep() }
 
-        // Freeze the already observed count at the click. A fresh read queued
-        // behind the shelf or a slow provider could adopt a newer copy.
-        let count = lastChangeCount
-        let filterSensitive = UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryFilterSensitiveText)
+        // Bind the request to what was observed at the click, before closing the shelf.
+        let expected = lastChangeCount
+        let filterKey = DefaultsKey.clipboardHistoryFilterSensitiveText
+        let filtering = UserDefaults.standard.bool(forKey: filterKey)
         let request = ClipboardHistoryPasteRequest()
-        let isCurrent = { [weak self] in
+        let eligible = { [weak self] in
             guard let self, request.isValid, self.isRunning, AppFeature.clipboardHistory.isAvailable,
                   UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryEnabled),
-                  UserDefaults.standard.bool(forKey: DefaultsKey.clipboardHistoryFilterSensitiveText) == filterSensitive,
-                  self.quickWindowPresentationID == presentation,
-                  self.plainPasteTargetPID == pid, self.plainPasteSessionIsActive,
-                  !self.anotherWindowHasKeys, !app.isTerminated, app.processIdentifier == pid,
-                  NSWorkspace.shared.frontmostApplication == app,
-                  self.entries.contains(entry), AXIsProcessTrusted()
-            else { return false }
-            return true
+                  UserDefaults.standard.bool(forKey: filterKey) == filtering else { return false }
+            guard self.quickWindowPresentationID == presentation, self.plainPasteTargetPID == pid,
+                  self.plainPasteSessionIsActive, !self.anotherWindowHasKeys else { return false }
+            return !app.isTerminated && app.processIdentifier == pid
+                && NSWorkspace.shared.frontmostApplication == app
+                && self.entries.contains(entry) && AXIsProcessTrusted()
         }
-        guard isCurrent() else { NSSound.beep(); return }
-        if filterSensitive,
-           ClipboardHistorySensitiveText.looksSensitive(entry.text.trimmingCharacters(in: .whitespacesAndNewlines)) {
-            NSSound.beep()
-            return
+        guard eligible() else { return NSSound.beep() }
+        if filtering {
+            let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ClipboardHistorySensitiveText.looksSensitive(trimmed) else { return NSSound.beep() }
+        }
+
+        // A temporary write changes the count itself. Only check the local count
+        // before handing off, but keep validating the session throughout delivery.
+        let ready = { [weak self] in eligible() && self?.panel?.isVisible == false }
+        let send = { [weak self] in
+            guard let self else { return }
+            guard ready(), self.lastChangeCount == expected else { return NSSound.beep() }
+            TransientPaste.shared.pasteHistoryText(
+                entry.text, targetPID: pid, expectedChangeCount: expected, request: request,
+                isCurrent: ready, didFail: { NSSound.beep() })
         }
         pendingPlainPaste = request
         pasteTargetApp = nil
         hideHistoryWindow(forPlainPaste: true)
-        afterShelfLeaves { [weak self] in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                guard let self else { return }
-                let canSend = { [weak self] in
-                    isCurrent() && self?.panel?.isVisible == false
-                }
-                guard canSend(), self.lastChangeCount == count else { NSSound.beep(); return }
-                TransientPaste.shared.pasteHistoryText(
-                    entry.text, targetPID: pid, expectedChangeCount: count, request: request,
-                    isCurrent: canSend, didFail: { NSSound.beep() })
-            }
+        afterShelfLeaves {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { send() }
         }
     }
 
@@ -1520,32 +1517,33 @@ final class ClipboardHistoryService: ObservableObject {
     /// No target means the window opened over YQUtilities itself or an app
     /// without a Dock icon, where a pick is only a copy and stays silent.
     private func pasteIntoPreviousApp(_ app: NSRunningApplication?, presentation: UUID, changeCount: Int) {
-        guard let app, presentation == quickWindowPresentationID else { return }
-        guard !app.isTerminated else {
-            NSSound.beep()
-            return
-        }
-        guard app.processIdentifier > 0, !anotherWindowHasKeys,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return }
+        guard presentation == quickWindowPresentationID, let app else { return }
+        if app.isTerminated { return NSSound.beep() }
+
+        let pid = app.processIdentifier
+        guard pid > 0, !anotherWindowHasKeys,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+        // Copy-only destinations still get focus, without an Accessibility prompt.
         app.activate(options: [])
         guard ClipboardHistoryPasteTarget.acceptsSyntheticPaste(bundleID: app.bundleIdentifier) else { return }
-        guard AXIsProcessTrusted() else {
-            if promptedForAccessibility {
-                NSSound.beep()
-            } else {
-                promptedForAccessibility = true
-                Permissions.shared.requestAccessibility()
-            }
-            return
+        if !AXIsProcessTrusted() {
+            guard !promptedForAccessibility else { return NSSound.beep() }
+            promptedForAccessibility = true
+            return Permissions.shared.requestAccessibility()
         }
-        afterShelfLeaves { [weak self] in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                guard let self, self.pasteStillLands(in: app, presentation: presentation) else { return }
-                self.readPasteboardChangeCount { count in
-                    guard count == changeCount, self.pasteStillLands(in: app, presentation: presentation) else { return }
-                    Self.postPasteShortcut(to: app.processIdentifier)
+
+        // Reading a promised clipboard item may outlast the original focus.
+        let verifyAndPaste = { [weak self] in
+            guard let self, self.pasteStillLands(in: app, presentation: presentation) else { return }
+            self.readPasteboardChangeCount { observed in
+                guard observed == changeCount else { return }
+                if self.pasteStillLands(in: app, presentation: presentation) {
+                    Self.postPasteShortcut(to: pid)
                 }
             }
+        }
+        afterShelfLeaves {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { verifyAndPaste() }
         }
     }
 

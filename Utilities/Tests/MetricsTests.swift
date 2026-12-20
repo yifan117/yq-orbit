@@ -129,6 +129,7 @@ struct MetricsTests {
                 ShelfFeatureTests.run(suite)
                 OrbitShelfRefactorTests.run(suite)
                 OrbitShelvingRegressionTests.run(suite)
+                OrbitDrawerRegressionTests.run(suite)
             }),
             ("overlays", { OverlayPanelTests.run(suite) }),
             ("updates", {
@@ -253,6 +254,7 @@ struct MetricsTests {
                 OrbitQuickRegressionTests.run(suite)
                 OrbitFilesRegressionTests.run(suite)
                 OrbitToolsRegressionTests.run(suite)
+                OrbitHistoryRegressionTests.run(suite)
             }),
             ("settings", {
                 SettingsFeatureTests.run(suite)
