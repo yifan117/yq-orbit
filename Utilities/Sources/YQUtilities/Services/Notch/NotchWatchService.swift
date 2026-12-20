@@ -247,18 +247,22 @@ final class NotchWatchService: ObservableObject {
 
     private func restartLoop() {
         cancelLoop()
-        let generation = UUID()
-        self.generation = generation
-        loop = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let self, self.generation == generation, self.isActive else { return }
-                await self.read()
-                guard self.generation == generation, self.isActive else { return }
-                let interval = self.pageVisible && NotchService.shared.expanded
-                    ? NotchWatchSupport.visibleInterval : NotchWatchSupport.backgroundInterval
-                do { try await Task.sleep(for: .seconds(interval)) } catch { return }
+        // Cancellation already rotated the generation. Capture it once for this loop.
+        loop = Task { @MainActor [weak self, generation] in
+            while !Task.isCancelled, let self {
+                guard let delay = await self.readAndSchedule(generation) else { return }
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             }
         }
+    }
+
+    @MainActor private func readAndSchedule(_ request: UUID) async -> TimeInterval? {
+        guard request == generation, isActive else { return nil }
+        await read()
+        // The read may have stopped or replaced the watch.
+        guard request == generation, isActive else { return nil }
+        return pageVisible && NotchService.shared.expanded
+            ? NotchWatchSupport.visibleInterval : NotchWatchSupport.backgroundInterval
     }
 
     private func cancelLoop() {
@@ -398,19 +402,24 @@ final class NotchWatchService: ObservableObject {
     }
 
     private static func windowInfo(_ windowID: CGWindowID) -> WindowInfo? {
-        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
-              let entry = list.first(where: {
-                  ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID
-              }),
-              let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
-              let bounds = CGRect(dictionaryRepresentation: boundsDict),
-              bounds.width > 0, bounds.height > 0 else { return nil }
-        let pid = entry[kCGWindowOwnerPID as String] as? pid_t
-        let app = pid.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName }
-            ?? entry[kCGWindowOwnerName as String] as? String ?? ""
-        let title = (entry[kCGWindowName as String] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        return WindowInfo(bounds: bounds, appName: app, processID: pid, title: title,
-                          onScreen: entry[kCGWindowIsOnscreen as String] as? Bool ?? false)
+        guard let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]]
+        else { return nil }
+        return watchedWindow(windowID, in: rows) { NSRunningApplication(processIdentifier: $0)?.localizedName }
+    }
+
+    private static func watchedWindow(_ id: CGWindowID, in rows: [[String: Any]],
+                                      applicationName: (pid_t) -> String?) -> WindowInfo? {
+        // Validate the first matching record, even if a second has the same ID.
+        guard let row = rows.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }),
+              let fields = row[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: fields),
+              rect.width > 0, rect.height > 0 else { return nil }
+
+        let owner = row[kCGWindowOwnerPID as String] as? pid_t
+        let name = owner.flatMap(applicationName) ?? row[kCGWindowOwnerName as String] as? String ?? ""
+        let title = row[kCGWindowName as String] as? String ?? ""
+        return WindowInfo(bounds: rect, appName: name, processID: owner, title: title.isEmpty ? nil : title,
+                          onScreen: row[kCGWindowIsOnscreen as String] as? Bool ?? false)
     }
 
     /// Recognition is slower on big areas and no more accurate past a few

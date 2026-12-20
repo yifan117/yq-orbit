@@ -227,13 +227,22 @@ final class NotchStatusItemOwners: @unchecked Sendable {
         private var hasUnresolvedApps = false
 
         mutating func record(pid: pid_t, isHost: Bool, result: AXError, hasBar: Bool, previous: Set<pid_t>) {
-            if isHost { hosts.insert(pid) }
-            if isHost || (result == .success && hasBar) {
-                owners.append(pid)
-            } else if result != .attributeUnsupported && result != .noValue {
-                if previous.contains(pid) { owners.append(pid) }
-                else { hasUnresolvedApps = true }
+            // A host exposes slots through windows even without an extras bar.
+            if isHost {
+                hosts.insert(pid)
+            } else {
+                switch result {
+                case .noValue, .attributeUnsupported: return
+                case .success where hasBar: break
+                default:
+                    // An inconclusive read cannot retire a known owner.
+                    guard previous.contains(pid) else {
+                        hasUnresolvedApps = true
+                        return
+                    }
+                }
             }
+            owners.append(pid)
         }
 
         func frames<Item>(windows: [Item], modernBar: CGRect?, extras: (pid_t) -> [Item]?,
@@ -281,16 +290,18 @@ final class NotchStatusItemOwners: @unchecked Sendable {
 
     private func currentOwners() -> Discovery? {
         let running = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
-        lock.lock(); defer { lock.unlock() }
-        let elapsed = Date().timeIntervalSince(searchedAt)
-        let stale = elapsed > Self.refreshInterval
-            || (running != searchedRunning && elapsed > Self.minimumSearchInterval)
-        if stale, !searching {
-            searching = true
-            queue.async { [self] in search() }
+        return lock.withLock {
+            let unchanged = running == searchedRunning
+            let age = Date().timeIntervalSince(searchedAt)
+            let lifetime = unchanged ? Self.refreshInterval : Self.minimumSearchInterval
+            if !searching && age > lifetime {
+                searching = true
+                queue.async { [self] in search() }
+            }
+            // A periodic refresh can serve the last snapshot. A changed
+            // process set must wait even during the search cooldown.
+            return unchanged ? discovery : nil
         }
-        guard running == searchedRunning else { return nil }
-        return discovery
     }
 
     private func search() {

@@ -69,15 +69,30 @@ final class NotchWindowHost: NSObject, CAAnimationDelegate {
     init(content: AnyView, geometry: NotchGeometry, size: CGSize,
          background: (NotchBackdropPresentation) -> AnyView = { _ in AnyView(Color.black) },
          quickAccess: ((NotchQuickAccessMotion, NotchBackdropPresentation) -> AnyView)? = nil) {
+        let frame = geometry.frame(for: size)
         targetSize = size
         currentGeometry = geometry
-        panel = NotchPanel(contentRect: geometry.frame(for: size),
-                           styleMask: [.borderless, .nonactivatingPanel],
+        panel = NotchPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                            backing: .buffered, defer: false)
-        let mainCanvas = NotchCanvas(content: content, background: background, size: size)
-        canvas = mainCanvas
-        quickAccessContainer = quickAccess.map { NotchQuickAccessContainer(canvas: mainCanvas, content: $0) }
+        let surface = NotchCanvas(content: content, background: background, size: size)
+        canvas = surface
+        quickAccessContainer = quickAccess.map { NotchQuickAccessContainer(canvas: surface, content: $0) }
         super.init()
+
+        configureOverlay()
+        panel.contentView = quickAccessContainer ?? canvas
+        panel.setFrame(pixelAligned(frame), display: false)
+        connectCanvas()
+        canvas.setFloatingGap(geometry.floatingGap)
+        canvas.layoutSubtreeIfNeeded()
+        appliedFrame = panel.frame
+
+        // Join the overlay space with the final bounds before observing visibility.
+        overlaySpace?.add(panel)
+        panel.visibilityDidChange = { [weak self] in self?.syncMissionControlMonitoring() }
+    }
+
+    private func configureOverlay() {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.appearance = NSAppearance(named: .darkAqua)
@@ -86,25 +101,20 @@ final class NotchWindowHost: NSObject, CAAnimationDelegate {
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
         panel.level = NotchPanel.normalLevel
-        // Stationary keeps the island in place when the desktop is revealed,
-        // where files are dragged onto it; a transient overlay is swept away
-        // with the windows. The two behaviors are mutually exclusive, and the
-        // stationary one also slides with the desktop between Spaces; the
-        // island's own Space, joined before it first shows, holds it in place.
+        // Stationary keeps the drop target reachable with Show Desktop.
+        // Its own space keeps it in place when switching desktops.
         panel.collectionBehavior = NotchPanel.overlayCollectionBehavior
-        panel.contentView = quickAccessContainer ?? canvas
-        panel.setFrame(pixelAligned(geometry.frame(for: size)), display: false)
+    }
+
+    private func connectCanvas() {
         canvas.islandMinX = { [weak self] size in self?.islandMinX(size) }
         canvas.stageCentreX = { [weak self] in
             guard let self else { return nil }
-            return self.currentGeometry.screen.midX - self.panel.frame.minX - self.canvas.convert(CGPoint.zero, to: nil).x
+            // Recompute both offsets after relocation or a Quick Access resize.
+            let panelCentre = self.currentGeometry.screen.midX - self.panel.frame.minX
+            return panelCentre - self.canvas.convert(CGPoint.zero, to: nil).x
         }
         canvas.fileDropEnded = { [weak self] in self?.fileDropDidEnd() }
-        canvas.setFloatingGap(geometry.floatingGap)
-        canvas.layoutSubtreeIfNeeded()
-        appliedFrame = panel.frame
-        overlaySpace?.add(panel)
-        panel.visibilityDidChange = { [weak self] in self?.syncMissionControlMonitoring() }
     }
 
     /// Whether leaving content is fading out with the shape rather than hidden at once.
@@ -581,23 +591,26 @@ final class NotchWindowHost: NSObject, CAAnimationDelegate {
     /// panel returns a few milliseconds later, at the new bounds. Returns
     /// whether this call concealed the panel; only that call reinstates it.
     private func concealForFrameChange(to frame: CGRect, generation: Int) -> Bool {
-        // Ordering out ends an attached sheet; that dialog outranks a smooth resize.
-        guard !concealedForFrameChange, panel.isVisible, panel.attachedSheet == nil,
-              !NotchFrameProbe.matches(frame, panel.frame), let frameProbe else { return false }
-        // Reading the probe resizes a window of its own and flushes the layer
-        // tree mid-change; on the desktop, now and then, the island left the
-        // screen for that frame as it opened or settled. Only an overview on
-        // screen is reason to ask.
-        guard concealedForMissionControl || NotchFrameProbe.overviewIsVisible(on: currentGeometry.screen) else { return false }
-        // Flushing the probe can report a newer content size synchronously.
-        guard frameProbe.serverAnimatesFrames(level: panel.level, screen: currentGeometry.screen),
-              generation == animationGeneration, panel.isVisible else { return false }
+        guard needsConcealment(for: frame) else { return false }
+        // Probing flushes the layer tree. A synchronous resize or hide may
+        // have superseded this request before the probe returned.
+        guard generation == animationGeneration, panel.isVisible else { return false }
         concealedForFrameChange = true
         concealedFrameChanges += 1
         restoresKeyAfterFrameChange = panel.isKeyWindow
         panel.orderOut(nil)
         CATransaction.flush()
         return true
+    }
+
+    private func needsConcealment(for frame: CGRect) -> Bool {
+        // Ordering out would dismiss an attached sheet.
+        guard !concealedForFrameChange, panel.isVisible, panel.attachedSheet == nil else { return false }
+        guard !NotchFrameProbe.matches(frame, panel.frame), let frameProbe else { return false }
+        // Avoid flushing a probe window during ordinary desktop resizes.
+        guard concealedForMissionControl || NotchFrameProbe.overviewIsVisible(on: currentGeometry.screen)
+        else { return false }
+        return frameProbe.serverAnimatesFrames(level: panel.level, screen: currentGeometry.screen)
     }
 
     private func reinstateAfterFrameChange() {

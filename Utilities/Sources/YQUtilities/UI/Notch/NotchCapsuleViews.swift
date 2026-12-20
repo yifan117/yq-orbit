@@ -590,52 +590,60 @@ struct NotchCapsuleCalendarStrip: View {
         if let countdown {
             let companion = service.compactCompanion
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                let title = CapsuleLayout.calendarTitle(countdown, language: l10n.language)
-                let remaining = NotchCalendarSupport.countdownText(until: countdown.target, now: context.date)
-                let showsJoin = joinButton && countdown.event.meetingURL != nil
-                NotchCapsuleRow(size: size, geometry: geometry,
-                                leading: companion == .music ? CapsuleLayout.artworkInset(geometry) : CapsuleLayout.endPadding) {
-                    if let companion {
-                        // Paired, what shares the capsule takes the title's place,
-                        // and the title moves to the tooltip and VoiceOver.
-                        HStack(spacing: CapsuleLayout.markGap(.calendar)) {
-                            NotchCapsuleCompanionMark(companion: companion, geometry: geometry)
-                            if showsJoin { joinControl }
-                            Self.clockMark(countdown, now: context.date)
-                        }
-                    } else {
-                        HStack(spacing: CapsuleLayout.spacing) {
-                            Self.dot(countdown.event)
-                            Text(title).capsuleTitle().truncationMode(.tail)
-                            if showsJoin { joinControl }
-                            // The time left keeps its place; the start or end time
-                            // beside it gives way first when the bar is short.
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: CapsuleLayout.markSpacing) {
-                                    Self.clock(remaining, ongoing: countdown.ongoing)
-                                    Text(NotchCalendarSupport.timeText(countdown, locale: l10n.language.formattingLocale()))
-                                        .font(Font(CapsuleLayout.smallFont as CTFont))
-                                        .foregroundStyle(.white.opacity(0.55))
-                                        .lineLimit(1).fixedSize()
-                                }
-                                Self.clock(remaining, ongoing: countdown.ongoing)
-                            }
-                            .padding(.leading, CapsuleLayout.groupSpacing - CapsuleLayout.spacing)
-                            .layoutPriority(1)
-                        }
-                    }
-                }
-                .modifier(NotchCapsuleCalendarAccessibility(
-                    label: "\(countdown.ongoing ? text.ongoing : text.next): \(title)",
-                    value: NotchCalendarSupport.countdownAccessibilityText(
-                        until: countdown.target, now: context.date, locale: l10n.language.formattingLocale()),
-                    hint: FeatureStrings.notch(l10n.language).open,
-                    help: title,
-                    join: showsJoin ? text.joinMeeting : nil,
-                    onJoin: showsJoin ? { service.joinCountdownMeeting() } : nil))
+                countdownRow(countdown, companion: companion, now: context.date)
             }
             .accessibilityIdentifier("notch.calendarCountdown")
         }
+    }
+
+    private func countdownRow(_ countdown: NotchCalendarCountdown, companion: NotchCompactActivity?,
+                              now: Date) -> some View {
+        let language = l10n.language
+        let title = CapsuleLayout.calendarTitle(countdown, language: language)
+        let showsJoin = joinButton && countdown.event.meetingURL != nil
+        let inset = companion == .music ? CapsuleLayout.artworkInset(geometry) : CapsuleLayout.endPadding
+        return NotchCapsuleRow(size: size, geometry: geometry, leading: inset) {
+            if let companion {
+                // A paired strip keeps the title in help and VoiceOver only.
+                HStack(spacing: CapsuleLayout.markGap(.calendar)) {
+                    NotchCapsuleCompanionMark(companion: companion, geometry: geometry)
+                    if showsJoin { joinControl }
+                    Self.clockMark(countdown, now: now)
+                }
+            } else {
+                HStack(spacing: CapsuleLayout.spacing) {
+                    Self.dot(countdown.event)
+                    Text(title).capsuleTitle().truncationMode(.tail)
+                    if showsJoin { joinControl }
+                    countdownTimes(countdown, now: now, locale: language.formattingLocale())
+                }
+            }
+        }
+        .modifier(NotchCapsuleCalendarAccessibility(
+            label: "\(countdown.ongoing ? text.ongoing : text.next): \(title)",
+            value: NotchCalendarSupport.countdownAccessibilityText(
+                until: countdown.target, now: now, locale: language.formattingLocale()),
+            hint: FeatureStrings.notch(language).open, help: title,
+            join: showsJoin ? text.joinMeeting : nil,
+            onJoin: showsJoin ? { service.joinCountdownMeeting() } : nil))
+    }
+
+    private func countdownTimes(_ countdown: NotchCalendarCountdown, now: Date, locale: Locale) -> some View {
+        let remaining = NotchCalendarSupport.countdownText(until: countdown.target, now: now)
+        let clock = Self.clock(remaining, ongoing: countdown.ongoing)
+        // Drop the start or end time before giving up the countdown.
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: CapsuleLayout.markSpacing) {
+                clock
+                Text(NotchCalendarSupport.timeText(countdown, locale: locale))
+                    .font(Font(CapsuleLayout.smallFont as CTFont))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1).fixedSize()
+            }
+            clock
+        }
+        .padding(.leading, CapsuleLayout.groupSpacing - CapsuleLayout.spacing)
+        .layoutPriority(1)
     }
 
     private var joinControl: some View {

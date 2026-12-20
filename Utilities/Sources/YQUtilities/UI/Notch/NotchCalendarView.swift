@@ -259,32 +259,40 @@ struct NotchCalendarView: View {
     }
 
     @ViewBuilder private func appointmentList(now: Date) -> some View {
-        let groups = groups(now: now)
-        let next = NotchCalendarSupport.next(calendar.events, now: now)
         if calendar.loading {
             ProgressView().controlSize(.small)
                 .frame(maxWidth: .infinity, minHeight: 72)
-        } else if groups.isEmpty {
-            emptyAgenda.frame(maxWidth: .infinity, minHeight: 72)
         } else {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(groups, id: \.day) { group in
-                    VStack(alignment: .leading, spacing: 7) {
-                        if selectedDay == nil { dayLabel(group.day, now: now) }
-                        ForEach(group.events) { event in
-                            NotchCalendarEventRow(event: event, day: group.day, now: now,
-                                                  isNext: event.id == next?.id, text: text,
-                                                  countdown: countdownChoice(event, now: now),
-                                                  choose: { calendar.setCountdown($0, for: event) },
-                                                  join: event.meetingURL == nil ? nil : { joinMeeting(event) }) {
-                                openCalendar(showing: event)
-                            }
-                            .id(event.id)
-                        }
+            let days = groups(now: now)
+            if days.isEmpty {
+                emptyAgenda.frame(maxWidth: .infinity, minHeight: 72)
+            } else {
+                // Highlight the next event in the whole calendar, even when
+                // the agenda is filtered to a single day.
+                let nextID = NotchCalendarSupport.next(calendar.events, now: now)?.id
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    ForEach(days, id: \.day) { day in
+                        appointments(on: day, now: now, nextID: nextID)
                     }
                 }
+                .padding(.bottom, 2)
             }
-            .padding(.bottom, 2)
+        }
+    }
+
+    private func appointments(on group: DayGroup, now: Date, nextID: String?) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if selectedDay == nil { dayLabel(group.day, now: now) }
+            ForEach(group.events) { event in
+                NotchCalendarEventRow(event: event, day: group.day, now: now,
+                                      isNext: event.id == nextID, text: text,
+                                      countdown: countdownChoice(event, now: now),
+                                      choose: { calendar.setCountdown($0, for: event) },
+                                      join: event.meetingURL == nil ? nil : { joinMeeting(event) }) {
+                    openCalendar(showing: event)
+                }
+                .id(event.id)
+            }
         }
     }
 

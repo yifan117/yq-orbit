@@ -269,28 +269,13 @@ struct NotchView: View {
         let topFeedback = readsBelow ? nil : feedback
         let bottomFeedback = readsBelow ? feedback : nil
         let wraps = geometry.pageTop == .wrapsCamera
-        return page
-            .frame(width: contentSize.width, height: contentSize.height, alignment: .top)
-            .clipShape(NotchPageClip(top: geometry.pageTopInset))
-            // With no title on screen, VoiceOver still names the page.
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(pageName)
-            // The island's own actions sit in its secondary-click menu, with
-            // no button of their own in the row; VoiceOver lists them here.
-            .accessibilityAction(named: service.pinned ? text.unpin : text.pin) { service.pinned.toggle() }
-            .accessibilityAction(named: l10n.s.menuSettings) { service.openSettings() }
-            .accessibilityAction(named: text.collapse) { service.collapse() }
-            .padding(.top, geometry.pageTopInset - geometry.headerTopInset)
+
+        return expandedPage(geometry: geometry, size: contentSize)
             .overlayPreferenceValue(NotchBandKey.self, alignment: .top) { items in
                 if geometry.headerRowHeight > 0 {
                     bandRow(items, band: band, wraps: wraps, feedback: topFeedback)
-                } else if let feedback = topFeedback {
-                    // With no row, the reading covers the page's top corner on
-                    // the side a row would give it, for the moment it shows.
-                    NotchExpandedLevelView(notice: feedback)
-                        .padding(.horizontal, 10)
-                        .frame(width: 170, height: 28)
-                        .background(.black, in: Capsule())
+                } else if let topFeedback {
+                    levelCapsule(topFeedback)
                         .frame(maxWidth: .infinity, alignment: wraps ? .trailing : .leading)
                 }
             }
@@ -299,23 +284,37 @@ struct NotchView: View {
             .padding(.top, geometry.headerTopInset)
             .padding(.bottom, NotchLayout.bottomInset)
             .frame(width: expandedSize.width, height: expandedSize.height, alignment: .top)
-            // The island grows by the row while the reading shows there.
             .overlay(alignment: .bottom) {
-                if let feedback = bottomFeedback {
-                    NotchExpandedLevelView(notice: feedback)
-                        .padding(.horizontal, 10)
-                        .frame(width: 170, height: 28)
-                        .background(.black, in: Capsule())
-                        .padding(.bottom, NotchLayout.bottomInset)
+                if let bottomFeedback {
+                    levelCapsule(bottomFeedback).padding(.bottom, NotchLayout.bottomInset)
                 }
             }
             .onChange(of: bottomFeedback != nil, initial: true) { _, shows in service.setLevelRowVisible(shows) }
             .contentShape(Rectangle())
             .contextMenu { NotchIslandContextMenu() }
-            // Opening the island makes its panel key, so Keyboard navigation would ring
-            // the first control. Show the ring once keyboard input begins.
+            // Wait for keyboard input before drawing the first focus ring.
             .focusEffectDisabled(!service.showsKeyboardFocus)
             .onAppear { UpdateService.shared.checkIfStale() }
+    }
+
+    private func expandedPage(geometry: NotchGeometry, size: CGSize) -> some View {
+        page
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .clipShape(NotchPageClip(top: geometry.pageTopInset))
+            // VoiceOver names the page and exposes its secondary-click actions.
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(pageName)
+            .accessibilityAction(named: service.pinned ? text.unpin : text.pin) { service.pinned.toggle() }
+            .accessibilityAction(named: l10n.s.menuSettings) { service.openSettings() }
+            .accessibilityAction(named: text.collapse) { service.collapse() }
+            .padding(.top, geometry.pageTopInset - geometry.headerTopInset)
+    }
+
+    private func levelCapsule(_ notice: NotchNotice) -> some View {
+        NotchExpandedLevelView(notice: notice)
+            .padding(.horizontal, 10)
+            .frame(width: 170, height: 28)
+            .background(.black, in: Capsule())
     }
 
     private var pageName: String {
@@ -346,17 +345,12 @@ struct NotchView: View {
     /// update or the pin ends it, around what the page puts there. A page
     /// that wraps the camera lays out the leading side itself.
     private func bandRow(_ items: NotchBandItems, band: NotchBand, wraps: Bool, feedback: NotchNotice?) -> some View {
-        // Across a full row the home page's levels fill the leading side, so
-        // a reading takes the trailing end and they make room for it.
-        let homeRow = !band.besideCamera && service.selected == .controls && !showsDetail
-            && !service.showingSections && !service.modules.isEmpty
-        let homeReading = homeRow
-            ? NotchLayout.homeReadingWidth(levels: NotchSupport.controls().filter(\.isLevel).count, side: band.leadingRoom) : nil
-        let side: HorizontalEdge = wraps || homeReading != nil ? .trailing : .leading
-        let readingWidth = homeReading ?? (band.besideCamera ? band.side : min(band.side, 220))
-        let makesRoom = homeReading != nil && feedback != nil
-        // A level reading covers its side for the moment it shows; the
-        // controls there stay mounted, so a search keeps its focus.
+        let homeWidth = homeFeedbackWidth(in: band)
+        let side: HorizontalEdge = wraps || homeWidth != nil ? .trailing : .leading
+        let width = homeWidth ?? (band.besideCamera ? band.side : min(band.side, 220))
+        let makesRoom = homeWidth != nil && feedback != nil
+
+        // Keep the covered controls mounted so a search retains focus.
         return NotchBandRow(band: band, covered: feedback == nil ? nil : side) {
             if !wraps {
                 bandLeading(band)
@@ -364,33 +358,40 @@ struct NotchView: View {
             }
         } trailing: {
             if makesRoom {
-                Color.clear.frame(width: readingWidth)
+                Color.clear.frame(width: width)
             } else {
-                // The island's own marks follow the page's controls while they
-                // fit their side, never pushing them under the camera; the menu
-                // offers the same actions either way.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) { items.trailing; trailingSections(band); updateControl(band); pinMark }
-                    HStack(spacing: 6) {
-                        items.trailing; trailingSections(band)
-                        NotchUpdateControl(action: service.showUpdate, compact: true); pinMark
-                    }
-                    HStack(spacing: 6) { items.trailing; trailingSections(band); pinMark }
-                    HStack(spacing: 6) { items.trailing; trailingSections(band) }
-                }
+                trailingControls(items, band: band)
             }
         }
-        // The levels ease aside for the reading and back.
         .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: makesRoom)
         .overlay(alignment: side == .leading ? .leading : .trailing) {
             if let feedback {
-                NotchExpandedLevelView(notice: feedback, showsDetail: readingWidth >= NotchLayout.levelReadingDetailWidth)
-                    .frame(width: readingWidth)
+                NotchExpandedLevelView(notice: feedback, showsDetail: width >= NotchLayout.levelReadingDetailWidth)
+                    .frame(width: width)
             }
         }
-        // Drawn here rather than in the page, the row's controls read the
-        // island's language for their dates and numbers, as the page does.
         .environment(\.locale, l10n.language.formattingLocale())
+    }
+
+    // Only a full row of home levels can yield space at its trailing end.
+    private func homeFeedbackWidth(in band: NotchBand) -> CGFloat? {
+        guard !band.besideCamera, service.selected == .controls, !showsDetail,
+              !service.showingSections, !service.modules.isEmpty else { return nil }
+        let count = NotchSupport.controls().filter(\.isLevel).count
+        return NotchLayout.homeReadingWidth(levels: count, side: band.leadingRoom)
+    }
+
+    private func trailingControls(_ items: NotchBandItems, band: NotchBand) -> some View {
+        // Shrink the update button first, then drop it before losing the pin.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) { items.trailing; trailingSections(band); updateControl(band); pinMark }
+            HStack(spacing: 6) {
+                items.trailing; trailingSections(band)
+                NotchUpdateControl(action: service.showUpdate, compact: true); pinMark
+            }
+            HStack(spacing: 6) { items.trailing; trailingSections(band); pinMark }
+            HStack(spacing: 6) { items.trailing; trailingSections(band) }
+        }
     }
 
     /// A page that lays out its leading side itself ends its row with the

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Separate control selection from presentation.
 
 import AppKit
 import SwiftUI
@@ -315,18 +316,26 @@ private struct NotchWatchSetupView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    private enum SetupStep { case unavailable, enable, requestPermission, chooseArea }
+
+    private var setupStep: SetupStep {
+        if enabled { return permissions.screenRecording ? .chooseArea : .requestPermission }
+        return AppFeature.notchWatch.isAvailable ? .enable : .unavailable
+    }
+
     @ViewBuilder private var actions: some View {
-        if !enabled {
-            if AppFeature.notchWatch.isAvailable {
-                Toggle(text.title, isOn: $enabled)
-                    .toggleStyle(.switch)
-                    .onChange(of: enabled) { NotchService.shared.syncWithPreferences() }
-            }
-        } else if !permissions.screenRecording {
+        switch setupStep {
+        case .unavailable:
+            EmptyView()
+        case .enable:
+            Toggle(text.title, isOn: $enabled)
+                .toggleStyle(.switch)
+                .onChange(of: enabled) { NotchService.shared.syncWithPreferences() }
+        case .requestPermission:
             NotchPillButton(title: text.allowAccess, prominent: true) {
                 Permissions.shared.requestScreenRecording()
             }
-        } else {
+        case .chooseArea:
             NotchPillButton(title: text.choose, prominent: true) {
                 NotchService.shared.perform { NotchWatchService.shared.chooseArea() }
             }

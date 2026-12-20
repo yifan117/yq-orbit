@@ -949,24 +949,27 @@ final class NotchMascotHostView: NSView {
     private func notePetting(at point: CGPoint) {
         let center = mascot.root.position
         let reach = mascot.size / 2 + 3
-        guard abs(point.x - center.x) <= reach, abs(point.y - center.y) <= reach, !mascot.isVisiting else {
-            pettingWork?.cancel(); pettingWork = nil
+        let inside = abs(point.x - center.x) <= reach && abs(point.y - center.y) <= reach
+        guard inside && !mascot.isVisiting else {
+            pettingWork?.cancel()
+            pettingWork = nil
             return
         }
+
+        // Moving within the box must not restart a pending dwell.
         guard pettingWork == nil,
               CACurrentMediaTime() - lastPetting > NotchMascotReactionGate.repeatInterval else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.pettingWork = nil
-            self.lastPetting = CACurrentMediaTime()
-            self.mascot.react(.love, lift: 0)
-            // A soft tick under a finger on the trackpad, as the hearts come.
-            if NotchSupport.usesHapticFeedback() {
-                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-            }
-        }
-        pettingWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+        let dwell = DispatchWorkItem { [weak self] in self?.finishPetting() }
+        pettingWork = dwell
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: dwell)
+    }
+
+    private func finishPetting() {
+        pettingWork = nil
+        lastPetting = CACurrentMediaTime()
+        mascot.react(.love, lift: 0)
+        guard NotchSupport.usesHapticFeedback() else { return }
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 
     /// Plays a reaction the island published, once, and only while it is
@@ -1057,24 +1060,30 @@ final class NotchMascotHostView: NSView {
     private var figureShift: CGFloat { NotchMascotGeometry.figureOffset(mascot.look) * mascot.size }
 
     private func applyPlacement() {
-        let placed = placement.center ?? CGPoint(x: bounds.midX, y: bounds.midY)
-        let center = CGPoint(x: placed.x, y: placed.y - figureShift)
-        let visible = placement.visible
+        let midpoint = CGPoint(x: bounds.midX, y: bounds.midY)
+        var position = placement.center ?? midpoint
+        position.y -= figureShift
+
         CATransaction.begin()
+        defer { CATransaction.commit() }
         CATransaction.setDisableActions(true)
-        // Bounds and position rather than a frame, which a scaled stage has none of.
+        // A scaled stage has no reliable frame.
         stage.bounds = CGRect(origin: .zero, size: bounds.size)
-        stage.position = CGPoint(x: bounds.midX, y: bounds.midY)
-        if mascot.root.position != center { mascot.root.position = center }
-        if let visible {
-            let path = CGMutablePath()
-            visible.forEach { path.addRect($0) }
-            visibilityMask.path = path
-            if stage.mask !== visibilityMask { stage.mask = visibilityMask }
-        } else if stage.mask != nil {
-            stage.mask = nil
+        stage.position = midpoint
+        if mascot.root.position != position { mascot.root.position = position }
+        setVisibleRegions(placement.visible)
+    }
+
+    private func setVisibleRegions(_ regions: [CGRect]?) {
+        // nil removes clipping. An empty path hides the entire figure.
+        guard let regions else {
+            if stage.mask != nil { stage.mask = nil }
+            return
         }
-        CATransaction.commit()
+        let path = CGMutablePath()
+        path.addRects(regions)
+        visibilityMask.path = path
+        if stage.mask !== visibilityMask { stage.mask = visibilityMask }
     }
 
     func play(_ cue: NotchMascotCue, id: Int) {

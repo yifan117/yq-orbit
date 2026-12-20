@@ -443,17 +443,21 @@ enum NotchCalendarSupport {
     }
 
     static func firstMeetingURL(in text: String) -> URL? {
-        let trimmed = decodeHTMLEntities(text.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard !trimmed.isEmpty else { return nil }
-        // Foundation can encode the remainder of an invitation into a URL.
-        // Let the detector find the link's end when the field contains prose.
-        if !trimmed.contains(where: \.isWhitespace) {
-            if let direct = URL(string: trimmed), isMeetingURL(direct) { return direct }
-            if !trimmed.contains("://"),
-               let https = URL(string: "https://" + trimmed), isMeetingURL(https) { return https }
+        let field = decodeHTMLEntities(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !field.isEmpty else { return nil }
+        return standaloneMeeting(in: field) ?? urls(in: field).first(where: isMeetingURL)
+    }
+
+    // Do not let URL encode the words following a link in an invitation.
+    // Preserve native meeting schemes and try HTTPS only for bare addresses.
+    private static func standaloneMeeting(in field: String) -> URL? {
+        guard !field.contains(where: \.isWhitespace) else { return nil }
+        func validated(_ address: String) -> URL? {
+            guard let link = URL(string: address), isMeetingURL(link) else { return nil }
+            return link
         }
-        for candidate in urls(in: trimmed) where isMeetingURL(candidate) { return candidate }
-        return nil
+        if let link = validated(field) { return link }
+        return field.contains("://") ? nil : validated("https://" + field)
     }
 
     /// Links found by the system detector, plus `href="…"` values Outlook

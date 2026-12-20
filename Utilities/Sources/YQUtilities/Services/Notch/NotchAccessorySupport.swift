@@ -14,21 +14,24 @@ enum NotchAccessorySupport {
             && defaults.bool(forKey: DefaultsKey.notchAccessoriesEnabled)
     }
 
+    // Check specific models before the family name they contain.
+    private static let audioSymbols = [
+        (model: "airpods max", symbol: "airpodsmax"),
+        (model: "airpods pro", symbol: "airpodspro"),
+        (model: "airpods", symbol: "airpods")
+    ]
+
     static func symbol(for kind: PeripheralBatteryKind, name: String) -> String {
-        let kind = kind == .device
-            ? PeripheralBatterySupport.kind(product: name, primaryUsagePage: nil, primaryUsage: nil, usagePairs: [])
-            : kind
-        switch kind {
-        case .audio:
-            let model = name.lowercased()
-            if model.contains("airpods max") { return "airpodsmax" }
-            if model.contains("airpods pro") { return "airpodspro" }
-            if model.contains("airpods") { return "airpods" }
-            return "headphones"
+        let category = kind != .device ? kind : PeripheralBatterySupport.kind(
+            product: name, primaryUsagePage: nil, primaryUsage: nil, usagePairs: [])
+        switch category {
         case .keyboard: return "keyboard"
         case .mouse: return "computermouse"
         case .trackpad: return "rectangle.and.hand.point.up.left"
         case .device: return "dot.radiowaves.left.and.right"
+        case .audio:
+            let label = name.lowercased()
+            return audioSymbols.first { label.contains($0.model) }?.symbol ?? "headphones"
         }
     }
 
