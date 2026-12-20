@@ -88,6 +88,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Updated local usage tracking, provider preferences, account discovery and refresh handling.
 
+**20 December 2026 · YQ Software Solutions.** Reworked volume changes, device selection, input recovery, AirPlay and microphone handling.
+
 **20 December 2026 · YQ Software Solutions.** Reworked lifecycle, power, input and window targeting helpers. Added tests for appearance changes, battery estimates, cleaning mode and capture decisions.
 
 **20 December 2026 · YQ Software Solutions.** Updated language selection, settings and support routines. Added regression checks for capture labels and preferences.

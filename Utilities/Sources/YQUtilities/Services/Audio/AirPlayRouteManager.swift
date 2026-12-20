@@ -183,44 +183,37 @@ final class AirPlayRouteManager: NSObject, ObservableObject {
     /// asked for it was made: an app's output menu in the panel, Settings or
     /// the island. A transparent window anchors it there.
     func presentPicker() {
-        // Nothing to pick with, and no reason to create the anchor window.
         guard isAvailable else { return }
         closePickerWindow()
+        let pointer = NSEvent.mouseLocation
+        guard let picker = makeRoutePickerView() else { return }
 
-        let mouseLoc = NSEvent.mouseLocation
-        let win = NSWindow(
-            contentRect: NSRect(x: mouseLoc.x - 10, y: mouseLoc.y - 10, width: 20, height: 20),
-            styleMask: .borderless,
-            backing: .buffered,
-            defer: false
-        )
-        win.isOpaque = false
-        win.backgroundColor = .clear
-        win.alphaValue = 0.01 // Invisible so no icon shows on screen
-        win.level = .popUpMenu // Appears on top of all panels and notch, never underneath
-        win.hasShadow = false
-        win.isReleasedWhenClosed = false
-        // Over a full-screen app too, like the panel's own anchor.
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        let anchor = pickerAnchor(at: pointer)
+        picker.frame = anchor.contentView?.bounds ?? .zero
+        anchor.contentView?.addSubview(picker)
+        anchor.orderFrontRegardless()
+        fallbackWindow = anchor
+        fallbackPicker = picker
 
-        if let picker = makeRoutePickerView() {
-            picker.frame = NSRect(x: 0, y: 0, width: 20, height: 20)
-            win.contentView?.addSubview(picker)
-            win.orderFrontRegardless()
-            self.fallbackWindow = win
-            self.fallbackPicker = picker
-
-            // A list left open this long, or one whose end was never reported,
-            // still goes, and the panel stops treating clicks as the picker's.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self, weak win] in
-                guard let self, let win, self.fallbackWindow === win else { return }
-                self.closePickerWindow()
-            }
-
-            if let button = findButton(in: picker) {
-                button.performClick(nil)
-            }
+        // A late timeout must never dismiss a newer speaker list.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self, weak anchor] in
+            guard let anchor, self?.fallbackWindow === anchor else { return }
+            self?.closePickerWindow()
         }
+        findButton(in: picker)?.performClick(nil)
+    }
+
+    private func pickerAnchor(at point: NSPoint) -> NSWindow {
+        let rect = NSRect(origin: point, size: .zero).insetBy(dx: -10, dy: -10)
+        let anchor = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        anchor.isReleasedWhenClosed = false
+        anchor.isOpaque = false
+        anchor.backgroundColor = .clear
+        anchor.alphaValue = 0.01
+        anchor.hasShadow = false
+        anchor.level = .popUpMenu
+        anchor.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        return anchor
     }
 
     private func closePickerWindow() {
@@ -1150,40 +1143,40 @@ final class AirPlayRenderer: @unchecked Sendable {
     }
 
     private func makeSampleBuffer() -> CMSampleBuffer? {
-        let format = formatDescription
-        let frames = framesPerChunk
-        let byteCount = frames * 4 // 2ch * Int16
+        let frameDuration = CMTime(value: 1, timescale: CMTimeScale(sampleRate))
+        let bytesPerFrame = 2 * MemoryLayout<Int16>.stride
+        guard let data = renderStereoBlock(frames: framesPerChunk) else { return nil }
+        var timing = CMSampleTimingInfo(duration: frameDuration, presentationTimeStamp: nextPTS,
+                                        decodeTimeStamp: .invalid)
+        var size = bytesPerFrame
+        var sample: CMSampleBuffer?
+        let status = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault, dataBuffer: data, formatDescription: formatDescription,
+            sampleCount: framesPerChunk, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
+        guard status == noErr, let sample else { return nil }
 
-        var pcm = [Int16](repeating: 0, count: frames * 2)
-        pcm.withUnsafeMutableBufferPointer { source.readFrames(into: $0.baseAddress!, frameCount: frames) }
+        nextPTS = CMTimeAdd(nextPTS, CMTimeMultiply(frameDuration, multiplier: Int32(framesPerChunk)))
+        return sample
+    }
 
-        var blockBuffer: CMBlockBuffer?
-        guard CMBlockBufferCreateWithMemoryBlock(
-            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
-            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
-            offsetToData: 0, dataLength: byteCount, flags: 0, blockBufferOut: &blockBuffer
-        ) == kCMBlockBufferNoErr, let block = blockBuffer else { return nil }
-
-        let copied = pcm.withUnsafeBytes { raw in
-            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block,
-                                          offsetIntoDestination: 0, dataLength: byteCount)
+    private func renderStereoBlock(frames: Int) -> CMBlockBuffer? {
+        // Consume exactly one chunk even if Core Media rejects the block.
+        // The source writes every sample, including silence on underrun.
+        withUnsafeTemporaryAllocation(of: Int16.self, capacity: frames * 2) { samples in
+            guard let start = samples.baseAddress else { return nil }
+            source.readFrames(into: start, frameCount: frames)
+            let length = UnsafeRawBufferPointer(samples).count
+            var storage: CMBlockBuffer?
+            let status = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: length,
+                blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                dataLength: length, flags: 0, blockBufferOut: &storage)
+            guard status == kCMBlockBufferNoErr, let storage else { return nil }
+            let copy = CMBlockBufferReplaceDataBytes(with: start, blockBuffer: storage,
+                                                     offsetIntoDestination: 0, dataLength: length)
+            return copy == kCMBlockBufferNoErr ? storage : nil
         }
-        guard copied == kCMBlockBufferNoErr else { return nil }
-
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: CMTimeScale(sampleRate)),
-            presentationTimeStamp: nextPTS, decodeTimeStamp: .invalid
-        )
-        var sampleSize = 4
-        var sampleBuffer: CMSampleBuffer?
-        guard CMSampleBufferCreateReady(
-            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
-            sampleCount: frames, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
-            sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &sampleBuffer
-        ) == noErr, let buffer = sampleBuffer else { return nil }
-
-        nextPTS = CMTimeAdd(nextPTS, CMTime(value: CMTimeValue(frames), timescale: CMTimeScale(sampleRate)))
-        return buffer
     }
 }
 

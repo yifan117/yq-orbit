@@ -856,15 +856,10 @@ final class AppVolumeMixer: ObservableObject {
     /// and CoreAudio's otherwise. A monitor at zero without a recoverable
     /// mute state publishes no mute control.
     private func republishSystemOutput() {
-        let volume: Double?
-        let muted: Bool?
-        if let monitor = monitorOutput {
-            volume = monitor.volume
-            muted = monitor.muted
-        } else {
-            volume = coreAudioOutputVolume
-            muted = coreAudioOutputMuted
-        }
+        // Select the pair together. An unknown monitor mute must stay unknown
+        // even if the system device has a readable mute switch.
+        let (volume, muted) = monitorOutput.map { (Optional($0.volume), $0.muted) }
+            ?? (coreAudioOutputVolume, coreAudioOutputMuted)
         if systemOutputVolume != volume { systemOutputVolume = volume }
         if systemOutputMuted != muted { systemOutputMuted = muted }
         let canToggle = monitorOutput?.canToggleMute ?? (muted != nil)
@@ -1017,21 +1012,24 @@ final class AppVolumeMixer: ObservableObject {
     /// Apply one key at a time. The driver's accepted level, rather than the
     /// requested scalar, is needed before the next key can choose its target.
     private func applyQueuedOutputSteps() {
-        guard !hasCurrentOutputAdjustment, !queuedOutputSteps.isEmpty else { return }
-        let step = queuedOutputSteps.removeFirst()
-        if let level = step.level, let volume = coreAudioOutputVolume {
-            let target = level(MixerRoutingSupport.outputKeyStart(volume: volume, muted: coreAudioOutputMuted))
-            guard target.isFinite else {
-                step.completion(.fallback)
-                applyQueuedOutputSteps()
+        // A fallback may itself start a write or replace the queue. Recheck
+        // both after each callback without recursing through a burst of keys.
+        while !hasCurrentOutputAdjustment, !queuedOutputSteps.isEmpty {
+            let step = queuedOutputSteps.removeFirst()
+            switch (step.level, coreAudioOutputVolume, coreAudioOutputMuted) {
+            case let (adjust?, volume?, muted):
+                let target = adjust(MixerRoutingSupport.outputKeyStart(volume: volume, muted: muted))
+                if target.isFinite {
+                    enqueueOutputAdjustment(volume: target, step: step, completion: step.completion)
+                    return
+                }
+            case let (nil, _, muted?):
+                enqueueOutputAdjustment(muted: !muted, step: step, completion: step.completion)
                 return
+            default:
+                break
             }
-            enqueueOutputAdjustment(volume: target, step: step, completion: step.completion)
-        } else if step.level == nil, let muted = coreAudioOutputMuted {
-            enqueueOutputAdjustment(muted: !muted, step: step, completion: step.completion)
-        } else {
             step.completion(.fallback)
-            applyQueuedOutputSteps()
         }
     }
 
@@ -1502,13 +1500,13 @@ final class AppVolumeMixer: ObservableObject {
     /// Choosing a speaker from an app's menu sends that app to AirPlay too,
     /// and opens the speaker list even while one is already picked.
     private func chooseAirPlaySpeaker(for app: MixerApp) {
-        let routed = app.selectedOutputDeviceUID.map(MixerRoutingSupport.isAirPlaySentinel) == true
-        let connected = AirPlayRouteManager.shared.isConnected
-        // Without a speaker, routing the app opens the list on its own.
-        if !routed { setOutputDeviceUID(AirPlayRouteManager.airPlaySentinelUID, for: app) }
-        if routed || connected {
-            DispatchQueue.main.async { AirPlayRouteManager.shared.presentPicker() }
+        if app.selectedOutputDeviceUID.map(MixerRoutingSupport.isAirPlaySentinel) != true {
+            // Routing prompts on its own when there was no connected speaker.
+            let needsPicker = AirPlayRouteManager.shared.isConnected
+            setOutputDeviceUID(AirPlayRouteManager.airPlaySentinelUID, for: app)
+            guard needsPicker else { return }
         }
+        DispatchQueue.main.async { AirPlayRouteManager.shared.presentPicker() }
     }
 
     @discardableResult
@@ -1625,17 +1623,17 @@ final class AppVolumeMixer: ObservableObject {
 
     @discardableResult
     func switchToNextSoundOutput(in selectedUIDs: [String]) -> Bool {
-        let availableUIDs = Set(outputDevices.filter(\.canBeDefaultOutput).map(\.uid))
-        guard let nextUID = MixerRoutingSupport.nextSelectedOutputDeviceUID(
-            currentUID: currentOutputDeviceUID,
-            selectedUIDs: selectedUIDs,
-            availableUIDs: availableUIDs) else {
-            // With an available selection, no next output means the only one is already playing.
-            return selectedUIDs.contains { rawUID in
-                MixerRoutingSupport.sanitizedDeviceUID(rawUID).map { availableUIDs.contains($0) } ?? false
-            }
+        let eligible = Set(outputDevices.lazy.filter(\.canBeDefaultOutput).map(\.uid))
+        let current = currentOutputDeviceUID
+        if let destination = MixerRoutingSupport.nextSelectedOutputDeviceUID(
+            currentUID: current, selectedUIDs: selectedUIDs, availableUIDs: eligible
+        ) {
+            return setUniversalOutputDeviceUID(destination)
         }
-        return setUniversalOutputDeviceUID(nextUID)
+
+        // No switch is needed only if the active output is itself a valid choice.
+        guard let current, eligible.contains(current) else { return false }
+        return selectedUIDs.contains { MixerRoutingSupport.sanitizedDeviceUID($0) == current }
     }
 
     func toggleMute(_ app: MixerApp) {
@@ -3059,20 +3057,26 @@ final class AppVolumeMixer: ObservableObject {
     /// How many channels each output stream of a device carries, in order,
     /// empty when the device cannot say.
     fileprivate static func outputStreamChannels(of deviceID: AudioObjectID) -> [Int] {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
-                                                 mScope: kAudioDevicePropertyScopeOutput,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr,
-              size >= UInt32(MemoryLayout<AudioBufferList>.size) else { return [] }
-        let storage = UnsafeMutableRawPointer.allocate(
-            byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { storage.deallocate() }
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, storage) == noErr else {
-            return []
+        var property = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioObjectPropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        var capacity: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &property, 0, nil, &capacity) == noErr,
+              capacity >= MemoryLayout<AudioBufferList>.size,
+              let header = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers) else { return [] }
+
+        return withUnsafeTemporaryAllocation(byteCount: Int(capacity),
+                                             alignment: MemoryLayout<AudioBufferList>.alignment) { storage in
+            var used = capacity
+            guard let base = storage.baseAddress,
+                  AudioObjectGetPropertyData(deviceID, &property, 0, nil, &used, base) == noErr,
+                  used <= capacity, used >= header else { return [] }
+            // A layout change can leave fewer complete buffers than the size query promised.
+            let list = base.assumingMemoryBound(to: AudioBufferList.self)
+            let slots = (Int(used) - header) / MemoryLayout<AudioBuffer>.stride
+            guard list.pointee.mNumberBuffers <= slots else { return [] }
+            return UnsafeMutableAudioBufferListPointer(list).map { Int($0.mNumberChannels) }
         }
-        return UnsafeMutableAudioBufferListPointer(
-            storage.assumingMemoryBound(to: AudioBufferList.self)).map { Int($0.mNumberChannels) }
     }
 
     fileprivate static func outputStreams(_ deviceID: AudioObjectID) -> [AudioStreamID] {
@@ -3207,16 +3211,18 @@ final class AppVolumeMixer: ObservableObject {
     }
 
     private static func outputMuted(for deviceID: AudioObjectID) -> Bool? {
-        for element in muteElements(for: deviceID) {
+        func readMute(_ element: AudioObjectPropertyElement) -> Bool? {
             var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute,
-                                                     mScope: kAudioObjectPropertyScopeOutput,
-                                                     mElement: element)
-            guard AudioObjectHasProperty(deviceID, &address) else { continue }
-            var value: UInt32 = 0
-            var size = UInt32(MemoryLayout<UInt32>.size)
-            guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr
-            else { continue }
-            return value != 0
+                                                     mScope: kAudioObjectPropertyScopeOutput, mElement: element)
+            var flag: UInt32 = 0
+            var bytes = UInt32(MemoryLayout.size(ofValue: flag))
+            guard AudioObjectHasProperty(deviceID, &address),
+                  AudioObjectGetPropertyData(deviceID, &address, 0, nil, &bytes, &flag) == noErr else { return nil }
+            return flag != 0
+        }
+        // A readable false is definitive. Only missing or failed reads fall through.
+        for element in muteElements(for: deviceID) {
+            if let muted = readMute(element) { return muted }
         }
         return nil
     }
@@ -3494,30 +3500,21 @@ final class LevelCompensationWatch {
     /// Retire the token before calling the HAL. Even a refused removal or
     /// a callback already in flight cannot dereference a released watch.
     private func stopListening() {
-        let (client, listened, running, processList) = listenLock.withLock {
-            defer {
-                self.client = nil
-                listenedObjects.removeAll()
-                runningListeners.removeAll()
-                listensToProcessList = false
-            }
-            return (self.client, listenedObjects, runningListeners, listensToProcessList)
+        let (retired, devices, running, processList) = listenLock.withLock {
+            let previous = (client, listenedObjects, runningListeners, listensToProcessList)
+            (client, listenedObjects, runningListeners, listensToProcessList) = (nil, [], [], false)
+            return previous
         }
-        guard let client else { return }
-        AudioListenerClients.forget(client)
-        for object in listened {
-            var address = Self.address
-            _ = AudioObjectRemovePropertyListener(object, &address, Self.listener, client)
+        guard let token = retired else { return }
+        AudioListenerClients.forget(token)
+
+        func remove(_ object: AudioObjectID, _ property: AudioObjectPropertyAddress) {
+            var address = property
+            _ = AudioObjectRemovePropertyListener(object, &address, Self.listener, token)
         }
-        for object in running {
-            var address = Self.runningAddress
-            _ = AudioObjectRemovePropertyListener(object, &address, Self.listener, client)
-        }
-        if processList {
-            var address = Self.processListAddress
-            _ = AudioObjectRemovePropertyListener(AudioObjectID(kAudioObjectSystemObject), &address,
-                                                  Self.listener, client)
-        }
+        for object in devices { remove(object, Self.address) }
+        for object in running { remove(object, Self.runningAddress) }
+        if processList { remove(AudioObjectID(kAudioObjectSystemObject), Self.processListAddress) }
     }
 
     /// Picks up the processes that arrived and lets go of those that left,
@@ -3803,22 +3800,26 @@ private final class MixerTapConfiguration {
     }
 
     func stop() {
-        let client = lock.withLock {
+        let token = lock.withLock {
             stopped = true
             rendering.value = 0
-            defer { self.client = nil }
-            return self.client
+            let retained = client
+            client = nil
+            return retained
         }
-        guard let client else { return }
-        let registrations = self.registrations
-        TapGainEngine.teardownQueue.addOperation {
-            var removedAll = true
-            for (object, storedAddress) in registrations {
-                var address = storedAddress
-                let status = AudioObjectRemovePropertyListener(object, &address, Self.listener, client)
-                if status != noErr && status != kAudioHardwareBadObjectError { removedAll = false }
+        guard let token else { return }
+        let owner = Unmanaged<MixerTapConfiguration>.fromOpaque(token)
+        TapGainEngine.teardownQueue.addOperation { [registrations] in
+            // Visit every registration, including those after a failed removal.
+            // An unknown error means the HAL may still use this retained owner.
+            let safeToRelease = registrations.reduce(true) { safe, entry in
+                var address = entry.1
+                switch AudioObjectRemovePropertyListener(entry.0, &address, Self.listener, owner.toOpaque()) {
+                case noErr, kAudioHardwareBadObjectError: return safe
+                default: return false
+                }
             }
-            if removedAll { Unmanaged<MixerTapConfiguration>.fromOpaque(client).release() }
+            if safeToRelease { owner.release() }
         }
     }
 
@@ -4173,39 +4174,35 @@ private final class TapGainEngine: GainEngine {
     }
 
     func stop() {
-        let tapID = self.tapID
-        let aggregateID = self.aggregateID
-        let ioProc = self.ioProc
-        guard tapID != 0 || aggregateID != 0 || ioProc != nil else {
-            return
-        }
-
-        self.tapID = 0
-        self.aggregateID = 0
-        self.ioProc = nil
+        guard tapID != 0 || aggregateID != 0 || ioProc != nil else { return }
+        let resources = TapResources(tap: tapID, device: aggregateID, callback: ioProc)
+        (tapID, aggregateID, ioProc) = (0, 0, nil)
         configuration?.stop()
         configuration = nil
         levelWatch?.stop()
         levelWatch = nil
 
-        // `mutedWhenTapped` only suppresses the original output while the tap
-        // is being read. Stop that read before returning so audio is handed
-        // back immediately; the cleanup calls after it may wait on a broken
-        // HAL path and therefore run away from the main thread.
-        if let ioProc, aggregateID != 0 {
-            AudioDeviceStop(aggregateID, ioProc)
+        // Stop reading before returning so mutedWhenTapped hands sound back
+        // immediately. Only detached handles reach the blocking cleanup queue.
+        resources.stopReading()
+        Self.teardownQueue.addOperation { resources.destroy() }
+    }
+
+    private struct TapResources {
+        let tap: AudioObjectID
+        let device: AudioObjectID
+        let callback: AudioDeviceIOProcID?
+
+        func stopReading() {
+            if device != 0, let callback { AudioDeviceStop(device, callback) }
         }
 
-        Self.teardownQueue.addOperation {
-            if let ioProc, aggregateID != 0 {
-                AudioDeviceDestroyIOProcID(aggregateID, ioProc)
+        func destroy() {
+            if device != 0 {
+                if let callback { AudioDeviceDestroyIOProcID(device, callback) }
+                AudioHardwareDestroyAggregateDevice(device)
             }
-            if aggregateID != 0 {
-                AudioHardwareDestroyAggregateDevice(aggregateID)
-            }
-            if tapID != 0 {
-                AudioHardwareDestroyProcessTap(tapID)
-            }
+            if tap != 0 { AudioHardwareDestroyProcessTap(tap) }
         }
     }
 

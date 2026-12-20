@@ -136,78 +136,79 @@ struct MixerSection: View {
     }
 
     private var universalOutputPicker: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let devices = universalOutputDevices
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Label {
                     Text(l10n.s.mixerSystemOutputTitle)
                         .font(.system(size: 11.5, weight: .medium))
                 } icon: {
-                    Image(systemName: "speaker.wave.2.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .frame(width: 16)
+                    outputIcon(muted: false)
                 }
                 .foregroundStyle(.secondary)
-
                 Spacer(minLength: 6)
-
-                Picker(l10n.s.mixerSystemOutputTooltip, selection: universalOutputSelectionBinding) {
-                    if mixer.currentOutputDeviceUID == nil {
-                        Text(l10n.s.mixerOutputUnavailable)
-                            .tag(MixerRoutingSupport.systemDefaultSelectionID)
-                    }
-                    ForEach(universalOutputDevices) { device in
-                        Text(outputDeviceTitle(device))
-                            .tag(device.uid)
-                    }
-                    if let selected = mixer.currentOutputDeviceUID,
-                       !universalOutputDevices.contains(where: { $0.uid == selected }) {
-                        Text(l10n.s.mixerOutputUnavailable)
-                            .tag(selected)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .controlSize(.small)
-                .frame(width: 164)
-                .disabled(universalOutputDevices.isEmpty)
-                .help(l10n.s.mixerSystemOutputTooltip)
+                outputMenu(devices, selected: mixer.currentOutputDeviceUID)
             }
 
             if let volume = mixer.systemOutputVolume {
-                let showsMute = mixer.systemOutputMuted == true || (!mixer.outputIsMonitorSpeakers && volume <= 0.001)
-                HStack(spacing: 8) {
-                    Image(systemName: showsMute ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16)
-
-                    MixerVolumeSlider(value: systemOutputVolumeBinding,
-                                      normalTint: normalSliderTint,
-                                      boostTint: normalSliderTint,
-                                      isBoosting: false,
-                                      accentRevision: accentRevision,
-                                      glassEnabled: glassEnabled,
-                                      maximum: 1,
-                                      accessibilityLabel: l10n.s.mixerSystemOutputTitle)
-
-                    EditableVolumePercent(currentPercent: MixerRoutingSupport.displayPercent(forVolume: volume),
-                                          maximumPercent: 100,
-                                          width: 36,
-                                          editorID: "system-output",
-                                          editingID: $editingVolumeID,
-                                          accessibilityLabel: l10n.s.mixerSystemOutputTitle) {
-                        Text("\(MixerRoutingSupport.displayPercent(forVolume: volume))%")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    } onCommit: {
-                        setSystemOutputVolume($0)
-                    }
-                }
+                outputLevel(volume)
             }
-
-            if universalOutputDevices.isEmpty {
+            if devices.isEmpty {
                 inputMessage(l10n.s.mixerSystemOutputNoDevices, systemImage: "speaker.slash")
+            }
+        }
+    }
+
+    private func outputMenu(_ devices: [MixerOutputDevice], selected: String?) -> some View {
+        let tooltip = l10n.s.mixerSystemOutputTooltip
+        let unavailable = Text(l10n.s.mixerOutputUnavailable)
+        return Picker(tooltip, selection: universalOutputSelectionBinding) {
+            if selected == nil {
+                unavailable.tag(MixerRoutingSupport.systemDefaultSelectionID)
+            }
+            ForEach(devices) { device in
+                Text(outputDeviceTitle(device)).tag(device.uid)
+            }
+            if let selected, !devices.contains(where: { $0.uid == selected }) {
+                unavailable.tag(selected)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .controlSize(.small)
+        .frame(width: 164)
+        .disabled(devices.isEmpty)
+        .help(tooltip)
+    }
+
+    private func outputIcon(muted: Bool) -> some View {
+        Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            .font(.system(size: 10.5, weight: .semibold))
+            .frame(width: 16)
+    }
+
+    private func outputLevel(_ volume: Double) -> some View {
+        let title = l10n.s.mixerSystemOutputTitle
+        let percent = MixerRoutingSupport.displayPercent(forVolume: volume)
+        let silent = !mixer.outputIsMonitorSpeakers && volume <= 0.001
+        return HStack(spacing: 8) {
+            outputIcon(muted: mixer.systemOutputMuted == true || silent)
+                .foregroundStyle(.secondary)
+
+            MixerVolumeSlider(value: systemOutputVolumeBinding,
+                              normalTint: normalSliderTint, boostTint: normalSliderTint,
+                              isBoosting: false, accentRevision: accentRevision,
+                              glassEnabled: glassEnabled, maximum: 1, accessibilityLabel: title)
+
+            EditableVolumePercent(currentPercent: percent, maximumPercent: 100, width: 36,
+                                  editorID: "system-output", editingID: $editingVolumeID,
+                                  accessibilityLabel: title) {
+                Text("\(percent)%")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            } onCommit: {
+                setSystemOutputVolume($0)
             }
         }
     }
@@ -493,13 +494,15 @@ struct MixerSection: View {
     }
 
     private func moveAction(for app: MixerApp, offset: Int) -> (() -> Void)? {
-        let ids = visibleApps.compactMap(\.persistenceID)
-        guard let id = app.persistenceID,
-              arrangement.neighbor(of: id, offset: offset, visibleIDs: ids) != nil else { return nil }
+        guard let id = app.persistenceID else { return nil }
+        func currentIDs() -> [String] { visibleApps.compactMap(\.persistenceID) }
+        guard arrangement.neighbor(of: id, offset: offset, visibleIDs: currentIDs()) != nil else { return nil }
+
+        // A menu can outlive the current row order. Resolve the target again
+        // when the action runs so a hidden or newly pinned row is skipped.
         return {
-            updateArrangement {
-                $0.move(id, offset: offset, visibleIDs: visibleApps.compactMap(\.persistenceID))
-            }
+            let visible = currentIDs()
+            self.updateArrangement { $0.move(id, offset: offset, visibleIDs: visible) }
         }
     }
 

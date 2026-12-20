@@ -390,11 +390,18 @@ final class MicMuteService: ObservableObject {
     }
 
     private func refreshManualWarning() {
-        DispatchQueue.main.async {
-            guard !self.wantsMute else { return }
-            if self.hasOutstandingClaims || Self.releasePending { self.reapplyIfNeeded() }
-            else if Self.needsManualCheck { self.warning = .manualRestore }
-            else if self.warning == .manualRestore { self.warning = nil }
+        DispatchQueue.main.async { [self] in
+            guard !wantsMute else { return }
+            // Pending device recovery owns the warning until it finishes.
+            if hasOutstandingClaims || Self.releasePending {
+                reapplyIfNeeded()
+                return
+            }
+            switch (Self.needsManualCheck, warning) {
+            case (true, _): warning = .manualRestore
+            case (false, .manualRestore): warning = nil
+            default: break
+            }
         }
     }
 
@@ -1981,20 +1988,25 @@ final class MicMuteService: ObservableObject {
     }
 
     private static func audioDeviceIDs() -> [AudioDeviceID]? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject),
-                                             &address, 0, nil, &size) == noErr else { return nil }
-        guard size > 0 else { return [] }
-        var deviceIDs = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),
-                                         &address, 0, nil, &size, &deviceIDs) == noErr else { return nil }
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var devices = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var capacity: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &devices, 0, nil, &capacity) == noErr else { return nil }
+        if capacity == 0 { return [] }
 
-        return Array(deviceIDs.prefix(Int(size) / MemoryLayout<AudioDeviceID>.size))
+        // A disconnect between calls can shorten the list. Never manufacture
+        // device zero for the unused tail, or accept a partial device ID.
+        let stride = MemoryLayout<AudioDeviceID>.stride
+        guard Int(capacity).isMultiple(of: stride) else { return nil }
+        return withUnsafeTemporaryAllocation(of: AudioDeviceID.self, capacity: Int(capacity) / stride) { ids in
+            var used = capacity
+            guard let base = ids.baseAddress,
+                  AudioObjectGetPropertyData(system, &devices, 0, nil, &used, base) == noErr,
+                  used <= capacity, Int(used).isMultiple(of: stride) else { return nil }
+            return Array(ids.prefix(Int(used) / stride))
+        }
     }
 
     private static func inputInventory() -> InputInventory? {

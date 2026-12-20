@@ -151,29 +151,29 @@ final class MusicLaunchBlocker: ObservableObject {
     }
 
     private func installMediaKeyTap() {
-        guard mediaKeyTap == nil else { return }
-        let systemDefined = CGEventType(rawValue: MusicLaunchSupport.systemDefinedEventTypeRawValue)!
-        let callback: CGEventTapCallBack = { _, type, event, userInfo in
-            guard let userInfo else { return Unmanaged.passUnretained(event) }
-            let blocker = Unmanaged<MusicLaunchBlocker>.fromOpaque(userInfo).takeUnretainedValue()
-            return blocker.handleMediaKeyEvent(type: type, event: event)
+        guard mediaKeyTap == nil, let observation = makeMediaKeyObservation() else { return }
+        mediaKeyTap = observation.tap
+        mediaKeyTapSource = observation.source
+        CFRunLoopAddSource(CFRunLoopGetMain(), observation.source, .commonModes)
+        CGEvent.tapEnable(tap: observation.tap, enable: true)
+    }
+
+    private func makeMediaKeyObservation() -> (tap: CFMachPort, source: CFRunLoopSource)? {
+        let mask = CGEventMask(1) << MusicLaunchSupport.systemDefinedEventTypeRawValue
+        let forward: CGEventTapCallBack = { _, type, event, context in
+            guard let context else { return .passUnretained(event) }
+            let owner = Unmanaged<MusicLaunchBlocker>.fromOpaque(context).takeUnretainedValue()
+            return owner.handleMediaKeyEvent(type: type, event: event)
         }
         guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .listenOnly,
-            eventsOfInterest: CGEventMask(1 << systemDefined.rawValue),
-            callback: callback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else { return }
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+            eventsOfInterest: mask, callback: forward, userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else { return nil }
         guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
             CFMachPortInvalidate(tap)
-            return
+            return nil
         }
-        mediaKeyTap = tap
-        mediaKeyTapSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+        return (tap, source)
     }
 
     private func removeMediaKeyTap() {

@@ -434,18 +434,20 @@ final class AudioInputDeviceManager: ObservableObject {
     /// writes the HAL: `stop()` runs while the app is quitting, so the system
     /// setting has to go back before the process does.
     private func restoreOriginalInputDevice() {
-        guard let originalUID = inputDeviceBeforeOverride,
-              let appliedUID = appliedInputDeviceUID else { return }
-        inputDeviceBeforeOverride = nil
-        appliedInputDeviceUID = nil
+        guard let previous = takeInputOverride() else { return }
         let devices = Self.inputDevices(defaultUID: nil)
-        guard let restoredUID = MixerRoutingSupport.restorableInputDeviceUID(
-            originalUID: originalUID,
-            appliedUID: appliedUID,
-            currentUID: Self.defaultInputDeviceUID(),
-            availableUIDs: Set(devices.map(\.uid))),
-            let device = devices.first(where: { $0.uid == restoredUID }) else { return }
+        let target = MixerRoutingSupport.restorableInputDeviceUID(
+            originalUID: previous.original, appliedUID: previous.applied,
+            currentUID: Self.defaultInputDeviceUID(), availableUIDs: Set(devices.lazy.map(\.uid)))
+        guard let target, let device = devices.first(where: { $0.uid == target }) else { return }
         _ = Self.setDefaultInputDevice(device.audioObjectID)
+    }
+
+    // Consume only a complete override, before a HAL read or write can fail.
+    private func takeInputOverride() -> (original: String, applied: String)? {
+        guard let original = inputDeviceBeforeOverride, let applied = appliedInputDeviceUID else { return nil }
+        (inputDeviceBeforeOverride, appliedInputDeviceUID) = (nil, nil)
+        return (original, applied)
     }
 
     private static func setDefaultInputDevice(_ deviceID: AudioObjectID) -> OSStatus {
