@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: isolate removal outcomes and sleep verification.
 
 import Foundation
 import ServiceManagement
@@ -13,45 +14,36 @@ import ServiceManagement
 /// Used by `Tools/uninstall.sh`. Must run from the installed bundle, since
 /// `SMAppService.mainApp` is scoped to the running app's bundle identifier.
 enum Uninstaller {
+    /// Keep diagnostics in teardown order. The script verifies the two settings
+    /// independently. Only a surviving daemon changes the exit status.
     static func runAndExit() -> Never {
-        // The fan helper is a daemon service of its own, so unregistering the
-        // main app as a login item never reaches it. Without this its root
-        // registration outlives the bundle that carried its executable.
-        let detached = FanControlService.restoreAndUnregisterForRemoval()
-        print(detached
-              ? "UNINSTALL: fan helper daemon unregistered"
-              : "UNINSTALL: fan helper daemon still registered")
-        // This runs before `NSApplication.shared` exists, so the password
-        // dialog the in-app uninstall falls back to is not available here: it
-        // brings the app forward through `NSApp`, which is still nil. Reporting
-        // is all this path can do, and `Tools/uninstall.sh` reads the setting
-        // back itself rather than trusting the line below.
+        let removed = FanControlService.restoreAndUnregisterForRemoval()
+        report(removed, "fan helper daemon unregistered", "fan helper daemon still registered")
         if UserDefaults.standard.bool(forKey: DefaultsKey.sleepDisabledFlag) {
-            // A probe that did not answer proves nothing. Only a reading
-            // that came back, and came back off, clears the restore.
-            let probe = Shell.run("/usr/bin/pmset", ["-g"])
-            let restored = Sudoers.pmsetDisableSleep(false)
-                || (probe.status == 0
-                    && !SudoersSupport.sleepDisabled(inPmsetOutput: probe.output))
-            print(restored
-                  ? "UNINSTALL: normal sleep restored"
-                  : "UNINSTALL: sleep is still disabled")
+            report(restoreSleep(), "normal sleep restored", "sleep is still disabled")
         }
         if SpacesOrderHold.hasPendingRestore {
-            print(SpacesOrderHold.restoreForRemoval()
-                  ? "UNINSTALL: Space rearranging restored"
-                  : "UNINSTALL: Space arrangement restoration could not be confirmed")
+            report(SpacesOrderHold.restoreForRemoval(), "Space rearranging restored",
+                   "Space arrangement restoration could not be confirmed")
         }
-        do {
-            try SMAppService.mainApp.unregister()
-            print("UNINSTALL: login item unregistered")
-        } catch {
-            print("UNINSTALL: login item was not registered")
+        let login = Result { try SMAppService.mainApp.unregister() }
+        switch login {
+        case .success: print("UNINSTALL: login item unregistered")
+        case .failure: print("UNINSTALL: login item was not registered")
         }
-        // Only the daemon decides the status. A login item that was never
-        // registered is not a failure, and sleep and Space rearranging are
-        // settings the caller can read back for itself; a daemon left behind
-        // is the one thing it cannot.
-        exit(detached ? EXIT_SUCCESS : EXIT_FAILURE)
+        exit(removed ? EXIT_SUCCESS : EXIT_FAILURE)
+    }
+
+    private static func report(_ success: Bool, _ confirmed: String, _ unresolved: String) {
+        print("UNINSTALL: " + (success ? confirmed : unresolved))
+    }
+
+    /// Capture evidence before attempting the restore. This entry point runs
+    /// before NSApp exists and cannot prompt for a password.
+    private static func restoreSleep() -> Bool {
+        let before = Shell.run("/usr/bin/pmset", ["-g"])
+        if Sudoers.pmsetDisableSleep(false) { return true }
+        guard before.status == 0 else { return false }
+        return !SudoersSupport.sleepDisabled(inPmsetOutput: before.output)
     }
 }

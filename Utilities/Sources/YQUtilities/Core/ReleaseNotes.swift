@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Share changelog boundaries and parse each section independently.
 
 import Foundation
 
@@ -39,18 +40,9 @@ struct ReleaseNotes {
     /// the update preview real notes. Empty when the version is absent.
     static func rawNotes(for version: String, changelog: String? = bundledChangelog()) -> String {
         guard let changelog else { return "" }
-        let lines = changelog.components(separatedBy: .newlines)
-        var targetIndex = lines.firstIndex(where: { header(in: $0)?.version == version })
-        if targetIndex == nil && (version == "dev" || version == AppInfo.version) {
-            targetIndex = lines.firstIndex(where: { header(in: $0)?.version == "Unreleased" })
-        }
-        guard let start = targetIndex else { return "" }
-        var body: [String] = []
-        for line in lines.dropFirst(start + 1) {
-            if line.hasPrefix("## [") { break }
-            body.append(line)
-        }
-        return body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = version == "dev" || version == AppInfo.version
+        return entry(for: version, in: changelog, fallback: fallback)?
+            .lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     static func inAppUpdateNotes(from releaseBody: String?) -> String? {
@@ -67,75 +59,84 @@ struct ReleaseNotes {
         return try? String(contentsOf: url, encoding: .utf8)
     }
 
+    private struct Entry {
+        let version: String
+        let date: String?
+        let lines: ArraySlice<String>
+    }
+
+    private static func entry(for version: String, in document: String, fallback: Bool = false) -> Entry? {
+        let lines = document.components(separatedBy: .newlines)
+        var draft: Entry?
+        for (offset, line) in lines.enumerated() {
+            guard let heading = header(in: line) else { continue }
+            let exact = heading.version == version
+            guard exact || (fallback && draft == nil && heading.version == "Unreleased") else { continue }
+            let body = lines.dropFirst(offset + 1).prefix { !$0.hasPrefix("## [") }
+            let match = Entry(version: heading.version, date: heading.date, lines: body)
+            if exact { return match }
+            draft = match
+        }
+        return draft
+    }
+
     private static func parse(version: String, changelog: String) -> ReleaseNotes? {
-        let lines = changelog.components(separatedBy: .newlines)
-        guard let start = lines.firstIndex(where: { header(in: $0)?.version == version }),
-              let header = header(in: lines[start]) else { return nil }
-
-        var sections: [ReleaseNoteSection] = []
-        var currentTitle = ""
-        var currentItems: [ReleaseNoteItem] = []
-        var currentParagraph: [String] = []
-
-        func flushParagraph() {
-            guard !currentParagraph.isEmpty else { return }
-            let paragraph = clean(currentParagraph.joined(separator: " "))
-            if !paragraph.isEmpty {
-                currentItems.append(.paragraph(paragraph))
+        guard let match = entry(for: version, in: changelog) else { return nil }
+        var sections = [ReleaseNoteSection]()
+        var remaining = match.lines
+        var title = ""
+        while !remaining.isEmpty {
+            let lines = remaining.prefix { !$0.hasPrefix("### ") }
+            if shouldDisplaySection(title), let section = section(title, lines: lines) {
+                sections.append(section)
             }
-            currentParagraph.removeAll()
+            remaining = remaining.dropFirst(lines.count)
+            guard let next = remaining.popFirst() else { break }
+            title = next.dropFirst(4).trimmingCharacters(in: .whitespaces)
         }
+        return ReleaseNotes(version: match.version, date: match.date, sections: sections)
+    }
 
-        func flushSection() {
-            flushParagraph()
-            defer { currentItems.removeAll() }
-            guard !currentItems.isEmpty, shouldDisplaySection(currentTitle) else { return }
-            sections.append(ReleaseNoteSection(title: currentTitle, items: currentItems))
-        }
-
-        for rawLine in lines.dropFirst(start + 1) {
-            if rawLine.hasPrefix("## [") { break }
-            if rawLine.hasPrefix("### ") {
-                flushSection()
-                currentTitle = String(rawLine.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+    private static func section(_ heading: String, lines: ArraySlice<String>) -> ReleaseNoteSection? {
+        var title = heading
+        var items = [ReleaseNoteItem]()
+        var prose = ""
+        // The final blank terminates any paragraph still open at the end.
+        for raw in lines + [""] {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            let item: ReleaseNoteItem?
+            if line.hasPrefix("- ") {
+                item = .bullet(clean(String(line.dropFirst(2))))
+            } else {
+                item = image(in: line).map(ReleaseNoteItem.image)
+            }
+            if item == nil && !line.isEmpty {
+                if raw.hasPrefix("  "), case let .bullet(previous)? = items.last {
+                    items[items.count - 1] = .bullet(previous + " " + clean(line))
+                } else {
+                    if title.isEmpty { title = "Summary" }
+                    if !prose.isEmpty { prose += " " }
+                    prose += line
+                }
                 continue
             }
-
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                flushParagraph()
-            } else if trimmed.hasPrefix("- ") {
-                flushParagraph()
-                currentItems.append(.bullet(clean(String(trimmed.dropFirst(2)))))
-            } else if let image = image(in: trimmed) {
-                flushParagraph()
-                currentItems.append(.image(image))
-            } else if rawLine.hasPrefix("  "), !currentItems.isEmpty, !trimmed.isEmpty,
-                      case let .bullet(text) = currentItems[currentItems.count - 1] {
-                currentItems[currentItems.count - 1] = .bullet(text + " " + clean(trimmed))
-            } else {
-                if currentTitle.isEmpty {
-                    currentTitle = "Summary"
-                }
-                currentParagraph.append(trimmed)
+            if !prose.isEmpty {
+                let text = clean(prose)
+                if !text.isEmpty { items.append(.paragraph(text)) }
+                prose = ""
             }
+            if let item { items.append(item) }
         }
-        flushSection()
-
-        return ReleaseNotes(version: header.version, date: header.date, sections: sections)
+        return items.isEmpty ? nil : ReleaseNoteSection(title: title, items: items)
     }
 
     private static func header(in line: String) -> (version: String, date: String?)? {
         guard line.hasPrefix("## [") else { return nil }
-        let versionStart = line.index(line.startIndex, offsetBy: 4)
-        guard let close = line[versionStart...].firstIndex(of: "]") else { return nil }
-        let version = String(line[versionStart..<close])
-        let suffixStart = line.index(after: close)
-        let suffix = line[suffixStart...]
-        let date = suffix.range(of: " - ").map { range in
-            String(suffix[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-        }
-        return (version, date)
+        let fields = line.dropFirst(4).split(separator: "]", maxSplits: 1, omittingEmptySubsequences: false)
+        guard fields.count == 2 else { return nil }
+        let suffix = fields[1]
+        let date = suffix.range(of: " - ").map { suffix[$0.upperBound...].trimmingCharacters(in: .whitespaces) }
+        return (String(fields[0]), date)
     }
 
     private static func clean(_ text: String) -> String {
@@ -154,20 +155,13 @@ struct ReleaseNotes {
     }
 
     private static func image(in line: String) -> ReleaseNoteImage? {
-        guard line.hasPrefix("!["),
-              let altEnd = line[line.index(line.startIndex, offsetBy: 2)...].firstIndex(of: "]") else {
-            return nil
-        }
-        let linkStartIndex = line.index(after: altEnd)
-        guard linkStartIndex < line.endIndex,
-              line[linkStartIndex] == "(",
-              let linkEnd = line[line.index(after: linkStartIndex)...].firstIndex(of: ")") else {
-            return nil
-        }
-        let alt = String(line[line.index(line.startIndex, offsetBy: 2)..<altEnd])
-        let path = String(line[line.index(after: linkStartIndex)..<linkEnd])
-        guard !path.isEmpty else { return nil }
-        return ReleaseNoteImage(alt: alt, path: path)
+        guard line.hasPrefix("![") else { return nil }
+        let label = line.dropFirst(2).prefix { $0 != "]" }
+        let rest = line.dropFirst(2 + label.count)
+        guard rest.hasPrefix("](") else { return nil }
+        let path = rest.dropFirst(2).prefix { $0 != ")" }
+        guard !path.isEmpty, path.endIndex != rest.endIndex else { return nil }
+        return ReleaseNoteImage(alt: String(label), path: String(path))
     }
 
     private static func shouldDisplaySection(_ title: String) -> Bool {

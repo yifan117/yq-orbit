@@ -1,229 +1,228 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: group diagnostic findings and share sensor selection.
 
 import AppKit
 import IOKit.pwr_mgt
 
-/// Quick subsystem check, run with `YQUtilities --selftest`.
-/// Core capabilities fail the test; hardware-dependent readings only warn.
-enum SelfTest {
-    static func runAndExit() -> Never {
-        var failures: [String] = []
-        var warnings: [String] = []
+/// Temperature families used by both diagnostics. Only the dump includes battery readings.
+private enum TemperatureFamily {
+    case processor, graphics, battery
 
-        var assertionID = IOPMAssertionID(0)
-        let result = IOPMAssertionCreateWithName("PreventUserIdleSystemSleep" as CFString,
-                                                 IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                                 "YQUtilities selftest" as CFString,
-                                                 &assertionID)
-        if result == kIOReturnSuccess {
-            IOPMAssertionRelease(assertionID)
-        } else {
-            failures.append("power assertion (\(result))")
-        }
-
-        if let memory = SystemInfo.memoryUsage() {
-            if memory.total == 0 || memory.used > memory.total || memory.appUsed > memory.total
-                || memory.compressed > memory.total || memory.cached > memory.total {
-                failures.append("memory bounds")
-            } else if memory.used == 0 {
-                // Virtualized hosts can transiently report every page as
-                // reclaimable cache; the reading is bounded but not useful.
-                warnings.append("memory usage unavailable")
-            }
-            if memory.swapUsed == nil {
-                failures.append("swap memory reading")
-            }
-        } else {
-            failures.append("memory reading")
-        }
-        _ = SystemInfo.batterySnapshot() // may be nil on desktops
-
-        if SystemInfo.wallClockUptimeSeconds() == nil {
-            failures.append("uptime reading")
-        }
-
-        if let smc = SMCClient() {
-            let keys = smc.keys { $0.hasPrefix("Tp") || $0.hasPrefix("Te") || $0.hasPrefix("Tg") }
-            if keys.isEmpty {
-                warnings.append("no SMC temperature keys")
-            } else if keys.compactMap({ smc.readValue($0) }).isEmpty {
-                warnings.append("SMC keys found but unreadable")
-            }
-        } else {
-            warnings.append("AppleSMC unavailable")
-        }
-
-        // The recorder's macOS-conflict check reads the WindowServer's live
-        // shortcut table through private calls; when they are gone it falls
-        // back to the preferences plist and loses factory keys such as ⌘⇧4.
-        if SymbolicHotKeys.liveEntries()?.isEmpty != false {
-            warnings.append("symbolic hotkey table unavailable; shortcut conflicts fall back to the plist")
-        }
-
-        // Per-app AirPlay drives private AVFoundation routing objects (the
-        // default shared output context and the picker and renderer bindings).
-        // When an update removes one, the mixer quietly stops offering AirPlay
-        // on the systems it is offered on.
-        if #available(macOS 27, *), !AirPlayRouteManager.shared.isAvailable {
-            warnings.append("AirPlay routing unavailable; the mixer does not offer AirPlay")
-        }
-
-        // Network counters should be readable and never run backwards.
-        let net1 = NetworkSampler.readCounters()
-        let net2 = NetworkSampler.readCounters()
-        if let net1, let net2 {
-            if net2.received < net1.received || net2.sent < net1.sent {
-                failures.append("network counters decreased")
-            }
-        } else {
-            warnings.append("network counters unavailable")
-        }
-
-        let diskCounters = DiskSampler.readCounters()
-        let disks = DiskSampler().sample(now: ProcessInfo.processInfo.systemUptime)
-        if diskCounters.isEmpty {
-            warnings.append("disk counters unavailable")
-        }
-        if disks.isEmpty {
-            warnings.append("no mounted disk volumes found")
-        }
-
-        // Power: laptops report battery/adapter flow; some desktops report nothing.
-        if PowerSampler(smc: SMCClient()).sample().isEmpty {
-            warnings.append("no power metrics on this Mac")
-        }
-
-        UserDefaults.standard.set("ok", forKey: "selftest")
-        if UserDefaults.standard.string(forKey: "selftest") != "ok" {
-            failures.append("UserDefaults")
-        }
-        UserDefaults.standard.removeObject(forKey: "selftest")
-
-        for style in KeepAwakeActiveIcon.allCases {
-            guard let image = BlackHoleGlyph.activeImage(style: style, tint: .orange) else {
-                failures.append("Keep Awake icon \(style.rawValue)")
-                continue
-            }
-            if image.size != BlackHoleGlyph.pointSize {
-                failures.append("Keep Awake icon size \(style.rawValue)")
-            }
-            // image.size stays correct even when the symbol inside it is scaled
-            // too large, so an overflow only shows as ink clipped by the canvas.
-            if inkTouchesEdge(of: image) {
-                failures.append("Keep Awake icon \(style.rawValue) is clipped by its canvas")
-            }
-        }
-
-        // A symbol chosen for the menu bar shares the active symbols' canvas,
-        // so every one the gallery offers must fit it; a name this Mac lacks
-        // must leave the mark, never an empty item.
-        for name in Defaults.menuBarIconGallery {
-            guard let symbol = BlackHoleGlyph.customMark(named: name) else {
-                failures.append("menu bar gallery symbol \(name)")
-                continue
-            }
-            if symbol.size != BlackHoleGlyph.pointSize || inkTouchesEdge(of: symbol) {
-                failures.append("menu bar gallery symbol \(name) does not fit its canvas")
-            }
-        }
-        let missingSymbol = "yqutilities.missing.symbol"
-        if BlackHoleGlyph.customMark(named: missingSymbol) != nil
-            || BlackHoleGlyph.mark(symbolName: missingSymbol) !== BlackHoleGlyph.mark(symbolName: "") {
-            failures.append("unknown menu bar symbol does not fall back to the glyph")
-        }
-
-        // Tools/MakeIcon.swift writes the glyph PNGs at BlackHoleGlyph.pointSize.
-        // Changing the canvas in one and not the other would squash the glyph.
-        // Asked for with no symbol name, since the glyph in use may be a
-        // symbol chosen in the menu bar settings.
-        if Bundle.main.url(forResource: "MenuBarIcon", withExtension: "png") == nil {
-            warnings.append("menu bar glyph asset not bundled")
-        } else if let rep = BlackHoleGlyph.mark(symbolName: "")?
-            .representations.min(by: { $0.pixelsWide < $1.pixelsWide }) {
-            if rep.pixelsWide != Int(BlackHoleGlyph.pointSize.width)
-                || rep.pixelsHigh != Int(BlackHoleGlyph.pointSize.height) {
-                failures.append("menu bar glyph is \(rep.pixelsWide)×\(rep.pixelsHigh) px at 1x, "
-                                + "expected \(Int(BlackHoleGlyph.pointSize.width))×"
-                                + "\(Int(BlackHoleGlyph.pointSize.height))")
-            }
-        } else {
-            failures.append("menu bar glyph representations")
-        }
-
-        for warning in warnings {
-            print("SELFTEST WARNING: \(warning)")
-        }
-        if failures.isEmpty {
-            print("SELFTEST OK")
-            exit(0)
-        } else {
-            print("SELFTEST FAILED: \(failures.joined(separator: ", "))")
-            exit(1)
-        }
+    static func chip(_ name: String) -> Self? {
+        if name.hasPrefix("Tg") { return .graphics }
+        return name.hasPrefix("Te") || name.hasPrefix("Tp") ? .processor : nil
     }
 
-    /// Whether any visible pixel of `image` sits on its outermost row or column.
-    /// Every menu bar glyph is drawn with a margin, so touching an edge means
-    /// the artwork outgrew its canvas and is being cropped.
-    private static func inkTouchesEdge(of image: NSImage) -> Bool {
-        let sampling = 2
-        let wide = Int(image.size.width) * sampling
-        let high = Int(image.size.height) * sampling
-        guard wide > 0, high > 0,
-              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: wide, pixelsHigh: high,
-                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                         isPlanar: false, colorSpaceName: .deviceRGB,
-                                         bytesPerRow: 0, bitsPerPixel: 0),
-              let context = NSGraphicsContext(bitmapImageRep: rep) else { return false }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        // The context draws in pixels, so fill the whole bitmap.
-        image.draw(in: NSRect(x: 0, y: 0, width: CGFloat(wide), height: CGFloat(high)))
-        NSGraphicsContext.restoreGraphicsState()
-
-        func visible(_ x: Int, _ y: Int) -> Bool {
-            (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.05
-        }
-        for x in 0..<wide where visible(x, 0) || visible(x, high - 1) { return true }
-        for y in 0..<high where visible(0, y) || visible(wide - 1, y) { return true }
-        return false
+    static func sensor(_ name: String) -> Self? {
+        if let family = chip(name) { return family }
+        return name.range(of: "^TB[0-9]T$", options: .regularExpression) == nil ? nil : .battery
     }
 }
 
-/// Prints every temperature sensor the monitor would consider, with its
-/// classification. Run with `YQUtilities --sensors`; handy when porting
-/// the sensor mapping to a new chip generation.
+/// Quick subsystem check, run with `YQUtilities --selftest`.
+enum SelfTest {
+    private struct Report {
+        var failures: [String] = []
+        var warnings: [String] = []
+
+        mutating func checkMemory() {
+            guard let reading = SystemInfo.memoryUsage() else {
+                failures.append("memory reading")
+                return
+            }
+            let components = [reading.used, reading.appUsed, reading.compressed, reading.cached]
+            if reading.total == 0 || components.contains(where: { $0 > reading.total }) {
+                failures.append("memory bounds")
+            } else if reading.used == 0 {
+                // A VM can classify everything as reclaimable.
+                warnings.append("memory usage unavailable")
+            }
+            if reading.swapUsed == nil { failures.append("swap memory reading") }
+        }
+
+        mutating func checkSensors() {
+            guard let client = SMCClient() else {
+                warnings.append("AppleSMC unavailable")
+                return
+            }
+            let keys = client.keys { TemperatureFamily.chip($0) != nil }
+            guard !keys.isEmpty else {
+                warnings.append("no SMC temperature keys")
+                return
+            }
+            // Exercise every matching key even if an earlier read succeeded.
+            var readable = 0
+            for key in keys where client.readValue(key) != nil { readable += 1 }
+            if readable == 0 { warnings.append("SMC keys found but unreadable") }
+        }
+
+        mutating func checkCounters() {
+            let first = NetworkSampler.readCounters()
+            let last = NetworkSampler.readCounters()
+            switch (first, last) {
+            case let (start?, finish?):
+                if start.received > finish.received || start.sent > finish.sent {
+                    failures.append("network counters decreased")
+                }
+            default:
+                warnings.append("network counters unavailable")
+            }
+
+            let hasCounters = !DiskSampler.readCounters().isEmpty
+            let volumes = DiskSampler().sample(now: ProcessInfo.processInfo.systemUptime)
+            if !hasCounters { warnings.append("disk counters unavailable") }
+            if volumes.isEmpty { warnings.append("no mounted disk volumes found") }
+            if PowerSampler(smc: SMCClient()).sample().isEmpty {
+                warnings.append("no power metrics on this Mac")
+            }
+        }
+
+        mutating func checkDefaults(_ store: UserDefaults) {
+            let key = "selftest"
+            store.set("ok", forKey: key)
+            defer { store.removeObject(forKey: key) }
+            if store.string(forKey: key) != "ok" { failures.append("UserDefaults") }
+        }
+
+        mutating func checkSymbols() {
+            let canvas = BlackHoleGlyph.pointSize
+            for style in KeepAwakeActiveIcon.allCases {
+                let label = "Keep Awake icon \(style.rawValue)"
+                if let icon = BlackHoleGlyph.activeImage(style: style, tint: .orange) {
+                    if icon.size != canvas { failures.append("Keep Awake icon size \(style.rawValue)") }
+                    if inkTouchesEdge(of: icon) { failures.append(label + " is clipped by its canvas") }
+                } else {
+                    failures.append(label)
+                }
+            }
+            for symbol in Defaults.menuBarIconGallery {
+                let label = "menu bar gallery symbol \(symbol)"
+                if let mark = BlackHoleGlyph.customMark(named: symbol) {
+                    if mark.size != canvas || inkTouchesEdge(of: mark) {
+                        failures.append(label + " does not fit its canvas")
+                    }
+                } else {
+                    failures.append(label)
+                }
+            }
+            let unknown = "yqutilities.missing.symbol"
+            guard BlackHoleGlyph.customMark(named: unknown) == nil,
+                  BlackHoleGlyph.mark(symbolName: unknown) === BlackHoleGlyph.mark(symbolName: "") else {
+                failures.append("unknown menu bar symbol does not fall back to the glyph")
+                return
+            }
+        }
+
+        mutating func checkGlyphAsset() {
+            guard Bundle.main.url(forResource: "MenuBarIcon", withExtension: "png") != nil else {
+                warnings.append("menu bar glyph asset not bundled")
+                return
+            }
+            let images = BlackHoleGlyph.mark(symbolName: "")?.representations ?? []
+            guard let smallest = images.min(by: { $0.pixelsWide < $1.pixelsWide }) else {
+                failures.append("menu bar glyph representations")
+                return
+            }
+            let width = Int(BlackHoleGlyph.pointSize.width)
+            let height = Int(BlackHoleGlyph.pointSize.height)
+            if (smallest.pixelsWide, smallest.pixelsHigh) != (width, height) {
+                failures.append("menu bar glyph is \(smallest.pixelsWide)×\(smallest.pixelsHigh) px at 1x, expected \(width)×\(height)")
+            }
+        }
+
+        func finish() -> Never {
+            warnings.forEach { print("SELFTEST WARNING: \($0)") }
+            let passed = failures.isEmpty
+            print(passed ? "SELFTEST OK" : "SELFTEST FAILED: " + failures.joined(separator: ", "))
+            exit(passed ? 0 : 1)
+        }
+    }
+
+    static func runAndExit() -> Never {
+        var report = Report()
+        var assertion = IOPMAssertionID(0)
+        let status = IOPMAssertionCreateWithName("PreventUserIdleSystemSleep" as CFString,
+                                                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                                "YQUtilities selftest" as CFString, &assertion)
+        switch status {
+        case kIOReturnSuccess: IOPMAssertionRelease(assertion)
+        default: report.failures.append("power assertion (\(status))")
+        }
+        report.checkMemory()
+        _ = SystemInfo.batterySnapshot()
+        if SystemInfo.wallClockUptimeSeconds() == nil { report.failures.append("uptime reading") }
+        report.checkSensors()
+        if SymbolicHotKeys.liveEntries()?.isEmpty != false {
+            report.warnings.append("symbolic hotkey table unavailable; shortcut conflicts fall back to the plist")
+        }
+        if #available(macOS 27, *), !AirPlayRouteManager.shared.isAvailable {
+            report.warnings.append("AirPlay routing unavailable; the mixer does not offer AirPlay")
+        }
+        report.checkCounters()
+        report.checkDefaults(.standard)
+        report.checkSymbols()
+        report.checkGlyphAsset()
+        report.finish()
+    }
+
+    private static func inkTouchesEdge(of image: NSImage) -> Bool {
+        let width = Int(image.size.width) * 2
+        let height = Int(image.size.height) * 2
+        guard width > 0, height > 0,
+              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                            isPlanar: false, colorSpaceName: .deviceRGB,
+                                            bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return false }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        image.draw(in: CGRect(x: 0, y: 0, width: width, height: height))
+        NSGraphicsContext.restoreGraphicsState()
+
+        return borderHasInk(width: width, height: height) { x, y in
+            bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0
+        }
+    }
+
+    static func borderHasInk(width: Int, height: Int, alpha: (Int, Int) -> CGFloat) -> Bool {
+        guard width > 0, height > 0 else { return false }
+        if (0..<width).contains(where: { alpha($0, 0) > 0.05 || alpha($0, height - 1) > 0.05 }) {
+            return true
+        }
+        // The corners were sampled with the horizontal edges.
+        guard height > 2 else { return false }
+        return (1..<(height - 1)).contains { alpha(0, $0) > 0.05 || alpha(width - 1, $0) > 0.05 }
+    }
+}
+
+/// Prints the monitor's candidate sensors with their classification for --sensors.
 enum SensorDump {
     static func runAndExit() -> Never {
-        guard let smc = SMCClient() else {
+        guard let client = SMCClient() else {
             print("AppleSMC unavailable")
             exit(1)
         }
-        let keys = smc.keys { name in
-            name.hasPrefix("Tp") || name.hasPrefix("Te") || name.hasPrefix("Tg")
-                || name.range(of: "^TB[0-9]T$", options: .regularExpression) != nil
+        let keys = client.keys { TemperatureFamily.sensor($0) != nil }
+        let platform = TemperatureSensorSelector.currentPlatform()
+        let distinguishesCores = TemperatureSensorSelector.hasCPUCoreSet(platform: platform)
+        func label(_ family: TemperatureFamily, _ name: String) -> String {
+            switch family {
+            case .battery: return "battery"
+            case .graphics: return "gpu"
+            case .processor where !distinguishesCores: return "cpu"
+            case .processor:
+                return TemperatureSensorSelector.isCPUCoreKey(name, platform: platform) ? "cpu-core" : "cpu-aux"
+            }
         }
-        let cpuPlatform = TemperatureSensorSelector.currentPlatform()
-        let hasCPUCoreSet = TemperatureSensorSelector.hasCPUCoreSet(platform: cpuPlatform)
+        let locale = Locale(identifier: "en_US_POSIX")
         print("component    key   type   °C")
         for key in keys.sorted(by: { $0.name < $1.name }) {
-            guard let value = smc.readValue(key), value > 1, value < 125 else { continue }
-            let component: String
-            if key.name.hasPrefix("TB") {
-                component = "battery"
-            } else if key.name.hasPrefix("Tg") {
-                component = "gpu"
-            } else if hasCPUCoreSet {
-                component = TemperatureSensorSelector.isCPUCoreKey(key.name, platform: cpuPlatform) ? "cpu-core" : "cpu-aux"
-            } else {
-                component = "cpu"
+            if let degrees = client.readValue(key), degrees > 1 && degrees < 125,
+               let family = TemperatureFamily.sensor(key.name) {
+                let component = label(family, key.name) as NSString
+                print(String(format: "%-11@  %@  %@  %6.2f", locale: locale, component, key.name, key.dataType, degrees))
             }
-            // Diagnostic output, read by whoever ran the self-test and by
-            // scripts, so it stays on a decimal point wherever it runs.
-            print(String(format: "%-11@  %@  %@  %6.2f",
-                         locale: Locale(identifier: "en_US_POSIX"),
-                         component as NSString, key.name, key.dataType, value))
         }
         exit(0)
     }

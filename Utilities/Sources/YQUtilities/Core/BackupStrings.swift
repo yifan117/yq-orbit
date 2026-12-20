@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Consolidated feature language selection.
 
 import Foundation
 
 /// Strings for the settings backup (export and import on the Advanced page).
 /// Same contract as the other FeatureStrings structs: memberwise init in
 /// declaration order, one static per language, all in this file.
-struct BackupFeatureStrings {
+struct BackupFeatureStrings: OrbitLanguageCatalog {
     let title: String
     let description: String
     let exportButton: String
@@ -27,26 +28,7 @@ struct BackupFeatureStrings {
 
 extension FeatureStrings {
     static func backup(_ language: AppLanguage) -> BackupFeatureStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        BackupFeatureStrings.translation(for: language)
     }
 }
 

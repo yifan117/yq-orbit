@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Unify shortcut mappings, recording and system conflict checks.
 
 import AppKit
 import Carbon.HIToolbox
@@ -24,58 +25,44 @@ struct GlobalShortcutModifiers: OptionSet, Hashable {
         contains(.control) || contains(.option) || contains(.command)
     }
 
+    // One order for recording, persistence, display and native event conversion.
+    private typealias Mapping = (bit: Self, cg: CGEventFlags, cocoa: NSEvent.ModifierFlags,
+                                 carbon: Int, cap: String, token: String)
+    private static let mapping: [Mapping] = [
+        (.control, .maskControl, .control, controlKey, "⌃", "control"),
+        (.option, .maskAlternate, .option, optionKey, "⌥", "option"),
+        (.shift, .maskShift, .shift, shiftKey, "⇧", "shift"),
+        (.command, .maskCommand, .command, cmdKey, "⌘", "command"),
+    ]
+
     var cgFlags: CGEventFlags {
-        var flags: CGEventFlags = []
-        if contains(.control) { flags.insert(.maskControl) }
-        if contains(.option) { flags.insert(.maskAlternate) }
-        if contains(.shift) { flags.insert(.maskShift) }
-        if contains(.command) { flags.insert(.maskCommand) }
-        return flags
+        Self.mapping.reduce(into: CGEventFlags()) { flags, row in
+            if contains(row.bit) { flags.insert(row.cg) }
+        }
     }
 
     var carbonFlags: UInt32 {
-        var flags = UInt32(0)
-        if contains(.control) { flags |= UInt32(controlKey) }
-        if contains(.option) { flags |= UInt32(optionKey) }
-        if contains(.shift) { flags |= UInt32(shiftKey) }
-        if contains(.command) { flags |= UInt32(cmdKey) }
-        return flags
+        Self.mapping.reduce(0) { contains($1.bit) ? $0 | UInt32($1.carbon) : $0 }
     }
 
-    var keyCaps: [String] {
-        var caps: [String] = []
-        if contains(.control) { caps.append("⌃") }
-        if contains(.option) { caps.append("⌥") }
-        if contains(.shift) { caps.append("⇧") }
-        if contains(.command) { caps.append("⌘") }
-        return caps
+    var keyCaps: [String] { Self.mapping.compactMap { contains($0.bit) ? $0.cap : nil } }
+    var storageTokens: [String] { Self.mapping.compactMap { contains($0.bit) ? $0.token : nil } }
+
+    private init(selecting predicate: (Mapping) -> Bool) {
+        self = Self.mapping.reduce(into: Self()) { result, row in
+            if predicate(row) { result.insert(row.bit) }
+        }
     }
 
-    var storageTokens: [String] {
-        var tokens: [String] = []
-        if contains(.control) { tokens.append("control") }
-        if contains(.option) { tokens.append("option") }
-        if contains(.shift) { tokens.append("shift") }
-        if contains(.command) { tokens.append("command") }
-        return tokens
-    }
+    init(cgFlags: CGEventFlags) { self.init { cgFlags.contains($0.cg) } }
+    init(eventFlags: NSEvent.ModifierFlags) { self.init { eventFlags.contains($0.cocoa) } }
 
-    init(cgFlags: CGEventFlags) {
-        var modifiers: GlobalShortcutModifiers = []
-        if cgFlags.contains(.maskControl) { modifiers.insert(.control) }
-        if cgFlags.contains(.maskAlternate) { modifiers.insert(.option) }
-        if cgFlags.contains(.maskShift) { modifiers.insert(.shift) }
-        if cgFlags.contains(.maskCommand) { modifiers.insert(.command) }
-        self = modifiers
-    }
-
-    init(eventFlags: NSEvent.ModifierFlags) {
-        var modifiers: GlobalShortcutModifiers = []
-        if eventFlags.contains(.control) { modifiers.insert(.control) }
-        if eventFlags.contains(.option) { modifiers.insert(.option) }
-        if eventFlags.contains(.shift) { modifiers.insert(.shift) }
-        if eventFlags.contains(.command) { modifiers.insert(.command) }
-        self = modifiers
+    fileprivate init?(tokens: Substring) {
+        self = []
+        for name in tokens.split(separator: "+") {
+            guard let row = Self.mapping.first(where: { $0.token == name }) else { return nil }
+            insert(row.bit)
+        }
     }
 }
 
@@ -93,20 +80,10 @@ struct GlobalShortcut: Equatable, Hashable {
     }
 
     init?(storageValue: String, requiringModifier: Bool) {
-        guard let separator = storageValue.firstIndex(of: ":"),
-              let keyCode = Int64(storageValue[storageValue.index(after: separator)...])
-        else { return nil }
-        var modifiers: GlobalShortcutModifiers = []
-        for token in storageValue[..<separator].split(separator: "+") {
-            switch token {
-            case "control": modifiers.insert(.control)
-            case "option": modifiers.insert(.option)
-            case "shift": modifiers.insert(.shift)
-            case "command": modifiers.insert(.command)
-            default: return nil
-            }
-        }
-        self.init(keyCode: keyCode, modifiers: modifiers)
+        let parts = storageValue.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, let code = Int64(parts[1]),
+              let flags = GlobalShortcutModifiers(tokens: parts[0]) else { return nil }
+        self.init(keyCode: code, modifiers: flags)
         guard requiringModifier ? isValid : hasPrintableKey else { return nil }
     }
 
@@ -388,15 +365,9 @@ struct GlobalShortcut: Equatable, Hashable {
     /// signal the switcher's search uses, so dead keys resolve identically.
     func matchesByCharacter(event: CGEvent,
                             tolerating extra: GlobalShortcutModifiers = []) -> Bool {
-        let actual = GlobalShortcutModifiers(cgFlags: event.flags)
-        // The shortcut's own modifiers must be down; Shift or Option on top is
-        // tolerated because many layouts need them to produce the character,
-        // and the caller may tolerate more (a session's held modifiers). Asked
-        // before the label, since this runs for every key the tap sees.
-        guard actual.intersection(modifiers) == modifiers,
-              actual.subtracting(modifiers).subtracting([.shift, .option])
-                  .subtracting(extra).isEmpty
-        else { return false }
+        // Shift and Option may be part of producing the character on this layout.
+        guard modifiersMatch(event: event, allowingExtraShift: true,
+                             tolerating: extra.union(.option)) else { return false }
         guard let label = keyLabel, label.count == 1 else { return false }
         var length = 0
         var chars = [UniChar](repeating: 0, count: 4)
@@ -412,13 +383,9 @@ struct GlobalShortcut: Equatable, Hashable {
     private func modifiersMatch(event: CGEvent,
                                 allowingExtraShift: Bool,
                                 tolerating extra: GlobalShortcutModifiers = []) -> Bool {
-        var actual = GlobalShortcutModifiers(cgFlags: event.flags)
-        guard actual.intersection(modifiers) == modifiers else { return false }
-        actual.subtract(extra.subtracting(modifiers))
-        if allowingExtraShift, !modifiers.contains(.shift) {
-            return actual.subtracting(.shift) == modifiers
-        }
-        return actual == modifiers
+        let held = GlobalShortcutModifiers(cgFlags: event.flags)
+        let allowed = modifiers.union(extra).union(allowingExtraShift ? .shift : [])
+        return modifiers.isSubset(of: held) && held.isSubset(of: allowed)
     }
 
     func requiredModifiersHeld(in flags: CGEventFlags) -> Bool {
@@ -628,31 +595,23 @@ struct GlobalShortcut: Equatable, Hashable {
     /// Fills the cache before the Switcher's tap starts, after layout changes,
     /// or when simulating a specific keyboard layout in tests.
     static func refreshLayoutLabels(layoutData: Data? = currentLayoutData()) {
-        defer { NotificationCenter.default.post(name: keyboardLayoutDidChange, object: nil) }
-        guard let layoutData else {
-            layoutLabelLock.withLock { layoutLabels.removeAll() }
-            return
-        }
-        var labels: [LayoutLabelKey: String] = [:]
-        for keyCode in UInt16(0)...127 {
-            for usesCommand in [false, true] {
-                for usesShift in [false, true] {
-                    for capsLockOn in [false, true] {
-                        if let label = derivedLayoutKeyLabel(for: keyCode,
-                                                             layoutData: layoutData,
-                                                             usesCommand: usesCommand,
-                                                             usesShift: usesShift,
-                                                             capsLockOn: capsLockOn) {
-                            labels[LayoutLabelKey(keyCode: Int64(keyCode),
-                                                  usesCommand: usesCommand,
-                                                  usesShift: usesShift,
-                                                  capsLockOn: capsLockOn)] = label
-                        }
+        var next: [LayoutLabelKey: String] = [:]
+        if let layoutData {
+            next.reserveCapacity(128 * 8)
+            for mask in 0..<8 {
+                for code in UInt16(0)...127 {
+                    let key = LayoutLabelKey(keyCode: Int64(code), usesCommand: mask & 1 != 0,
+                                             usesShift: mask & 2 != 0, capsLockOn: mask & 4 != 0)
+                    if let cap = derivedLayoutKeyLabel(for: code, layoutData: layoutData,
+                                                      usesCommand: key.usesCommand, usesShift: key.usesShift,
+                                                      capsLockOn: key.capsLockOn) {
+                        next[key] = cap
                     }
                 }
             }
         }
-        layoutLabelLock.withLock { layoutLabels = labels }
+        layoutLabelLock.withLock { layoutLabels = next }
+        NotificationCenter.default.post(name: keyboardLayoutDidChange, object: nil)
     }
 
     private static func derivedLayoutKeyLabel(for keyCode: Int64,
@@ -955,16 +914,17 @@ enum GlobalShortcutRole: CaseIterable, Identifiable {
                          radialMenuShortcuts: () -> [GlobalShortcut] = { RadialMenuSupport.profileShortcuts() },
                          storedValue: (String) -> String? = { UserDefaults.standard.string(forKey: $0) })
         -> GlobalShortcutRole? {
-        let candidates = includeInactive
-            ? availableRoles(isAvailable: isAvailable)
-            : activeRoles(isOn: isOn, isAvailable: isAvailable, storedValue: storedValue)
-        return candidates.first { candidate in
-            guard candidate != role else { return false }
-            // The radial menu's role key only seeds the first wheel. Every
-            // wheel registers its own combination, so those are the ones taken.
-            if candidate == .radialMenu { return radialMenuShortcuts().contains(shortcut) }
-            return candidate.assignedShortcut(storedValue: storedValue) == shortcut
+        for candidate in allCases where candidate != role && candidate.isAvailable(using: isAvailable) {
+            if !includeInactive && !candidate.requiredEnableKeys.allSatisfy(isOn) { continue }
+            // Profile shortcuts are authoritative once the radial menu is configured.
+            if candidate == .radialMenu {
+                if radialMenuShortcuts().contains(shortcut) { return candidate }
+                continue
+            }
+            guard candidate.assignedShortcut(storedValue: storedValue) == shortcut else { continue }
+            if includeInactive || candidate.sourceEnabled(storedValue: storedValue) { return candidate }
         }
+        return nil
     }
 
     /// The defaults keys that must ALL be true for this role's shortcut to be
@@ -1116,6 +1076,10 @@ enum GlobalShortcutRole: CaseIterable, Identifiable {
     func isActive(isOn: (String) -> Bool = { UserDefaults.standard.bool(forKey: $0) },
                   storedValue: (String) -> String? = { UserDefaults.standard.string(forKey: $0) }) -> Bool {
         guard requiredEnableKeys.allSatisfy(isOn), assignedShortcut(storedValue: storedValue) != nil else { return false }
+        return sourceEnabled(storedValue: storedValue)
+    }
+
+    private func sourceEnabled(storedValue: (String) -> String?) -> Bool {
         guard self == .commandBarEmoji else { return true }
         return CommandBarPreferences.isEnabled(.emoji, disabledRaw: storedValue(DefaultsKey.commandBarDisabledSources) ?? "")
     }
@@ -1143,13 +1107,12 @@ enum GlobalShortcutRole: CaseIterable, Identifiable {
     /// order list only sorts, so an unlisted role lands at the end instead of
     /// vanishing.
     static func captureRoles(in roles: [GlobalShortcutRole]) -> [GlobalShortcutRole] {
-        roles.filter { captureFeatures.contains($0.feature) }
-            .enumerated()
-            .sorted { lhs, rhs in
-                (captureDisplayOrder.firstIndex(of: lhs.element) ?? .max, lhs.offset)
-                    < (captureDisplayOrder.firstIndex(of: rhs.element) ?? .max, rhs.offset)
-            }
-            .map(\.element)
+        let rank = Dictionary(uniqueKeysWithValues: captureDisplayOrder.enumerated().map { ($1, $0) })
+        var buckets = Array(repeating: [Self](), count: rank.count + 1)
+        for role in roles where captureFeatures.contains(role.feature) {
+            buckets[rank[role] ?? rank.count].append(role)
+        }
+        return buckets.flatMap { $0 }
     }
 }
 
@@ -1194,85 +1157,79 @@ extension GlobalShortcut {
                                             liveEntries: [LiveSystemShortcut]?,
                                             symbolicHotKeys: @autoclosure () -> [String: Any]?,
                                             role: GlobalShortcutRole? = nil) -> Bool {
-        let permittedIDs = role?.permittedSystemShortcutIDs ?? []
-        if let liveEntries, !liveEntries.isEmpty {
-            return matchesLiveSystemShortcut(shortcut, entries: liveEntries.filter {
-                !permittedIDs.contains($0.id)
-            })
+        let allowed = role?.permittedSystemShortcutIDs ?? []
+        if let rows = liveEntries, !rows.isEmpty {
+            return rows.contains { !allowed.contains($0.id) && shortcut.matchesSystemEntry($0) }
         }
-        return matchesSystemShortcut(shortcut, symbolicHotKeys: symbolicHotKeys()?.filter {
-            !permittedIDs.contains(Int32($0.key) ?? -1)
-        })
+        return shortcut.matchesPreferences(symbolicHotKeys(), ignoring: allowed)
     }
 
-    /// Whether an enabled live entry uses exactly this combination. Rows with
-    /// no key assigned never reach the snapshot, and a disabled row is not in
-    /// anyone's way.
     static func matchesLiveSystemShortcut(_ shortcut: GlobalShortcut,
                                           entries: [LiveSystemShortcut]) -> Bool {
-        guard shortcut.keyCode != Self.noKeyCode else { return false }
-        return entries.contains {
-            $0.enabled && $0.shortcut == shortcut
-                && (!$0.requiresFunctionKey || shortcut.syntheticEventFlags.contains(.maskSecondaryFn))
-        }
+        entries.contains(where: shortcut.matchesSystemEntry)
     }
 
-    /// Whether an enabled system shortcut uses exactly this combination. Entries
-    /// store `[character, key code, modifier mask]`, with the mask in
-    /// `NSEvent.ModifierFlags` bits, and a disabled entry is not in anyone's
-    /// way. Anything that does not parse is ignored rather than guessed at: a
-    /// wrong match would refuse a combination the user can legitimately take.
     static func matchesSystemShortcut(_ shortcut: GlobalShortcut,
                                       symbolicHotKeys: [String: Any]?) -> Bool {
-        guard let symbolicHotKeys else { return false }
-        return symbolicHotKeys.values.contains { entry in
-            guard let entry = entry as? [String: Any],
-                  (entry["enabled"] as? NSNumber)?.boolValue == true,
-                  let value = entry["value"] as? [String: Any],
-                  (value["type"] as? String) == "standard",
-                  let parameters = value["parameters"] as? [NSNumber],
-                  parameters.count >= 3
-            else { return false }
-            let keyCode = parameters[1].int64Value
-            guard keyCode == shortcut.keyCode, keyCode != Self.noKeyCode else { return false }
-            let flags = NSEvent.ModifierFlags(rawValue: UInt(parameters[2].uintValue))
-            return GlobalShortcutModifiers(eventFlags: flags) == shortcut.modifiers
-                && (!flags.contains(.function) || shortcut.syntheticEventFlags.contains(.maskSecondaryFn))
-        }
+        shortcut.matchesPreferences(symbolicHotKeys, ignoring: [])
     }
 
-    /// The placeholder a system entry carries when it has no key assigned.
+    private func matchesSystemEntry(_ entry: LiveSystemShortcut) -> Bool {
+        guard entry.enabled, keyCode != Self.noKeyCode, entry.shortcut == self else { return false }
+        return !entry.requiresFunctionKey || syntheticEventFlags.contains(.maskSecondaryFn)
+    }
+
+    // Adapt the plist to the same representation as the live table.
+    private func matchesPreferences(_ table: [String: Any]?, ignoring allowed: Set<Int32>) -> Bool {
+        guard let table else { return false }
+        for (key, record) in table {
+            let id = Int32(key) ?? -1
+            guard !allowed.contains(id),
+                  let row = record as? [String: Any],
+                  (row["enabled"] as? NSNumber)?.boolValue == true,
+                  let binding = row["value"] as? [String: Any],
+                  binding["type"] as? String == "standard",
+                  let fields = binding["parameters"] as? [NSNumber], fields.count >= 3 else { continue }
+            let flags = NSEvent.ModifierFlags(rawValue: fields[2].uintValue)
+            let stored = Self(keyCode: fields[1].int64Value, modifiers: .init(eventFlags: flags))
+            if matchesSystemEntry(LiveSystemShortcut(id: id, shortcut: stored, enabled: true,
+                                                     requiresFunctionKey: flags.contains(.function))) {
+                return true
+            }
+        }
+        return false
+    }
+
     private static let noKeyCode: Int64 = 0xFFFF
 }
 
 /// Opt-in recording for held chords. A key press disqualifies the current
 /// chord, so releasing modifiers after an invalid key cannot save a new trigger.
 struct ModifierShortcutRecording {
-    private var candidate: GlobalShortcutModifiers = []
-    private var waitingForRelease = false
-
-    mutating func keyPressed() {
-        candidate = []
-        waitingForRelease = true
+    private enum State {
+        case ready
+        case tracking(GlobalShortcutModifiers)
+        case cancelled
     }
+
+    private var state = State.ready
+
+    mutating func keyPressed() { state = .cancelled }
 
     mutating func flagsChanged(_ modifiers: GlobalShortcutModifiers,
                                hasUnsupportedModifier: Bool = false) -> GlobalShortcutModifiers? {
         if hasUnsupportedModifier {
-            keyPressed()
-            return nil
-        }
-        if modifiers.isEmpty {
-            let captured = candidate
-            candidate = []
-            waitingForRelease = false
-            return captured.isEmpty ? nil : captured
-        }
-        guard !waitingForRelease else { return nil }
-        // Remember a chord that was actually held, never the union of keys
-        // pressed at different times. Keep it while its keys are released.
-        if modifiers.rawValue.nonzeroBitCount > candidate.rawValue.nonzeroBitCount {
-            candidate = modifiers
+            state = .cancelled
+        } else if modifiers.isEmpty {
+            defer { state = .ready }
+            if case let .tracking(best) = state { return best }
+        } else {
+            switch state {
+            case .cancelled: break
+            case .tracking(let best) where best.rawValue.nonzeroBitCount >= modifiers.rawValue.nonzeroBitCount:
+                break
+            default: state = .tracking(modifiers)
+            }
         }
         return nil
     }

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Consolidated feature language selection.
 
 import Foundation
 
-struct WhatsAppDownloadStrings {
+struct WhatsAppDownloadStrings: OrbitLanguageCatalog {
     let title: String
     let hubDescription: String
     let intro: String
@@ -46,26 +47,7 @@ struct WhatsAppDownloadStrings {
     let manageButton: String
 
     static func localized(_ language: AppLanguage) -> WhatsAppDownloadStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .tr: return .tr
-        case .ru: return .ru
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        WhatsAppDownloadStrings.translation(for: language)
     }
 }
 
@@ -627,62 +609,25 @@ extension WhatsAppDownloadStrings {
                 localNote: "只檢查本機中繼資料。Orbit Utilities 絕不讀取對話或檔案內容。",
                 notificationFormat: "%1$d 個檔案（%2$@）已移至垃圾桶。%3$d 個失敗。",
                 scanFailed: "無法掃描下載項目。請檢查系統設定中的「檔案與資料夾」。", manageButton: "管理…")
-        case .uk: return OperationalStrings(
-            automaticCaption: uk.automaticCaption, retentionCaption: uk.retentionCaption,
-            manualIntro: uk.manualIntro, resultsFormat: uk.resultsFormat,
-            selectRules: uk.selectRules, cleanSelectedFormat: uk.cleanSelectedFormat,
-            lastRunFormat: uk.lastRunFormat, nextRunFormat: uk.nextRunFormat,
-            firstMessageFormat: uk.firstMessageFormat, localNote: uk.localNote,
-            notificationFormat: uk.notificationFormat, scanFailed: uk.scanFailed, manageButton: uk.manageButton)
-        case .enUS: return OperationalStrings(
-            automaticCaption: enUS.automaticCaption, retentionCaption: enUS.retentionCaption,
-            manualIntro: enUS.manualIntro, resultsFormat: enUS.resultsFormat,
-            selectRules: enUS.selectRules, cleanSelectedFormat: enUS.cleanSelectedFormat,
-            lastRunFormat: enUS.lastRunFormat, nextRunFormat: enUS.nextRunFormat,
-            firstMessageFormat: enUS.firstMessageFormat, localNote: enUS.localNote,
-            notificationFormat: enUS.notificationFormat, scanFailed: enUS.scanFailed, manageButton: enUS.manageButton)
-        case .nl: return OperationalStrings(
-            automaticCaption: nl.automaticCaption, retentionCaption: nl.retentionCaption,
-            manualIntro: nl.manualIntro, resultsFormat: nl.resultsFormat,
-            selectRules: nl.selectRules, cleanSelectedFormat: nl.cleanSelectedFormat,
-            lastRunFormat: nl.lastRunFormat, nextRunFormat: nl.nextRunFormat,
-            firstMessageFormat: nl.firstMessageFormat, localNote: nl.localNote,
-            notificationFormat: nl.notificationFormat, scanFailed: nl.scanFailed, manageButton: nl.manageButton)
-        case .ptBR: return OperationalStrings(
-            automaticCaption: ptBR.automaticCaption, retentionCaption: ptBR.retentionCaption,
-            manualIntro: ptBR.manualIntro, resultsFormat: ptBR.resultsFormat,
-            selectRules: ptBR.selectRules, cleanSelectedFormat: ptBR.cleanSelectedFormat,
-            lastRunFormat: ptBR.lastRunFormat, nextRunFormat: ptBR.nextRunFormat,
-            firstMessageFormat: ptBR.firstMessageFormat, localNote: ptBR.localNote,
-            notificationFormat: ptBR.notificationFormat, scanFailed: ptBR.scanFailed, manageButton: ptBR.manageButton)
-        case .es: return OperationalStrings(
-            automaticCaption: es.automaticCaption, retentionCaption: es.retentionCaption,
-            manualIntro: es.manualIntro, resultsFormat: es.resultsFormat,
-            selectRules: es.selectRules, cleanSelectedFormat: es.cleanSelectedFormat,
-            lastRunFormat: es.lastRunFormat, nextRunFormat: es.nextRunFormat,
-            firstMessageFormat: es.firstMessageFormat, localNote: es.localNote,
-            notificationFormat: es.notificationFormat, scanFailed: es.scanFailed, manageButton: es.manageButton)
-        case .ca: return OperationalStrings(
-            automaticCaption: ca.automaticCaption, retentionCaption: ca.retentionCaption,
-            manualIntro: ca.manualIntro, resultsFormat: ca.resultsFormat,
-            selectRules: ca.selectRules, cleanSelectedFormat: ca.cleanSelectedFormat,
-            lastRunFormat: ca.lastRunFormat, nextRunFormat: ca.nextRunFormat,
-            firstMessageFormat: ca.firstMessageFormat, localNote: ca.localNote,
-            notificationFormat: ca.notificationFormat, scanFailed: ca.scanFailed, manageButton: ca.manageButton)
-        case .sk: return OperationalStrings(
-            automaticCaption: sk.automaticCaption, retentionCaption: sk.retentionCaption,
-            manualIntro: sk.manualIntro, resultsFormat: sk.resultsFormat,
-            selectRules: sk.selectRules, cleanSelectedFormat: sk.cleanSelectedFormat,
-            lastRunFormat: sk.lastRunFormat, nextRunFormat: sk.nextRunFormat,
-            firstMessageFormat: sk.firstMessageFormat, localNote: sk.localNote,
-            notificationFormat: sk.notificationFormat, scanFailed: sk.scanFailed, manageButton: sk.manageButton)
-        case .cs: return OperationalStrings(
-            automaticCaption: cs.automaticCaption, retentionCaption: cs.retentionCaption,
-            manualIntro: cs.manualIntro, resultsFormat: cs.resultsFormat,
-            selectRules: cs.selectRules, cleanSelectedFormat: cs.cleanSelectedFormat,
-            lastRunFormat: cs.lastRunFormat, nextRunFormat: cs.nextRunFormat,
-            firstMessageFormat: cs.firstMessageFormat, localNote: cs.localNote,
-            notificationFormat: cs.notificationFormat, scanFailed: cs.scanFailed, manageButton: cs.manageButton)
+        case .uk, .enUS, .nl, .ptBR, .es, .ca, .sk, .cs:
+            // These catalogues provide the complete text directly. The other
+            // locales above build their main entry using operational(_:).
+            let copy = localized(language)
+            return OperationalStrings(
+                automaticCaption: copy.automaticCaption,
+                retentionCaption: copy.retentionCaption,
+                manualIntro: copy.manualIntro,
+                resultsFormat: copy.resultsFormat,
+                selectRules: copy.selectRules,
+                cleanSelectedFormat: copy.cleanSelectedFormat,
+                lastRunFormat: copy.lastRunFormat,
+                nextRunFormat: copy.nextRunFormat,
+                firstMessageFormat: copy.firstMessageFormat,
+                localNote: copy.localNote,
+                notificationFormat: copy.notificationFormat,
+                scanFailed: copy.scanFailed,
+                manageButton: copy.manageButton
+            )
         }
     }
 

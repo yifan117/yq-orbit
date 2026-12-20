@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Share capture migrations, ordering and preference validation.
 
 import CoreGraphics
 import Carbon.HIToolbox
@@ -1077,17 +1078,7 @@ enum UpdateHighlightsInfo {
     static let betaSeenVersion = "3.4.0-beta.1"
 
     static func matchesRelease(_ appVersion: String) -> Bool {
-        guard let version = UpdateServiceSupport.SemanticVersion(raw: appVersion),
-              let release = UpdateServiceSupport.SemanticVersion(raw: releaseVersion),
-              (version.major, version.minor) == (release.major, release.minor),
-              version.patch >= release.patch else { return false }
-        if version.prerelease.isEmpty { return true }
-        guard version.patch == release.patch, (2...3).contains(version.prerelease.count), version.prerelease[0].description == "beta",
-              let number = Int(version.prerelease[1].description) else { return false }
-        if version.prerelease.count == 3 {
-            guard case let .numeric(hotfix) = version.prerelease[2], hotfix >= 0 else { return false }
-        }
-        return number >= 1
+        seenVersion(for: appVersion) != nil
     }
 
     static func shouldShow(appVersion: String, lastSeenVersion: String?) -> Bool {
@@ -1096,9 +1087,17 @@ enum UpdateHighlightsInfo {
     }
 
     static func seenVersion(for appVersion: String) -> String? {
-        guard matchesRelease(appVersion),
-              let version = UpdateServiceSupport.SemanticVersion(raw: appVersion) else { return nil }
-        return version.prerelease.isEmpty ? releaseVersion : betaSeenVersion
+        typealias Version = UpdateServiceSupport.SemanticVersion
+        guard let build = Version(raw: appVersion), let target = Version(raw: releaseVersion),
+              build.major == target.major, build.minor == target.minor else { return nil }
+        let tags = build.prerelease
+        if tags.isEmpty { return build.patch >= target.patch ? releaseVersion : nil }
+        guard build.patch == target.patch, tags.count == 2 || tags.count == 3,
+              tags.first?.description == "beta", (Int(tags[1].description) ?? 0) > 0 else { return nil }
+        if tags.count == 3 {
+            guard case .numeric(let revision) = tags[2], revision >= 0 else { return nil }
+        }
+        return betaSeenVersion
     }
 }
 
@@ -2209,15 +2208,16 @@ enum Defaults {
             }
             return
         }
-        let automaticKeys: Set<String> = [DefaultsKey.notchScratchpadControlHidden,
-                                          DefaultsKey.notchKeyboardLightControlHidden,
-                                          DefaultsKey.notchHidesMenuBarIcon,
-                                          DefaultsKey.notchAgentsOptInMigrated]
-        let wasConfigured = saved.keys.contains {
-            $0.hasPrefix("notch") && !automaticKeys.contains($0)
-                && ($0 != DefaultsKey.notchHiddenControls
-                    || saved[$0] as? String != NotchControlItem.defaultHidden)
-        } || saved[DefaultsKey.notchHidesMenuBarIcon] as? Bool == true
+        // Automatic housekeeping alone does not imply the user chose an island layout.
+        let wasConfigured = saved.contains { key, value in
+            switch key {
+            case DefaultsKey.notchScratchpadControlHidden, DefaultsKey.notchKeyboardLightControlHidden,
+                 DefaultsKey.notchAgentsOptInMigrated: return false
+            case DefaultsKey.notchHidesMenuBarIcon: return value as? Bool == true
+            case DefaultsKey.notchHiddenControls: return value as? String != NotchControlItem.defaultHidden
+            default: return key.hasPrefix("notch")
+            }
+        }
         if wasConfigured {
             defaults.set(true, forKey: DefaultsKey.notchInitialExtensionsInstalled)
             let previous: [String: Any] = [
@@ -2240,8 +2240,7 @@ enum Defaults {
             for (key, value) in previous where saved[key] == nil {
                 defaults.set(value, forKey: key)
             }
-        }
-        if !wasConfigured {
+        } else {
             // Pin the new choice so subsequent launches cannot mistake this
             // setup for an older profile with an implicit Compact size.
             defaults.set(NotchSize.spacious.rawValue, forKey: DefaultsKey.notchSize)
@@ -2254,37 +2253,31 @@ enum Defaults {
     /// customized before then would show a tile nobody asked for. Once, so
     /// showing it afterwards stays the user's choice.
     static func hideScratchpadControlOnce(in defaults: UserDefaults) {
-        guard !defaults.bool(forKey: DefaultsKey.notchScratchpadControlHidden) else { return }
-        defaults.set(true, forKey: DefaultsKey.notchScratchpadControlHidden)
-        guard let saved = defaults.string(forKey: DefaultsKey.notchHiddenControls) else { return }
-        var hidden = saved.split(separator: ",").map(String.init)
-        guard !hidden.contains(NotchControlItem.scratchpad.rawValue) else { return }
-        hidden.append(NotchControlItem.scratchpad.rawValue)
-        defaults.set(hidden.joined(separator: ","), forKey: DefaultsKey.notchHiddenControls)
+        hideControl(.scratchpad, once: DefaultsKey.notchScratchpadControlHidden, in: defaults)
     }
 
     /// The keyboard light level joined the hidden controls the same way, and
     /// a list saved before it would otherwise grow a third slider on update.
     static func hideKeyboardLightControlOnce(in defaults: UserDefaults) {
-        guard !defaults.bool(forKey: DefaultsKey.notchKeyboardLightControlHidden) else { return }
-        defaults.set(true, forKey: DefaultsKey.notchKeyboardLightControlHidden)
-        guard let saved = defaults.string(forKey: DefaultsKey.notchHiddenControls) else { return }
-        var hidden = saved.split(separator: ",").map(String.init)
-        guard !hidden.contains(NotchControlItem.keyboardLight.rawValue) else { return }
-        hidden.append(NotchControlItem.keyboardLight.rawValue)
-        defaults.set(hidden.joined(separator: ","), forKey: DefaultsKey.notchHiddenControls)
+        hideControl(.keyboardLight, once: DefaultsKey.notchKeyboardLightControlHidden, in: defaults)
+    }
+
+    private static func hideControl(_ control: NotchControlItem, once marker: String, in defaults: UserDefaults) {
+        guard !defaults.bool(forKey: marker) else { return }
+        defaults.set(true, forKey: marker)
+        let key = DefaultsKey.notchHiddenControls
+        guard let raw = defaults.string(forKey: key) else { return }
+        let ids = raw.split(separator: ",")
+        guard !ids.contains(Substring(control.rawValue)) else { return }
+        defaults.set((ids + [Substring(control.rawValue)]).joined(separator: ","), forKey: key)
     }
 
     /// Both unpaired discovery requests and the old read checksum could cache
     /// a readable monitor as write-only. Recheck after the checksum fix even
     /// if the paired-request migration ran; keep later verdicts intact.
     static func recheckBrightnessDDCWriteOnlyPaths(in defaults: UserDefaults) {
-        guard !defaults.bool(forKey: DefaultsKey.brightnessDDCReadChecksumRechecked) else {
-            return
-        }
-        defaults.set(true, forKey: DefaultsKey.brightnessDDCWriteOnlyPathsRechecked)
-        defaults.set(true, forKey: DefaultsKey.brightnessDDCReadChecksumRechecked)
-        defaults.removeObject(forKey: DefaultsKey.brightnessDDCWriteOnlyPaths)
+        invalidateBrightnessCache(in: defaults, marker: DefaultsKey.brightnessDDCReadChecksumRechecked,
+                                  previous: DefaultsKey.brightnessDDCWriteOnlyPathsRechecked)
     }
 
     /// A monitor behind an MCDP29XX HDMI converter was probed at the
@@ -2292,9 +2285,20 @@ enum Defaults {
     /// cached as write-only and pinned to writes that never arrive. Drop the cache once so it is probed at the converter's address;
     /// later verdicts stand.
     static func recheckBrightnessDDCHDMIConverterPaths(in defaults: UserDefaults) {
-        guard !defaults.bool(forKey: DefaultsKey.brightnessDDCHDMIConverterRechecked) else { return }
-        defaults.set(true, forKey: DefaultsKey.brightnessDDCHDMIConverterRechecked)
+        invalidateBrightnessCache(in: defaults, marker: DefaultsKey.brightnessDDCHDMIConverterRechecked)
+    }
+
+    private static func invalidateBrightnessCache(in defaults: UserDefaults, marker: String, previous: String? = nil) {
+        guard !defaults.bool(forKey: marker) else { return }
+        if let previous { defaults.set(true, forKey: previous) }
+        defaults.set(true, forKey: marker)
         defaults.removeObject(forKey: DefaultsKey.brightnessDDCWriteOnlyPaths)
+    }
+
+    // Called before registration, while missing and explicitly disabled are distinguishable.
+    private static func seed(_ key: String, in defaults: UserDefaults, value: () -> Any?) {
+        guard defaults.object(forKey: key) == nil, let initial = value() else { return }
+        defaults.set(initial, forKey: key)
     }
 
     /// The app switcher used to share Dock Preview's thumbnail size. Copy it
@@ -2302,9 +2306,9 @@ enum Defaults {
     /// With no size chosen yet, store the default all the same: a Dock size
     /// picked later would otherwise be copied at the next launch.
     static func migrateSwitcherPreviewSize(in defaults: UserDefaults) {
-        guard defaults.object(forKey: DefaultsKey.switcherPreviewSize) == nil else { return }
-        defaults.set(defaults.string(forKey: DefaultsKey.previewSize) ?? "normal",
-                     forKey: DefaultsKey.switcherPreviewSize)
+        seed(DefaultsKey.switcherPreviewSize, in: defaults) {
+            defaults.string(forKey: DefaultsKey.previewSize) ?? "normal"
+        }
     }
 
     /// The app switcher used to share Dock Preview's paused apps. Copy the
@@ -2313,15 +2317,15 @@ enum Defaults {
     /// empty one: an app paused in Dock Preview later would otherwise be
     /// copied at the next launch.
     static func migrateSwitcherPreviewExcludedApps(in defaults: UserDefaults) {
-        guard defaults.object(forKey: DefaultsKey.switcherPreviewExcludedApps) == nil else { return }
-        defaults.set(defaults.stringArray(forKey: DefaultsKey.windowPreviewExcludedApps) ?? [],
-                     forKey: DefaultsKey.switcherPreviewExcludedApps)
+        seed(DefaultsKey.switcherPreviewExcludedApps, in: defaults) {
+            defaults.stringArray(forKey: DefaultsKey.windowPreviewExcludedApps) ?? []
+        }
     }
 
     static func migrateBatteryTemperatureVisibility(in defaults: UserDefaults) {
-        guard defaults.object(forKey: DefaultsKey.monitorPwrTemperature) == nil else { return }
-        defaults.set(defaults.object(forKey: DefaultsKey.monitorSysTemps) as? Bool ?? true,
-                     forKey: DefaultsKey.monitorPwrTemperature)
+        seed(DefaultsKey.monitorPwrTemperature, in: defaults) {
+            defaults.object(forKey: DefaultsKey.monitorSysTemps) as? Bool ?? true
+        }
     }
 
     /// The Power card listed peripheral batteries only while the menu bar
@@ -2340,11 +2344,7 @@ enum Defaults {
     static func activateBetaChannelIfRunningBeta(in defaults: UserDefaults,
                                                  version: String = AppInfo.version,
                                                  isBeta: Bool = AppInfo.isBeta) {
-        let isPre = isBeta || {
-            let v = version.lowercased()
-            return v.contains("-beta") || v.contains("-rc") || v.contains("-alpha")
-        }()
-        guard isPre else { return }
+        guard isBeta || AppInfo.isPrerelease(version) else { return }
         let markerKey = "betaChannelActivatedFor.\(version)"
         guard !defaults.bool(forKey: markerKey) else { return }
         defaults.set(true, forKey: markerKey)
@@ -2375,13 +2375,9 @@ enum Defaults {
     /// cleanup or the organizer on; everyone else gets the new off-by-default
     /// choice.
     static func migrateWhatsAppDownloadsEnabled(in defaults: UserDefaults) {
-        guard defaults.object(forKey: DefaultsKey.whatsAppDownloadsEnabled) == nil else {
-            return
-        }
-        let alreadyUsing = defaults.bool(forKey: DefaultsKey.whatsAppDownloadsAutomaticEnabled)
-            || defaults.bool(forKey: DefaultsKey.whatsAppOrganizerEnabled)
-        if alreadyUsing {
-            defaults.set(true, forKey: DefaultsKey.whatsAppDownloadsEnabled)
+        seed(DefaultsKey.whatsAppDownloadsEnabled, in: defaults) {
+            let triggers = [DefaultsKey.whatsAppDownloadsAutomaticEnabled, DefaultsKey.whatsAppOrganizerEnabled]
+            return triggers.contains(where: defaults.bool(forKey:)) ? true : nil
         }
     }
 
@@ -2389,44 +2385,39 @@ enum Defaults {
     /// sideways with Shift. Mirror that choice once so updates and older
     /// settings backups keep the same behavior until the user separates axes.
     static func migrateScrollInverterAxes(in defaults: UserDefaults) {
-        guard defaults.object(forKey: DefaultsKey.scrollInverterHorizontalEnabled) == nil else {
-            return
+        seed(DefaultsKey.scrollInverterHorizontalEnabled, in: defaults) {
+            defaults.bool(forKey: DefaultsKey.scrollInverterEnabled)
         }
-        defaults.set(defaults.bool(forKey: DefaultsKey.scrollInverterEnabled),
-                     forKey: DefaultsKey.scrollInverterHorizontalEnabled)
     }
 
     /// Watch arrived installed, as one of the island's extensions. Whoever
     /// left the island out keeps it out: an extension installed on its own
     /// would bring the Dynamic Island page back to Settings after an update.
     static func migrateNotchWatchAvailability(in defaults: UserDefaults) {
-        guard defaults.object(forKey: AppFeature.notchWatch.availabilityKey) == nil,
-              defaults.object(forKey: AppFeature.notch.availabilityKey) as? Bool == false
-        else { return }
-        defaults.set(false, forKey: AppFeature.notchWatch.availabilityKey)
+        seed(AppFeature.notchWatch.availabilityKey, in: defaults) {
+            defaults.object(forKey: AppFeature.notch.availabilityKey) as? Bool == false ? false : nil
+        }
     }
 
     /// Linear scrolling reached development builds installed, before new
     /// features became opt-in. Whoever switched it on keeps it installed.
     static func migrateLinearScrollAvailability(in defaults: UserDefaults) {
-        guard defaults.object(forKey: AppFeature.linearScroll.availabilityKey) == nil,
-              defaults.object(forKey: DefaultsKey.linearScrollEnabled) as? Bool == true
-        else { return }
-        defaults.set(true, forKey: AppFeature.linearScroll.availabilityKey)
+        seed(AppFeature.linearScroll.availabilityKey, in: defaults) {
+            defaults.object(forKey: DefaultsKey.linearScrollEnabled) as? Bool == true ? true : nil
+        }
     }
 
 
     static func migrateFanControlVisibility(in defaults: UserDefaults) {
-        if let oldValue = defaults.object(forKey: DefaultsKey.monitorShowFanControlBeta) as? Bool {
-            if defaults.object(forKey: DefaultsKey.panelShowFanControl) == nil {
-                defaults.set(oldValue, forKey: DefaultsKey.panelShowFanControl)
-            }
-            if oldValue,
-               defaults.object(forKey: AppFeature.fanControl.availabilityKey) == nil {
-                defaults.set(true, forKey: AppFeature.fanControl.availabilityKey)
-            }
+        let oldKey = DefaultsKey.monitorShowFanControlBeta
+        defer { defaults.removeObject(forKey: oldKey) }
+        guard let visible = defaults.object(forKey: oldKey) as? Bool else { return }
+        let targets = visible
+            ? [DefaultsKey.panelShowFanControl, AppFeature.fanControl.availabilityKey]
+            : [DefaultsKey.panelShowFanControl]
+        for key in targets where defaults.object(forKey: key) == nil {
+            defaults.set(visible, forKey: key)
         }
-        defaults.removeObject(forKey: DefaultsKey.monitorShowFanControlBeta)
     }
 
     /// The "show the desktop app without windows" toggle became one choice of
@@ -2459,57 +2450,44 @@ enum Defaults {
     /// first dedicated shortcut an existing setup had enabled, while fresh
     /// installs keep the combined shortcut off by default.
     static func migrateUnifiedScreenCaptureShortcut(in defaults: UserDefaults) {
-        guard !defaults.bool(forKey: DefaultsKey.unifiedScreenCaptureShortcutMigrated) else {
-            return
+        migrateCapture(in: defaults, marker: DefaultsKey.unifiedScreenCaptureShortcutMigrated) {
+            guard !defaults.bool(forKey: DefaultsKey.screenshotShortcutEnabled),
+                  let first = captureBindings.first(where: { defaults.bool(forKey: $0.enabled) }) else { return }
+            let raw = defaults.string(forKey: first.key) ?? first.initial.storageValue
+            defaults.set(true, forKey: DefaultsKey.screenshotShortcutEnabled)
+            defaults.set(raw, forKey: DefaultsKey.screenshotShortcut)
         }
-        defer {
-            defaults.set(true, forKey: DefaultsKey.unifiedScreenCaptureShortcutMigrated)
-        }
-        guard !defaults.bool(forKey: DefaultsKey.screenshotShortcutEnabled) else { return }
+    }
 
-        let legacyChoices: [(enabled: String, shortcut: String, fallback: GlobalShortcut)] = [
-            (DefaultsKey.recorderShortcutEnabled,
-             DefaultsKey.recorderShortcut,
-             .screenRecorderDefault),
-            (DefaultsKey.screenOCRShortcutEnabled,
-             DefaultsKey.screenOCRShortcut,
-             .screenOCRDefault),
-            (DefaultsKey.colorPickerShortcutEnabled,
-             DefaultsKey.colorPickerShortcut,
-             .colorPickerDefault),
-        ]
-        guard let choice = legacyChoices.first(where: {
-            defaults.bool(forKey: $0.enabled)
-        }) else { return }
-        let shortcut = defaults.string(forKey: choice.shortcut) ?? choice.fallback.storageValue
-        defaults.set(true, forKey: DefaultsKey.screenshotShortcutEnabled)
-        defaults.set(shortcut, forKey: DefaultsKey.screenshotShortcut)
+    // Priority is shared across upgrades. Only the duplicate check requires a stored value.
+    private typealias CaptureBinding = (feature: AppFeature, enabled: String, key: String, initial: GlobalShortcut)
+    private static let captureBindings: [CaptureBinding] = [
+        (.screenRecorder, DefaultsKey.recorderShortcutEnabled, DefaultsKey.recorderShortcut, .screenRecorderDefault),
+        (.screenOCR, DefaultsKey.screenOCRShortcutEnabled, DefaultsKey.screenOCRShortcut, .screenOCRDefault),
+        (.colorPicker, DefaultsKey.colorPickerShortcutEnabled, DefaultsKey.colorPickerShortcut, .colorPickerDefault),
+    ]
+
+    private static func migrateCapture(in defaults: UserDefaults, marker: String, apply: () -> Void) {
+        guard !defaults.bool(forKey: marker) else { return }
+        apply()
+        defaults.set(true, forKey: marker)
     }
 
     /// The unified-capture migration copied an enabled dedicated shortcut to
     /// the general capture role. Now that dedicated shortcuts are back, keep
     /// the original role instead of registering the same combination twice.
     static func migrateRestoredScreenCaptureShortcuts(in defaults: UserDefaults) {
-        guard !defaults.bool(forKey: DefaultsKey.restoredScreenCaptureShortcutsMigrated) else {
-            return
+        migrateCapture(in: defaults, marker: DefaultsKey.restoredScreenCaptureShortcutsMigrated) {
+            let enabled = DefaultsKey.screenshotShortcutEnabled
+            guard defaults.bool(forKey: enabled),
+                  let raw = defaults.string(forKey: DefaultsKey.screenshotShortcut) else { return }
+            for binding in captureBindings where defaults.bool(forKey: binding.enabled) {
+                if defaults.string(forKey: binding.key) == raw {
+                    defaults.set(false, forKey: enabled)
+                    return
+                }
+            }
         }
-        defer {
-            defaults.set(true, forKey: DefaultsKey.restoredScreenCaptureShortcutsMigrated)
-        }
-        guard defaults.bool(forKey: DefaultsKey.screenshotShortcutEnabled),
-              let generalShortcut = defaults.string(forKey: DefaultsKey.screenshotShortcut)
-        else { return }
-
-        let dedicatedKeys = [
-            (DefaultsKey.recorderShortcutEnabled, DefaultsKey.recorderShortcut),
-            (DefaultsKey.screenOCRShortcutEnabled, DefaultsKey.screenOCRShortcut),
-            (DefaultsKey.colorPickerShortcutEnabled, DefaultsKey.colorPickerShortcut),
-        ]
-        guard dedicatedKeys.contains(where: { enabledKey, shortcutKey in
-            defaults.bool(forKey: enabledKey)
-                && defaults.string(forKey: shortcutKey) == generalShortcut
-        }) else { return }
-        defaults.set(false, forKey: DefaultsKey.screenshotShortcutEnabled)
     }
 
     /// The general capture shortcut now belongs to the screenshot tool, so on
@@ -2521,38 +2499,22 @@ enum Defaults {
     /// Availability is read from the passed defaults — the same key
     /// `isAvailable` reads from the standard ones — to stay testable.
     static func migrateOrphanedCaptureShortcut(in defaults: UserDefaults) {
-        guard !defaults.bool(forKey: DefaultsKey.orphanedCaptureShortcutMigrated) else {
-            return
+        migrateCapture(in: defaults, marker: DefaultsKey.orphanedCaptureShortcutMigrated) {
+            let enabled = DefaultsKey.screenshotShortcutEnabled
+            guard defaults.bool(forKey: enabled),
+                  !defaults.bool(forKey: AppFeature.screenshot.availabilityKey) else { return }
+            let raw = defaults.string(forKey: DefaultsKey.screenshotShortcut)
+                ?? GlobalShortcut.screenshotDefault.storageValue
+            for binding in captureBindings {
+                guard defaults.bool(forKey: binding.feature.availabilityKey),
+                      !defaults.bool(forKey: binding.enabled) else { continue }
+                if let saved = defaults.string(forKey: binding.key), saved != binding.initial.storageValue { continue }
+                defaults.set(true, forKey: binding.enabled)
+                defaults.set(raw, forKey: binding.key)
+                defaults.set(false, forKey: enabled)
+                return
+            }
         }
-        defer {
-            defaults.set(true, forKey: DefaultsKey.orphanedCaptureShortcutMigrated)
-        }
-        guard defaults.bool(forKey: DefaultsKey.screenshotShortcutEnabled),
-              !defaults.bool(forKey: AppFeature.screenshot.availabilityKey)
-        else { return }
-        let shortcut = defaults.string(forKey: DefaultsKey.screenshotShortcut)
-            ?? GlobalShortcut.screenshotDefault.storageValue
-
-        let candidates: [(feature: AppFeature, enabled: String,
-                          shortcut: String, unset: String)] = [
-            (.screenRecorder, DefaultsKey.recorderShortcutEnabled,
-             DefaultsKey.recorderShortcut,
-             GlobalShortcut.screenRecorderDefault.storageValue),
-            (.screenOCR, DefaultsKey.screenOCRShortcutEnabled,
-             DefaultsKey.screenOCRShortcut,
-             GlobalShortcut.screenOCRDefault.storageValue),
-            (.colorPicker, DefaultsKey.colorPickerShortcutEnabled,
-             DefaultsKey.colorPickerShortcut,
-             GlobalShortcut.colorPickerDefault.storageValue),
-        ]
-        guard let target = candidates.first(where: {
-            defaults.bool(forKey: $0.feature.availabilityKey)
-                && !defaults.bool(forKey: $0.enabled)
-                && (defaults.string(forKey: $0.shortcut) ?? $0.unset) == $0.unset
-        }) else { return }
-        defaults.set(true, forKey: target.enabled)
-        defaults.set(shortcut, forKey: target.shortcut)
-        defaults.set(false, forKey: DefaultsKey.screenshotShortcutEnabled)
     }
 
     static func migrateLegacySwitcherWindowShortcut(in defaults: UserDefaults) {
@@ -2575,24 +2537,23 @@ enum Defaults {
     }
 
     static func migrateUtilityOrderForScreenshot(in defaults: UserDefaults) {
-        guard let storedOrder = defaults.object(forKey: DefaultsKey.panelUtilityOrder) as? String else {
-            return
+        migrateUtilityOrder(in: defaults) { raw in
+            let order = raw.split(separator: ",").map(String.init)
+            return order.contains("screenshot") ? nil : ["screenshot"] + order
         }
-        let ids = storedOrder.split(separator: ",").map(String.init)
-        guard !ids.contains("screenshot") else { return }
-        defaults.set((["screenshot"] + ids).joined(separator: ","),
-                     forKey: DefaultsKey.panelUtilityOrder)
     }
 
     /// App updates joins the panel next to the other app-management tools
     /// instead of at the end of a long list, without disturbing the rest of
     /// a layout the user arranged.
     static func migrateUtilityOrderForAppUpdates(in defaults: UserDefaults) {
-        guard let storedOrder = defaults.object(forKey: DefaultsKey.panelUtilityOrder) as? String else {
-            return
-        }
-        defaults.set(utilityOrderWithAppUpdates(storedOrder).joined(separator: ","),
-                     forKey: DefaultsKey.panelUtilityOrder)
+        migrateUtilityOrder(in: defaults, update: utilityOrderWithAppUpdates)
+    }
+
+    private static func migrateUtilityOrder(in defaults: UserDefaults, update: (String) -> [String]?) {
+        let key = DefaultsKey.panelUtilityOrder
+        guard let raw = defaults.object(forKey: key) as? String, let order = update(raw) else { return }
+        defaults.set(order.joined(separator: ","), forKey: key)
     }
 
     static func utilityOrderWithAppUpdates(_ storedOrder: String) -> [String] {
@@ -2714,24 +2675,17 @@ enum Defaults {
         allowedMenuBarMetricAppearances.contains(appearance) ? appearance : "values"
     }
 
+    private static let temperatureMetrics = [
+        ("cpuTemperature", DefaultsKey.menuBarCPUTemperature),
+        ("gpuTemperature", DefaultsKey.menuBarGPUTemperature),
+        ("batteryTemperature", DefaultsKey.menuBarBatteryTemperature),
+    ]
+
     static func sanitizedMenuBarMetricOrder(_ raw: String) -> [String] {
-        let defaults = defaultMenuBarMetricOrder
-        var seen = Set<String>()
-        var result: [String] = []
-        for rawValue in raw.split(separator: ",").map({ String($0) }) {
-            let values = rawValue == "temperature"
-                ? ["cpuTemperature", "gpuTemperature", "batteryTemperature"]
-                : [rawValue]
-            for value in values {
-                guard defaults.contains(value), !seen.contains(value) else { continue }
-                seen.insert(value)
-                result.append(value)
-            }
+        let expanded = raw.split(separator: ",").flatMap { token -> [String] in
+            token == "temperature" ? temperatureMetrics.map(\.0) : [String(token)]
         }
-        for value in defaults where !seen.contains(value) {
-            result.append(value)
-        }
-        return result
+        return completedOrder(expanded, defaults: defaultMenuBarMetricOrder)
     }
 
     private static func migrateLegacyMenuBarTemperatureMetric(in defaults: UserDefaults) {
@@ -2740,16 +2694,8 @@ enum Defaults {
               let legacyEnabled = domain[DefaultsKey.menuBarTemperature] as? Bool
         else { return }
 
-        let newKeys = [
-            DefaultsKey.menuBarCPUTemperature,
-            DefaultsKey.menuBarGPUTemperature,
-            DefaultsKey.menuBarBatteryTemperature,
-        ]
-        let alreadyMigrated = newKeys.contains { domain[$0] != nil }
-        if legacyEnabled, !alreadyMigrated {
-            for key in newKeys {
-                defaults.set(true, forKey: key)
-            }
+        if legacyEnabled && temperatureMetrics.allSatisfy({ domain[$0.1] == nil }) {
+            for (_, key) in temperatureMetrics { defaults.set(true, forKey: key) }
         }
         if let rawOrder = domain[DefaultsKey.menuBarMetricOrder] as? String {
             defaults.set(sanitizedMenuBarMetricOrder(rawOrder).joined(separator: ","),
@@ -2787,21 +2733,11 @@ enum Defaults {
     }
 
     static func sanitizedBundleIdentifierList(_ bundleIDs: [String]) -> [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        for raw in bundleIDs {
-            // A mouse exception list also carries the path of a program that
-            // has no bundle identifier (issue #1009), and a file name may
-            // legally end in a space. Trimming one would store a spelling the
-            // running program never reports, so only an identifier is trimmed.
-            let bundleID = MouseAppExceptionSupport.isExecutablePathIdentity(raw)
-                ? raw
-                : raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !bundleID.isEmpty, !seen.contains(bundleID) else { continue }
-            seen.insert(bundleID)
-            result.append(bundleID)
+        // Executable paths may end in spaces (issue #1009). Trim only bundle IDs.
+        distinct(bundleIDs) { raw in
+            MouseAppExceptionSupport.isExecutablePathIdentity(raw)
+                ? raw : raw.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return result
     }
 
     static func sanitizedAutoQuitExceptions(_ bundleIDs: [String]) -> [String] {
@@ -2815,29 +2751,29 @@ enum Defaults {
     }
 
     static func sanitizedDiskExclusionList(_ list: [String]) -> [String] {
+        distinct(list, identity: { $0.lowercased() }) { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
+    private static func distinct<Element>(_ values: [Element], limit: Int = .max,
+                                          identity: (String) -> String = { $0 },
+                                          normalize: (Element) -> String?) -> [String] {
         var seen = Set<String>()
-        var result: [String] = []
-        for raw in list {
-            let item = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let lower = item.lowercased()
-            guard !item.isEmpty, seen.insert(lower).inserted else { continue }
-            result.append(item)
+        var kept: [String] = []
+        for value in values {
+            guard let item = normalize(value), !item.isEmpty, seen.insert(identity(item)).inserted else { continue }
+            kept.append(item)
+            if kept.count == limit { break }
         }
-        return result
+        return kept
     }
 
     static func sanitizedPanelItemOrder(_ raw: String, defaultOrder: [String]) -> [String] {
-        let allowed = Set(defaultOrder)
-        var seen = Set<String>()
-        var result: [String] = []
-        for id in raw.split(separator: ",").map(String.init) {
-            guard allowed.contains(id), seen.insert(id).inserted else { continue }
-            result.append(id)
-        }
-        for id in defaultOrder where seen.insert(id).inserted {
-            result.append(id)
-        }
-        return result
+        completedOrder(raw.split(separator: ",").map(String.init), defaults: defaultOrder)
+    }
+
+    private static func completedOrder(_ preferred: [String], defaults: [String]) -> [String] {
+        var remaining = Set(defaults)
+        return (preferred + defaults).filter { remaining.remove($0) != nil }
     }
 
     static func sanitizedAppVolume(_ volume: Double) -> Double {
@@ -2900,21 +2836,25 @@ enum Defaults {
     /// mixer squared positions below unity and applied boost linearly.
     /// Move 150% to about 122% so it still plays at 1.5x.
     static func migrateAppVolumesToPositions(in defaults: UserDefaults) {
-        let positions = defaults.bool(forKey: DefaultsKey.appVolumesArePositions)
         let pending = DefaultsKey.pendingAppVolumePositions
-        if let saved = defaults.dictionary(forKey: pending) {
-            // Resume an interrupted write without taking a second square root.
-            defaults.set(appVolumePositions(saved, from: .position), forKey: DefaultsKey.appVolumes)
+        let key = DefaultsKey.appVolumes
+        let unit = DefaultsKey.appVolumesArePositions
+        let curve = DefaultsKey.appVolumeBoostFollowsCurve
+        let converted: [String: Double]?
+        if let recovery = defaults.dictionary(forKey: pending) {
+            // A pending write already contains positions. Never apply the curve twice.
+            converted = appVolumePositions(recovery, from: .position)
         } else {
-            if positions && defaults.bool(forKey: DefaultsKey.appVolumeBoostFollowsCurve) { return }
-            if let saved = defaults.dictionary(forKey: DefaultsKey.appVolumes) {
-                let converted = appVolumePositions(saved, from: positions ? .linearBoostPosition : .legacyGain)
-                defaults.set(converted, forKey: pending)
-                defaults.set(converted, forKey: DefaultsKey.appVolumes)
+            let usesPositions = defaults.bool(forKey: unit)
+            guard !usesPositions || !defaults.bool(forKey: curve) else { return }
+            converted = defaults.dictionary(forKey: key).map {
+                appVolumePositions($0, from: usesPositions ? .linearBoostPosition : .legacyGain)
             }
+            if let converted { defaults.set(converted, forKey: pending) }
         }
-        defaults.set(true, forKey: DefaultsKey.appVolumesArePositions)
-        defaults.set(true, forKey: DefaultsKey.appVolumeBoostFollowsCurve)
+        if let converted { defaults.set(converted, forKey: key) }
+        defaults.set(true, forKey: unit)
+        defaults.set(true, forKey: curve)
         defaults.removeObject(forKey: pending)
     }
 
@@ -2927,14 +2867,7 @@ enum Defaults {
     }
 
     static func sanitizedSoundOutputSwitcherDeviceUIDs(_ raw: [Any]) -> [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        for value in raw {
-            guard let uid = MixerRoutingSupport.sanitizedDeviceUID(value),
-                  seen.insert(uid).inserted else { continue }
-            result.append(uid)
-        }
-        return result
+        distinct(raw) { MixerRoutingSupport.sanitizedDeviceUID($0) }
     }
 
     static func sanitizedPreferredInputDeviceUID(_ value: Any?) -> String? {
@@ -2944,15 +2877,7 @@ enum Defaults {
     static let audioPriorityMaxListSize = 64
 
     static func sanitizedAudioPriorityUIDs(_ raw: [Any]) -> [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        for value in raw {
-            guard let uid = MixerRoutingSupport.sanitizedDeviceUID(value),
-                  seen.insert(uid).inserted else { continue }
-            result.append(uid)
-            if result.count >= audioPriorityMaxListSize { break }
-        }
-        return result
+        distinct(raw, limit: audioPriorityMaxListSize) { MixerRoutingSupport.sanitizedDeviceUID($0) }
     }
 
     static func sanitizedAudioPriorityDeviceNames(_ raw: [String: Any]) -> [String: String] {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Check pending release boundaries before advancing the start.
 
 import Foundation
 
@@ -179,16 +180,12 @@ enum WhatsNewInfo {
     static func pendingVersion(current: String, previous: String?,
                                seen: String?, pending: String?) -> String? {
         typealias Version = UpdateServiceSupport.SemanticVersion
-        guard let now = Version(raw: current) else { return nil }
-        if let pending, let start = Version(raw: pending) {
-            return now > start ? pending : nil
-        }
-        guard let previous, let before = Version(raw: previous) else { return nil }
-        var start = (raw: previous, version: before)
-        if let seen, let shown = Version(raw: seen), shown > before {
-            start = (seen, shown)
-        }
-        return now > start.version ? start.raw : nil
+        guard let end = Version(raw: current) else { return nil }
+        // Once queued, the starting release stays fixed through subsequent upgrades.
+        if let pending, let queued = Version(raw: pending) { return queued < end ? pending : nil }
+        guard let previous, let installed = Version(raw: previous), installed < end else { return nil }
+        guard let seen, let shown = Version(raw: seen), installed < shown else { return previous }
+        return shown < end ? seen : nil
     }
 
     /// The later of a stored version and the running one; one that cannot

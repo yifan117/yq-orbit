@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Share permission request and guidance routing.
 
 import AppKit
 import ApplicationServices
@@ -256,22 +257,29 @@ final class Permissions: ObservableObject {
     /// Shows the system Accessibility prompt (once per TCC reset) and floats
     /// the little guide card for the System Settings round trip.
     func requestAccessibility() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        AXIsProcessTrustedWithOptions(options)
-        refreshActivePermissions()
-        if !accessibility {
-            PermissionGuideOverlay.shared.show(for: .accessibility)
-        }
+        requestActivePermission(.accessibility)
     }
 
     /// Shows the system Screen Recording prompt (once per TCC reset) and
     /// floats the guide card, like the Accessibility path.
     func requestScreenRecording() {
-        CGRequestScreenCaptureAccess()
-        refreshActivePermissions()
-        if !screenRecording {
-            PermissionGuideOverlay.shared.show(for: .screenRecording)
+        requestActivePermission(.screenRecording)
+    }
+
+    private func requestActivePermission(_ kind: PermissionKind) {
+        let granted: KeyPath<Permissions, Bool>
+        switch kind {
+        case .accessibility:
+            let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+            granted = \.accessibility
+        case .screenRecording:
+            CGRequestScreenCaptureAccess()
+            granted = \.screenRecording
+        default: return
         }
+        refreshActivePermissions()
+        if !self[keyPath: granted] { PermissionGuideOverlay.shared.show(for: kind) }
     }
 
     /// Drops this app's entry from the list and asks again. The entry macOS
@@ -294,7 +302,7 @@ final class Permissions: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.refreshActivePermissions()
-                if kind == .accessibility { self.requestAccessibility() } else { self.requestScreenRecording() }
+                self.requestActivePermission(kind)
             }
         }
     }

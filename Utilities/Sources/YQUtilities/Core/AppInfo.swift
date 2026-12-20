@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Share prerelease detection with beta channel activation.
 
 import Foundation
 
@@ -31,8 +32,12 @@ enum AppInfo {
         if isDeveloperBuild && UserDefaults.standard.bool(forKey: DefaultsKey.simulateBetaUI) {
             return true
         }
-        let v = version.lowercased()
-        return v.contains("-beta") || v.contains("-rc") || v.contains("-alpha")
+        return isPrerelease(version)
+    }
+
+    static func isPrerelease(_ version: String) -> Bool {
+        let normalized = version.lowercased()
+        return ["-beta", "-rc", "-alpha"].contains { normalized.contains($0) }
     }
 
     /// The git commit a Developer build was compiled from, e.g. "ed2ebba · 2026-06-15 21:30"

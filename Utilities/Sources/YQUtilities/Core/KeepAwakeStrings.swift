@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified 20 December 2026 by YQ Software Solutions for Orbit Utilities.
+// YQ Software Solutions, 20 December 2026. Resolve activity text from the active condition.
 
 import Foundation
 
@@ -35,11 +36,13 @@ struct KeepAwakeAutomationStrings {
     }
 
     func activeStatus(for conditions: Set<KeepAwakeAutomationCondition>, waitingForPower: Bool) -> String {
-        if waitingForPower { return self.waitingForPower }
-        if conditions == [.externalDisplay] { return externalDisplayActive }
-        if conditions == [.power] { return powerActive }
-        if conditions == [.runningApps] { return runningAppsActive }
-        return automationActive
+        guard !waitingForPower else { return self.waitingForPower }
+        guard conditions.count == 1, let reason = conditions.first else { return automationActive }
+        switch reason {
+        case .power: return powerActive
+        case .runningApps: return runningAppsActive
+        case .externalDisplay: return externalDisplayActive
+        }
     }
 }
 

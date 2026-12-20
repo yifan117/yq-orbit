@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Resolve language, script and region subtags.
 
 import Combine
 import Foundation
@@ -90,17 +91,16 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     }
 
     static func systemLanguage(for preferred: String) -> AppLanguage {
-        let parts = preferred.lowercased().split(omittingEmptySubsequences: false) { $0 == "-" || $0 == "_" }
-        guard let code = parts.first else { return .enUS }
-        switch code {
-        case "pt": return .ptBR
-        case "zh":
-            let variant = parts.dropFirst()
-            if variant.first == "hk" || variant.starts(with: ["hant", "hk"]) { return .zhHK }
-            if variant.first == "tw" || variant.first == "hant" { return .zhTW }
-            return .zhHans
-        default:
-            return AppLanguage(rawValue: String(code)) ?? .enUS
+        let tags = preferred.lowercased().split(omittingEmptySubsequences: false) { $0 == "-" || $0 == "_" }
+        var subtags = tags.makeIterator()
+        guard let code = subtags.next() else { return .enUS }
+        if code == "pt" { return .ptBR }
+        guard code == "zh" else { return AppLanguage(rawValue: String(code)) ?? .enUS }
+        switch subtags.next() {
+        case "hant": return subtags.next() == "hk" ? .zhHK : .zhTW
+        case "hk": return .zhHK
+        case "tw": return .zhTW
+        default: return .zhHans
         }
     }
 }

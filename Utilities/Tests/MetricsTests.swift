@@ -72,6 +72,7 @@ struct MetricsTests {
             ("preferences", {
                 PreferencesFeatureTests.run(suite)
                 DefaultsChangeObserverTests.run(suite)
+                OrbitPreferencesRegressionTests.run(suite)
             }),
             ("app-management", {
                 AppManagementFeatureTests.run(suite)
@@ -251,6 +252,7 @@ struct MetricsTests {
                 RecorderPresetImageStoreTests.run(suite)
                 StorageFeatureTests.run(suite)
                 ScratchpadStoreContractTests.run(suite)
+                OrbitStorageRegressionTests.run(suite)
             }),
             ("quit-protection", {
                 QuitProtectionHUD.progressChecks(suite)
@@ -280,6 +282,7 @@ struct MetricsTests {
                 LocalizationTests.run(suite)
                 LocalizationFeatureContractTests.run(suite)
                 OrbitLanguagesRegressionTests.run(suite)
+                OrbitCataloguesRegressionTests.run(suite)
             }),
             ("cleaner", {
                 CleanerEligibilityTests.run(suite)

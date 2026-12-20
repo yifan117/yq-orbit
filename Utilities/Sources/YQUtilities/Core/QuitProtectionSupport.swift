@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Use one modifier test for protected commands.
 
 import CoreGraphics
 import Foundation
@@ -184,11 +185,9 @@ enum QuitProtectionSupport {
                                option: Bool,
                                shift: Bool,
                                shortcut: QuitProtectionShortcut) -> Bool {
-        guard command, !control, !option, !shift else { return false }
-        return matchesKey(keyCharacter: keyCharacter,
-                          keyCode: keyCode,
-                          commandLabel: commandLabel,
-                          shortcut: shortcut)
+        guard command, matchesModifiers(control, option, shift, requiring: nil) else { return false }
+        return matchesKey(keyCharacter: keyCharacter, keyCode: keyCode,
+                          commandLabel: commandLabel, shortcut: shortcut)
     }
 
     static func isExtraShortcut(keyCharacter: String?,
@@ -200,11 +199,22 @@ enum QuitProtectionSupport {
                                 shift: Bool,
                                 shortcut: QuitProtectionShortcut,
                                 extraModifier: QuitProtectionExtraModifier) -> Bool {
-        guard command, control == (extraModifier == .control),
-              option == (extraModifier == .option), shift == (extraModifier == .shift)
-        else { return false }
+        guard command, matchesModifiers(control, option, shift, requiring: extraModifier) else {
+            return false
+        }
         return matchesKey(keyCharacter: keyCharacter, keyCode: keyCode,
                           commandLabel: commandLabel, shortcut: shortcut)
+    }
+
+    private static func matchesModifiers(_ control: Bool, _ option: Bool, _ shift: Bool,
+                                         requiring extra: QuitProtectionExtraModifier?) -> Bool {
+        switch (control, option, shift) {
+        case (false, false, false): return extra == nil
+        case (true, false, false): return extra == .control
+        case (false, true, false): return extra == .option
+        case (false, false, true): return extra == .shift
+        default: return false
+        }
     }
 
     /// `commandLabel` is what the layout's Command table types on this key, the

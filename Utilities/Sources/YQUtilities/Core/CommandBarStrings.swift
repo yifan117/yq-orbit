@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Consolidated feature language selection.
 
 import Foundation
 
 /// Localized strings for the command bar, the type-and-run field that finds
 /// everything the app can do. Action rows reuse each feature's own strings;
 /// only the bar's chrome lives here.
-struct CommandBarFeatureStrings {
+struct CommandBarFeatureStrings: OrbitLanguageCatalog {
     let pageTitle: String
     let hubDescription: String
     let panelCaption: String
@@ -184,26 +185,7 @@ struct CommandBarFeatureStrings {
 
 extension FeatureStrings {
     static func commandBar(_ language: AppLanguage) -> CommandBarFeatureStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        CommandBarFeatureStrings.translation(for: language)
     }
 }
 

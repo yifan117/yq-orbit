@@ -26,7 +26,7 @@ extend("WindowLayoutGeometry", layout + "WindowLayoutSupport", "static func adja
 extend("SpaceWindowBridge", switcher + "SpaceWindowBridge",
        "struct Topology {", "static func topology(displayIDsByUUID:")
 extend("Hop", switcher + "SpaceHop", "private enum TravelOutcome {", "private func waitForTravel(")
-extend("Defaults", "Sources/YQUtilities/Core/Defaults", "static func sanitizedBundleIdentifierList(")
+extend("Defaults", "Sources/YQUtilities/Core/Defaults", "private static func distinct<", "static func sanitizedBundleIdentifierList(")
 extend("MouseAppExceptionSupport", services + "MouseExceptions/MouseAppExceptionSupport",
        "static func isExecutablePathIdentity(", "static func executablePathIdentity(", "static func identities(")
 print(declaration(layout + "WindowLayoutIgnoredApps.swift", "final class WindowLayoutIgnoredApps:"))

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Consolidated feature language selection.
 
 import Foundation
 
@@ -7,7 +8,7 @@ import Foundation
 /// person through System Settings and notices the grant by itself. Same
 /// contract as the other FeatureStrings structs: memberwise init in
 /// declaration order, one static per language, all in this file.
-struct PermissionGuideStrings {
+struct PermissionGuideStrings: OrbitLanguageCatalog {
     let title: String
     let stepOpen: String
     let stepToggle: String
@@ -25,26 +26,7 @@ struct PermissionGuideStrings {
 
 extension FeatureStrings {
     static func permissionGuide(_ language: AppLanguage) -> PermissionGuideStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        PermissionGuideStrings.translation(for: language)
     }
 }
 

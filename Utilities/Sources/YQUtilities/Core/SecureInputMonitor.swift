@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions, 20 December 2026.
+// Modified by YQ Software Solutions, 20 December 2026. Reconcile secure input polling on visibility changes.
 
 import AppKit
 import Carbon.HIToolbox
@@ -34,14 +35,9 @@ final class SecureInputMonitor: ObservableObject {
     /// Visible UI owns a stable identifier so repeated SwiftUI appearances
     /// cannot leave an unbalanced timer, matching `Permissions`.
     func setObservingSurface(_ id: UUID, visible: Bool) {
-        if visible {
-            observingSurfaces.insert(id)
-            refresh()
-        } else {
-            observingSurfaces.remove(id)
-            if observingSurfaces.isEmpty { publish(.off) }
-        }
-        schedulePolling()
+        if visible { observingSurfaces.insert(id) }
+        else { observingSurfaces.remove(id) }
+        reconcile(refreshRequested: visible, clear: observingSurfaces.isEmpty)
     }
 
     /// Called from the Settings window's own delegate callbacks, not from a
@@ -51,14 +47,7 @@ final class SecureInputMonitor: ObservableObject {
     func setSettingsWindowOpen(_ open: Bool) {
         guard isWindowOpen != open else { return }
         isWindowOpen = open
-        if open {
-            if !observingSurfaces.isEmpty { refresh() }
-        } else {
-            // Clearing without a read: a stale `.app(X)` would keep warning
-            // about a holder nobody can see while the window is closed.
-            publish(.off)
-        }
-        schedulePolling()
+        reconcile(refreshRequested: open && !observingSurfaces.isEmpty, clear: !open)
     }
 
     /// Brings the app that was active when it turned on forward, so the user
@@ -73,7 +62,9 @@ final class SecureInputMonitor: ObservableObject {
         }
     }
 
-    private func schedulePolling() {
+    private func reconcile(refreshRequested: Bool, clear: Bool) {
+        if clear { publish(.off) }
+        else if refreshRequested { refresh() }
         guard SecureInputSupport.shouldPoll(observingSurfaceCount: observingSurfaces.count,
                                             windowIsOpen: isWindowOpen) else {
             timer?.invalidate()
@@ -141,12 +132,11 @@ final class SecureInputMonitor: ObservableObject {
     }
 
     private static func sessionHolder(in sessions: [[String: Any]], user: uid_t) -> SecureInputSupport.RegistryRead {
-        for session in sessions {
-            let id = session["kCGSSessionUserIDKey"] as? NSNumber
-            guard id?.uint32Value == user else { continue }
-            let pid = (session["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value ?? 0
-            return pid > 0 ? .holder(pid) : .noHolder
-        }
-        return .unavailable
+        guard let session = sessions.first(where: {
+            ($0["kCGSSessionUserIDKey"] as? NSNumber)?.uint32Value == user
+        }) else { return .unavailable }
+        guard let number = session["kCGSSessionSecureInputPID"] as? NSNumber, number.int32Value > 0
+        else { return .noHolder }
+        return .holder(number.int32Value)
     }
 }

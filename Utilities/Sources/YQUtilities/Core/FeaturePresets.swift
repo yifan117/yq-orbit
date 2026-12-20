@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions, 20 December 2026. Evaluate feature energy demands in priority order.
 
 import Foundation
 
@@ -25,9 +26,8 @@ enum FeaturePreset: String, CaseIterable, Identifiable {
         guard !defaults.bool(forKey: DefaultsKey.hasOnboarded),
               defaults.integer(forKey: DefaultsKey.onboardingStep) == 0
         else { return }
-        let selected = Set<AppFeature>()
         for feature in AppFeature.allCases where !configuredKeys.contains(feature.availabilityKey) {
-            defaults.set(selected.contains(feature), forKey: feature.availabilityKey)
+            defaults.set(false, forKey: feature.availabilityKey)
         }
     }
 
@@ -105,19 +105,14 @@ extension AppFeature {
         case .switcher, .superKey, .textSnippets, .autoQuit:
             return .inputs
         case .windowLayout:
-            let edgeSnapRuns = UserDefaults.standard.bool(forKey: DefaultsKey.windowEdgeSnapEnabled)
-                && !WindowEdgeSnapZone.enabledZones(
-                    from: UserDefaults.standard.string(
-                        forKey: DefaultsKey.windowEdgeSnapDisabledZones)
-                ).isEmpty
-            let pointerTapRuns = UserDefaults.standard.bool(forKey: DefaultsKey.windowGestureEnabled)
-                || edgeSnapRuns
-            let modifierTapRuns = UserDefaults.standard.bool(forKey: DefaultsKey.windowDirectionalEnabled)
-                && UserDefaults.standard.string(forKey: DefaultsKey.windowDirectionalShortcut)
-                    .flatMap(WindowDirectionalTrigger.init(storageValue:))
-                    .map { if case .modifiers = $0 { return true }; return false } == true
-            if modifierTapRuns { return .inputs }
-            return pointerTapRuns ? .pointer : .idle
+            let defaults = UserDefaults.standard
+            if defaults.bool(forKey: DefaultsKey.windowDirectionalEnabled),
+               let raw = defaults.string(forKey: DefaultsKey.windowDirectionalShortcut),
+               case .modifiers? = WindowDirectionalTrigger(storageValue: raw) { return .inputs }
+            if defaults.bool(forKey: DefaultsKey.windowGestureEnabled) { return .pointer }
+            guard defaults.bool(forKey: DefaultsKey.windowEdgeSnapEnabled) else { return .idle }
+            let disabled = defaults.string(forKey: DefaultsKey.windowEdgeSnapDisabledZones)
+            return WindowEdgeSnapZone.enabledZones(from: disabled).isEmpty ? .idle : .pointer
         case .radialMenu:
             // A side button or the trackpad tap on any wheel keeps an input
             // tap running; shortcut-only costs nothing at rest.
@@ -146,12 +141,7 @@ extension AppFeature {
             // brightness keys from a tap. Like Accessibility, the island's own
             // notices are counted under the island.
             let defaults = UserDefaults.standard
-            return defaults.bool(forKey: DefaultsKey.brightnessKeysEnabled)
-                || defaults.bool(forKey: DefaultsKey.brightnessOSDEnabled)
-                || (defaults.bool(forKey: DefaultsKey.displayVolumeEnabled)
-                    && defaults.bool(forKey: DefaultsKey.displayVolumeKeysEnabled))
-                || BrightnessSupport.KeyStep.sanitized(
-                    defaults.string(forKey: DefaultsKey.brightnessKeyStep)) != .standard
+            return Self.brightnessUsesKeyboard(boolFor: defaults.bool(forKey:), stringFor: defaults.string(forKey:))
                 ? .keyboard : .idle
         case .mouseAcceleration, .spacesOrder, .pastePlain, .finderNewFile, .soundOutputSwitcher, .audioPriority, .micMute,
              .bluetoothSleep, .keepAwake, .quickLauncher, .quickToggles, .quitApps, .colorPicker,

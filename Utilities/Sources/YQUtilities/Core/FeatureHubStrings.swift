@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Consolidated feature language selection.
 
 import Foundation
 
 /// Strings for the Features hub and its permissions portal. Same contract as
 /// the other FeatureStrings structs: memberwise init with labeled arguments
 /// in declaration order, one static per language, all in this file.
-struct FeatureHubStrings {
+struct FeatureHubStrings: OrbitLanguageCatalog {
     // Page chrome
     let pageTitle: String
     let searchPlaceholder: String
@@ -136,26 +137,7 @@ struct FeatureHubStrings {
 
 extension FeatureStrings {
     static func hub(_ language: AppLanguage) -> FeatureHubStrings {
-        switch language {
-        case .enUS: return .enUS
-        case .nl: return .nl
-        case .ptBR: return .ptBR
-        case .tr: return .tr
-        case .ru: return .ru
-        case .es: return .es
-        case .ca: return .ca
-        case .sk: return .sk
-        case .cs: return .cs
-        case .de: return .de
-        case .fr: return .fr
-        case .it: return .it
-        case .ja: return .ja
-        case .ko: return .ko
-        case .zhHans: return .zhHans
-        case .zhTW: return .zhTW
-        case .zhHK: return .zhHK
-        case .uk: return .uk
-        }
+        FeatureHubStrings.translation(for: language)
     }
 }
 
