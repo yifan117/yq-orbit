@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Check shared glass bounds and the accessibility override.
 // Modified by YQ Software Solutions on 2026-12-20. Check wheel subscription, event mask and routing.
 // YQ Software Solutions, 20 December 2026. Verify dialog filtering, status clicks and panel handoffs.
 
@@ -3106,7 +3107,10 @@ enum SwitcherModelFeatureTests {
                    && !panelGlassCode.contains("cornerRadius")
                    && !panelGlassCode.contains("strokeBorder"),
                "the panel leaves the corners and rim to the popover, without a second rounded outline (#2225)")
-        suite.expect(panelGlassCode.contains(".glassEffect(.regular, in: Rectangle())")
+        suite.expect(panelGlassCode.contains("let bounds = Rectangle()")
+                   && panelGlassCode.contains(".glassEffect(.regular, in: bounds)")
+                   && panelGlassCode.contains("guard liquidGlassEnabled, !reduceTransparency else { return nil }")
+                   && panelGlassCode.contains("let opacity = glassTintOpacity")
                    && panelGlassCode.contains("Rectangle()\n            .fill(.regularMaterial)"),
                "both the standard and the Liquid Glass surface fill the whole balloon, no shape of their own")
         let panelViewSource = (try? String(

@@ -192,20 +192,16 @@ final class KeyboardDebounceService: ObservableObject {
     }
 
     private func publishRunning(_ running: Bool, generation: UInt) {
-        let update = { [weak self] in
-            guard let self else { return }
-            let isCurrent = self.lifecycleLock.withLock {
-                generation == self.lifecycleGeneration
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.publishRunning(running, generation: generation)
             }
-            guard isCurrent else { return }
-            self.isRunning = running
+            return
         }
 
-        if Thread.isMainThread {
-            update()
-        } else {
-            DispatchQueue.main.async(execute: update)
-        }
+        // Recheck on delivery. Subscribers may call back into the lifecycle lock.
+        guard lifecycleLock.withLock({ lifecycleGeneration == generation }) else { return }
+        isRunning = running
     }
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {

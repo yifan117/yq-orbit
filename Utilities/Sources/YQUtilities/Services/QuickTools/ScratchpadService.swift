@@ -88,13 +88,10 @@ final class ScratchpadService: NSObject, ObservableObject, NSWindowDelegate {
     /// always lands the caret in the text.
     func toggle() {
         guard !modalInteractionActive else { return }
-        if NotchService.shared.showScratchpad(toggle: true) {
-            if isVisible { hide() }
-            return
-        }
-        if isVisible, panel?.isKeyWindow == true {
+        let routedToIsland = NotchService.shared.showScratchpad(toggle: true)
+        if isVisible && (routedToIsland || panel?.isKeyWindow == true) {
             hide()
-        } else {
+        } else if !routedToIsland {
             show()
         }
     }

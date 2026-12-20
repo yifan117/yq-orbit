@@ -274,6 +274,7 @@ struct MetricsTests {
                 OrbitToolsRegressionTests.run(suite)
                 OrbitHistoryRegressionTests.run(suite)
                 OrbitTypingRegressionTests.run(suite)
+                OrbitBindingsRegressionTests.run(suite)
             }),
             ("settings", {
                 SettingsFeatureTests.run(suite)
@@ -284,6 +285,7 @@ struct MetricsTests {
                 MonitorTokenTests.run(suite)
                 OrbitSettingsRegressionTests.run(suite)
                 OrbitStatusRegressionTests.run(suite)
+                OrbitSystemuiRegressionTests.run(suite)
             }),
             ("feature-hub-layout", { FeatureHubLayoutTests.run(suite) }),
             ("display-restoration", {

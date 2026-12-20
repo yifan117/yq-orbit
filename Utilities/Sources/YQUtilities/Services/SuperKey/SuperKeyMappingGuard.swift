@@ -27,32 +27,31 @@ enum SuperKeyMappingGuard {
 
         fileprivate init?(source: SuperKeySource) {
             guard let executable = Bundle.main.executableURL?.path else { return nil }
-
-            let process = Process()
-            let inputPipe = Pipe()
-            let finished = DispatchSemaphore(value: 0)
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = [
-                "-c",
-                "IFS= read -r _; exec \"$1\" \"$2\" \"$3\" \"$4\"",
-                "sh", executable, cleanupArgument, source.rawValue, token.uuidString,
-            ]
-            process.standardInput = inputPipe
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            process.terminationHandler = { _ in finished.signal() }
+            let pipe = Pipe()
+            self.source = source
+            input = pipe.fileHandleForWriting
+            finished = DispatchSemaphore(value: 0)
+            process = Self.cleanupProcess(executable: executable, source: source, token: token)
+            process.standardInput = pipe
+            process.terminationHandler = { [finished] _ in finished.signal() }
 
             do {
                 try process.run()
             } catch {
-                try? inputPipe.fileHandleForWriting.close()
+                try? input.close()
                 return nil
             }
+        }
 
-            self.source = source
-            self.process = process
-            self.input = inputPipe.fileHandleForWriting
-            self.finished = finished
+        private static func cleanupProcess(executable: String, source: SuperKeySource, token: UUID) -> Process {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: "/bin/sh")
+            // Pass the complete command as positional arguments, including paths with spaces.
+            child.arguments = ["-c", #"IFS= read -r _; exec "$@""#, "sh",
+                               executable, cleanupArgument, source.rawValue, token.uuidString]
+            child.standardOutput = FileHandle.nullDevice
+            child.standardError = FileHandle.nullDevice
+            return child
         }
 
         /// Closing the pipe asks the guard to clean now. The app has already

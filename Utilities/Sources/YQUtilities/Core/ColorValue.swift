@@ -196,24 +196,22 @@ extension ColorValue {
     }
 
     static func hsl(red: Double, green: Double, blue: Double) -> (hue: Double, saturation: Double, lightness: Double) {
-        let maxComponent = max(red, green, blue)
-        let minComponent = min(red, green, blue)
-        let delta = maxComponent - minComponent
-        let lightness = (maxComponent + minComponent) / 2
+        let peak = max(red, green, blue)
+        let floor = min(red, green, blue)
+        let lightness = (peak + floor) / 2
+        let chroma = peak - floor
+        guard chroma > 0.000001 else { return (0, 0, lightness) }
 
-        guard delta > 0.000001 else { return (0, 0, lightness) }
-
-        let saturation = delta / (1 - abs(2 * lightness - 1))
-        var hue: Double
-        if maxComponent == red {
-            hue = ((green - blue) / delta).truncatingRemainder(dividingBy: 6)
-        } else if maxComponent == green {
-            hue = (blue - red) / delta + 2
-        } else {
-            hue = (red - green) / delta + 4
+        // Each primary starts two sectors after the previous one. The other
+        // two channels give a signed offset of at most one sector.
+        let sector: (origin: Double, offset: Double)
+        switch peak {
+        case red: sector = (0, green - blue)
+        case green: sector = (2, blue - red)
+        default: sector = (4, red - green)
         }
-        hue *= 60
-        if hue < 0 { hue += 360 }
-        return (hue, min(max(saturation, 0), 1), lightness)
+        let degrees = 60 * (sector.origin + sector.offset / chroma)
+        let capacity = 1 - abs(2 * lightness - 1)
+        return (degrees < 0 ? degrees + 360 : degrees, min(max(chroma / capacity, 0), 1), lightness)
     }
 }

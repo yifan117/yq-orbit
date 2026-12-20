@@ -589,23 +589,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     private func toggleMainPopover() {
         if NotchSupport.routesAppPanel(), NotchService.shared.acceptsSystemFeedback {
-            NotchService.shared.openAppPanel(toggle: true); return
-        }
-        let wasMetric = MenuPanelFocus.shared.activeMetric != nil
-        activeMetricReading = nil
-        if popoverIsOpen, wasMetric {
-            MenuPanelFocus.shared.showNormalPanel()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
-                guard let self, self.popover.isShown,
-                      MenuPanelFocus.shared.activeMetric == nil else { return }
-                self.reanchorMainPopover()
-            }
+            NotchService.shared.openAppPanel(toggle: true)
             return
         }
-        if !popoverIsOpen {
-            MenuPanelFocus.shared.showNormalPanel()
+
+        let focus = MenuPanelFocus.shared
+        let fromReading = focus.activeMetric != nil
+        activeMetricReading = nil
+        let open = popoverIsOpen
+        if fromReading || !open { focus.showNormalPanel() }
+
+        guard open && fromReading else {
+            togglePopover(anchorRect: statusController?.mainItemAnchorRect())
+            return
         }
-        togglePopover(anchorRect: statusController?.mainItemAnchorRect())
+
+        // Let the reading collapse before moving the still-open panel.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
+            guard let self, self.popover.isShown, MenuPanelFocus.shared.activeMetric == nil else { return }
+            self.reanchorMainPopover()
+        }
     }
 
     /// Moves an open panel from a reading to the main status icon without
@@ -795,19 +798,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     /// button's bounds), so the correction moves the popover's window instead.
     private func correctedPopoverMidX(for button: NSStatusBarButton, in rect: NSRect?, on screen: NSScreen?) -> CGFloat? {
         guard let click = freshStatusClick else { return nil }
-        if let rect, let screen, let local = statusController.localPoint(click, on: screen, in: button),
-           let reported = statusButtonMidX(button, in: rect) {
-            // The drawn reading may shift even while the click still lands
-            // inside the old (wide) window. Preserve the center of its span.
-            let drawn = click.x + rect.midX - local.x
-            return abs(drawn - reported) > 1 ? drawn : nil
+
+        // A local hit identifies the reading within a wide button. Only use
+        // the whole button's hit tolerance when we cannot locate that span.
+        guard let rect, let screen,
+              let local = statusController.localPoint(click, on: screen, in: button),
+              let reported = statusButtonMidX(button, in: rect) else {
+            guard let center = statusButtonMidX(button) else { return nil }
+            let drift = StatusItemAnchorSupport.anchorDriftX(
+                clickX: click.x, reportedMidX: center, buttonWidth: button.bounds.width
+            )
+            return drift == nil ? nil : click.x
         }
-        guard let reportedMidX = statusButtonMidX(button),
-              StatusItemAnchorSupport.anchorDriftX(clickX: click.x,
-                                                   reportedMidX: reportedMidX,
-                                                   buttonWidth: button.bounds.width) != nil
-        else { return nil }
-        return click.x
+
+        let center = click.x + rect.midX - local.x
+        return abs(center - reported) > 1 ? center : nil
     }
 
     private static let statusClickEventTypes: Set<NSEvent.EventType> = [
@@ -817,22 +822,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     /// The screen the menu bar icon lives on, for the panel's height cap and
     /// for clamping it once it is open.
     private func statusScreen(for button: NSStatusBarButton) -> NSScreen? {
-        // Replicated menu bars (including Sidecar) can report the status
-        // window on a different display. The captured click identifies the
-        // actual bar, including vertically arranged screens with the same x.
-        if let click = freshStatusClick,
-           let clicked = NSScreen.screens.first(where: { NSMouseInRect(click, $0.frame, false) }) {
-            return clicked
+        // Replicated bars can disagree with the window, even for vertically
+        // stacked screens. Resolve both coordinates against one display list.
+        let click = freshStatusClick
+        let screens = NSScreen.screens
+        let clicked = click.flatMap { point in
+            screens.first { NSMouseInRect(point, $0.frame, false) }
         }
-        if let frame = button.window?.frame,
-           let hosting = NSScreen.screens.first(where: { $0.frame.intersects(frame) }) {
-            return hosting
-        }
-        // A window parked out of the visible area reports no screen of its own,
-        // and that is exactly the state this path exists for, so fall back to
-        // the display that owns the bar rather than to whichever one happens to
-        // hold the key window.
-        return button.window?.screen ?? NSScreen.withMenuBar
+        if let clicked { return clicked }
+
+        guard let window = button.window else { return NSScreen.withMenuBar }
+        let frame = window.frame
+        // A hidden bar may park its window entirely outside the desktop.
+        return screens.first { $0.frame.intersects(frame) } ?? window.screen ?? NSScreen.withMenuBar
     }
 
     /// Whether the item the panel hangs off still reports a frame that sits in
@@ -1585,23 +1587,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     /// as the frontmost app until something else is focused, which misleads
     /// window managers and anything that follows the active app.
     private func returnActivation(to source: NSRunningApplication?, after closeReason: PanelCloseReason?) {
-        guard let source, closeReason?.dismissesWithoutTakeover == true else { return }
-        // One turn later, so the close animation has finished and anything the
-        // dismissal itself focused has become key.
+        guard let source, let closeReason, closeReason.dismissesWithoutTakeover else { return }
+        // Re-evaluate ownership after the dismissal has had a chance to focus a window.
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.popover.isShown, !source.isTerminated,
-                  StatusItemAnchorSupport.shouldReturnActivation(
-                      to: source.processIdentifier,
-                      ownPID: NSRunningApplication.current.processIdentifier,
-                      frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                      ownWindowIsKey: NSApp.keyWindow != nil || NSApp.modalWindow != nil,
-                      closeReason: closeReason),
-                  !self.handbackWouldSwitchDesktop(to: source.processIdentifier)
-            else { return }
+            guard let self, !self.popover.isShown, !source.isTerminated else { return }
+            let target = source.processIdentifier
+            let current = NSRunningApplication.current
+            let canYield = StatusItemAnchorSupport.shouldReturnActivation(
+                to: target,
+                ownPID: current.processIdentifier,
+                frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                ownWindowIsKey: NSApp.keyWindow != nil || NSApp.modalWindow != nil,
+                closeReason: closeReason
+            )
+            guard canYield, !self.handbackWouldSwitchDesktop(to: target) else { return }
+
             ActivationHandoff.yield(to: source)
-            if !source.activate(from: NSRunningApplication.current, options: []) {
-                source.activate(options: [])
-            }
+            guard !source.activate(from: current, options: []) else { return }
+            _ = source.activate(options: [])
         }
     }
 
@@ -2236,13 +2239,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     /// Beta updates only introduce their new feature; other update surfaces
     /// retain their own release gates.
     private func presentUpdateIntros() {
-        if showWhatsNewIfNeeded() { return }
-        if showUpdateHighlightsIfNeeded() { return }
-        if !AppInfo.isBeta {
-            if showSupportUpdateIntroIfNeeded() { return }
-            if showUpdateShowcaseIntroIfNeeded() { return }
-        }
-        showBrightnessUpdatePromptIfNeeded()
+        // Each presenter consumes the slot only when it actually opens a window.
+        let presented = showWhatsNewIfNeeded() || showUpdateHighlightsIfNeeded()
+        guard !presented else { return }
+
+        let presentedReleaseIntro = !AppInfo.isBeta
+            && (showSupportUpdateIntroIfNeeded() || showUpdateShowcaseIntroIfNeeded())
+        if !presentedReleaseIntro { showBrightnessUpdatePromptIfNeeded() }
     }
 
     private func brightnessSetupNeeded() -> Bool {

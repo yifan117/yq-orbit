@@ -323,32 +323,36 @@ struct NotchScratchpadView: View {
     /// can do, each with the confirmation or dialog it always had.
     private func padItems(listsPads: Bool) -> [NotchMenuItem] {
         let current = selectedPad
-        var items: [NotchMenuItem] = []
-        if listsPads, !pad.pads.isEmpty {
-            items = pad.pads.map { entry in
-                NotchMenuItem(title: entry.name, checked: entry.id == pad.selectedPadID) { pad.selectPad(entry.id) }
+        let choices = listsPads ? pad.pads.map { entry in
+            NotchMenuItem(title: entry.name, checked: entry.id == pad.selectedPadID) {
+                pad.selectPad(entry.id)
             }
-            items.append(.separator)
-        }
-        items += [
-            NotchMenuItem(title: newPadTitle, enabled: pad.canCreatePad) { pad.createPad(defaultName: text.pageTitle) },
+        } : []
+        let management = [
+            NotchMenuItem(title: newPadTitle, enabled: pad.canCreatePad) {
+                pad.createPad(defaultName: text.pageTitle)
+            },
             NotchMenuItem(title: text.renamePad, enabled: current != nil) {
                 if let current { presentRename(current) }
             },
             NotchMenuItem(title: text.closePad, enabled: current != nil && pad.canClosePad) {
                 if let current { requestClose(current) }
-            },
-            .separator,
-            NotchMenuItem(title: text.exportAction, enabled: !pad.text.isEmpty) {
-                guard let window = service.presentationWindow else { return }
-                pad.exportText(suggestedName: ScratchpadSupport.exportFileName(title: pad.selectedPadName, date: Date()),
-                               from: window)
-            },
-            NotchMenuItem(title: text.clearAction, enabled: !pad.text.isEmpty) { pad.clear(through: editor.view) },
-            .separator,
-            NotchMenuItem(title: text.openButton) { service.perform { pad.show(allowsIsland: false) } }
+            }
         ]
-        return items
+        let hasText = !pad.text.isEmpty
+        let content = [
+            NotchMenuItem(title: text.exportAction, enabled: hasText) {
+                guard let window = service.presentationWindow else { return }
+                let name = ScratchpadSupport.exportFileName(title: pad.selectedPadName, date: Date())
+                pad.exportText(suggestedName: name, from: window)
+            },
+            NotchMenuItem(title: text.clearAction, enabled: hasText) { pad.clear(through: editor.view) }
+        ]
+        let open = NotchMenuItem(title: text.openButton) {
+            service.perform { pad.show(allowsIsland: false) }
+        }
+        let sections = [choices, management, content, [open]].filter { !$0.isEmpty }
+        return Array(sections.joined(separator: [.separator]))
     }
 
     /// The chosen tab opens the pad's menu, as the pad's name does beside the

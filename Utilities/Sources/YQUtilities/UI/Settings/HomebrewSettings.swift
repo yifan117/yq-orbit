@@ -510,28 +510,32 @@ struct HomebrewSettings: View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if homebrew.isLoadingDetails {
-                        ProgressView(l10n.s.homebrewLoading)
-                    }
+                    if homebrew.isLoadingDetails { ProgressView(l10n.s.homebrewLoading) }
                     if let package = homebrew.selectedPackage {
                         packageDetail(package)
                     } else {
                         emptyDetail
                     }
-                    if let tap = homebrew.untrustedTap {
-                        HomebrewTrustCard(tap: tap)
-                    }
-                    if let error = homebrew.errorMessage, !error.isEmpty {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    detailNotices
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             operationLog
+        }
+    }
+
+    /// A tap can still require approval after a package operation fails.
+    @ViewBuilder
+    private var detailNotices: some View {
+        if let tap = homebrew.untrustedTap {
+            HomebrewTrustCard(tap: tap)
+        }
+        if let message = homebrew.errorMessage, !message.isEmpty {
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

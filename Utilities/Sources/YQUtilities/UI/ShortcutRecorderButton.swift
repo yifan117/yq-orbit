@@ -114,19 +114,20 @@ final class RecorderButton: NSButton {
     override var acceptsFirstResponder: Bool { true }
 
     deinit {
-        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        let center = NotificationCenter.default
+        for observer in observers { center.removeObserver(observer) }
         guard isRecording else { return }
-        // Last resort. Leaving the app's shortcuts suspended, or the
-        // recording tap eating the keyboard, would be worse than the bug
-        // this fixes, so give both back even from here.
-        if Thread.isMainThread {
+
+        // Last resort if dismantling skipped stopRecording. Never carry the
+        // dying view onto the main queue or resume shortcuts before ending the tap.
+        let finish = {
             ShortcutRecordingTap.end()
             ShortcutCapture.end()
+        }
+        if Thread.isMainThread {
+            finish()
         } else {
-            DispatchQueue.main.async {
-                ShortcutRecordingTap.end()
-                ShortcutCapture.end()
-            }
+            DispatchQueue.main.async(execute: finish)
         }
     }
 

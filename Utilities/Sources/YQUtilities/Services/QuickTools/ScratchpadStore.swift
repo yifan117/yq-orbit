@@ -69,14 +69,19 @@ struct ScratchpadStore {
     @discardableResult
     mutating func save(_ document: ScratchpadDocument) -> Bool {
         guard canSave else { return false }
-        if document == lastSavedDocument { return true }
-        guard let directoryURL, let data = document.encoded() else { return false }
-        let url = directoryURL.appendingPathComponent("Scratchpad.json")
-        guard PrivateFileStore.createDirectory(at: directoryURL),
-              PrivateFileStore.write(data, to: url),
-              (try? Data(contentsOf: url)) == data else { return false }
+        guard lastSavedDocument != document else { return true }
+        guard let directoryURL, let data = document.encoded(),
+              Self.writeVerified(data, in: directoryURL) else { return false }
         lastSavedDocument = document
         return true
+    }
+
+    // Migration may discard the legacy copy only after reading back the new one.
+    private static func writeVerified(_ data: Data, in directory: URL) -> Bool {
+        let file = directory.appendingPathComponent("Scratchpad.json")
+        guard PrivateFileStore.createDirectory(at: directory),
+              PrivateFileStore.write(data, to: file) else { return false }
+        return (try? Data(contentsOf: file)) == data
     }
 
     private static func readIfPresent(at url: URL) throws -> Data? {

@@ -103,27 +103,27 @@ final class QuitProtectionService: ObservableObject {
     // MARK: Lifecycle
 
     private func start() {
-        if let current = eventTap {
-            // A tap the window server refused has ended its lifetime but stays
-            // here until its deferred teardown runs, and the session coming
-            // back is exactly what makes the re-arm refused. A resync in that
-            // gap has to install instead of treating the feature as running.
-            guard !current.isActive else { return }
-            stop()
+        // A refused tap can still be awaiting deferred teardown at resync.
+        switch eventTap?.isActive {
+        case true: return
+        case false: stop()
+        case nil: break
         }
         guard installTap() else { return }
         isRunning = true
-        let frontmost = NSWorkspace.shared.frontmostApplication
-        frontmostBundleIdentifier = frontmost?.bundleIdentifier
-        frontmostProcessIdentifier = frontmost?.processIdentifier
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
+        observeActivations(in: .shared)
+    }
+
+    private func observeActivations(in workspace: NSWorkspace) {
+        let initial = workspace.frontmostApplication
+        frontmostBundleIdentifier = initial?.bundleIdentifier
+        frontmostProcessIdentifier = initial?.processIdentifier
+        activationObserver = workspace.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            else { return }
-            self?.applicationDidActivate(app)
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                self?.applicationDidActivate(app)
+            }
         }
     }
 

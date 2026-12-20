@@ -8,19 +8,17 @@ import UniformTypeIdentifiers
 
 enum QuickToolsSupport {
     static func sampledColor(in image: CGImage, x: Int, y: Int) -> NSColor? {
-        guard let pixel = image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1))
-        else { return nil }
-        let bitmap = NSBitmapImageRep(cgImage: pixel)
-        guard let color = bitmap.colorAt(x: 0, y: 0) else { return nil }
-        // colorAt returns the pixel's components tagged as a generic color
-        // space. Preserve the bitmap's profile before converting to sRGB.
-        var components = [CGFloat](repeating: 0, count: color.numberOfComponents)
-        color.getComponents(&components)
-        guard components.count == bitmap.colorSpace.numberOfColorComponents + 1
-        else { return nil }
-        return NSColor(colorSpace: bitmap.colorSpace,
-                       components: components,
-                       count: components.count)
+        let region = CGRect(x: x, y: y, width: 1, height: 1)
+        guard let sample = image.cropping(to: region) else { return nil }
+        let bitmap = NSBitmapImageRep(cgImage: sample)
+        let profile = bitmap.colorSpace
+        let count = profile.numberOfColorComponents + 1
+        // colorAt may use a generic profile. Retag the channels including alpha
+        // only when the source profile can describe that exact layout.
+        guard let pixel = bitmap.colorAt(x: 0, y: 0), pixel.numberOfComponents == count else { return nil }
+        var channels = [CGFloat](repeating: 0, count: count)
+        pixel.getComponents(&channels)
+        return NSColor(colorSpace: profile, components: channels, count: count)
     }
 
     /// Recognition and capture history need the same sRGB bitmap format.

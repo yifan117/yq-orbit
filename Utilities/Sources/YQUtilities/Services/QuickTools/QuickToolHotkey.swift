@@ -68,20 +68,23 @@ final class QuickToolHotkey {
 
     private static func installSharedHandlerIfNeeded() {
         guard sharedHandler == nil else { return }
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                 eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetEventDispatcherTarget(), { _, event, _ -> OSStatus in
-            var id = EventHotKeyID()
-            if let event {
-                GetEventParameter(event, EventParamName(kEventParamDirectObject),
-                                  EventParamType(typeEventHotKeyID), nil,
-                                  MemoryLayout<EventHotKeyID>.size, nil, &id)
+        var press = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                  eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetEventDispatcherTarget(), { _, event, _ in
+            guard let event, let owner = QuickToolHotkey.owner(of: event) else {
+                return OSStatus(eventNotHandledErr)
             }
-            guard id.signature == 0x5655_5154,
-                  let instance = QuickToolHotkey.instances[id.id]
-            else { return OSStatus(eventNotHandledErr) }
-            DispatchQueue.main.async { instance.onPress?() }
+            DispatchQueue.main.async { owner.onPress?() }
             return noErr
-        }, 1, &spec, nil, &sharedHandler)
+        }, 1, &press, nil, &sharedHandler)
+    }
+
+    private static func owner(of event: EventRef) -> QuickToolHotkey? {
+        var key = EventHotKeyID()
+        let status = GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                                       EventParamType(typeEventHotKeyID), nil,
+                                       MemoryLayout<EventHotKeyID>.size, nil, &key)
+        guard status == noErr, key.signature == 0x5655_5154 else { return nil }
+        return instances[key.id]
     }
 }

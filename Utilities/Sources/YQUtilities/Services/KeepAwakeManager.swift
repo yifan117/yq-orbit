@@ -139,14 +139,18 @@ final class KeepAwakeManager: ObservableObject {
 
     /// Refreshes (in the background) whether the closed-lid sudoers rule is installed.
     func refreshPasswordlessStatus() {
-        guard !isTerminating, !clamshellRestorePending else { return }
-        let generation = clamshellOperationGeneration
+        // Consult the same eligibility rule before probing and before
+        // publishing. Only the sudoers read belongs on the utility queue.
+        func eligibleGeneration() -> Int? {
+            isTerminating || clamshellRestorePending ? nil : clamshellOperationGeneration
+        }
+        guard let requested = eligibleGeneration() else { return }
         DispatchQueue.global(qos: .utility).async {
-            let configured = Sudoers.isConfigured()
+            let installed = Sudoers.isConfigured()
             DispatchQueue.main.async {
-                guard !self.isTerminating, !self.clamshellRestorePending,
-                      self.clamshellOperationGeneration == generation else { return }
-                self.passwordlessClamshell = configured
+                if eligibleGeneration() == requested {
+                    self.passwordlessClamshell = installed
+                }
             }
         }
     }
@@ -972,14 +976,21 @@ final class KeepAwakeManager: ObservableObject {
 
     private func finishClamshellRestore(ok: Bool, usedPasswordless: Bool,
                                         generation: Int, synchronous: Bool) {
-        guard clamshellOperationGeneration == generation else { return }
-        clamshellRestorePending = false
-        if !usedPasswordless { passwordlessClamshell = false }
-        // Keep the recovery marker on failure; never request sleep while the
-        // system-wide override may still be set.
-        guard ok else { return }
-        UserDefaults.standard.set(false, forKey: DefaultsKey.sleepDisabledFlag)
-        if !isTerminating, isActive, clamshellPreferred, !sessionPausedForScreenLock {
+        // A failed attempt finishes the operation but leaves recovery armed.
+        // A stale reply must not even finish a newer operation.
+        func recordRestore() -> Bool {
+            guard generation == clamshellOperationGeneration else { return false }
+            clamshellRestorePending = false
+            if !usedPasswordless { passwordlessClamshell = false }
+            guard ok else { return false }
+            UserDefaults.standard.set(false, forKey: DefaultsKey.sleepDisabledFlag)
+            return true
+        }
+
+        // Read the current session only after the override has been cleared.
+        guard recordRestore() else { return }
+        let resume = !isTerminating && isActive && clamshellPreferred && !sessionPausedForScreenLock
+        if resume {
             enableClamshell()
         } else {
             sleepIfLidAlreadyClosed(synchronous: synchronous)

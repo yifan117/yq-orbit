@@ -1248,14 +1248,21 @@ final class SuperKeyService: ObservableObject {
     /// The lock state lives with the system's own keyboard service, which is
     /// also what lights the key.
     private func withHIDSystem<T>(_ body: (io_connect_t) -> T?) -> T? {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass))
+        let matching = IOServiceMatching(kIOHIDSystemClass)
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
-        var connection: io_connect_t = 0
-        guard IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connection) == KERN_SUCCESS
-        else { return nil }
+
+        guard let connection = openHIDParameters(for: service) else { return nil }
         defer { IOServiceClose(connection) }
         return body(connection)
+    }
+
+    private func openHIDParameters(for service: io_service_t) -> io_connect_t? {
+        var connection: io_connect_t = 0
+        let type = UInt32(kIOHIDParamConnectType)
+        let result = IOServiceOpen(service, mach_task_self_, type, &connection)
+        return result == KERN_SUCCESS ? connection : nil
     }
 
     private func capsLockIsOn() -> Bool? {

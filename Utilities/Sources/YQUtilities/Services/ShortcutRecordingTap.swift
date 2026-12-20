@@ -129,14 +129,13 @@ enum ShortcutRecordingTap {
     /// asked under.
     private static func watchdogPass() {
         guard tap != nil else { return }
-        guard !drainIsSettled else { return tearDown() }
-        guard let draining = drainingKeyCode else { return tearDown() }
-        let generation = drainGeneration
-        DispatchQueue.global(qos: .userInitiated).async {
-            let keyIsDown = [draining: CGEventSource.keyState(.hidSystemState, key: CGKeyCode(draining))]
+        guard let key = drainingKeyCode else { return tearDown() }
+
+        // Capture both values before leaving main. The next drain may reuse this key.
+        DispatchQueue.global(qos: .userInitiated).async { [generation = drainGeneration] in
+            let down = CGEventSource.keyState(.hidSystemState, key: CGKeyCode(key))
             DispatchQueue.main.async {
-                ShortcutRecordingTap.applyKeyboardSnapshot(
-                    keyIsDown: keyIsDown, draining: draining, generation: generation)
+                applyKeyboardSnapshot(keyIsDown: [key: down], draining: key, generation: generation)
             }
         }
     }

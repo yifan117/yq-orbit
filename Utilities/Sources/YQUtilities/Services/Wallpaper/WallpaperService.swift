@@ -659,14 +659,17 @@ enum WallpaperThumbnailCache {
     }
 
     static func loadSync(url: URL, maxPixel: Int = 160, generation: UUID? = nil) -> NSImage? {
-        if let hit = image(for: url, maxPixel: maxPixel) { return hit }
-        if let generation, currentGeneration != generation { return nil }
-        guard let cgImage = decodeCGThumbnail(url: url, maxPixel: maxPixel) else { return nil }
-        if let generation, currentGeneration != generation { return nil }
-        let image = NSImage(cgImage: cgImage,
-                            size: NSSize(width: cgImage.width, height: cgImage.height))
-        store(image, for: url, maxPixel: maxPixel)
-        return image
+        // Cached results outlive scans. Only new decoding work is cancellable.
+        if let cached = image(for: url, maxPixel: maxPixel) { return cached }
+        var stillNeeded: Bool { generation.map(matchesGeneration) ?? true }
+        guard stillNeeded,
+              let pixels = decodeCGThumbnail(url: url, maxPixel: maxPixel),
+              stillNeeded else { return nil }
+
+        let size = NSSize(width: pixels.width, height: pixels.height)
+        let thumbnail = NSImage(cgImage: pixels, size: size)
+        store(thumbnail, for: url, maxPixel: maxPixel)
+        return thumbnail
     }
 
     private static func decodeCGThumbnail(url: URL, maxPixel: Int) -> CGImage? {

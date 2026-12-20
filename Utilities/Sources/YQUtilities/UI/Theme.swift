@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import SwiftUI
 
@@ -185,20 +186,24 @@ private struct PanelGlassSurface: View {
     @ViewBuilder
     private var surface: some View {
 #if compiler(>=6.2)
-        if #available(macOS 26.0, *), liquidGlassEnabled, !reduceTransparency {
-            Rectangle()
-                .fill(Color.clear)
-                .glassEffect(.regular, in: Rectangle())
-                .overlay(
-                    Rectangle()
-                        .fill(PanelSurface.baseFill(for: colorScheme).opacity(colorScheme == .light ? 0.35 : 0.45))
-                )
+        if #available(macOS 26.0, *), let opacity = glassTintOpacity {
+            let bounds = Rectangle()
+            bounds.fill(Color.clear)
+                .glassEffect(.regular, in: bounds)
+                .overlay { bounds.fill(PanelSurface.baseFill(for: colorScheme).opacity(opacity)) }
         } else {
             standardSurface
         }
 #else
         standardSurface
 #endif
+    }
+
+    // A nil tint selects the regular material, including when accessibility
+    // settings override the user's glass preference.
+    private var glassTintOpacity: Double? {
+        guard liquidGlassEnabled, !reduceTransparency else { return nil }
+        return colorScheme == .light ? 0.35 : 0.45
     }
 
     @ViewBuilder

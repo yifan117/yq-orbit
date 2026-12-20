@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+// Modified by YQ Software Solutions on 2026-12-20. Deterministic host and system boundaries for bindings.
+
+import AppKit
+import Carbon.HIToolbox
+
+let suite = TestSuite()
+enum QuickToolsSupport {
+    // SAMPLE
+}
+OrbitBindingsRegressionTests.run(suite)
+
+// Keep defaults in memory and simulate an apparently successful short write.
+struct UserDefaults {
+    func object(forKey: String) -> Any? { nil }
+    func removeObject(forKey: String) {}
+}
+enum DefaultsKey { static let scratchpadDocument = "pad" }
+enum PrivateFileStore {
+    static var truncate = false
+    static var writes = 0
+    static func createDirectory(at url: URL) -> Bool { url.path == CommandLine.arguments[1] }
+    static func write(_ data: Data, to url: URL) -> Bool {
+        writes += 1
+        return (try? (truncate ? data.dropLast() : data).write(to: url)) != nil
+    }
+}
+let root = URL(fileURLWithPath: CommandLine.arguments[1])
+var store = ScratchpadStore(directoryURL: root, defaults: UserDefaults())
+let now = Date(timeIntervalSince1970: 20)
+let original = try store.load(defaultName: "Pad", retention: .never, now: now)
+var edit = original
+edit.updateSelectedText("Text", modifiedAt: now)
+PrivateFileStore.truncate = true
+suite.expect(!store.save(edit) && store.lastSavedDocument == original, "failed verification retains last good revision")
+PrivateFileStore.truncate = false
+suite.expect(store.save(edit) && store.save(edit) && store.lastSavedDocument == edit && PrivateFileStore.writes == 3,
+             "retry commits, then unchanged saves skip writes")
+try Data([0]).write(to: root.appendingPathComponent("Scratchpad.json"))
+suite.expect((try? store.load(defaultName: "Pad", retention: .never, now: now)) == nil
+             && !store.save(edit) && PrivateFileStore.writes == 3, "a failed reload revokes write permission")
+
+// ITEM
+final class NotchService {
+    static let shared = NotchService()
+    var routes = false, calls = 0
+    var presentationWindow: Int?
+    func showScratchpad(toggle: Bool) -> Bool { calls += 1; return routes && toggle }
+    func perform(_ action: () -> Void) { action() }
+}
+final class Pad {
+    struct Panel { var isKeyWindow = false }
+    var panel: Panel?
+    var isVisible = false, modalInteractionActive = false
+    var calls = [String]()
+    var pads = [ScratchpadPad](), selectedPadID: UUID?
+    var canCreatePad = true, canClosePad = true, text = "", selectedPadName = "Pad"
+    func selectPad(_ id: UUID) { selectedPadID = id }
+    func show(allowsIsland: Bool = true) { calls.append(allowsIsland ? "show" : "float") }
+    func hide() { calls.append("hide") }
+    func exportText(suggestedName: String, from: Int) { calls.append("export") }
+    func createPad(defaultName: String) { calls.append(defaultName) }
+    func clear(through: Int) { calls.append("clear") }
+    // TOGGLE
+}
+struct Menu {
+    let pad: Pad
+    let service = NotchService.shared
+    let newPadTitle = "new", editor = (view: 1, id: 0)
+    let text = (pageTitle: "Page", renamePad: "rename", closePad: "close", exportAction: "export",
+                clearAction: "clear", openButton: "open")
+    var selectedPad: ScratchpadPad? { pad.pads.first { $0.id == pad.selectedPadID } }
+    func presentRename(_ entry: ScratchpadPad) { pad.calls.append("rename " + entry.name) }
+    func requestClose(_ entry: ScratchpadPad) { pad.calls.append("close " + entry.name) }
+    // MENU
+
+    func check() {
+        pad.modalInteractionActive = true
+        pad.toggle()
+        suite.expect(service.calls == 0 && pad.calls.isEmpty, "modal interactions suppress both routes")
+        pad.modalInteractionActive = false
+        pad.toggle()
+        pad.panel = .init()
+        pad.isVisible = true
+        pad.toggle()
+        pad.panel?.isKeyWindow = true
+        pad.toggle()
+        service.routes = true
+        pad.panel?.isKeyWindow = false
+        pad.toggle()
+        pad.isVisible = false
+        pad.toggle()
+        suite.expect(pad.calls == ["show", "show", "hide", "hide"] && service.calls == 5,
+                     "shortcut focuses an unfocused pad and dismisses a visible duplicate on island takeover")
+        pad.calls = []
+        let empty = padItems(listsPads: true)
+        suite.expect(empty.map(\.title) == ["new", "rename", "close", "", "export", "clear", "", "open"]
+                     && [1, 2, 4, 5].allSatisfy { !empty[$0].enabled }, "empty pad menu has no leading separator")
+        pad.pads = ["A", "B"].map { ScratchpadPad(id: UUID(), name: $0, text: "", modifiedAt: nil) }
+        pad.selectedPadID = pad.pads[1].id
+        pad.text = "x"
+        pad.canCreatePad = false
+        let items = padItems(listsPads: true)
+        suite.expect(items.map(\.title) == ["A", "B", ""] + empty.map(\.title)
+                     && items[1].checked && !items[3].enabled && items[7].enabled
+                     && padItems(listsPads: false).count == empty.count, "pad list and actions follow menu context")
+        for i in [0, 4, 5, 7] { items[i].action() }
+        service.presentationWindow = 1
+        for i in [7, 8, 10] { items[i].action() }
+        suite.expect(pad.selectedPadID == pad.pads[0].id
+                     && pad.calls == ["rename B", "close B", "export", "clear", "float"],
+                     "confirmations retain the chosen entry, export checks the window at invocation")
+    }
+}
+Menu(pad: Pad()).check()
+
+// Explicit queues let us replace a generation between scheduling and delivery.
+enum Thread { static var isMainThread = true }
+final class DispatchQueue {
+    static let main = DispatchQueue(), worker = DispatchQueue()
+    static func global(qos: DispatchQoS.QoSClass) -> DispatchQueue { worker }
+    var jobs = [() -> Void]()
+    func async(execute work: @escaping () -> Void) { jobs.append(work) }
+    func drain() {
+        Thread.isMainThread = self === Self.main
+        let batch = jobs
+        jobs = []
+        batch.forEach { $0() }
+        Thread.isMainThread = true
+    }
+}
+final class Debounce {
+    let lifecycleLock = NSLock()
+    var lifecycleGeneration: UInt = 1
+    var published = [Bool]()
+    var isRunning = false {
+        didSet {
+            precondition(Thread.isMainThread && lifecycleLock.try())
+            lifecycleLock.unlock()
+            published.append(isRunning)
+        }
+    }
+    // DEBOUNCE
+
+    func check() {
+        publishRunning(true, generation: 1)
+        suite.expect(published == [true], "main-thread publication is immediate and unlocked")
+        DispatchQueue.worker.async { self.publishRunning(false, generation: 1) }
+        DispatchQueue.worker.drain()
+        lifecycleGeneration += 1
+        DispatchQueue.main.drain()
+        suite.expect(published == [true], "a queued stop cannot override a restart")
+        DispatchQueue.worker.async { self.publishRunning(false, generation: 2) }
+        DispatchQueue.worker.drain()
+        DispatchQueue.main.drain()
+        suite.expect(published == [true, false], "current background state reaches main")
+    }
+}
+Debounce().check()
+
+var releases = [String]()
+enum ShortcutCapture { static func end() { releases.append("capture") } }
+enum ShortcutRecordingTap {
+    static var tap: Int?, drainingKeyCode: Int64?, drainGeneration = 0, rearmed = 0
+    static func tearDown() { precondition(Thread.isMainThread); tap = nil }
+    static func armDrainWatchdog() { precondition(Thread.isMainThread); rearmed += 1 }
+    static func end() { precondition(Thread.isMainThread); releases.append("tap") }
+    enum CGEventSource {
+        static func keyState(_ state: CGEventSourceStateID, key: CGKeyCode) -> Bool {
+            precondition(!Thread.isMainThread && state == .hidSystemState && key == 7)
+            return false
+        }
+    }
+    // RECORDING
+
+    static func check() {
+        watchdogPass()
+        tap = 1
+        watchdogPass()
+        suite.expect(tap == nil && DispatchQueue.worker.jobs.isEmpty, "only unresolved drains request a key read")
+        tap = 2
+        drainingKeyCode = 7
+        watchdogPass()
+        drainGeneration += 1
+        DispatchQueue.worker.drain()
+        DispatchQueue.main.drain()
+        suite.expect(tap == 2 && rearmed == 1, "a stale release cannot settle a newer drain on the same key")
+        watchdogPass()
+        DispatchQueue.worker.drain()
+        DispatchQueue.main.drain()
+        suite.expect(tap == nil && drainingKeyCode == nil, "lost release tears down on main")
+    }
+}
+ShortcutRecordingTap.check()
+final class Recorder {
+    var observers: [NSObjectProtocol] = []
+    var isRecording = false
+    // RELEASE
+}
+func discardRecorder(_ active: Bool) {
+    let field = Recorder()
+    field.isRecording = active
+    field.observers.append(NotificationCenter.default.addObserver(forName: .init("fixture"), object: nil, queue: nil) {
+        _ in releases.append("leaked")
+    })
+}
+discardRecorder(false)
+discardRecorder(true)
+DispatchQueue.worker.async { discardRecorder(true) }
+DispatchQueue.worker.drain()
+NotificationCenter.default.post(name: .init("fixture"), object: nil)
+suite.expect(releases == ["tap", "capture"], "observers removed immediately and only active fields release shortcuts")
+DispatchQueue.main.drain()
+suite.expect(releases == ["tap", "capture", "tap", "capture"], "background destruction schedules ordered cleanup")
+
+final class Protection {
+    struct NSRunningApplication { let processIdentifier: pid_t; let bundleIdentifier = "test" }
+    final class NSWorkspace {
+        static let shared = NSWorkspace()
+        static let applicationUserInfoKey = "app", didActivateApplicationNotification = Notification.Name("activate")
+        let notificationCenter = NotificationCenter()
+        var frontmostApplication: NSRunningApplication? = NSRunningApplication(processIdentifier: 2)
+    }
+    struct Tap { var isActive: Bool }
+    var eventTap: Tap?, activationObserver: NSObjectProtocol?
+    var isRunning = false, allowed = true, calls = [String]()
+    var frontmostBundleIdentifier: String?, frontmostProcessIdentifier: pid_t?
+    func stop() {
+        if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
+        activationObserver = nil
+        eventTap = nil
+        isRunning = false
+        calls.append("stop")
+    }
+    func installTap() -> Bool {
+        calls.append("install")
+        if allowed { eventTap = Tap(isActive: true) }
+        return allowed
+    }
+    func applicationDidActivate(_ app: NSRunningApplication) { calls.append(String(app.processIdentifier)) }
+    // ACTIVATION
+
+    func check() {
+        start()
+        start()
+        suite.expect(calls == ["install"] && isRunning && frontmostProcessIdentifier == 2
+                     && frontmostBundleIdentifier == "test", "start snapshots the initial app exactly once")
+        eventTap?.isActive = false
+        allowed = false
+        start()
+        suite.expect(calls == ["install", "stop", "install"] && !isRunning && activationObserver == nil,
+                     "refused tap releases old observer before attempting replacement")
+        allowed = true
+        start()
+        let center = NSWorkspace.shared.notificationCenter
+        center.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        center.post(name: NSWorkspace.didActivateApplicationNotification, object: nil,
+                    userInfo: ["app": NSRunningApplication(processIdentifier: 3)])
+        suite.expect(calls == ["install", "stop", "install", "install", "3"], "retry leaves one valid observer")
+        stop()
+    }
+}
+let protection = Protection()
+protection.check()
+
+final class QuickToolHotkey {
+    typealias EventRef = EventHotKeyID
+    static var instances: [UInt32: QuickToolHotkey] = [:]
+    static var sharedHandler: Int?, installs = 0
+    static var handler: ((Int?, EventRef?, Int?) -> OSStatus)?
+    var onPress: (() -> Void)?
+    static func GetEventDispatcherTarget() -> Int { 0 }
+    static func InstallEventHandler(_ target: Int, _ callback: @escaping (Int?, EventRef?, Int?) -> OSStatus,
+                                    _ count: Int, _ spec: inout EventTypeSpec, _ context: Int?, _ ref: inout Int?) {
+        precondition(count == 1 && spec.eventKind == kEventHotKeyPressed && spec.eventClass == kEventClassKeyboard)
+        installs += 1
+        handler = callback
+        ref = 1
+    }
+    static func GetEventParameter(_ event: EventRef, _ name: EventParamName, _ type: EventParamType, _ actual: Int?,
+                                  _ size: Int, _ used: Int?, _ result: inout EventHotKeyID) -> OSStatus {
+        result = event
+        return event.id == 9 ? -1 : noErr
+    }
+    // HOTKEY
+
+    static func check() {
+        installSharedHandlerIfNeeded()
+        installSharedHandlerIfNeeded()
+        let owner = QuickToolHotkey()
+        var presses = 0
+        owner.onPress = { presses += 1 }
+        instances = [1: owner, 9: owner]
+        let signature: UInt32 = 0x5655_5154
+        for event: EventRef? in [nil, .init(signature: 2, id: 1), .init(signature: signature, id: 8),
+                                 .init(signature: signature, id: 9)] {
+            suite.expect(handler?(nil, event, nil) == OSStatus(eventNotHandledErr), "reject malformed, foreign and unowned events")
+        }
+        suite.expect(installs == 1 && handler?(nil, .init(signature: signature, id: 1), nil) == noErr
+                     && presses == 0, "one shared handler defers delivery")
+        instances = [:]
+        owner.onPress = { presses += 2 }
+        DispatchQueue.main.drain()
+        suite.expect(presses == 2, "resolve owner at dispatch and its callback at delivery")
+    }
+}
+QuickToolHotkey.check()
+
+final class HID {
+    typealias io_connect_t = UInt32
+    typealias io_service_t = UInt32
+    let kIOHIDSystemClass = "HID", kIOMainPortDefault = 0, mach_task_self_ = 1, kIOHIDParamConnectType = 2
+    let KERN_SUCCESS = 0
+    var service: UInt32 = 0, status = 1, calls = [String]()
+    func IOServiceMatching(_ name: String) -> String { name }
+    func IOServiceGetMatchingService(_ port: Int, _ name: String) -> UInt32 { service }
+    func IOServiceOpen(_ id: UInt32, _ task: Int, _ kind: UInt32, _ handle: inout UInt32) -> Int {
+        calls.append("open")
+        handle = 10
+        return status
+    }
+    func IOServiceClose(_ handle: UInt32) { calls.append("close \(handle)") }
+    func IOObjectRelease(_ id: UInt32) { calls.append("release \(id)") }
+    // HID
+
+    func check() {
+        suite.expect(withHIDSystem { $0 } == nil && calls.isEmpty, "missing service opens nothing")
+        service = 4
+        suite.expect(withHIDSystem { $0 } == nil && calls == ["open", "release 4"], "failed open releases service only")
+        status = 0
+        calls = []
+        let value: Int? = withHIDSystem { calls.append("body \($0)"); return nil }
+        suite.expect(value == nil && calls == ["open", "body 10", "close 10", "release 4"],
+                     "even a failed body closes its handle before releasing the service")
+        suite.expect(withHIDSystem { $0 + 3 } == 13, "successful connection forwards body result")
+    }
+}
+HID().check()
+
+// SOURCE
+enum Mapping {
+    static let cleanupArgument = "--cleanup"
+    struct Bundle {
+        static var main = Bundle()
+        var executableURL: URL?
+    }
+    final class FileHandle {
+        static let nullDevice = FileHandle()
+        var closed = false
+        func close() throws { closed = true }
+    }
+    struct Pipe { let fileHandleForWriting = FileHandle() }
+    final class Process {
+        static var last: Process?, fails = true
+        var executableURL: URL?, arguments: [String]?, standardInput: Pipe?
+        var standardOutput: FileHandle?, standardError: FileHandle?
+        var terminationHandler: ((Process) -> Void)?
+        func run() throws {
+            Self.last = self
+            if Self.fails { throw CocoaError(.executableLoad) }
+            terminationHandler?(self)
+        }
+    }
+    final class Handle {
+        let token = UUID(), source: SuperKeySource, process: Process, input: FileHandle, finished: DispatchSemaphore
+        // GUARD
+    }
+    static func check() {
+        suite.expect(Handle(source: .capsLock) == nil && Process.last == nil, "missing executable cannot launch")
+        let path = "/Fixture Folder/Orbit $X"
+        Bundle.main.executableURL = URL(fileURLWithPath: path)
+        suite.expect(Handle(source: .capsLock) == nil && Process.last?.standardInput?.fileHandleForWriting.closed == true,
+                     "launch failure closes the writer")
+        Process.fails = false
+        guard let guardHandle = Handle(source: .rightOption) else { return suite.expect(false, "launch failed") }
+        let child = guardHandle.process
+        suite.expect(child.executableURL?.path == "/bin/sh" && child.arguments?.suffix(4) ==
+                     [path, cleanupArgument, "rightOption", guardHandle.token.uuidString]
+                     && child.standardInput?.fileHandleForWriting === guardHandle.input && !guardHandle.input.closed
+                     && guardHandle.finished.wait(timeout: .now()) == .success,
+                     "argv preserves path, source and token, and early exit signals the correct handle")
+    }
+}
+Mapping.check()
+suite.finish()
