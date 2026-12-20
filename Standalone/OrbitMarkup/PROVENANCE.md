@@ -1,0 +1,7 @@
+# Component origins
+
+- YQ Software Solutions developed this standalone Swift implementation from the Orbit Markup task description and approved YQ design direction. The layout centres the image, separates zoom from drawing tools and puts the active action and image dimensions in the footer. The amber highlight, orange outline, opaque redaction and violet accent distinguish the tools and their effects.
+- The application uses SwiftUI for the workspace, AppKit for the native window, panels and pointer handling, Core Graphics for drawing, ImageIO for decoding and encoding, and Foundation, Uniform Type Identifiers and Darwin for local file operations. These are platform frameworks. System fonts and symbols are requested at runtime. No system artwork is bundled.
+- The tilted review card, highlight and blackout icon is drawn from original paths in Scripts/Icon.swift. The build writes ten icon sizes into one ICNS resource. No imported graphics, prototype files, third-party implementations or external Swift package dependencies are included.
+- The Swift test suite generates its image data and metadata locally. Its runner, packaging scripts and smoke checks were written for this app. Production code contains no fixture mode.
+- All project code and original art are GPL-3.0-or-later. LICENSE is the unmodified Free Software Foundation GPL version 3 text from a locally installed copy. Its own notice remains intact. Any distributed binary must be accompanied by the appropriate licence and corresponding source arrangements.

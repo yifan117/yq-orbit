@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+sourceApp="$PWD/build/Orbit Markup.app"
+codesign --verify --verbose=2 "$sourceApp"
+work=$(mktemp -d "${TMPDIR:-/tmp}/OrbitMarkup.XXXXXX")
+export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
+mkdir -p "$HOME/Library/Preferences" "$TMPDIR"
+# Simulate a local archive and restore without Finder metadata added by synced folders.
+ditto -c -k --norsrc --noextattr --keepParent "$sourceApp" "$work/local.zip"
+ditto -x -k "$work/local.zip" "$work/restore"
+app="$work/restore/Orbit Markup.app"
+plist="$app/Contents/Info.plist"
+exe="$app/Contents/MacOS/OrbitMarkup"
+codesign --verify --strict --verbose=2 "$app"
+codesign -dv --verbose=2 "$app" 2>&1 | grep '^Signature=adhoc'
+plutil -lint "$plist"
+test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.yqsoftware.OrbitMarkup
+test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = 14.0
+test "$(lipo -archs "$exe")" = arm64
+otool -l "$exe" | grep 'minos 14.0'
+test -s "$app/Contents/Resources/OrbitMarkup.icns"
+cmp LICENSE "$app/Contents/Resources/LICENSE"
+cmp "$exe" "$sourceApp/Contents/MacOS/OrbitMarkup"
+version=$("$exe" --version)
+test "$version" = "Orbit Markup $(plutil -extract CFBundleShortVersionString raw "$plist")"
+echo "$version"
+shasum -a 256 "$exe"
+echo "PASS local package and restore"
