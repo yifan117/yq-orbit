@@ -100,6 +100,7 @@ struct MetricsTests {
                 OrbitRoutingRegressionTests.run(suite)
                 OrbitArrangeRegressionTests.run(suite)
                 OrbitTilesRegressionTests.run(suite)
+                OrbitTilingRegressionTests.run(suite)
             }),
             ("media", {
                 MediaFeatureTests.run(suite)
@@ -330,6 +331,7 @@ struct MetricsTests {
                 OrbitDimmingRegressionTests.run(suite)
                 OrbitLightingRegressionTests.run(suite)
                 OrbitScreensRegressionTests.run(suite)
+                OrbitLuminanceRegressionTests.run(suite)
             }),
             ("speaker-volume", {
                 DisplaySpeakerVolumeTests.run(suite)

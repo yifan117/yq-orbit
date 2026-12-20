@@ -561,28 +561,25 @@ final class WindowLayoutService: ObservableObject {
                                              windowKey: WindowLayoutWindowKey,
                                              targetRect: NSRect,
                                              action: WindowLayoutAction) {
-        let windowID = windowKey.windowID
         let timer = Timer(timeInterval: 0.3, repeats: false) { [weak self] _ in
             guard let self else { return }
-            self.settleTimers[windowID] = nil
-            // The user may have resized or dragged the window by hand in
-            // the meantime; the lenient acceptance alone would record that
-            // as settled and let the next side action cycle from it. Only a
-            // frame that moved toward the request counts as the late commit.
-            guard let settled = self.settledFrames[windowKey],
-                  let actual = self.frame(of: window),
-                  WindowLayoutGeometry.settledFrameRefreshAccepts(actual: actual,
-                                                                  settled: settled,
-                                                                  tolerance: self.frameTolerance),
-                  actual.isClose(to: settled.requested, tolerance: self.frameTolerance)
-                    || self.accepted(actual: actual, targetRect: targetRect, action: action)
-            else { return }
-            self.settledFrames[windowKey] = WindowLayoutSettledFrame(requested: settled.requested,
-                                                                     actual: actual,
-                                                                     pressedAction: settled.pressedAction)
+            self.settleTimers.removeValue(forKey: windowKey.windowID)
+            self.recordLateResize(of: window, key: windowKey, targetRect: targetRect, action: action)
         }
-        settleTimers[windowID] = timer
+        settleTimers[windowKey.windowID] = timer
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func recordLateResize(of window: AXUIElement, key: WindowLayoutWindowKey,
+                                  targetRect: NSRect, action: WindowLayoutAction) {
+        guard var placement = settledFrames[key], let actual = frame(of: window) else { return }
+        // A lenient fit alone could mistake a manual drag for a late resize.
+        guard WindowLayoutGeometry.settledFrameRefreshAccepts(actual: actual, settled: placement,
+                                                             tolerance: frameTolerance) else { return }
+        guard actual.isClose(to: placement.requested, tolerance: frameTolerance)
+                || self.accepted(actual: actual, targetRect: targetRect, action: action) else { return }
+        placement.actual = actual
+        settledFrames[key] = placement
     }
 
     private func scheduleSettle(_ context: SettleContext, attempt: Int) {
@@ -2135,34 +2132,31 @@ final class WindowLayoutService: ObservableObject {
             _ = pending.app.activate(options: [])
             AXUIElementPerformAction(pending.window, kAXRaiseAction as CFString)
         }
-        // Edge snapping follows this exact window. One more question beside
-        // the ones above, asked only once a move that may snap has begun, so a
-        // plain modifier click never pays for it.
-        var snapWindowID: CGWindowID?
-        if case .move = pending.kind, pointerTapDemand.contains(.edgeSnap),
-           edgeSnapSystemDrag != .claimed, let claims = pending.optionClaimsAtPress,
-           let windowID = AXWindowResolver.windowID(for: pending.window),
-           claims == edgeSnapOptionClaims {
-            snapWindowID = windowID
-        }
-        // The press point stays the anchor: measuring from where the slop was
-        // crossed would leave the window trailing the pointer for good.
-        var gesture = WindowPointerGesture(window: pending.window,
-                                           kind: pending.kind,
-                                           button: pending.button,
-                                           originalFrame: pending.originalFrame,
-                                           pointerStart: pending.origin,
+
+        let snapID = snapWindowForMove(pending)
+        // Preserve the original press as the anchor even after crossing the drag threshold.
+        var gesture = WindowPointerGesture(window: pending.window, kind: pending.kind, button: pending.button,
+                                           originalFrame: pending.originalFrame, pointerStart: pending.origin,
                                            lastAppliedAt: ProcessInfo.processInfo.systemUptime,
-                                           snapsAtEdges: snapWindowID != nil)
-        if let windowID = snapWindowID {
-            forwardToEdgeSnap(gesture, .moveGestureBegan(pressOrigin: pending.origin,
-                                                         initialFrame: pending.originalFrame,
-                                                         windowID: windowID,
-                                                         processID: pending.app.processIdentifier))
+                                           snapsAtEdges: snapID != nil)
+        if let snapID {
+            let begin = WindowEdgeSnapPointerInput.moveGestureBegan(
+                pressOrigin: gesture.pointerStart, initialFrame: gesture.originalFrame,
+                windowID: snapID, processID: pending.app.processIdentifier)
+            forwardToEdgeSnap(gesture, begin)
         }
         enqueueGestureApply(gesture, pointer: pointer)
         gesture.lastAppliedAt = ProcessInfo.processInfo.systemUptime
         activeGesture = gesture
+    }
+
+    private func snapWindowForMove(_ press: PendingWindowGesture) -> CGWindowID? {
+        guard case .move = press.kind, pointerTapDemand.contains(.edgeSnap),
+              edgeSnapSystemDrag != .claimed, let claims = press.optionClaimsAtPress else { return nil }
+        // Recheck ownership after resolving the window. AX may have yielded to other input.
+        guard let id = AXWindowResolver.windowID(for: press.window), claims == edgeSnapOptionClaims
+        else { return nil }
+        return id
     }
 
     /// Puts a held press back into the stream. It carries the release point

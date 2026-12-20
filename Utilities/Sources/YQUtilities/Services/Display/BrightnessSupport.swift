@@ -752,15 +752,18 @@ enum BrightnessSupport {
         mutating func owner(of press: BrightnessKeyEvent, option: Bool, shift: Bool,
                             commandOrControl: Bool) -> BrightnessKeyOwner {
             let increases = press.delta > 0
+            // Only a fresh down samples modifiers. A release always ends ownership.
             guard press.isKeyDown else { return owners.removeValue(forKey: increases) ?? .system }
-            if !press.isRepeat {
-                if commandOrControl || (option && !shift) {
-                    owners[increases] = .system
-                } else {
-                    owners[increases] = .app(delta: option ? press.delta / 4 : press.delta)
-                }
+            if press.isRepeat { return owners[increases] ?? .system }
+
+            let owner: BrightnessKeyOwner
+            switch (commandOrControl, option, shift) {
+            case (true, _, _), (_, true, false): owner = .system
+            case (false, true, true): owner = .app(delta: press.delta / 4)
+            case (false, false, _): owner = .app(delta: press.delta)
             }
-            return owners[increases] ?? .system
+            owners[increases] = owner
+            return owner
         }
     }
 
@@ -1296,19 +1299,26 @@ enum BrightnessSupport {
     /// speakers did not answer. A dock or a lone monitor is not an identity.
     static func displayForAudioOutput(deviceName: String,
                                       candidates: [(id: UInt32, name: String)]) -> UInt32? {
-        func productName(_ value: String) -> String {
+        func productName(_ value: String) -> String? {
             var name = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            // A port label can follow an audio label. Strip each suffix once, in order.
             for suffix in [" (hdmi)", " (displayport)", " hdmi audio", " displayport audio", " audio"]
                 where name.hasSuffix(suffix) {
                 name.removeLast(suffix.count)
             }
-            return name
+            switch name {
+            case "", "audio", "display", "monitor", "hdmi", "displayport": return nil
+            default: return name
+            }
         }
-        let device = productName(deviceName)
-        guard !device.isEmpty, !["audio", "display", "monitor", "hdmi", "displayport"].contains(device)
-        else { return nil }
-        let matches = candidates.filter { productName($0.name) == device }
-        return matches.count == 1 ? matches[0].id : nil
+
+        guard let product = productName(deviceName) else { return nil }
+        var match: UInt32?
+        for candidate in candidates where productName(candidate.name) == product {
+            guard match == nil else { return nil }
+            match = candidate.id
+        }
+        return match
     }
 
     /// An optional lower quarter of the slider dims the picture after the

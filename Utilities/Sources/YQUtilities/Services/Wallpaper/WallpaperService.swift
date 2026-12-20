@@ -461,22 +461,33 @@ final class WallpaperService: ObservableObject {
     }
 
     private func removeOwnBookmark(_ data: Data, knownFolder: Bool?) {
-        if let url = resolveBookmark(data) {
-            let path = url.standardizedFileURL.path
-            var isDir: ObjCBool = false
-            let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-            let isFolder = knownFolder ?? (exists ? isDir.boolValue : url.hasDirectoryPath)
-            if isFolder {
-                excludedOwnPaths = excludedOwnPaths.filter { !$0.hasPrefix(path + "/") }
-            } else {
-                excludedOwnPaths.remove(path)
-            }
+        // An unresolvable bookmark is still removable, but owns no known exclusions.
+        if let source = resolveBookmark(data) {
+            clearExclusions(for: source, knownFolder: knownFolder)
             persistExclusions()
         }
         ownBookmarks.removeAll { $0 == data }
         persistBookmarks()
         rebuildOwnSources()
         refresh(forceAppleRescan: false)
+    }
+
+    private func clearExclusions(for source: URL, knownFolder: Bool?) {
+        var isFolder: Bool {
+            if let knownFolder { return knownFolder }
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: source.path, isDirectory: &directory)
+            else { return source.hasDirectoryPath }
+            return directory.boolValue
+        }
+        let path = source.standardizedFileURL.path
+        guard isFolder else {
+            excludedOwnPaths.remove(path)
+            return
+        }
+        // Keep the folder itself and similarly named siblings.
+        let descendantPrefix = path + "/"
+        excludedOwnPaths = excludedOwnPaths.filter { !$0.hasPrefix(descendantPrefix) }
     }
 
     private func loadBookmarks() {

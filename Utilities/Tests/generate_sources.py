@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Vorssaint
+# Modified by YQ Software Solutions on 2026-12-20. Include window snap ownership checks in gesture tests.
 # Modified by YQ Software Solutions on 2026-12-20. Compile the preview action with its dismissal helpers.
 
 """Compile selected production methods against test doubles, without an app.
@@ -3413,7 +3414,8 @@ def main():
               "    private func handleGestureEvent(",
               "    private func gestureChord(",
               "    private func arm(",
-              "    private func promote("])
+              "    private func promote(",
+              "    private func snapWindowForMove("])
           + "}\n}\n")
     write("WindowGestureTargetRuntime.swift", "import AppKit\nimport ApplicationServices\nimport CoreGraphics\nimport Foundation\n"
           + "extension WindowGestureTargetRuntimeTests {\n"
