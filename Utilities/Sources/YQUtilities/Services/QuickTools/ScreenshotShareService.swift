@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Reconcile active records once per refresh and classify upload responses.
 
 import AppKit
 import Foundation
@@ -55,20 +56,12 @@ final class ScreenshotShareService: ObservableObject {
     }
 
     func refresh(now: Date = Date()) {
-        guard let stored = try? loadRecords() else {
-            records = normalizedRecords(records, now: now)
-            scheduleExpiryRefresh(now: now)
-            return
+        let persisted = try? loadRecords()
+        let active = normalizedRecords((persisted ?? []) + records, now: now)
+        // Until a write succeeds, a removed link may still be on disk.
+        if let persisted, persisted == active || (try? saveRecords(active)) != nil {
+            removedRecordIDs.removeAll()
         }
-        let active = normalizedRecords(stored + records, now: now)
-        if active != stored {
-            guard (try? saveRecords(active)) != nil else {
-                records = active
-                scheduleExpiryRefresh(now: now)
-                return
-            }
-        }
-        removedRecordIDs.removeAll()
         records = active
         scheduleExpiryRefresh(now: now)
     }
@@ -104,25 +97,22 @@ final class ScreenshotShareService: ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
 
-        let data: Data
-        let response: URLResponse
+        let response: (Data, URLResponse)
         do {
-            (data, response) = try await session.upload(for: request, from: pngData)
+            response = try await session.upload(for: request, from: pngData)
         } catch {
             throw ScreenshotShareError.unavailable
         }
-        guard let http = response as? HTTPURLResponse else {
-            throw ScreenshotShareError.invalidResponse
+        switch (response.1 as? HTTPURLResponse)?.statusCode {
+        case 201: break
+        case 429, 503, 507: throw ScreenshotShareError.unavailable
+        case nil: throw ScreenshotShareError.invalidResponse
+        default: throw ScreenshotShareError.rejected
         }
-        guard http.statusCode == 201 else {
-            throw http.statusCode == 429 || http.statusCode == 503 || http.statusCode == 507
-                ? ScreenshotShareError.unavailable
-                : ScreenshotShareError.rejected
-        }
-        guard data.count <= 64 * 1_024,
-              let decoded = try? decoder.decode(ScreenshotShareResponse.self, from: data),
-              let record = ScreenshotSharingSupport.record(response: decoded,
-                                                            endpoint: serviceEndpoint)
+        let body = response.0
+        guard body.count <= 65_536,
+              let decoded = try? decoder.decode(ScreenshotShareResponse.self, from: body),
+              let record = ScreenshotSharingSupport.record(response: decoded, endpoint: serviceEndpoint)
         else { throw ScreenshotShareError.invalidResponse }
 
         removedRecordIDs.remove(record.id)
@@ -218,15 +208,7 @@ final class ScreenshotShareService: ObservableObject {
 
     private func normalizedRecords(_ candidates: [ScreenshotShareRecord],
                                    now: Date = Date()) -> [ScreenshotShareRecord] {
-        var byID: [String: ScreenshotShareRecord] = [:]
-        for record in candidates
-        where record.expiresAt > now && !removedRecordIDs.contains(record.id) {
-            if let existing = byID[record.id], existing.expiresAt >= record.expiresAt {
-                continue
-            }
-            byID[record.id] = record
-        }
-        return byID.values.sorted { $0.expiresAt < $1.expiresAt }
+        ScreenshotSharingSupport.activeRecords(candidates, removed: removedRecordIDs, now: now)
     }
 
     private func scheduleExpiryRefresh(now: Date = Date()) {

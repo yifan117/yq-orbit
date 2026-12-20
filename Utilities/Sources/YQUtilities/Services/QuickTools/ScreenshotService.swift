@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Unify direct saves and coordinate import and clipboard cleanup.
 
 import AppKit
 import ImageIO
@@ -58,16 +59,9 @@ final class ScreenshotService: ObservableObject {
         var ids = ScreenCaptureService.shared.protectedWindowIDs
         if NotchSupport.isEnabled() { ids.formUnion(NotchService.shared.protectedWindowIDs) }
         ids.formUnion(preview?.protectedWindowIDs ?? [])
-        if let number = QuickToolHUD.currentWindowNumber, number > 0 {
-            ids.insert(CGWindowID(number))
-        }
-        for number in QuickToolHUD.currentCountdownWindowNumbers where number > 0 {
-            ids.insert(CGWindowID(number))
-        }
-        if let number = QuickToolHUD.currentScrollingWindowNumber, number > 0 {
-            ids.insert(CGWindowID(number))
-        }
-        if let number = scrollingRegionGuide.windowNumber, number > 0 {
+        let panels = [QuickToolHUD.currentWindowNumber, QuickToolHUD.currentScrollingWindowNumber,
+                      scrollingRegionGuide.windowNumber].compactMap { $0 }
+        for number in panels + QuickToolHUD.currentCountdownWindowNumbers where number > 0 {
             ids.insert(CGWindowID(number))
         }
         return ids
@@ -386,31 +380,28 @@ final class ScreenshotService: ObservableObject {
         let defaults = UserDefaults.standard
         let autoCopyEnabled = defaults.bool(forKey: DefaultsKey.screenshotCopyToClipboard)
         let defaultAction = ScreenshotDefaultAction.current
-        if defaultAction == .edit {
-            if ScreenshotSupport.shouldRunBackgroundAutoCopy(
-                autoCopyEnabled: autoCopyEnabled,
-                defaultAction: defaultAction) {
-                autoCopy(capture)
-            }
-            // The editor decides what is kept. Its Add to Shelf puts the
-            // finished picture there, so the raw capture is not shelved too.
+        // An editor launch has no synchronous output. Snapshot clipboard
+        // ownership only for the paths that may publish before auto-copy.
+        let editing = defaultAction == .edit
+        let priorCount = editing ? nil : NSPasteboard.general.changeCount
+        let result = runDefaultAction(defaultAction, capture: capture)
+        let saved = result.saved != nil
+        let copied = result.performed.contains(.copy)
+        if ScreenshotSupport.shouldRunBackgroundAutoCopy(autoCopyEnabled: autoCopyEnabled,
+                                                         defaultAction: defaultAction,
+                                                         saved: saved, copied: copied) {
+            if let priorCount { autoCopy(capture, expectedPasteboardChangeCount: priorCount) }
+            else { autoCopy(capture) }
+        }
+        if editing {
+            // The editor owns the finished picture, including Add to Shelf.
             openEditor(with: capture)
             return
-        }
-        let pasteboardChangeCount = NSPasteboard.general.changeCount
-        let result = runDefaultAction(defaultAction, capture: capture)
-        if ScreenshotSupport.shouldRunBackgroundAutoCopy(
-            autoCopyEnabled: autoCopyEnabled,
-            defaultAction: defaultAction,
-            saved: result.saved != nil,
-            copied: result.performed.contains(.copy)) {
-            autoCopy(capture, expectedPasteboardChangeCount: pasteboardChangeCount)
         }
         autoShelve(capture, saved: result.saved?.url)
         guard case .shown(let dismissInterval) = ScreenshotSupport.quickPreviewPresentation(
             defaultAction: defaultAction,
-            saved: result.saved != nil,
-            copied: result.performed.contains(.copy),
+            saved: saved, copied: copied,
             defaults: defaults)
         else { return }
         presentPreview(capture,
@@ -509,14 +500,10 @@ final class ScreenshotService: ObservableObject {
                     return [.pin]
                 case .copy:
                     return self.copyDirect(capture, savedFile: saved?.url) ? [.copy] : []
-                case .save:
-                    guard let outcome = self.saveDirect(capture) else { return [] }
-                    saved = outcome
-                    return [.save]
-                case .saveAndCopy:
-                    guard let result = self.saveAndCopyDirect(capture) else { return [] }
-                    saved = result.outcome
-                    return result.copied ? [.save, .copy] : [.save]
+                case .save, .saveAndCopy:
+                    let output = self.runDefaultAction(action == .save ? .save : .saveAndCopy, capture: capture)
+                    if let file = output.saved { saved = file }
+                    return output.performed
                 case .discard:
                     // If this capture was already written to disk — whether
                     // by the default action or a manual Save — Trash should
@@ -590,41 +577,42 @@ final class ScreenshotService: ObservableObject {
 
     @MainActor
     private func uploadLastCapture() {
-        guard AppFeature.screenshot.isAvailable,
-              ScreenshotSharingSupport.uploadShortcutEnabled() else { return }
-        if let preview {
-            preview.shareLink()
-            return
-        }
-        guard editors.isEmpty, !latestCaptureWithheld, !ScreenshotLastCaptureStore.isWithheld else {
+        guard AppFeature.screenshot.isAvailable, ScreenshotSharingSupport.uploadShortcutEnabled() else { return }
+        if let preview { return preview.shareLink() }
+
+        if !editors.isEmpty || latestCaptureWithheld || ScreenshotLastCaptureStore.isWithheld {
             NSSound.beep()
             return
         }
-        guard uploadingCaptureID != latestCaptureID else { return }
-        if let record = linkCopyRetry.record(for: latestCaptureID,
-                                             availableRecords: ScreenshotShareService.shared.records) {
-            copyUploadedLink(record, captureID: latestCaptureID)
-            return
+
+        let captureID = latestCaptureID
+        guard captureID != uploadingCaptureID else { return }
+        if let retry = linkCopyRetry.record(for: captureID, availableRecords: ScreenshotShareService.shared.records) {
+            return copyUploadedLink(retry, captureID: captureID)
         }
         guard let capture = ScreenshotLastCaptureStore.load() else {
             QuickToolHUD.show(icon: "camera.viewfinder", message: strings.lastCaptureMissing)
             return
         }
-        let captureID = latestCaptureID
-        uploadingCaptureID = captureID
-        QuickToolHUD.show(icon: "link", message: strings.sharingHUD)
-        shareDirect(capture, duration: .saved()) { [weak self] record in
-            if self?.uploadingCaptureID == captureID { self?.uploadingCaptureID = nil }
+
+        let finish: @MainActor (ScreenshotShareRecord?) -> Void = { [weak self] record in
+            // A newer upload can already be in flight when this one finishes.
+            if self?.uploadingCaptureID == captureID {
+                self?.uploadingCaptureID = nil
+            }
             guard let record else { return }
-            guard let self,
-                  self.latestCaptureID == captureID else {
+            if let self, self.latestCaptureID == captureID {
+                self.copyUploadedLink(record, captureID: captureID)
+            } else {
                 Task { @MainActor in
                     try? await ScreenshotShareService.shared.delete(record)
                 }
-                return
             }
-            self.copyUploadedLink(record, captureID: captureID)
         }
+
+        uploadingCaptureID = captureID
+        QuickToolHUD.show(icon: "link", message: strings.sharingHUD)
+        shareDirect(capture, duration: .saved(), completion: finish)
     }
 
     /// A newer capture or turning the feature off ends the claim a pending
@@ -694,16 +682,15 @@ final class ScreenshotService: ObservableObject {
         guard AppFeature.screenshot.isAvailable, imageImportsInProgress.insert(source).inserted else { return }
         let imported: (ScreenshotImageImport?) -> Void = { [weak self] input in
             guard let self else { return }
-            guard AppFeature.screenshot.isAvailable else {
+            let enabled = AppFeature.screenshot.isAvailable
+            guard enabled, let input else {
                 self.imageImportsInProgress.remove(source)
+                if enabled {
+                    QuickToolHUD.show(icon: "photo", message: self.strings.imageImportFailed)
+                }
                 return
             }
-            guard let input else {
-                self.imageImportsInProgress.remove(source)
-                QuickToolHUD.show(icon: "photo", message: self.strings.imageImportFailed)
-                return
-            }
-            if input.requiresSizeChoice {
+            func approveReduction() -> Bool {
                 let strings = self.strings
                 let alert = NSAlert()
                 alert.alertStyle = .warning
@@ -712,13 +699,13 @@ final class ScreenshotService: ObservableObject {
                 alert.addButton(withTitle: strings.editReducedImage)
                 alert.addButton(withTitle: strings.cancel).keyEquivalent = "\u{1b}"
                 WindowActivationPolicy.retain()
+                defer { WindowActivationPolicy.release() }
                 NSApp.activate(ignoringOtherApps: true)
-                let response = alert.runModal()
-                WindowActivationPolicy.release()
-                guard response == .alertFirstButtonReturn else {
-                    self.imageImportsInProgress.remove(source)
-                    return
-                }
+                return alert.runModal() == .alertFirstButtonReturn
+            }
+            guard !input.requiresSizeChoice || approveReduction() else {
+                self.imageImportsInProgress.remove(source)
+                return
             }
             DispatchQueue.global(qos: .userInitiated).async {
                 let decoded = autoreleasepool { input.decode() }
@@ -813,28 +800,24 @@ final class ScreenshotService: ObservableObject {
                         data: png, name: name, directory: folder) else { return nil }
                 return (url, payload)
             }.value
-            guard let output else {
+            guard let (url, payload) = output else {
                 if !Task.isCancelled { NSSound.beep() }
                 return
             }
-            guard let self, !Task.isCancelled,
-                  generation == self.autoCopyGeneration,
-                  pasteboardChangeCount == NSPasteboard.general.changeCount,
-                  AppFeature.screenshot.isAvailable
-            else {
-                if let url = output.0 { try? FileManager.default.removeItem(at: url) }
-                return
+            // Ownership passes to the pasteboard only on a successful copy.
+            var published = false
+            defer {
+                if !published, let url { try? FileManager.default.removeItem(at: url) }
             }
-            guard ScreenshotEditorController.copyFile(output.0, payload: output.1,
-                                                       imageOnly: imageOnly)
-            else {
-                if let url = output.0 { try? FileManager.default.removeItem(at: url) }
+            guard let self, !Task.isCancelled, self.autoCopyGeneration == generation,
+                  NSPasteboard.general.changeCount == pasteboardChangeCount,
+                  AppFeature.screenshot.isAvailable else { return }
+            published = ScreenshotEditorController.copyFile(url, payload: payload, imageOnly: imageOnly)
+            guard published else {
                 NSSound.beep()
                 return
             }
-            if let folder, let url = output.0 {
-                ScreenshotSupport.pruneCopiedFiles(in: folder, preserving: url)
-            }
+            if let folder, let url { ScreenshotSupport.pruneCopiedFiles(in: folder, preserving: url) }
             self.autoCopyTask = nil
         }
     }
@@ -864,32 +847,37 @@ final class ScreenshotService: ObservableObject {
         autoShelvedItem = nil
         guard ScreenshotSupport.addsCapturesToShelf() else { return }
         let token = latestCaptureToken
-        let downscale = UserDefaults.standard.bool(forKey: DefaultsKey.screenshotDownscale)
-        let name = saved?.lastPathComponent
-            ?? ScreenshotSupport.fileName(prefix: strings.fileNamePrefix, date: Date())
-        autoShelfTasks[token] = Task { @MainActor [weak self] in
-            let work = Task.detached(priority: .userInitiated) { () -> Data? in
-                guard !Task.isCancelled else { return nil }
-                if let saved { return try? Data(contentsOf: saved) }
+        let name: String
+        let prepare: @Sendable () -> Data?
+        if let saved {
+            name = saved.lastPathComponent
+            prepare = { try? Data(contentsOf: saved) }
+        } else {
+            let downscale = UserDefaults.standard.bool(forKey: DefaultsKey.screenshotDownscale)
+            name = ScreenshotSupport.fileName(prefix: strings.fileNamePrefix, date: Date())
+            prepare = {
                 guard let export = Self.flatten(capture, downscaleTo1x: downscale),
                       !Task.isCancelled else { return nil }
                 return ScreenshotRenderer.pngData(from: export.image, scale: export.scale)
             }
-            let png = await withTaskCancellationHandler {
-                await work.value
-            } onCancel: {
-                work.cancel()
+        }
+
+        autoShelfTasks[token] = Task { @MainActor [weak self] in
+            let worker = Task.detached(priority: .userInitiated) {
+                Task.isCancelled ? nil : prepare()
             }
+            let bytes = await withTaskCancellationHandler(operation: { await worker.value },
+                                                          onCancel: { worker.cancel() })
             guard let self else { return }
-            self.autoShelfTasks[token] = nil
+            self.autoShelfTasks.removeValue(forKey: token)
             guard !Task.isCancelled, AppFeature.screenshot.isAvailable,
                   ScreenshotSupport.addsCapturesToShelf() else { return }
-            guard let png, let item = ShelfService.shared.shelveGeneratedFile(png, named: name) else {
+
+            let item = bytes.flatMap { ShelfService.shared.shelveGeneratedFile($0, named: name) }
+            if let item {
+                if token == self.latestCaptureToken { self.autoShelvedItem = (token, item) }
+            } else {
                 NSSound.beep()
-                return
-            }
-            if self.latestCaptureToken == token {
-                self.autoShelvedItem = (token, item)
             }
         }
     }
@@ -939,53 +927,36 @@ final class ScreenshotService: ObservableObject {
     }
 
     private func saveDirect(_ capture: ScreenshotSelectionController.Capture) -> SaveOutcome? {
-        guard let export = flatten(capture),
-              let data = ScreenshotRenderer.pngData(from: export.image, scale: export.scale)
-        else { return nil }
-        let (url, consumedNumber) = Self.saveDestination(strings: strings)
-        do {
-            try data.write(to: url, options: .atomic)
-            ScreenshotSupport.markAsScreenCapture(url)
-            QuickToolHUD.show(icon: "camera.viewfinder",
-                              message: String(format: strings.savedHUDFormat,
-                                              url.deletingLastPathComponent().lastPathComponent))
-            return SaveOutcome(url: url, consumedNumber: consumedNumber)
-        } catch {
-            if let consumedNumber {
-                Self.rewindNumberSequence(toReuse: consumedNumber)
-            }
-            NSSound.beep()
-            return nil
-        }
+        writeDirect(capture, copy: false)?.outcome
     }
 
-    /// The copy half is reported honestly: when the pasteboard write fails
-    /// the HUD keeps the plain saved message, so the caller leaves the Copy
-    /// button available instead of claiming work that never happened.
     private func saveAndCopyDirect(_ capture: ScreenshotSelectionController.Capture)
         -> (outcome: SaveOutcome, copied: Bool)? {
+        writeDirect(capture, copy: true)
+    }
+
+    /// Allocate one sequence number per write. A failed clipboard operation
+    /// leaves the file and its number in place and reports only the save.
+    private func writeDirect(_ capture: ScreenshotSelectionController.Capture, copy: Bool)
+        -> (outcome: SaveOutcome, copied: Bool)? {
         guard let export = flatten(capture),
-              let data = ScreenshotRenderer.pngData(from: export.image, scale: export.scale)
-        else { return nil }
-        let (url, consumedNumber) = Self.saveDestination(strings: strings)
+              let png = ScreenshotRenderer.pngData(from: export.image, scale: export.scale) else { return nil }
+        let destination = Self.saveDestination(strings: strings)
+        let file = destination.url
         do {
-            try data.write(to: url, options: .atomic)
-            ScreenshotSupport.markAsScreenCapture(url)
+            try png.write(to: file, options: .atomic)
         } catch {
-            if let consumedNumber {
-                Self.rewindNumberSequence(toReuse: consumedNumber)
-            }
+            if let number = destination.consumedNumber { Self.rewindNumberSequence(toReuse: number) }
             NSSound.beep()
             return nil
         }
-
-        let copied = ScreenshotEditorController.copyFile(
-            url, payload: ScreenshotEditorController.clipboardPayload(from: export, png: data))
-        let format = copied ? strings.savedAndCopiedHUDFormat : strings.savedHUDFormat
+        ScreenshotSupport.markAsScreenCapture(file)
+        let copied = copy && ScreenshotEditorController.copyFile(
+            file, payload: ScreenshotEditorController.clipboardPayload(from: export, png: png))
+        let message = copied ? strings.savedAndCopiedHUDFormat : strings.savedHUDFormat
         QuickToolHUD.show(icon: "camera.viewfinder",
-                          message: String(format: format,
-                                          url.deletingLastPathComponent().lastPathComponent))
-        return (SaveOutcome(url: url, consumedNumber: consumedNumber), copied)
+                          message: String(format: message, file.deletingLastPathComponent().lastPathComponent))
+        return (SaveOutcome(url: file, consumedNumber: destination.consumedNumber), copied)
     }
 
     /// Direct outputs go through the same pipeline as the editor so the 1x
@@ -1105,15 +1076,11 @@ final class ScreenshotService: ObservableObject {
                                                fileExtension: fileExtension), nil)
         }
 
-        if ScreenshotSupport.fileNamePatternUsesNumber(pattern) {
-            let number = defaults.integer(forKey: DefaultsKey.screenshotFileNumberNext)
-            let expanded = ScreenshotSupport.expandFileNamePattern(pattern, date: Date(), number: number)
-            defaults.set(number + 1, forKey: DefaultsKey.screenshotFileNumberNext)
-            return (expanded + "." + fileExtension, number)
-        } else {
-            let expanded = ScreenshotSupport.expandFileNamePattern(pattern, date: Date(), number: 0)
-            return (expanded + "." + fileExtension, nil)
-        }
+        let sequence = DefaultsKey.screenshotFileNumberNext
+        let number = ScreenshotSupport.fileNamePatternUsesNumber(pattern) ? defaults.integer(forKey: sequence) : nil
+        let stem = ScreenshotSupport.expandFileNamePattern(pattern, date: Date(), number: number ?? 0)
+        if let number { defaults.set(number + 1, forKey: sequence) }
+        return (stem + "." + fileExtension, number)
     }
 
     /// Gives a consumed "%#" number back after its save failed or was
@@ -1170,41 +1137,31 @@ enum ScreenshotLastCaptureStore {
         guard let fileURL else { return }
         // A new capture starts out as the one the person kept.
         if let withheldURL { try? FileManager.default.removeItem(at: withheldURL) }
-        stateLock.lock()
-        generation += 1
-        let operation = generation
-        pendingCapture = capture
-        stateLock.unlock()
+        let operation = stateLock.withLock {
+            generation += 1
+            pendingCapture = capture
+            return generation
+        }
 
         writeQueue.async {
-            guard let data = ScreenshotRenderer.pngData(
-                from: capture.image, scale: capture.scale)
-            else {
-                finish(operation, fileURL: fileURL, removeFile: true)
+            var committed = false
+            defer { finish(operation, fileURL: fileURL, removeFile: !committed) }
+            guard let data = ScreenshotRenderer.pngData(from: capture.image, scale: capture.scale),
+                  isCurrent(operation) else { return }
+            do {
+                let directory = fileURL.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try data.write(to: fileURL, options: .atomic)
+            } catch {
                 return
             }
-            guard isCurrent(operation) else { return }
-            do {
-                try FileManager.default.createDirectory(
-                    at: fileURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true)
-                try data.write(to: fileURL, options: .atomic)
-                guard isCurrent(operation) else {
-                    try? FileManager.default.removeItem(at: fileURL)
-                    return
-                }
-                finish(operation, fileURL: fileURL, removeFile: false)
-            } catch {
-                finish(operation, fileURL: fileURL, removeFile: true)
-            }
+            committed = isCurrent(operation)
+            if !committed { try? FileManager.default.removeItem(at: fileURL) }
         }
     }
 
     static func load() -> ScreenshotSelectionController.Capture? {
-        stateLock.lock()
-        let pending = pendingCapture
-        stateLock.unlock()
-        if let pending { return pending }
+        if let pending = stateLock.withLock({ pendingCapture }) { return pending }
 
         guard let fileURL else { return nil }
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -1219,19 +1176,17 @@ enum ScreenshotLastCaptureStore {
     }
 
     static func clear() {
-        stateLock.lock()
-        generation += 1
-        pendingCapture = nil
-        stateLock.unlock()
+        stateLock.withLock {
+            generation += 1
+            pendingCapture = nil
+        }
         if let withheldURL { try? FileManager.default.removeItem(at: withheldURL) }
         guard let fileURL else { return }
         try? FileManager.default.removeItem(at: fileURL)
     }
 
     private static func isCurrent(_ operation: Int) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return generation == operation
+        stateLock.withLock { generation == operation }
     }
 
     private static func finish(_ operation: Int, fileURL: URL, removeFile: Bool) {
@@ -1239,10 +1194,8 @@ enum ScreenshotLastCaptureStore {
         if removeFile {
             try? FileManager.default.removeItem(at: fileURL)
         }
-        stateLock.lock()
-        if generation == operation {
-            pendingCapture = nil
+        stateLock.withLock {
+            if generation == operation { pendingCapture = nil }
         }
-        stateLock.unlock()
     }
 }

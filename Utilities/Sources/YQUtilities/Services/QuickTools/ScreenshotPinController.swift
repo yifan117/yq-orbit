@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Batched click-through recovery and centralised pin layout.
+// Modified by YQ Software Solutions on 2026-12-20. Reworked pin movement and PNG save handling.
 
 import AppKit
 import Carbon.HIToolbox
@@ -20,18 +21,19 @@ final class ScreenshotPinController {
     private init() {}
 
     var protectedWindowIDs: Set<CGWindowID> {
-        Set(pins.compactMap { $0.isVisible && $0.windowNumber > 0 ? CGWindowID($0.windowNumber) : nil })
+        pins.reduce(into: Set<CGWindowID>()) { ids, pin in
+            guard pin.isVisible else { return }
+            let number = pin.windowNumber
+            if number > 0 { ids.insert(CGWindowID(number)) }
+        }
     }
 
     func pin(image: CGImage, scale: CGFloat) {
         let window = ScreenshotPinWindow(image: image, scale: scale, controller: self)
+        // Five slots, wrapping to the centre after the fourth offset.
+        let offset = 26 * CGFloat(pins.count % 5)
         pins.append(window)
-        // Cascade so consecutive pins never stack invisibly.
-        let offset = CGFloat((pins.count - 1) % 5) * 26
-        var origin = window.frame.origin
-        origin.x += offset
-        origin.y -= offset
-        window.setFrameOrigin(origin)
+        window.setFrameOrigin(window.frame.offsetBy(dx: offset, dy: -offset).origin)
         window.orderFrontRegardless()
     }
 
@@ -136,14 +138,17 @@ private final class ScreenshotPinWindow: OverlayPanel {
             prefix: strings.fileNamePrefix, date: Date())
         NSApp.activate(ignoringOtherApps: true)
         panel.begin { [weak self] response in
-            guard let self, response == .OK, let url = panel.url,
-                  let data = ScreenshotRenderer.pngData(from: self.image, scale: self.scale)
-            else { return }
-            do {
-                try data.write(to: url, options: .atomic)
-            } catch {
-                NSSound.beep()
-            }
+            guard response == .OK, let destination = panel.url else { return }
+            self?.writePNG(to: destination)
+        }
+    }
+
+    private func writePNG(to destination: URL) {
+        guard let bytes = ScreenshotRenderer.pngData(from: image, scale: scale) else { return }
+        do {
+            try bytes.write(to: destination, options: .atomic)
+        } catch {
+            NSSound.beep()
         }
     }
 
@@ -164,26 +169,29 @@ private final class ScreenshotPinWindow: OverlayPanel {
     // MARK: Keyboard
 
     override func keyDown(with event: NSEvent) {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let step: CGFloat = flags.contains(.shift) ? 12 : 1
-        switch Int(event.keyCode) {
-        case kVK_Escape:
+        let key = Int(event.keyCode)
+        let command = event.modifierFlags.contains(.command)
+        if key == kVK_Escape || (command && key == kVK_ANSI_W) {
             closePin()
-        case kVK_ANSI_W where flags.contains(.command):
-            closePin()
-        case kVK_ANSI_C where flags.contains(.command):
+            return
+        }
+        if command && key == kVK_ANSI_C {
             copyImage()
-        case kVK_LeftArrow:
-            setFrameOrigin(CGPoint(x: frame.origin.x - step, y: frame.origin.y))
-        case kVK_RightArrow:
-            setFrameOrigin(CGPoint(x: frame.origin.x + step, y: frame.origin.y))
-        case kVK_UpArrow:
-            setFrameOrigin(CGPoint(x: frame.origin.x, y: frame.origin.y + step))
-        case kVK_DownArrow:
-            setFrameOrigin(CGPoint(x: frame.origin.x, y: frame.origin.y - step))
+            return
+        }
+
+        let distance: CGFloat = event.modifierFlags.contains(.shift) ? 12 : 1
+        var destination = frame.origin
+        switch key {
+        case kVK_LeftArrow: destination.x -= distance
+        case kVK_RightArrow: destination.x += distance
+        case kVK_DownArrow: destination.y -= distance
+        case kVK_UpArrow: destination.y += distance
         default:
             super.keyDown(with: event)
+            return
         }
+        setFrameOrigin(destination)
     }
 
     // MARK: Content

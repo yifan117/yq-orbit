@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Walk window pairs and build the attachment stack in display order.
 
 import CoreGraphics
 
@@ -81,14 +82,12 @@ enum ScreenshotCapturePolicy {
     /// maximized apps share a frame, and a window over one maximized with a
     /// gap has a title.
     static func decorationWindowIDs(frontToBack windows: [CaptureWindow]) -> Set<CGWindowID> {
-        var decorations: Set<CGWindowID> = []
-        for (index, window) in windows.enumerated() where window.isUntitled {
-            let neighbours = [index - 1, index + 1].filter(windows.indices.contains)
-            if neighbours.contains(where: { frames(window, around: windows[$0]) }) {
-                decorations.insert(window.id)
-            }
+        var result = Set<CGWindowID>()
+        for (front, back) in zip(windows, windows.dropFirst()) {
+            if front.isUntitled && frames(front, around: back) { result.insert(front.id) }
+            if back.isUntitled && frames(back, around: front) { result.insert(back.id) }
         }
-        return decorations
+        return result
     }
 
     private static func frames(_ decoration: CaptureWindow, around window: CaptureWindow) -> Bool {
@@ -116,10 +115,10 @@ enum ScreenshotCapturePolicy {
     static func displayCoveringWindow<Display>(_ bounds: CGRect, in displays: [Display],
                                                frame: KeyPath<Display, CGRect>) -> Display? {
         guard !bounds.isEmpty else { return nil }
-        let hits = displays.filter { !bounds.intersection($0[keyPath: frame]).isEmpty }
-        guard hits.count == 1, let display = hits.first,
-              display[keyPath: frame].contains(bounds) else { return nil }
-        return display
+        var matches = displays.lazy.filter { !bounds.intersection($0[keyPath: frame]).isEmpty }.makeIterator()
+        guard let screen = matches.next(), screen[keyPath: frame].contains(bounds),
+              matches.next() == nil else { return nil }
+        return screen
     }
 
     /// What a sheet, alert or modal dialog stacked on the clicked window adds
@@ -140,19 +139,20 @@ enum ScreenshotCapturePolicy {
     /// capture to answer.
     static func attachedCapturePlan(target: CaptureWindow,
                                     frontToBack: [CaptureWindow]) -> AttachedCapturePlan? {
-        guard target.frame.width > 0, target.frame.height > 0,
-              let position = frontToBack.firstIndex(where: { $0.id == target.id })
-        else { return nil }
-        let attached = frontToBack[..<position].filter { candidate in
-            candidate.ownerPID == target.ownerPID
-                && target.frame.contains(candidate.frame)
+        guard target.frame.width > 0, target.frame.height > 0 else { return nil }
+        var stack = [CGWindowID]()
+        for window in frontToBack {
+            if window.id == target.id {
+                guard !stack.isEmpty else { return nil }
+                stack.append(target.id)
+                stack.reverse()
+                return AttachedCapturePlan(windowIDs: stack, bounds: target.frame)
+            }
+            if window.ownerPID == target.ownerPID && target.frame.contains(window.frame) {
+                stack.append(window.id)
+            }
         }
-        guard !attached.isEmpty else { return nil }
-        // Back to front, so the clicked window is drawn first and what the app
-        // stacked on it lands on top in the order it is shown.
-        let ordered = Array(attached.reversed())
-        return AttachedCapturePlan(windowIDs: [target.id] + ordered.map(\.id),
-                                   bounds: target.frame)
+        return nil
     }
 
     /// Where one window of an attached plan lands on a canvas drawn at
@@ -180,9 +180,9 @@ enum ScreenshotCapturePolicy {
     /// The display scale at which a buffer covers `frame` whole, if any.
     static func layerScale(imageWidth: Int, imageHeight: Int, frame: CGRect,
                            candidates: [CGFloat]) -> CGFloat? {
-        candidates.sorted(by: >).first {
-            layerCoversFrame(imageWidth: imageWidth, imageHeight: imageHeight, frame: frame, scale: $0)
-        }
+        candidates.lazy.filter { scale in
+            layerCoversFrame(imageWidth: imageWidth, imageHeight: imageHeight, frame: frame, scale: scale)
+        }.max()
     }
 
     /// How the clicked window's layer of a composite is taken, which fixes

@@ -158,6 +158,9 @@ struct MetricsTests {
                 ScreenshotAttachedCaptureTests.run(suite)
                 ScreenCaptureToolPickerTests.run(suite)
                 OrbitCaptureRegressionTests.run(suite)
+                OrbitImagesRegressionTests.run(suite)
+                OrbitPixelsRegressionTests.run(suite)
+                OrbitHandoffRegressionTests.run(suite)
             }),
             ("recorder", {
                 RecorderGIFWriterTests.run(suite)
@@ -229,6 +232,7 @@ struct MetricsTests {
                 OrbitStartupRegressionTests.run(suite)
                 OrbitMenusRegressionTests.run(suite)
                 OrbitPanelsRegressionTests.run(suite)
+                OrbitQuickRegressionTests.run(suite)
             }),
             ("settings", {
                 SettingsFeatureTests.run(suite)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Unified eligibility rules and modelled list and button navigation.
 
 import Foundation
 
@@ -25,20 +26,10 @@ enum QuickTogglesSupport {
     /// Finder preferences reach us as real booleans, numbers or the legacy
     /// "YES"/"TRUE"/"1" strings; anything unreadable means the given default.
     static func finderFlag(_ value: Any?, default defaultValue: Bool) -> Bool {
-        switch value {
-        case let flag as Bool:
-            return flag
-        case let number as NSNumber:
-            return number.boolValue
-        case let string as String:
-            switch string.lowercased() {
-            case "yes", "true", "1": return true
-            case "no", "false", "0": return false
-            default: return defaultValue
-            }
-        default:
-            return defaultValue
-        }
+        if let number = value as? NSNumber { return number.boolValue }
+        guard let token = value as? String else { return defaultValue }
+        let aliases = ["yes": true, "true": true, "1": true, "no": false, "false": false, "0": false]
+        return aliases[token.lowercased()] ?? defaultValue
     }
 
     /// Which mounted volumes "Eject all disks" offers. The system flags
@@ -79,26 +70,13 @@ enum QuickTogglesSupport {
                            mountPath: String?,
                            excludedVolumes: Set<String>) -> Bool {
         guard !excludedVolumes.isEmpty else { return false }
-        if let name = volumeName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-            if excludedVolumes.contains(name) || excludedVolumes.contains(name.lowercased()) {
-                return true
-            }
+        let path = mountPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let directory = path.map { ($0 as NSString).lastPathComponent }
+        let names = [volumeName, volumeUUID].map { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return (names + [path, directory]).contains { candidate in
+            guard let candidate, !candidate.isEmpty else { return false }
+            return excludedVolumes.contains(candidate) || excludedVolumes.contains(candidate.lowercased())
         }
-        if let uuid = volumeUUID?.trimmingCharacters(in: .whitespacesAndNewlines), !uuid.isEmpty {
-            if excludedVolumes.contains(uuid) || excludedVolumes.contains(uuid.lowercased()) {
-                return true
-            }
-        }
-        if let mountPath = mountPath?.trimmingCharacters(in: .whitespacesAndNewlines), !mountPath.isEmpty {
-            if excludedVolumes.contains(mountPath) || excludedVolumes.contains(mountPath.lowercased()) {
-                return true
-            }
-            let lastComponent = (mountPath as NSString).lastPathComponent
-            if !lastComponent.isEmpty && (excludedVolumes.contains(lastComponent) || excludedVolumes.contains(lastComponent.lowercased())) {
-                return true
-            }
-        }
-        return false
     }
 
     // MARK: - Quit all apps
@@ -128,11 +106,9 @@ enum QuickTogglesSupport {
                               activationPolicyRawValue: Int,
                               isTerminated: Bool,
                               exceptions: Set<String>) -> Bool {
-        guard !isTerminated else { return false }
-        guard activationPolicyRawValue == regularActivationPolicy else { return false }
-        guard let bundleIdentifier, !bundleIdentifier.isEmpty,
-              !yqutilitiesBundleIdentifiers.contains(bundleIdentifier) else { return false }
-        return !exceptions.contains(bundleIdentifier)
+        guard let bundleIdentifier, !bundleIdentifier.isEmpty, !isTerminated,
+              activationPolicyRawValue == regularActivationPolicy else { return false }
+        return !exceptions.contains(bundleIdentifier) && !yqutilitiesBundleIdentifiers.contains(bundleIdentifier)
     }
 
     /// Whether the Quit apps window lists a running app. Finder relaunches
@@ -141,10 +117,8 @@ enum QuickTogglesSupport {
     static func listsApp(bundleIdentifier: String?,
                          activationPolicyRawValue: Int,
                          isTerminated: Bool) -> Bool {
-        guard let bundleIdentifier, !bundleIdentifier.isEmpty else { return false }
-        guard bundleIdentifier != Defaults.finderBundleIdentifier,
-              !yqutilitiesBundleIdentifiers.contains(bundleIdentifier) else { return false }
-        return !isTerminated && activationPolicyRawValue == regularActivationPolicy
+        shouldQuitApp(bundleIdentifier: bundleIdentifier, activationPolicyRawValue: activationPolicyRawValue,
+                      isTerminated: isTerminated, exceptions: [Defaults.finderBundleIdentifier])
     }
 
     /// The process ids a batch quit sends `terminate()` to. Keeping the
@@ -152,14 +126,13 @@ enum QuickTogglesSupport {
     static func batchQuitTargets(_ apps: [QuitAppsCandidate],
                                  exceptions: Set<String>,
                                  keepingPID: Int32?) -> [Int32] {
-        apps.filter { app in
-            app.pid != keepingPID
-                && shouldQuitApp(bundleIdentifier: app.bundleIdentifier,
-                                 activationPolicyRawValue: app.activationPolicyRawValue,
-                                 isTerminated: app.isTerminated,
-                                 exceptions: exceptions)
+        apps.compactMap { app in
+            guard keepingPID != app.pid,
+                  shouldQuitApp(bundleIdentifier: app.bundleIdentifier,
+                                activationPolicyRawValue: app.activationPolicyRawValue,
+                                isTerminated: app.isTerminated, exceptions: exceptions) else { return nil }
+            return app.pid
         }
-        .map(\.pid)
     }
 
 }
@@ -224,26 +197,25 @@ extension QuickTogglesSupport {
                                    rows: [Int32],
                                    buttons: [QuitAppsButton],
                                    resting: QuitAppsButton) -> QuitAppsFocus {
-        switch focus {
-        case .row(let pid):
-            guard let index = rows.firstIndex(of: pid) else { return .button(resting) }
+        let home = QuitAppsFocus.button(resting)
+        if case .row(let id) = focus {
+            guard let index = rows.firstIndex(of: id) else { return home }
             switch move {
-            case .up: return .row(rows[max(index - 1, 0)])
-            case .down: return index + 1 < rows.count ? .row(rows[index + 1]) : .button(resting)
             case .left, .right: return focus
-            case .next, .previous: return .button(resting)
-            }
-        case .button(let button):
-            guard let index = buttons.firstIndex(of: button) else { return .button(resting) }
-            switch move {
-            case .up: return rows.last.map { .row($0) } ?? focus
-            case .down: return focus
-            case .left: return .button(buttons[max(index - 1, 0)])
-            case .right: return .button(buttons[min(index + 1, buttons.count - 1)])
-            case .next: return .button(buttons[(index + 1) % buttons.count])
-            case .previous: return .button(buttons[(index - 1 + buttons.count) % buttons.count])
+            case .next, .previous: return home
+            case .up: return index == 0 ? focus : .row(rows[index - 1])
+            case .down: return rows.indices.contains(index + 1) ? .row(rows[index + 1]) : home
             }
         }
+
+        guard case .button(let active) = focus, let index = buttons.firstIndex(of: active) else { return home }
+        if move == .up { return rows.last.map(QuitAppsFocus.row) ?? focus }
+        if move == .down { return focus }
+        let backwards = move == .left || move == .previous
+        let target = backwards ? index - 1 : index + 1
+        if buttons.indices.contains(target) { return .button(buttons[target]) }
+        guard move == .previous || move == .next else { return focus }
+        return .button(buttons[backwards ? buttons.count - 1 : 0])
     }
 
     /// Keeps the highlight in place when an app quits or launches: a vanished
@@ -253,15 +225,14 @@ extension QuickTogglesSupport {
                                              rows: [Int32],
                                              buttons: [QuitAppsButton],
                                              resting: QuitAppsButton) -> QuitAppsFocus {
-        switch focus {
-        case .row(let pid):
-            if rows.contains(pid) { return focus }
-            guard !rows.isEmpty else { return .button(resting) }
-            let index = previousRows.firstIndex(of: pid) ?? 0
-            return .row(rows[min(index, rows.count - 1)])
-        case .button(let button):
-            return buttons.contains(button) ? focus : .button(resting)
+        let home = QuitAppsFocus.button(resting)
+        guard case .row(let previous) = focus else {
+            return buttons.contains { .button($0) == focus } ? focus : home
         }
+        if rows.contains(previous) { return focus }
+        let slot = previousRows.firstIndex(of: previous) ?? 0
+        let replacement = rows.indices.contains(slot) ? rows[slot] : rows.last
+        return replacement.map(QuitAppsFocus.row) ?? home
     }
 
     /// Type to jump, as in a Finder list: the first row whose name starts with

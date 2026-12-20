@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Separated metadata probing and AppKit fallback.
+// Modified by YQ Software Solutions on 2026-12-20. Resolve pasteboard candidates before falling back to a rendered image.
 
 import AppKit
 import ImageIO
@@ -92,23 +93,20 @@ struct ScreenshotImageImport {
     }
 
     init?(pasteboard: NSPasteboard) {
-        if let url = Self.fileURL(from: pasteboard), let input = Self(url: url) {
-            self = input
-            return
-        }
-        // AppKit may synthesize TIFF by decoding the full JPEG or HEIC.
-        // Read encoded formats first so the size choice precedes that work.
-        let types: [NSPasteboard.PasteboardType] = [
-            .png, .init(UTType.jpeg.identifier), .init(UTType.heic.identifier), .tiff
-        ]
-        for type in types {
-            if let data = pasteboard.data(forType: type), let input = Self(data: data) {
-                self = input
-                return
+        // Probe a file first and defer costly synthesized representations
+        // until every available encoded format has failed.
+        func encodedInput() -> Self? {
+            if let file = Self.fileURL(from: pasteboard), let input = Self(url: file) { return input }
+            for type in [UTType.png, .jpeg, .heic, .tiff] {
+                let key = NSPasteboard.PasteboardType(type.identifier)
+                guard let bytes = pasteboard.data(forType: key) else { continue }
+                if let input = Self(data: bytes) { return input }
             }
+            return nil
         }
-        guard let data = NSImage(pasteboard: pasteboard)?.tiffRepresentation else { return nil }
-        self.init(data: data)
+        guard let input = encodedInput() ?? NSImage(pasteboard: pasteboard)?.tiffRepresentation
+            .flatMap({ Self(data: $0) }) else { return nil }
+        self = input
     }
 
     static func fileURL(from pasteboard: NSPasteboard) -> URL? {

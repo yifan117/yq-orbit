@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Unified refresh and routed keyboard commands through the focused action.
+// Modified by YQ Software Solutions on 2026-12-20. Grouped monitor lifetimes and unified completion of single-app quit requests.
 
 import AppKit
 import Carbon.HIToolbox
@@ -15,9 +16,7 @@ final class QuitAppsPanelController {
 
     private var panel: QuitAppsPanel?
     private var model: QuitAppsModel?
-    private var keyMonitor: Any?
-    private var localMonitor: Any?
-    private var globalMonitor: Any?
+    private var monitors: [Any] = []
     private var workspaceObservers: [NSObjectProtocol] = []
     private var rowsSubscription: AnyCancellable?
     private var typedPrefix = ""
@@ -101,15 +100,11 @@ final class QuitAppsPanelController {
     }
 
     func close() {
-        for monitor in [keyMonitor, localMonitor, globalMonitor].compactMap({ $0 }) {
-            NSEvent.removeMonitor(monitor)
-        }
-        keyMonitor = nil
-        localMonitor = nil
-        globalMonitor = nil
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        monitors.removeAll()
         let center = NSWorkspace.shared.notificationCenter
-        for observer in workspaceObservers { center.removeObserver(observer) }
-        workspaceObservers = []
+        workspaceObservers.forEach { center.removeObserver($0) }
+        workspaceObservers.removeAll()
         rowsSubscription = nil
         typedPrefix = ""
         panel?.orderOut(nil)
@@ -130,12 +125,11 @@ final class QuitAppsPanelController {
     private func quitOne(_ pid: pid_t) {
         guard let model, !model.quitting.contains(pid) else { return }
         model.quitting.insert(pid)
-        guard QuickTogglesService.shared.quitApp(pid: pid) else {
-            model.quitting.remove(pid)
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.quitSettleDelay) { [weak model] in
-            model?.quitting.remove(pid)
+        let settle: () -> Void = { [weak model] in model?.quitting.remove(pid) }
+        if QuickTogglesService.shared.quitApp(pid: pid) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.quitSettleDelay) { settle() }
+        } else {
+            settle()
         }
     }
 
@@ -220,20 +214,21 @@ final class QuitAppsPanelController {
     }
 
     private func installMonitors(for panel: NSPanel) {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        let keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.window === panel else { return event }
             self?.handleKey(event)
             return nil
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+        let local = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
             if event.window !== self?.panel { self?.close() }
             return event
         }
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            if !AssistiveKeyboard.ownsCocoaPoint(NSEvent.mouseLocation) { self?.close() }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+            guard !AssistiveKeyboard.ownsCocoaPoint(NSEvent.mouseLocation) else { return }
+            self?.close()
         }
+        monitors = [keys, local, global].compactMap { $0 }
     }
 }
 

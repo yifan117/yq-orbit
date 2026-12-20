@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Indexed composite samples by image identity and geometry.
+// Modified by YQ Software Solutions on 2026-12-20. Centralise layer read margins and sample selection.
 
 import AppKit
 
@@ -116,17 +117,24 @@ extension ScreenshotRenderer {
         static func readRect(of annotation: ScreenshotSupport.Annotation,
                              textRuns: [CGRect]?, imageSize: CGSize) -> CGRect {
             let area = annotation.rect.standardized
-            switch annotation.blurStyle {
-            case .erase:
-                let runs = annotation.blurTextOnly
-                    ? ScreenshotSupport.blurTextRuns(in: area, from: textRuns) : []
-                return runs.reduce(area) { $0.union($1) }.integral.insetBy(dx: -8, dy: -8)
-            case .pixelate, .blur:
-                let block = CGFloat(ScreenshotSupport.pixelBlockSize(
-                    for: annotation.renderReferenceSize ?? imageSize, level: annotation.blurLevel))
-                let reach = block * (annotation.blurStyle == .blur ? 3 : 2)
-                return area.insetBy(dx: -reach, dy: -reach)
+            let margin: CGFloat
+            let region: CGRect
+            if annotation.blurStyle == .erase {
+                var envelope = area
+                if annotation.blurTextOnly {
+                    for run in ScreenshotSupport.blurTextRuns(in: area, from: textRuns) {
+                        envelope = envelope.union(run)
+                    }
+                }
+                region = envelope.integral
+                margin = 8
+            } else {
+                let reference = annotation.renderReferenceSize ?? imageSize
+                let side = ScreenshotSupport.pixelBlockSize(for: reference, level: annotation.blurLevel)
+                region = area
+                margin = CGFloat(side) * (annotation.blurStyle == .blur ? 3 : 2)
             }
+            return region.insetBy(dx: -margin, dy: -margin)
         }
 
         /// Starts a redraw. An erase sample holds a copy of the canvas its
@@ -183,19 +191,16 @@ extension ScreenshotRenderer {
                     base: base, images: images, region: key.region)
             else { return nil }
             var sources = BlurSources()
-            switch key.style {
-            case .pixelate:
-                guard let sample = ScreenshotRenderer.pixelatedImage(
-                    from: composite, level: key.level, referenceSize: key.referenceSize) else { return nil }
-                sources.mosaics = [key.level: sample]
-            case .blur:
-                guard let sample = ScreenshotRenderer.softBlurredImage(
-                    from: composite, level: key.level, referenceSize: key.referenceSize) else { return nil }
-                sources.softBlurs = [key.level: sample]
-            case .erase:
+            if key.style == .erase {
                 sources.image = composite
                 sources.imageOrigin = key.region?.origin ?? .zero
                 sources.eraseCache = EraseCache()
+            } else {
+                let mosaic = key.style == .pixelate
+                let sample = mosaic ? ScreenshotRenderer.pixelatedImage : ScreenshotRenderer.softBlurredImage
+                guard let image = sample(composite, key.level, key.referenceSize) else { return nil }
+                if mosaic { sources.mosaics[key.level] = image }
+                else { sources.softBlurs[key.level] = image }
             }
             return sources
         }

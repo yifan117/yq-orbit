@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Reworked tab recovery, Markdown grouping and UTF-16 editing.
 
 import Foundation
 
@@ -103,56 +104,56 @@ struct ScratchpadDocument: Codable, Equatable {
     }
 
     func sanitized(defaultName: String) -> ScratchpadDocument {
-        var seen = Set<UUID>()
-        var cleanPads: [ScratchpadPad] = []
-        for pad in pads.prefix(Self.maximumPadCount) where seen.insert(pad.id).inserted {
-            let fallback = ScratchpadSupport.nextPadName(defaultName: defaultName,
-                                                         existingNames: cleanPads.map(\.name))
-            let name = ScratchpadSupport.sanitizedPadName(pad.name)
-            cleanPads.append(ScratchpadPad(id: pad.id,
-                                           name: name.isEmpty ? fallback : name,
-                                           text: pad.text,
-                                           modifiedAt: pad.text.isEmpty ? nil : pad.modifiedAt))
+        var result = ScratchpadDocument(pads: [], selectedID: selectedID)
+        var accepted = Set<UUID>()
+        for var pad in pads.prefix(Self.maximumPadCount) {
+            guard accepted.insert(pad.id).inserted else { continue }
+            pad.name = ScratchpadSupport.sanitizedPadName(pad.name)
+            if pad.name.isEmpty {
+                pad.name = ScratchpadSupport.nextPadName(defaultName: defaultName,
+                                                         existingNames: result.pads.map(\.name))
+            }
+            if pad.text.isEmpty { pad.modifiedAt = nil }
+            result.pads.append(pad)
         }
-        guard !cleanPads.isEmpty else { return .initial(defaultName: defaultName) }
-        let selection = cleanPads.contains(where: { $0.id == selectedID })
-            ? selectedID : cleanPads[0].id
-        return ScratchpadDocument(pads: cleanPads, selectedID: selection)
+        guard let first = result.pads.first else { return .initial(defaultName: defaultName) }
+        if !accepted.contains(selectedID) { result.selectedID = first.id }
+        return result
     }
 
     func addingPad(defaultName: String, id: UUID = UUID()) -> ScratchpadDocument? {
         guard pads.count < Self.maximumPadCount else { return nil }
-        var next = self
-        let name = ScratchpadSupport.nextPadName(defaultName: defaultName,
-                                                 existingNames: pads.map(\.name))
-        next.pads.append(ScratchpadPad(id: id, name: name, text: "", modifiedAt: nil))
-        next.selectedID = id
-        return next
+        let name = ScratchpadSupport.nextPadName(defaultName: defaultName, existingNames: pads.map(\.name))
+        let empty = ScratchpadPad(id: id, name: name, text: "", modifiedAt: nil)
+        return Self(pads: pads + [empty], selectedID: id)
     }
 
     func selecting(_ id: UUID) -> ScratchpadDocument? {
-        guard pads.contains(where: { $0.id == id }) else { return nil }
-        var next = self
-        next.selectedID = id
-        return next
+        pads.contains { $0.id == id } ? Self(pads: pads, selectedID: id) : nil
+    }
+
+    private func editingPad(_ id: UUID, change: (inout Self, Int) -> Void) -> Self? {
+        guard let position = pads.firstIndex(where: { $0.id == id }) else { return nil }
+        var updated = self
+        change(&updated, position)
+        return updated
     }
 
     func renaming(_ id: UUID, to proposedName: String) -> ScratchpadDocument? {
-        let name = ScratchpadSupport.sanitizedPadName(proposedName)
-        guard !name.isEmpty, let index = pads.firstIndex(where: { $0.id == id }) else { return nil }
-        var next = self
-        next.pads[index].name = name
-        return next
+        let title = ScratchpadSupport.sanitizedPadName(proposedName)
+        guard !title.isEmpty else { return nil }
+        return editingPad(id) { $0.pads[$1].name = title }
     }
 
     func removing(_ id: UUID) -> ScratchpadDocument? {
-        guard pads.count > 1, let index = pads.firstIndex(where: { $0.id == id }) else { return nil }
-        var next = self
-        next.pads.remove(at: index)
-        if selectedID == id {
-            next.selectedID = next.pads[min(index, next.pads.count - 1)].id
+        guard pads.count > 1 else { return nil }
+        return editingPad(id) { document, position in
+            if id == selectedID {
+                let neighbour = position + 1 == pads.count ? position - 1 : position + 1
+                document.selectedID = pads[neighbour].id
+            }
+            document.pads.remove(at: position)
         }
-        return next
     }
 
     mutating func updateSelectedText(_ text: String, modifiedAt: Date) {
@@ -194,20 +195,14 @@ enum ScratchpadFocusedShortcut {
                        shift: Bool = false,
                        canCreatePad: Bool,
                        canClosePad: Bool) -> Action? {
-        guard commandOnly else { return nil }
-        switch charactersIgnoringModifiers?.lowercased() {
-        case "g":
-            return shift ? .findPrevious : .findNext
-        case _ where shift:
-            return nil
-        case "t":
-            return canCreatePad ? .createPad : nil
-        case "w":
-            return canClosePad ? .closeSelectedPad : .hidePad
-        case "f":
-            return .find
-        default:
-            return nil
+        guard commandOnly, let key = charactersIgnoringModifiers?.lowercased() else { return nil }
+        if shift { return key == "g" ? .findPrevious : nil }
+        switch key {
+        case "t" where canCreatePad: return .createPad
+        case "w": return canClosePad ? .closeSelectedPad : .hidePad
+        case "f": return .find
+        case "g": return .findNext
+        default: return nil
         }
     }
 }
@@ -251,67 +246,45 @@ enum ScratchpadSupport {
             interpretedSyntax: .full,
             failurePolicy: .returnPartiallyParsedIfPossible,
             appliesSourcePositionAttributes: true)
-        guard let parsed = try? AttributedString(markdown: text, options: options) else {
-            return [ScratchpadMarkdownBlock(kind: .paragraph,
-                                            containerID: nil,
-                                            text: AttributedString(text))]
+        guard let parsed = try? AttributedString(markdown: text, options: options),
+              !parsed.runs.isEmpty else {
+            return [.init(kind: .paragraph, containerID: nil, text: AttributedString(text))]
         }
 
-        var blocks: [ScratchpadMarkdownBlock] = []
-        var currentID: Int?
-        var currentKind = ScratchpadMarkdownBlock.Kind.paragraph
-        var currentContainerID: Int?
-        var currentQuoteDepth = 0
-        var currentText = AttributedString()
+        // Runs in the same block can have different inline styles. Slice the
+        // original once per block so every run keeps its source location.
+        let starts = lineStarts(in: text)
+        var blocks = [ScratchpadMarkdownBlock]()
+        let runs = parsed.runs
+        var cursor = runs.startIndex
+        while cursor != runs.endIndex {
+            let first = runs[cursor]
+            let components = first.presentationIntent?.components ?? []
+            let identity = components.first?.identity ?? 0
+            repeat {
+                runs.formIndex(after: &cursor)
+            } while cursor != runs.endIndex && (runs[cursor].presentationIntent?.components.first?.identity ?? 0) == identity
 
-        func finishBlock() {
-            guard currentID != nil else { return }
-            if currentKind == .code {
-                while currentText.characters.last?.isNewline == true {
-                    currentText.characters.removeLast()
-                }
+            let end = cursor == runs.endIndex ? parsed.endIndex : runs[cursor].range.lowerBound
+            var span = AttributedString(parsed[first.range.lowerBound..<end])
+            let style = markdownBlockPresentation(components)
+            if style.kind == .code {
+                while span.characters.last?.isNewline == true { span.characters.removeLast() }
             }
-            blocks.append(ScratchpadMarkdownBlock(kind: currentKind,
-                                                  containerID: currentContainerID,
-                                                  text: currentText,
-                                                  quoteDepth: currentQuoteDepth))
-            currentText = AttributedString()
+            let block = ScratchpadMarkdownBlock(kind: style.kind, containerID: style.containerID,
+                                                text: span, quoteDepth: style.quoteDepth)
+            blocks.append(withTask(block, in: text, lineStarts: starts))
         }
-
-        for run in parsed.runs {
-            let components = run.presentationIntent?.components ?? []
-            let blockID = components.first?.identity ?? 0
-            if blockID != currentID {
-                finishBlock()
-                currentID = blockID
-                let presentation = markdownBlockPresentation(components)
-                currentKind = presentation.kind
-                currentContainerID = presentation.containerID
-                currentQuoteDepth = presentation.quoteDepth
-            }
-            currentText.append(AttributedString(parsed[run.range]))
-        }
-        finishBlock()
-        let lineStarts = lineStarts(in: text)
-        blocks = blocks.map { withTask($0, in: text, lineStarts: lineStarts) }
-
-        return blocks.isEmpty
-            ? [ScratchpadMarkdownBlock(kind: .paragraph,
-                                       containerID: nil,
-                                       text: AttributedString(text))]
-            : blocks
+        return blocks
     }
 
     /// The checkbox opening a list item's text: `[ ]`, `[x]` or `[X]`, and
     /// the bare `[]` that is easy to type, followed by a space or the end.
     private static func taskMarker(in text: String) -> (checked: Bool, length: Int)? {
-        let characters = Array(text.prefix(4))
-        func closes(_ at: Int) -> Bool { characters.count == at || characters[at] == " " || characters[at] == "\t" }
-        guard characters.first == "[" else { return nil }
-        if characters.count > 1, characters[1] == "]", closes(2) { return (false, 2) }
-        if characters.count > 2, characters[2] == "]", closes(3) {
-            if characters[1] == " " { return (false, 3) }
-            if characters[1] == "x" || characters[1] == "X" { return (true, 3) }
+        for token in ["[]", "[ ]", "[x]", "[X]"] where text.hasPrefix(token) {
+            let separator = text.dropFirst(token.count).first
+            guard separator == nil || separator == " " || separator == "\t" else { return nil }
+            return (token.lowercased() == "[x]", token.count)
         }
         return nil
     }
@@ -322,76 +295,76 @@ enum ScratchpadSupport {
     /// line a box belongs to. Source positions leave the block here.
     private static func withTask(_ block: ScratchpadMarkdownBlock, in source: String,
                                  lineStarts: [String.Index]) -> ScratchpadMarkdownBlock {
-        var text = block.text
-        let first = text.runs.first
-        text.markdownSourcePosition = nil
-        let plain = ScratchpadMarkdownBlock(kind: block.kind, containerID: block.containerID, text: text,
-                                            quoteDepth: block.quoteDepth)
-        // The box has to open the item as plain text: `[ ]` in code or
-        // emphasis is only text, and so is an escaped or encoded bracket,
-        // which reads the same but leaves no box where its run starts.
-        guard case .unorderedListItem(let depth) = block.kind,
-              let first, first.inlinePresentationIntent == nil, first.link == nil,
-              let position = first.markdownSourcePosition,
-              // The parser's line and UTF-8 column, read against lines
-              // counted here. Foundation's own conversion slips a line after
-              // a lazy continuation line or a NUL, and its NSRange variant
-              // after every CRLF.
-              position.startLine >= 1, position.startLine <= lineStarts.count, position.startColumn >= 1,
-              let start = source.utf8.index(lineStarts[position.startLine - 1],
-                                            offsetBy: position.startColumn - 1,
-                                            limitedBy: source.utf8.endIndex),
-              let marker = taskMarker(in: String(text.characters))
-        else { return plain }
-        // A position that still lands elsewhere, as one after a NUL on the
-        // item's own line does, must not reach a box of the same shape, so
-        // the text there has to read as the run does, up to the first escape
-        // or entity the parser resolved.
-        let run = String(block.text[first.range].characters)
-        guard run.hasPrefix(source[start...].prefix(run.count).prefix { !"\\&\u{0}".contains($0) })
-        else { return plain }
-        let box = NSRange(start..<start, in: source).location
-        guard let written = taskBox(at: box, in: source),
-              written.checked == marker.checked, written.length == marker.length else { return plain }
-        let opening = text.characters.startIndex
-        var end = text.characters.index(opening, offsetBy: marker.length)
-        if end < text.characters.endIndex, text.characters[end] == " " || text.characters[end] == "\t" {
-            end = text.characters.index(after: end)
+        var display = block.text
+        display.markdownSourcePosition = nil
+        func rendered(_ kind: ScratchpadMarkdownBlock.Kind) -> ScratchpadMarkdownBlock {
+            .init(kind: kind, containerID: block.containerID, text: display, quoteDepth: block.quoteDepth)
         }
-        text.removeSubrange(opening..<end)
-        return ScratchpadMarkdownBlock(kind: .taskListItem(depth: depth, checked: marker.checked, box: box),
-                                       containerID: block.containerID, text: text, quoteDepth: block.quoteDepth)
+        guard case .unorderedListItem(let depth) = block.kind,
+              let marker = taskMarker(in: String(display.characters.prefix(4))),
+              let offset = sourceBox(for: block.text, in: source, starts: lineStarts),
+              let original = taskBox(at: offset, in: source),
+              original.checked == marker.checked, original.length == marker.length else {
+            return rendered(block.kind)
+        }
+
+        let characters = display.characters
+        let separator = characters.index(characters.startIndex, offsetBy: marker.length)
+        var end = separator
+        if separator != characters.endIndex, [" ", "\t"].contains(characters[separator]) {
+            end = characters.index(after: separator)
+        }
+        display.removeSubrange(characters.startIndex..<end)
+        return rendered(.taskListItem(depth: depth, checked: original.checked, box: offset))
+    }
+
+    private static func sourceBox(for item: AttributedString, in source: String, starts: [String.Index]) -> Int? {
+        // Code, emphasis and links can display literal boxes without being tasks.
+        guard let run = item.runs.first, run.inlinePresentationIntent == nil, run.link == nil,
+              let position = run.markdownSourcePosition else { return nil }
+        // Foundation reports one-based UTF-8 columns. Resolve them against
+        // the source before making the UTF-16 range used by AppKit.
+        let row = position.startLine - 1
+        let column = position.startColumn - 1
+        guard starts.indices.contains(row), column >= 0,
+              let start = source.utf8.index(starts[row], offsetBy: column, limitedBy: source.endIndex) else {
+            return nil
+        }
+        // Lazy continuation lines and NULs can shift the reported location.
+        // Check the literal part before the first escape, entity or NUL.
+        let rendered = String(item[run.range].characters)
+        let raw = source[start...].prefix(rendered.count)
+        let literal = raw.prefix { $0 != "\\" && $0 != "&" && $0 != "\u{0}" }
+        return rendered.hasPrefix(literal) ? NSRange(start..<start, in: source).location : nil
     }
 
     /// Where each line of `text` starts, ending lines at \n, \r\n and a lone
     /// \r, as the Markdown parser does.
     private static func lineStarts(in text: String) -> [String.Index] {
-        let bytes = text.utf8
-        var starts = [bytes.startIndex]
-        var index = bytes.startIndex
-        while index < bytes.endIndex {
-            let byte = bytes[index]
-            index = bytes.index(after: index)
-            guard byte == UInt8(ascii: "\n") || byte == UInt8(ascii: "\r") else { continue }
-            if byte == UInt8(ascii: "\r"), index < bytes.endIndex, bytes[index] == UInt8(ascii: "\n") {
-                index = bytes.index(after: index)
+        // Swift treats a CRLF pair as a single Character.
+        var offsets = [text.startIndex]
+        for i in text.indices {
+            switch text[i] {
+            case "\r", "\n", "\r\n": offsets.append(text.index(after: i))
+            default: break
             }
-            starts.append(index)
         }
-        return starts
+        return offsets
     }
 
     /// The box whose `[` sits at UTF-16 offset `box` of `text`: `[ ]`, `[x]`,
     /// `[X]` or the bare `[]`, or nil when no box starts there.
     private static func taskBox(at box: Int, in text: String) -> (checked: Bool, length: Int)? {
-        let text = text as NSString
-        func character(_ offset: Int) -> String? {
-            box + offset < text.length ? text.substring(with: NSRange(location: box + offset, length: 1)) : nil
+        let units = text as NSString
+        guard box >= 0, units.length - box >= 2, units.character(at: box) == 91 else { return nil }
+        let middle = units.character(at: box + 1)
+        if middle == 93 { return (false, 2) }
+        guard units.length - box >= 3, units.character(at: box + 2) == 93 else { return nil }
+        switch middle {
+        case 32: return (false, 3)
+        case 88, 120: return (true, 3)
+        default: return nil
         }
-        guard box >= 0, character(0) == "[" else { return nil }
-        if character(1) == "]" { return (false, 2) }
-        guard let mark = character(1), [" ", "x", "X"].contains(mark), character(2) == "]" else { return nil }
-        return (mark != " ", 3)
     }
 
     static let taskScheme = "yqutilities-task"
@@ -416,32 +389,30 @@ enum ScratchpadSupport {
         let plain = (range: selection, replacement: "\n", caret: selection.location + 1)
         let whole = text as NSString
         guard selection.length == 0, selection.location <= whole.length, let listMarker else { return plain }
-        let line = whole.lineRange(for: NSRange(location: selection.location, length: 0))
-        var content = line
-        while content.length > 0, "\n\r".contains(whole.substring(with: NSRange(location: NSMaxRange(content) - 1, length: 1))) {
-            content.length -= 1
+        let line = whole.lineRange(for: selection)
+        var end = NSMaxRange(line)
+        while end > line.location, [10, 13].contains(whole.character(at: end - 1)) { end -= 1 }
+        let content = NSRange(location: line.location, length: end - line.location)
+        let value = whole.substring(with: content)
+        guard let match = listMarker.firstMatch(in: value, range: NSRange(location: 0, length: value.utf16.count)),
+              selection.location - line.location >= match.range.length else { return plain }
+
+        let source = value as NSString
+        if selection.location == end,
+           source.substring(from: match.range.length).trimmingCharacters(in: .whitespaces).isEmpty {
+            return (content, "", line.location)
         }
-        let lineText = whole.substring(with: content)
-        guard let match = listMarker.firstMatch(in: lineText, range: NSRange(location: 0, length: (lineText as NSString).length))
-        else { return plain }
-        let markerEnd = content.location + match.range.length
-        guard selection.location >= markerEnd else { return plain }
-        let lineNS = lineText as NSString
-        let prefix = lineNS.substring(with: match.range(at: 1))
-        let marker = lineNS.substring(with: match.range(at: 2))
-        let spacing = lineNS.substring(with: match.range(at: 3))
-        let hasBox = match.range(at: 4).location != NSNotFound
-        if selection.location == NSMaxRange(content), match.range.length == lineNS.length || lineNS.substring(from: match.range.length).trimmingCharacters(in: .whitespaces).isEmpty {
-            // An empty item: the list ends, and the marker goes.
-            return (content, "", content.location)
+
+        // Reuse the matched leader exactly, replacing only the counter and task.
+        let bullet = match.range(at: 2)
+        var leader = source.substring(to: NSMaxRange(match.range(at: 3)))
+        let counter = source.substring(with: bullet).dropLast()
+        if let number = Int(counter), number < Int.max {
+            let digits = NSRange(location: bullet.location, length: bullet.length - 1)
+            leader = (leader as NSString).replacingCharacters(in: digits, with: String(number + 1))
         }
-        var next = marker
-        // The largest number has no next one; its item repeats it.
-        if let digits = Int(marker.dropLast()), digits < Int.max, let delimiter = marker.last {
-            next = "\(digits + 1)\(delimiter)"
-        }
-        let replacement = "\n" + prefix + next + spacing + (hasBox ? "[ ] " : "")
-        return (selection, replacement, selection.location + (replacement as NSString).length)
+        if match.range(at: 4).location != NSNotFound { leader += "[ ] " }
+        return (selection, "\n" + leader, selection.location + 1 + leader.utf16.count)
     }
 
     /// Whether `before`, the text of a line up to the caret, ends with the
@@ -458,52 +429,42 @@ enum ScratchpadSupport {
     private static func markdownBlockPresentation(
         _ components: [PresentationIntent.IntentType]
     ) -> (kind: ScratchpadMarkdownBlock.Kind, containerID: Int?, quoteDepth: Int) {
-        var listDepth = 0
-        var listIsOrdered: Bool?
-        var listOrdinal = 1
-        var quoteDepth = 0
-        // Components run from the innermost out, so a quote met after a list
-        // holds that list, and its items keep the quote around their marker.
-        var listQuoteDepth = 0
-        var containerID: Int?
-
-        for component in components {
+        // Walk from the outer container towards the text. Each inner
+        // list supersedes the previous list style and freezes its quote depth.
+        var outer: Int?
+        var quotes = 0
+        var lists = 0
+        var enclosingQuotes = 0
+        var numbered = false
+        var ordinal: Int?
+        var special: ScratchpadMarkdownBlock.Kind?
+        for component in components.reversed() {
             switch component.kind {
-            case .header(let level):
-                return (.heading(level), nil, 0)
-            case .codeBlock:
-                return (.code, nil, 0)
-            case .thematicBreak:
-                return (.thematicBreak, nil, 0)
-            case .listItem(let ordinal):
-                if listDepth == 0 { listOrdinal = ordinal }
-            case .orderedList:
-                listDepth += 1
-                if listIsOrdered == nil { listIsOrdered = true }
-                containerID = component.identity
-            case .unorderedList:
-                listDepth += 1
-                if listIsOrdered == nil { listIsOrdered = false }
-                containerID = component.identity
+            case .header(let level): special = .heading(level)
+            case .codeBlock: special = .code
+            case .thematicBreak: special = .thematicBreak
             case .blockQuote:
-                quoteDepth += 1
-                if listDepth > 0 { listQuoteDepth += 1 }
-                containerID = component.identity
-            case .paragraph, .table, .tableHeaderRow, .tableRow, .tableCell:
-                break
-            @unknown default:
-                break
+                quotes += 1
+                outer = outer ?? component.identity
+            case .listItem(let number):
+                ordinal = ordinal ?? number
+            case .orderedList, .unorderedList:
+                lists += 1
+                outer = outer ?? component.identity
+                enclosingQuotes = quotes
+                ordinal = nil
+                if case .orderedList = component.kind { numbered = true } else { numbered = false }
+            default: continue
             }
         }
-
-        if listIsOrdered == true {
-            return (.orderedListItem(ordinal: listOrdinal, depth: max(1, listDepth)), containerID, listQuoteDepth)
+        if let special { return (special, nil, 0) }
+        guard lists > 0 else {
+            return (quotes == 0 ? .paragraph : .quote(depth: quotes), outer, 0)
         }
-        if listIsOrdered == false {
-            return (.unorderedListItem(depth: max(1, listDepth)), containerID, listQuoteDepth)
-        }
-        if quoteDepth > 0 { return (.quote(depth: quoteDepth), containerID, 0) }
-        return (.paragraph, nil, 0)
+        let style: ScratchpadMarkdownBlock.Kind = numbered
+            ? .orderedListItem(ordinal: ordinal ?? 1, depth: lists)
+            : .unorderedListItem(depth: lists)
+        return (style, outer, enclosingQuotes)
     }
 
     static func sanitizedPadName(_ name: String) -> String {
@@ -514,13 +475,10 @@ enum ScratchpadSupport {
     static func nextPadName(defaultName: String, existingNames: [String]) -> String {
         let base = sanitizedPadName(defaultName)
         let safeBase = base.isEmpty ? "Scratchpad" : base
-        let used = Set(existingNames)
-        let firstName = "\(safeBase) 1"
-        guard used.contains(safeBase) || used.contains(firstName) else { return firstName }
-        for number in 2...ScratchpadDocument.maximumPadCount where !used.contains("\(safeBase) \(number)") {
-            return "\(safeBase) \(number)"
-        }
-        return "\(safeBase) \(existingNames.count + 1)"
+        var reserved = Set(existingNames)
+        if reserved.contains(safeBase) { reserved.insert(safeBase + " 1") }
+        let available = (1...ScratchpadDocument.maximumPadCount).first { !reserved.contains("\(safeBase) \($0)") }
+        return "\(safeBase) \(available ?? (existingNames.count + 1))"
     }
 
     static func requiresCloseConfirmation(_ pad: ScratchpadPad) -> Bool {
@@ -621,37 +579,24 @@ extension ScratchpadSupport {
     static func edit(applying mark: ScratchpadMark,
                      to text: String,
                      selection: NSRange) -> ScratchpadMarkEdit {
-        let ns = text as NSString
-        let location = min(max(selection.location, 0), ns.length)
-        let length = min(max(selection.length, 0), ns.length - location)
-        var safe = NSRange(location: location, length: length)
-        if mark == .link {
-            return linkEdit(in: ns, selection: safe)
-        }
-        // A drag across words picks up the space after them, and Markdown will
-        // not close a mark against a space, so "**word **" would never render.
-        if mark.wrap != nil {
-            safe = trimmingSpace(from: safe, in: ns)
-        }
-        if mark == .italic {
-            return italicEdit(in: ns, selection: safe)
-        }
-        if let wrap = mark.wrap {
-            return inlineEdit(wrap: wrap, in: ns, selection: safe)
-        }
-        return linePrefixEdit(mark: mark, in: ns, selection: safe)
-    }
+        let source = text as NSString
+        let start = max(0, min(source.length, selection.location))
+        let range = NSRange(location: start, length: max(0, min(source.length - start, selection.length)))
+        if mark == .link { return linkEdit(in: source, selection: range) }
+        guard let token = mark.wrap else { return linePrefixEdit(mark: mark, in: source, selection: range) }
 
-    private static func trimmingSpace(from selection: NSRange, in ns: NSString) -> NSRange {
-        func isSpace(_ unit: unichar) -> Bool {
-            UnicodeScalar(unit).map(CharacterSet.whitespacesAndNewlines.contains) ?? false
+        // Inspect individual UTF-16 units, including partial surrogate
+        // selections that a character-based search cannot round-trip.
+        func ink(_ offset: Int) -> Bool {
+            guard let scalar = UnicodeScalar(source.character(at: offset)) else { return true }
+            return !CharacterSet.whitespacesAndNewlines.contains(scalar)
         }
-        var start = selection.location
-        var end = selection.location + selection.length
-        while start < end, isSpace(ns.character(at: start)) { start += 1 }
-        while end > start, isSpace(ns.character(at: end - 1)) { end -= 1 }
-        // Nothing but space selected: there are no words to keep the marks on.
-        return start == end ? selection : NSRange(location: start, length: end - start)
+        let offsets = start..<NSMaxRange(range)
+        var words = range
+        if let first = offsets.first(where: ink), let last = offsets.last(where: ink) {
+            words = NSRange(location: first, length: last - first + 1)
+        }
+        return inlineEdit(wrap: token, in: source, selection: words)
     }
 
     /// What a link needs next is the address, so it goes in as a placeholder
@@ -661,29 +606,17 @@ extension ScratchpadSupport {
     static let linkPlaceholder = "url"
 
     private static func linkEdit(in ns: NSString, selection: NSRange) -> ScratchpadMarkEdit {
-        // A second click means here what it means for every other mark: take it
-        // back off. The first click leaves the address selected, not the whole
-        // link, so the link has to be recognised from anywhere inside it.
-        if let existing = enclosingLink(in: ns, selection: selection) {
-            if existing.isImage {
-                return ScratchpadMarkEdit(range: selection,
-                                          replacement: ns.substring(with: selection),
-                                          selection: selection)
-            }
-            let label = ns.substring(with: existing.label)
-            return ScratchpadMarkEdit(
-                range: existing.whole,
-                replacement: label,
-                selection: NSRange(location: existing.whole.location,
-                                   length: (label as NSString).length))
+        guard let existing = enclosingLink(in: ns, selection: selection) else {
+            let prefix = "[" + ns.substring(with: selection) + "]("
+            let address = NSRange(location: selection.location + prefix.utf16.count, length: linkPlaceholder.utf16.count)
+            return .init(range: selection, replacement: prefix + linkPlaceholder + ")", selection: address)
         }
-        let selected = ns.substring(with: selection)
-        let opening = (selected as NSString).length + 3   // "[" + text + "]("
-        return ScratchpadMarkEdit(
-            range: selection,
-            replacement: "[\(selected)](\(linkPlaceholder))",
-            selection: NSRange(location: selection.location + opening,
-                               length: (linkPlaceholder as NSString).length))
+        guard !existing.isImage else {
+            return .init(range: selection, replacement: ns.substring(with: selection), selection: selection)
+        }
+        let label = ns.substring(with: existing.label)
+        let words = NSRange(location: existing.whole.location, length: label.utf16.count)
+        return .init(range: existing.whole, replacement: label, selection: words)
     }
 
     /// The link the selection sits in, with the range of its words. A caret has
@@ -691,88 +624,84 @@ extension ScratchpadSupport {
     /// someone is about to write a new link, not undo the one behind them.
     private static func enclosingLink(in ns: NSString,
                                       selection: NSRange) -> (whole: NSRange, label: NSRange, isImage: Bool)? {
-        var start = 0
-        while start < ns.length {
-            defer { start += 1 }
-            guard ns.character(at: start) == 91, !isEscaped(start, in: ns) else { continue }
-            var labelEnd = start + 1
-            var brackets = 1
-            while labelEnd < ns.length, brackets > 0 {
-                if !isEscaped(labelEnd, in: ns) {
-                    if ns.character(at: labelEnd) == 91 { brackets += 1 }
-                    if ns.character(at: labelEnd) == 93 { brackets -= 1 }
-                }
-                labelEnd += 1
+        // Pair the two delimiter families independently, including nested
+        // pairs in malformed input. The earliest enclosing label wins.
+        var square = [Int]()
+        var round = [Int]()
+        var pairs = [Int: Int]()
+        var images = Set<Int>()
+        var escaped = false
+        for index in 0..<ns.length {
+            if escaped {
+                escaped = false
+                continue
             }
-            guard brackets == 0, labelEnd < ns.length,
-                  ns.character(at: labelEnd) == 40 else { continue }
-            var end = labelEnd + 1
-            var parentheses = 1
-            while end < ns.length, parentheses > 0 {
-                if !isEscaped(end, in: ns) {
-                    if ns.character(at: end) == 40 { parentheses += 1 }
-                    if ns.character(at: end) == 41 { parentheses -= 1 }
-                }
-                end += 1
+            switch ns.character(at: index) {
+            case 92: escaped = true
+            case 33: images.insert(index + 1)
+            case 91: square.append(index)
+            case 40: round.append(index)
+            case 93:
+                if let open = square.popLast() { pairs[open] = index }
+            case 41:
+                if let open = round.popLast() { pairs[open] = index }
+            default: continue
             }
-            guard parentheses == 0 else { continue }
-            let whole = NSRange(location: start, length: end - start)
-            if selection.length == 0 {
-                guard selection.location > whole.location, selection.location < end else { continue }
-            } else {
-                guard selection.location >= whole.location,
-                      selection.location + selection.length <= end else { continue }
-            }
-            let isImage = start > 0 && ns.character(at: start - 1) == 33
-                && !isEscaped(start - 1, in: ns)
-            return (whole, NSRange(location: start + 1, length: labelEnd - start - 2), isImage)
+        }
+        let margin = selection.length == 0 ? 1 : 0
+        let limit = selection.location - margin
+        guard limit >= 0 else { return nil }
+        for open in 0...limit where ns.character(at: open) == 91 {
+            guard let close = pairs[open], close + 1 < ns.length,
+                  ns.character(at: close + 1) == 40, let end = pairs[close + 1],
+                  NSMaxRange(selection) + margin <= end + 1 else { continue }
+            let label = NSRange(location: open + 1, length: close - open - 1)
+            return (NSRange(location: open, length: end - open + 1), label, images.contains(open))
         }
         return nil
-    }
-
-    private static func isEscaped(_ index: Int, in ns: NSString) -> Bool {
-        var cursor = index
-        while cursor > 0, ns.character(at: cursor - 1) == 92 { cursor -= 1 }
-        return (index - cursor) % 2 == 1
     }
 
     private static func inlineEdit(wrap: String,
                                    in ns: NSString,
                                    selection: NSRange) -> ScratchpadMarkEdit {
-        let markerLength = (wrap as NSString).length
         let selected = ns.substring(with: selection)
-
-        // The markers sit inside the selection, which is what a selection
-        // dragged across the whole marked span looks like.
-        if selected.count >= wrap.count * 2,
-           selected.hasPrefix(wrap), selected.hasSuffix(wrap) {
-            let inner = String(selected.dropFirst(wrap.count).dropLast(wrap.count))
-            return existingInlineEdit(wrap: wrap, inner: inner,
-                                      whole: selection, selection: selection)
+        let width = wrap.utf16.count
+        let italic = wrap == "*"
+        func unmark(_ whole: NSRange, _ inner: String, single: Bool) -> ScratchpadMarkEdit {
+            if !italic || (single && inner.contains("*") && !inner.contains("**")) {
+                return existingInlineEdit(wrap: wrap, inner: inner, whole: whole, selection: selection)
+            }
+            if inner.contains("***") {
+                return .init(range: whole, replacement: ns.substring(with: whole), selection: selection)
+            }
+            return .init(range: whole, replacement: inner,
+                         selection: NSRange(location: whole.location, length: inner.utf16.count))
         }
 
-        // Or just outside it, which is where the second click lands: applying
-        // a mark leaves the inner text selected, not the markers.
-        let before = NSRange(location: selection.location - markerLength, length: markerLength)
-        let after = NSRange(location: selection.location + selection.length, length: markerLength)
-        if before.location >= 0,
-           after.location + after.length <= ns.length,
-           ns.substring(with: before) == wrap,
-           ns.substring(with: after) == wrap {
-            return existingInlineEdit(
-                wrap: wrap, inner: selected,
-                whole: NSRange(location: before.location,
-                               length: markerLength * 2 + selection.length),
-                selection: selection)
+        // Italic only owns a star on each side when both runs are odd.
+        if selected.hasPrefix(wrap), selected.hasSuffix(wrap) {
+            let left = italic ? selected.prefix { $0 == "*" }.count : width
+            let right = italic ? selected.reversed().prefix { $0 == "*" }.count : width
+            if selected.count >= left + right, !italic || (left % 2 == 1 && right % 2 == 1) {
+                let body = String(selected.dropFirst(width).dropLast(width))
+                return unmark(selection, body, single: left == 1 && right == 1)
+            }
         }
 
-        // With no selection the pair still goes in, with the caret between the
-        // halves, so the button can be clicked before the words are typed.
-        return ScratchpadMarkEdit(
-            range: selection,
-            replacement: wrap + selected + wrap,
-            selection: NSRange(location: selection.location + markerLength,
-                               length: selection.length))
+        let start = selection.location
+        let end = NSMaxRange(selection)
+        if start >= width, end + width <= ns.length,
+           ns.substring(with: NSRange(location: start - width, length: width)) == wrap,
+           ns.substring(with: NSRange(location: end, length: width)) == wrap {
+            let left = italic ? (0..<start).reversed().prefix { ns.character(at: $0) == 42 }.count : width
+            let right = italic ? (end..<ns.length).prefix { ns.character(at: $0) == 42 }.count : width
+            if !italic || (left % 2 == 1 && right % 2 == 1) {
+                let whole = NSRange(location: start - width, length: selection.length + 2 * width)
+                return unmark(whole, selected, single: left == 1 && right == 1)
+            }
+        }
+        return .init(range: selection, replacement: wrap + selected + wrap,
+                     selection: NSRange(location: start + width, length: selection.length))
     }
 
     /// Adjacent marked spans are not one wrapper. Joining their content under
@@ -780,162 +709,79 @@ extension ScratchpadSupport {
     /// Leave ambiguous or escaped delimiters alone rather than break the text.
     private static func existingInlineEdit(wrap: String, inner: String,
                                            whole: NSRange, selection: NSRange) -> ScratchpadMarkEdit {
-        let pieces = inner.components(separatedBy: wrap)
-        if pieces.count == 1 {
-            return ScratchpadMarkEdit(
-                range: whole, replacement: inner,
-                selection: NSRange(location: whole.location, length: (inner as NSString).length))
+        func replacing(_ text: String, wrapper: String) -> ScratchpadMarkEdit {
+            let words = NSRange(location: whole.location + wrapper.utf16.count, length: text.utf16.count)
+            return .init(range: whole, replacement: wrapper + text + wrapper, selection: words)
         }
-        let original = wrap + inner + wrap
-        let hasOtherMarkup = wrap == "`"
-            ? inner.hasPrefix("`") || inner.hasSuffix("`")
+        let segments = inner.components(separatedBy: wrap)
+        guard segments.count > 1 else { return replacing(inner, wrapper: "") }
+        let conflicting = wrap == "`"
+            ? inner.hasPrefix(wrap) || inner.hasSuffix(wrap)
             : inner.contains("`") || inner.contains("](")
-        guard (pieces.count - 1).isMultiple(of: 2),
-              !inner.contains("\\" + wrap), !hasOtherMarkup else {
-            return ScratchpadMarkEdit(range: whole, replacement: original, selection: selection)
+        if segments.count.isMultiple(of: 2) || conflicting || inner.contains("\\" + wrap) {
+            return .init(range: whole, replacement: wrap + inner + wrap, selection: selection)
         }
-        let joined = pieces.joined()
-        return ScratchpadMarkEdit(
-            range: whole, replacement: wrap + joined + wrap,
-            selection: NSRange(location: whole.location + (wrap as NSString).length,
-                               length: (joined as NSString).length))
+        return replacing(segments.joined(), wrapper: wrap)
     }
 
-    /// Italic's marker is a single star, which is also half of bold's pair, so
-    /// no one character says whether a star belongs to italic. What settles it
-    /// is how many stars run together: an odd run has an italic star on the
-    /// inside of however many bold pairs sit outside it. Reading one character
-    /// instead left a second click adding a pair rather than removing one, and
-    /// bold and italic together grew a star on every click.
-    private static func italicEdit(in ns: NSString, selection: NSRange) -> ScratchpadMarkEdit {
-        let selected = ns.substring(with: selection)
-        let leading = selected.prefix(while: { $0 == "*" }).count
-        let trailing = selected.reversed().prefix(while: { $0 == "*" }).count
+    private struct MarkLine {
+        let indent: String
+        let content: String
 
-        // The stars are inside the selection, which is what selecting the whole
-        // marked span looks like. Only the innermost pair is italic's.
-        if leading % 2 == 1, trailing % 2 == 1, selected.count > leading + trailing - 1 {
-            let inner = String(selected.dropFirst().dropLast())
-            if leading == 1, trailing == 1, inner.contains("*"), !inner.contains("**") {
-                return existingInlineEdit(wrap: "*", inner: inner,
-                                          whole: selection, selection: selection)
-            }
-            if inner.contains("***") {
-                return ScratchpadMarkEdit(range: selection, replacement: selected, selection: selection)
-            }
-            return ScratchpadMarkEdit(
-                range: selection,
-                replacement: inner,
-                selection: NSRange(location: selection.location,
-                                   length: (inner as NSString).length))
+        init(_ original: String) {
+            let whitespace = original.prefix { $0 == " " || $0 == "\t" }
+            indent = String(whitespace)
+            content = String(original[whitespace.endIndex...])
         }
 
-        // Or just outside it, which is where the second click lands, since the
-        // first leaves the words selected and the markers around them.
-        if starRun(in: ns, endingAt: selection.location) % 2 == 1,
-           starRun(in: ns, startingAt: selection.location + selection.length) % 2 == 1 {
-            let outer = NSRange(location: selection.location - 1, length: selection.length + 2)
-            if starRun(in: ns, endingAt: selection.location) == 1,
-               starRun(in: ns, startingAt: selection.location + selection.length) == 1,
-               selected.contains("*"), !selected.contains("**") {
-                return existingInlineEdit(wrap: "*", inner: selected,
-                                          whole: outer, selection: selection)
-            }
-            if selected.contains("***") {
-                return ScratchpadMarkEdit(range: outer,
-                                          replacement: ns.substring(with: outer),
-                                          selection: selection)
-            }
-            return ScratchpadMarkEdit(
-                range: outer,
-                replacement: selected,
-                selection: NSRange(location: outer.location, length: selection.length))
+        func step(for mark: ScratchpadMark) -> Int? {
+            if mark.isNumbered { return numberedPrefix(of: content) == nil ? nil : 0 }
+            return mark.lineCycle.firstIndex { content.hasPrefix($0) }
         }
-
-        return ScratchpadMarkEdit(
-            range: selection,
-            replacement: "*" + selected + "*",
-            selection: NSRange(location: selection.location + 1, length: selection.length))
-    }
-
-    private static func starRun(in ns: NSString, endingAt index: Int) -> Int {
-        var count = 0
-        var cursor = index - 1
-        while cursor >= 0, ns.substring(with: NSRange(location: cursor, length: 1)) == "*" {
-            count += 1
-            cursor -= 1
-        }
-        return count
-    }
-
-    private static func starRun(in ns: NSString, startingAt index: Int) -> Int {
-        var count = 0
-        var cursor = index
-        while cursor < ns.length, ns.substring(with: NSRange(location: cursor, length: 1)) == "*" {
-            count += 1
-            cursor += 1
-        }
-        return count
     }
 
     private static func linePrefixEdit(mark: ScratchpadMark,
                                        in ns: NSString,
                                        selection: NSRange) -> ScratchpadMarkEdit {
-        let cycle = mark.lineCycle
-        guard !cycle.isEmpty else {
-            return ScratchpadMarkEdit(range: selection, replacement: "", selection: selection)
-        }
-        let lineRange = ns.lineRange(for: selection)
-        let block = ns.substring(with: lineRange)
-        // lineRange keeps the line terminator. Splitting with it still attached
-        // invents a trailing empty line that would collect a prefix of its own.
-        let terminator = block.hasSuffix("\n") ? "\n" : ""
-        let body = terminator.isEmpty ? block : String(block.dropLast())
-        let lines = body.components(separatedBy: "\n")
+        let affected = ns.lineRange(for: selection)
+        let original = ns.substring(with: affected)
+        let terminated = original.hasSuffix("\n")
+        let body = terminated ? String(original.dropLast()) : original
+        let lines = body.components(separatedBy: "\n").map(MarkLine.init)
 
-        // Indentation is what nests a list, so the mark goes after it and the
-        // line keeps its depth rather than growing "-   - text".
-        func indent(of line: String) -> Substring { line.prefix(while: { $0 == " " || $0 == "\t" }) }
-        // Blank lines are skipped rather than marked, except in a pad that is
-        // blank altogether, where the click is how the first line gets started.
-        let written = lines.map { String($0.dropFirst(indent(of: $0).count)) }.filter { !$0.isEmpty }
-        // Where the lines already sit in the cycle, and so what the click
-        // means. Past the last step the mark comes off, so a button clicked
-        // until something looks right always has an empty rung to land on.
-        let step: Int?
-        if mark.isNumbered {
-            step = !written.isEmpty && written.allSatisfy { numberedPrefix(of: $0) != nil } ? 0 : nil
-        } else {
-            step = cycle.firstIndex { prefix in
-                !written.isEmpty && written.allSatisfy { $0.hasPrefix(prefix) }
+        // Advance only when every written line shares the same step.
+        let written = lines.filter { !$0.content.isEmpty }
+        var step = 0
+        if let current = written.first?.step(for: mark),
+           written.dropFirst().allSatisfy({ $0.step(for: mark) == current }) {
+            step = current + 1
+        }
+        let cycle = mark.lineCycle
+        let prefix = cycle.indices.contains(step) ? cycle[step] : ""
+        var number = 1
+        var output = ""
+        var firstChange = 0
+        for (i, line) in lines.enumerated() {
+            if i > 0 { output += "\n" }
+            output += line.indent
+            if lines.count == 1 || !line.content.isEmpty {
+                if mark.isNumbered && !prefix.isEmpty {
+                    output += "\(number). "
+                    number += 1
+                } else {
+                    output += prefix
+                }
+                output += strippingLineMark(from: line.content)
+            }
+            if i == 0 {
+                firstChange = output.utf16.count - line.indent.utf16.count - line.content.utf16.count
             }
         }
-        let next = step.map { $0 + 1 < cycle.count ? cycle[$0 + 1] : "" } ?? cycle[0]
-        var ordinal = 0
-        let updated: [String] = lines.map { line in
-            let lead = String(indent(of: line))
-            let rest = String(line.dropFirst(lead.count))
-            if rest.isEmpty, lines.count > 1 { return line }
-            let body = strippingLineMark(from: rest)
-            guard !next.isEmpty else { return lead + body }
-            guard mark.isNumbered else { return lead + next + body }
-            ordinal += 1
-            return lead + "\(ordinal). " + body
-        }
-
-        let replacement = updated.joined(separator: "\n") + terminator
-        let firstDelta = (updated[0] as NSString).length - (lines[0] as NSString).length
-        let totalDelta = (replacement as NSString).length - (block as NSString).length
-        // Both ends move with the prefixes before them. The start is held at
-        // the line's start when a removed prefix would pull it past that, and
-        // the end is worked out on its own so that hold is not added to the
-        // length, which ran the selection into the text after the lines.
-        let start = max(lineRange.location, selection.location + firstDelta)
-        let end = max(start, selection.location + selection.length + totalDelta)
-        return ScratchpadMarkEdit(
-            range: lineRange,
-            replacement: replacement,
-            selection: NSRange(location: start, length: end - start))
+        if terminated { output += "\n" }
+        let lower = max(affected.location, selection.location + firstChange)
+        let upper = NSMaxRange(selection) + output.utf16.count - original.utf16.count
+        return .init(range: affected, replacement: output,
+                     selection: NSRange(location: lower, length: max(0, upper - lower)))
     }
 
     /// A line already carrying a line mark has it replaced rather than

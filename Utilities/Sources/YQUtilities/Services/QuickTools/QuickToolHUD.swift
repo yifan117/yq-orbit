@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Scoped dismissals to each presentation and moved the finish guard into the scrolling model.
+// Modified by YQ Software Solutions on 2026-12-20. Centralised main queue presentation and scrolling control lifecycle.
 
 import AppKit
 import SwiftUI
@@ -47,10 +48,17 @@ enum QuickToolHUD {
     /// and the detail is the text or link that landed on the clipboard. It
     /// stays long enough to read, then folds away on its own.
     static func showCopied(title: String, detail: String, openURL: URL? = nil) {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { showCopied(title: title, detail: detail, openURL: openURL) }
-            return
+        onMain {
+            presentCopy(title: title, detail: detail, openURL: openURL)
         }
+    }
+
+    private static func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread { work() }
+        else { DispatchQueue.main.async { work() } }
+    }
+
+    private static func presentCopy(title: String, detail: String, openURL: URL?) {
         let screenWidth = NSScreen.pointerVisibleFrame.width
         let layout = CopiedCardLayout.measure(title: title,
                                               detail: detail,
@@ -67,11 +75,15 @@ enum QuickToolHUD {
     }
 
     static func show(icon: String, message: String, swatch: NSColor? = nil, showsFullMessage: Bool = false) {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { show(icon: icon, message: message, swatch: swatch, showsFullMessage: showsFullMessage) }
-            return
+        onMain {
+            let content = confirmation(icon: icon, message: message, swatch: swatch, showsFullMessage: showsFullMessage)
+            present(AnyView(content), dismissAfter: showsFullMessage ? 4 : 1.5)
         }
-        let content = HStack(spacing: 8) {
+    }
+
+    private static func confirmation(icon: String, message: String, swatch: NSColor?,
+                                     showsFullMessage: Bool) -> some View {
+        HStack(spacing: 8) {
             if let swatch {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(Color(nsColor: swatch))
@@ -108,8 +120,6 @@ enum QuickToolHUD {
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-        present(AnyView(content), dismissAfter: showsFullMessage ? 4 : 1.5)
     }
 
     static var currentCountdownWindowNumbers: [Int] {
@@ -142,41 +152,31 @@ enum QuickToolHUD {
                                      avoiding scrollPoint: CGPoint?,
                                      onFinish: @escaping () -> Void,
                                      onCancel: @escaping () -> Void) {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async {
-                showScrollingCapture(message: message,
-                                     finishTitle: finishTitle,
-                                     cancelTitle: cancelTitle,
-                                     avoiding: scrollPoint,
-                                     onFinish: onFinish,
-                                     onCancel: onCancel)
-            }
-            return
+        onMain {
+            let model = ScrollingCaptureHUDModel(message: message)
+            scrollingModel = model
+            let view = ScrollingCaptureHUDView(
+                model: model, finishTitle: finishTitle, cancelTitle: cancelTitle,
+                onFinish: { model.finish(onFinish) }, onCancel: onCancel)
+            showControls(AnyView(view), avoiding: scrollPoint)
         }
-        let model = ScrollingCaptureHUDModel(message: message)
-        scrollingModel = model
-        let content = ScrollingCaptureHUDView(model: model,
-                                              finishTitle: finishTitle,
-                                              cancelTitle: cancelTitle,
-                                              onFinish: { model.finish(onFinish) },
-                                              onCancel: onCancel)
-        let host = FirstMouseHostingView(rootView: AnyView(content))
+    }
+
+    private static func showControls(_ controls: AnyView, avoiding point: CGPoint?) {
+        let host = FirstMouseHostingView(rootView: controls)
         host.layoutSubtreeIfNeeded()
         let size = host.fittingSize
         let panel = ensureScrollingPanel()
         panel.contentView = host
-        panel.setFrame(ScreenshotSupport.scrollingControlsFrame(
-            size: size, visibleFrame: NSScreen.pointerVisibleFrame, avoiding: scrollPoint), display: true)
+        let bounds = ScreenshotSupport.scrollingControlsFrame(
+            size: size, visibleFrame: NSScreen.pointerVisibleFrame, avoiding: point)
+        panel.setFrame(bounds, display: true)
         panel.orderFrontRegardless()
         panel.makeKey()
     }
 
     static func updateScrollingCapture(height: Int) {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { updateScrollingCapture(height: height) }
-            return
-        }
-        scrollingModel?.height = height
+        onMain { scrollingModel?.height = height }
     }
 
     static func markScrollingCaptureFinishing() {
@@ -184,13 +184,11 @@ enum QuickToolHUD {
     }
 
     static func dismissScrollingCapture() {
-        guard Thread.isMainThread else {
-            DispatchQueue.main.async { dismissScrollingCapture() }
-            return
+        onMain {
+            scrollingPanel?.orderOut(nil)
+            scrollingPanel?.contentView = nil
+            scrollingModel = nil
         }
-        scrollingPanel?.orderOut(nil)
-        scrollingPanel?.contentView = nil
-        scrollingModel = nil
     }
 
     private static func present(_ content: AnyView,

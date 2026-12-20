@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Bounded menu traversal and classified pasteboard types in one pass.
+// Modified by YQ Software Solutions on 2026-12-20. Made clipboard routing explicit and paired shortcut suspension with restoration.
 
 import AppKit
 import ApplicationServices
@@ -39,51 +40,39 @@ final class PastePlainService: ObservableObject {
     }
 
     func performPastePlain() {
-        // Without Accessibility the synthesized ⌘V can never be posted: say so
-        // (system prompt once, a beep after) instead of silently swallowing the
-        // shortcut, which reads as "the feature does nothing" (issue #186).
-        guard AXIsProcessTrusted() else {
-            if promptedForAccessibility {
-                NSSound.beep()
-            } else {
-                promptedForAccessibility = true
-                Permissions.shared.requestAccessibility()
-            }
-            return
-        }
-        // Promised content renders when read, so a busy source app would hold
-        // the main thread here; the lane answers back on main when it can.
-        GeneralPasteboardAccess.shared.async({ Self.plainText(from: .general) }) { [weak self] plain in
-            self?.pastePlain(plain?.isEmpty == false ? plain : nil)
+        if AXIsProcessTrusted() {
+            // Promised data can block until the source application responds.
+            GeneralPasteboardAccess.shared.async({
+                guard let text = Self.plainText(from: .general), !text.isEmpty else { return nil as String? }
+                return text
+            }) { [weak self] text in self?.pastePlain(text) }
+        } else if promptedForAccessibility {
+            NSSound.beep()
+        } else {
+            promptedForAccessibility = true
+            Permissions.shared.requestAccessibility()
         }
     }
 
     private func pastePlain(_ plain: String?) {
-        // An app that ships its own matching-style paste does this better
-        // than any synthesized ⌘V: the destination decides the typing
-        // attributes (a stripped string pasted normally can leave the
-        // insertion point stuck with the styling of what it landed in,
-        // issue #349), the pasteboard keeps the original formatting for
-        // later pastes, and held modifier keys don't matter to a menu
-        // press. The strip-and-restore dance below stays as the fallback
-        // for every app without that command.
-        if plain != nil, pressNativeMatchStyleItem() { return }
-
-        var releasedHotkey = false
-        let willPostShortcut = { [weak self] in
-            releasedHotkey = self?.releaseForStandardPaste() ?? false
+        // The native command preserves insertion style and leaves the original
+        // rich payload alone. Only synthetic posts may need a hotkey release.
+        if plain != nil && pressNativeMatchStyleItem() { return }
+        var restore: (() -> Void)?
+        let suspend: () -> Void = { [weak self] in
+            guard self?.releaseForStandardPaste() == true else {
+                restore = nil
+                return
+            }
+            restore = { [weak self] in self?.syncWithPreferences() }
         }
-        let didPostShortcut = { [weak self] in
-            if releasedHotkey { self?.syncWithPreferences() }
-        }
-        if let plain {
-            _ = TransientPaste.shared.paste(plain, willPostShortcut: willPostShortcut,
-                                           didPostShortcut: didPostShortcut)
-        } else {
-            // A global ⌘V registration already consumed the original press.
-            // Forward the paste without reading or replacing media payloads.
-            _ = TransientPaste.shared.pasteCurrentContents(willPostShortcut: willPostShortcut,
-                                                          didPostShortcut: didPostShortcut)
+        let resume: () -> Void = { restore?() }
+        let paste = TransientPaste.shared
+        switch plain {
+        case .none:
+            _ = paste.pasteCurrentContents(willPostShortcut: suspend, didPostShortcut: resume)
+        case .some(let text):
+            _ = paste.paste(text, willPostShortcut: suspend, didPostShortcut: resume)
         }
     }
 

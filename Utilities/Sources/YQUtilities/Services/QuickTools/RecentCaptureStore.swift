@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Modelled index recovery and commit state explicitly.
+// Modified by YQ Software Solutions on 2026-12-20. Scoped file version checks and reads to a single descriptor owner.
 
 import Darwin
 import Foundation
@@ -56,21 +57,28 @@ struct RecentCaptureFileVersion: Equatable {
         nanoseconds = info.st_ctimespec.tv_nsec
     }
 
+    // Every path component must be real. Keep the descriptor open across
+    // both identity checks and the read, with a single close on every exit.
+    private static func withFile<Result>(_ url: URL, mode: Int32,
+                                         perform: (Int32, Self) -> Result?) -> Result? {
+        let descriptor = open(url.path, mode | O_CLOEXEC | O_NOFOLLOW_ANY)
+        guard descriptor >= 0 else { return nil }
+        defer { close(descriptor) }
+        guard let version = Self(descriptor) else { return nil }
+        return perform(descriptor, version)
+    }
+
     static func at(_ url: URL) -> Self? {
-        let fd = open(url.path, O_EVTONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        return Self(fd)
+        withFile(url, mode: O_EVTONLY) { _, version in version }
     }
 
     func read(_ url: URL) -> Data? {
-        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? file.close() }
-        guard Self(fd) == self, let bytes = try? file.readToEnd(),
-              Self(fd) == self else { return nil }
-        return bytes
+        Self.withFile(url, mode: O_RDONLY | O_NONBLOCK) { descriptor, before in
+            guard before == self else { return nil }
+            let reader = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+            let bytes = try? reader.readToEnd()
+            return Self(descriptor) == before ? bytes : nil
+        }
     }
 }
 

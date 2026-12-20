@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20. Reworked annotation paths, erase interpolation, sampling and output.
+// Modified by YQ Software Solutions on 2026-12-20. Share clipped pixel replacement and separate decoration from export scale.
 
 import AppKit
 import CoreImage
@@ -294,71 +295,46 @@ enum ScreenshotRenderer {
                                      imageSize: CGSize) {
         let rect = annotation.rect.standardized
         guard rect.width > 0, rect.height > 0 else { return }
-        // A whole area is a single run. A text only area covers each run of
-        // recognized text inside it.
-        let runs = annotation.blurTextOnly
-            ? ScreenshotSupport.blurTextRuns(in: rect, from: sources.textRuns)
-            : [rect]
+        let runs = annotation.blurTextOnly ? ScreenshotSupport.blurTextRuns(in: rect, from: sources.textRuns) : [rect]
         guard !runs.isEmpty else { return }
-        switch annotation.blurStyle {
-        case .pixelate:
-            // Nearest-neighbor keeps the mosaic's blocks sharp.
-            guard let mosaic = sources.mosaics[annotation.blurLevel] else { return }
-            drawSample(mosaic, in: context, imageSize: imageSize,
-                       clippedTo: runs.map { $0.intersection(rect) }, interpolation: .none)
-        case .blur:
-            guard let blurred = sources.softBlurs[annotation.blurLevel] else { return }
-            drawSample(blurred, in: context, imageSize: imageSize,
-                       clippedTo: runs.map { $0.intersection(rect) }, interpolation: .high)
-        case .erase:
-            guard let image = sources.image else { return }
-            // Fills are made in the image's own pixels and drawn back on the canvas.
-            let origin = sources.imageOrigin
-            let local = { (canvas: CGRect) in canvas.offsetBy(dx: -origin.x, dy: -origin.y) }
-            // The fill is read around the whole run, so an area that cuts
-            // through a word never samples the word itself. Text runs are
-            // skipped while reading, and a run's own never lies in what is
-            // read around it, so one list serves every run.
-            let text = (annotation.blurTextOnly ? (sources.textRuns ?? []) : []).map(local)
-            let bounds = CGRect(origin: .zero, size: imageSize)
-            for run in runs {
-                guard let patch = sources.eraseCache?.patch(for: local(run), in: image, skipping: text)
-                        ?? erasePatch(for: local(run), in: image, skipping: text) else { continue }
-                let target = patch.rect.offsetBy(dx: origin.x, dy: origin.y)
-                context.saveGState()
-                context.clip(to: run.intersection(rect).intersection(bounds))
-                // Replace what is under the run. Blending would let text in a
-                // translucent capture show through a fill with alpha.
-                context.setBlendMode(.copy)
-                // CGContext.draw expects an unflipped space, so flip around the patch.
-                context.translateBy(x: 0, y: target.minY + target.maxY)
-                context.scaleBy(x: 1, y: -1)
-                context.interpolationQuality = .high
-                context.draw(patch.image, in: target)
-                context.restoreGState()
-            }
+        let canvas = CGRect(origin: .zero, size: imageSize)
+        let level = annotation.blurLevel
+        if annotation.blurStyle != .erase {
+            let sharp = annotation.blurStyle == .pixelate
+            guard let sample = sharp ? sources.mosaics[level] : sources.softBlurs[level] else { return }
+            replacePixels(sample, at: canvas, in: context, clippedTo: runs.map { $0.intersection(rect) },
+                          canvas: canvas, interpolation: sharp ? .none : .high)
+            return
+        }
+        guard let source = sources.image else { return }
+        let origin = sources.imageOrigin
+        func local(_ box: CGRect) -> CGRect { box.offsetBy(dx: -origin.x, dy: -origin.y) }
+        let skip = annotation.blurTextOnly ? (sources.textRuns ?? []).map(local) : []
+        for run in runs {
+            // Sample the complete word even when the mark cuts through it.
+            let area = local(run)
+            guard let patch = sources.eraseCache?.patch(for: area, in: source, skipping: skip)
+                    ?? erasePatch(for: area, in: source, skipping: skip) else { continue }
+            let destination = patch.rect.offsetBy(dx: origin.x, dy: origin.y)
+            replacePixels(patch.image, at: destination, in: context,
+                          clippedTo: [run.intersection(rect).intersection(canvas)], interpolation: .high)
         }
     }
 
-    /// Expands a capture-wide sample under the clip. Keeping samples small
-    /// avoids one capture-sized bitmap per blur level.
-    private static func drawSample(_ sample: CGImage,
-                                   in context: CGContext,
-                                   imageSize: CGSize,
-                                   clippedTo regions: [CGRect],
-                                   interpolation: CGInterpolationQuality) {
+    /// Both erase patches and capture-wide samples must replace translucent
+    /// pixels completely so the text underneath cannot bleed through.
+    private static func replacePixels(_ image: CGImage, at target: CGRect, in context: CGContext,
+                                      clippedTo regions: [CGRect], canvas: CGRect? = nil,
+                                      interpolation: CGInterpolationQuality) {
         context.saveGState()
-        context.clip(to: CGRect(origin: .zero, size: imageSize))
+        defer { context.restoreGState() }
+        if let canvas { context.clip(to: canvas) }
         context.clip(to: regions)
-        // Replace what is under the regions. Blending would let text in a
-        // translucent capture show through a sample with alpha.
         context.setBlendMode(.copy)
-        // Flip locally because CGContext.draw expects an unflipped space.
-        context.translateBy(x: 0, y: imageSize.height)
+        context.translateBy(x: 0, y: target.minY + target.maxY)
         context.scaleBy(x: 1, y: -1)
         context.interpolationQuality = interpolation
-        context.draw(sample, in: CGRect(origin: .zero, size: imageSize))
-        context.restoreGState()
+        context.draw(image, in: target)
     }
 
     private static func applyShadow(_ context: CGContext,
@@ -827,31 +803,22 @@ enum ScreenshotRenderer {
                                               spotlightDimStrength: spotlightDimStrength)
         else { return nil }
 
-        var result = flattened
-        if case .none = fill {
-            // Rounded corners without a backdrop become transparency.
-            if corner > 0, let rounded = roundedAlpha(flattened, corner: corner) {
-                result = rounded
-            }
-        } else if let composed = renderBackdrop(fill,
-                                                behind: flattened,
-                                                imageSize: imageSize,
-                                                paddingFactor: CGFloat(style.padding),
-                                                corner: corner,
-                                                outlineCorner: max(corner, ScreenshotSupport
-                                                    .transparentCornerRadius(of: baseImage)),
-                                                blurFactor: CGFloat(style.blur),
-                                                scale: scale) {
-            result = composed
+        let decorated: CGImage?
+        switch fill {
+        case .none:
+            decorated = corner > 0 ? roundedAlpha(flattened, corner: corner) : nil
+        case .image, .colors:
+            let outline = max(corner, ScreenshotSupport.transparentCornerRadius(of: baseImage))
+            decorated = renderBackdrop(fill, behind: flattened, imageSize: imageSize,
+                                       paddingFactor: CGFloat(style.padding), corner: corner,
+                                       outlineCorner: outline, blurFactor: CGFloat(style.blur), scale: scale)
         }
-        if downscaleTo1x, scale > 1 {
-            let target = ScreenshotSupport.downscaledSize(
-                pixelSize: CGSize(width: result.width, height: result.height), scale: scale)
-            if let smaller = resized(result, to: target) {
-                return Export(image: smaller, scale: 1)
-            }
-        }
-        return Export(image: result, scale: scale)
+        let source = decorated ?? flattened
+        let native = Export(image: source, scale: scale)
+        guard downscaleTo1x, scale > 1 else { return native }
+        let pixels = CGSize(width: source.width, height: source.height)
+        let size = ScreenshotSupport.downscaledSize(pixelSize: pixels, scale: scale)
+        return resized(source, to: size).map { Export(image: $0, scale: 1) } ?? native
     }
 
     private static func roundedAlpha(_ image: CGImage, corner: CGFloat) -> CGImage? {

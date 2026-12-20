@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Rework preview key dispatch, monitor cleanup and share completion.
 
 import AppKit
 import Carbon.HIToolbox
@@ -114,8 +115,7 @@ final class ScreenshotQuickPreviewController {
                     guard let self else { return }
                     self.shownInNotch = false
                     self.pointerInside = false
-                    if let keyMonitor = self.keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-                    self.keyMonitor = nil
+                    self.detachKeyboard()
                     self.show(inNotch: false)
                 },
                 close: { [weak self] in self?.close() },
@@ -276,10 +276,7 @@ final class ScreenshotQuickPreviewController {
         closed = true
         dismissWork?.cancel()
         dismissWork = nil
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
+        detachKeyboard()
         panel?.orderOut(nil)
         panel = nil
         if shownInNotch {
@@ -351,26 +348,18 @@ final class ScreenshotQuickPreviewController {
         dismissWork = nil
         model.sharing = true
         share(duration) { [weak self] record in
-            guard let self, !self.closed,
-                  AppFeature.screenshot.isAvailable,
-                  UserDefaults.standard.bool(forKey: DefaultsKey.screenshotSharingEnabled) else {
-                if let self, !self.closed {
-                    self.model.sharing = false
-                    self.scheduleAutoDismiss()
-                }
+            let active = self.flatMap { $0.closed ? nil : $0 }
+            let allowed = active != nil && AppFeature.screenshot.isAvailable
+                && UserDefaults.standard.bool(forKey: DefaultsKey.screenshotSharingEnabled)
+            active?.model.sharing = false
+            guard let self, allowed, let record else {
+                active?.scheduleAutoDismiss()
                 if let record {
-                    Task { @MainActor in
-                        try? await ScreenshotShareService.shared.delete(record)
-                    }
+                    Task { @MainActor in try? await ScreenshotShareService.shared.delete(record) }
                 }
                 return
             }
-            self.model.sharing = false
-            guard let record else {
-                self.scheduleAutoDismiss()
-                return
-            }
-            if self.copyLinkAndClose(record) { return }
+            guard !self.copyLinkAndClose(record) else { return }
             withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
                 self.model.sharedRecord = record
             }
@@ -483,57 +472,49 @@ final class ScreenshotQuickPreviewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + dismissDuration, execute: work)
     }
 
+    private func detachKeyboard() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+    }
+
     private func installKeyMonitor(for panel: NSPanel) {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak panel] event in
             guard let self, !self.closed, let panel, panel.isVisible, event.window === panel,
                   !self.shownInNotch || NotchService.shared.isCaptureVisible(id: self.presentationID),
                   panel.attachedSheet == nil, !(panel.firstResponder is NSText),
                   !ShortcutCapture.isCapturing else { return event }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
             let key = Int(event.keyCode)
-            if flags.intersection([.command, .option, .shift, .control]) == .command {
-                let text = event.charactersIgnoringModifiers?.folding(
+            let command = flags.contains(.command)
+            if flags == .command {
+                // Respect the layout for Latin letters. On other layouts
+                // the physical W key still closes the preview.
+                let folded = event.charactersIgnoringModifiers?.folding(
                     options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
-                let letter = text?.count == 1 ? text?.first : nil
-                let isLatinLetter = letter.map { $0.isASCII && $0.isLetter } ?? false
-                if isLatinLetter ? letter == "w" : key == kVK_ANSI_W {
+                let latin = folded.flatMap { value -> Character? in
+                    guard value.count == 1, let c = value.first, c.isASCII && c.isLetter else { return nil }
+                    return c
+                }
+                if latin.map({ $0 == "w" }) ?? (key == kVK_ANSI_W) {
                     self.close()
                     return nil
                 }
             }
-            if flags.contains(.command) {
-                switch key {
-                case kVK_ANSI_C:
-                    self.perform(.copy)
-                    return nil
-                case kVK_ANSI_S:
-                    self.perform(.save)
-                    return nil
-                case kVK_Delete, kVK_ForwardDelete:
-                    self.perform(.discard)
-                    return nil
-                default:
-                    return event
-                }
-            }
-            guard flags.isDisjoint(with: [.command, .control, .option]) else { return event }
-            switch key {
-            case kVK_Return, kVK_ANSI_KeypadEnter, kVK_ANSI_E:
-                self.perform(.edit)
-                return nil
-            case kVK_Delete, kVK_ForwardDelete:
-                self.perform(.discard)
-                return nil
-            case kVK_Escape:
-                // Escape only dismisses. Before the after-capture actions it
-                // was equivalent to discard; now a discard can delete a file
-                // the HUD just announced as saved, and "make this popup go
-                // away" must never do that. Deleting stays on Trash and ⌫.
+            guard command || flags.isDisjoint(with: [.control, .option]) else { return event }
+            let action: Action
+            switch (command, key) {
+            case (_, kVK_Delete), (_, kVK_ForwardDelete): action = .discard
+            case (true, kVK_ANSI_C): action = .copy
+            case (true, kVK_ANSI_S): action = .save
+            case (false, kVK_Return), (false, kVK_ANSI_KeypadEnter), (false, kVK_ANSI_E): action = .edit
+            case (false, kVK_Escape):
+                // Dismiss without trashing a capture that was already saved.
                 self.close()
                 return nil
-            default:
-                return event
+            default: return event
             }
+            self.perform(action)
+            return nil
         }
     }
 }

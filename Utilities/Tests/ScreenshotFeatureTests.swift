@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ Software Solutions, 20 December 2026. Check the shared automatic copy route.
 
 import AppKit
 import Carbon.HIToolbox
@@ -1038,9 +1039,10 @@ enum ScreenshotFeatureTests {
         suite.expect(routePreview(.save, saved: true) == .shown(
                     dismissInterval: TimeInterval(ScreenshotSupport.defaultConfirmationPreviewDuration)),
                "a stored duration that is not a number falls back to the default instead of staying until dismissed")
-        let screenshotRouteBody = ((try? String(
+        let screenshotServiceSource = (try? String(
             contentsOfFile: "Sources/YQUtilities/Services/QuickTools/ScreenshotService.swift",
-            encoding: .utf8)) ?? "")
+            encoding: .utf8)) ?? ""
+        let screenshotRouteBody = screenshotServiceSource
             .components(separatedBy: "    private func route(_ capture:").dropFirst().first?
             .components(separatedBy: "\n    }\n").first ?? ""
         suite.expect(screenshotRouteBody.contains("guard case .shown(let dismissInterval) = ScreenshotSupport.quickPreviewPresentation(")
@@ -1074,21 +1076,45 @@ enum ScreenshotFeatureTests {
                 && !ScreenshotSupport.shouldRunBackgroundAutoCopy(
                     autoCopyEnabled: true, defaultAction: .saveAndCopy, saved: true, copied: false),
                "save-and-copy keeps background automatic copy only when saving failed before copying")
-        let routeCancelAutoCopyRange = screenshotRouteBody.range(of: "cancelPendingAutoCopy()")
-        let routeEditBranchRange = screenshotRouteBody.range(of: "if defaultAction == .edit {")
-        let routeSnapshotRange = screenshotRouteBody.range(of: "let pasteboardChangeCount = NSPasteboard.general.changeCount")
-        let routeRunDefaultRange = screenshotRouteBody.range(of: "let result = runDefaultAction(defaultAction, capture: capture)")
-        let routePostActionAutoCopyRange = screenshotRouteBody.range(of: "saved: result.saved != nil,\n            copied: result.performed.contains(.copy))")
-        suite.expect(screenshotRouteBody.components(separatedBy: "ScreenshotSupport.shouldRunBackgroundAutoCopy(").count == 3
-                && routeCancelAutoCopyRange != nil
-                && routeEditBranchRange != nil
-                && routeCancelAutoCopyRange!.upperBound < routeEditBranchRange!.lowerBound
-                && routeSnapshotRange != nil
-                && routeRunDefaultRange != nil && routePostActionAutoCopyRange != nil
-                && routeSnapshotRange!.upperBound < routeRunDefaultRange!.lowerBound
-                && routeRunDefaultRange!.upperBound < routePostActionAutoCopyRange!.lowerBound
-                && screenshotRouteBody.contains("autoCopy(capture, expectedPasteboardChangeCount: pasteboardChangeCount)"),
-               "route cancels any earlier automatic copy before branching, snapshots the pasteboard before running the default action, and delegates background automatic copy gating to the shared helper")
+        func routeCode(_ text: String) -> String {
+            text.split(separator: "\n").filter { !$0.drop(while: { $0.isWhitespace }).hasPrefix("//") }
+                .joined().filter { !$0.isWhitespace }
+        }
+        let route = routeCode(screenshotRouteBody)
+        let defaultActionBody = screenshotServiceSource
+            .components(separatedBy: "    private func runDefaultAction(").dropFirst().first?
+            .components(separatedBy: "\n    }\n").first ?? ""
+        suite.expect(routeCode(defaultActionBody).contains(routeCode("""
+            switch defaultAction {
+            case .none, .edit:
+                return AutomaticActionResult(performed: [], saved: nil)
+            """)), "the editor path skips synchronous output before automatic copy")
+        let beforeAction = route.components(separatedBy: "cancelPendingAutoCopy()")
+        suite.expect(beforeAction.count == 2
+                && beforeAction[0].contains("beginLatestCapture(capture)")
+                && !beforeAction[0].contains("ScreenshotDefaultAction.current")
+                && route.components(separatedBy: "runDefaultAction(").count == 2
+                && beforeAction[1].contains(routeCode("""
+                    let editing = defaultAction == .edit
+                    let priorCount = editing ? nil : NSPasteboard.general.changeCount
+                    let result = runDefaultAction(defaultAction, capture: capture)
+                    """)), "route cancels pending copies before branching and snapshots clipboard ownership before synchronous output")
+        suite.expect(route.components(separatedBy: "ScreenshotSupport.shouldRunBackgroundAutoCopy(").count == 2
+                && route.components(separatedBy: "autoCopy(").count == 3
+                && route.contains(routeCode("""
+                    let result = runDefaultAction(defaultAction, capture: capture)
+                    let saved = result.saved != nil
+                    let copied = result.performed.contains(.copy)
+                    if ScreenshotSupport.shouldRunBackgroundAutoCopy(autoCopyEnabled: autoCopyEnabled,
+                        defaultAction: defaultAction, saved: saved, copied: copied) {
+                        if let priorCount { autoCopy(capture, expectedPasteboardChangeCount: priorCount) }
+                        else { autoCopy(capture) }
+                    }
+                    if editing {
+                        openEditor(with: capture)
+                        return
+                    }
+                    """)), "one shared gate protects both copy paths, preserves the pre-action snapshot and runs before opening the editor")
 
         // A gesture that ends with more than one release, like a drag made
         // with three fingers, delivers events after the capture is over.

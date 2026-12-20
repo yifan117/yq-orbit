@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Shared one sRGB conversion between colour formatting, copy and feedback.
 
 import AppKit
 
@@ -39,15 +40,14 @@ final class ColorSamplerService: ObservableObject {
     /// so a preview (the capture loupe's readout bar) can show exactly what
     /// a copy will put on the pasteboard.
     func formattedValue(_ color: NSColor) -> String? {
-        guard let srgb = color.usingColorSpace(.sRGB) else { return nil }
-        let format = ColorCopyFormat.sanitized(
-            UserDefaults.standard.string(forKey: DefaultsKey.colorPickerFormat) ?? "hex"
-        )
-        return ColorValue.string(red: srgb.redComponent,
-                                 green: srgb.greenComponent,
-                                 blue: srgb.blueComponent,
-                                 format: format,
-                                 bareHex: UserDefaults.standard.bool(forKey: DefaultsKey.colorPickerBareHex))
+        color.usingColorSpace(.sRGB).map { format($0, preferences: .standard) }
+    }
+
+    private func format(_ color: NSColor, preferences: UserDefaults) -> String {
+        let style = preferences.string(forKey: DefaultsKey.colorPickerFormat) ?? "hex"
+        return ColorValue.string(red: color.redComponent, green: color.greenComponent, blue: color.blueComponent,
+                                 format: ColorCopyFormat.sanitized(style),
+                                 bareHex: preferences.bool(forKey: DefaultsKey.colorPickerBareHex))
     }
 
     /// Copies without the HUD. The capture surface calls this while its
@@ -55,18 +55,21 @@ final class ColorSamplerService: ObservableObject {
     /// and shows its own confirmation instead.
     @discardableResult
     func copyQuietly(_ color: NSColor) -> String? {
-        guard let value = formattedValue(color) else { return nil }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.declareYQUtilitiesSource()
-        pasteboard.setString(value, forType: .string)
-        return value
+        write(color, confirm: false)
     }
 
     private func copy(_ color: NSColor) {
-        guard let srgb = color.usingColorSpace(.sRGB),
-              let value = copyQuietly(color)
-        else { return }
-        QuickToolHUD.show(icon: "eyedropper", message: value, swatch: srgb)
+        _ = write(color, confirm: true)
+    }
+
+    private func write(_ color: NSColor, confirm: Bool) -> String? {
+        guard let swatch = color.usingColorSpace(.sRGB) else { return nil }
+        let text = format(swatch, preferences: .standard)
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.declareYQUtilitiesSource()
+        board.setString(text, forType: .string)
+        if confirm { QuickToolHUD.show(icon: "eyedropper", message: text, swatch: swatch) }
+        return text
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Shared outside-click handling and consolidated deferred commands.
 
 import AppKit
 import Carbon.HIToolbox
@@ -73,8 +74,7 @@ final class QuickLauncherService: ObservableObject {
     private let hotkey = QuickToolHotkey(id: 14)
     private var panel: NSPanel?
     private var keyMonitor: Any?
-    private var localClickMonitor: Any?
-    private var outsideClickMonitor: Any?
+    private let clicks = QuickPanelClicks()
     private var activationObserver: NSObjectProtocol?
 
     private init() {
@@ -101,14 +101,12 @@ final class QuickLauncherService: ObservableObject {
 
     // MARK: - Items
 
-    var visibleItems: [QuickLauncherItem] {
-        let hidden = QuickToolsSupport.hiddenIDs(from: hiddenItemsRaw)
-        return orderedItems.filter { !hidden.contains($0.rawValue) }
-    }
+    var visibleItems: [QuickLauncherItem] { items(hidden: false) }
+    var hiddenItems: [QuickLauncherItem] { items(hidden: true) }
 
-    var hiddenItems: [QuickLauncherItem] {
-        let hidden = QuickToolsSupport.hiddenIDs(from: hiddenItemsRaw)
-        return orderedItems.filter { hidden.contains($0.rawValue) }
+    private func items(hidden: Bool) -> [QuickLauncherItem] {
+        let ids = QuickToolsSupport.hiddenIDs(from: hiddenItemsRaw)
+        return orderedItems.filter { ids.contains($0.rawValue) == hidden }
     }
 
     private var orderedItems: [QuickLauncherItem] {
@@ -225,29 +223,20 @@ final class QuickLauncherService: ObservableObject {
         guard let panel, panel.isVisible else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, let panel = self.panel, panel.isVisible else { return }
-            panel.contentViewController?.view.layoutSubtreeIfNeeded()
-            let size = panel.contentViewController?.view.fittingSize ?? panel.frame.size
-            let screen = NSScreen.pointerVisibleFrame
-            var frame = panel.frame
-            frame.origin.x = frame.midX - size.width / 2
-            frame.origin.y = frame.maxY - size.height
-            frame.size = size
-            frame.origin.x = max(screen.minX + 16, min(frame.origin.x, screen.maxX - size.width - 16))
-            frame.origin.y = max(screen.minY + 16, frame.origin.y)
-            panel.setFrame(frame, display: true, animate: true)
+            self.fit(panel, opening: false)
         }
     }
 
     // MARK: - Actions
 
     func activateSelection() {
-        guard let selectedIndex, visibleItems.indices.contains(selectedIndex) else { return }
-        run(visibleItems[selectedIndex])
+        if let selectedIndex { activate(at: selectedIndex) }
     }
 
     func activate(at index: Int) {
-        guard visibleItems.indices.contains(index) else { return }
-        run(visibleItems[index])
+        let items = visibleItems
+        guard items.indices.contains(index) else { return }
+        run(items[index])
     }
 
     func moveSelection(_ direction: QuickToolsSupport.GridDirection,
@@ -270,56 +259,28 @@ final class QuickLauncherService: ObservableObject {
 
     func run(_ item: QuickLauncherItem) {
         guard !isEditing, item.feature.isAvailable else { return }
+        func launch(after delay: Double = 0.15, _ action: @escaping () -> Void) {
+            hide()
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { action() }
+        }
         switch item {
-        case .keepAwake:
-            KeepAwakeManager.shared.toggle()
-        case .micMute:
-            MicMuteService.shared.toggle()
-        case .screenOCR:
-            hide()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                ScreenTextService.shared.capture()
-            }
-        case .screenshot:
-            hide()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                ScreenshotService.shared.capture()
-            }
-        case .screenRecorder:
-            hide()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                ScreenRecorderService.shared.toggle()
-            }
-        case .colorPicker:
-            hide()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                ColorSamplerService.shared.pick()
-            }
-        case .cameraPreview:
-            let embedded = CameraPreviewService.shared.showInNotchIfEnabled()
-            hide()
-            if !embedded {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    CameraPreviewService.shared.show()
-                }
-            }
-        case .scratchpad:
-            hide()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                ScratchpadService.shared.show()
-            }
-        case .clipboard:
-            hide()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                ClipboardHistoryService.shared.showHistoryWindow()
-            }
-        case .cleaning:
-            hide()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                CleaningModeManager.shared.activate()
-            }
         case .windowLayout, .homebrew, .media, .urlCleaner, .uninstaller, .cleaner, .toggles:
             activeUtility = item
+        case .keepAwake: KeepAwakeManager.shared.toggle()
+        case .micMute: MicMuteService.shared.toggle()
+        case .clipboard: launch(after: 0.1) { ClipboardHistoryService.shared.showHistoryWindow() }
+        case .cleaning: launch(after: 0.1) { CleaningModeManager.shared.activate() }
+        case .cameraPreview:
+            if CameraPreviewService.shared.showInNotchIfEnabled() { hide() }
+            else { launch { CameraPreviewService.shared.show() } }
+        case .screenOCR: launch { ScreenTextService.shared.capture() }
+        case .screenshot: launch { ScreenshotService.shared.capture() }
+        case .screenRecorder:
+            launch {
+                ScreenRecorderService.shared.toggle()
+            }
+        case .colorPicker: launch { ColorSamplerService.shared.pick() }
+        case .scratchpad: launch { ScratchpadService.shared.show() }
         }
     }
 
@@ -367,66 +328,52 @@ final class QuickLauncherService: ObservableObject {
     /// Spotlight-style placement: centered on the screen with the mouse,
     /// a bit above the middle so the eyes land on it naturally.
     private func position(_ panel: NSPanel) {
-        panel.contentViewController?.view.layoutSubtreeIfNeeded()
-        let size = panel.contentViewController?.view.fittingSize ?? NSSize(width: 420, height: 380)
+        fit(panel, opening: true)
+    }
+
+    private func fit(_ panel: NSPanel, opening: Bool) {
+        let view = panel.contentViewController?.view
+        view?.layoutSubtreeIfNeeded()
+        let size = view?.fittingSize ?? (opening ? NSSize(width: 420, height: 380) : panel.frame.size)
         let screen = NSScreen.pointerVisibleFrame
-        let x = screen.midX - size.width / 2
-        let y = screen.minY + (screen.height - size.height) * 0.62
-        panel.setFrame(NSRect(x: max(screen.minX + 16, min(x, screen.maxX - size.width - 16)),
-                              y: max(screen.minY + 16, y),
-                              width: size.width,
-                              height: size.height),
-                       display: true,
-                       animate: false)
+        let reference = opening ? screen : panel.frame
+        let left = reference.midX - size.width / 2
+        let bottom = opening ? screen.minY + (screen.height - size.height) * 0.62 : reference.maxY - size.height
+        let origin = CGPoint(x: max(screen.minX + 16, min(left, screen.maxX - size.width - 16)),
+                             y: max(screen.minY + 16, bottom))
+        panel.setFrame(NSRect(origin: origin, size: size), display: true, animate: !opening)
     }
 
     // MARK: - Monitors
 
     func handlePanelKey(_ event: NSEvent,
                         flow: QuickToolsSupport.GridFlow = .rows(columns: QuickLauncherService.columns)) -> NSEvent? {
-        if event.keyCode == UInt16(kVK_Escape) {
-            // While an input method is composing in a utility's field, Esc
-            // belongs to it and drops the candidate; the launcher takes the
-            // next one.
-            if (event.window?.firstResponder as? NSTextView)?.hasMarkedText() == true { return event }
-            if activeUtility != nil {
-                activeUtility = nil
-            } else if editingOptionsItem != nil {
-                // An open options card closes first; a second Esc then
-                // leaves edit mode, and a third hides the panel.
-                editingOptionsItem = nil
-            } else if isEditing {
-                isEditing = false
-            } else {
-                hide()
+        let key = Int(event.keyCode)
+        if key == kVK_Escape {
+            guard (event.window?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return event }
+            switch (activeUtility, editingOptionsItem, isEditing) {
+            case (.some, _, _): activeUtility = nil
+            case (_, .some, _): editingOptionsItem = nil
+            case (_, _, true): isEditing = false
+            default: hide()
             }
             return nil
         }
         guard !isEditing, activeUtility == nil,
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return event }
-        switch Int(event.keyCode) {
-        case kVK_Return, kVK_ANSI_KeypadEnter:
+        let arrows: [Int: QuickToolsSupport.GridDirection] = [
+            kVK_LeftArrow: .left, kVK_RightArrow: .right, kVK_UpArrow: .up, kVK_DownArrow: .down
+        ]
+        if let direction = arrows[key] {
+            moveSelection(direction, flow: flow)
+        } else if key == kVK_Return || key == kVK_ANSI_KeypadEnter {
             activateSelection()
-            return nil
-        case kVK_LeftArrow:
-            moveSelection(.left, flow: flow)
-            return nil
-        case kVK_RightArrow:
-            moveSelection(.right, flow: flow)
-            return nil
-        case kVK_UpArrow:
-            moveSelection(.up, flow: flow)
-            return nil
-        case kVK_DownArrow:
-            moveSelection(.down, flow: flow)
-            return nil
-        default:
-            if let index = Self.digitIndex(for: event.keyCode) {
-                activate(at: index)
-                return nil
-            }
+        } else if let slot = Self.digitIndex(for: event.keyCode) {
+            activate(at: slot)
+        } else {
             return event
         }
+        return nil
     }
 
     private func installMonitors(for panel: NSPanel) {
@@ -435,28 +382,9 @@ final class QuickLauncherService: ObservableObject {
             guard let self, let panel, event.window === panel else { return event }
             return self.handlePanelKey(event)
         }
-        // With a utility hosted inside (Media, Homebrew, Uninstaller…) the
-        // launcher is a small working window, not a transient HUD: it must
-        // survive its own file dialogs and admin prompts, and clicks in other
-        // apps to drag a file onto its drop zones. Only the bare grid keeps
-        // the Spotlight-like dismiss-on-outside-click behavior.
-        let mouseEvents: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseEvents) { [weak self, weak panel] event in
-            guard let self, let panel, panel.isVisible, self.dismissesOnOutsideInteraction else { return event }
-            if event.window !== panel, !Self.mouseIsInside(panel) {
-                self.hide()
-            }
-            return event
-        }
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseEvents) { [weak self, weak panel] event in
-            guard let self, let panel, panel.isVisible, self.dismissesOnOutsideInteraction else { return }
-            if event.windowNumber != panel.windowNumber, !Self.mouseIsInside(panel),
-               // Every key on the Accessibility Keyboard is a click outside this
-               // panel. Dismissing on those makes the panel impossible to type into.
-               !AssistiveKeyboard.ownsCocoaPoint(NSEvent.mouseLocation) {
-                self.hide()
-            }
-        }
+        clicks.install(on: panel, enabled: { [weak self] in
+            self?.dismissesOnOutsideInteraction == true
+        }, dismiss: { [weak self] in self?.hide() })
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -473,40 +401,49 @@ final class QuickLauncherService: ObservableObject {
     }
 
     private func removeMonitors() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
-        }
-        if let localClickMonitor {
-            NSEvent.removeMonitor(localClickMonitor)
-            self.localClickMonitor = nil
-        }
-        if let outsideClickMonitor {
-            NSEvent.removeMonitor(outsideClickMonitor)
-            self.outsideClickMonitor = nil
-        }
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+        clicks.remove()
         if let activationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
             self.activationObserver = nil
         }
     }
 
-    private static func mouseIsInside(_ panel: NSPanel) -> Bool {
-        panel.frame.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation)
+    private static func digitIndex(for keyCode: UInt16) -> Int? {
+        let digits = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
+                      kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+        let keypad = [kVK_ANSI_Keypad1, kVK_ANSI_Keypad2, kVK_ANSI_Keypad3, kVK_ANSI_Keypad4,
+                      kVK_ANSI_Keypad5, kVK_ANSI_Keypad6, kVK_ANSI_Keypad7, kVK_ANSI_Keypad8, kVK_ANSI_Keypad9]
+        return digits.firstIndex(of: Int(keyCode)) ?? keypad.firstIndex(of: Int(keyCode))
+    }
+}
+
+/// Both floating editors exempt the resize border and the Accessibility Keyboard.
+/// Evaluate dismissal permission at click time so a modal can take over in place.
+final class QuickPanelClicks {
+    private var monitors = [Any]()
+
+    func install(on panel: NSPanel, enabled: @escaping () -> Bool, dismiss: @escaping () -> Void) {
+        remove()
+        let buttons: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let check: (NSEvent, Bool) -> Void = { [weak panel] event, global in
+            guard let panel, panel.isVisible, enabled() else { return }
+            let belongs = global ? event.windowNumber == panel.windowNumber : event.window === panel
+            guard !belongs, !panel.frame.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation) else { return }
+            if global && AssistiveKeyboard.ownsCocoaPoint(NSEvent.mouseLocation) { return }
+            dismiss()
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: buttons) { event in
+            check(event, false)
+            return event
+        }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: buttons) { check($0, true) }
+        monitors = [local, global].compactMap { $0 }
     }
 
-    private static func digitIndex(for keyCode: UInt16) -> Int? {
-        switch Int(keyCode) {
-        case kVK_ANSI_1, kVK_ANSI_Keypad1: return 0
-        case kVK_ANSI_2, kVK_ANSI_Keypad2: return 1
-        case kVK_ANSI_3, kVK_ANSI_Keypad3: return 2
-        case kVK_ANSI_4, kVK_ANSI_Keypad4: return 3
-        case kVK_ANSI_5, kVK_ANSI_Keypad5: return 4
-        case kVK_ANSI_6, kVK_ANSI_Keypad6: return 5
-        case kVK_ANSI_7, kVK_ANSI_Keypad7: return 6
-        case kVK_ANSI_8, kVK_ANSI_Keypad8: return 7
-        case kVK_ANSI_9, kVK_ANSI_Keypad9: return 8
-        default: return nil
-        }
+    func remove() {
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        monitors.removeAll()
     }
 }

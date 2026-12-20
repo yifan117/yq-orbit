@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20. Reworked history layout, storage, validation and staged clipboard delivery.
 
 import AppKit
 import AVFoundation
@@ -126,60 +127,45 @@ final class RecentCaptureService: ObservableObject {
     }
 
     private func position(_ panel: NSPanel, over anchor: NSWindow?) {
-        panel.contentViewController?.view.layoutSubtreeIfNeeded()
-        let size = panel.contentViewController?.view.fittingSize
-            ?? NSSize(width: 468, height: 360)
-        let screen = anchor?.screen?.visibleFrame ?? NSScreen.pointerVisibleFrame
-        let center = anchor.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
-            ?? CGPoint(x: screen.midX, y: screen.midY)
-        let x = min(max(center.x - size.width / 2, screen.minX + 16),
-                    screen.maxX - size.width - 16)
-        let y = min(max(center.y - size.height / 2, screen.minY + 16),
-                    screen.maxY - size.height - 16)
-        panel.setFrame(NSRect(origin: CGPoint(x: x, y: y), size: size),
-                       display: true,
-                       animate: false)
+        fit(panel, anchor: anchor, reopening: true)
     }
 
     private func refreshPanelLayout() {
         guard let panel, panel.isVisible else { return }
-        panel.contentViewController?.view.layoutSubtreeIfNeeded()
-        let size = panel.contentViewController?.view.fittingSize ?? panel.frame.size
-        let screen = panel.screen?.visibleFrame ?? NSScreen.pointerVisibleFrame
-        var frame = panel.frame
-        frame.origin.y = min(max(frame.maxY - size.height, screen.minY + 16),
-                             screen.maxY - size.height - 16)
-        frame.origin.x = min(max(frame.origin.x, screen.minX + 16),
-                             screen.maxX - size.width - 16)
-        frame.size = size
+        fit(panel, anchor: panel, reopening: false)
+    }
+
+    private func fit(_ panel: NSPanel, anchor: NSWindow?, reopening: Bool) {
+        let view = panel.contentViewController?.view
+        view?.layoutSubtreeIfNeeded()
+        let fallback = reopening ? NSSize(width: 468, height: 360) : panel.frame.size
+        let size = view?.fittingSize ?? fallback
+        let screen = anchor?.screen?.visibleFrame ?? NSScreen.pointerVisibleFrame
+        let reference = anchor?.frame ?? screen
+        // Centre on opening. A subsequent resize holds the top left in place.
+        let left = reopening ? reference.midX - size.width / 2 : reference.minX
+        let top = reopening ? reference.midY - size.height / 2 : reference.maxY - size.height
+        let frame = QuickToolsSupport.panelFrame(origin: CGPoint(x: left, y: top), size: size,
+                                                 screen: screen, margin: 16)
         panel.setFrame(frame, display: true, animate: false)
     }
 
     private func installPanelMonitors(for panel: NSPanel) {
         removePanelMonitors()
-        panelKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) {
-            [weak self, weak panel] event in
-            guard event.window === panel else { return event }
-            if Int(event.keyCode) == kVK_Escape {
-                self?.hideHistoryWindow()
-                return nil
-            }
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+        let dismiss: () -> Void = { [weak self] in self?.hideHistoryWindow() }
+        panelKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak panel] event in
+            guard event.window === panel, Int(event.keyCode) == kVK_Escape else { return event }
+            dismiss()
+            return nil
+        }
+        panelLocalClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak panel] event in
+            // The clear confirmation owns a separate sheet window (issue #3380).
+            let inside = event.window === panel || event.window?.sheetParent === panel
+            if !inside { dismiss() }
             return event
         }
-        panelLocalClickMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak panel] event in
-                // The Clear history confirmation is a sheet, a window of its own
-                // attached to the palette. Hiding on a click there closed the
-                // palette before the button could act (issue #3380).
-                if event.window !== panel, event.window?.sheetParent !== panel {
-                    self?.hideHistoryWindow()
-                }
-                return event
-            }
-        panelGlobalClickMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-                self?.hideHistoryWindow()
-            }
+        panelGlobalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { _ in dismiss() }
         panelActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -194,9 +180,9 @@ final class RecentCaptureService: ObservableObject {
     }
 
     private func removePanelMonitors() {
-        if let panelKeyMonitor { NSEvent.removeMonitor(panelKeyMonitor) }
-        if let panelLocalClickMonitor { NSEvent.removeMonitor(panelLocalClickMonitor) }
-        if let panelGlobalClickMonitor { NSEvent.removeMonitor(panelGlobalClickMonitor) }
+        for token in [panelKeyMonitor, panelLocalClickMonitor, panelGlobalClickMonitor] {
+            if let token { NSEvent.removeMonitor(token) }
+        }
         if let panelActivationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(panelActivationObserver)
         }
@@ -227,100 +213,71 @@ final class RecentCaptureService: ObservableObject {
 
     func recordScreenshot(_ capture: ScreenshotSelectionController.Capture) {
         let id = UUID()
-        let screenshotName = "\(id.uuidString).png"
-        let thumbnailName = "\(id.uuidString)-thumbnail.png"
-        let entry = RecentCaptureEntry(
-            id: id,
-            kind: .screenshot,
-            createdAt: Date(),
-            screenshotName: screenshotName,
-            recordingPath: nil,
-            thumbnailName: thumbnailName,
-            scale: Double(capture.scale),
-            anchorX: Double(capture.anchorRect.origin.x),
-            anchorY: Double(capture.anchorRect.origin.y),
-            anchorWidth: Double(capture.anchorRect.width),
-            anchorHeight: Double(capture.anchorRect.height))
+        let created = Date()
         let image = capture.image
         let scale = capture.scale
-
+        let anchor = capture.anchorRect
         queue.async { [weak self] in
-            guard let self, let root = self.root else { return }
-            guard self.store.loadIfNeeded() else { return }
+            guard let self, let root = self.root, self.store.loadIfNeeded(),
+                  let pixels = ScreenshotRenderer.pngData(from: image, scale: scale),
+                  let preview = Self.thumbnail(from: image),
+                  let small = ScreenshotRenderer.pngData(from: preview, scale: 1) else { return }
+            let original = root.appendingPathComponent("\(id.uuidString).png")
+            let thumb = root.appendingPathComponent("\(id.uuidString)-thumbnail.png")
             do {
-                guard let full = ScreenshotRenderer.pngData(from: image, scale: scale),
-                      let smallImage = Self.thumbnail(from: image),
-                      let small = ScreenshotRenderer.pngData(from: smallImage, scale: 1)
-                else { return }
-                try RecentCaptureStore.write(full, to: root.appendingPathComponent(screenshotName))
-                do {
-                    try RecentCaptureStore.write(small, to: root.appendingPathComponent(thumbnailName))
-                } catch {
-                    try? self.manager.removeItem(at: root.appendingPathComponent(screenshotName))
-                    try? self.manager.removeItem(at: root.appendingPathComponent(thumbnailName))
-                    throw error
-                }
-                var stored = entry
-                stored.screenshotDigest = Data(SHA256.hash(data: full))
-                self.prepend(stored)
+                try RecentCaptureStore.write(pixels, to: original)
+            } catch { return }
+            do {
+                try RecentCaptureStore.write(small, to: thumb)
             } catch {
+                for file in [original, thumb] { try? self.manager.removeItem(at: file) }
                 return
             }
+            var entry = RecentCaptureEntry(
+                id: id, kind: .screenshot, createdAt: created,
+                screenshotName: original.lastPathComponent, recordingPath: nil,
+                thumbnailName: thumb.lastPathComponent, scale: Double(scale),
+                anchorX: Double(anchor.origin.x), anchorY: Double(anchor.origin.y),
+                anchorWidth: Double(anchor.width), anchorHeight: Double(anchor.height))
+            entry.screenshotDigest = Data(SHA256.hash(data: pixels))
+            self.prepend(entry)
         }
     }
 
     func recordRecording(at url: URL, audioOnly: Bool = false) {
         guard RecentCaptureStore.isRegularFile(url) else { return }
         let id = UUID()
-        let thumbnailName = "\(id.uuidString)-thumbnail.png"
-        let createdAt = Date()
+        let created = Date()
         let generation = currentClearGeneration()
-
         Task { @MainActor [weak self] in
-            let thumbnail = audioOnly ? nil : await Self.recordingThumbnail(at: url)
-            self?.storeRecording(at: url, id: id, createdAt: createdAt,
-                                 thumbnailName: thumbnailName, thumbnail: thumbnail,
-                                 generation: generation, audioOnly: audioOnly)
+            let image = audioOnly ? nil : await Self.recordingThumbnail(at: url)
+            self?.storeRecording(url, id: id, date: created, audioOnly: audioOnly,
+                                 preview: image, generation: generation)
         }
     }
 
-    private func storeRecording(at url: URL,
-                                id: UUID,
-                                createdAt: Date,
-                                thumbnailName: String,
-                                thumbnail: CGImage?,
-                                generation: Int, audioOnly: Bool) {
+    private func storeRecording(_ url: URL, id: UUID, date: Date, audioOnly: Bool,
+                                preview: CGImage?, generation: Int) {
         queue.async { [weak self] in
-            guard let self, self.currentClearGeneration() == generation,
-                  let root = self.root, RecentCaptureStore.isRegularFile(url) else { return }
-            guard self.store.loadIfNeeded() else { return }
-            var storedThumbnail: String?
-            if let thumbnail,
-               let data = ScreenshotRenderer.pngData(from: thumbnail, scale: 1),
-               (try? RecentCaptureStore.write(data, to: root.appendingPathComponent(thumbnailName))) != nil {
-                storedThumbnail = thumbnailName
+            guard let self, self.currentClearGeneration() == generation, let root = self.root,
+                  RecentCaptureStore.isRegularFile(url), self.store.loadIfNeeded() else { return }
+            let thumbnail = preview.flatMap { image -> URL? in
+                let destination = root.appendingPathComponent("\(id.uuidString)-thumbnail.png")
+                guard let data = ScreenshotRenderer.pngData(from: image, scale: 1) else { return nil }
+                do {
+                    try RecentCaptureStore.write(data, to: destination)
+                    return destination
+                } catch { return nil }
             }
             guard self.currentClearGeneration() == generation else {
-                if let storedThumbnail {
-                    try? self.manager.removeItem(
-                        at: root.appendingPathComponent(storedThumbnail))
-                }
+                if let thumbnail { try? self.manager.removeItem(at: thumbnail) }
                 return
             }
-            let entry = RecentCaptureEntry(
-                id: id,
-                kind: .recording,
-                createdAt: createdAt,
-                screenshotName: nil,
-                recordingPath: url.standardizedFileURL.path,
-                thumbnailName: storedThumbnail,
-                scale: nil,
-                anchorX: nil,
-                anchorY: nil,
-                anchorWidth: nil,
-                anchorHeight: nil,
-                audioOnly: audioOnly)
-            self.prepend(entry)
+            self.prepend(RecentCaptureEntry(
+                id: id, kind: .recording, createdAt: date, screenshotName: nil,
+                recordingPath: url.standardizedFileURL.path, thumbnailName: thumbnail?.lastPathComponent,
+                scale: nil, anchorX: nil, anchorY: nil, anchorWidth: nil, anchorHeight: nil,
+                audioOnly: audioOnly))
         }
     }
 
@@ -329,8 +286,9 @@ final class RecentCaptureService: ObservableObject {
         queue.async { [weak self] in
             guard let self else { return }
             guard self.store.loadIfNeeded() else { return }
-            guard self.store.entries.contains(where: { $0.id == entry.id }) else { return }
-            self.store.entries.removeAll { $0.id == entry.id }
+            let remaining = self.store.entries.filter { $0.id != entry.id }
+            guard remaining.count < self.store.entries.count else { return }
+            self.store.entries = remaining
             self.store.persist()
             self.publish()
         }
@@ -407,30 +365,37 @@ final class RecentCaptureService: ObservableObject {
     /// large payload while the pasteboard is still blocked.
     private final class CopyOutput {
         let payload: ScreenshotEditorController.ClipboardPayload
-        let file: URL?
-        let version: RecentCaptureFileVersion?
+        private struct StagedFile {
+            let url: URL
+            let stamp: RecentCaptureFileVersion
+
+            init?(png: Data, prefix: String) {
+                let name = ScreenshotSupport.fileName(prefix: prefix, date: Date())
+                guard let folder = ScreenshotSupport.copiedFilesDirectory() else { return nil }
+                // Reject redirected cache parents before staging.
+                let flags = O_DIRECTORY | O_CLOEXEC | O_EVTONLY | O_NOFOLLOW_ANY
+                let parent = Darwin.open(folder.deletingLastPathComponent().path, flags)
+                guard parent >= 0 else { return nil }
+                close(parent)
+                guard let path = try? ScreenshotSupport.copiedFile(data: png, name: name, directory: folder),
+                      let current = RecentCaptureFileVersion.at(path) else { return nil }
+                url = path
+                stamp = current
+            }
+        }
+
+        private let staged: StagedFile?
         private var published = false
+        var file: URL? { staged?.url }
+        var fileIdentity: (URL, RecentCaptureFileVersion)? {
+            staged.map { ($0.url, $0.stamp) }
+        }
 
         init?(_ export: ScreenshotRenderer.Export, imageOnly: Bool, prefix: String) {
             payload = ScreenshotEditorController.clipboardPayload(from: export)
             guard let png = payload.png else { return nil }
-            if imageOnly {
-                file = nil
-                version = nil
-            } else {
-                let name = ScreenshotSupport.fileName(prefix: prefix, date: Date())
-                guard let folder = ScreenshotSupport.copiedFilesDirectory() else { return nil }
-                // Rendering can outlast the original cache path. Reject redirected
-                // parents before writing a file we could neither verify nor clean up.
-                let parent = Darwin.open(folder.deletingLastPathComponent().path,
-                                         O_EVTONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-                guard parent >= 0 else { return nil }
-                close(parent)
-                guard let url = try? ScreenshotSupport.copiedFile(data: png, name: name, directory: folder),
-                      let stamp = RecentCaptureFileVersion.at(url) else { return nil }
-                file = url
-                version = stamp
-            }
+            staged = imageOnly ? nil : StagedFile(png: png, prefix: prefix)
+            if !imageOnly && staged == nil { return nil }
         }
 
         func publish() -> Bool {
@@ -442,7 +407,7 @@ final class RecentCaptureService: ObservableObject {
         }
 
         deinit {
-            guard !published, let file, let version else { return }
+            guard !published, let (file, version) = fileIdentity else { return }
             DispatchQueue.global(qos: .utility).async {
                 guard RecentCaptureFileVersion.at(file) == version else { return }
                 unlink(file.path)
@@ -456,53 +421,56 @@ final class RecentCaptureService: ObservableObject {
         let request = CopyRequest(entryID: entry.id)
         pendingCopy = request
         let strings = FeatureStrings.screenshot(L10n.shared.language)
-        let downscale = UserDefaults.standard.bool(forKey: DefaultsKey.screenshotDownscale)
-        let imageOnly = UserDefaults.standard.bool(forKey: DefaultsKey.screenshotCopyImageOnly)
-        DispatchQueue.main.asyncAfter(deadline: request.deadline) { [weak self, weak request] in
+        let preferences = UserDefaults.standard
+        let downscale = preferences.bool(forKey: DefaultsKey.screenshotDownscale)
+        let imageOnly = preferences.bool(forKey: DefaultsKey.screenshotCopyImageOnly)
+
+        // Only the active request owns the staged payload. Neither the timer
+        // nor background rendering should extend that request's lifetime.
+        let fail: () -> Void = { [weak self, weak request] in
             guard let self, let request, self.pendingCopy === request else { return }
             self.finishCopy(false, message: strings.copiedHUD)
         }
+        DispatchQueue.main.asyncAfter(deadline: request.deadline) { fail() }
         queue.async { [weak self, weak request] in
             guard let self, request != nil else { return }
-            let source = entry.screenshotURL(in: self.root)
-            let version = source.flatMap(RecentCaptureFileVersion.at)
-            let output: CopyOutput? = autoreleasepool {
-                guard self.store.entries.contains(entry), let version,
-                      let capture = self.loadScreenshot(entry, matching: version),
-                      request != nil,
-                      let export = ScreenshotService.flatten(capture, downscaleTo1x: downscale),
-                      request != nil else { return nil }
-                return CopyOutput(export, imageOnly: imageOnly, prefix: strings.fileNamePrefix)
-            }
-            DispatchQueue.main.async { [weak request] in
-                guard let request, self.pendingCopy === request else { return }
-                guard let output, let source, let version, self.entries.contains(entry),
-                      DispatchTime.now() < request.deadline else {
-                    self.finishCopy(false, message: strings.copiedHUD)
+            autoreleasepool {
+                guard let source = entry.screenshotURL(in: self.root),
+                      let version = RecentCaptureFileVersion.at(source),
+                      self.store.entries.contains(entry),
+                      let capture = self.loadScreenshot(entry, matching: version), request != nil,
+                      let export = ScreenshotService.flatten(capture, downscaleTo1x: downscale), request != nil,
+                      let output = CopyOutput(export, imageOnly: imageOnly, prefix: strings.fileNamePrefix) else {
+                    DispatchQueue.main.async { fail() }
                     return
                 }
-                request.output = output
-                self.publishCopy(request, source: source, version: version,
-                                 count: count, message: strings.copiedHUD)
+                DispatchQueue.main.async { [weak request] in
+                    guard let request, self.pendingCopy === request else { return }
+                    guard self.entries.contains(entry), DispatchTime.now() < request.deadline else {
+                        fail()
+                        return
+                    }
+                    request.output = output
+                    self.publishCopy(request, source: source, version: version,
+                                     count: count, message: strings.copiedHUD)
+                }
             }
         }
     }
 
     private func publishCopy(_ request: CopyRequest, source: URL, version: RecentCaptureFileVersion,
                              count: Int, message: String) {
-        let file = request.output?.file
-        let stagedVersion = request.output?.version
+        // Carry just file identities across the blocking change-count read.
+        // A timed-out request must be able to release its output at any point.
+        let checks = [(source, version)] + (request.output?.fileIdentity.map { [$0] } ?? [])
         GeneralPasteboardAccess.shared.async({ [weak request] in
-            func isCurrent() -> Bool {
-                request != nil && AppFeature.screenshot.isAvailable
-                    && RecentCaptureFileVersion.at(source) == version
-                    && file.flatMap(RecentCaptureFileVersion.at) == stagedVersion
+            func valid() -> Bool {
+                guard request != nil, AppFeature.screenshot.isAvailable else { return false }
+                return checks.allSatisfy { path, stamp in RecentCaptureFileVersion.at(path) == stamp }
             }
-            // Either file can change while the pasteboard stalls. Recheck both
-            // without retaining the request or payload across the read.
-            guard isCurrent(), NSPasteboard.general.changeCount == count, isCurrent(),
-                  let request, DispatchTime.now() < request.deadline else { return false }
-            return request.output?.publish() == true
+            guard valid(), NSPasteboard.general.changeCount == count else { return false }
+            guard valid(), let current = request, DispatchTime.now() < current.deadline else { return false }
+            return current.output?.publish() == true
         }) { [weak self, weak request] copied in
             guard let self, let request, self.pendingCopy === request else { return }
             self.finishCopy(copied, message: message)
@@ -547,61 +515,57 @@ final class RecentCaptureService: ObservableObject {
               let scale = entry.scale,
               scale.isFinite, scale > 0 else { return nil }
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
-        let source: CGImageSource?
-        if let version {
-            guard let url = entry.screenshotURL(in: root),
-                  let data = version.read(url) else { return nil }
-            if let digest = entry.screenshotDigest, Data(SHA256.hash(data: data)) != digest { return nil }
-            source = CGImageSourceCreateWithData(data as CFData, options)
-        } else {
-            source = CGImageSourceCreateWithURL(root.appendingPathComponent(name) as CFURL, options)
+        func sourceForRead() -> CGImageSource? {
+            guard let version else {
+                return CGImageSourceCreateWithURL(root.appendingPathComponent(name) as CFURL, options)
+            }
+            guard let file = entry.screenshotURL(in: root), let bytes = version.read(file) else { return nil }
+            if let expected = entry.screenshotDigest, expected != Data(SHA256.hash(data: bytes)) { return nil }
+            return CGImageSourceCreateWithData(bytes as CFData, options)
         }
-        guard let source,
-              let image = CGImageSourceCreateImageAtIndex(
-                source, 0,
-                [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
-        else { return nil }
-        if version != nil, entry.screenshotDigest == nil {
-            // Older histories have no digest. Check the independent thumbnail
-            // before copying, without rewriting or migrating the old index.
-            let preview = root.appendingPathComponent("\(entry.id.uuidString)-thumbnail.png")
-            guard entry.thumbnailName == preview.lastPathComponent,
-                  let data = RecentCaptureFileVersion.at(preview)?.read(preview),
-                  let source = CGImageSourceCreateWithData(data as CFData, options),
+
+        // A pre-digest index can authenticate a copy only via its independently
+        // stored preview. Compare both after conversion to the same pixel format.
+        func matchesLegacyPreview(_ image: CGImage) -> Bool {
+            let filename = "\(entry.id.uuidString)-thumbnail.png"
+            let file = root.appendingPathComponent(filename)
+            guard entry.thumbnailName == filename,
+                  let bytes = RecentCaptureFileVersion.at(file)?.read(file),
+                  let source = CGImageSourceCreateWithData(bytes as CFData, options),
                   let saved = CGImageSourceCreateImageAtIndex(source, 0, nil),
-                  let expected = Self.thumbnail(from: saved),
-                  let actual = Self.thumbnail(from: image),
-                  expected.width == actual.width, expected.height == actual.height,
-                  let savedPixels = expected.dataProvider?.data,
-                  let pixels = actual.dataProvider?.data, CFEqual(savedPixels, pixels) else { return nil }
+                  let reference = Self.thumbnail(from: saved),
+                  let candidate = Self.thumbnail(from: image),
+                  reference.width == candidate.width, reference.height == candidate.height,
+                  let lhs = reference.dataProvider?.data, let rhs = candidate.dataProvider?.data else { return false }
+            return CFEqual(lhs, rhs)
         }
-        let anchor = CGRect(
-            x: entry.anchorX ?? 0,
-            y: entry.anchorY ?? 0,
-            width: entry.anchorWidth ?? 0,
-            height: entry.anchorHeight ?? 0)
-        return ScreenshotSelectionController.Capture(
-            image: image, scale: CGFloat(scale), anchorRect: anchor)
+
+        let decode = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        guard let source = sourceForRead(), let image = CGImageSourceCreateImageAtIndex(source, 0, decode) else {
+            return nil
+        }
+        if version != nil, entry.screenshotDigest == nil, !matchesLegacyPreview(image) { return nil }
+        let rect = CGRect(x: entry.anchorX ?? 0, y: entry.anchorY ?? 0,
+                          width: entry.anchorWidth ?? 0, height: entry.anchorHeight ?? 0)
+        return .init(image: image, scale: CGFloat(scale), anchorRect: rect)
     }
 
     private func pruneMissingEntries() {
-        var kept: [RecentCaptureEntry] = []
-        for entry in store.entries where entryExists(entry) {
-            kept.append(entry)
-        }
-        let keepIDs = cappedIDs(for: kept)
-        store.entries = kept.filter { keepIDs.contains($0.id) }
+        let existing = store.entries.filter(entryExists)
+        let allowed = cappedIDs(for: existing)
+        store.entries = existing.filter { allowed.contains($0.id) }
     }
 
     private func prepend(_ entry: RecentCaptureEntry) {
+        var history = store.entries
         if let path = entry.recordingPath,
-           let previous = store.entries.first(where: { $0.recordingPath == path }) {
-            store.entries.removeAll { $0.id == previous.id }
+           let replaced = history.first(where: { $0.recordingPath == path })?.id {
+            history.removeAll { $0.id == replaced }
         }
-        store.entries.append(entry)
-        store.entries.sort { $0.createdAt > $1.createdAt }
-        let keepIDs = cappedIDs(for: store.entries)
-        store.entries.removeAll { !keepIDs.contains($0.id) }
+        history.append(entry)
+        history.sort { $0.createdAt > $1.createdAt }
+        let allowed = cappedIDs(for: history)
+        store.entries = history.filter { allowed.contains($0.id) }
         store.persist()
         publish()
     }
@@ -618,18 +582,19 @@ final class RecentCaptureService: ObservableObject {
     }
 
     private func cappedIDs(for entries: [RecentCaptureEntry]) -> Set<UUID> {
-        var screenshotBytes: [UUID: Int64] = [:]
-        if let root {
-            for entry in entries where entry.kind == .screenshot {
-                guard let name = entry.screenshotName, Self.isSafeName(name),
-                      let size = try? root.appendingPathComponent(name).resourceValues(
-                        forKeys: [.fileSizeKey]).fileSize
-                else { continue }
-                screenshotBytes[entry.id] = Int64(size)
+        var ids = [UUID]()
+        var sizes = [UUID: Int64]()
+        let directory = root
+        for entry in entries {
+            ids.append(entry.id)
+            guard entry.kind == .screenshot, let directory,
+                  let name = entry.screenshotName, Self.isSafeName(name) else { continue }
+            let file = directory.appendingPathComponent(name)
+            if let bytes = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                sizes[entry.id] = Int64(bytes)
             }
         }
-        return Set(ScreenshotSupport.cappedRecentCaptureIDs(
-            entries.map(\.id), screenshotBytes: screenshotBytes))
+        return Set(ScreenshotSupport.cappedRecentCaptureIDs(ids, screenshotBytes: sizes))
     }
 
     private func publish() {
@@ -654,23 +619,12 @@ final class RecentCaptureService: ObservableObject {
     }
 
     private static func thumbnail(from image: CGImage) -> CGImage? {
-        let maximum = CGFloat(360)
-        let longest = CGFloat(max(image.width, image.height))
-        let factor = min(1, maximum / max(1, longest))
-        let width = max(1, Int((CGFloat(image.width) * factor).rounded()))
-        let height = max(1, Int((CGFloat(image.height) * factor).rounded()))
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil,
-                                      width: width,
-                                      height: height,
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: colorSpace,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
-        context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        return context.makeImage()
+        let longest = max(image.width, image.height, 1)
+        let factor = min(1, 360 / CGFloat(longest))
+        func dimension(_ input: Int) -> Int {
+            max(1, Int((CGFloat(input) * factor).rounded()))
+        }
+        return QuickToolsSupport.scaledSRGB(image, width: dimension(image.width), height: dimension(image.height))
     }
 
     private static func recordingThumbnail(at url: URL) async -> CGImage? {
