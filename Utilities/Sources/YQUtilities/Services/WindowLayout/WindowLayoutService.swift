@@ -906,47 +906,44 @@ final class WindowLayoutService: ObservableObject {
     // MARK: - Shared pointer tap
 
     private func syncPointerTap(for demand: WindowLayoutPointerDemand) {
-        guard !demand.isEmpty else {
-            stopPointerTap()
-            return
-        }
-        guard registeredPointerDemand != demand else {
+        if demand.isEmpty { return stopPointerTap() }
+        if demand == registeredPointerDemand {
             pointerTapDemand = demand
             return
         }
-        let created = MainHandledTap.create(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: demand.eventMask,
-            callback: { proxy, type, event, userInfo in
-                guard let userInfo else { return Unmanaged.passUnretained(event) }
-                let service = Unmanaged<WindowLayoutService>.fromOpaque(userInfo).takeUnretainedValue()
-                return service.handlePointerTapEvent(proxy: proxy, type: type, event: event)
-            },
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        )
-        guard let tap = created,
-              let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
-            // A tap nothing can serve is switched off and handed back.
-            if let created {
-                CGEvent.tapEnable(tap: created, enable: false)
-                MainHandledTap.retire(created, source: nil)
+
+        func replacement() -> (CFMachPort, CFRunLoopSource)? {
+            guard let port = MainHandledTap.create(
+                tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                eventsOfInterest: demand.eventMask,
+                callback: { proxy, type, event, context in
+                    guard let context else { return Unmanaged.passUnretained(event) }
+                    let owner = Unmanaged<WindowLayoutService>.fromOpaque(context).takeUnretainedValue()
+                    return owner.handlePointerTapEvent(proxy: proxy, type: type, event: event)
+                },
+                userInfo: Unmanaged.passUnretained(self).toOpaque()
+            ) else { return nil }
+            guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+                CGEvent.tapEnable(tap: port, enable: false)
+                MainHandledTap.retire(port, source: nil)
+                return nil
             }
-            // Keep an existing gesture alive when its replacement cannot be installed.
-            // A disabled feature stops receiving events even if its old mask is broader.
-            pointerTapDemand = registeredPointerDemand.intersection(demand)
+            return (port, source)
+        }
+
+        // Keep the old registration until a complete replacement exists.
+        guard let (port, source) = replacement() else {
+            pointerTapDemand = demand.intersection(registeredPointerDemand)
             if pointerTapDemand.isEmpty { stopPointerTap() }
             return
         }
-
         stopPointerTap()
+        pointerTap = port
+        pointerTapSource = source
         registeredPointerDemand = demand
         pointerTapDemand = demand
-        pointerTap = tap
-        pointerTapSource = source
         MainHandledTap.serve(source)
-        CGEvent.tapEnable(tap: tap, enable: true)
+        CGEvent.tapEnable(tap: port, enable: true)
     }
 
     private func stopPointerTap() {

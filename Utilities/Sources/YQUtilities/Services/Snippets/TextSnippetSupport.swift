@@ -40,16 +40,18 @@ extension TextSnippet {
     /// falls back to the behavior of its day (exact matching, no folder,
     /// visible in the library).
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(UUID.self, forKey: .id)
-        name = try container.decode(String.self, forKey: .name)
-        trigger = try container.decode(String.self, forKey: .trigger)
-        replacement = try container.decode(String.self, forKey: .replacement)
-        expansion = try container.decode(Expansion.self, forKey: .expansion)
-        enabled = try container.decode(Bool.self, forKey: .enabled)
-        ignoresCase = try container.decodeIfPresent(Bool.self, forKey: .ignoresCase) ?? false
-        folder = try container.decodeIfPresent(String.self, forKey: .folder) ?? ""
-        showsInLibrary = try container.decodeIfPresent(Bool.self, forKey: .showsInLibrary) ?? true
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        // Require every field from the original format. Later additions
+        // inherit the model defaults when a legacy row omits them.
+        try self.init(id: values.decode(UUID.self, forKey: .id),
+                      name: values.decode(String.self, forKey: .name),
+                      trigger: values.decode(String.self, forKey: .trigger),
+                      replacement: values.decode(String.self, forKey: .replacement),
+                      expansion: values.decode(Expansion.self, forKey: .expansion),
+                      enabled: values.decode(Bool.self, forKey: .enabled))
+        ignoresCase = try values.decodeIfPresent(Bool.self, forKey: .ignoresCase) ?? ignoresCase
+        folder = try values.decodeIfPresent(String.self, forKey: .folder) ?? folder
+        showsInLibrary = try values.decodeIfPresent(Bool.self, forKey: .showsInLibrary) ?? showsInLibrary
     }
 }
 

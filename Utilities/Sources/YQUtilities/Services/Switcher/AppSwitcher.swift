@@ -982,30 +982,37 @@ final class AppSwitcher: ObservableObject {
     /// give up the session, while a normal pass-through keeps it open.
     private func verdictFromMain(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         let generation = routeLock.withLock { sessionStartGeneration }
-        let finished = DispatchSemaphore(value: 0)
-        let consumed = MainThreadGate.mainQueue.runDeciding { pending, commit in
-            guard pending() else { return }
-            guard self.routeLock.withLock({ self.sessionStartGeneration == generation }) else { return }
-            var claimed = false
-            let verdict = self.handle(type: type, event: event) {
-                guard self.routeLock.withLock({
-                    self.routeHasInteractiveSession && self.sessionStartGeneration == generation
-                        && !self.routeTapRecoveryPending && !self.routeCapturing && !self.routeYieldsToExclusiveFullscreen
-                }) else { return false }
-                guard !claimed else { return false }
-                claimed = commit(true)
-                return claimed
-            }
-            if claimed || commit(verdict == nil) { finished.signal() }
+        func stillCurrent() -> Bool {
+            routeLock.withLock { sessionStartGeneration == generation }
         }
-        if finished.wait(timeout: .now()) == .timedOut,
-           routeLock.withLock({ sessionStartGeneration == generation }) {
+
+        let completed = DispatchSemaphore(value: 0)
+        let consumed = MainThreadGate.mainQueue.runDeciding { pending, commit in
+            guard pending(), stillCurrent() else { return }
+            var committed = false
+            func claim() -> Bool {
+                guard !committed else { return false }
+                let eligible = self.routeLock.withLock {
+                    self.sessionStartGeneration == generation && self.routeHasInteractiveSession
+                        && !self.routeCapturing && !self.routeTapRecoveryPending && !self.routeYieldsToExclusiveFullscreen
+                }
+                committed = eligible && commit(true)
+                return committed
+            }
+
+            let passes = self.handle(type: type, event: event, claim: claim) != nil
+            if !committed { committed = commit(!passes) }
+            // An early claim owns the event even if handle never returns.
+            if committed { completed.signal() }
+        }
+        if completed.wait(timeout: .now()) == .timedOut && stillCurrent() {
             _ = route(type: .tapDisabledByTimeout, event: event)
         }
-        if consumed, type == .otherMouseDown, event.getIntegerValueField(.mouseEventButtonNumber) == 2 {
+        guard consumed else { return Unmanaged.passUnretained(event) }
+        if type == .otherMouseDown && event.getIntegerValueField(.mouseEventButtonNumber) == 2 {
             routeLock.withLock { swallowingMiddleMouseUp = true }
         }
-        return consumed ? nil : Unmanaged.passUnretained(event)
+        return nil
     }
 
     /// The window scan can hand the keyboard back while the tap is matching

@@ -656,29 +656,32 @@ struct GlobalShortcut: Equatable, Hashable {
                                               layoutData: Data,
                                               usesCommand: Bool,
                                               usesShift: Bool, capsLockOn: Bool) -> String? {
-        var deadKeyState: UInt32 = 0
-        var chars = [UniChar](repeating: 0, count: 4)
-        var length = 0
-        // UCKeyTranslate wants the modifier state already shifted down out of
-        // the Carbon event's high byte.
-        let modifierState = (usesCommand ? UInt32((cmdKey >> 8) & 0xFF) : 0)
-            | (usesShift ? UInt32((shiftKey >> 8) & 0xFF) : 0)
-            | (capsLockOn ? UInt32((alphaLock >> 8) & 0xFF) : 0)
-        let status = layoutData.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> OSStatus in
-            guard let layout = bytes.bindMemory(to: UCKeyboardLayout.self).baseAddress
-            else { return OSStatus(paramErr) }
-            return UCKeyTranslate(layout, code, UInt16(kUCKeyActionDisplay), modifierState,
-                                  UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
-                                  &deadKeyState, chars.count, &length, &chars)
+        // Carbon packs the layout modifiers into the event's second byte.
+        var flags = 0
+        if usesCommand { flags |= cmdKey }
+        if usesShift { flags |= shiftKey }
+        if capsLockOn { flags |= alphaLock }
+        let state = UInt32((flags >> 8) & 0xff)
+
+        return layoutData.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> String? in
+            guard !bytes.isEmpty, let layout = bytes.bindMemory(to: UCKeyboardLayout.self).baseAddress
+            else { return nil }
+            return withUnsafeTemporaryAllocation(of: UniChar.self, capacity: 4) { output in
+                guard let buffer = output.baseAddress else { return nil }
+                var dead: UInt32 = 0
+                var written = 0
+                let status = UCKeyTranslate(layout, code, UInt16(kUCKeyActionDisplay), state,
+                                            UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                                            &dead, output.count, &written, buffer)
+                guard status == noErr, (1...output.count).contains(written) else { return nil }
+                let cap = String(decoding: output.prefix(written), as: UTF16.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                // Validate one grapheme before case conversion (ß becomes SS).
+                guard let first = cap.unicodeScalars.first, !CharacterSet.controlCharacters.contains(first),
+                      cap.dropFirst().isEmpty else { return nil }
+                return cap.uppercased()
+            }
         }
-        guard status == noErr, length > 0 else { return nil }
-        let label = String(utf16CodeUnits: chars, count: length)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard label.count == 1,
-              let scalar = label.unicodeScalars.first,
-              !CharacterSet.controlCharacters.contains(scalar)
-        else { return nil }
-        return label.uppercased()
     }
 }
 

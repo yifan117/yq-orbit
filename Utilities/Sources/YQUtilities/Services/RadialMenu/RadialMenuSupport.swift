@@ -107,16 +107,22 @@ extension RadialMenuProfile {
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(id: try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
-                  name: try container.decodeIfPresent(String.self, forKey: .name) ?? "",
-                  color: try container.decodeIfPresent(RadialMenuColor.self, forKey: .color) ?? .accent,
-                  shortcut: try container.decodeIfPresent(String.self, forKey: .shortcut) ?? "",
-                  mouseButton: try container.decodeIfPresent(String.self, forKey: .mouseButton) ?? RadialMenuMouseTrigger.off.rawValue,
-                  items: try container.decodeIfPresent([FailableRadialMenuItem].self, forKey: .items)?
-                      .compactMap(\.value) ?? [],
-                  preset: try container.decodeIfPresent(String.self, forKey: .preset),
-                  trackpadTap: try container.decodeIfPresent(Bool.self, forKey: .trackpadTap) ?? false)
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        // Overlay only supplied fields on a new wheel. Missing and null
+        // values keep the model defaults, but a wrong type still throws.
+        func restore<T: Decodable>(_ key: CodingKeys, into field: inout T) throws {
+            if let saved = try fields.decodeIfPresent(T.self, forKey: key) { field = saved }
+        }
+        self.init(id: try fields.decodeIfPresent(UUID.self, forKey: .id) ?? UUID())
+        try restore(.name, into: &name)
+        try restore(.color, into: &color)
+        try restore(.shortcut, into: &shortcut)
+        try restore(.mouseButton, into: &mouseButton)
+        if let slots = try fields.decodeIfPresent([FailableRadialMenuItem].self, forKey: .items) {
+            items = slots.compactMap(\.value)
+        }
+        preset = try fields.decodeIfPresent(String.self, forKey: .preset)
+        try restore(.trackpadTap, into: &trackpadTap)
     }
 }
 
@@ -325,15 +331,23 @@ extension RadialMenuItem {
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(id: try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
-                  kind: try container.decode(Kind.self, forKey: .kind),
-                  name: try container.decodeIfPresent(String.self, forKey: .name) ?? "",
-                  symbolName: try container.decodeIfPresent(String.self, forKey: .symbolName) ?? "",
-                  payload: try container.decodeIfPresent(String.self, forKey: .payload) ?? "",
-                  customIconData: try container.decodeIfPresent(Data.self, forKey: .customIconData),
-                  children: try container.decodeIfPresent([FailableRadialMenuItem].self, forKey: .children)?
-                      .compactMap(\.value) ?? [])
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(id: fields.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
+                      kind: fields.decode(Kind.self, forKey: .kind))
+        name = try fields.decodeIfPresent(String.self, forKey: .name) ?? name
+        symbolName = try fields.decodeIfPresent(String.self, forKey: .symbolName) ?? symbolName
+        payload = try fields.decodeIfPresent(String.self, forKey: .payload) ?? payload
+        customIconData = try fields.decodeIfPresent(Data.self, forKey: .customIconData)
+
+        // Consume one slot at a time so a bad descendant never discards
+        // its siblings or requires a second array of the entire submenu.
+        guard fields.contains(.children), try !fields.decodeNil(forKey: .children) else { return }
+        var submenu = try fields.nestedUnkeyedContainer(forKey: .children)
+        while !submenu.isAtEnd {
+            if let child = try submenu.decode(FailableRadialMenuItem.self).value {
+                children.append(child)
+            }
+        }
     }
 }
 

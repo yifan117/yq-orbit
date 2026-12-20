@@ -165,38 +165,36 @@ struct WindowEdgeSnapZonePicker: View {
     }
 
     private func menu(for zone: WindowEdgeSnapZone, part: Int) -> [WindowEdgeSnapMenuEntry] {
-        let isOn = !disabledZones.contains(zone)
-        let actions = layout.actions(for: zone)
-        let current = actions[part]
-        // A split edge turns on and off as a whole, so the switch names the
-        // edge rather than the area that opened the menu.
-        let useTitle = zone.maximumParts > 1 ? text.edgeSnapUseEdge : text.edgeSnapUseCorner
-        var entries: [WindowEdgeSnapMenuEntry] = [
-            .item(useTitle, checked: isOn) { setZone(zone, on: !isOn) },
-            .separator,
-        ]
-        for group in WindowEdgeSnapPlacementGroup.allCases {
-            let items = group.actions.map { action in
-                WindowEdgeSnapMenuEntry.item(action.title(text), checked: action == current) {
+        let placements = layout.actions(for: zone)
+        let selected = placements[part]
+        let disabled = disabledZones.contains(zone)
+        let limit = zone.maximumParts
+        let toggle = WindowEdgeSnapMenuEntry.item(limit > 1 ? text.edgeSnapUseEdge : text.edgeSnapUseCorner,
+                                                  checked: !disabled) {
+            setZone(zone, on: disabled)
+        }
+
+        func section(_ group: WindowEdgeSnapPlacementGroup) -> [WindowEdgeSnapMenuEntry] {
+            let actions = group.actions
+            let choices = actions.map { action in
+                WindowEdgeSnapMenuEntry.item(action.title(text), checked: selected == action) {
                     choose(action, for: zone, part: part)
                 }
             }
-            if group == .other {
-                entries += items
-            } else {
-                entries.append(.submenu(group.title(text), checked: group.actions.contains(current), items))
+            switch group {
+            case .other: return choices
+            default: return [.submenu(group.title(text), checked: actions.contains(selected), choices)]
             }
         }
-        if zone.maximumParts > 1 {
-            entries.append(.separator)
-            let counts = (1...zone.maximumParts).map { count in
-                WindowEdgeSnapMenuEntry.item("\(count)", checked: count == actions.count) {
-                    split(zone, into: count)
-                }
+
+        let menu = [toggle, .separator] + WindowEdgeSnapPlacementGroup.allCases.flatMap(section)
+        guard limit > 1 else { return menu }
+        let counts = (1...limit).map { count in
+            WindowEdgeSnapMenuEntry.item(String(count), checked: placements.count == count) {
+                split(zone, into: count)
             }
-            entries.append(.submenu(text.edgeSnapAreasOnEdge, checked: false, counts))
         }
-        return entries
+        return menu + [.separator, .submenu(text.edgeSnapAreasOnEdge, checked: false, counts)]
     }
 
     /// Choosing a placement for an area that is off also turns it on.

@@ -2873,14 +2873,17 @@ enum ScreenshotSupport {
         }
 
         init(from decoder: Decoder) throws {
-            let values = try decoder.container(keyedBy: CodingKeys.self)
-            kind = try values.decode(Kind.self, forKey: .kind)
-            presetID = try values.decodeIfPresent(String.self, forKey: .presetID)
-            colors = try values.decodeIfPresent([[Double]].self, forKey: .colors)
-            imagePath = try values.decodeIfPresent(String.self, forKey: .imagePath)
-            padding = try values.decode(Double.self, forKey: .padding)
-            cornerRadius = try values.decode(Double.self, forKey: .cornerRadius)
-            blur = try values.decodeIfPresent(Double.self, forKey: .blur) ?? 0
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            try self.init(kind: fields.decode(Kind.self, forKey: .kind),
+                          presetID: fields.decodeIfPresent(String.self, forKey: .presetID),
+                          colors: fields.decodeIfPresent([[Double]].self, forKey: .colors),
+                          imagePath: fields.decodeIfPresent(String.self, forKey: .imagePath),
+                          padding: fields.decode(Double.self, forKey: .padding),
+                          cornerRadius: fields.decode(Double.self, forKey: .cornerRadius))
+            // Presets saved before blur was introduced use the initial slider value.
+            if let savedBlur = try fields.decodeIfPresent(Double.self, forKey: .blur) {
+                blur = savedBlur
+            }
         }
 
         func encode(to encoder: Encoder) throws {

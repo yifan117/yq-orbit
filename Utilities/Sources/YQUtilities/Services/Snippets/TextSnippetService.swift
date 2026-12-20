@@ -174,49 +174,47 @@ final class TextSnippetService {
 
     private func runEventTap() {
         autoreleasepool {
-            let runLoop = CFRunLoopGetCurrent()
-            tapLifecycleLock.withLock { tapRunLoop = runLoop }
-            guard !tapLifecycleLock.withLock({ shouldStopTapThread }) else {
-                if clearEventTapThread() { startOnMain() }
-                return
+            let loop = CFRunLoopGetCurrent()
+            let stopping = tapLifecycleLock.withLock {
+                tapRunLoop = loop
+                return shouldStopTapThread
             }
+            // A failed registration must not start a retry loop. A stop
+            // racing startup can still carry a pending preference restart.
+            var allowRestart = true
+            defer {
+                let requested = clearEventTapThread()
+                if requested && allowRestart { startOnMain() }
+            }
+            guard !stopping else { return }
 
-            let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue)
-                | (1 << CGEventType.leftMouseDown.rawValue)
-                | (1 << CGEventType.rightMouseDown.rawValue)
-            guard let tap = CGEvent.tapCreate(
-                tap: .cgSessionEventTap,
-                place: .headInsertEventTap,
-                options: .defaultTap,
-                eventsOfInterest: mask,
-                callback: { _, type, event, userInfo in
-                    guard let userInfo else { return Unmanaged.passUnretained(event) }
-                    let service = Unmanaged<TextSnippetService>.fromOpaque(userInfo)
-                        .takeUnretainedValue()
-                    return service.handle(type: type, event: event)
-                },
-                userInfo: Unmanaged.passUnretained(self).toOpaque()
+            let inputs: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown]
+            let callback: CGEventTapCallBack = { _, type, event, context in
+                guard let context else { return .passUnretained(event) }
+                let owner = Unmanaged<TextSnippetService>.fromOpaque(context).takeUnretainedValue()
+                return owner.handle(type: type, event: event)
+            }
+            guard let port = CGEvent.tapCreate(
+                tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                eventsOfInterest: inputs.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) },
+                callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()
             ) else {
-                _ = clearEventTapThread()
+                allowRestart = false
                 return
             }
 
-            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-            tapLifecycleLock.withLock { self.tap = tap }
-            CFRunLoopAddSource(runLoop, source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-            DispatchQueue.main.async { [weak self] in self?.tapDidStart(tap) }
-
-            if tapLifecycleLock.withLock({ shouldStopTapThread }) {
-                CGEvent.tapEnable(tap: tap, enable: false)
-            } else {
-                CFRunLoopRun()
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+            tapLifecycleLock.withLock { tap = port }
+            CFRunLoopAddSource(loop, source, .commonModes)
+            defer {
+                CGEvent.tapEnable(tap: port, enable: false)
+                CFRunLoopRemoveSource(loop, source, .commonModes)
+                CFMachPortInvalidate(port)
             }
-
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFRunLoopRemoveSource(runLoop, source, .commonModes)
-            CFMachPortInvalidate(tap)
-            if clearEventTapThread() { startOnMain() }
+            CGEvent.tapEnable(tap: port, enable: true)
+            DispatchQueue.main.async { [weak self] in self?.tapDidStart(port) }
+            guard !tapLifecycleLock.withLock({ shouldStopTapThread }) else { return }
+            CFRunLoopRun()
         }
     }
 
@@ -357,59 +355,73 @@ final class TextSnippetService {
                         trailingText: String,
                         failureKeyCode: CGKeyCode?,
                         failureFlags: CGEventFlags = []) -> Bool {
-        let didExpand = expansionSoundCue()
-        func post(pending: () -> Bool, commit: () -> Bool) -> Bool {
-            guard pending() else { return false }
-            // Remember the destination before resolving a variable or waiting
-            // for promised data. A nonactivating panel owns its own keys.
-            func keyWindow() -> ObjectIdentifier? {
+        enum Target {
+            case panel(ObjectIdentifier)
+            case application(NSRunningApplication)
+
+            static var keyWindow: ObjectIdentifier? {
                 MainActor.assumeIsolated { NSApp.keyWindow.map(ObjectIdentifier.init) }
             }
-            let window = keyWindow()
-            let app = window == nil ? NSWorkspace.shared.frontmostApplication : nil
-            guard window != nil || (app?.processIdentifier ?? 0) > 0,
-                  let started = tapLifecycleLock.withLock({ tap }), pending() else { return false }
-            func destination() -> (valid: Bool, pid: pid_t?) {
-                guard self.tapLifecycleLock.withLock({ self.tap === started && !self.shouldStopTapThread }),
-                      SessionActivity.shared.isActive, !IsSecureEventInputEnabled(),
-                      keyWindow() == window else { return (false, nil) }
-                if window != nil { return (true, nil) }
-                let current = NSWorkspace.shared.frontmostApplication
-                return (current == app, current?.processIdentifier)
+
+            // A nonactivating panel takes precedence over the frontmost app.
+            init?() {
+                if let window = Self.keyWindow {
+                    self = .panel(window)
+                } else if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier > 0 {
+                    self = .application(app)
+                } else {
+                    return nil
+                }
             }
 
-            // Variable expansion is decided while the triggering event still
-            // belongs to this callback. Only an explicit clipboard variable
-            // pays for a synchronous read; the multiline write itself runs on
-            // the shared pasteboard lane.
-            let clipboard = TextSnippetSupport.needsClipboard(snippet.replacement)
-                ? NSPasteboard.general.string(forType: .string)
-                : nil
+            func validate() -> (valid: Bool, pid: pid_t?) {
+                switch self {
+                case .panel(let window):
+                    return (Self.keyWindow == window, nil)
+                case .application(let app):
+                    guard Self.keyWindow == nil else { return (false, nil) }
+                    let current = NSWorkspace.shared.frontmostApplication
+                    return (current == app, current?.processIdentifier)
+                }
+            }
+        }
+
+        let cue = expansionSoundCue()
+        let template = snippet.replacement
+        func post(pending: () -> Bool, commit: () -> Bool) -> Bool {
+            // Pin both identities before a promised clipboard read can yield.
+            guard pending(), let target = Target(),
+                  let port = tapLifecycleLock.withLock({ tap }), pending() else { return false }
+
+            var clipboard: String?
+            if TextSnippetSupport.needsClipboard(template) {
+                clipboard = NSPasteboard.general.string(forType: .string)
+            }
             guard pending() else { return false }
-            let text = TextSnippetSupport.expand(
-                snippet.replacement,
-                date: Date(),
-                clipboard: clipboard
-            )
-            return Self.postExpansion(deleteCount: deleteCount,
-                                      typedTrigger: typedTrigger,
-                                      text: text,
-                                      trailingKeyCode: trailingKeyCode,
-                                      trailingFlags: trailingFlags,
-                                      trailingText: trailingText,
-                                      failureKeyCode: failureKeyCode,
-                                      failureFlags: failureFlags,
-                                      destination: destination,
-                                      pending: pending,
-                                      commit: commit,
-                                      didExpand: didExpand)
+            let text = TextSnippetSupport.expand(template, date: Date(), clipboard: clipboard)
+            return Self.postExpansion(
+                deleteCount: deleteCount, typedTrigger: typedTrigger, text: text,
+                trailingKeyCode: trailingKeyCode, trailingFlags: trailingFlags, trailingText: trailingText,
+                failureKeyCode: failureKeyCode, failureFlags: failureFlags,
+                destination: {
+                    let live = self.tapLifecycleLock.withLock {
+                        self.tap === port && !self.shouldStopTapThread
+                    }
+                    guard live, SessionActivity.shared.isActive, !IsSecureEventInputEnabled()
+                    else { return (false, nil) }
+                    return target.validate()
+                },
+                pending: pending, commit: commit, didExpand: cue)
         }
-        if Thread.isMainThread { return post(pending: { true }, commit: { true }) }
-        // A late read leaves the key with the app. Once typing or a paste
-        // has been accepted, a slow send must not also release that key.
-        return MainThreadGate.mainQueue.runDeciding { pending, commit in
-            _ = post(pending: pending, commit: { commit(true) })
+
+        // On the tap thread the gate owns the verdict, even if delivery
+        // outlasts the callback. Only the first irreversible edit claims it.
+        guard Thread.isMainThread else {
+            return MainThreadGate.mainQueue.runDeciding { pending, decide in
+                _ = post(pending: pending, commit: { decide(true) })
+            }
         }
+        return post(pending: { true }, commit: { true })
     }
 
     /// Hung off the replacement going out rather than off `postExpansion`'s

@@ -184,16 +184,17 @@ final class ScreenshotShareService: ObservableObject {
     }
 
     private func loadRecords() throws -> [ScreenshotShareRecord] {
-        guard let file = storageDirectory?.appendingPathComponent("records.json") else {
-            throw ScreenshotShareError.localStorage
-        }
-        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
-        do {
-            let data = try Data(contentsOf: file)
-            return try decoder.decode([ScreenshotShareRecord].self, from: data)
-        } catch {
-            throw ScreenshotShareError.localStorage
-        }
+        guard let directory = storageDirectory else { throw ScreenshotShareError.localStorage }
+        let path = directory.appendingPathComponent("records.json").path
+        let files = FileManager.default
+        guard files.fileExists(atPath: path) else { return [] }
+
+        // A damaged index must fail the upload preflight, even when just
+        // one entry is unreadable. Replacing it would lose deletion tokens.
+        guard let bytes = files.contents(atPath: path),
+              let stored = try? decoder.decode([ScreenshotShareRecord].self, from: bytes)
+        else { throw ScreenshotShareError.localStorage }
+        return stored
     }
 
     private func saveRecords(_ records: [ScreenshotShareRecord]) throws {

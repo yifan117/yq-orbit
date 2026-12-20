@@ -173,43 +173,42 @@ final class RadialMenuService: ObservableObject {
     }
 
     private func syncMouseTap(profiles: [RadialMenuProfile]? = nil) {
-        // Accessibility is asked of the system and not of `Permissions.shared`,
-        // whose answer is a poll up to `PermissionPollingSupport.interval` old.
-        // The re-arm hands a tap it declines to put back to this sync to be
-        // stopped, and a stale grant here would install it straight back.
-        guard SessionActivitySupport.tapShouldRun(
+        // Recheck the live grant here. A polled permission can still be true
+        // when a disabled tap comes back to us after revocation.
+        let shouldRun = SessionActivitySupport.tapShouldRun(
             featureWanted: mouseTapWanted(profiles: profiles),
             accessibilityGranted: AXIsProcessTrusted(),
             sessionIsActive: SessionActivity.shared.isActive
-        ) else {
+        )
+        switch (shouldRun, mouseTap) {
+        case (false, _):
             tearDownMouseTap()
             return
-        }
-        // A tap the system disabled (Accessibility revoked and regranted)
-        // never revives on its own; rebuild it instead of keeping the corpse.
-        if let mouseTap, !CGEvent.tapIsEnabled(tap: mouseTap) {
+        case (true, let current?):
+            if CGEvent.tapIsEnabled(tap: current) { return }
             tearDownMouseTap()
+            // Publishing the stopped state can trigger another sync.
+            guard mouseTap == nil else { return }
+        case (true, nil):
+            break
         }
-        guard mouseTap == nil else { return }
-        let mask = (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
-            | (CGEventMask(1) << CGEventType.otherMouseUp.rawValue)
-        guard let tap = MainHandledTap.create(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: { _, type, event, userInfo in
-                guard let userInfo else { return Unmanaged.passUnretained(event) }
-                let service = Unmanaged<RadialMenuService>.fromOpaque(userInfo).takeUnretainedValue()
-                return service.handleMouseTap(type: type, event: event)
-            },
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
+
+        let buttons: [CGEventType] = [.otherMouseDown, .otherMouseUp]
+        let mask = buttons.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        let route: MainHandledTap.Callback = { _, type, event, context in
+            guard let context else { return Unmanaged.passUnretained(event) }
+            let owner = Unmanaged<RadialMenuService>.fromOpaque(context).takeUnretainedValue()
+            return owner.handleMouseTap(type: type, event: event)
+        }
+        guard let port = MainHandledTap.create(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: mask, callback: route, userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else { return }
-        mouseTap = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        mouseTapSource = source
-        MainHandledTap.serve(source)
-        CGEvent.tapEnable(tap: tap, enable: true)
+
+        mouseTap = port
+        mouseTapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        MainHandledTap.serve(mouseTapSource)
+        CGEvent.tapEnable(tap: port, enable: true)
         if !isWatchingMouseButton { isWatchingMouseButton = true }
     }
 

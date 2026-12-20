@@ -390,33 +390,38 @@ enum WindowActivator {
     static func restoreFrameAfterDockHold(_ item: SwitcherItem, original: CGRect,
                                          heldVisibleFrame: CGRect) {
         guard Permissions.shared.accessibility, let windowID = item.windowID else { return }
-        let app = AXUIElementCreateApplication(item.windowOwnerPID)
-        AXUIElementSetMessagingTimeout(app, 0.35)
-        guard let window = axElement(windowID: windowID, in: app, pid: item.windowOwnerPID),
+        let owner = item.windowOwnerPID
+        let application = AXUIElementCreateApplication(owner)
+        AXUIElementSetMessagingTimeout(application, 0.35)
+        guard let window = axElement(windowID: windowID, in: application, pid: owner),
               !boolAttribute(window, "AXFullScreen", default: true),
               minimizedState(of: window) == false else { return }
-        var positionValue: CFTypeRef?
-        var sizeValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &positionValue) == .success,
-              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeValue) == .success,
-              let positionValue, CFGetTypeID(positionValue) == AXValueGetTypeID(),
-              let sizeValue, CFGetTypeID(sizeValue) == AXValueGetTypeID() else { return }
-        var origin = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(positionValue as! AXValue, .cgPoint, &origin),
-              AXValueGetValue(sizeValue as! AXValue, .cgSize, &size),
-              DockPreviewFrameSupport.wasConstrained(CGRect(origin: origin, size: size),
-                                                     original: original, visibleFrame: heldVisibleFrame)
+
+        func geometry(_ key: CFString) -> AXValue? {
+            var raw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(window, key, &raw) == .success,
+                  let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+            return (raw as! AXValue)
+        }
+
+        let position = kAXPositionAttribute as CFString
+        let size = kAXSizeAttribute as CFString
+        var current = CGRect.zero
+        guard let point = geometry(position), let extent = geometry(size),
+              AXValueGetValue(point, .cgPoint, &current.origin),
+              AXValueGetValue(extent, .cgSize, &current.size),
+              DockPreviewFrameSupport.wasConstrained(current, original: original, visibleFrame: heldVisibleFrame)
         else { return }
-        origin = original.origin
-        size = original.size
-        guard let position = AXValueCreate(.cgPoint, &origin),
-              let dimensions = AXValueCreate(.cgSize, &size) else { return }
+
+        var destination = original
+        guard let origin = AXValueCreate(.cgPoint, &destination.origin),
+              let dimensions = AXValueCreate(.cgSize, &destination.size) else { return }
         let suspension = EnhancedUserInterfaceSuspension.suspend(forAppOf: window)
         defer { suspension?.resume() }
-        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
-        AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, dimensions)
-        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
+        // Resizing can shift the origin. Reassert it even if a write failed.
+        for (key, value) in [(position, origin), (size, dimensions), (position, origin)] {
+            AXUIElementSetAttributeValue(window, key, value)
+        }
     }
 
     /// The Accessibility element of one window of an app, resolved for the
@@ -541,38 +546,33 @@ enum WindowActivator {
     @discardableResult
     static func setWindowMinimized(_ minimized: Bool, windowID: CGWindowID, pid: pid_t) -> Bool {
         if pid == ProcessInfo.processInfo.processIdentifier {
-            guard let window = NSApp.windows.first(where: { $0.windowNumber == Int(windowID) }) else { return false }
-            if minimized {
-                window.miniaturize(nil)
-            } else {
-                window.deminiaturize(nil)
-            }
+            guard let local = NSApp.windows.first(where: { $0.windowNumber == Int(windowID) }) else { return false }
+            if minimized { local.miniaturize(nil) } else { local.deminiaturize(nil) }
             return true
         }
 
         guard Permissions.shared.accessibility else { return false }
-        let axApp = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(axApp, 0.35)
-        guard let axWindow = axElement(windowID: windowID, in: axApp, pid: pid) else { return false }
-        if minimizedState(of: axWindow) == minimized { return true }
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.35)
+        guard let target = axElement(windowID: windowID, in: application, pid: pid) else { return false }
 
-        let setResult = AXUIElementSetAttributeValue(axWindow,
-                                                     kAXMinimizedAttribute as CFString,
-                                                     minimized ? kCFBooleanTrue : kCFBooleanFalse)
-        if setResult == .success, minimizedState(of: axWindow) == minimized {
+        func pressMinimize() -> Bool {
+            guard let button = elementAttribute(target, kAXMinimizeButtonAttribute as String),
+                  boolAttribute(button, kAXEnabledAttribute as String, default: true) else { return false }
+            return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+        }
+
+        guard minimizedState(of: target) != minimized else { return true }
+        let value: CFBoolean = minimized ? kCFBooleanTrue : kCFBooleanFalse
+        switch AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, value) {
+        case .success:
+            // An accepted write counts even when the animation delays readback.
+            let confirmed = minimizedState(of: target) == minimized
+            if !confirmed && minimized { _ = pressMinimize() }
             return true
+        default:
+            return minimized && pressMinimize()
         }
-
-        guard minimized else {
-            return setResult == .success
-        }
-        guard let minimizeButton = elementAttribute(axWindow, kAXMinimizeButtonAttribute as String),
-              boolAttribute(minimizeButton, kAXEnabledAttribute as String, default: true)
-        else {
-            return setResult == .success
-        }
-        return AXUIElementPerformAction(minimizeButton, kAXPressAction as CFString) == .success
-            || setResult == .success
     }
 
     /// True means the close request was delivered or its response timed out;
@@ -581,30 +581,33 @@ enum WindowActivator {
                             appPID: pid_t,
                             windowOwnerPID: pid_t,
                             authorize: () -> Bool) -> Bool {
+        // Resolve an actionable control before claiming the event. Resolution
+        // may run a nested event loop, so both paths authorise at dispatch.
+        let perform: () -> Bool
         if appPID == ProcessInfo.processInfo.processIdentifier {
-            guard let window = NSApp.windows.first(where: { $0.windowNumber == Int(windowID) }),
-                  authorize() else { return false }
-            window.close()
-            return true
+            guard let local = NSApp.windows.first(where: { $0.windowNumber == Int(windowID) }) else { return false }
+            perform = {
+                local.close()
+                return true
+            }
+        } else {
+            guard Permissions.shared.accessibility else { return false }
+            let owner = AXUIElementCreateApplication(windowOwnerPID)
+            AXUIElementSetMessagingTimeout(owner, 0.35)
+            guard let target = closableElement(windowID: windowID, in: owner, pid: windowOwnerPID),
+                  let button = elementAttribute(target, kAXCloseButtonAttribute as String) else { return false }
+            AXUIElementSetMessagingTimeout(button, 0.35)
+            guard boolAttribute(button, kAXEnabledAttribute as String, default: true) else { return false }
+            perform = {
+                AutoQuitService.shared.recordProgrammaticCloseRequest(pid: appPID)
+                switch AXUIElementPerformAction(button, kAXPressAction as CFString) {
+                // A modal save prompt can outlive the AX deadline. Do not retry.
+                case .success, .cannotComplete: return true
+                default: return false
+                }
+            }
         }
-
-        guard Permissions.shared.accessibility else { return false }
-        let axApp = AXUIElementCreateApplication(windowOwnerPID)
-        AXUIElementSetMessagingTimeout(axApp, 0.35)
-        guard let axWindow = closableElement(windowID: windowID, in: axApp, pid: windowOwnerPID),
-              let closeButton = elementAttribute(axWindow, kAXCloseButtonAttribute as String)
-        else { return false }
-        // AX timeouts belong to each object, not its children.
-        AXUIElementSetMessagingTimeout(closeButton, 0.35)
-        guard boolAttribute(closeButton, kAXEnabledAttribute as String, default: true),
-              authorize() else { return false }
-
-        AutoQuitService.shared.recordProgrammaticCloseRequest(pid: appPID)
-        let result = AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
-        // A save dialog may keep an action callback inside a modal loop until
-        // it times out. The request can already have arrived; never press again
-        // or leave fullscreen merely because its answer was cannotComplete.
-        return result == .success || result == .cannotComplete
+        return authorize() && perform()
     }
 
     /// Reuse the shared resolver for published and hidden-Space windows,
@@ -1262,36 +1265,25 @@ enum WindowActivator {
     fileprivate static func restoreSourceAfterTargetMinimizeIntent(_ restore: SwitcherWindowMinimizeRestore,
                                                                    keepPending: Bool = false,
                                                                    allowSystemPromotion: Bool = false) {
-        guard pendingMinimizeRestore === restore,
-              isCurrentActivation(restore.generation) else { return }
-        let reportedFrontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let frontmostPID = reportedFrontmostPID == restore.targetWindowOwnerPID
-            ? restore.targetPID
-            : reportedFrontmostPID
-        guard SwitcherSupport.shouldRestoreSourceAfterTargetMinimizeIntent(
-                targetPID: restore.targetPID,
-                sourcePID: restore.sourcePID,
-                frontmostPID: frontmostPID,
-                focusedWindowID: { () -> CGWindowID? in
-                    let reading = focusedWindowReading(for: restore.targetWindowOwnerPID)
-                    return reading.windowID
-                }(),
-                targetWindowID: restore.windowID,
-                targetIsMinimized: windowIsMinimized(windowID: restore.windowID,
-                                                     pid: restore.targetWindowOwnerPID),
-                frontmostMatchesTargetBundle: restore.matchesTargetBundle(frontmostPID),
-                frontmostCanBeSystemPromotion: allowSystemPromotion) else { return }
-        guard activateSource(pid: restore.sourcePID,
-                             windowID: restore.sourceWindowID,
-                             windowOwnerPID: restore.sourceWindowOwnerPID,
-                             generation: restore.generation) else {
-            cancelPendingMinimizeRestore()
-            return
-        }
+        guard restore === pendingMinimizeRestore, isCurrentActivation(restore.generation) else { return }
 
-        if !keepPending {
-            cancelPendingMinimizeRestore()
-        }
+        let owner = restore.targetWindowOwnerPID
+        let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let front = foreground == owner ? restore.targetPID : foreground
+        // Leave both AX probes lazy. The policy can reject a different
+        // foreground app without querying either window.
+        let shouldReturn = SwitcherSupport.shouldRestoreSourceAfterTargetMinimizeIntent(
+            targetPID: restore.targetPID, sourcePID: restore.sourcePID, frontmostPID: front,
+            focusedWindowID: focusedWindowID(for: owner), targetWindowID: restore.windowID,
+            targetIsMinimized: windowIsMinimized(windowID: restore.windowID, pid: owner),
+            frontmostMatchesTargetBundle: restore.matchesTargetBundle(front),
+            frontmostCanBeSystemPromotion: allowSystemPromotion)
+        guard shouldReturn else { return }
+
+        let activated = activateSource(pid: restore.sourcePID, windowID: restore.sourceWindowID,
+                                       windowOwnerPID: restore.sourceWindowOwnerPID,
+                                       generation: restore.generation)
+        if !activated || !keepPending { cancelPendingMinimizeRestore() }
     }
 
     @discardableResult

@@ -524,20 +524,24 @@ final class SuperKeyService: ObservableObject {
 
     private func scheduleMappingReapplyStep(for token: UUID) {
         guard let delay = reapplySchedule.nextDelay(for: token) else { return }
-        let work = DispatchWorkItem { [weak self] in
+
+        // Only the current schedule owns the pending slot. Snapshot the
+        // generation at execution time, after the keyboard has settled.
+        let step = DispatchWorkItem { [weak self] in
             guard let self, self.reapplySchedule.isCurrent(token) else { return }
             self.reapplyWork = nil
-            guard let active = self.lifecycleLock.withLock({
-                self.shouldStopTapThread ? nil : self.tap.map { ($0, self.mappingGeneration) }
-            }) else { return }
-            self.confirmMapping(for: active.0, generation: active.1, publishingRunState: false)
+            let (port, generation, stopping) = self.lifecycleLock.withLock {
+                (self.tap, self.mappingGeneration, self.shouldStopTapThread)
+            }
+            guard !stopping, let port else { return }
+            self.confirmMapping(for: port, generation: generation, publishingRunState: false)
             self.scheduleMappingReapplyStep(for: token)
         }
-        reapplyWork = work
-        if delay == 0 {
-            DispatchQueue.main.async(execute: work)
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        reapplyWork = step
+        let queue = DispatchQueue.main
+        switch delay {
+        case 0: queue.async(execute: step)
+        default: queue.asyncAfter(deadline: .now() + delay, execute: step)
         }
     }
 

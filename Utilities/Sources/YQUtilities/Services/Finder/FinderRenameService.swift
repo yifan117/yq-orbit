@@ -121,34 +121,28 @@ final class FinderRenameService {
     /// comparison; Finder and Accessibility are consulted only for the chosen
     /// combination.
     private func route(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        let original = Unmanaged.passUnretained(event)
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            // removeTap() switches the tap off itself, and that is reported
-            // here like a disable by the system. A stop under way has nothing
-            // to recover: syncing would start the tap again under a suspend().
-            let currentTap = lifecycleLock.withLock { shouldStopTapThread ? nil : tap }
-            if SessionActivity.shared.isActive, AXIsProcessTrusted(), let currentTap {
-                CGEvent.tapEnable(tap: currentTap, enable: true)
-            } else if currentTap != nil {
+            // A deliberate stop also generates a disable notification.
+            let (port, stopping) = lifecycleLock.withLock { (tap, shouldStopTapThread) }
+            guard !stopping, let port else { return original }
+            guard SessionActivity.shared.isActive, AXIsProcessTrusted() else {
                 DispatchQueue.main.async { [weak self] in self?.syncWithPreferences() }
+                return original
             }
-            return Unmanaged.passUnretained(event)
+            CGEvent.tapEnable(tap: port, enable: true)
+            return original
         }
-        guard type == .keyDown else { return Unmanaged.passUnretained(event) }
 
-        let shortcut = routeLock.withLock { routeShortcut }
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        let modifiers = GlobalShortcutModifiers(cgFlags: event.flags)
-        guard shortcut.matches(keyCode: keyCode, modifiers: modifiers),
-              AXIsProcessTrusted(),
-              let front = NSWorkspace.shared.frontmostApplication,
-              front.bundleIdentifier == Self.finderBundleID,
-              FinderRenameSupport.acceptsFocusedRole(focusedRole(for: front.processIdentifier)),
-              let replacement = event.copy()
-        else { return Unmanaged.passUnretained(event) }
-
-        replacement.setIntegerValueField(.keyboardEventKeycode, value: Int64(kVK_Return))
-        replacement.flags = []
-        return Unmanaged.passRetained(replacement)
+        guard type == .keyDown, routeLock.withLock({ routeShortcut }).matches(event: event),
+              AXIsProcessTrusted(), let app = NSWorkspace.shared.frontmostApplication,
+              app.bundleIdentifier == Self.finderBundleID else { return original }
+        let role = focusedRole(for: app.processIdentifier)
+        guard FinderRenameSupport.acceptsFocusedRole(role), let rename = event.copy()
+        else { return original }
+        rename.flags = []
+        rename.setIntegerValueField(.keyboardEventKeycode, value: Int64(kVK_Return))
+        return .passRetained(rename)
     }
 
     private func focusedRole(for pid: pid_t) -> String? {

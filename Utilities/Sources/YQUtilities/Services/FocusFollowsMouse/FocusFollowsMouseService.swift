@@ -336,26 +336,39 @@ final class FocusFollowsMouseService {
         }
 
         func verify(afterLoss: Bool) -> (focused: Bool, listed: Bool) {
-            guard AXIsProcessTrusted(), Self.windowID(at: point, ownerPID: pid) == id else { return (false, false) }
-            var focused: CFTypeRef?
-            let result = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused)
-            var role: CFTypeRef?
-            if result == .success {
-                guard let focused, CFEqual(focused, scrollArea),
-                      AXUIElementCopyAttributeValue(scrollArea, kAXRoleAttribute as CFString, &role) == .success
-                else { return (false, false) }
-            } else if !afterLoss || result != .noValue {
-                return (false, false)
+            let lost = (false, false)
+            guard AXIsProcessTrusted(), Self.windowID(at: point, ownerPID: pid) == id else { return lost }
+
+            func read(_ element: AXUIElement, _ key: CFString) -> (AXError, CFTypeRef?) {
+                var value: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(element, key, &value)
+                return (status, value)
             }
-            var element: CFTypeRef?
-            let sameGroup = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &element) == .success
-                && element.map { CFEqual($0, group) } == true
-            // A newly opened window can appear in AXWindows before it is key.
-            // A closed one can still answer a hit test or AXMainWindow.
-            guard FocusFollowsMouseSupport.desktopKeepsFocus(result, role: role as? String, sameGroup: sameGroup),
-                  let windows = Self.windows(in: app),
-                  windows.allSatisfy({ initialWindows.contains($0) }) else { return (false, false) }
-            return (true, windows.contains { CFEqual($0, target) })
+
+            let (status, window) = read(app, kAXFocusedWindowAttribute as CFString)
+            let role: String?
+            switch status {
+            case .success:
+                guard let window, CFEqual(window, scrollArea) else { return lost }
+                let (result, value) = read(scrollArea, kAXRoleAttribute as CFString)
+                guard result == .success else { return lost }
+                role = value as? String
+            case .noValue where afterLoss: role = nil
+            default: return lost
+            }
+
+            let (result, element) = read(app, kAXFocusedUIElementAttribute as CFString)
+            let sameGroup = result == .success && element.map { CFEqual($0, group) } == true
+            guard FocusFollowsMouseSupport.desktopKeepsFocus(status, role: role, sameGroup: sameGroup),
+                  let windows = Self.windows(in: app) else { return lost }
+
+            // A new window invalidates the handoff even if we already saw the target.
+            var listed = false
+            for candidate in windows {
+                guard initialWindows.contains(candidate) else { return lost }
+                if CFEqual(candidate, target) { listed = true }
+            }
+            return (true, listed)
         }
     }
 

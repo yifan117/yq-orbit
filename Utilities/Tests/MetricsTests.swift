@@ -169,6 +169,7 @@ struct MetricsTests {
                 OrbitImagesRegressionTests.run(suite)
                 OrbitPixelsRegressionTests.run(suite)
                 OrbitHandoffRegressionTests.run(suite)
+                OrbitSelectionRegressionTests.run(suite)
             }),
             ("recorder", {
                 RecorderGIFWriterTests.run(suite)
@@ -257,6 +258,7 @@ struct MetricsTests {
                 OrbitFilesRegressionTests.run(suite)
                 OrbitToolsRegressionTests.run(suite)
                 OrbitHistoryRegressionTests.run(suite)
+                OrbitTypingRegressionTests.run(suite)
             }),
             ("settings", {
                 SettingsFeatureTests.run(suite)
@@ -369,6 +371,7 @@ struct MetricsTests {
                 OrbitSwitcherRegressionTests.run(suite)
                 OrbitActivationRegressionTests.run(suite)
                 OrbitSwitchingRegressionTests.run(suite)
+                OrbitFocusRegressionTests.run(suite)
             }),
             ("keep-awake", {
                 KeepAwakeCatalogContract.run(suite)

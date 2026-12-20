@@ -373,38 +373,41 @@ final class FinderCutPaste: ObservableObject {
 
     private func postNormalPaste(_ request: NormalPaste) {
         finishImagePaste()
-        let pid = request.finder.processIdentifier
-        guard pid > 0, pasteImageAsFileEnabled, request.delivery.isPending,
-              NSWorkspace.shared.frontmostApplication == request.finder,
+        let finder = request.finder
+        let delivery = request.delivery
+        let pid = finder.processIdentifier
+        guard pid > 0, pasteImageAsFileEnabled, delivery.isPending,
+              NSWorkspace.shared.frontmostApplication == finder,
               let source = CGEventSource(stateID: .hidSystemState) else { return }
         source.userData = Self.syntheticPasteMarker
-        request.delivery.watchLayout()
-        // The key that is ⌘V on this layout: on Dvorak the QWERTY V key is ⌘K.
-        let paste = CGKeyCode(FinderCutPasteKeySupport.keyCode(for: .paste))
-        guard let keyDown = CGEvent(keyboardEventSource: source,
-                                    virtualKey: paste, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: source,
-                                  virtualKey: paste, keyDown: false)
-        else { return }
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
-        // Resolve the target and session before the last pasteboard read.
-        // Only local cancellation flags and the clock follow that read.
-        GeneralPasteboardAccess.shared.async { [weak self] in
-            guard let self, request.delivery.isPending,
-                  request.finder.isActive, !request.finder.isTerminated,
+        delivery.watchLayout()
+        let code = CGKeyCode(FinderCutPasteKeySupport.keyCode(for: .paste))
+
+        // Stage a complete, layout-specific chord before queueing either edge.
+        var chord: [CGEvent] = []
+        for down in [true, false] {
+            guard let edge = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
+            else { return }
+            edge.flags = .maskCommand
+            chord.append(edge)
+        }
+
+        GeneralPasteboardAccess.shared.async { [weak self, chord] in
+            guard let self, delivery.isPending, finder.isActive, !finder.isTerminated,
                   let session = CGSessionCopyCurrentDictionary() as? [String: Any],
                   SessionActivitySupport.isOnConsole(session),
                   !KeepAwakeAutomationSupport.isScreenLocked(sessionDictionary: session),
-                  FinderCutPasteKeySupport.keyCode(for: .paste) == Int64(paste),
-                  request.delivery.accepts(changeCount: NSPasteboard.general.changeCount),
-                  SessionActivity.shared.isActive,
-                  self.tapLifecycleLock.withLock({
-                      self.tap != nil && !self.shouldStopTapThread && self.fallbackGeneration == request.generation
-                  }) else { return }
-            // Keep the pair together even if main stalls or another paste follows.
-            keyDown.postToPid(pid)
-            keyUp.postToPid(pid)
+                  FinderCutPasteKeySupport.keyCode(for: .paste) == Int64(code) else { return }
+
+            // The pasteboard read can block. Check local cancellation last
+            // and never split an accepted pair across queue turns.
+            guard delivery.accepts(changeCount: NSPasteboard.general.changeCount),
+                  SessionActivity.shared.isActive else { return }
+            let current = self.tapLifecycleLock.withLock {
+                self.tap != nil && !self.shouldStopTapThread && self.fallbackGeneration == request.generation
+            }
+            guard current else { return }
+            for edge in chord { edge.postToPid(pid) }
         }
     }
 

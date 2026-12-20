@@ -290,15 +290,17 @@ enum ScreenshotCaptureEngine {
         guard let windows = accessibilityElements(application, kAXWindowsAttribute as CFString)
         else { return nil }
 
-        var elementsByID: [CGWindowID: AXUIElement] = [:]
-        for window in windows {
-            if let id = AXWindowResolver.windowID(for: window) {
-                elementsByID[id] = window
-            }
+        // Only index the proposed group. Reading backwards keeps the last
+        // element for a repeated ID and lets us stop once the group is complete.
+        var missing = Set(candidateWindowIDs)
+        missing.insert(targetWindowID)
+        var elementsByID = [CGWindowID: AXUIElement]()
+        for window in windows.reversed() {
+            guard let id = AXWindowResolver.windowID(for: window), missing.remove(id) != nil else { continue }
+            elementsByID[id] = window
+            if missing.isEmpty { break }
         }
-        guard !elementsByID.isEmpty,
-              elementsByID[targetWindowID] != nil
-        else { return nil }
+        guard !missing.contains(targetWindowID) else { return nil }
 
         var confirmed: Set<CGWindowID> = []
         for candidateID in candidateWindowIDs {
