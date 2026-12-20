@@ -69,6 +69,7 @@ struct MetricsTests {
                 OrbitEventsRegressionTests.run(suite)
                 OrbitPointingRegressionTests.run(suite)
                 OrbitPieRegressionTests.run(suite)
+                OrbitButtonsRegressionTests.run(suite)
             }),
             ("scroll-modifier", {
                 ScrollHorizontalModifierTests.run(suite)
@@ -407,6 +408,7 @@ struct MetricsTests {
                 OrbitActivationRegressionTests.run(suite)
                 OrbitSwitchingRegressionTests.run(suite)
                 OrbitFocusRegressionTests.run(suite)
+                OrbitWorkspacesRegressionTests.run(suite)
             }),
             ("keep-awake", {
                 KeepAwakeCatalogContract.run(suite)

@@ -111,11 +111,18 @@ enum MouseNavigationKeys {
     /// extra modifiers and send a different shortcut in their place.
     static func commandStroke(for shortcut: Shortcut, layout: Data? = nil)
         -> (keyCode: CGKeyCode, needsShift: Bool)? {
-        guard shortcut.menuModifiers == 0 || shortcut.menuModifiers == 1 else { return nil }
-        let stroke = layout.map { keyStroke(for: shortcut.character, layout: $0, command: true) }
-            ?? keyStroke(for: shortcut.character, command: true)
-        guard let stroke else { return nil }
-        return (stroke.keyCode, stroke.needsShift || shortcut.menuModifiers == 1)
+        // AX omits Command by default. Shift is the only additional bit
+        // that the synthetic navigation command knows how to reproduce.
+        let shift: UInt32 = 1
+        guard shortcut.menuModifiers & ~shift == 0 else { return nil }
+        let stroke: (keyCode: CGKeyCode, needsShift: Bool)?
+        if let layout {
+            // A miss in a supplied layout is final.
+            stroke = keyStroke(for: shortcut.character, layout: layout, command: true)
+        } else {
+            stroke = keyStroke(for: shortcut.character, command: true)
+        }
+        return stroke.map { ($0.keyCode, $0.needsShift || shortcut.menuModifiers == shift) }
     }
 
     /// The key a finger would press for a character on the current keyboard,

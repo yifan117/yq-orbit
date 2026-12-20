@@ -174,38 +174,35 @@ struct MouseButtonShortcutsSection: View {
     @ViewBuilder
     private var captureRow: some View {
         if capturing {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    if service.isRunning {
-                        Image(systemName: "circle.dashed")
-                            .foregroundStyle(.secondary)
-                        Text(text.captureWaiting)
-                    } else {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .foregroundStyle(.orange)
-                        Text(text.captureBlind)
-                    }
-                    Spacer()
-                    Button(text.captureCancel) { stopCapture() }
-                }
-                if let captureFeedback {
-                    Text(captureFeedback)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-                Text(text.captureHint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .onReceive(service.$lastInputSeen) { seen in
-                handleCapture(seen)
-            }
+            // Keep the subscription alive across tap availability changes,
+            // and drop it when the row goes back to the add button.
+            captureInstructions
+                .onReceive(service.$lastInputSeen, perform: handleCapture)
         } else {
-            Button {
-                startCapture()
-            } label: {
+            Button(action: startCapture) {
                 Label(text.addButton, systemImage: "plus")
             }
+        }
+    }
+
+    private var captureInstructions: some View {
+        let running = service.isRunning
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Image(systemName: running ? "circle.dashed" : "exclamationmark.circle.fill")
+                    .foregroundStyle(running ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+                Text(running ? text.captureWaiting : text.captureBlind)
+                Spacer()
+                Button(text.captureCancel, action: stopCapture)
+            }
+            if let captureFeedback {
+                Text(captureFeedback)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            Text(text.captureHint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 

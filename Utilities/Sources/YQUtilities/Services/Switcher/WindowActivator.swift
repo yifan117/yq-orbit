@@ -1288,24 +1288,24 @@ enum WindowActivator {
                                        windowID: CGWindowID?,
                                        windowOwnerPID: pid_t?,
                                        generation: UInt64? = nil) -> Bool {
-        guard generation.map({ isCurrentActivation($0) }) ?? true,
-              let sourceApp = NSRunningApplication(processIdentifier: pid),
-              !sourceApp.isTerminated else { return false }
-
-        if sourceApp.isHidden { sourceApp.unhide() }
-        if let windowID {
-            prepareWindowForActivation(windowID: windowID,
-                                       pid: windowOwnerPID ?? pid,
-                                       generation: generation)
+        func stillCurrent() -> Bool {
+            guard let generation else { return true }
+            return isCurrentActivation(generation)
         }
-        guard generation.map({ isCurrentActivation($0) }) ?? true else { return false }
-        // A missing source window (including a fullscreen source) is still a
-        // return gesture, not a request to raise every window of that app.
-        activateApp(sourceApp,
-                    plan: SwitcherSupport.activationPlan(targetsSpecificWindow: true),
-                    windowID: windowID,
-                    windowOwnerPID: windowOwnerPID ?? pid,
-                    generation: generation)
+
+        guard stillCurrent(), let source = NSRunningApplication(processIdentifier: pid),
+              !source.isTerminated else { return false }
+        let owner = windowOwnerPID ?? pid
+        if source.isHidden { source.unhide() }
+        if let windowID {
+            prepareWindowForActivation(windowID: windowID, pid: owner, generation: generation)
+        }
+
+        // Unhiding and AX preparation may have yielded to another gesture.
+        // Keep a missing window scoped to a single-window return as well.
+        guard stillCurrent() else { return false }
+        let plan = SwitcherSupport.activationPlan(targetsSpecificWindow: true)
+        activateApp(source, plan: plan, windowID: windowID, windowOwnerPID: owner, generation: generation)
         return true
     }
 
@@ -1958,34 +1958,27 @@ fileprivate final class SwitcherWindowMinimizeRestore {
     }
 
     func invalidate() {
-        let shouldScheduleTeardown = lifecycleLock.withLock {
-            guard active else { return false }
+        let wasActive = lifecycleLock.withLock {
+            let previous = active
             active = false
-            return true
+            return previous
         }
-        guard shouldScheduleTeardown else { return }
+        guard wasActive else { return }
+        DispatchQueue.main.async { self.detachObservers() }
+    }
 
-        // AX callbacks belong to the main runloop. Detach the source on that
-        // runloop first, then release the observer in the same turn while this
-        // block still owns self. The callback refcon is unretained. Full
-        // destruction does not send AXObserverRemoveNotification: the target
-        // process drops the client when the observer port dies. A later path
-        // that keeps the observer and drops only some notifications must still
-        // remove those notifications; this activation has no such path.
-        DispatchQueue.main.async { [self] in
-            if let workspaceObserver {
-                NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
-            }
+    private func detachObservers() {
+        if let token = workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
             workspaceObserver = nil
-
-            guard let source = self.observer.map(AXObserverGetRunLoopSource) else {
-                return
-            }
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            withExtendedLifetime(self) {
-                self.observer = nil
-            }
         }
+
+        // The AX refcon borrows self. Detach on the callback run loop before
+        // dropping the port, with self retained through the last release.
+        // Only a partial unsubscribe would require removing individual notifications.
+        guard let source = observer.map(AXObserverGetRunLoopSource) else { return }
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        withExtendedLifetime(self) { self.observer = nil }
     }
 
     private var isActive: Bool {

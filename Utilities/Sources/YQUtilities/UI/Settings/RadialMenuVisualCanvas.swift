@@ -406,25 +406,31 @@ private struct RadialCanvasChip: View {
 
     @ViewBuilder
     private var chipIcon: some View {
-        if item.mediaKey == .nowPlaying {
-            Image(systemName: "music.note")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(isHighlighted ? AnyShapeStyle(.white) : AnyShapeStyle(.white.opacity(0.9)))
-        } else if item.symbolName.isEmpty, let customImage = RadialMenuIconStore.customIcon(for: item) {
-            Image(nsImage: customImage)
+        switch artwork {
+        case .image(let image):
+            Image(nsImage: image)
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 26, height: 26)
-        } else if item.usesFileIcon {
-            Image(nsImage: RadialMenuIconStore.fileIcon(for: item.payload))
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 26, height: 26)
-        } else {
-            Image(systemName: item.effectiveSymbolName)
+        case .symbol(let name):
+            Image(systemName: name)
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(isHighlighted ? AnyShapeStyle(.white) : AnyShapeStyle(.white.opacity(0.9)))
         }
+    }
+
+    private enum Artwork {
+        case symbol(String)
+        case image(NSImage)
+    }
+
+    private var artwork: Artwork {
+        if item.mediaKey == .nowPlaying { return .symbol("music.note") }
+        if item.symbolName.isEmpty, let custom = RadialMenuIconStore.customIcon(for: item) {
+            return .image(custom)
+        }
+        if item.usesFileIcon { return .image(RadialMenuIconStore.fileIcon(for: item.payload)) }
+        return .symbol(item.effectiveSymbolName)
     }
 }
 

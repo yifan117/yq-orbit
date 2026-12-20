@@ -247,16 +247,22 @@ enum RadialNowPlayingApplication {
     /// The app a player reading belongs to, a WebKit app rather than the
     /// helper it plays through. See `RadialNowPlayingSupport.playerPID`.
     static func playerApplication(bundleIdentifier: String?, pid: Int32?) -> NSRunningApplication? {
-        let bundleMatch = bundleIdentifier.flatMap {
-            NSRunningApplication.runningApplications(withBundleIdentifier: $0).first(where: { !$0.isTerminated })
+        func liveMatch(_ identifier: String) -> NSRunningApplication? {
+            NSRunningApplication.runningApplications(withBundleIdentifier: identifier).first { !$0.isTerminated }
         }
-        let player = RadialNowPlayingSupport.playerPID(
-            bundleMatch: bundleMatch?.processIdentifier,
-            readingPID: pid.map { pid_t($0) },
+
+        let match = bundleIdentifier.flatMap(liveMatch)
+        guard let selected = RadialNowPlayingSupport.playerPID(
+            bundleMatch: match?.processIdentifier,
+            readingPID: pid,
             isRegularApp: { NSRunningApplication(processIdentifier: $0)?.activationPolicy == .regular },
-            regularOwner: { ResponsibleProcess.regularAppOwner(of: $0)?.processIdentifier })
-        if let player, player == bundleMatch?.processIdentifier { return bundleMatch }
-        return player.flatMap(NSRunningApplication.init(processIdentifier:))
+            regularOwner: { ResponsibleProcess.regularAppOwner(of: $0)?.processIdentifier }
+        ) else { return nil }
+
+        // Keep the matched instance only if the resolver selected it. A
+        // shared helper can lead to a different process via the reading.
+        if let match, match.processIdentifier == selected { return match }
+        return NSRunningApplication(processIdentifier: selected)
     }
 
     static func name(for snapshot: RadialNowPlayingSnapshot) -> String? {

@@ -311,18 +311,21 @@ final class RadialMenuService: ObservableObject {
     /// A four-finger tap: opens the wheel that claims it as a sticky session,
     /// or closes it, like a second press of its shortcut.
     func toggleFromTrackpad() {
-        let defaults = UserDefaults.standard
-        guard AppFeature.radialMenu.isAvailable,
-              defaults.bool(forKey: DefaultsKey.radialMenuEnabled),
-              let profile = RadialMenuSupport.decodeProfiles(
-                  defaults.data(forKey: DefaultsKey.radialMenuProfiles), defaults: defaults
-              ).first(where: \.trackpadTap) else { return }
+        guard let profile = trackpadProfile() else { return }
         if sessionActive {
-            let sameWheel = activeProfile?.id == profile.id
+            let previousID = activeProfile?.id
             endSession()
-            if sameWheel { return }
+            guard previousID != profile.id else { return }
         }
         beginSession(for: profile, hold: false)
+    }
+
+    private func trackpadProfile() -> RadialMenuProfile? {
+        let defaults = UserDefaults.standard
+        guard AppFeature.radialMenu.isAvailable, defaults.bool(forKey: DefaultsKey.radialMenuEnabled)
+        else { return nil }
+        let saved = defaults.data(forKey: DefaultsKey.radialMenuProfiles)
+        return RadialMenuSupport.decodeProfiles(saved, defaults: defaults).first(where: \.trackpadTap)
     }
 
     /// The Settings page's try-it button: a sticky session with the saved

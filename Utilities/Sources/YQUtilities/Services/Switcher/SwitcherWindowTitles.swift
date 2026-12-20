@@ -105,13 +105,16 @@ final class SwitcherWindowTitles {
     func refreshUnobserved(in items: [SwitcherItem], accessibilityGranted: Bool) {
         guard generation != nil, accessibilityGranted else { return }
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        let owners = Set(items.compactMap { item -> pid_t? in
+        var refresh = Set<pid_t>()
+        for item in items where item.pid != ownPID {
             let owner = item.windowOwnerPID
-            guard let id = item.windowID, item.pid != ownPID, owner != ownPID,
-                  pending[owner] != nil || observed[owner]?.contains(id) != true else { return nil }
-            return owner
-        })
-        for pid in owners { onChange?(pid, nil) }
+            guard owner != ownPID, let id = item.windowID, !refresh.contains(owner) else { continue }
+            if pending[owner] == nil, observed[owner]?.contains(id) == true { continue }
+            refresh.insert(owner)
+        }
+
+        // A callback can change the subscriptions for subsequent owners.
+        for owner in refresh { onChange?(owner, nil) }
     }
 
     func stop() {

@@ -41,16 +41,19 @@ enum SpaceWindowBridge {
     }
 
     static func allWindowIDs() -> Set<CGWindowID>? {
-        guard let list = windowIDList(),
-              CFArrayGetCount(list) > 0 else { return nil }
-        var ids: Set<CGWindowID> = []
-        ids.reserveCapacity(CFArrayGetCount(list))
-        for index in 0..<CFArrayGetCount(list) {
-            guard let id = CGWindowID(exactly: UInt(bitPattern: CFArrayGetValueAtIndex(list, index))),
-                  id != kCGNullWindowID else { return nil }
-            ids.insert(id)
+        guard let raw = windowIDList() else { return nil }
+        let count = CFArrayGetCount(raw)
+        guard count != 0 else { return nil }
+
+        // The array holds integer bits, not CF objects. Never publish a
+        // partial snapshot as evidence that a window disappeared.
+        var snapshot = Set<CGWindowID>(minimumCapacity: count)
+        for slot in 0..<count {
+            let bits = UInt(bitPattern: CFArrayGetValueAtIndex(raw, slot))
+            guard let id = CGWindowID(exactly: bits), id != kCGNullWindowID else { return nil }
+            snapshot.insert(id)
         }
-        return ids
+        return snapshot
     }
 
     private static let connection: ConnectionID = {
@@ -222,14 +225,13 @@ enum SpaceWindowBridge {
     /// point. Nil when the Space queries are unavailable, so callers can carry
     /// on without moving anything rather than guessing at a destination.
     static func visibleSpace(near pointer: CGPoint) -> UInt64? {
-        guard let topology = topology() else { return nil }
+        guard let displays = topology()?.displays else { return nil }
         let screen = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main
-        if let number = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
-            .uint32Value,
-           let display = topology.displays.first(where: { $0.displayID == number }) {
-            return display.currentSpace
-        }
-        return topology.displays.first?.currentSpace
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        let number = screen?.deviceDescription[key] as? NSNumber
+        // A matched display with no current Space must stay unknown.
+        let match = number.flatMap { id in displays.first { $0.displayID == id.uint32Value } }
+        return (match ?? displays.first)?.currentSpace
     }
 
     /// Brings one window onto the Space the pointer's display is showing. A
@@ -293,18 +295,21 @@ enum SpaceWindowBridge {
     /// another app, so the tags come from one batched window query, which
     /// still answers for every app. Nil when that query is missing.
     private static func windowTags(of windowIDs: [CGWindowID]) -> [CGWindowID: UInt64]? {
-        guard connection != 0, let windowQuery else { return nil }
-        // An empty list would answer with unrelated windows.
-        guard !windowIDs.isEmpty else { return [:] }
-        guard let query = windowQuery.query(connection, windowIDs.map { NSNumber(value: $0) } as CFArray,
-                                            0)?.takeRetainedValue(),
-              let iterator = windowQuery.windows(query)?.takeRetainedValue()
-        else { return nil }
-        var tags: [CGWindowID: UInt64] = [:]
-        while windowQuery.advance(iterator) {
-            tags[windowQuery.windowID(iterator)] = windowQuery.tags(iterator)
+        guard connection != 0, let api = windowQuery else { return nil }
+        // The server interprets an empty filter as an unrestricted query.
+        if windowIDs.isEmpty { return [:] }
+        let filter = windowIDs.map { NSNumber(value: $0) } as CFArray
+        guard let result = api.query(connection, filter, 0)?.takeRetainedValue(),
+              let cursor = api.windows(result)?.takeRetainedValue() else { return nil }
+
+        // Keep the backing result alive through the last cursor read.
+        return withExtendedLifetime(result) {
+            var values = [CGWindowID: UInt64](minimumCapacity: windowIDs.count)
+            while api.advance(cursor) {
+                values[api.windowID(cursor)] = api.tags(cursor)
+            }
+            return values
         }
-        return tags
     }
 
     /// False when the window server cannot answer, preserving the existing

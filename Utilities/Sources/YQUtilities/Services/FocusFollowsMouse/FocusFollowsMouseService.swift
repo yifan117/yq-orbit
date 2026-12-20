@@ -462,21 +462,27 @@ final class FocusFollowsMouseService {
     /// window for every window of its app. Accessibility hit tests land on
     /// the window behind the sheet, so the two look like different windows.
     private func focusedWindowBlocks(_ windowID: CGWindowID, in application: AXUIElement) -> Bool {
-        guard var element = elementAttribute(application, kAXFocusedWindowAttribute as String) else { return false }
-        AXUIElementSetMessagingTimeout(element, 0.25)
-        // A confirmation can sit on top of a sheet, so walk up to the window.
-        for _ in 0..<4 {
-            guard stringAttribute(element, kAXRoleAttribute as String) == (kAXSheetRole as String) else { break }
-            guard let parent = elementAttribute(element, kAXParentAttribute as String) else { return false }
-            AXUIElementSetMessagingTimeout(parent, 0.25)
-            if AXWindowResolver.windowID(for: parent) == windowID { return true }
-            element = parent
+        // Every AX reference we follow needs its own timeout, including the
+        // last parent whose modal state may apply to the entire app.
+        func relatedWindow(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+            guard let window = elementAttribute(element, attribute) else { return nil }
+            AXUIElementSetMessagingTimeout(window, 0.25)
+            return window
         }
-        // Sheets have no AXModal. The window they hang from does, so a sheet
-        // on an app-modal dialog still blocks every other window of the app.
+
+        guard var window = relatedWindow(application, kAXFocusedWindowAttribute as String) else { return false }
+        var remainingParents = 4
+        while remainingParents > 0 && stringAttribute(window, kAXRoleAttribute as String) == kAXSheetRole as String {
+            guard let owner = relatedWindow(window, kAXParentAttribute as String) else { return false }
+            if AXWindowResolver.windowID(for: owner) == windowID { return true }
+            window = owner
+            remainingParents -= 1
+        }
+
         var modal: CFTypeRef?
-        return AXUIElementCopyAttributeValue(element, kAXModalAttribute as CFString, &modal) == .success
-            && modal as? Bool == true
+        guard AXUIElementCopyAttributeValue(window, kAXModalAttribute as CFString, &modal) == .success
+        else { return false }
+        return modal as? Bool == true
     }
 
     private func topLevelWindow(from element: AXUIElement) -> AXUIElement? {

@@ -385,14 +385,17 @@ final class DockPreviewService: ObservableObject {
     }
 
     private func selectAdjacentWindow(offset: Int) {
-        guard isVisible, windows.count > 1 else { return }
-        let ids = windows.compactMap(\.windowID)
-        guard let nextWindowID = DockPreviewSupport.adjacentWindowID(selectedWindowID: selectedWindowID,
-                                                                     windowIDs: ids,
-                                                                     offset: offset),
-              let next = windows.first(where: { $0.windowID == nextWindowID })
-        else { return }
-        preview(next)
+        guard isVisible else { return }
+        let snapshot = windows
+        guard snapshot.count > 1 else { return }
+
+        // Windowless entries have no slot in the cycle. Resolve duplicate IDs
+        // against the same snapshot, in display order.
+        let destination = DockPreviewSupport.adjacentWindowID(
+            selectedWindowID: selectedWindowID, windowIDs: snapshot.compactMap(\.windowID), offset: offset)
+        if let destination, let item = snapshot.first(where: { $0.windowID == destination }) {
+            preview(item)
+        }
     }
 
     // MARK: - Event tap
@@ -595,19 +598,20 @@ final class DockPreviewService: ObservableObject {
     /// counts before the cursor has reached the panel (`hasEnteredPanel`); after
     /// that, only the panel itself keeps the session alive.
     private func currentZone(point: CGPoint, axPoint: CGPoint) -> Zone {
-        if activePanelFrame?.insetBy(dx: -DockPreviewSupport.panelStayMargin,
-                                     dy: -DockPreviewSupport.panelStayMargin).contains(point) == true {
+        let padding = -DockPreviewSupport.panelStayMargin
+        if let panel = activePanelFrame, panel.insetBy(dx: padding, dy: padding).contains(point) {
             return .panel
         }
-        // Hit-test the Dock before the corridor so landing on a neighbouring icon
-        // hands the session over even where the corridor's margin grazes its edge —
-        // but only within the Dock's strip, to keep the AX hit-test off the hot path.
-        if isNearDock(point), let hit = dockHit(at: axPoint) {
-            guard appFilter.allows(hit.app.bundleIdentifier) else { return .outside }
-            return hit.app.isEqual(currentSession?.app) ? .ownIcon : .otherIcon(hit)
+
+        // Only probe AX in the Dock strip. Even a filtered icon ends the
+        // opening path, so consult the corridor exclusively on a miss.
+        guard isNearDock(point), let hit = dockHit(at: axPoint) else {
+            guard !hasEnteredPanel, let path = activeCorridor else { return .outside }
+            return path.contains(point) ? .openingPath : .outside
         }
-        if !hasEnteredPanel, activeCorridor?.contains(point) == true { return .openingPath }
-        return .outside
+        let app = hit.app
+        guard appFilter.allows(app.bundleIdentifier) else { return .outside }
+        return app.isEqual(currentSession?.app) ? .ownIcon : .otherIcon(hit)
     }
 
     private func handleMouseDown(_ axPoint: CGPoint) {
@@ -681,19 +685,21 @@ final class DockPreviewService: ObservableObject {
     /// cursor does, and a reading under way cannot be called back.
     private func schedulePrefetch(token: UUID, delay: TimeInterval) {
         guard !isVisible else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.pendingHover?.token == token,
-                  let target = self.pendingHover?.target,
-                  self.appFilter.allows(target.app.bundleIdentifier), target.isCurrent else { return }
-            let list = Self.previewableWindows(for: target.pid)
-            // The list took Accessibility round trips to read: the hover it was
-            // taken for can have been cancelled or handed on in the meantime.
-            guard self.pendingHover?.token == token, target.isCurrent else { return }
-            self.pendingHover?.windows = list
+        let read = DispatchWorkItem { [weak self] in
+            guard let self, let hover = self.pendingHover, hover.token == token else { return }
+            let target = hover.target
+            guard self.appFilter.allows(target.app.bundleIdentifier), target.isCurrent else { return }
+
+            let inventory = Self.previewableWindows(for: target.pid)
+            // AX may re-enter the main loop. Publish only to the live hover,
+            // never by writing back the snapshot taken before the read.
+            if self.pendingHover?.token == hover.token, target.isCurrent {
+                self.pendingHover?.windows = inventory
+            }
         }
-        pendingHover?.prefetchWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + DockPreviewSupport.prefetchDelay(openDelay: delay),
-                                      execute: work)
+        pendingHover?.prefetchWorkItem = read
+        let wait = DockPreviewSupport.prefetchDelay(openDelay: delay)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: read)
     }
 
     private static func previewableWindows(for pid: pid_t) -> [SwitcherItem] {

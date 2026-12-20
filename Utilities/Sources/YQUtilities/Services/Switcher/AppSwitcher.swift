@@ -362,22 +362,20 @@ final class AppSwitcher: ObservableObject {
     }
 
     private func setYieldsToExclusiveFullscreen(_ yields: Bool) {
-        guard yields != yieldsToExclusiveFullscreen else { return }
+        guard yieldsToExclusiveFullscreen != yields else { return }
         yieldsToExclusiveFullscreen = yields
+        // Publish the routing change and retire queued input atomically.
         routeLock.withLock {
             routeYieldsToExclusiveFullscreen = yields
-            if yields {
-                routePendingStarts.removeAll()
-                secureInputReplays.invalidate()
-            }
+            guard yields else { return }
+            routePendingStarts.removeAll()
+            secureInputReplays.invalidate()
         }
-        if yields {
-            if sessionActive { cancelSession() }
-            // A disabled tap can still own Dock hotkeys from before its timeout.
-            restoreNativeHotkeys()
-        } else {
-            applyNativeHotkeySuppressionIfTapLive()
-        }
+
+        guard yields else { return applyNativeHotkeySuppressionIfTapLive() }
+        if sessionActive { cancelSession() }
+        // A timed-out tap may still own the Dock shortcuts.
+        restoreNativeHotkeys()
     }
 
     // MARK: - Event tap
@@ -588,23 +586,21 @@ final class AppSwitcher: ObservableObject {
     /// instead of flipping them on and back off while the tap comes up. If
     /// the tap then never starts, `syncWithPreferences` gives them back.
     static func launchTakeoverIDs() -> Set<Int32> {
-        // The same gate as the tap's: without Accessibility or an active
-        // session the switcher hands its keys back moments later, so launch
-        // must not hold them either or the keys flip off and on.
-        guard SessionActivitySupport.tapShouldRun(
-                  featureWanted: AppFeature.switcher.isAvailable
-                      && UserDefaults.standard.bool(forKey: DefaultsKey.switcherEnabled),
-                  accessibilityGranted: AXIsProcessTrusted(),
-                  sessionIsActive: SessionActivity.shared.isActive),
-              UserDefaults.standard.bool(forKey: DefaultsKey.switcherTakeOverSystemShortcuts)
-        else { return [] }
+        // Mirror tapIsWanted before loading shortcuts or querying the Dock.
+        let enabled = AppFeature.switcher.isAvailable
+            && UserDefaults.standard.bool(forKey: DefaultsKey.switcherEnabled)
+        let canStart = SessionActivitySupport.tapShouldRun(
+            featureWanted: enabled, accessibilityGranted: AXIsProcessTrusted(),
+            sessionIsActive: SessionActivity.shared.isActive)
+        guard canStart else { return [] }
+
+        let takeOver = UserDefaults.standard.bool(forKey: DefaultsKey.switcherTakeOverSystemShortcuts)
+        guard takeOver else { return [] }
         return SwitcherSupport.nativeHotkeyIDs(
-            takeOverSystemShortcuts: true,
+            takeOverSystemShortcuts: takeOver,
             secureInputEnabled: IsSecureEventInputEnabled(),
-            appsShortcut: GlobalShortcut.saved(for: DefaultsKey.switcherShortcut,
-                                               fallback: .switcherDefault),
-            windowShortcut: GlobalShortcut.saved(for: DefaultsKey.switcherWindowShortcut,
-                                                 fallback: .switcherWindowDefault),
+            appsShortcut: .saved(for: DefaultsKey.switcherShortcut, fallback: .switcherDefault),
+            windowShortcut: .saved(for: DefaultsKey.switcherWindowShortcut, fallback: .switcherWindowDefault),
             allWindowsShortcut: allWindowsShortcut,
             liveEntries: SymbolicHotKeys.entries(for: SwitcherNativeSymbolicHotKey.ids) ?? [])
     }
@@ -1616,16 +1612,20 @@ final class AppSwitcher: ObservableObject {
     func hoverSelect(index: Int) {
         guard sessionActive, windows.indices.contains(index) else { return }
         hoveredWindowIndex = index
-        let mouse = NSEvent.mouseLocation
-        if let anchor = hoverAnchor {
-            guard hypot(mouse.x - anchor.x, mouse.y - anchor.y) > 4 else { return }
+
+        // Release edge scrolling on real movement even if hovering a card
+        // cannot change selection. Once released, no pointer sampling is needed.
+        if let origin = hoverAnchor {
+            let point = NSEvent.mouseLocation
+            let distance = hypot(point.x - origin.x, point.y - origin.y)
+            guard distance > 4 else { return }
             hoverAnchor = nil
         }
-        // The edge slide starts only after the anchor clears, and it selects on its own.
-        guard SwitcherSupport.hoverMovesSelection(
-            ignoreHoverSelection: UserDefaults.standard.bool(forKey: DefaultsKey.switcherIgnoreHoverSelection))
-        else { return }
-        select(index: index)
+
+        let ignore = UserDefaults.standard.bool(forKey: DefaultsKey.switcherIgnoreHoverSelection)
+        if SwitcherSupport.hoverMovesSelection(ignoreHoverSelection: ignore) {
+            select(index: index)
+        }
     }
 
     func hoverSelectEnded(index: Int) {
@@ -2000,22 +2000,21 @@ final class AppSwitcher: ObservableObject {
     /// Row jump (↑/↓): moves without wrapping so the selection stays put at
     /// the grid edges.
     private func moveSelection(by delta: Int) {
-        if usesIconRowLayout {
-            if iconRowLayout.isWrapped {
-                moveIconRowSelection(movingDown: delta > 0)
-            } else {
-                advanceWindowInSelectedApp(by: delta < 0 ? -1 : 1)
+        let down = delta > 0
+        switch usesIconRowLayout {
+        case true where iconRowLayout.isWrapped:
+            moveIconRowSelection(movingDown: down)
+        case true:
+            advanceWindowInSelectedApp(by: delta < 0 ? -1 : 1)
+        case false:
+            guard delta != 0 else { return }
+            let destination = SwitcherSupport.gridSelectionIndex(
+                after: selectedIndex, itemCount: windows.count, columns: grid.columns, movingDown: down)
+            if destination != selectedIndex {
+                userNavigated = true
+                selectedIndex = destination
             }
-            return
         }
-        guard delta != 0 else { return }
-        let target = SwitcherSupport.gridSelectionIndex(after: selectedIndex,
-                                                        itemCount: windows.count,
-                                                        columns: grid.columns,
-                                                        movingDown: delta > 0)
-        guard target != selectedIndex else { return }
-        userNavigated = true
-        selectedIndex = target
     }
 
     /// A wrapped icon row has rows to move between, so ↑/↓ step a row there;

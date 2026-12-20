@@ -231,28 +231,25 @@ final class SpaceHop {
     /// first one raises unconditionally; the others retry unless the target's
     /// Space is visible and it is the focused window of the process that owns it, with that process in front.
     private func focusOnArrival() {
-        let writeGuard = self.writeGuard ?? SwitcherActivationWriteGuard()
-        self.writeGuard = writeGuard
-        for (index, delay) in [0.15, 0.45, 0.9].enumerated() {
-            schedule(after: delay) {
-                guard !self.cancelled, writeGuard.isActive, !self.app.isTerminated else { return }
-                guard SpaceHopSupport.arrivalPulseShouldFocus(
-                    isFirstPulse: index == 0,
-                    targetSpaceIsVisible: self.windowSpaceIsVisible(),
-                    targetWindowID: self.windowID,
-                    windowOwnerPID: self.windowOwnerPID,
-                    frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                    focusedWindowID: WindowActivator.focusedWindowID(for: self.windowOwnerPID))
-                else {
-                    return
-                }
-                WindowActivator.focusAfterSpaceHop(windowID: self.windowID,
-                                                   appPID: self.appPID,
-                                                   windowOwnerPID: self.windowOwnerPID,
-                                                   sourcePID: self.sourcePID,
-                                                   state: self.focusState,
-                                                   writeGuard: writeGuard)
-            }
+        let permission = writeGuard ?? SwitcherActivationWriteGuard()
+        writeGuard = permission
+
+        func pulse(first: Bool) {
+            guard !cancelled, permission.isActive, !app.isTerminated else { return }
+            let shouldRaise = SpaceHopSupport.arrivalPulseShouldFocus(
+                isFirstPulse: first, targetSpaceIsVisible: windowSpaceIsVisible(),
+                targetWindowID: windowID, windowOwnerPID: windowOwnerPID,
+                frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                focusedWindowID: WindowActivator.focusedWindowID(for: windowOwnerPID))
+            guard shouldRaise else { return }
+            WindowActivator.focusAfterSpaceHop(
+                windowID: windowID, appPID: appPID, windowOwnerPID: windowOwnerPID,
+                sourcePID: sourcePID, state: focusState, writeGuard: permission)
+        }
+
+        schedule(after: 0.15) { pulse(first: true) }
+        for delay in [0.45, 0.9] {
+            schedule(after: delay) { pulse(first: false) }
         }
         schedule(after: 1.0) { self.finish() }
     }

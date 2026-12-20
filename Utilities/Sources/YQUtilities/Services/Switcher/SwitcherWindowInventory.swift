@@ -35,17 +35,25 @@ final class SwitcherWindowInventory {
         }
 
         fileprivate func confirm(in items: [SwitcherItem], axFocus: CGWindowID?, tickets: Set<UUID>) {
-            let discoveredFocus = axFocus.flatMap { id in tickets.contains { discoveries[$0] == id } ? id : nil }
-            for id in [observedWindowID, discoveredFocus].compactMap({ $0 }) {
-                guard let focus = items.first(where: {
+            guard let previous = representative.windowID else { return }
+
+            func eligible(_ id: CGWindowID) -> SwitcherItem? {
+                items.first {
                     $0.windowID == id && $0.pid == request.pid && $0.isOnScreen && !$0.isMinimized
-                }), let previous = representative.windowID else { continue }
-                WindowUseTracker.shared.confirmSwitchSource(id, replacing: previous, for: request)
-                confirmed = focus
-                observedWindowID = nil
-                discoveries = [:]
-                return
+                }
             }
+
+            // Direct observation wins. Only trust AX as a fallback for a
+            // discovery that belongs to this completion batch.
+            let candidate = observedWindowID.flatMap(eligible) ?? axFocus.flatMap { id in
+                guard tickets.contains(where: { discoveries[$0] == id }) else { return nil }
+                return eligible(id)
+            }
+            guard let focus = candidate, let id = focus.windowID else { return }
+            WindowUseTracker.shared.confirmSwitchSource(id, replacing: previous, for: request)
+            confirmed = focus
+            observedWindowID = nil
+            discoveries.removeAll()
         }
     }
 

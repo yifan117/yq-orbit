@@ -299,42 +299,46 @@ final class WindowUseTracker {
 
     private func runWatcher() {
         autoreleasepool {
-            let runLoop = CFRunLoopGetCurrent()
-            lifecycleLock.withLock { watcherRunLoop = runLoop }
+            let loop: CFRunLoop = CFRunLoopGetCurrent()
+            lifecycleLock.withLock { watcherRunLoop = loop }
+            defer { finishWatcher(on: loop) }
 
-            // A source that is never signalled, so the run loop stays alive
-            // between front-application changes without a timer waking the
-            // machine up for nothing.
+            // An inert source lets the watcher sleep between changes.
             var context = CFRunLoopSourceContext()
             context.perform = { _ in }
             if let source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context) {
-                CFRunLoopAddSource(runLoop, source, .defaultMode)
+                CFRunLoopAddSource(loop, source, .defaultMode)
                 keepAliveSource = source
             }
 
             seedFromWindowServer()
-            retargetObserver(request: stateLock.withLock { focusHistory.current })
-
+            let request = stateLock.withLock { focusHistory.current }
+            retargetObserver(request: request)
             while !lifecycleLock.withLock({ shouldStopWatcher }) {
                 CFRunLoopRun()
             }
-
-            cancelRetry(reason: "watcher_shutdown")
-            detachObserver(reason: "watcher_shutdown")
-            if let source = keepAliveSource {
-                CFRunLoopRemoveSource(runLoop, source, .defaultMode)
-                keepAliveSource = nil
-            }
-
-            let restart = lifecycleLock.withLock { () -> Bool in
-                watcherRunLoop = nil
-                watcherThread = nil
-                shouldStopWatcher = false
-                defer { pendingStartAfterStop = false }
-                return pendingStartAfterStop
-            }
-            if restart { startWatcher() }
         }
+    }
+
+    private func finishWatcher(on loop: CFRunLoop) {
+        let reason = "watcher_shutdown"
+        cancelRetry(reason: reason)
+        detachObserver(reason: reason)
+        if let source = keepAliveSource {
+            CFRunLoopRemoveSource(loop, source, .defaultMode)
+            keepAliveSource = nil
+        }
+
+        // Consume the queued start together with the old thread slot.
+        let restart = lifecycleLock.withLock {
+            let requested = pendingStartAfterStop
+            pendingStartAfterStop = false
+            shouldStopWatcher = false
+            watcherRunLoop = nil
+            watcherThread = nil
+            return requested
+        }
+        if restart { startWatcher() }
     }
 
     /// First history of the session: the window server's front-to-back order is

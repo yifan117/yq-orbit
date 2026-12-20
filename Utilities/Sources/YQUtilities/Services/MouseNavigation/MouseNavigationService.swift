@@ -497,25 +497,21 @@ final class MouseNavigationService: ObservableObject {
     }
 
     private func postCommand(_ shortcut: MouseNavigationKeys.Shortcut, for press: SwallowedPress) {
-        // The key that carries the command is the one this keyboard would use,
-        // which is not the bracket key on keyboards that cannot type brackets
-        // without Option.
         guard let stroke = MouseNavigationKeys.commandStroke(for: shortcut) else { return }
         let source = CGEventSource(stateID: .hidSystemState)
-        guard let down = CGEvent(keyboardEventSource: source,
-                                 virtualKey: stroke.keyCode,
-                                 keyDown: true),
-              let up = CGEvent(keyboardEventSource: source,
-                               virtualKey: stroke.keyCode,
-                               keyDown: false) else { return }
-        // No keyboardSetUnicodeString: a forced character string on a
-        // shortcut event breaks menu key equivalent dispatch in the target
-        // app, so the command would arrive and still do nothing. The virtual
-        // key plus the modifier flags are all a shortcut needs.
         let flags: CGEventFlags = stroke.needsShift ? [.maskCommand, .maskShift] : .maskCommand
-        down.flags = flags
-        up.flags = flags
-        guard press.isCurrent else { return }
+
+        // Menu equivalents need virtual keys. A Unicode override bypasses
+        // dispatch in the receiving app.
+        func keyEvent(down: Bool) -> CGEvent? {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: stroke.keyCode, keyDown: down)
+            event?.flags = flags
+            return event
+        }
+
+        // Construct both halves before the last target check. Once Down
+        // leaves, Up must reach that same process even if focus changes.
+        guard let down = keyEvent(down: true), let up = keyEvent(down: false), press.isCurrent else { return }
         down.postToPid(press.appPID)
         up.postToPid(press.appPID)
     }

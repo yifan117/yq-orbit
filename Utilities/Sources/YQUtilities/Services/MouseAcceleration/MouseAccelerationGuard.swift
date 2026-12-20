@@ -18,32 +18,33 @@ enum MouseAccelerationGuard {
         private let finished: DispatchSemaphore
 
         fileprivate init?() {
-            guard let executable = Bundle.main.executableURL?.path else { return nil }
-
-            let process = Process()
-            let inputPipe = Pipe()
-            let finished = DispatchSemaphore(value: 0)
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = [
-                "-c",
-                "IFS= read -r _; exec \"$1\" \"$2\"",
-                "sh", executable, cleanupArgument,
-            ]
-            process.standardInput = inputPipe
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            process.terminationHandler = { _ in finished.signal() }
-
+            guard let executable = Bundle.main.executableURL else { return nil }
+            let pipe = Pipe()
+            let completion = DispatchSemaphore(value: 0)
+            process = Self.cleanupProcess(executable: executable, waitingOn: pipe)
+            input = pipe.fileHandleForWriting
+            finished = completion
+            // Capture only the signal. The process must not retain the handle
+            // that owns the writer keeping it asleep.
+            process.terminationHandler = { _ in completion.signal() }
             do {
                 try process.run()
             } catch {
-                try? inputPipe.fileHandleForWriting.close()
+                try? input.close()
                 return nil
             }
+        }
 
-            self.process = process
-            self.input = inputPipe.fileHandleForWriting
-            self.finished = finished
+        private static func cleanupProcess(executable: URL, waitingOn pipe: Pipe) -> Process {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: "/bin/sh")
+            // Keep the executable path out of the script, even for names
+            // containing shell metacharacters.
+            child.arguments = ["-c", #"IFS= read -r _; exec "$1" "$2""#, "sh", executable.path, cleanupArgument]
+            child.standardInput = pipe
+            child.standardOutput = FileHandle.nullDevice
+            child.standardError = FileHandle.nullDevice
+            return child
         }
 
         func stop() -> Bool {

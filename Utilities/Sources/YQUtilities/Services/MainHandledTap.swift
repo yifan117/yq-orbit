@@ -212,24 +212,27 @@ enum MainHandledTap {
     /// Never waits for that thread. Switch the tap off first, so nothing
     /// arrives between this call and the port going away.
     static func retire(_ port: CFMachPort?, source: CFRunLoopSource?) {
-        let link = port.flatMap { port in
-            linksLock.withLock { links.removeValue(forKey: ObjectIdentifier(port))?.link }
-        }
-        link?.retire()
         guard port != nil || source != nil else { return }
-        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
-            if let source {
-                CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .commonModes)
-            }
-            if let port {
-                CFMachPortInvalidate(port)
-            }
-            // The port held the link for its callback; nothing can call it now.
-            if let link {
-                Unmanaged.passUnretained(link).release()
-            }
+        let context = port.flatMap(detachCallback)
+        let loop = runLoop
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) {
+            // A callback already running on this loop has now returned.
+            if let source { CFRunLoopRemoveSource(loop, source, .commonModes) }
+            if let port { CFMachPortInvalidate(port) }
+            context?.release()
         }
-        CFRunLoopWakeUp(runLoop)
+        CFRunLoopWakeUp(loop)
+    }
+
+    /// Only the caller that removed the registration inherits the +1
+    /// callback context from create(). Disable delivery before scheduling
+    /// its release, without holding the registry lock across Link.retire().
+    private static func detachCallback(_ port: CFMachPort) -> Unmanaged<Link>? {
+        let key = ObjectIdentifier(port)
+        let entry = linksLock.withLock { links.removeValue(forKey: key) }
+        guard let link = entry?.link else { return nil }
+        link.retire()
+        return .passUnretained(link)
     }
 
     /// Has `event` posted ahead of the answer of the handler now running, if

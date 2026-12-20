@@ -971,123 +971,119 @@ private struct RadialItemEditor: View {
     @ViewBuilder
     private var payloadEditor: some View {
         switch item.kind {
-        case .app:
-            LabeledContent(text.kindApp) {
-                Button(chooseTitle) { choose(applications: true) }
-            }
-        case .file:
-            LabeledContent(text.kindFile) {
-                Button(chooseTitle) { choose(applications: false) }
+        case .app, .file:
+            let applications = item.kind == .app
+            LabeledContent(applications ? text.kindApp : text.kindFile) {
+                Button(chooseTitle) { choose(applications: applications) }
             }
         case .url:
-            VStack(alignment: .leading, spacing: 6) {
-                TextField(text.kindURL, text: $item.payload, prompt: Text(text.urlPlaceholder))
-                    .onChange(of: item.payload) { _, _ in
-                        faviconStatus = nil
-                    }
-
-                HStack(spacing: 8) {
-                    Button {
-                        fetchWebsiteFavicon()
-                    } label: {
-                        if isFetchingFavicon {
-                            HStack(spacing: 4) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text(text.fetchFaviconLoading)
-                            }
-                        } else {
-                            Text(text.fetchFaviconButton)
-                        }
-                    }
-                    .disabled(isFetchingFavicon || item.payload.trimmingCharacters(in: .whitespaces).isEmpty || urlIsInvalid)
-
-                    if let faviconStatus {
-                        switch faviconStatus {
-                        case .success:
-                            HStack(spacing: 4) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
-                                Text(text.fetchFaviconSuccess)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        case .error:
-                            HStack(spacing: 4) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                Text(text.fetchFaviconError)
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                    }
-                }
-
-                Text(text.fetchFaviconDisclaimer)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            websiteEditor
         case .shortcut:
-            LabeledContent(text.kindShortcut) {
-                ShortcutRecorderButton(shortcut: GlobalShortcut(storageValue: item.payload) ?? .radialMenuDefault,
-                                       isEnabled: true,
-                                       waitingTitle: l10n.s.shortcutPressKeys,
-                                       emptyTitle: item.payload.isEmpty ? l10n.s.shortcutNone : nil,
-                                       clearAction: {
-                                           item.payload = ""
-                                           shortcutMessage = nil
-                                       },
-                                       notCapturedAction: {
-                                           shortcutMessage = .problem(l10n.s.shortcutNotCaptured)
-                                       },
-                                       recordingChanged: { recording in
-                                           shortcutMessage = recording
-                                               ? .hint(ShortcutRecordingCaption.text(l10n.s, canClear: true))
-                                               : nil
-                                       },
-                                       invalidAction: {
-                                           shortcutMessage = .problem(l10n.s.shortcutInvalid)
-                                       },
-                                       captureAction: {
-                                           item.payload = $0.storageValue
-                                           shortcutMessage = nil
-                                       })
-                    .frame(width: 108)
-            }
+            shortcutEditor
         case .tool:
-            Picker(text.toolLabel, selection: $item.payload) {
-                ForEach(availableTools) { tool in
-                    Text(tool.feature.hubTitle(l10n.s, hub: FeatureStrings.hub(l10n.language)))
-                        .tag(tool.rawValue)
-                }
+            payloadPicker(text.toolLabel, availableTools) { tool in
+                Text(tool.feature.hubTitle(l10n.s, hub: FeatureStrings.hub(l10n.language)))
             }
         case .quickToggle:
-            let quickToggleText = FeatureStrings.quickToggles(l10n.language)
-            Picker(quickToggleText.pageTitle, selection: $item.payload) {
-                ForEach(availableQuickToggles) { action in
-                    Label(action.radialTitle, systemImage: action.symbolName)
-                        .tag(action.rawValue)
-                }
+            payloadPicker(FeatureStrings.quickToggles(l10n.language).pageTitle, availableQuickToggles) { action in
+                Label(action.radialTitle, systemImage: action.symbolName)
             }
         case .windowLayout:
-            let windowText = FeatureStrings.windowLayout(l10n.language)
-            Picker(windowText.title, selection: $item.payload) {
-                ForEach(WindowLayoutAction.allCases) { action in
-                    Label(action.title(windowText), systemImage: action.symbolName)
-                        .tag(action.rawValue)
-                }
+            let strings = FeatureStrings.windowLayout(l10n.language)
+            payloadPicker(strings.title, WindowLayoutAction.allCases) { action in
+                Label(action.title(strings), systemImage: action.symbolName)
             }
         case .media:
-            Picker(text.mediaLabel, selection: $item.payload) {
-                Text(text.mediaPlayPause).tag(RadialMenuMediaKey.playPause.rawValue)
-                Text(text.mediaPrevious).tag(RadialMenuMediaKey.previousTrack.rawValue)
-                Text(text.mediaNext).tag(RadialMenuMediaKey.nextTrack.rawValue)
-                Text(text.mediaNowPlaying).tag(RadialMenuMediaKey.nowPlaying.rawValue)
+            payloadPicker(text.mediaLabel, RadialMenuMediaKey.allCases) { key in
+                Text(mediaLabel(for: key))
             }
         case .submenu:
             EmptyView()
         }
+    }
+
+    // All menu choices persist their raw value, independently of their
+    // display label and the subset currently available.
+    private func payloadPicker<Option: Identifiable & RawRepresentable, Content: View>(
+        _ title: String, _ options: [Option], @ViewBuilder label: @escaping (Option) -> Content
+    ) -> some View where Option.RawValue == String {
+        Picker(title, selection: $item.payload) {
+            ForEach(options) { option in
+                label(option).tag(option.rawValue)
+            }
+        }
+    }
+
+    private func mediaLabel(for key: RadialMenuMediaKey) -> String {
+        switch key {
+        case .playPause: return text.mediaPlayPause
+        case .previousTrack: return text.mediaPrevious
+        case .nextTrack: return text.mediaNext
+        case .nowPlaying: return text.mediaNowPlaying
+        }
+    }
+
+    private var websiteEditor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField(text.kindURL, text: $item.payload, prompt: Text(text.urlPlaceholder))
+                .onChange(of: item.payload) { _, _ in faviconStatus = nil }
+            HStack(spacing: 8) {
+                Button(action: fetchWebsiteFavicon) {
+                    if isFetchingFavicon {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.small)
+                            Text(text.fetchFaviconLoading)
+                        }
+                    } else {
+                        Text(text.fetchFaviconButton)
+                    }
+                }
+                .disabled(isFetchingFavicon || item.payload.trimmingCharacters(in: .whitespaces).isEmpty || urlIsInvalid)
+                if let faviconStatus {
+                    faviconResult(faviconStatus)
+                }
+            }
+            Text(text.fetchFaviconDisclaimer)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func faviconResult(_ status: FaviconFetchStatus) -> some View {
+        let success = status == .success
+        return HStack(spacing: 4) {
+            Image(systemName: success ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(success ? Color.green : Color.orange)
+            Text(success ? text.fetchFaviconSuccess : text.fetchFaviconError)
+                .font(.caption)
+                .foregroundStyle(success ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+        }
+    }
+
+    private var shortcutEditor: some View {
+        LabeledContent(text.kindShortcut) {
+            ShortcutRecorderButton(
+                shortcut: GlobalShortcut(storageValue: item.payload) ?? .radialMenuDefault,
+                isEnabled: true,
+                waitingTitle: l10n.s.shortcutPressKeys,
+                emptyTitle: item.payload.isEmpty ? l10n.s.shortcutNone : nil,
+                clearAction: { setShortcut(nil) },
+                notCapturedAction: { shortcutMessage = .problem(l10n.s.shortcutNotCaptured) },
+                recordingChanged: { recording in
+                    shortcutMessage = recording
+                        ? .hint(ShortcutRecordingCaption.text(l10n.s, canClear: true))
+                        : nil
+                },
+                invalidAction: { shortcutMessage = .problem(l10n.s.shortcutInvalid) },
+                captureAction: { setShortcut($0) }
+            )
+            .frame(width: 108)
+        }
+    }
+
+    private func setShortcut(_ shortcut: GlobalShortcut?) {
+        item.payload = shortcut?.storageValue ?? ""
+        shortcutMessage = nil
     }
 
     private var chooseTitle: String {
@@ -1104,19 +1100,19 @@ private struct RadialItemEditor: View {
             panel.allowedContentTypes = [.applicationBundle]
             panel.directoryURL = URL(fileURLWithPath: "/Applications")
         }
-        NSApp.activate(ignoringOtherApps: true)
-        // Run from this sheet as an app-wide modal, the panel was placed
-        // where macOS last kept it, which can be off every screen: then each
-        // click beeps, Quit is refused and the editor seems frozen. Attached
-        // to the editor's own window it always opens over it.
-        guard let window = NSApp.keyWindow, window.isVisible else {
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            applyChosen(url)
-            return
-        }
-        panel.beginSheetModal(for: window) { response in
+
+        func finish(_ response: NSApplication.ModalResponse) {
             guard response == .OK, let url = panel.url else { return }
             applyChosen(url)
+        }
+
+        // Prefer a sheet over the editor. A modal panel can reopen at a
+        // saved position outside every connected screen.
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = NSApp.keyWindow, window.isVisible {
+            panel.beginSheetModal(for: window) { finish($0) }
+        } else {
+            finish(panel.runModal())
         }
     }
 

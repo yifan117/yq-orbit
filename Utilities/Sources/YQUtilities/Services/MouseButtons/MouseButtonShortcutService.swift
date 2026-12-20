@@ -99,54 +99,49 @@ final class MouseButtonShortcutService: ObservableObject {
     }
 
     func syncWithPreferences() {
+        let enabled = loadButtonPreferences()
+        guard SessionActivitySupport.tapShouldRun(
+            featureWanted: true,
+            accessibilityGranted: AXIsProcessTrusted(),
+            sessionIsActive: SessionActivity.shared.isActive
+        ) else {
+            // A switched-away or untrusted session cannot wait for an Up.
+            tearDownTap(replayPendingSpacesPress: false)
+            return
+        }
+
+        // Settle the old binding before deciding whether to keep the tap.
+        if let spacesGesture, spacesGesture.button != spacesButton {
+            flushSpacesPress(proxy: nil, at: nil)
+        }
+        let wanted = (enabled && !mappings.isEmpty) || isCapturing || spacesButton != nil
+        guard wanted else { return stop() }
+
+        if let tap {
+            if !CGEvent.tapIsEnabled(tap: tap) {
+                // A dead tap cannot drain. Discard its custody before restart.
+                tearDownTap(replayPendingSpacesPress: false)
+            } else if isDraining {
+                restartAfterDrain = true
+                return
+            }
+        }
+        start()
+    }
+
+    /// Refresh the bindings even while suspended. Capture and a Spaces
+    /// binding can each require the tap independently of the shortcut switch.
+    private func loadButtonPreferences() -> Bool {
         let defaults = UserDefaults.standard
         let enabled = AppFeature.mouseButtonShortcuts.isAvailable
             && defaults.bool(forKey: DefaultsKey.mouseButtonShortcutsEnabled)
-        mappings = MouseButtonShortcutSupport.decode(
-            defaults.dictionary(forKey: DefaultsKey.mouseButtonShortcuts) as? [String: String])
+        let stored = defaults.dictionary(forKey: DefaultsKey.mouseButtonShortcuts) as? [String: String]
+        mappings = MouseButtonShortcutSupport.decode(stored)
         wantsSideWheelEvents = enabled && (isCapturing
             || mappings[MouseButtonShortcutSupport.sideWheelLeftInput] != nil
             || mappings[MouseButtonShortcutSupport.sideWheelRightInput] != nil)
         spacesButton = MouseButtonShortcutSupport.spacesGestureButton()
-        let canOwnTap = SessionActivitySupport.tapShouldRun(
-            featureWanted: true,
-            accessibilityGranted: AXIsProcessTrusted(),
-            sessionIsActive: SessionActivity.shared.isActive
-        )
-        guard canOwnTap else {
-            // Neither a switched-away nor an untrusted session may wait for a
-            // future Up. Clear custody and hand the event chain back now.
-            tearDownTap(replayPendingSpacesPress: false)
-            return
-        }
-        // A press held for a button that just stopped being the gesture's is
-        // owed back to the app, whatever happens to the tap next.
-        if let spacesGesture, spacesGesture.button != spacesButton {
-            flushSpacesPress(proxy: nil, at: nil)
-        }
-        // Capture holds the tap up by itself: the press being asked for may
-        // be the drag's, and the drag's switch is not the shortcut switch.
-        // Either capture row only exists while its own switch is on.
-        let wanted = (enabled && !mappings.isEmpty) || isCapturing || spacesButton != nil
-        guard wanted else {
-            stop()
-            return
-        }
-        // A tap the system disabled (Accessibility revoked and regranted)
-        // never revives on its own; rebuild it instead of keeping the corpse.
-        // Torn down directly, not through stop(): a dead tap can no longer
-        // deliver the pending Up of a held button, so draining for it would
-        // only keep the corpse and leave every mapped button silent.
-        if let tap, !CGEvent.tapIsEnabled(tap: tap) {
-            tearDownTap(replayPendingSpacesPress: false)
-        }
-        if isDraining, tap != nil {
-            // The feature was turned back on before the old consumed press
-            // released. Finish that pair first, then rebuild with current prefs.
-            restartAfterDrain = true
-            return
-        }
-        start()
+        return enabled
     }
 
     /// Force-stops the tap regardless of preferences. Unlike a normal toggle
@@ -456,19 +451,18 @@ final class MouseButtonShortcutService: ObservableObject {
         if let point { down.location = point }
         down.timestamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         down.setIntegerValueField(.eventSourceUserData, value: Self.replayedPressMarker)
-        // Posted through the tap it is leaving, which places it ahead of
-        // the event this callback is about to return.
-        if let proxy {
-            if MainHandledTap.post(down, through: proxy) { return }
-            // The callback stopped waiting for this handler, so the event it
-            // held has gone on without the press. Behind its own release the
-            // press would stay down with nothing left to lift it.
-            guard MouseButtonShortcutSupport.isPressed(
-                down.getIntegerValueField(.mouseEventButtonNumber),
-                pressedButtons: NSEvent.pressedMouseButtons
-            ) else { return }
+
+        // A flush without a proxy already verified custody. Only a lost
+        // callback needs a fresh check before posting into the session.
+        guard let proxy else {
+            down.post(tap: .cgSessionEventTap)
+            return
         }
-        down.post(tap: .cgSessionEventTap)
+        if MainHandledTap.post(down, through: proxy) { return }
+        let button = down.getIntegerValueField(.mouseEventButtonNumber)
+        if MouseButtonShortcutSupport.isPressed(button, pressedButtons: NSEvent.pressedMouseButtons) {
+            down.post(tap: .cgSessionEventTap)
+        }
     }
 
     /// Smooth scrolling, Scroll Direction and linear scrolling all run at the
