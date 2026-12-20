@@ -56,16 +56,22 @@ enum NotchMusicAutomation {
                       capabilities: NotchMusicAutomationCapabilities, pid: Int32) -> NSAppleEventDescriptor? {
         guard pid > 0 else { return nil }
         let address = NSAppleEventDescriptor(processIdentifier: pid)
-        if case .seek(let seconds) = command {
-            guard seconds.isFinite, (0...604_800).contains(seconds), let position = capabilities.position,
-                  let event = propertyEvent(kAESetData, code: position.code, address: address) else { return nil }
-            event.setParam(position.integer ? NSAppleEventDescriptor(int32: Int32(seconds.rounded()))
-                           : NSAppleEventDescriptor(double: seconds), forKeyword: keyAEData)
-            return event
+        switch command {
+        case .seek(let seconds):
+            guard let position = capabilities.position, seconds.isFinite, (0...604_800).contains(seconds),
+                  let write = propertyEvent(kAESetData, code: position.code, address: address) else { return nil }
+            let value: NSAppleEventDescriptor = position.integer
+                ? .init(int32: Int32(seconds.rounded()))
+                : .init(double: seconds)
+            write.setParam(value, forKeyword: keyAEData)
+            return write
+        default:
+            return capabilities.event(for: command, isPlaying: playback.isPlaying).map { event in
+                NSAppleEventDescriptor(eventClass: event.eventClass, eventID: event.eventID,
+                                       targetDescriptor: address, returnID: AEReturnID(kAutoGenerateReturnID),
+                                       transactionID: AETransactionID(kAnyTransactionID))
+            }
         }
-        guard let code = capabilities.event(for: command, isPlaying: playback.isPlaying) else { return nil }
-        return NSAppleEventDescriptor(eventClass: code.eventClass, eventID: code.eventID, targetDescriptor: address,
-                                      returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
     }
 
     /// Reads the player's shuffle switch with nil, or sets it. Like seeking,

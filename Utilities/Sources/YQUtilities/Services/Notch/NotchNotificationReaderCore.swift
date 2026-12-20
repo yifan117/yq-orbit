@@ -378,11 +378,12 @@ final class NotchNotificationReaderCore<Access: NotchNotificationAccess> {
 
     private func fetch<Value>(_ body: () throws -> Value) -> Value? {
         guard usable else { return nil }
-        do {
-            let value = try body()
-            guard usable else { return nil }
-            return value
-        } catch {
+        switch Result(catching: body) {
+        case .success(let value):
+            // AX can return a valid missing attribute. Preserve that inner nil
+            // while rejecting even a successful reply past the read deadline.
+            return usable ? .some(value) : nil
+        case .failure:
             incomplete = true
             return nil
         }

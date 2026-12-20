@@ -10,20 +10,26 @@ typealias NotchNotificationReader = NotchNotificationReaderCore<NotchNativeNotif
 extension NotchNotificationReaderCore where Access == NotchNativeNotificationAccess {
     convenience init(pid: pid_t, cancellation: DispatchWorkItem) {
         let bundle = Bundle(path: "/System/Library/CoreServices/NotificationCenter.app")
-        let closeTitle = bundle?.localizedString(forKey: "Close", value: "Close", table: "Localizable") ?? "Close"
-        self.init(access: NotchNativeNotificationAccess(pid: pid),
-                  allowed: { !cancellation.isCancelled && NotchNotificationSupport.isEnabled() && AXIsProcessTrusted() },
-                  sourceApplicationName: { labels in
-                      guard !labels.isEmpty else { return nil }
-                      return NotchNotificationSources.source(for: labels)?.name
-                  }, allowsNativeClose: { NotchNotificationSupport.dismissesNative() }, nativeCloseTitle: closeTitle,
-                  displays: {
-                      var count: UInt32 = 0
-                      guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
-                      var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
-                      guard CGGetActiveDisplayList(count, &displays, &count) == .success else { return [] }
-                      return displays.prefix(Int(count)).map(CGDisplayBounds)
-                  })
+        let close = bundle?.localizedString(forKey: "Close", value: "Close", table: "Localizable")
+        self.init(
+            access: NotchNativeNotificationAccess(pid: pid),
+            allowed: { !cancellation.isCancelled && NotchNotificationSupport.isEnabled() && AXIsProcessTrusted() },
+            sourceApplicationName: { labels in
+                labels.isEmpty ? nil : NotchNotificationSources.source(for: labels)?.name
+            },
+            allowsNativeClose: { NotchNotificationSupport.dismissesNative() },
+            nativeCloseTitle: close ?? "Close",
+            displays: Self.activeDisplayFrames
+        )
+    }
+
+    private static func activeDisplayFrames() -> [CGRect] {
+        var capacity: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &capacity) == .success, capacity > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(capacity))
+        var written: UInt32 = 0
+        guard CGGetActiveDisplayList(capacity, &ids, &written) == .success else { return [] }
+        return ids.prefix(Int(written)).map(CGDisplayBounds)
     }
 }
 

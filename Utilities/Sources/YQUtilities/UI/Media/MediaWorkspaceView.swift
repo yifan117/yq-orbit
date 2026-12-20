@@ -1483,13 +1483,14 @@ struct MediaWorkspaceView: View {
 
     private func setInputs(_ urls: [URL], resetsMedia: Bool = true) {
         let tool = selectedTool
-        guard tool.acceptsInputs(urls) else {
-            if !isRunning { workspace.rejectUnsupportedInput() }
-            return
+        if tool.acceptsInputs(urls) {
+            applyInputs(urls, for: tool)
+            applyMediaDefaults(for: inputURL, tool: tool)
+            if resetsMedia { media.reset(for: workspace) }
+        } else if !isRunning {
+            // A rejected drop must leave a running job’s status intact.
+            workspace.rejectUnsupportedInput()
         }
-        applyInputs(urls, for: tool)
-        applyMediaDefaults(for: inputURL, tool: tool)
-        if resetsMedia { media.reset(for: workspace) }
     }
 
     private func applyInputs(_ urls: [URL], for tool: MediaTool) {

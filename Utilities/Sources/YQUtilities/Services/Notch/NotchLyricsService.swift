@@ -321,12 +321,21 @@ final class NotchLyricsService: ObservableObject {
     private func cacheArtist(_ identity: NotchLyricsSupport.ArtistIdentity?, for track: NotchMusicIdentity,
                              failed: Bool, generation requested: UUID) {
         guard acceptsResult(for: track, generation: requested) else { return }
-        artistCache = artistCache.filter { $0.value.expires > Date() }
-        if artistCache.count >= 32, let oldest = artistCache.min(by: { $0.value.expires < $1.value.expires })?.key {
-            artistCache.removeValue(forKey: oldest)
+        let lifetime: TimeInterval
+        switch (failed, identity) {
+        case (true, _): lifetime = 15
+        case (false, nil): lifetime = 600
+        case (false, .some): lifetime = 3600
         }
-        artistCache[NotchLyricsSupport.artistCacheKey(for: track)] =
-            (identity, failed, Date().addingTimeInterval(failed ? 15 : identity == nil ? 600 : 3600))
+
+        let now = Date()
+        artistCache = artistCache.filter { $0.value.expires > now }
+        if artistCache.count >= 32 {
+            let firstExpiry = artistCache.min { $0.value.expires < $1.value.expires }
+            if let firstExpiry { artistCache.removeValue(forKey: firstExpiry.key) }
+        }
+        let key = NotchLyricsSupport.artistCacheKey(for: track)
+        artistCache[key] = (identity, failed, now.addingTimeInterval(lifetime))
         searchArtist(track, identity: identity, failed: failed, generation: requested)
     }
 

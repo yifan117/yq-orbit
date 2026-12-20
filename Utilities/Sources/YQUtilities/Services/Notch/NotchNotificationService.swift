@@ -102,17 +102,17 @@ final class NotchNotificationService: ObservableObject {
     private func prehide(_ window: AXUIElement) {
         guard monitoring, NotchNotificationSupport.dismissesNative(), NotchNotificationSupport.movesNativeWindow,
               let reader else { return }
-        hidesNative = true
-        let requested = generation
-        queue.async { [weak self] in
+        hidesNative = true // Shutdown must drain even a move that is still queued.
+        let complete: (Bool, TimeInterval?) -> Void = { [weak self, requested = generation] hidden, retry in
+            guard let self, self.generation == requested else { return }
+            if hidden { self.hidesNative = true }
+            self.scheduleNativeRestore(after: retry)
+        }
+        queue.async {
             reader.prehide(window)
             let hidden = reader.hidesWindows
-            let retryDelay = reader.prehideRetryDelay
-            DispatchQueue.main.async {
-                guard let self, self.generation == requested else { return }
-                self.hidesNative = self.hidesNative || hidden
-                self.scheduleNativeRestore(after: retryDelay)
-            }
+            let retry = reader.prehideRetryDelay
+            DispatchQueue.main.async { complete(hidden, retry) }
         }
     }
 
@@ -132,17 +132,22 @@ final class NotchNotificationService: ObservableObject {
     }
 
     private func scheduleScan() {
-        guard monitoring else { return }
-        if reading { rescan = true; return }
-        guard pendingScan == nil else { return }
+        guard monitoring, !deferScanWhileReading(), pendingScan == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingScan = nil
-            // An early read may still be running. This pass must follow it.
-            if self.reading { self.rescan = true } else { self.scan() }
+            guard !self.deferScanWhileReading() else { return }
+            self.scan()
         }
         pendingScan = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    // A read may already be running at enqueue time or start during the delay.
+    // In either case finishScan takes responsibility for a single follow-up.
+    private func deferScanWhileReading() -> Bool {
+        if reading { rescan = true }
+        return reading
     }
 
     private func scan() {
@@ -312,12 +317,16 @@ final class NotchNotificationService: ObservableObject {
     private func closeNative(_ id: UUID) {
         guard monitoring, NotchNotificationSupport.dismissesNative(),
               items.contains(where: { $0.id == id }) else { return }
-        let requested = generation
-        DispatchQueue.main.asyncAfter(deadline: .now() + NotchNotificationSupport.nativeCloseGrace) { [weak self] in
-            guard let self, self.generation == requested, self.monitoring, let reader = self.reader,
-                  NotchNotificationSupport.dismissesNative() else { return }
-            self.queue.async { _ = reader.closeNative(id) }
+        let deadline = DispatchTime.now() + NotchNotificationSupport.nativeCloseGrace
+        DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self, requested = generation] in
+            self?.performNativeClose(id, generation: requested)
         }
+    }
+
+    private func performNativeClose(_ id: UUID, generation requested: UUID) {
+        guard requested == generation, monitoring, let reader,
+              NotchNotificationSupport.dismissesNative() else { return }
+        queue.async { _ = reader.closeNative(id) }
     }
 
     func canOpen(_ item: NotchSystemNotification) -> Bool {

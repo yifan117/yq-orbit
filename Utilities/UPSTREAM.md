@@ -98,6 +98,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Reworked Notch presentation, interaction, window placement and activity views.
 
+**20 December 2026 · YQ Software Solutions.** Updated audio levels, media input, playback artwork, lyrics and notification handling.
+
 **20 December 2026 · YQ Software Solutions.** Reworked lifecycle, power, input and window targeting helpers. Added tests for appearance changes, battery estimates, cleaning mode and capture decisions.
 
 **20 December 2026 · YQ Software Solutions.** Updated language selection, settings and support routines. Added regression checks for capture labels and preferences.

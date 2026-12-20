@@ -177,34 +177,37 @@ final class NotchBrowserArtwork {
 
     private func store(_ data: Data, for lookup: Lookup) {
         guard accepts(lookup) else { return finish(lookup, failed: false) }
-        let stored = lock.withLock { () -> Bool in
-            guard generation == lookup.generation, wanted == lookup.key else { return false }
-            covers[lookup.key] = data
-            coverOrder.removeAll { $0 == lookup.key }
-            coverOrder.append(lookup.key)
-            while coverOrder.count > Self.rememberedCovers { covers[coverOrder.removeFirst()] = nil }
+        let key = lookup.key
+        let published = lock.withLock { () -> Bool in
+            guard generation == lookup.generation, wanted == key else { return false }
+            coverOrder.removeAll { $0 == key }
+            coverOrder.append(key)
+            let evicted = coverOrder.dropLast(Self.rememberedCovers)
+            for oldKey in evicted { covers.removeValue(forKey: oldKey) }
+            coverOrder.removeFirst(evicted.count)
+            covers[key] = data
             return true
         }
-        guard stored else { return }
+        guard published else { return }
         finish(lookup, failed: false)
         lookup.found()
     }
 
     /// Runs on the lookup queue whenever a lookup ends.
     private func finish(_ lookup: Lookup, failed: Bool) {
-        let idle = lock.withLock { () -> Bool in
+        let idle = lock.withLock {
             guard generation == lookup.generation else { return false }
-            let key = lookup.key
-            if inFlight == key { inFlight = nil }
             downloadSession = nil
+            if inFlight == lookup.key { inFlight = nil }
             if failed {
-                // Only failures still inside their cooldown matter.
                 let now = Date()
-                failedAt = failedAt.filter { now.timeIntervalSince($0.value) < Self.failureCooldown }
-                failedAt[key] = now
+                let cutoff = now.addingTimeInterval(-Self.failureCooldown)
+                failedAt = failedAt.filter { $0.value > cutoff }
+                failedAt[lookup.key] = now
             }
             return inFlight == nil
         }
+        // Browser session data belongs to this serial queue, outside the lock.
         if idle { session = nil }
     }
 

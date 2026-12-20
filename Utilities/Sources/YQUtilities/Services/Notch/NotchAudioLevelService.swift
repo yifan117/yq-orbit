@@ -526,25 +526,30 @@ private final class NotchAudioLevelReader {
 
     private func analyse() {
         guard !stopped, let analyzer else { return }
-        // Levels are reported only once sound has arrived, so the bars keep
-        // their usual motion while the tap warms up, and give this play up
-        // when the tap only ever delivers silence.
-        guard ring.hasHeard(gain: levelCompensation) else {
-            if NotchAudioLevelSupport.fallsBack(heard: false, elapsed: ProcessInfo.processInfo.systemUptime - startedAt) {
-                release(reporting: onSilence)
-            }
-            return
+        let gain = levelCompensation
+        guard ring.hasHeard(gain: gain) else {
+            let age = ProcessInfo.processInfo.systemUptime - startedAt
+            guard NotchAudioLevelSupport.fallsBack(heard: false, elapsed: age) else { return }
+            return release(reporting: onSilence)
         }
-        guard ring.latest(into: &samples) else { return }
-        if levelCompensation > 1 {
-            var gain = levelCompensation
-            samples.withUnsafeMutableBufferPointer { buffer in
-                vDSP_vsmul(buffer.baseAddress!, 1, &gain, buffer.baseAddress!, 1, vDSP_Length(buffer.count))
-            }
+
+        guard prepareAnalysisWindow(gain: gain) else { return }
+        let levels = NotchAudioLevelSupport.bandLevels(magnitudes: analyzer.magnitudes(of: samples),
+                                                        bands: analyzer.bands)
+        onLevels(smoother.next(levels))
+    }
+
+    // The first audible sample may precede the first complete FFT window.
+    // Always start with a fresh window so compensation cannot accumulate.
+    private func prepareAnalysisWindow(gain: Float) -> Bool {
+        guard ring.latest(into: &samples) else { return false }
+        guard gain > 1 else { return true }
+        return samples.withUnsafeMutableBufferPointer { window in
+            guard let start = window.baseAddress else { return false }
+            var scale = gain
+            vDSP_vsmul(start, 1, &scale, start, 1, vDSP_Length(window.count))
+            return true
         }
-        let magnitudes = analyzer.magnitudes(of: samples)
-        let raw = NotchAudioLevelSupport.bandLevels(magnitudes: magnitudes, bands: analyzer.bands)
-        onLevels(smoother.next(raw))
     }
 
     // MARK: - Core Audio
@@ -552,13 +557,16 @@ private final class NotchAudioLevelReader {
     private static func destroy(aggregateID: AudioObjectID, ioProc: AudioDeviceIOProcID?, tapID: AudioObjectID) {
         guard aggregateID != 0 || tapID != 0 else { return }
         teardownQueue.async {
-            if aggregateID != 0 {
-                if let ioProc { AudioDeviceDestroyIOProcID(aggregateID, ioProc) }
-                AudioHardwareDestroyAggregateDevice(aggregateID)
+            // A partially built pipeline may own only the tap. In a complete
+            // pipeline it must outlive both the callback and the aggregate.
+            defer {
+                if tapID != 0, #available(macOS 14.4, *) {
+                    AudioHardwareDestroyProcessTap(tapID)
+                }
             }
-            if tapID != 0, #available(macOS 14.4, *) {
-                AudioHardwareDestroyProcessTap(tapID)
-            }
+            guard aggregateID != 0 else { return }
+            if let ioProc { AudioDeviceDestroyIOProcID(aggregateID, ioProc) }
+            AudioHardwareDestroyAggregateDevice(aggregateID)
         }
     }
 

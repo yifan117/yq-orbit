@@ -158,14 +158,8 @@ struct MediaImageResizeMode: Codable, Equatable {
         )
     }
 
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(kind, forKey: .kind)
-        try container.encode(maxDimension, forKey: .maxDimension)
-        try container.encode(width, forKey: .width)
-        try container.encode(height, forKey: .height)
-        try container.encode(exactMode, forKey: .exactMode)
-    }
+    // Encoding is synthesised from CodingKeys, including the dimensions
+    // for inactive modes. Only decoding needs legacy profile handling.
 
     static let none = MediaImageResizeMode(kind: .none)
 
