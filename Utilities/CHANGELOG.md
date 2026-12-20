@@ -5,6 +5,7 @@
 ### Added
 
 - Open Discover to find six built-in tools and add shortcuts to My tools with Enable.
+- Install Orbit Storage or Orbit Markup as separate apps from Discover. Expand any tool to view its source on GitHub.
 
 ### Fixed
 

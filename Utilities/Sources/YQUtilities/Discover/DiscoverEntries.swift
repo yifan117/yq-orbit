@@ -58,6 +58,20 @@ enum DiscoverEntry: Identifiable, Equatable {
         }
     }
 
+    // Keep links usable before a release branch lands and after a file moves.
+    static let sourceRoot = "https://github.com/yifan117/yq-orbit/"
+    static let revision = "b64a0c4ff877343260d576de5a288252ef675d15"
+
+    var sourceURL: URL {
+        let path: String
+        switch self {
+        case .feature(let tool): path = "blob/\(Self.revision)/" + tool.sourcePath
+        case .storage: path = "tree/\(Self.revision)/Standalone/OrbitStorage"
+        case .markup: path = "tree/\(Self.revision)/Standalone/OrbitMarkup"
+        }
+        return URL(string: Self.sourceRoot + path)!
+    }
+
     var symbol: String {
         switch self {
         case .feature(let tool): tool.symbol

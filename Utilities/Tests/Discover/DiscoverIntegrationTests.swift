@@ -10,6 +10,16 @@ import Foundation
         prefs.set(["tab:music"], forKey: "quickActionIDs")
         prefs.set(["untouched"], forKey: "shelfPaths")
         var shortcuts = DiscoverShortcuts(defaults: prefs)
+        let sources = DiscoverEntry.catalogue.map(\.sourceURL)
+        precondition(Set(sources).count == 8)
+        for url in sources {
+            precondition(url.scheme == "https" && url.host == "github.com")
+            let parts = url.pathComponents
+            precondition(parts[1...2] == ["yifan117", "yq-orbit"] && parts[4] == DiscoverEntry.revision)
+            precondition(FileManager.default.fileExists(atPath: parts.dropFirst(5).joined(separator: "/")))
+        }
+        precondition(DiscoverEntry.storage.sourceURL.path.hasSuffix("/Standalone/OrbitStorage"))
+        precondition(DiscoverEntry.markup.sourceURL.path.hasSuffix("/Standalone/OrbitMarkup"))
         let all = DiscoverEntry.results(query: "", filter: .all) { _ in false }
         precondition(all.map(\.id) == DiscoverRoute.allCases.map(\.rawValue))
         precondition(shortcuts.mine { _ in false }.isEmpty)

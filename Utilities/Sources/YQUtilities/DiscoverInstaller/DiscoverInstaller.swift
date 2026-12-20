@@ -52,7 +52,18 @@ struct DiscoverInstaller: Sendable {
               origin.st_ino == launched.st_ino, origin.st_uid == launched.st_uid else { return false }
         let kind = withUnsafeBytes(of: mount.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
         let source = withUnsafeBytes(of: mount.f_mntfromname) { Array($0.prefix { $0 != 0 }) }
-        return kind == "nullfs" && source.elementsEqual(target.utf8)
+        guard kind == "nullfs" else { return false }
+        return matchesMountSource(source, expected: expected)
+    }
+
+    // Foundation can shorten /private/tmp to /tmp when standardising.
+    // The mount reports the physical path. Resolve just the parent so a
+    // replacement link at the app itself can never qualify.
+    static func matchesMountSource(_ source: [UInt8], expected: URL) -> Bool {
+        guard let parent = realpath(expected.deletingLastPathComponent().path, nil) else { return false }
+        defer { free(parent) }
+        let physical = String(cString: parent) + "/" + expected.lastPathComponent
+        return source.elementsEqual(physical.utf8)
     }
 
     static func production() -> Self {

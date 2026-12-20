@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>DiscoverDeveloperTeam</key>
+	<string>3DGB376AF8</string>
+	<key>DiscoverCatalogueURL</key>
+	<string>https://getorbitmac.com/discover/v1/catalogue.json</string>
+	<key>DiscoverCataloguePublicKey</key>
+	<string>GfKAbYVniuYNZ3v2p/uGug227Icyhh9LB5H4cu9Wdjs=</string>
 	<key>OrbitCaretPlacementSupport</key>
 	<true/>
 	<key>CFBundleAllowMixedLocalizations</key>

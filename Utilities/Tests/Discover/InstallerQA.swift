@@ -73,7 +73,7 @@ struct InstallerQA {
             publicKey: key.publicKey.rawRepresentation,
             fetch: { url, _ in url == release.url ? bytes : data },
             signature: { url, _ in
-                try DiscoverTrust.run("/usr/bin/codesign", ["--verify", "--strict", "--deep", url.path], failure: .publisher)
+                try DiscoverTrust.verifyCode(url, requirements: [])
             },
             assess: { _ in }, space: { _ in 1_000_000_000 },
             duplicate: { _, _ in false }, running: { _ in false },
@@ -363,12 +363,49 @@ struct InstallerQA {
         try expect(store.isInstalled("storage") && store.errors.isEmpty, "retry install and double click \(store.errors)")
         guard let old = try service.installed(.storage) else { throw DiscoverFailure.changed }
         try expect(old.build == 1 && DiscoverTrust.attribute(storage, DiscoverTrust.quarantine) != nil, "installed and quarantined")
+        let physical = Array("/private/tmp/Orbit Storage.app".utf8)
+        let shortPath = URL(fileURLWithPath: "/tmp/Orbit Storage.app", isDirectory: true)
+        try expect(DiscoverInstaller.matchesMountSource(physical, expected: shortPath), "physical launch path matches /tmp")
+        try expect(!DiscoverInstaller.matchesMountSource(physical, expected: shortPath.appendingPathExtension("old")),
+                   "similar launch path rejected")
+        try expect(!DiscoverInstaller.matchesMountSource(physical, expected: storage), "same name in another directory rejected")
         try expect(DiscoverInstaller.openedTarget(storage, expected: storage), "exact launch target accepted")
         try expect(!DiscoverInstaller.openedTarget(nil, expected: storage), "missing launch target rejected")
         try expect(!DiscoverInstaller.openedTarget(root.appendingPathComponent("Storage1.app"), expected: storage),
                    "another copy of the same bundle rejected")
         try expect(!DiscoverInstaller.openedTarget(URL(string: "https://example.invalid"), expected: storage),
                    "non-file launch target rejected")
+        var finder = [UInt8](repeating: 0, count: 32)
+        finder[8] = 0x20
+        func markFinder(_ url: URL) throws {
+            try expect(setxattr(url.path, "com.apple.FinderInfo", finder, finder.count, 0, XATTR_NOFOLLOW) == 0,
+                       "set Finder metadata on fixture")
+        }
+        try markFinder(storage)
+        try expect(try service.installed(.storage) == old, "launched bundle remains managed")
+        try await rejects(.publisher, "wrong identifier still rejected after launch") {
+            try DiscoverTrust.verifyCode(storage, requirements: ["-R=identifier wrong.identifier"])
+        }
+        let nested = storage.appendingPathComponent("Contents/Info.plist")
+        try markFinder(nested)
+        try await rejects(.publisher, "nested Finder information") { _ = try service.installed(.storage) }
+        try expect(removexattr(nested.path, "com.apple.FinderInfo", XATTR_NOFOLLOW) == 0, "clear nested fixture flag")
+        finder[8] = 0x24
+        try markFinder(storage)
+        try await rejects(.publisher, "unexpected Finder flags") { _ = try service.installed(.storage) }
+        finder[8] = 0x20
+        try markFinder(storage)
+        let resourceFork = "com.apple.ResourceFork"
+        try expect(setxattr(nested.path, resourceFork, finder, finder.count, 0, XATTR_NOFOLLOW) == 0,
+                   "write resource fork on fixture")
+        try await rejects(.publisher, "resource fork after launch") { _ = try service.installed(.storage) }
+        try expect(removexattr(nested.path, resourceFork, XATTR_NOFOLLOW) == 0, "clear fixture resource fork")
+        let originalPlist = try Data(contentsOf: nested)
+        try (originalPlist + Data([0x0a])).write(to: nested)
+        try await rejects(.publisher, "modified signed contents after launch") { _ = try service.installed(.storage) }
+        try originalPlist.write(to: nested)
+        try expect(try service.installed(.storage) == old, "restored fixture still managed")
+        try expect(DiscoverTrust.attribute(storage, DiscoverTrust.quarantine) != nil, "launch keeps quarantine")
         let open = DiscoverInstaller.Request(action: .open, app: .storage, installed: old, catalogue: nil)
         try await service.perform(open) { _ in }
         try expect(try String(contentsOf: root.appendingPathComponent("opened"), encoding: .utf8) == storage.path,

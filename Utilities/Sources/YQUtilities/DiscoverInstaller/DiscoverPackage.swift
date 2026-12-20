@@ -121,8 +121,44 @@ enum DiscoverTrust {
         and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
         and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and notarized
         """
-        try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures",
-                                     "-R=" + requirement, url.path], failure: .publisher)
+        try verifyCode(url, requirements: ["-R=" + requirement])
+    }
+
+    // Launch Services can set kHasBundle on a launched app. Accept only that
+    // exact Finder flag at the root of a managed bundle. Never change the app,
+    // its quarantine, or the developer and notarisation requirements.
+    static func verifyCode(_ url: URL, requirements: [String]) throws {
+        var strict = "--strict"
+        var finder = [UInt8](repeating: 0, count: 32)
+        let length = getxattr(url.path, "com.apple.FinderInfo", &finder, finder.count, 0, XATTR_NOFOLLOW)
+        var launched = [UInt8](repeating: 0, count: 32)
+        launched[8] = 0x20
+        if length == launched.count, finder == launched, attribute(url, receipt) != nil {
+            try checkSideband(url, depth: 0)
+            strict = "--strict=symlinks"
+        }
+        try run("/usr/bin/codesign", ["--verify", strict, "--deep", "--all-architectures"]
+                + requirements + [url.path], failure: .publisher)
+    }
+
+    // Keep rejecting resource forks and nested Finder data even for a launched
+    // app. Discover packages contain only regular files and directories.
+    private static func checkSideband(_ url: URL, depth: Int) throws {
+        var info = stat()
+        guard depth <= 16, lstat(url.path, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG || info.st_mode & S_IFMT == S_IFDIR else {
+            throw DiscoverFailure.publisher
+        }
+        for name in depth == 0 ? ["com.apple.ResourceFork"] : ["com.apple.ResourceFork", "com.apple.FinderInfo"] {
+            guard getxattr(url.path, name, nil, 0, 0, XATTR_NOFOLLOW) < 0, errno == ENOATTR else {
+                throw DiscoverFailure.publisher
+            }
+        }
+        if info.st_mode & S_IFMT == S_IFDIR {
+            guard let children = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+            else { throw DiscoverFailure.publisher }
+            for child in children { try checkSideband(child, depth: depth + 1) }
+        }
     }
 
     static func gatekeeper(_ url: URL) throws {

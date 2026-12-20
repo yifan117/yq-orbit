@@ -173,7 +173,7 @@ private struct DiscoverRows: View {
 
 @MainActor
 private struct DiscoverRow: View {
-    static let credits = URL(string: "https://github.com/yifan117/yq-orbit/blob/main/Utilities/UPSTREAM.md")!
+    static let credits = URL(string: DiscoverEntry.sourceRoot + "blob/\(DiscoverEntry.revision)/Utilities/UPSTREAM.md")!
     let entry: DiscoverEntry
     let expanded: Bool
     let toggle: () -> Void
@@ -217,16 +217,15 @@ private struct DiscoverRow: View {
                 Text(entry.details).fixedSize(horizontal: false, vertical: true)
                 if case .feature(let tool) = entry {
                     Text(tool.enableHint).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 15) {
-                        if let source = URL(string: "https://github.com/yifan117/yq-orbit/blob/main/" + tool.sourcePath) {
-                            Link("View source on GitHub ↗", destination: source)
-                        }
-                        if tool.id == "audio" { Link("Utilities credits ↗", destination: Self.credits) }
-                        Spacer(minLength: 0)
-                        if enabled {
-                            Button("Remove shortcut") { confirming = true }
-                                .accessibilityLabel("Remove \(entry.title) shortcut")
-                        }
+                }
+                HStack(spacing: 15) {
+                    Link("View source on GitHub ↗", destination: entry.sourceURL)
+                        .accessibilityLabel("View source for \(entry.title) on GitHub")
+                    if entry.id == "audio" { Link("Utilities credits ↗", destination: Self.credits) }
+                    Spacer(minLength: 0)
+                    if enabled {
+                        Button("Remove shortcut") { confirming = true }
+                            .accessibilityLabel("Remove \(entry.title) shortcut")
                     }
                 }
             }

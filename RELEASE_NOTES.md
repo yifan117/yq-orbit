@@ -6,6 +6,8 @@ Build 46 · Apple silicon · macOS 14 or later
 
 Open Tools and choose Orbit Utilities to explore Discover. Search by task or Mac app name, compare features and choose Enable to add a shortcut to My tools. The six built-in tools are Clipboard, Tile windows, Capture, Menu bar, File shelf and Audio & mic. Each has a link to its source code.
 
+Choose Install to add a standalone app to your Applications folder. [Orbit Storage](https://github.com/yifan117/yq-orbit/tree/b64a0c4ff877343260d576de5a288252ef675d15/Standalone/OrbitStorage) shows which folders take up space. [Orbit Markup](https://github.com/yifan117/yq-orbit/tree/b64a0c4ff877343260d576de5a288252ef675d15/Standalone/OrbitMarkup) lets you annotate an image, redact details and export a copy.
+
 Orbit Utilities now comes first in the default Tools list. A one-time introduction helps you find it. Orbit keeps your customised list and remembers the notch tab you choose when you reopen the app.
 
 ### Clipboard and window controls
