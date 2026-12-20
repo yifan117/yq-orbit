@@ -1,138 +1,136 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Canvas operations reimplemented by YQ Software Solutions, 20 December 2026.
 
-import AppKit
+import CoreGraphics
+import Foundation
 
 enum ScreenshotCanvasSupport {
+    typealias Grip = ScreenshotSupport.Handle
+    static let expansionGripReach: CGFloat = 10
+    static let imageHandles = Grip.allCases
+
     enum Fill: Equatable {
         case transparent
         case color(red: Double, green: Double, blue: Double)
-        static let white = Fill.color(red: 1, green: 1, blue: 1)
+
+        static let white = Self.color(red: 1, green: 1, blue: 1)
+
         var cgColor: CGColor {
-            switch self {
-            case .transparent: return CGColor(gray: 0, alpha: 0)
-            case let .color(red, green, blue):
-                return CGColor(srgbRed: red, green: green, blue: blue, alpha: 1)
-            }
+            guard case let .color(r, g, b) = self else { return .clear }
+            return CGColor(srgbRed: r, green: g, blue: b, alpha: 1)
         }
     }
 
     static func validSize(_ size: CGSize) -> Bool {
-        let limit = CGFloat(ScreenshotSupport.scrollingCaptureMaximumPixels)
-        return size.width.isFinite && size.height.isFinite
-            && size.width >= 1 && size.height >= 1
-            && size.width == size.width.rounded() && size.height == size.height.rounded()
-            && size.width <= limit && size.height <= limit
-            && size.width <= limit / size.height
+        guard let columns = Int(exactly: size.width), columns > 0,
+              let rows = Int(exactly: size.height), rows > 0 else { return false }
+        return rows <= ScreenshotSupport.scrollingCaptureMaximumPixels / columns
     }
 
-    static func expandedRect(size: CGSize, handle: ScreenshotSupport.Handle,
-                             point: CGPoint) -> CGRect? {
-        guard validSize(size), point.x.isFinite, point.y.isFinite else { return nil }
-        var x: CGFloat = 0, y: CGFloat = 0
-        var right = size.width, bottom = size.height
-        switch handle {
-        case .topLeft: x = min(0, point.x.rounded()); y = min(0, point.y.rounded())
-        case .top: y = min(0, point.y.rounded())
-        case .topRight: right = max(right, point.x.rounded()); y = min(0, point.y.rounded())
-        case .right: right = max(right, point.x.rounded())
-        case .bottomRight: right = max(right, point.x.rounded()); bottom = max(bottom, point.y.rounded())
-        case .bottom: bottom = max(bottom, point.y.rounded())
-        case .bottomLeft: x = min(0, point.x.rounded()); bottom = max(bottom, point.y.rounded())
-        case .left: x = min(0, point.x.rounded())
+    // Each grip controls zero or one endpoint on each axis. A midpoint
+    // leaves the corresponding interval unchanged.
+    private struct Axis {
+        let base: CGFloat
+        let length: CGFloat
+        let position: CGFloat
+
+        var fixed: Bool { position == 0.5 }
+        var anchor: CGFloat { position == 0 ? base + length : base }
+
+        func projected(_ coordinate: CGFloat) -> CGFloat {
+            if fixed { return length }
+            return position == 0 ? anchor - coordinate : coordinate - anchor
         }
-        let rect = CGRect(x: x, y: y, width: right - x, height: bottom - y)
-        return validSize(rect.size) ? rect : nil
+
+        func origin(for extent: CGFloat) -> CGFloat {
+            position == 0 ? anchor - extent : base
+        }
+    }
+
+    private struct Drag {
+        let x: Axis
+        let y: Axis
+
+        init(_ grip: Grip, in box: CGRect) {
+            let fractions = grip.position(in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            x = Axis(base: box.minX, length: box.width, position: fractions.x)
+            y = Axis(base: box.minY, length: box.height, position: fractions.y)
+        }
+
+        func frame(_ width: CGFloat, _ height: CGFloat) -> CGRect {
+            CGRect(x: x.origin(for: width), y: y.origin(for: height), width: width, height: height)
+        }
+    }
+
+    static func expandedRect(size: CGSize, handle: Grip, point: CGPoint) -> CGRect? {
+        guard point.x.isFinite, point.y.isFinite, validSize(size) else { return nil }
+        let drag = Drag(handle, in: CGRect(origin: .zero, size: size))
+        let proposed = drag.frame(max(size.width, drag.x.projected(point.x.rounded())),
+                                  max(size.height, drag.y.projected(point.y.rounded())))
+        return validSize(proposed.size) ? proposed : nil
+    }
+
+    static func resizedImageRect(_ rect: CGRect, handle: Grip, point: CGPoint) -> CGRect {
+        let drag = Drag(handle, in: rect)
+        let dx = drag.x.projected(point.x)
+        let dy = drag.y.projected(point.y)
+        if drag.x.fixed { return drag.frame(rect.width, max(1, dy)) }
+        if drag.y.fixed { return drag.frame(max(1, dx), rect.height) }
+        let aspect = rect.width / rect.height
+        let extent = max(1, dx, aspect * dy)
+        return drag.frame(extent, extent / aspect)
+    }
+
+    static func imageHandle(at point: CGPoint, rect: CGRect, tolerance: CGFloat) -> Grip? {
+        let reach = min(max(2, rect.size.width / 4), max(2, rect.size.height / 4), tolerance)
+        var nearest: Grip?
+        var distance = CGFloat.infinity
+        for grip in imageHandles {
+            let centre = grip.position(in: rect)
+            let dx = abs(centre.x - point.x)
+            let dy = abs(centre.y - point.y)
+            guard dx <= reach, dy <= reach else { continue }
+            let candidate = hypot(dx, dy)
+            if candidate < distance {
+                nearest = grip
+                distance = candidate
+            }
+        }
+        return nearest
+    }
+
+    static func expansionHandle(at point: CGPoint, rect: CGRect, tolerance: CGFloat) -> Grip? {
+        imageHandle(at: point, rect: rect, tolerance: tolerance)
+    }
+
+    static func fittedImageRect(_ image: CGImage, canvas: CGSize) -> CGRect {
+        let source = CGSize(width: image.width, height: image.height)
+        let factor = min(canvas.width / source.width, canvas.height / source.height, 1)
+        let scaled = source.applying(CGAffineTransform(scaleX: factor, y: factor))
+        let origin = CGPoint(x: floor(0.5 * (canvas.width - scaled.width)),
+                             y: floor(0.5 * (canvas.height - scaled.height)))
+        return CGRect(origin: origin, size: scaled)
     }
 
     static func expandedImage(_ image: CGImage, to rect: CGRect, fill: Fill) -> CGImage? {
-        let old = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let source = CGSize(width: image.width, height: image.height)
         guard validSize(rect.size), rect.origin.x.isFinite, rect.origin.y.isFinite,
-              rect.minX == rect.minX.rounded(), rect.minY == rect.minY.rounded(),
-              rect.contains(old),
-              let context = CGContext(data: nil, width: Int(rect.width), height: Int(rect.height),
-                                      bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
-        context.setFillColor(fill.cgColor)
-        context.fill(CGRect(origin: .zero, size: rect.size))
-        context.setBlendMode(.copy)
-        context.interpolationQuality = .none
-        let destination = CGRect(x: -rect.minX, y: rect.height + rect.minY - old.height,
-                                 width: old.width, height: old.height)
-        context.draw(image, in: destination)
-        return context.makeImage()
-    }
-    /// Centered on whole pixels: a layer drawn off the pixel grid is
-    /// resampled, and a pasted screenshot's text would export blurred.
-    static func fittedImageRect(_ image: CGImage, canvas: CGSize) -> CGRect {
-        let width = CGFloat(image.width), height = CGFloat(image.height)
-        let factor = min(1, min(canvas.width / width, canvas.height / height))
-        let size = CGSize(width: width * factor, height: height * factor)
-        return CGRect(x: ((canvas.width - size.width) / 2).rounded(.down),
-                      y: ((canvas.height - size.height) / 2).rounded(.down),
-                      width: size.width, height: size.height)
-    }
-    static let imageHandles = ScreenshotSupport.Handle.allCases
-
-    /// How close to an expansion grip, in points on screen, a press picks it
-    /// up. The grips sit centered on the capture's edge, so the editor takes
-    /// presses this far outside the canvas too.
-    static let expansionGripReach: CGFloat = 10
-
-    static func expansionHandle(at point: CGPoint, rect: CGRect,
-                                tolerance: CGFloat) -> ScreenshotSupport.Handle? {
-        let radius = min(tolerance, max(2, min(rect.width, rect.height) / 4))
-        return ScreenshotSupport.Handle.allCases.filter {
-            let position = $0.position(in: rect)
-            return abs(position.x - point.x) <= radius && abs(position.y - point.y) <= radius
-        }.min {
-            let a = $0.position(in: rect), b = $1.position(in: rect)
-            return hypot(a.x - point.x, a.y - point.y) < hypot(b.x - point.x, b.y - point.y)
-        }
-    }
-
-    static func resizedImageRect(_ rect: CGRect, handle: ScreenshotSupport.Handle,
-                                 point: CGPoint) -> CGRect {
-        guard rect.width > 0, rect.height > 0 else { return rect }
-        switch handle {
-        case .left:
-            return CGRect(x: min(point.x, rect.maxX - 1), y: rect.minY,
-                          width: max(1, rect.maxX - point.x), height: rect.height)
-        case .right:
-            return CGRect(x: rect.minX, y: rect.minY,
-                          width: max(1, point.x - rect.minX), height: rect.height)
-        case .top:
-            return CGRect(x: rect.minX, y: min(point.y, rect.maxY - 1),
-                          width: rect.width, height: max(1, rect.maxY - point.y))
-        case .bottom:
-            return CGRect(x: rect.minX, y: rect.minY,
-                          width: rect.width, height: max(1, point.y - rect.minY))
-        default:
-            break
-        }
-        let left = handle == .topLeft || handle == .bottomLeft
-        let top = handle == .topLeft || handle == .topRight
-        let anchor = CGPoint(x: left ? rect.maxX : rect.minX, y: top ? rect.maxY : rect.minY)
-        let dx = (left ? -1 : 1) * (point.x - anchor.x)
-        let dy = (top ? -1 : 1) * (point.y - anchor.y)
-        let ratio = rect.width / rect.height
-        let width = max(1, max(dx, dy * ratio))
-        let height = width / ratio
-        return CGRect(x: left ? anchor.x - width : anchor.x,
-                      y: top ? anchor.y - height : anchor.y, width: width, height: height)
-    }
-
-    static func imageHandle(at point: CGPoint, rect: CGRect,
-                            tolerance: CGFloat) -> ScreenshotSupport.Handle? {
-        let radius = min(tolerance, max(2, min(rect.width, rect.height) / 4))
-        return imageHandles.filter {
-            let position = $0.position(in: rect)
-            return abs(position.x - point.x) <= radius && abs(position.y - point.y) <= radius
-        }.min {
-            let a = $0.position(in: rect), b = $1.position(in: rect)
-            return hypot(a.x - point.x, a.y - point.y) < hypot(b.x - point.x, b.y - point.y)
-        }
+              rect.integral == rect, rect.contains(CGRect(origin: .zero, size: source)) else { return nil }
+        let target = CGRect(origin: .zero, size: rect.size)
+        guard let output = CGContext(
+            data: nil, width: Int(target.width), height: Int(target.height),
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        // The editor addresses rows from the top. Copying the source replaces
+        // even fully transparent pixels, leaving the fill only in the margins.
+        output.setBlendMode(.copy)
+        output.setFillColor(fill.cgColor)
+        output.fill(target)
+        output.interpolationQuality = .none
+        output.translateBy(x: -rect.minX, y: rect.maxY - source.height)
+        output.draw(image, in: CGRect(origin: .zero, size: source))
+        return output.makeImage()
     }
 }

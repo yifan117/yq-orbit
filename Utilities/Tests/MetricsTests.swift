@@ -72,7 +72,10 @@ struct MetricsTests {
                 DiskImageHomebrewTests.run(suite)
                 AppUsageMeasurementTests.run(suite)
             }),
-            ("window-layout", { WindowLayoutFeatureTests.run(suite) }),
+            ("window-layout", {
+                WindowLayoutFeatureTests.run(suite)
+                OrbitWindowsRefactorTests.run(suite)
+            }),
             ("media", { MediaFeatureTests.run(suite) }),
             ("media-layout", { MediaWorkspaceLayoutTests.run(suite) }),
             ("mixer", {
@@ -118,6 +121,7 @@ struct MetricsTests {
                 ScreenshotClipboardTests.run(suite)
                 ScreenshotAutoCopyTests.run(suite)
                 ScreenshotCanvasSupportTests.run(suite)
+                OrbitCanvasRefactorTests.run(suite)
                 ScreenshotImageLayerTests.run(suite)
                 ScreenshotImageImportTests.run(suite)
                 ScreenshotImageFileTests.run(suite)

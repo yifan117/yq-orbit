@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20 for window placement and repeat actions.
 
 import CoreGraphics
 import Darwin
@@ -352,6 +353,11 @@ enum WindowLayoutMargin {
         guard value.isFinite else { return defaultPercent }
         return min(max(value, percentRange.lowerBound), percentRange.upperBound)
     }
+
+    fileprivate static func inset(_ screen: CGRect, percent: Double) -> CGRect {
+        let ratio = CGFloat(sanitizedPercent(percent) / 100)
+        return screen.insetBy(dx: ratio * screen.width, dy: ratio * screen.height)
+    }
 }
 
 /// Whether a repeated Left or Right cycles the window through half, two thirds
@@ -373,164 +379,285 @@ enum WindowLayoutGeometry {
     /// or flush with an edge, so tuning settle cannot split those checks.
     static let frameTolerance: CGFloat = 8
 
+    // The last placement determines the repeat. Apps can constrain the size
+    // enough that two distinct steps have identical frames.
     static func effectiveAction(for action: WindowLayoutAction,
                                 current _: CGRect,
                                 visibleFrame _: CGRect,
                                 previousAction: WindowLayoutAction? = nil,
                                 sideRepeatCyclesThirds: Bool = false) -> WindowLayoutAction {
-        if action == .topHalf, previousAction == .topHalf {
+        switch action {
+        case .topHalf where previousAction == .topHalf:
             return .maximize
+        case .leftHalf, .rightHalf:
+            guard sideRepeatCyclesThirds else { return action }
+            return sideCycleAction(for: action, previousAction: previousAction) ?? action
+        default:
+            return action
         }
-        if sideRepeatCyclesThirds, let next = sideCycleAction(for: action, previousAction: previousAction) {
-            return next
-        }
-        return action
     }
 
-    /// The window size cycle for a repeated side action: half, then
-    /// two thirds, then one third, then back to the half. Only sizes reached
-    /// from the same side count, so a left after a right third starts over.
     static func sideCycleAction(for action: WindowLayoutAction,
                                 previousAction: WindowLayoutAction?) -> WindowLayoutAction? {
-        let cycle: [WindowLayoutAction]
-        switch action {
-        case .leftHalf: cycle = [.leftHalf, .leftTwoThirds, .leftThird]
-        case .rightHalf: cycle = [.rightHalf, .rightTwoThirds, .rightThird]
-        default: return nil
+        switch (action, previousAction) {
+        case (.leftHalf, .leftHalf): .leftTwoThirds
+        case (.leftHalf, .leftTwoThirds): .leftThird
+        case (.leftHalf, .leftThird): .leftHalf
+        case (.rightHalf, .rightHalf): .rightTwoThirds
+        case (.rightHalf, .rightTwoThirds): .rightThird
+        case (.rightHalf, .rightThird): .rightHalf
+        default: nil
         }
-        guard let previousAction, let index = cycle.firstIndex(of: previousAction) else { return nil }
-        return cycle[(index + 1) % cycle.count]
     }
 
-    /// The key a placement records for the size cycle: only a left or right
-    /// half pressed while the cycle is on. Every other placement records none,
-    /// so a two thirds shortcut or a pointer snap is never read back for the
-    /// cycle and the next side press starts again at the half.
+    // Remember the key separately from its result. A direct thirds shortcut
+    // should start a fresh sequence on the next half press.
     static func sideCyclePress(for action: WindowLayoutAction,
                                cyclesThirds: Bool) -> WindowLayoutAction? {
-        guard cyclesThirds, action == .leftHalf || action == .rightHalf else { return nil }
-        return action
+        guard cyclesThirds else { return nil }
+        switch action {
+        case .leftHalf, .rightHalf: return action
+        default: return nil
+        }
     }
 
-    /// Whether the previous placement was asked for with the same side key,
-    /// the only case in which repeating that key carries on the cycle.
     static func sideCycleResumes(pressing action: WindowLayoutAction,
                                  settled: WindowLayoutSettledFrame?) -> Bool {
-        guard let pressed = settled?.pressedAction else { return false }
-        return pressed == action
+        settled?.pressedAction == action
     }
 
-    /// Whether the size cycle may advance: only from a window still sitting
-    /// where the previous step left it, either the frame it was read back at
-    /// (an app's minimum size included, so a clamped half still cycles) or the
-    /// frame it asked for (an app that commits its resize late is read back at
-    /// the old frame). A window widened or dragged by hand matches neither.
     static func sideCycleContinues(current: WindowLayoutFrame,
                                    settled: WindowLayoutSettledFrame?,
                                    tolerance: CGFloat) -> Bool {
         guard let settled else { return false }
-        return current.isClose(to: settled.actual, tolerance: tolerance)
-            || current.isClose(to: settled.requested, tolerance: tolerance)
+        // A delayed resize can leave either the observed or requested frame.
+        return [settled.actual, settled.requested].contains {
+            current.isClose(to: $0, tolerance: tolerance)
+        }
     }
 
-    /// Whether a frame read back after the placement was accepted is the app
-    /// committing that placement late rather than a change by hand: every
-    /// edge sits at least as close to the requested frame as the earlier read
-    /// did, within tolerance. A clamped resize that lands moves toward the
-    /// request; a window widened or dragged in the meantime moves away.
     static func settledFrameRefreshAccepts(actual: WindowLayoutFrame,
                                            settled: WindowLayoutSettledFrame,
                                            tolerance: CGFloat) -> Bool {
         if actual.isClose(to: settled.requested, tolerance: tolerance) { return true }
-        func approaches(_ read: CGFloat, _ earlier: CGFloat, _ requested: CGFloat) -> Bool {
-            abs(read - requested) <= abs(earlier - requested) + tolerance
+        // Check each component independently. Getting the width right cannot
+        // compensate for a manual drag away from the requested origin.
+        let components: [KeyPath<WindowLayoutFrame, CGFloat>] = [
+            \.origin.x, \.origin.y, \.size.width, \.size.height,
+        ]
+        return components.allSatisfy { component in
+            let goal = settled.requested[keyPath: component]
+            let priorError = abs(settled.actual[keyPath: component] - goal)
+            return abs(actual[keyPath: component] - goal) <= priorError + tolerance
         }
-        let requested = settled.requested
-        let earlier = settled.actual
-        return approaches(actual.origin.x, earlier.origin.x, requested.origin.x)
-            && approaches(actual.origin.y, earlier.origin.y, requested.origin.y)
-            && approaches(actual.size.width, earlier.size.width, requested.size.width)
-            && approaches(actual.size.height, earlier.size.height, requested.size.height)
     }
 
-    /// Where a repeated half action goes: asking for the same half again keeps
-    /// pushing that way, so the window leaves through that edge and lands
-    /// against the opposite one on the neighbouring display. With the size
-    /// cycle on, a repeated left or right half is spent on the same display
-    /// and never crosses; top and bottom still cross.
     static func displayCrossing(
         for action: WindowLayoutAction,
         previousAction: WindowLayoutAction?,
         sideRepeatCyclesThirds: Bool = false
     ) -> (action: WindowLayoutAction, direction: DisplayDirection)? {
-        guard action == previousAction else { return nil }
-        if sideRepeatCyclesThirds, action == .leftHalf || action == .rightHalf { return nil }
-        switch action {
-        case .leftHalf: return (.rightHalf, .left)
-        case .rightHalf: return (.leftHalf, .right)
-        case .topHalf: return (.bottomHalf, .up)
-        case .bottomHalf: return (.topHalf, .down)
-        default: return nil
+        guard previousAction == action,
+              sideCyclePress(for: action, cyclesThirds: sideRepeatCyclesThirds) == nil else { return nil }
+        return switch action {
+        case .topHalf: (.bottomHalf, .up)
+        case .bottomHalf: (.topHalf, .down)
+        case .leftHalf: (.rightHalf, .left)
+        case .rightHalf: (.leftHalf, .right)
+        default: nil
         }
     }
 
-    /// The display in one physical direction. Sideways, only a display starting
-    /// further along that axis counts. Vertically, it must lie fully beyond the
-    /// current display edge. The nearest one wins, then the closest center on
-    /// the other axis breaks ties. Next and previous display keep their own
-    /// order, which cycles through every screen.
     static func neighbourIndex(currentIndex: Int,
                                frames: [CGRect],
                                direction: DisplayDirection) -> Int? {
         guard frames.indices.contains(currentIndex) else { return nil }
         let current = frames[currentIndex]
-        return frames.indices
-            .filter {
-                switch direction {
-                case .left: frames[$0].minX < current.minX
-                case .right: frames[$0].minX > current.minX
-                case .up: frames[$0].minY >= current.maxY
-                case .down: frames[$0].maxY <= current.minY
-                }
+        // Sort facing edges in travel order, then by perpendicular distance.
+        // Sideways moves compare origins even when the displays overlap.
+        var best: (edge: CGFloat, offset: CGFloat, index: Int)?
+        for (index, frame) in frames.enumerated() {
+            let edge: CGFloat
+            let offset: CGFloat
+            switch direction {
+            case .left, .right:
+                let sign: CGFloat = direction == .left ? -1 : 1
+                edge = sign * frame.minX
+                guard edge > sign * current.minX else { continue }
+                offset = abs(frame.midY - current.midY)
+            case .up:
+                guard frame.minY >= current.maxY else { continue }
+                edge = frame.minY
+                offset = abs(frame.midX - current.midX)
+            case .down:
+                guard frame.maxY <= current.minY else { continue }
+                edge = -frame.maxY
+                offset = abs(frame.midX - current.midX)
             }
-            .min { lhs, rhs in
-                let lhsFrame = frames[lhs]
-                let rhsFrame = frames[rhs]
-                let lhsPosition: CGFloat
-                let rhsPosition: CGFloat
-                let lhsCenterDistance: CGFloat
-                let rhsCenterDistance: CGFloat
-                switch direction {
-                case .left, .right:
-                    lhsPosition = lhsFrame.minX
-                    rhsPosition = rhsFrame.minX
-                    lhsCenterDistance = abs(lhsFrame.midY - current.midY)
-                    rhsCenterDistance = abs(rhsFrame.midY - current.midY)
-                case .up:
-                    lhsPosition = lhsFrame.minY
-                    rhsPosition = rhsFrame.minY
-                    lhsCenterDistance = abs(lhsFrame.midX - current.midX)
-                    rhsCenterDistance = abs(rhsFrame.midX - current.midX)
-                case .down:
-                    // minY is the far edge when moving down. Rank by the
-                    // candidate's facing (top) edge, so a taller display
-                    // directly below beats a shorter, offset one.
-                    lhsPosition = lhsFrame.maxY
-                    rhsPosition = rhsFrame.maxY
-                    lhsCenterDistance = abs(lhsFrame.midX - current.midX)
-                    rhsCenterDistance = abs(rhsFrame.midX - current.midX)
-                }
-                if lhsPosition != rhsPosition {
-                    return switch direction {
-                    case .right, .up: lhsPosition < rhsPosition
-                    case .left, .down: lhsPosition > rhsPosition
-                    }
-                }
-                if lhsCenterDistance != rhsCenterDistance {
-                    return lhsCenterDistance < rhsCenterDistance
-                }
-                return lhs < rhs
+            let candidate = (edge, offset, index)
+            if let best, best <= candidate { continue }
+            best = candidate
+        }
+        return best?.index
+    }
+
+    // One definition per action drives initial placement, recovery from an
+    // app's size constraints and the final acceptance check. AppKit's lower
+    // Y coordinates are at the bottom of the display.
+    private enum Layout {
+        case tile(Slice, Slice)
+        case maximize, margin, center, transfer, system
+
+        init(_ action: WindowLayoutAction) {
+            self = switch action {
+            case .leftHalf: .tile(.firstHalf, .full)
+            case .rightHalf: .tile(.lastHalf, .full)
+            case .centerHalf: .tile(.middleHalf, .full)
+            case .bottomHalf: .tile(.full, .firstHalf)
+            case .topHalf: .tile(.full, .lastHalf)
+
+            case .leftThird: .tile(.firstThird, .full)
+            case .centerThird: .tile(.middleThird, .full)
+            case .rightThird: .tile(.lastThird, .full)
+            case .leftTwoThirds: .tile(.firstTwoThirds, .full)
+            case .centerTwoThirds: .tile(.middleTwoThirds, .full)
+            case .rightTwoThirds: .tile(.lastTwoThirds, .full)
+            case .bottomThird: .tile(.full, .firstThird)
+            case .middleThird: .tile(.full, .middleThird)
+            case .topThird: .tile(.full, .lastThird)
+            case .bottomTwoThirds: .tile(.full, .firstTwoThirds)
+            case .topTwoThirds: .tile(.full, .lastTwoThirds)
+
+            case .leftQuarter: .tile(.firstQuarter, .full)
+            case .leftMiddleQuarter: .tile(.secondQuarter, .full)
+            case .rightMiddleQuarter: .tile(.thirdQuarter, .full)
+            case .rightQuarter: .tile(.lastQuarter, .full)
+            case .bottomQuarter: .tile(.full, .firstQuarter)
+            case .lowerMiddleQuarter: .tile(.full, .secondQuarter)
+            case .upperMiddleQuarter: .tile(.full, .thirdQuarter)
+            case .topQuarter: .tile(.full, .lastQuarter)
+
+            case .bottomLeft: .tile(.firstHalf, .firstHalf)
+            case .bottomRight: .tile(.lastHalf, .firstHalf)
+            case .topLeft: .tile(.firstHalf, .lastHalf)
+            case .topRight: .tile(.lastHalf, .lastHalf)
+            case .bottomLeftSixth: .tile(.firstThird, .firstHalf)
+            case .bottomCenterSixth: .tile(.middleThird, .firstHalf)
+            case .bottomRightSixth: .tile(.lastThird, .firstHalf)
+            case .topLeftSixth: .tile(.firstThird, .lastHalf)
+            case .topCenterSixth: .tile(.middleThird, .lastHalf)
+            case .topRightSixth: .tile(.lastThird, .lastHalf)
+
+            case .maximize: .maximize
+            case .marginMaximize: .margin
+            case .center: .center
+            case .previousDisplay, .nextDisplay: .transfer
+            case .restore, .fullScreen: .system
             }
+        }
+    }
+
+    private enum Slice {
+        case full
+        case firstHalf, middleHalf, lastHalf
+        case firstThird, middleThird, lastThird
+        case firstTwoThirds, middleTwoThirds, lastTwoThirds
+        case firstQuarter, secondQuarter, thirdQuarter, lastQuarter
+
+        var anchor: Anchor {
+            switch self {
+            case .full: .fill
+            case .firstHalf, .firstThird, .firstTwoThirds, .firstQuarter, .secondQuarter: .low
+            case .middleHalf, .middleThird, .middleTwoThirds: .middle
+            case .lastHalf, .lastThird, .lastTwoThirds, .thirdQuarter, .lastQuarter: .high
+            }
+        }
+
+        func resolve(in axis: Span) -> Span {
+            let length: CGFloat
+            switch self {
+            case .full: return axis
+            case .firstHalf, .middleHalf, .lastHalf: length = axis.length / 2
+            case .firstThird, .middleThird, .lastThird: length = axis.length / 3
+            case .firstTwoThirds, .middleTwoThirds, .lastTwoThirds: length = axis.length / 3 * 2
+            case .firstQuarter, .secondQuarter, .thirdQuarter, .lastQuarter: length = axis.length / 4
+            }
+            // Preserve the order of operations at fractional grid lines.
+            let start: CGFloat = switch self {
+            case .lastHalf: axis.mid
+            case .secondQuarter, .middleThird: axis.start + length
+            case .thirdQuarter: axis.start + length * 2
+            default: anchor.origin(in: axis, length: length)
+            }
+            return Span(start: start, length: length)
+        }
+    }
+
+    private enum Anchor {
+        case low, middle, high, fill
+
+        func origin(in target: Span, length: CGFloat) -> CGFloat {
+            switch self {
+            case .low, .fill: target.start
+            case .middle: target.mid - length / 2
+            case .high: target.end - length
+            }
+        }
+
+        func matches(_ actual: Span, target: Span, tolerance: CGFloat) -> Bool {
+            let low = abs(actual.start - target.start) <= tolerance
+            let high = abs(actual.end - target.end) <= tolerance
+            return switch self {
+            case .low: low
+            case .high: high
+            case .middle: abs(actual.mid - target.mid) <= tolerance
+            case .fill: actual.length >= target.length * 0.82 || (low && high)
+            }
+        }
+    }
+
+    private struct Span {
+        let start: CGFloat
+        let length: CGFloat
+        var mid: CGFloat { start + length / 2 }
+        var end: CGFloat { start + length }
+
+        static func x(_ rect: CGRect) -> Span { Span(start: rect.minX, length: rect.width) }
+        static func y(_ rect: CGRect) -> Span { Span(start: rect.minY, length: rect.height) }
+
+        func fitted(in bounds: Span) -> Span {
+            guard length <= bounds.length else { return Span(start: bounds.start, length: length) }
+            let origin = min(max(start, bounds.start), bounds.end - length)
+            return Span(start: origin, length: length)
+        }
+
+        func spaced(in bounds: Span, gap: CGFloat) -> Span {
+            // An integral tile can miss an outside edge by up to one point.
+            let near = start - bounds.start > 1 ? gap / 2 : 0
+            let far = bounds.end - end > 1 ? gap / 2 : 0
+            // Even an oversized gap must leave the final point inside the tile.
+            let inset = min(near, max(0, length - 1))
+            return Span(start: start + inset, length: max(1, length - inset - far))
+        }
+
+        func transferred(from source: Span, to destination: Span, preferHigh: Bool) -> Span {
+            // Keep left and top offsets unless the opposite edge is flush.
+            // With almost no slack, a small jitter must not switch edges.
+            let low = start - source.start
+            let high = source.end - end
+            let slack = (source.end - source.start) - (end - start)
+            let opposite = preferHigh ? low : high
+            let preferred = preferHigh ? high : low
+            let useOpposite = slack > frameTolerance && opposite <= frameTolerance && opposite < preferred
+            let size = min(destination.length, max(1, length))
+            let useHigh = useOpposite ? !preferHigh : preferHigh
+            let origin = useHigh ? destination.end - high - size : destination.start + low
+            return Span(start: origin, length: size).fitted(in: destination)
+        }
+    }
+
+    private static func integralRect(x: Span, y: Span) -> CGRect {
+        CGRect(x: x.start, y: y.start, width: x.length, height: y.length).integral
     }
 
     static func rect(for action: WindowLayoutAction,
@@ -539,294 +666,58 @@ enum WindowLayoutGeometry {
                      windowGap: CGFloat = 0,
                      screenGap: CGFloat = 0,
                      marginPercent: Double = WindowLayoutMargin.defaultPercent) -> CGRect {
-        // Only placements that tile against the screen edge take the screen
-        // gap. The exempt actions keep their own geometry: margin maximize's
-        // percentage margin, center's size clamp, and the pass-through
-        // actions that return the current frame.
-        let frame: CGRect
-        switch action {
-        case .marginMaximize, .center, .restore, .previousDisplay, .nextDisplay, .fullScreen:
-            frame = visibleFrame
-        default:
-            frame = screenGapFrame(visibleFrame, screenGap: screenGap)
+        switch Layout(action) {
+        case let .tile(column, row):
+            let screen = screenGapFrame(visibleFrame, screenGap: screenGap)
+            let x = Span.x(screen)
+            let y = Span.y(screen)
+            // Round the tile before sharing a gap, then round the result.
+            let tile = integralRect(x: column.resolve(in: x), y: row.resolve(in: y))
+            guard windowGap > 0 else { return tile }
+            return integralRect(x: Span.x(tile).spaced(in: x, gap: windowGap),
+                                y: Span.y(tile).spaced(in: y, gap: windowGap))
+        case .maximize:
+            return screenGapFrame(visibleFrame, screenGap: screenGap).integral
+        case .margin:
+            return WindowLayoutMargin.inset(visibleFrame, percent: marginPercent).integral
+        case .center:
+            func centered(_ screen: Span, _ requested: CGFloat) -> Span {
+                let length = min(requested, screen.length)
+                return Span(start: screen.mid - length / 2, length: length)
+            }
+            return integralRect(x: centered(.x(visibleFrame), current.width),
+                                y: centered(.y(visibleFrame), current.height))
+        case .transfer, .system:
+            return current.integral
         }
-        let rect = ungappedRect(for: action, current: current, visibleFrame: frame,
-                               marginPercent: marginPercent)
-        return windowGapped(rect, for: action, in: frame, windowGap: windowGap)
     }
 
-    /// The visible frame pulled in by the screen gap on every side. The inset
-    /// keeps at least 80pt of layout space per axis, so an oversized gap on a
-    /// small display degrades instead of inverting the frame.
     static func screenGapFrame(_ visibleFrame: CGRect, screenGap: CGFloat) -> CGRect {
         guard screenGap > 0 else { return visibleFrame }
-        let dx = min(screenGap, max(0, (visibleFrame.width - 80) / 2))
-        let dy = min(screenGap, max(0, (visibleFrame.height - 80) / 2))
-        return visibleFrame.insetBy(dx: dx, dy: dy)
-    }
-
-    /// Shaves half the window gap off every edge a placement shares with a
-    /// neighbouring one, so two adjacent windows end up exactly `windowGap`
-    /// apart — the gap is the total distance, not applied by both sides. An
-    /// edge is shared exactly when it does not lie on the (screen-gapped)
-    /// visible frame. Actions that do not tile the screen have no neighbours
-    /// and keep their frames.
-    private static func windowGapped(_ rect: CGRect,
-                                     for action: WindowLayoutAction,
-                                     in frame: CGRect,
-                                     windowGap: CGFloat) -> CGRect {
-        guard windowGap > 0 else { return rect }
-        switch action {
-        case .maximize, .marginMaximize, .fullScreen, .center, .restore,
-                .previousDisplay, .nextDisplay:
-            return rect
-        default:
-            break
+        func inset(_ length: CGFloat) -> CGFloat {
+            // Keep 80 points available on each axis wherever possible.
+            length > 80 ? min((length - 80) / 2, screenGap) : 0
         }
-        let half = windowGap / 2
-        var result = rect
-        if result.minX - frame.minX > 1 {
-            result.origin.x += half
-            result.size.width -= half
-        }
-        if frame.maxX - result.maxX > 1 {
-            result.size.width -= half
-        }
-        if result.minY - frame.minY > 1 {
-            result.origin.y += half
-            result.size.height -= half
-        }
-        if frame.maxY - result.maxY > 1 {
-            result.size.height -= half
-        }
-        result.size.width = max(1, result.size.width)
-        result.size.height = max(1, result.size.height)
-        return result.integral
-    }
-
-    private static func ungappedRect(for action: WindowLayoutAction,
-                                     current: CGRect,
-                                     visibleFrame: CGRect,
-                                     marginPercent: Double) -> CGRect {
-        let halfWidth = visibleFrame.width / 2
-        let halfHeight = visibleFrame.height / 2
-        let thirdWidth = visibleFrame.width / 3
-        let twoThirdsWidth = thirdWidth * 2
-        let thirdHeight = visibleFrame.height / 3
-        let twoThirdsHeight = thirdHeight * 2
-        let quarterHeight = visibleFrame.height / 4
-        let quarterWidth = visibleFrame.width / 4
-        switch action {
-        case .leftHalf:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY,
-                          width: halfWidth, height: visibleFrame.height).integral
-        case .rightHalf:
-            return CGRect(x: visibleFrame.midX, y: visibleFrame.minY,
-                          width: halfWidth, height: visibleFrame.height).integral
-        case .topHalf:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.midY,
-                          width: visibleFrame.width, height: halfHeight).integral
-        case .bottomHalf:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY,
-                          width: visibleFrame.width, height: halfHeight).integral
-        case .centerHalf:
-            return CGRect(x: visibleFrame.midX - halfWidth / 2, y: visibleFrame.minY,
-                          width: halfWidth, height: visibleFrame.height).integral
-        case .leftThird:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY,
-                          width: thirdWidth, height: visibleFrame.height).integral
-        case .centerThird:
-            return CGRect(x: visibleFrame.minX + thirdWidth, y: visibleFrame.minY,
-                          width: thirdWidth, height: visibleFrame.height).integral
-        case .rightThird:
-            return CGRect(x: visibleFrame.maxX - thirdWidth, y: visibleFrame.minY,
-                          width: thirdWidth, height: visibleFrame.height).integral
-        case .leftTwoThirds:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY,
-                          width: twoThirdsWidth, height: visibleFrame.height).integral
-        case .rightTwoThirds:
-            return CGRect(x: visibleFrame.maxX - twoThirdsWidth, y: visibleFrame.minY,
-                          width: twoThirdsWidth, height: visibleFrame.height).integral
-        case .centerTwoThirds:
-            return CGRect(x: visibleFrame.midX - twoThirdsWidth / 2, y: visibleFrame.minY,
-                          width: twoThirdsWidth, height: visibleFrame.height).integral
-        case .topThird:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.maxY - thirdHeight,
-                          width: visibleFrame.width, height: thirdHeight).integral
-        case .middleThird:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY + thirdHeight,
-                          width: visibleFrame.width, height: thirdHeight).integral
-        case .bottomThird:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY,
-                          width: visibleFrame.width, height: thirdHeight).integral
-        case .topTwoThirds:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.maxY - twoThirdsHeight,
-                          width: visibleFrame.width, height: twoThirdsHeight).integral
-        case .bottomTwoThirds:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY,
-                          width: visibleFrame.width, height: twoThirdsHeight).integral
-        case .topQuarter:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.maxY - quarterHeight,
-                          width: visibleFrame.width, height: quarterHeight).integral
-        case .upperMiddleQuarter:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY + quarterHeight * 2,
-                          width: visibleFrame.width, height: quarterHeight).integral
-        case .lowerMiddleQuarter:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY + quarterHeight,
-                          width: visibleFrame.width, height: quarterHeight).integral
-        case .bottomQuarter:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY,
-                          width: visibleFrame.width, height: quarterHeight).integral
-        case .leftQuarter:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY,
-                          width: quarterWidth, height: visibleFrame.height).integral
-        case .leftMiddleQuarter:
-            return CGRect(x: visibleFrame.minX + quarterWidth, y: visibleFrame.minY,
-                          width: quarterWidth, height: visibleFrame.height).integral
-        case .rightMiddleQuarter:
-            return CGRect(x: visibleFrame.minX + quarterWidth * 2, y: visibleFrame.minY,
-                          width: quarterWidth, height: visibleFrame.height).integral
-        case .rightQuarter:
-            return CGRect(x: visibleFrame.maxX - quarterWidth, y: visibleFrame.minY,
-                          width: quarterWidth, height: visibleFrame.height).integral
-        case .topLeftSixth:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.midY,
-                          width: thirdWidth, height: halfHeight).integral
-        case .topCenterSixth:
-            return CGRect(x: visibleFrame.minX + thirdWidth, y: visibleFrame.midY,
-                          width: thirdWidth, height: halfHeight).integral
-        case .topRightSixth:
-            return CGRect(x: visibleFrame.maxX - thirdWidth, y: visibleFrame.midY,
-                          width: thirdWidth, height: halfHeight).integral
-        case .bottomLeftSixth:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY,
-                          width: thirdWidth, height: halfHeight).integral
-        case .bottomCenterSixth:
-            return CGRect(x: visibleFrame.minX + thirdWidth, y: visibleFrame.minY,
-                          width: thirdWidth, height: halfHeight).integral
-        case .bottomRightSixth:
-            return CGRect(x: visibleFrame.maxX - thirdWidth, y: visibleFrame.minY,
-                          width: thirdWidth, height: halfHeight).integral
-        case .topLeft:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.midY,
-                          width: halfWidth, height: halfHeight).integral
-        case .topRight:
-            return CGRect(x: visibleFrame.midX, y: visibleFrame.midY,
-                          width: halfWidth, height: halfHeight).integral
-        case .bottomLeft:
-            return CGRect(x: visibleFrame.minX, y: visibleFrame.minY,
-                          width: halfWidth, height: halfHeight).integral
-        case .bottomRight:
-            return CGRect(x: visibleFrame.midX, y: visibleFrame.minY,
-                          width: halfWidth, height: halfHeight).integral
-        case .maximize:
-            return visibleFrame.integral
-        case .marginMaximize:
-            let fraction = CGFloat(WindowLayoutMargin.sanitizedPercent(marginPercent) / 100)
-            return visibleFrame.insetBy(dx: visibleFrame.width * fraction,
-                                        dy: visibleFrame.height * fraction).integral
-        case .center:
-            let width = min(current.width, visibleFrame.width)
-            let height = min(current.height, visibleFrame.height)
-            return CGRect(x: visibleFrame.midX - width / 2,
-                          y: visibleFrame.midY - height / 2,
-                          width: width,
-                          height: height).integral
-        case .previousDisplay, .nextDisplay:
-            return current.integral
-        case .restore:
-            return current.integral
-        case .fullScreen:
-            // Handled by the system, not by a frame.
-            return current.integral
-        }
+        return visibleFrame.insetBy(dx: inset(visibleFrame.width), dy: inset(visibleFrame.height))
     }
 
     static func anchoredRect(for action: WindowLayoutAction,
                              targetRect: CGRect,
                              actualSize: CGSize,
                              visibleFrame: CGRect) -> CGRect {
-        guard action != .maximize, action != .restore,
-              action != .previousDisplay, action != .nextDisplay,
-              action != .fullScreen else { return targetRect.integral }
-
-        let size = CGSize(width: max(1, actualSize.width),
-                          height: max(1, actualSize.height))
-        var origin = targetRect.origin
-
-        switch action {
-        case .leftHalf:
-            origin.x = targetRect.minX
-            origin.y = targetRect.minY
-        case .rightHalf:
-            origin.x = targetRect.maxX - size.width
-            origin.y = targetRect.minY
-        case .topHalf, .topThird, .topTwoThirds, .topQuarter, .upperMiddleQuarter:
-            origin.x = targetRect.minX
-            origin.y = targetRect.maxY - size.height
-        case .bottomHalf, .bottomThird, .bottomTwoThirds, .bottomQuarter, .lowerMiddleQuarter:
-            origin.x = targetRect.minX
-            origin.y = targetRect.minY
-        case .leftThird, .leftTwoThirds, .leftQuarter, .leftMiddleQuarter:
-            origin.x = targetRect.minX
-            origin.y = targetRect.minY
-        case .centerThird, .centerHalf, .centerTwoThirds:
-            origin.x = targetRect.midX - size.width / 2
-            origin.y = targetRect.minY
-        case .middleThird:
-            origin.x = targetRect.minX
-            origin.y = targetRect.midY - size.height / 2
-        case .rightThird, .rightTwoThirds, .rightMiddleQuarter, .rightQuarter:
-            origin.x = targetRect.maxX - size.width
-            origin.y = targetRect.minY
-        case .topLeftSixth:
-            origin.x = targetRect.minX
-            origin.y = targetRect.maxY - size.height
-        case .topCenterSixth:
-            origin.x = targetRect.midX - size.width / 2
-            origin.y = targetRect.maxY - size.height
-        case .topRightSixth:
-            origin.x = targetRect.maxX - size.width
-            origin.y = targetRect.maxY - size.height
-        case .bottomLeftSixth:
-            origin.x = targetRect.minX
-            origin.y = targetRect.minY
-        case .bottomCenterSixth:
-            origin.x = targetRect.midX - size.width / 2
-            origin.y = targetRect.minY
-        case .bottomRightSixth:
-            origin.x = targetRect.maxX - size.width
-            origin.y = targetRect.minY
-        case .topLeft:
-            origin.x = targetRect.minX
-            origin.y = targetRect.maxY - size.height
-        case .topRight:
-            origin.x = targetRect.maxX - size.width
-            origin.y = targetRect.maxY - size.height
-        case .bottomLeft:
-            origin.x = targetRect.minX
-            origin.y = targetRect.minY
-        case .bottomRight:
-            origin.x = targetRect.maxX - size.width
-            origin.y = targetRect.minY
-        case .marginMaximize, .center:
-            origin.x = targetRect.midX - size.width / 2
-            origin.y = targetRect.midY - size.height / 2
-        case .maximize, .previousDisplay, .nextDisplay, .restore, .fullScreen:
-            break
+        let anchors: (x: Anchor, y: Anchor)
+        switch Layout(action) {
+        case let .tile(column, row): anchors = (column.anchor, row.anchor)
+        case .margin, .center: anchors = (.middle, .middle)
+        case .transfer, .system, .maximize: return targetRect.integral
         }
 
-        if size.width <= visibleFrame.width {
-            origin.x = min(max(origin.x, visibleFrame.minX), visibleFrame.maxX - size.width)
-        } else {
-            origin.x = visibleFrame.minX
+        func place(_ anchor: Anchor, _ target: Span, _ measured: CGFloat, _ bounds: Span) -> Span {
+            let length = max(1, measured)
+            return Span(start: anchor.origin(in: target, length: length), length: length).fitted(in: bounds)
         }
-        if size.height <= visibleFrame.height {
-            origin.y = min(max(origin.y, visibleFrame.minY), visibleFrame.maxY - size.height)
-        } else {
-            origin.y = visibleFrame.minY
-        }
-        return CGRect(origin: origin, size: size).integral
+        return integralRect(x: place(anchors.x, .x(targetRect), actualSize.width, .x(visibleFrame)),
+                            y: place(anchors.y, .y(targetRect), actualSize.height, .y(visibleFrame)))
     }
 
     static func accepts(actualRect: CGRect,
@@ -834,212 +725,59 @@ enum WindowLayoutGeometry {
                         action: WindowLayoutAction,
                         anchorTolerance: CGFloat) -> Bool {
         guard actualRect.width > 80, actualRect.height > 80 else { return false }
-        let intersection = actualRect.intersection(targetRect)
-        let overlap = area(intersection) / max(1, area(targetRect))
-        let fullWidth = actualRect.width >= targetRect.width * 0.82
-            || (abs(actualRect.minX - targetRect.minX) <= anchorTolerance
-                && abs(actualRect.maxX - targetRect.maxX) <= anchorTolerance)
-        let fullHeight = actualRect.height >= targetRect.height * 0.82
-            || (abs(actualRect.minY - targetRect.minY) <= anchorTolerance
-                && abs(actualRect.maxY - targetRect.maxY) <= anchorTolerance)
+        func matches(_ x: Anchor, _ y: Anchor) -> Bool {
+            x.matches(.x(actualRect), target: .x(targetRect), tolerance: anchorTolerance)
+                && y.matches(.y(actualRect), target: .y(targetRect), tolerance: anchorTolerance)
+        }
+        func coverage() -> CGFloat {
+            let common = targetRect.intersection(actualRect)
+            guard !common.isEmpty, !common.isNull else { return 0 }
+            return common.width * common.height / max(1, targetRect.width * targetRect.height)
+        }
 
-        switch action {
-        case .leftHalf:
-            return abs(actualRect.minX - targetRect.minX) <= anchorTolerance
-                && fullHeight
-                && overlap > 0.45
-        case .rightHalf:
-            return abs(actualRect.maxX - targetRect.maxX) <= anchorTolerance
-                && fullHeight
-                && overlap > 0.45
-        case .topHalf, .topThird, .topTwoThirds, .topQuarter, .upperMiddleQuarter:
-            return abs(actualRect.maxY - targetRect.maxY) <= anchorTolerance
-                && fullWidth
-                && overlap > 0.45
-        case .bottomHalf, .bottomThird, .bottomTwoThirds, .bottomQuarter, .lowerMiddleQuarter:
-            return abs(actualRect.minY - targetRect.minY) <= anchorTolerance
-                && fullWidth
-                && overlap > 0.45
-        case .leftThird, .leftTwoThirds, .leftQuarter, .leftMiddleQuarter:
-            return abs(actualRect.minX - targetRect.minX) <= anchorTolerance
-                && fullHeight
-                && overlap > 0.45
-        case .centerThird, .centerHalf, .centerTwoThirds:
-            return abs(actualRect.midX - targetRect.midX) <= anchorTolerance
-                && fullHeight
-                && overlap > 0.45
-        case .middleThird:
-            return abs(actualRect.midY - targetRect.midY) <= anchorTolerance
-                && fullWidth
-                && overlap > 0.45
-        case .rightThird, .rightTwoThirds, .rightMiddleQuarter, .rightQuarter:
-            return abs(actualRect.maxX - targetRect.maxX) <= anchorTolerance
-                && fullHeight
-                && overlap > 0.45
-        case .topLeftSixth:
-            return abs(actualRect.minX - targetRect.minX) <= anchorTolerance
-                && abs(actualRect.maxY - targetRect.maxY) <= anchorTolerance
-                && overlap > 0.35
-        case .topCenterSixth:
-            return abs(actualRect.midX - targetRect.midX) <= anchorTolerance
-                && abs(actualRect.maxY - targetRect.maxY) <= anchorTolerance
-                && overlap > 0.35
-        case .topRightSixth:
-            return abs(actualRect.maxX - targetRect.maxX) <= anchorTolerance
-                && abs(actualRect.maxY - targetRect.maxY) <= anchorTolerance
-                && overlap > 0.35
-        case .bottomLeftSixth:
-            return abs(actualRect.minX - targetRect.minX) <= anchorTolerance
-                && abs(actualRect.minY - targetRect.minY) <= anchorTolerance
-                && overlap > 0.35
-        case .bottomCenterSixth:
-            return abs(actualRect.midX - targetRect.midX) <= anchorTolerance
-                && abs(actualRect.minY - targetRect.minY) <= anchorTolerance
-                && overlap > 0.35
-        case .bottomRightSixth:
-            return abs(actualRect.maxX - targetRect.maxX) <= anchorTolerance
-                && abs(actualRect.minY - targetRect.minY) <= anchorTolerance
-                && overlap > 0.35
-        case .topLeft:
-            return abs(actualRect.minX - targetRect.minX) <= anchorTolerance
-                && abs(actualRect.maxY - targetRect.maxY) <= anchorTolerance
-                && overlap > 0.35
-        case .topRight:
-            return abs(actualRect.maxX - targetRect.maxX) <= anchorTolerance
-                && abs(actualRect.maxY - targetRect.maxY) <= anchorTolerance
-                && overlap > 0.35
-        case .bottomLeft:
-            return abs(actualRect.minX - targetRect.minX) <= anchorTolerance
-                && abs(actualRect.minY - targetRect.minY) <= anchorTolerance
-                && overlap > 0.35
-        case .bottomRight:
-            return abs(actualRect.maxX - targetRect.maxX) <= anchorTolerance
-                && abs(actualRect.minY - targetRect.minY) <= anchorTolerance
-                && overlap > 0.35
-        case .maximize:
-            return overlap > 0.90
-        case .marginMaximize:
-            return abs(actualRect.midX - targetRect.midX) <= anchorTolerance
-                && abs(actualRect.midY - targetRect.midY) <= anchorTolerance
-                && overlap > 0.82
-        case .center:
-            return abs(actualRect.midX - targetRect.midX) <= anchorTolerance
-                && abs(actualRect.midY - targetRect.midY) <= anchorTolerance
-        case .previousDisplay, .nextDisplay:
-            return overlap > 0.72
-        case .restore:
-            return false
-        case .fullScreen:
-            return false
+        switch Layout(action) {
+        case let .tile(column, row):
+            let strip = column == .full || row == .full
+            return matches(column.anchor, row.anchor) && coverage() > (strip ? 0.45 : 0.35)
+        case .center: return matches(.middle, .middle)
+        case .margin: return matches(.middle, .middle) && coverage() > 0.82
+        case .maximize: return coverage() > 0.90
+        case .transfer: return coverage() > 0.72
+        case .system: return false
         }
     }
 
     static func rectForDisplay(current: CGRect,
                                sourceVisibleFrame: CGRect,
                                destinationVisibleFrame: CGRect) -> CGRect {
-        guard sourceVisibleFrame.width > 0,
-              sourceVisibleFrame.height > 0,
-              destinationVisibleFrame.width > 0,
-              destinationVisibleFrame.height > 0
-        else { return current.integral }
+        let source = sourceVisibleFrame
+        let destination = destinationVisibleFrame
+        guard source.width > 0, source.height > 0,
+              destination.width > 0, destination.height > 0 else { return current.integral }
 
-        // Scaling by each screen's size stretches a laptop window across an
-        // ultrawide and squashes it onto a portrait panel. Keep the current
-        // size, only shrinking to fit, and keep the same edge insets rather
-        // than spreading leftover space. A window that already fills the
-        // source still fills the destination, so Maximize stays Maximize.
-        if current.width >= sourceVisibleFrame.width - frameTolerance,
-           current.height >= sourceVisibleFrame.height - frameTolerance {
-            return destinationVisibleFrame.integral
+        // A maximized window fills both axes even on a larger display.
+        if current.width >= source.width - frameTolerance && current.height >= source.height - frameTolerance {
+            return destination.integral
         }
-
-        let width = min(destinationVisibleFrame.width, max(1, current.width))
-        let height = min(destinationVisibleFrame.height, max(1, current.height))
-        let x = unscaledOrigin(sourceMin: sourceVisibleFrame.minX,
-                               sourceMax: sourceVisibleFrame.maxX,
-                               currentMin: current.minX,
-                               currentMax: current.maxX,
-                               destinationMin: destinationVisibleFrame.minX,
-                               destinationMax: destinationVisibleFrame.maxX,
-                               size: width,
-                               preferMax: false)
-        let y = unscaledOrigin(sourceMin: sourceVisibleFrame.minY,
-                               sourceMax: sourceVisibleFrame.maxY,
-                               currentMin: current.minY,
-                               currentMax: current.maxY,
-                               destinationMin: destinationVisibleFrame.minY,
-                               destinationMax: destinationVisibleFrame.maxY,
-                               size: height,
-                               preferMax: true)
-        let clampedX = min(max(x, destinationVisibleFrame.minX),
-                           destinationVisibleFrame.maxX - width)
-        let clampedY = min(max(y, destinationVisibleFrame.minY),
-                           destinationVisibleFrame.maxY - height)
-        return CGRect(x: clampedX, y: clampedY, width: width, height: height).integral
-    }
-
-    /// Keeps the inset from the leading edge of an axis, unless the window is
-    /// already flush with the trailing one. Horizontal placement prefers the
-    /// left so a window in the middle of a laptop does not fly to the middle
-    /// of an ultrawide; a right-half stays on the right. Vertical placement
-    /// prefers the top (AppKit maxY, under the menu bar) so a full-height
-    /// window is not dropped onto the dock of a taller display.
-    private static func unscaledOrigin(sourceMin: CGFloat,
-                                       sourceMax: CGFloat,
-                                       currentMin: CGFloat,
-                                       currentMax: CGFloat,
-                                       destinationMin: CGFloat,
-                                       destinationMax: CGFloat,
-                                       size: CGFloat,
-                                       preferMax: Bool) -> CGFloat {
-        let minInset = currentMin - sourceMin
-        let maxInset = sourceMax - currentMax
-        let sourceSlack = (sourceMax - sourceMin) - (currentMax - currentMin)
-        // Near-zero leftover space makes flush-edge detection a coin flip:
-        // a 1pt jitter picks left vs right and becomes a thousand-point
-        // jump on an ultrawide. Keep the preferred-edge inset instead;
-        // the caller already clamps.
-        if sourceSlack <= frameTolerance {
-            if preferMax {
-                return destinationMax - maxInset - size
-            }
-            return destinationMin + minInset
-        }
-        if preferMax {
-            if minInset <= frameTolerance, minInset < maxInset {
-                return destinationMin + minInset
-            }
-            return destinationMax - maxInset - size
-        }
-        if maxInset <= frameTolerance, maxInset < minInset {
-            return destinationMax - maxInset - size
-        }
-        return destinationMin + minInset
+        return integralRect(
+            x: Span.x(current).transferred(from: .x(source), to: .x(destination), preferHigh: false),
+            y: Span.y(current).transferred(from: .y(source), to: .y(destination), preferHigh: true)
+        )
     }
 
     static func adjacentDisplayIndex(currentIndex: Int,
                                      frames: [CGRect],
                                      movingForward: Bool) -> Int? {
-        guard frames.count > 1, frames.indices.contains(currentIndex) else { return nil }
-        let ordered = frames.indices.sorted { lhsIndex, rhsIndex in
-            let lhs = frames[lhsIndex]
-            let rhs = frames[rhsIndex]
-            if lhs.minX != rhs.minX { return lhs.minX < rhs.minX }
-            if lhs.minY != rhs.minY { return lhs.minY < rhs.minY }
-            if lhs.width != rhs.width { return lhs.width < rhs.width }
-            if lhs.height != rhs.height { return lhs.height < rhs.height }
-            return lhsIndex < rhsIndex
+        guard frames.count >= 2, frames.indices.contains(currentIndex) else { return nil }
+        func order(_ index: Int) -> (CGFloat, CGFloat, CGFloat, CGFloat, Int) {
+            let frame = frames[index]
+            return (frame.minX, frame.minY, frame.width, frame.height, index)
         }
-        guard let position = ordered.firstIndex(of: currentIndex) else { return nil }
-        let destination = (position + (movingForward ? 1 : ordered.count - 1)) % ordered.count
-        return ordered[destination]
+        let ring = frames.indices.sorted { order($0) < order($1) }
+        guard let here = ring.firstIndex(of: currentIndex) else { return nil }
+        let step = movingForward ? 1 : -1
+        return ring[(here + step + ring.count) % ring.count]
     }
-
-    private static func area(_ rect: CGRect) -> CGFloat {
-        guard !rect.isNull, !rect.isEmpty else { return 0 }
-        return rect.width * rect.height
-    }
-
 }
 
 struct WindowLayoutFrame: Equatable {
