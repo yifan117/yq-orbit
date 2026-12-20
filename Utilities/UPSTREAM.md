@@ -102,6 +102,8 @@ Upstream promotional screenshots, demonstration media and protected brand artwor
 
 **20 December 2026 · YQ Software Solutions.** Updated lyrics request validation, usage figures and Notch feedback.
 
+**20 December 2026 · YQ Software Solutions.** Reworked capture hints, magnifier layout and screenshot redaction sampling.
+
 **20 December 2026 · YQ Software Solutions.** Reworked launch behaviour, popover placement, Awake controls, keyboard services and scratchpad storage.
 
 **20 December 2026 · YQ Software Solutions.** Updated local usage tracking, provider preferences, account discovery and refresh handling.

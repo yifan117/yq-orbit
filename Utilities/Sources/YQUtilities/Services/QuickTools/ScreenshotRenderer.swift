@@ -454,20 +454,22 @@ enum ScreenshotRenderer {
     /// never samples to the same values twice.
     private static func scrambleSamples(in context: CGContext) {
         guard let data = context.data else { return }
-        let bytes = data.bindMemory(to: UInt8.self,
-                                    capacity: context.bytesPerRow * context.height)
-        // Random bytes come a row at a time. Asking a generator for every
-        // sample is slow in unoptimized builds, and a soft blur sample can
-        // hold over a million of them.
-        var randomRow = [UInt8](repeating: 0, count: context.width)
-        for row in 0..<context.height {
-            arc4random_buf(&randomRow, randomRow.count)
-            for column in 0..<context.width {
-                let offset = row * context.bytesPerRow + column * 4
-                let noise = Int(randomRow[column] % 19) - 9
-                for channel in 0..<3 {
-                    let value = Int(bytes[offset + channel]) + noise
-                    bytes[offset + channel] = UInt8(max(0, min(255, value)))
+        let stride = context.bytesPerRow
+        let width = context.width
+        let pixels = data.bindMemory(to: UInt8.self, capacity: stride * context.height)
+        // One random byte per pixel, shared across RGB. Advance by the
+        // bitmap stride between rows to leave alignment padding untouched.
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: width) { random in
+            guard let buffer = random.baseAddress else { return }
+            for row in 0..<context.height {
+                arc4random_buf(buffer, width)
+                var pixel = pixels.advanced(by: row * stride)
+                for byte in random {
+                    let delta = Int(byte % 19) - 9
+                    pixel[0] = UInt8(clamping: Int(pixel[0]) + delta)
+                    pixel[1] = UInt8(clamping: Int(pixel[1]) + delta)
+                    pixel[2] = UInt8(clamping: Int(pixel[2]) + delta)
+                    pixel += 4
                 }
             }
         }

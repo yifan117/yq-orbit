@@ -1617,36 +1617,20 @@ private final class ScreenshotOverlayView: NSView {
                                image: CGImage,
                                pixelPoint: CGPoint) {
         let sample = loupePixelColor(in: image, at: pixelPoint)
-        let x = Int(sample.point.x)
-        let y = Int(sample.point.y)
         var swatch: NSColor?
-        var value = ""
-        if let color = sample.color,
-           let srgb = color.usingColorSpace(.sRGB) {
+        var value: String?
+        if let color = sample.color, let srgb = color.usingColorSpace(.sRGB) {
             swatch = srgb
-            value = ColorSamplerService.shared.formattedValue(color) ?? ""
+            value = ColorSamplerService.shared.formattedValue(color)
         }
-        let text: String
-        if let copiedValue {
-            text = "✓ \(copiedValue)"
-        } else {
-            text = value.isEmpty ? "\(x), \(y)" : "\(value)   \(x), \(y)"
-        }
+        let text = loupeLabel(value: value, point: sample.point)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
             .foregroundColor: NSColor.white,
         ]
-        let textSize = text.size(withAttributes: attributes)
-        let swatchSide: CGFloat = swatch == nil ? 0 : 12
-        let swatchGap: CGFloat = swatch == nil ? 0 : 7
-        let contentWidth = swatchSide + swatchGap + textSize.width
-        let barWidth = min(max(contentWidth + 20, rect.width), bounds.width - 12)
-        var bar = CGRect(x: rect.midX - barWidth / 2,
-                         y: rect.minY,
-                         width: barWidth,
-                         height: rect.height)
-        bar.origin.x = min(max(bar.origin.x, bounds.minX + 6),
-                           bounds.maxX - bar.width - 6)
+        let layout = loupeLayout(in: rect, textSize: text.size(withAttributes: attributes),
+                                 showsSwatch: swatch != nil)
+        let bar = layout.bar
         let path = CGPath(roundedRect: bar, cornerWidth: 7, cornerHeight: 7,
                           transform: nil)
         context.saveGState()
@@ -1655,12 +1639,7 @@ private final class ScreenshotOverlayView: NSView {
         context.fillPath()
         context.restoreGState()
 
-        var cursor = bar.minX + (bar.width - contentWidth) / 2
-        if let swatch {
-            let swatchRect = CGRect(x: cursor,
-                                    y: bar.midY - swatchSide / 2,
-                                    width: swatchSide,
-                                    height: swatchSide)
+        if let swatch, let swatchRect = layout.swatch {
             context.saveGState()
             context.setFillColor(swatch.cgColor)
             context.fill(swatchRect)
@@ -1668,10 +1647,32 @@ private final class ScreenshotOverlayView: NSView {
             context.setLineWidth(1)
             context.stroke(swatchRect)
             context.restoreGState()
-            cursor += swatchSide + swatchGap
         }
-        text.draw(at: CGPoint(x: cursor, y: bar.midY - textSize.height / 2),
-                  withAttributes: attributes)
+        text.draw(at: layout.textOrigin, withAttributes: attributes)
+    }
+
+    private func loupeLabel(value: String?, point: CGPoint) -> String {
+        if let copiedValue { return "✓ \(copiedValue)" }
+        let position = "\(Int(point.x)), \(Int(point.y))"
+        guard let value, !value.isEmpty else { return position }
+        return value + "   " + position
+    }
+
+    private func loupeLayout(in rect: CGRect, textSize: CGSize, showsSwatch: Bool)
+        -> (bar: CGRect, swatch: CGRect?, textOrigin: CGPoint) {
+        let side: CGFloat = 12
+        let leading = showsSwatch ? side + 7 : 0
+        let contentWidth = leading + textSize.width
+        let margin: CGFloat = 6
+        let width = min(max(contentWidth + 20, rect.width), bounds.width - 2 * margin)
+        var bar = CGRect(x: rect.midX - width / 2, y: rect.minY, width: width, height: rect.height)
+        bar.origin.x = min(max(bar.origin.x, bounds.minX + margin), bounds.maxX - bar.width - margin)
+
+        // Center the swatch and label together even when the bar shifts at a display edge.
+        let start = bar.minX + (bar.width - contentWidth) / 2
+        let swatch = showsSwatch ? CGRect(x: start, y: bar.midY - side / 2, width: side, height: side) : nil
+        let text = CGPoint(x: start + leading, y: bar.midY - textSize.height / 2)
+        return (bar, swatch, text)
     }
 
     private func captureLoupeFrame(near point: CGPoint, size: CGSize) -> CGRect {
@@ -1856,22 +1857,7 @@ private struct CaptureGuideView: View {
             }
             Spacer(minLength: 8)
             HStack(spacing: 7) {
-                if !requiresDraggedRegion && !scrollingCaptureEnabled {
-                    CaptureKeyHint(key: "↩", icon: "rectangle.inset.filled")
-                }
-                if offersScrollingCapture {
-                    CaptureKeyHint(key: scrollingCaptureEnabled ? "S on" : "S",
-                                   icon: "rectangle.stack")
-                }
-                CaptureKeyHint(key: loupeEnabled ? "Z on" : "Z",
-                               icon: "plus.magnifyingglass")
-                if loupeEnabled {
-                    CaptureKeyHint(key: "C", icon: "doc.on.doc")
-                }
-                if offersRepeatLastRegion {
-                    CaptureKeyHint(key: "R", icon: "rectangle.dashed")
-                }
-                CaptureKeyHint(key: "esc", icon: "xmark")
+                ForEach(standardHints, id: \.icon) { hint in hint }
             }
         }
         .padding(.horizontal, 14)
@@ -1885,6 +1871,21 @@ private struct CaptureGuideView: View {
         }
         .shadow(color: .black.opacity(0.22), radius: 18, y: 7)
         .allowsHitTesting(false)
+    }
+
+    private var standardHints: [CaptureKeyHint] {
+        var hints: [CaptureKeyHint] = []
+        if !requiresDraggedRegion && !scrollingCaptureEnabled {
+            hints.append(.init(key: "↩", icon: "rectangle.inset.filled"))
+        }
+        if offersScrollingCapture {
+            hints.append(.init(key: scrollingCaptureEnabled ? "S on" : "S", icon: "rectangle.stack"))
+        }
+        hints.append(.init(key: loupeEnabled ? "Z on" : "Z", icon: "plus.magnifyingglass"))
+        if loupeEnabled { hints.append(.init(key: "C", icon: "doc.on.doc")) }
+        if offersRepeatLastRegion { hints.append(.init(key: "R", icon: "rectangle.dashed")) }
+        hints.append(.init(key: "esc", icon: "xmark"))
+        return hints
     }
 
     private var title: String {
