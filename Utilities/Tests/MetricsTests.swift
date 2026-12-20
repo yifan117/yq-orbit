@@ -44,6 +44,7 @@ struct MetricsTests {
                 OrbitTransferTests.clipboard(suite)
                 PastePlainTests.run(suite)
                 ThumbnailCacheTests.run(suite)
+                OrbitPasteRegressionTests.run(suite)
             }),
             ("pointer-input", {
                 PointerOnDisplayContract.run(suite)
@@ -136,6 +137,7 @@ struct MetricsTests {
                 OrbitShelfRefactorTests.run(suite)
                 OrbitShelvingRegressionTests.run(suite)
                 OrbitDrawerRegressionTests.run(suite)
+                OrbitStashRegressionTests.run(suite)
             }),
             ("overlays", { OverlayPanelTests.run(suite) }),
             ("updates", {

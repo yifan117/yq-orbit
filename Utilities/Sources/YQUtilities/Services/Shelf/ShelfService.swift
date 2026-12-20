@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20: Share ordered tile traversal and path updates and separate promise admission from delivery.
+// Modified 20 December 2026 by YQ Software Solutions for Shelf actions, drag completion and payload cleanup.
 
 import AppKit
 import Carbon.HIToolbox
@@ -640,20 +641,17 @@ final class ShelfService: ObservableObject {
     }
 
     private func eventBelongsToDock(_ event: NSEvent) -> Bool {
-        if let cgEvent = event.cgEvent {
-            let pid = pid_t(cgEvent.getIntegerValueField(.eventSourceUnixProcessID))
-            if isDockProcess(pid) { return true }
-        }
+        let source = event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID)
+        if let source, isDockProcess(pid_t(source)) { return true }
 
-        guard event.windowNumber > 0 else { return false }
-        guard let infos = CGWindowListCopyWindowInfo(.optionIncludingWindow,
-                                                     CGWindowID(event.windowNumber)) as? [[String: Any]],
-              let info = infos.first else { return false }
-        if let pidNumber = info[kCGWindowOwnerPID as String] as? NSNumber,
-           isDockProcess(pid_t(pidNumber.int32Value)) {
-            return true
-        }
-        return (info[kCGWindowOwnerName as String] as? String) == "Dock"
+        // A non-Dock event source can still be driving a Dock-owned window.
+        let number = event.windowNumber
+        guard number > 0 else { return false }
+        let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number)) as? [[String: Any]]
+        guard let owner = windows?.first else { return false }
+        let pid = owner[kCGWindowOwnerPID as String] as? NSNumber
+        return pid.map { isDockProcess($0.int32Value) } == true
+            || owner[kCGWindowOwnerName as String] as? String == "Dock"
     }
 
     private func isDockProcess(_ pid: pid_t) -> Bool {
@@ -1366,19 +1364,25 @@ final class ShelfService: ObservableObject {
     /// when the first click just added this file to a multi-selection.
     func resolveFileForOpening(_ file: ShelfFileResolution.Candidate, from origin: ShelfActionOrigin,
                                completion: @escaping (NSURL) -> Void) {
-        guard let item = visibleItems.first(where: { $0.id == file.id }),
-              item.fileCandidate == file, ShelfFileResolution.isLocalFile(file.url) else { return }
-        let request = ShelfActionRequest(presentation: .openFile(file), leaves: Self.actionLeaves([item]), origin: origin)
+        func matchingTile(in visible: [Item]) -> Item? {
+            guard let tile = visible.first(where: { $0.id == file.id }), tile.fileCandidate == file else { return nil }
+            return tile
+        }
+
+        guard let tile = matchingTile(in: visibleItems), ShelfFileResolution.isLocalFile(file.url) else { return }
+        let request = ShelfActionRequest(presentation: .openFile(file), leaves: Self.actionLeaves([tile]), origin: origin)
         guard pendingFileActions.begin(request) else { return }
+
+        // Verify the file on the worker and recheck the clicked tile on the main queue.
         ShelfFileResolution.resolve([file], on: Self.fileResolutionQueue) { [weak self] result in
             let reference = file.openingURL(in: result)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.pendingFileActions.finish(request)
                 guard origin.isCurrent, !result.cancelled, let reference,
-                      self.visibleItems.first(where: { $0.id == file.id })?.fileCandidate == file else { return }
+                      matchingTile(in: self.visibleItems) != nil else { return }
                 completion(reference)
-                self.applyHealedFiles(result, to: [item])
+                self.applyHealedFiles(result, to: [tile])
             }
         }
     }
@@ -1386,21 +1390,26 @@ final class ShelfService: ObservableObject {
     /// Only toolbar actions consume path URLs for the current selection.
     func resolveActionFiles(_ presentation: ShelfActionPresentation, from origin: ShelfActionOrigin,
                             completion: @escaping ([URL]) -> Void) {
-        guard presentation == .shareSheet || presentation == .mediaTools else { return }
+        switch presentation {
+        case .shareSheet, .mediaTools: break
+        case .openFile, .contextMenu: return
+        }
+
         let leaves = dragItems(for: selectionOrEverything)
         let request = ShelfActionRequest(presentation: presentation, leaves: Self.actionLeaves(leaves), origin: origin)
         guard pendingFileActions.begin(request) else { return }
-        ShelfFileResolution.resolve(Self.resolutionCandidates(leaves), on: Self.fileResolutionQueue) { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.pendingFileActions.finish(request)
-                guard origin.isCurrent, !result.cancelled else { return }
-                if result.living.isEmpty, leaves.contains(where: \.holdsFile) {
-                    self.retireMissing(result)
-                }
-                completion(result.livingURLs)
-                self.applyHealedFiles(result, to: leaves)
-            }
+        let files = Self.resolutionCandidates(leaves)
+        let present = { [weak self] (result: ShelfFileResolution.Result) in
+            guard let self else { return }
+            self.pendingFileActions.finish(request)
+            guard origin.isCurrent, !result.cancelled else { return }
+
+            if !files.isEmpty && result.living.isEmpty { self.retireMissing(result) }
+            completion(result.livingURLs)
+            self.applyHealedFiles(result, to: leaves)
+        }
+        ShelfFileResolution.resolve(files, on: Self.fileResolutionQueue) { result in
+            DispatchQueue.main.async { present(result) }
         }
     }
 
@@ -1526,17 +1535,17 @@ final class ShelfService: ObservableObject {
 
     func finishPreparingDrag(_ prepared: PreparedDrag) {
         if prepared.living.isEmpty {
-            QuickToolHUD.show(icon: "tray.full", message: L10n.shared.s.shelfFileMissing)
-            if !prepared.missingIDs.isEmpty { removeItems(prepared.missingIDs) }
+            retireMissing(.init(missingIDs: prepared.missingIDs))
         }
-        // Replacing a healed tile rebuilds the view. Let its drag start first.
-        if !prepared.replacements.isEmpty {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                for pair in prepared.replacements {
-                    guard self.item(withID: pair.original.id)?.fileCandidate == pair.original.fileCandidate else { continue }
-                    self.replaceItem(pair.healed)
-                }
+
+        // Wait for the drag to start before a replacement rebuilds its source view.
+        let updates = prepared.replacements
+        guard !updates.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            for (original, healed) in updates {
+                let current = self.item(withID: original.id)
+                if current?.fileCandidate == original.fileCandidate { self.replaceItem(healed) }
             }
         }
     }
@@ -1577,35 +1586,36 @@ final class ShelfService: ObservableObject {
     /// Completes a tile drag in one place so removal, dismissal, pinning and
     /// internal Shelf merges cannot drift apart across the AppKit views.
     func completeInternalDrag(dropAccepted: Bool) {
+        // Finishing releases the source window, so capture its identity first.
         let notch = NotchService.shared
         let source = internalDragWindow
         let fromNotch = source != nil && source === notch.presentationWindow
-        let draggedIDs = finishInternalDrag(dropAccepted: dropAccepted)
+        let delivered = finishInternalDrag(dropAccepted: dropAccepted)
         endInteraction()
-        guard !draggedIDs.isEmpty else { return }
+        guard !delivered.isEmpty else { return }
 
         let defaults = UserDefaults.standard
-        let removableIDs = ShelfInteractionSupport.removableAfterDrag(draggedIDs, protectedIDs: protectedIDs)
+        let removable = ShelfInteractionSupport.removableAfterDrag(delivered, protectedIDs: protectedIDs)
         if ShelfInteractionSupport.shouldRemoveAfterDrag(
-            dropAccepted: dropAccepted,
-            draggedItemCount: removableIDs.count,
+            dropAccepted: dropAccepted, draggedItemCount: removable.count,
             removeAfterDrop: defaults.bool(forKey: DefaultsKey.shelfRemoveAfterDrop)) {
-            removeItems(removableIDs)
+            removeItems(removable)
         }
-        if ShelfInteractionSupport.shouldCloseAfterDrag(
-            dropAccepted: dropAccepted,
-            draggedItemCount: draggedIDs.count,
+
+        // Protected tiles still count towards a successful drop for dismissal.
+        guard ShelfInteractionSupport.shouldCloseAfterDrag(
+            dropAccepted: dropAccepted, draggedItemCount: delivered.count,
             closeAfterDrop: defaults.bool(forKey: DefaultsKey.shelfCloseAfterDrop),
-            pinned: fromNotch ? notch.pinned : isPinned) {
-            if fromNotch {
-                if notch.expanded, notch.selected == .files, !notch.showingAppPanel, !notch.showingSections {
-                    notch.collapse()
-                }
-            } else if isVisible, let source, source === panel {
-                hide()
-            } else if dockedVisible, let source, source === dockedPanel {
-                collapseDocked()
-            }
+            pinned: fromNotch ? notch.pinned : isPinned), let source else { return }
+
+        if fromNotch {
+            guard notch.expanded, notch.selected == .files,
+                  !notch.showingAppPanel, !notch.showingSections else { return }
+            notch.collapse()
+        } else if isVisible && source === panel {
+            hide()
+        } else if dockedVisible && source === dockedPanel {
+            collapseDocked()
         }
     }
 
@@ -1815,18 +1825,20 @@ final class ShelfService: ObservableObject {
     }
 
     private func reportPromiseDeliveryProblem(title: String, body: String) {
+        func visible(_ window: NSWindow?) -> NSWindow? {
+            window?.isVisible == true ? window : nil
+        }
+
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = title
         alert.informativeText = body
         alert.addButton(withTitle: ShelfPromiseDeliveryStrings.localized(L10n.shared.language).okButton)
-        // A failed background delivery must not steal focus from another app.
-        if let window = panel, window.isVisible {
-            alert.beginSheetModal(for: window)
-        } else if let window = dockedPanel, window.isVisible {
-            alert.beginSheetModal(for: window)
-        } else if let window = NotchService.shared.presentationWindow, window.isVisible {
-            alert.beginSheetModal(for: window)
+
+        // Prefer an existing sheet host. Only consult the notch if neither shelf is visible.
+        let host = visible(panel) ?? visible(dockedPanel) ?? visible(NotchService.shared.presentationWindow)
+        if let host {
+            alert.beginSheetModal(for: host)
         } else {
             alert.runModal()
         }
@@ -1921,17 +1933,10 @@ final class ShelfService: ObservableObject {
     /// started at build time can finish while its own item is still nowhere
     /// to be found and have nothing to patch.
     private func startContentThumbnails(for newItems: [Item]) {
-        for item in newItems {
-            switch item.payload {
-            case let .batch(children):
-                startContentThumbnails(for: children)
-            case let .file(url):
-                guard !item.hasContentThumbnail,
-                      let kind = Self.contentThumbnailKind(for: url) else { continue }
-                patchContentThumbnail(for: url, id: item.id, kind: kind)
-            default:
-                continue
-            }
+        // A pile may already have a cover while individual children still need frames.
+        for tile in Item.Walk(newItems) where !tile.hasContentThumbnail {
+            guard case let .file(url) = tile.payload, let kind = Self.contentThumbnailKind(for: url) else { continue }
+            patchContentThumbnail(for: url, id: tile.id, kind: kind)
         }
     }
 
@@ -1976,17 +1981,18 @@ final class ShelfService: ObservableObject {
     }
 
     private func imageItem(for image: NSImage) -> Item? {
-        let icon = ImageThumbnailer.thumbnail(for: image, pointSize: Self.contentThumbnailPointSize)
-            ?? symbol("photo")
-        if let png = autoreleasepool(invoking: { () -> Data? in
-            guard let tiff = image.tiffRepresentation,
-                  let rep = NSBitmapImageRep(data: tiff) else { return nil }
-            return rep.representation(using: .png, properties: [:])
-        }), let url = storePayloadData(png, fileExtension: "png") {
-            return Item(payload: .file(url), title: L10n.shared.s.shelfItemImage, icon: icon,
-                       isImage: true, hasContentThumbnail: true, bookmark: ShelfFileResolution.bookmark(for: url))
+        func encodePNG() -> Data? {
+            image.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }?
+                .representation(using: .png, properties: [:])
         }
-        return nil
+
+        let preview = ImageThumbnailer.thumbnail(for: image, pointSize: Self.contentThumbnailPointSize)
+            ?? symbol("photo")
+        guard let data = autoreleasepool(invoking: encodePNG),
+              let stored = storePayloadData(data, fileExtension: "png") else { return nil }
+
+        return Item(payload: .file(stored), title: L10n.shared.s.shelfItemImage, icon: preview,
+                    isImage: true, hasContentThumbnail: true, bookmark: ShelfFileResolution.bookmark(for: stored))
     }
 
     private func gifItem(for data: Data) -> Item? {
@@ -2235,14 +2241,19 @@ final class ShelfService: ObservableObject {
     }
 
     private func discardOwnedPayloads(in removed: [Item]) {
-        let candidates = removed.flatMap { ownedPayloadURLs(in: $0) }
-        let referencedPaths = Set(items.flatMap { ownedPayloadURLs(in: $0) }
-            .map { $0.standardizedFileURL.path })
+        let candidates = removed.flatMap { ownedPayloadURLs(in: $0) }.map {
+            (url: $0, path: $0.standardizedFileURL.path)
+        }
+        guard !candidates.isEmpty else { return }
+
+        let retained = items.reduce(into: Set<String>()) { paths, item in
+            for url in ownedPayloadURLs(in: item) { paths.insert(url.standardizedFileURL.path) }
+        }
         let discardablePaths = ShelfPersistenceSupport.discardablePayloadPaths(
-            candidatePaths: candidates.map { $0.standardizedFileURL.path },
-            referencedPaths: referencedPaths)
-        for url in candidates where discardablePaths.contains(url.standardizedFileURL.path) {
-            try? FileManager.default.removeItem(at: url)
+            candidatePaths: candidates.map(\.path), referencedPaths: retained)
+        // Compare canonical paths, but unlink the original entries in removal order.
+        for candidate in candidates where discardablePaths.contains(candidate.path) {
+            try? FileManager.default.removeItem(at: candidate.url)
         }
     }
 
@@ -2508,20 +2519,24 @@ final class ShelfService: ObservableObject {
     /// background queue, and a payload pasted between the snapshot and the
     /// enumeration must not be deleted out from under its fresh item.
     private func sweepOwnedFiles(keeping keptPaths: Set<String>, writtenBefore cutoff: Date) {
-        let fm = FileManager.default
-        if let store = Self.storeDirectory,
-           let entries = try? fm.contentsOfDirectory(at: store,
-                                                     includingPropertiesForKeys: [.contentModificationDateKey]) {
-            for url in entries where !ShelfPersistenceSupport.containsKeptFile(under: url.path, keptPaths: keptPaths) {
-                let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
-                    .contentModificationDate ?? .distantPast
-                if modified < cutoff {
-                    try? fm.removeItem(at: url)
-                }
-            }
+        // Both temp locations still need attention when the store is unavailable.
+        defer {
+            cleanTemporaryFiles(keeping: keptPaths, writtenBefore: cutoff)
+            cleanLegacyTemporaryFiles()
         }
-        cleanTemporaryFiles(keeping: keptPaths, writtenBefore: cutoff)
-        cleanLegacyTemporaryFiles()
+
+        let manager = FileManager.default
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+        guard let store = Self.storeDirectory,
+              let entries = try? manager.contentsOfDirectory(at: store, includingPropertiesForKeys: Array(keys))
+        else { return }
+
+        for entry in entries {
+            guard !ShelfPersistenceSupport.containsKeptFile(under: entry.path, keptPaths: keptPaths) else { continue }
+            let attributes = try? entry.resourceValues(forKeys: keys)
+            guard (attributes?.contentModificationDate ?? .distantPast) < cutoff else { continue }
+            try? manager.removeItem(at: entry)
+        }
     }
 
     // MARK: - Panel

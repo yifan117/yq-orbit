@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20: Decide attribution separately from exclusion and rotate the observation window once.
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import Combine
@@ -80,23 +81,28 @@ final class ClipboardIgnoredApps: ObservableObject {
         guard historyIsRunning != running else { return }
         historyIsRunning = running
         if running {
-            guard activationObserver == nil else { return }
-            candidates = Self.frontmostBundleID().map { [$0] } ?? []
-            activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.didActivateApplicationNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] notification in
-                guard let app = notification
-                    .userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                    let bundleID = app.bundleIdentifier else { return }
-                self?.candidates.insert(bundleID)
-            }
-        } else if let activationObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
-            self.activationObserver = nil
-            candidates = []
-            historyPanelWasKey = false
+            startTrackingActivations()
+            return
+        }
+
+        guard let token = activationObserver else { return }
+        NSWorkspace.shared.notificationCenter.removeObserver(token)
+        activationObserver = nil
+        candidates.removeAll()
+        historyPanelWasKey = false
+    }
+
+    private func startTrackingActivations() {
+        guard activationObserver == nil else { return }
+        candidates = []
+        if let current = Self.frontmostBundleID() { candidates.insert(current) }
+
+        let center = NSWorkspace.shared.notificationCenter
+        activationObserver = center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] event in
+            let application = event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if let id = application?.bundleIdentifier { self?.candidates.insert(id) }
         }
     }
 

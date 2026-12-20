@@ -150,15 +150,19 @@ enum FinderNewFileService {
     }
 
     private static func handle(_ request: FinderNewFileRequest) {
-        guard !quitting, enabled, extensionEnabled,
-              let id = request.customID ?? request.kind?.itemID,
-              let item = items.first(where: { $0.id == id && $0.isEnabled }),
-              replayGuard.accept(request), let ticket = io.ticket else { return }
-        if let directory = request.directory {
-            enqueueCreation(of: item, in: directory, ticket: ticket)
-        } else {
-            chooseDirectory(for: item, ticket: ticket)
+        guard let item = requestedItem(for: request) else { return }
+        // Consume a validated request once, even if I/O has just suspended.
+        guard replayGuard.accept(request), let ticket = io.ticket else { return }
+        switch request.directory {
+        case let directory?: enqueueCreation(of: item, in: directory, ticket: ticket)
+        case nil: chooseDirectory(for: item, ticket: ticket)
         }
+    }
+
+    private static func requestedItem(for request: FinderNewFileRequest) -> FinderNewFileItem? {
+        guard !quitting, enabled, extensionEnabled else { return nil }
+        guard let id = request.customID ?? request.kind?.itemID else { return nil }
+        return items.first { $0.id == id && $0.isEnabled }
     }
 
     private static func cancelDestinationPanel() {

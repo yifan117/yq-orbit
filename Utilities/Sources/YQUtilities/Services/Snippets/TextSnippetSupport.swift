@@ -475,19 +475,19 @@ enum TextSnippetSupport {
     static func resolvedTimeZoneIdentifier(for query: String,
                                            matches: [String]? = nil) -> String? {
         guard !query.isEmpty else { return nil }
-        let normalizedQuery = normalizedTimeZoneText(query)
-        if let identifier = TimeZone.knownTimeZoneIdentifiers.first(where: {
-            normalizedTimeZoneText($0) == normalizedQuery
-        }) {
-            return identifier
+        let needle = normalizedTimeZoneText(query)
+        func exact(_ spelling: String) -> Bool {
+            normalizedTimeZoneText(spelling) == needle
         }
-        if let abbreviation = TimeZone.abbreviationDictionary.first(where: {
-            normalizedTimeZoneText($0.key) == normalizedQuery
-        }) {
-            return abbreviation.value
-        }
-        let candidates = matches ?? matchingTimeZoneIdentifiers(for: query)
-        return candidates.count == 1 ? candidates.first : nil
+
+        // A supplied picker list only controls the fallback. A full name
+        // or abbreviation remains authoritative even when the list is empty.
+        let named = TimeZone.knownTimeZoneIdentifiers.first(where: exact)
+            ?? TimeZone.abbreviationDictionary.first { exact($0.key) }?.value
+        if let named { return named }
+        let results = matches ?? matchingTimeZoneIdentifiers(for: query)
+        guard results.count == 1 else { return nil }
+        return results.first
     }
 
     struct DetectedDateToken: Equatable {

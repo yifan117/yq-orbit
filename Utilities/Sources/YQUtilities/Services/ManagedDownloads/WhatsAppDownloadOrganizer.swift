@@ -125,20 +125,22 @@ final class WhatsAppDownloadOrganizer: ObservableObject {
 
     @discardableResult
     func setDestination(_ url: URL?) -> Bool {
-        guard let root = downloadsURL else { return false }
-        if let url {
-            let destination = url.standardizedFileURL
-            guard destination.path != root.standardizedFileURL.path else { return false }
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: destination.path, isDirectory: &isDirectory),
-                  isDirectory.boolValue else { return false }
-            UserDefaults.standard.set(destination.path,
-                                      forKey: DefaultsKey.whatsAppOrganizerDestinationPath)
-        } else {
-            UserDefaults.standard.set("", forKey: DefaultsKey.whatsAppOrganizerDestinationPath)
-        }
+        guard let root = downloadsURL, let path = Self.destinationSetting(url, relativeTo: root)
+        else { return false }
+        UserDefaults.standard.set(path, forKey: DefaultsKey.whatsAppOrganizerDestinationPath)
         syncWithPreferences()
         return true
+    }
+
+    // The empty preference selects the default folder. A rejected choice
+    // leaves both the saved preference and the current watcher untouched.
+    private static func destinationSetting(_ url: URL?, relativeTo root: URL) -> String? {
+        guard let url else { return "" }
+        let path = url.standardizedFileURL.path
+        guard path != root.standardizedFileURL.path else { return nil }
+        var folder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &folder) else { return nil }
+        return folder.boolValue ? path : nil
     }
 
     func runNow() {

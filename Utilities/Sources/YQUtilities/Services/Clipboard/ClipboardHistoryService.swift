@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20: Rework paste planning, ordered reuse, capture decisions and durable save completion.
+// Modified by YQ Software Solutions on 2026-12-20.
 
 import AppKit
 import Carbon.HIToolbox
@@ -225,35 +226,40 @@ final class ClipboardHistoryService: ObservableObject {
                                    paste: (expected: Int, request: ClipboardHistoryPasteRequest,
                                            isCurrent: () -> Bool)? = nil,
                                    completion: @escaping (Int?) -> Void) {
-        guard !copyInFlight, let write = Self.plannedWrite(for: list) else {
+        guard !copyInFlight, let plan = Self.plannedWrite(for: list) else {
             completion(nil)
             return
         }
+
+        func publish(isExpired: () -> Bool) -> ClipboardHistoryWriteResult? {
+            let board = NSPasteboard.general
+            guard let paste else { return plan.write(to: board, isExpired: isExpired) }
+            return plan.writeForPaste(
+                to: board, expected: paste.expected,
+                isCurrent: { TransientPaste.confirmOnMain(paste.isCurrent) },
+                isCancelled: { isExpired() || !paste.request.isValid }
+            )
+        }
+
         copyInFlight = true
-        GeneralPasteboardAccess.shared.async(timeout: Self.pasteboardTimeout, { isExpired -> ClipboardHistoryWriteResult? in
-            if let paste {
-                return write.writeForPaste(to: NSPasteboard.general, expected: paste.expected,
-                                           isCurrent: { TransientPaste.confirmOnMain(paste.isCurrent) },
-                                           isCancelled: { isExpired() || !paste.request.isValid })
-            }
-            return write.write(to: NSPasteboard.general, isExpired: isExpired)
-        }, then: { result in
-            completion(result?.succeeded == true ? result?.changeCount : nil)
+        GeneralPasteboardAccess.shared.async(timeout: Self.pasteboardTimeout, publish, then: { result in
+            completion(result.flatMap { $0.succeeded ? $0.changeCount : nil })
         }, didFinish: { [weak self] result in
-            guard let self else { return }
-            self.copyInFlight = false
-            // Consume our mutation even if result delivery already expired.
-            // This also excludes a partial write whose required format failed.
-            if let result {
-                self.lastChangeCount = max(self.lastChangeCount, result.changeCount)
-                // The poll will skip this count. A failed or expired claim
-                // must not leave the previous copy in the menu bar.
-                if let paste, self.lastChangeCount == result.changeCount,
-                   !result.succeeded || !paste.request.isValid {
-                    self.latestPasteboardEntry = nil
-                }
-            }
+            self?.finishHistoryWrite(result, request: paste?.request)
         })
+    }
+
+    // Delivery can time out while a provider still owns the lane. Only the
+    // actual finish releases admission and accounts for partial writes.
+    private func finishHistoryWrite(_ result: ClipboardHistoryWriteResult?,
+                                    request: ClipboardHistoryPasteRequest?) {
+        copyInFlight = false
+        guard let result, result.changeCount >= lastChangeCount else { return }
+        lastChangeCount = result.changeCount
+        // A newer capture owns its preview, even when this request expired.
+        if let request, !result.succeeded || !request.isValid {
+            latestPasteboardEntry = nil
+        }
     }
 
     /// What to put on the pasteboard once it is cleared, or nil when the
@@ -960,22 +966,23 @@ final class ClipboardHistoryService: ObservableObject {
 
     private static func copiedPNGImage(from pasteboard: NSPasteboard)
         -> (data: Data, width: Int, height: Int)? {
-        let png = pasteboard.data(forType: .png)
-        guard let source = png ?? pasteboard.data(forType: .tiff),
-              source.count <= (png == nil ? maxRawImageBytes : maxImageBytes),
-              let rep = NSBitmapImageRep(data: source),
-              rep.pixelsWide > 0, rep.pixelsHigh > 0
-        else { return nil }
-        let data: Data
-        if let png {
-            data = png
-        } else if let converted = rep.representation(using: .png, properties: [:]) {
-            data = converted
-        } else {
-            return nil
+        func bitmap(_ bytes: Data, limit: Int) -> NSBitmapImageRep? {
+            guard bytes.count <= limit, let image = NSBitmapImageRep(data: bytes),
+                  image.pixelsWide > 0, image.pixelsHigh > 0 else { return nil }
+            return image
         }
-        guard data.count <= maxImageBytes else { return nil }
-        return (data, rep.pixelsWide, rep.pixelsHigh)
+
+        // Keep original PNG bytes for deduplication. TIFF is an alternative
+        // only when no PNG was supplied, never a retry for a rejected PNG.
+        if let png = pasteboard.data(forType: .png) {
+            guard let image = bitmap(png, limit: maxImageBytes) else { return nil }
+            return (png, image.pixelsWide, image.pixelsHigh)
+        }
+        guard let tiff = pasteboard.data(forType: .tiff),
+              let image = bitmap(tiff, limit: maxRawImageBytes),
+              let png = image.representation(using: .png, properties: [:]),
+              png.count <= maxImageBytes else { return nil }
+        return (png, image.pixelsWide, image.pixelsHigh)
     }
 
     private func promoteImage(_ image: (data: Data, width: Int, height: Int), source: String?,
@@ -1092,18 +1099,13 @@ final class ClipboardHistoryService: ObservableObject {
 
     private func moveDestination(for entry: ClipboardHistoryEntry,
                                  _ direction: ClipboardHistoryMoveDirection) -> Int? {
-        let groupIndices = entries.indices.filter { entries[$0].isPinned == entry.isPinned }
-        guard let groupPosition = groupIndices.firstIndex(where: { entries[$0].id == entry.id }) else {
-            return nil
-        }
+        // Slices preserve the indices used by move, even for interleaved groups.
+        func sameGroup(_ row: ClipboardHistoryEntry) -> Bool { row.isPinned == entry.isPinned }
+        guard let current = entries.firstIndex(where: { sameGroup($0) && $0.id == entry.id })
+        else { return nil }
         switch direction {
-        case .up:
-            guard groupPosition > groupIndices.startIndex else { return nil }
-            return groupIndices[groupIndices.index(before: groupPosition)]
-        case .down:
-            let next = groupIndices.index(after: groupPosition)
-            guard next < groupIndices.endIndex else { return nil }
-            return groupIndices[next]
+        case .up: return entries[..<current].lastIndex(where: sameGroup)
+        case .down: return entries[(current + 1)...].firstIndex(where: sameGroup)
         }
     }
 
@@ -1402,23 +1404,27 @@ final class ClipboardHistoryService: ObservableObject {
     func hideHistoryWindow(forPlainPaste: Bool = false) {
         if !forPlainPaste { invalidatePlainPaste() }
         cancelSearch(on: .quick)
-        // What was copied in the panel is read now, as the panel's, so a copy
-        // made right after in the app behind is credited to that app.
-        if !forPlainPaste, panel?.isVisible == true { captureIfChanged(historyPanelClosing: true) }
+        // Attribute the last copy before removing the panel from view.
+        if !forPlainPaste, panel?.isVisible == true {
+            captureIfChanged(historyPanelClosing: true)
+        }
         removeKeyMonitor()
         removeDismissMonitors()
-        // Ordering out keeps an open confirmation attached, and it would come
-        // back with its old count the next time the window opens.
-        if let panel, let sheet = panel.attachedSheet { panel.endSheet(sheet) }
-        if let panel, panel.isVisible, quickLayout == .cards,
-           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            if !shelfIsSlidingOut { slideShelf(panel, in: false) }
-        } else {
+        defer { clearQuickBatchSelection() }
+
+        // End any confirmation before deciding how to dismiss the shelf.
+        if let panel, let sheet = panel.attachedSheet {
+            panel.endSheet(sheet)
+        }
+        guard let panel, panel.isVisible, quickLayout == .cards,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             shelfSlideGeneration += 1
             panel?.orderOut(nil)
             shelfDidLeave()
+            return
         }
-        clearQuickBatchSelection()
+        guard !shelfIsSlidingOut else { return }
+        slideShelf(panel, in: false)
     }
 
     func rememberPasteTarget() {
@@ -1836,37 +1842,41 @@ final class ClipboardHistoryService: ObservableObject {
 
     private func installDismissMonitors(for panel: NSPanel) {
         removeDismissMonitors()
-        let mouseEvents: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseEvents) { [weak self, weak panel] event in
-            guard let self, let panel, panel.isVisible else { return event }
-            // The note dialog is app-modal: clicks in it are no click outside.
-            if !Self.window(event.window, belongsTo: panel), !Self.mouseIsInside(panel),
-               NSApp.modalWindow == nil {
-                self.hideHistoryWindow()
-            }
-            return event
-        }
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseEvents) { [weak self, weak panel] event in
-            guard let self, let panel, panel.isVisible else { return }
-            if event.windowNumber != panel.windowNumber, !Self.mouseIsInside(panel),
-               // Every key on the Accessibility Keyboard is a click outside this
-               // panel. Dismissing on those makes the panel impossible to type into.
-               !AssistiveKeyboard.ownsCocoaPoint(NSEvent.mouseLocation) {
-                self.hideHistoryWindow()
-            }
-        }
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            guard let self,
-                  let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.bundleIdentifier != Bundle.main.bundleIdentifier,
-                  app.bundleIdentifier != AssistiveKeyboard.bundleID
-            else { return }
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let handleClick = { [weak self, weak panel] (event: NSEvent, local: Bool) in
+            guard let self, let panel, panel.isVisible,
+                  Self.isDismissClick(event, local: local, panel: panel) else { return }
             self.hideHistoryWindow()
         }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { event in
+            handleClick(event, true)
+            return event
+        }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { event in
+            handleClick(event, false)
+        }
+
+        let center = NSWorkspace.shared.notificationCenter
+        activationObserver = center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let self,
+                  let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            else { return }
+            let id = app.bundleIdentifier
+            if id == Bundle.main.bundleIdentifier || id == AssistiveKeyboard.bundleID { return }
+            self.hideHistoryWindow()
+        }
+    }
+
+    private static func isDismissClick(_ event: NSEvent, local: Bool, panel: NSPanel) -> Bool {
+        if local {
+            // Owned previews and the modal note editor are part of the interaction.
+            return !window(event.window, belongsTo: panel) && !mouseIsInside(panel) && NSApp.modalWindow == nil
+        }
+        // A click on the Accessibility Keyboard can be typing into the panel.
+        return event.windowNumber != panel.windowNumber && !mouseIsInside(panel)
+            && !AssistiveKeyboard.ownsCocoaPoint(NSEvent.mouseLocation)
     }
 
     private static func mouseIsInside(_ panel: NSPanel) -> Bool {
@@ -2111,20 +2121,22 @@ enum ClipboardImageStore {
     }
 
     static func imageDimensions(atPath path: String) -> (width: Int, height: Int)? {
-        guard isImageFile(atPath: path) else { return nil }
-        let url = URL(fileURLWithPath: path)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        guard isImageFile(atPath: path),
+              let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         else { return nil }
-        guard let rawWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
-              let rawHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-              rawWidth > 0, rawHeight > 0
-        else { return nil }
-        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
-        if (5...8).contains(orientation) {
-            return (rawHeight, rawWidth)
+
+        func pixels(_ axis: CFString) -> Int? {
+            guard let number = metadata[axis] as? NSNumber, number.intValue > 0 else { return nil }
+            return number.intValue
         }
-        return (rawWidth, rawHeight)
+        guard let width = pixels(kCGImagePropertyPixelWidth),
+              let height = pixels(kCGImagePropertyPixelHeight) else { return nil }
+        let code = (metadata[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
+        switch CGImagePropertyOrientation(rawValue: code) {
+        case .left, .right, .leftMirrored, .rightMirrored: return (height, width)
+        default: return (width, height)
+        }
     }
 
     static func imageDimensionsLabel(atPath path: String) -> String? {
@@ -2139,17 +2151,21 @@ enum ClipboardImageStore {
     }
 
     static func cleanup(keeping names: Set<String>, filePaths: Set<String>) {
-        for path in fileIconPaths where !filePaths.contains(path) {
-            fileIcons.removeObject(forKey: path as NSString)
-        }
-        fileIconPaths.formIntersection(filePaths)
+        // File icons do not depend on the availability of the image store.
+        let obsolete = fileIconPaths.subtracting(filePaths)
+        for path in obsolete { fileIcons.removeObject(forKey: path as NSString) }
+        fileIconPaths.subtract(obsolete)
+
+        let manager = FileManager.default
         guard let directory,
-              let files = try? FileManager.default.contentsOfDirectory(at: directory,
-                                                                       includingPropertiesForKeys: nil)
+              let contents = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         else { return }
-        for file in files where !names.contains(file.lastPathComponent) {
-            try? FileManager.default.removeItem(at: file)
-            thumbnails.removeValue(for: key(for: .stored(name: file.lastPathComponent)))
+        for file in contents {
+            let name = file.lastPathComponent
+            guard !names.contains(name) else { continue }
+            // Retire the preview even if the file has to be swept again later.
+            try? manager.removeItem(at: file)
+            thumbnails.removeValue(for: key(for: .stored(name: name)))
         }
     }
 }

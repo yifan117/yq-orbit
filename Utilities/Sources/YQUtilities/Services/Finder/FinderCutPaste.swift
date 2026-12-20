@@ -620,19 +620,22 @@ final class FinderCutPaste: ObservableObject {
     /// folder), so the caller can watch the destination grow.
     private static func move(_ src: URL, into dir: URL, fm: FileManager,
                              willCopy: (URL) -> Void = { _ in }) -> MoveOutcome {
-        // A no-op move (already in the destination) counts as success.
-        if src.deletingLastPathComponent().standardizedFileURL.path == dir.standardizedFileURL.path {
-            return .moved
-        }
+        // Resolve a no-op before probing the source. A repeated request to
+        // the same folder succeeds without creating a progress watcher.
+        let parent = src.deletingLastPathComponent().standardizedFileURL
+        guard parent.path != dir.standardizedFileURL.path else { return .moved }
         guard fm.fileExists(atPath: src.path) else { return .failed }
-        let dest = uniqueDestination(for: src.lastPathComponent, in: dir, fm: fm)
-        willCopy(dest)
+
+        let target = uniqueDestination(for: src.lastPathComponent, in: dir, fm: fm)
         do {
-            try fm.moveItem(at: src, to: dest)
-            return .moved
+            willCopy(target)
+            try fm.moveItem(at: src, to: target)
+        } catch where CutPastePrivilegeSupport.needsPrivileges(error) {
+            return .needsPrivileges
         } catch {
-            return CutPastePrivilegeSupport.needsPrivileges(error) ? .needsPrivileges : .failed
+            return .failed
         }
+        return .moved
     }
 
     /// Appends " 2", " 3"… before the extension when a name already exists,

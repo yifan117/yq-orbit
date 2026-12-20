@@ -11,22 +11,21 @@ enum FinderNewFileToolbarRecovery {
     /// the steps shown in settings.
     static func restore(completion: @escaping (Bool) -> Void) {
         let workspace = NSWorkspace.shared
-        guard let url = workspace.urlForApplication(withBundleIdentifier: "com.apple.finder") else {
-            DispatchQueue.main.async { completion(false) }
-            return
-        }
-        let title = FeatureStrings.finderNewFile(L10n.shared.language).title
-        workspace.openApplication(at: url, configuration: .init()) { finder, _ in
-            guard let finder, AXIsProcessTrusted() else {
-                DispatchQueue.main.async {
-                    workspace.open(FileManager.default.homeDirectoryForCurrentUser)
-                    completion(false)
-                }
-                return
+        func finish(_ restored: Bool, showFolder: Bool = false) {
+            DispatchQueue.main.async {
+                if showFolder { workspace.open(FileManager.default.homeDirectoryForCurrentUser) }
+                completion(restored)
             }
+        }
+
+        guard let finderURL = workspace.urlForApplication(withBundleIdentifier: "com.apple.finder")
+        else { return finish(false) }
+        let title = FeatureStrings.finderNewFile(L10n.shared.language).title
+        workspace.openApplication(at: finderURL, configuration: .init()) { finder, _ in
+            guard let finder, AXIsProcessTrusted() else { return finish(false, showFolder: true) }
             DispatchQueue.global(qos: .userInitiated).async {
-                let restored = FinderNewFileService.extensionEnabled && restore(in: finder, title: title)
-                DispatchQueue.main.async { completion(restored) }
+                guard FinderNewFileService.extensionEnabled else { return finish(false) }
+                finish(restore(in: finder, title: title))
             }
         }
     }
