@@ -987,32 +987,39 @@ final class MixingAudioSource: @unchecked Sendable {
     }
 
     func readFrames(into buffer: UnsafeMutablePointer<Int16>, frameCount: Int) {
-        lock.lock()
-        let lanes = Array(resamplers.values)
-        lock.unlock()
-
+        // Lane ownership can change while the feed queue renders this block.
+        let lanes = lock.withLock { Array(resamplers.values) }
         let samples = frameCount * 2
-        if mixBus.count < samples {
-            mixBus = [Float](repeating: 0, count: samples)
-            laneBus = [Float](repeating: 0, count: samples)
+        if samples > mixBus.count {
+            mixBus = .init(repeating: 0, count: samples)
+        }
+        if lanes.count > 1 && samples > laneBus.count {
+            laneBus = .init(repeating: 0, count: samples)
         }
 
-        mixBus.withUnsafeMutableBufferPointer { mix in
-            guard let mixBase = mix.baseAddress else { return }
-            for index in 0..<samples { mixBase[index] = 0 }
-
-            laneBus.withUnsafeMutableBufferPointer { lane in
-                guard let laneBase = lane.baseAddress else { return }
-                for resampler in lanes {
-                    resampler.read(into: laneBase, frameCount: frameCount)
-                    for index in 0..<samples { mixBase[index] += laneBase[index] }
+        mixBus.withUnsafeMutableBufferPointer { bus in
+            guard let mix = bus.baseAddress else { return }
+            // Every read fills the whole block, including silence on underrun.
+            // A single app therefore needs neither a scratch copy nor a sum.
+            if let first = lanes.first {
+                first.read(into: mix, frameCount: frameCount)
+            } else {
+                mix.update(repeating: 0, count: samples)
+            }
+            if lanes.count > 1 {
+                laneBus.withUnsafeMutableBufferPointer { scratch in
+                    guard let input = scratch.baseAddress else { return }
+                    for lane in lanes.dropFirst() {
+                        lane.read(into: input, frameCount: frameCount)
+                        for i in 0..<samples { mix[i] += input[i] }
+                    }
                 }
             }
-            limiter.process(mixBase, frames: frameCount, channels: 2, release: limiterRelease)
 
-            for index in 0..<samples {
-                let scaled = mixBase[index] * 32_767
-                buffer[index] = Int16(max(-32_768, min(32_767, scaled)))
+            // Even with no lanes the limiter may still have delayed audio.
+            limiter.process(mix, frames: frameCount, channels: 2, release: limiterRelease)
+            for i in 0..<samples {
+                buffer[i] = Int16(max(-32_768, min(32_767, mix[i] * 32_767)))
             }
         }
     }
@@ -1114,25 +1121,32 @@ final class AirPlayRenderer: @unchecked Sendable {
     private let targetLookahead = 0.75
 
     private func provide() {
-        if watch.shouldReport(failed: renderer.status == .failed, ready: renderer.isReadyForMoreMediaData,
-                              playing: CMTimeGetSeconds(synchronizer.currentTime()) > 0.1,
-                              now: ProcessInfo.processInfo.systemUptime) {
-            let failure = onFailure
-            DispatchQueue.main.async { failure?() }
+        checkRendererHealth()
+        let clock = synchronizer.currentTime()
+        if CMTimeCompare(nextPTS, clock) < 0 {
+            // Skip late chunks and leave a 50 ms cushion for the first new one.
+            let lead = CMTime(value: CMTimeValue(sampleRate * 0.05), timescale: CMTimeScale(sampleRate))
+            nextPTS = CMTimeAdd(clock, lead)
         }
-        // A feed that fell behind the playback clock would enqueue late
-        // chunks back to back; restart the timeline just ahead of it instead.
-        let now = synchronizer.currentTime()
-        if CMTimeCompare(nextPTS, now) < 0 {
-            nextPTS = CMTimeAdd(now, CMTime(value: CMTimeValue(sampleRate * 0.05), timescale: CMTimeScale(sampleRate)))
-        }
-        while renderer.isReadyForMoreMediaData {
-            let lookahead = CMTimeGetSeconds(CMTimeSubtract(nextPTS, synchronizer.currentTime()))
-            if lookahead > targetLookahead { break }
 
-            guard let buffer = makeSampleBuffer() else { break }
-            renderer.enqueue(buffer)
+        // Recheck both clocks after each enqueue. An indeterminate distance
+        // doesn't establish that we've exceeded the lookahead.
+        while renderer.isReadyForMoreMediaData {
+            let distance = CMTimeSubtract(nextPTS, synchronizer.currentTime())
+            if CMTimeGetSeconds(distance) > targetLookahead { return }
+            guard let chunk = makeSampleBuffer() else { return }
+            renderer.enqueue(chunk)
         }
+    }
+
+    private func checkRendererHealth() {
+        let report = watch.shouldReport(
+            failed: renderer.status == .failed,
+            ready: renderer.isReadyForMoreMediaData,
+            playing: CMTimeGetSeconds(synchronizer.currentTime()) > 0.1,
+            now: ProcessInfo.processInfo.systemUptime)
+        guard report else { return }
+        DispatchQueue.main.async { [onFailure] in onFailure?() }
     }
 
     private func makeSampleBuffer() -> CMSampleBuffer? {
@@ -1182,35 +1196,36 @@ extension AirPlayRouteManager: AVRoutePickerViewDelegate {
     }
 
     func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
-        let generation = pickerGeneration
-        // A picker already replaced, its window gone, leaves the flag to the
-        // one presenting now.
-        let isCurrent = routePickerView === fallbackPicker
-        if isCurrent {
-            // Asynchronously, so AppKit finishes tearing the picker down first.
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.fallbackPicker === routePickerView else { return }
-                self.fallbackWindow?.orderOut(nil)
-                self.fallbackWindow = nil
-                self.fallbackPicker = nil
-            }
+        // Even a replaced picker may have initiated a connection.
+        guard routePickerView === fallbackPicker else {
+            refreshAfterRouteSelection()
+            return
         }
+
+        let generation = pickerGeneration
+        // Let AppKit finish dismissal before retiring this particular window.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.fallbackPicker === routePickerView else { return }
+            self.fallbackWindow?.orderOut(nil)
+            self.fallbackWindow = nil
+            self.fallbackPicker = nil
+        }
+        refreshAfterRouteSelection()
+
+        // Ignore the dismissing click without clearing a newer presentation.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard self?.pickerGeneration == generation else { return }
+            Self.isPresentingPicker = false
+        }
+    }
+
+    private func refreshAfterRouteSelection() {
         refreshActiveDevice()
-        // Choosing a speaker completes about a second after the picker closes.
-        // The context's notifications normally report it; a few bounded checks
-        // cover a connection that finishes without one. Only after the picker
-        // was used, so nothing runs while AirPlay sits unused.
+        // Some connections finish after dismissal without a context notification.
         for delay in [1.0, 2.5, 5.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.refreshActiveDevice()
             }
-        }
-        // Stays set a moment, so the click that closed the list does not also
-        // close the panel. A list opened again meanwhile keeps it set.
-        guard isCurrent else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self, self.pickerGeneration == generation else { return }
-            Self.isPresentingPicker = false
         }
     }
 }

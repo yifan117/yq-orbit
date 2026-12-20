@@ -127,24 +127,27 @@ final class MusicLaunchBlocker: ObservableObject {
 
     private func openReplacementIfConfigured(startingPlayback: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastReplacementLaunch > 1.0 else { return }
+        guard now - lastReplacementLaunch > 1 else { return }
+        // Consume the launch window even when the configured app is unavailable.
         lastReplacementLaunch = now
+        guard let destination = Self.replacementApplicationURL() else { return }
 
-        let path = UserDefaults.standard.string(forKey: DefaultsKey.musicBlockReplacementPath) ?? ""
-        guard !path.isEmpty else { return }
-        let url = URL(fileURLWithPath: path)
-        // The replacement must never be the app being blocked, or the two
-        // settings would chase each other in a launch-and-kill loop.
-        guard let replacementID = Bundle(url: url)?.bundleIdentifier,
-              !Self.blockedBundleIDs.contains(replacementID),
-              FileManager.default.fileExists(atPath: url.path) else { return }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { app, _ in
-            // Play/Pause asked for music, not just a window.
-            guard startingPlayback, self.isEnabled,
-                  UserDefaults.standard.bool(forKey: DefaultsKey.musicBlockPlayReplacement),
-                  let app else { return }
-            MusicReplacementPlayback.start(app)
+        let options = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.openApplication(at: destination, configuration: options) { app, _ in
+            // Preferences can change while Launch Services starts the player.
+            guard startingPlayback && self.isEnabled else { return }
+            let play = UserDefaults.standard.bool(forKey: DefaultsKey.musicBlockPlayReplacement)
+            if play, let app { MusicReplacementPlayback.start(app) }
         }
+    }
+
+    private static func replacementApplicationURL() -> URL? {
+        guard let path = UserDefaults.standard.string(forKey: DefaultsKey.musicBlockReplacementPath),
+              !path.isEmpty else { return nil }
+        let candidate = URL(fileURLWithPath: path)
+        // Opening another blocked player would start a launch-and-kill loop.
+        guard let id = Bundle(url: candidate)?.bundleIdentifier, !blockedBundleIDs.contains(id) else { return nil }
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
     }
 
     private func installMediaKeyTap() {
@@ -254,24 +257,28 @@ private enum MusicReplacementPlayback {
                              to app: NSRunningApplication, attemptsLeft: Int) {
         guard !app.isTerminated else { return }
         let target = NSAppleEventDescriptor(processIdentifier: app.processIdentifier)
-        // Consent is asked once per app, right after the key that needs it;
-        // a refusal leaves the app opened, as before.
-        var status = Int(AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, true))
-        if status == Int(noErr) {
-            let event = NSAppleEventDescriptor(eventClass: command.eventClass, eventID: command.eventID,
-                                               targetDescriptor: target,
-                                               returnID: AEReturnID(kAutoGenerateReturnID),
-                                               transactionID: AETransactionID(kAnyTransactionID))
-            do {
-                _ = try event.sendEvent(options: [.waitForReply, .neverInteract, .dontRecord], timeout: 2)
-                return
-            } catch {
-                status = (error as NSError).code
-            }
-        }
-        guard attemptsLeft > 1, MusicLaunchSupport.playbackNeverArrived(status) else { return }
+        guard let error = playbackFailure(command, target: target),
+              attemptsLeft > 1, MusicLaunchSupport.playbackNeverArrived(error) else { return }
         queue.asyncAfter(deadline: .now() + 0.5) {
             send(command, to: app, attemptsLeft: attemptsLeft - 1)
+        }
+    }
+
+    /// A refused permission leaves the player open. Only a definite delivery
+    /// failure may be retried, since replaying a received command can pause it.
+    private static func playbackFailure(_ command: NotchMusicAutomationCapabilities.Event,
+                                        target: NSAppleEventDescriptor) -> Int? {
+        let permission = AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, true)
+        guard permission == noErr else { return Int(permission) }
+        let event = NSAppleEventDescriptor(eventClass: command.eventClass, eventID: command.eventID,
+                                           targetDescriptor: target,
+                                           returnID: AEReturnID(kAutoGenerateReturnID),
+                                           transactionID: AETransactionID(kAnyTransactionID))
+        do {
+            _ = try event.sendEvent(options: [.waitForReply, .neverInteract, .dontRecord], timeout: 2)
+            return nil
+        } catch {
+            return (error as NSError).code
         }
     }
 }

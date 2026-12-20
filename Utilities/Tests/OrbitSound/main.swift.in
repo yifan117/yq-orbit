@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 YQ Software Solutions
+
+import AudioToolbox
+import Foundation
+
+let suite = TestSuite()
+OrbitSoundRegressionTests.run(suite)
+
+typealias Contract = MixerInputVolumeContract
+typealias HAL = Contract.HAL
+typealias Mic = Contract.MicMuteService
+typealias Keys = Contract.DefaultsKey
+
+HAL.reset()
+let manager = Contract.AudioInputDeviceManager()
+let main = HAL.key(10)
+let channel = HAL.key(10, 1)
+let readOnly = HAL.key(10, 2)
+let virtual = HAL.key(10, 0, kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
+HAL.levels = [virtual: 0.3, main: 0.4, channel: 0.5, readOnly: 0.6, HAL.key(11): 0.8]
+HAL.readOnly = [readOnly]
+HAL.failedListenerKeys = [main]
+manager.updateVolumeListeners(for: 10)
+manager.updateVolumeListeners(for: 10)
+suite.expect(HAL.listenerAdds == [virtual, main, channel] && HAL.listeners == [virtual, channel],
+             "same device keeps partial registrations, skipping read-only channels")
+HAL.listenerFails = true
+manager.updateVolumeListeners(for: 11)
+suite.expect(HAL.listenerRemovals == [virtual, channel] && manager.volumeDeviceID == 11 && HAL.listeners.isEmpty,
+             "only successfully installed listeners retire and failed device remains readable")
+manager.updateVolumeListeners(for: nil)
+suite.expect(manager.volumeDeviceID == nil, "a disconnected device loses read-back ownership")
+
+HAL.streamChannels[10] = [1, 0, 5]
+suite.expect(Mic.readInputChannelCount(of: 10) == 6, "input arrays include every buffer")
+let full = UInt32(MemoryLayout<AudioBufferList>.size + 2 * MemoryLayout<AudioBuffer>.stride)
+for invalid in [0, full - 1, full + 1] {
+    HAL.returnedLayoutBytes[10] = invalid
+    suite.expect(Mic.readInputChannelCount(of: 10) == nil, "reject malformed layout of \(invalid) bytes")
+}
+HAL.streamChannels[10] = []
+HAL.returnedLayoutBytes[10] = UInt32(MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!)
+suite.expect(Mic.readInputChannelCount(of: 10) == 0, "a valid empty header differs from a failed read")
+HAL.streamReadFails = true
+suite.expect(Mic.readInputChannelCount(of: 10) == nil, "failed size query has no channel count")
+
+let prefs = Contract.UserDefaults.standard
+let service = Mic.shared
+prefs.values = [Keys.micMuteActive: true, Keys.micMuteMutedDevices: [String]()]
+var changes: [String] = []
+prefs.afterChange = { key in
+    changes.append(key)
+    service.applyGeneration += 1
+}
+suite.expect(!service.publishActive(false, generation: service.applyGeneration)
+             && changes == [Keys.micMuteReleasePending] && prefs.bool(forKey: Keys.micMuteActive),
+             "a release observer supersedes publication before the active flag changes")
+suite.expect(!service.publishActive(false, generation: service.applyGeneration)
+             && changes == [Keys.micMuteReleasePending, Keys.micMuteActive]
+             && prefs.bool(forKey: Keys.micMuteReleasePending), "a flag observer supersedes final release cleanup")
+prefs.afterChange = nil
+suite.expect(service.publishActive(false, generation: service.applyGeneration)
+             && prefs.object(forKey: Keys.micMuteReleasePending) == nil, "the current generation can finish release")
+
+prefs.writtenKeys = []
+suite.expect(!service.publishActive(true, generation: service.applyGeneration - 1) && prefs.writtenKeys.isEmpty,
+             "an obsolete activation cannot publish")
+suite.expect(service.publishActive(true, generation: service.applyGeneration)
+             && service.publishActive(true, generation: service.applyGeneration)
+             && prefs.writtenKeys == [Keys.micMuteActive], "repeated activation writes once")
+
+let records = [Keys.micMuteSavedVolumes, Keys.micMuteSavedChannelVolumes,
+               Keys.micMuteProtectedChannels, Keys.micMuteSavedControls]
+prefs.values = [Keys.micMuteMutedDevices: ["stay", "gone", "stay"],
+                Keys.micMutePendingLegacyControls: try JSONEncoder().encode(Mic.LegacyDefaultRestore(uid: "gone", gain: 0.7))]
+for key in records { prefs.values[key] = ["gone": 1, "stay": 2] }
+prefs.writtenKeys = []
+Mic.removeRestoreRecords(for: ["gone"])
+Mic.removeRestoreRecords(for: ["gone"])
+suite.expect(prefs.writtenKeys == [Keys.micMuteMutedDevices] + records
+             && prefs.stringArray(forKey: Keys.micMuteMutedDevices) == ["stay", "stay"]
+             && prefs.data(forKey: Keys.micMutePendingLegacyControls) == nil
+             && records.allSatisfy { prefs.values[$0] as? [String: Int] == ["stay": 2] },
+             "removal is selective, ordered and idempotent")
+prefs.values = [:]
+Mic.removeRestoreRecords(for: ["absent"])
+suite.expect(prefs.stringArray(forKey: Keys.micMuteMutedDevices) == [], "explicit empty ownership disables legacy inference")
+AirPlayChecks.run(suite)
+PlaybackChecks.run(suite)
+VolumeChecks.run(suite)
+suite.finish()
+
+enum AppFeature { case mixer, audioPriority, soundOutputSwitcher }
+enum AirPlayRouteManager { static let airPlaySentinelUID = "airplay" }

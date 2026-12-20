@@ -147,16 +147,22 @@ final class MicMuteService: ObservableObject {
     private func publishActive(_ active: Bool, generation: Int) -> Bool {
         guard generation == applyGeneration else { return false }
         let defaults = UserDefaults.standard
-        // A rejected first mute may still owe a restore from the previous cycle.
-        if !active && (hasOutstandingClaims || defaults.bool(forKey: DefaultsKey.micMuteActive)) {
+        let key = DefaultsKey.micMuteActive
+        func writeFlag() -> Bool {
+            if defaults.bool(forKey: key) != active { defaults.set(active, forKey: key) }
+            return generation == applyGeneration
+        }
+        if active { return writeFlag() }
+
+        // Persist the release intent ahead of clearing the flag. Even a
+        // rejected mute can have earlier controls left to restore.
+        if hasOutstandingClaims || defaults.bool(forKey: key) {
             Self.setReleasePending(true)
-            guard generation == applyGeneration else { return false }
         }
-        if defaults.bool(forKey: DefaultsKey.micMuteActive) != active {
-            defaults.set(active, forKey: DefaultsKey.micMuteActive)
-            guard generation == applyGeneration else { return false }
-        }
-        if !active && !hasOutstandingClaims { Self.setReleasePending(false) }
+        guard generation == applyGeneration, writeFlag() else { return false }
+
+        // Read ownership again after observers have seen the flag change.
+        if !hasOutstandingClaims { Self.setReleasePending(false) }
         return generation == applyGeneration
     }
 
@@ -521,18 +527,26 @@ final class MicMuteService: ObservableObject {
 
     private static func removeRestoreRecords(for uids: Set<String>) {
         let defaults = UserDefaults.standard
-        if let uid = pendingLegacyRestore?.uid, uids.contains(uid) {
+        if let owner = pendingLegacyRestore?.uid, uids.contains(owner) {
             defaults.removeObject(forKey: DefaultsKey.micMutePendingLegacyControls)
         }
-        let recorded = defaults.stringArray(forKey: DefaultsKey.micMuteMutedDevices)
-        let remaining = (recorded ?? []).filter { !uids.contains($0) }
-        if remaining != recorded { defaults.set(remaining, forKey: DefaultsKey.micMuteMutedDevices) }
-        for key in [DefaultsKey.micMuteSavedVolumes, DefaultsKey.micMuteSavedChannelVolumes,
-                    DefaultsKey.micMuteProtectedChannels, DefaultsKey.micMuteSavedControls] {
-            if let values = defaults.dictionary(forKey: key), !uids.isDisjoint(with: values.keys) {
-                defaults.set(values.filter { !uids.contains($0.key) }, forKey: key)
-            }
+
+        // An explicit empty owner list suppresses legacy ownership inference.
+        let owners = DefaultsKey.micMuteMutedDevices
+        let recorded = defaults.stringArray(forKey: owners)
+        let retained = (recorded ?? []).filter { !uids.contains($0) }
+        if recorded != retained { defaults.set(retained, forKey: owners) }
+
+        func clearEntries(in key: String) {
+            guard var entries = defaults.dictionary(forKey: key) else { return }
+            let count = entries.count
+            for uid in uids { entries.removeValue(forKey: uid) }
+            if entries.count != count { defaults.set(entries, forKey: key) }
         }
+        clearEntries(in: DefaultsKey.micMuteSavedVolumes)
+        clearEntries(in: DefaultsKey.micMuteSavedChannelVolumes)
+        clearEntries(in: DefaultsKey.micMuteProtectedChannels)
+        clearEntries(in: DefaultsKey.micMuteSavedControls)
     }
 
     private func stopAudioWork() {
@@ -641,20 +655,25 @@ final class MicMuteService: ObservableObject {
         var unconfirmed: Set<String> = []
 
         func retry(in inventory: InputInventory?, claims: [String], controls: [String: [String: Double]]?) -> Self? {
-            // A failed list, stream or UID query can recover without a
-            // notification. A confirmed disconnect still waits for one.
-            guard attempt < 2, inventory?.unresolvedIDs.isEmpty != true else { return nil }
-            let observed = Dictionary(grouping: inputs, by: \.uid)
-            let missing = inputs.filter { input in
-                guard observed[input.uid]?.count == 1, claims.contains(input.uid),
-                      let snapshot = controls?[input.uid], !snapshot.isEmpty,
-                      snapshot.keys.allSatisfy({ MicMuteService.controlAddress($0) != nil }) else { return false }
-                guard let inventory else { return true }
-                // A partial retry defers even a readable input until the
-                // remaining identities can rule out another copy of its UID.
-                return inventory.unresolvedIDs.contains(input.id) || (attempt > 0 && inventory.devices.contains(input))
+            guard attempt < 2, let controls else { return nil }
+            if let inventory, inventory.unresolvedIDs.isEmpty { return nil }
+
+            let owners = Set(claims)
+            let byUID = Dictionary(grouping: inputs, by: \.uid)
+            var deferred = Set<InputDevice>()
+            for (uid, matches) in byUID where owners.contains(uid) {
+                guard matches.count == 1, let input = matches.first,
+                      let saved = controls[uid], !saved.isEmpty,
+                      saved.keys.allSatisfy({ MicMuteService.controlAddress($0) != nil }) else { continue }
+                // On a partial retry a readable device may still have a duplicate
+                // UID among the unresolved inputs. A known disconnect can wait.
+                if let inventory, !inventory.unresolvedIDs.contains(input.id) {
+                    guard attempt > 0, inventory.devices.contains(input) else { continue }
+                }
+                deferred.insert(input)
             }
-            return missing.isEmpty ? nil : Self(inputs: missing, audioGeneration: audioGeneration, attempt: attempt + 1)
+            guard !deferred.isEmpty else { return nil }
+            return Self(inputs: deferred, audioGeneration: audioGeneration, attempt: attempt + 1)
         }
     }
 
@@ -2061,21 +2080,25 @@ final class MicMuteService: ObservableObject {
             mSelector: kAudioDevicePropertyStreamConfiguration,
             mScope: kAudioDevicePropertyScopeInput,
             mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr,
-              size >= UInt32(MemoryLayout<AudioBufferList>.size) else { return nil }
-        let capacity = size
-        let storage = UnsafeMutableRawPointer.allocate(
-            byteCount: Int(capacity), alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { storage.deallocate() }
-        // A route may change between the size query and the read. Validate
-        // the count against the bytes actually returned before walking it.
-        let list = storage.assumingMemoryBound(to: AudioBufferList.self)
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, storage) == noErr, size <= capacity,
-              let offset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers), Int(size) >= offset,
-              Int(list.pointee.mNumberBuffers) <= (Int(size) - offset) / MemoryLayout<AudioBuffer>.stride
-        else { return nil }
-        return UnsafeMutableAudioBufferListPointer(list).reduce(0) { $0 + Int($1.mNumberChannels) }
+        var capacity: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &capacity) == noErr,
+              capacity >= MemoryLayout<AudioBufferList>.size else { return nil }
+
+        return withUnsafeTemporaryAllocation(
+            byteCount: Int(capacity), alignment: MemoryLayout<AudioBufferList>.alignment
+        ) { bytes -> Int? in
+            var received = capacity
+            guard let base = bytes.baseAddress,
+                  AudioObjectGetPropertyData(device, &address, 0, nil, &received, base) == noErr,
+                  received <= capacity else { return nil }
+            // The layout can shrink to just its header between the two calls.
+            guard let header = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers),
+                  Int(received) >= header else { return nil }
+            let slots = (Int(received) - header) / MemoryLayout<AudioBuffer>.stride
+            let list = base.assumingMemoryBound(to: AudioBufferList.self)
+            guard Int(list.pointee.mNumberBuffers) <= slots else { return nil }
+            return UnsafeMutableAudioBufferListPointer(list).reduce(0) { $0 + Int($1.mNumberChannels) }
+        }
     }
 
     private static func muteAddresses(of device: AudioDeviceID, channelCount: Int? = nil) -> [AudioObjectPropertyAddress] {

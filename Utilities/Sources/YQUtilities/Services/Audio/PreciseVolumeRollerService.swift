@@ -107,43 +107,36 @@ final class PreciseVolumeRollerService: ObservableObject {
     }
 
     private func start() {
-        guard AXIsProcessTrusted() else {
-            removeTap()
-            tapFailed = false
+        guard AXIsProcessTrusted() else { return stop() }
+        if let tap {
+            if !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true) }
             return
         }
-        if let tap, !CGEvent.tapIsEnabled(tap: tap) {
-            CGEvent.tapEnable(tap: tap, enable: true)
-        }
-        guard tap == nil else { return }
 
-        let systemDefined = CGEventType(rawValue: CleaningSystemKeyEvent.systemDefinedEventTypeRawValue)!
-        let callback: MainHandledTap.Callback = { _, type, event, userInfo in
-            guard let userInfo else { return Unmanaged.passUnretained(event) }
-            let service = Unmanaged<PreciseVolumeRollerService>
-                .fromOpaque(userInfo)
-                .takeUnretainedValue()
-            return service.handle(type: type, event: event)
-        }
-        guard let created = MainHandledTap.create(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: CGEventMask(1 << systemDefined.rawValue),
-            callback: callback,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else {
+        guard let port = makeVolumeTap() else {
             tapFailed = true
             return
         }
-
-        tap = created
-        source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0)
-        if let source {
-            MainHandledTap.serve(source)
-        }
-        CGEvent.tapEnable(tap: created, enable: true)
+        tap = port
+        source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        MainHandledTap.serve(source)
+        CGEvent.tapEnable(tap: port, enable: true)
         tapFailed = false
+    }
+
+    private func makeVolumeTap() -> CFMachPort? {
+        let eventType = CleaningSystemKeyEvent.systemDefinedEventTypeRawValue
+        return MainHandledTap.create(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: CGEventMask(1) << eventType,
+            callback: { _, type, event, context in
+                guard let context else { return Unmanaged.passUnretained(event) }
+                let owner = Unmanaged<PreciseVolumeRollerService>.fromOpaque(context)
+                return owner.takeUnretainedValue().handle(type: type, event: event)
+            },
+            userInfo: Unmanaged.passUnretained(self).toOpaque())
     }
 
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -313,30 +306,32 @@ final class PreciseVolumeRollerService: ObservableObject {
     private func applyMonitorVolumeKey(_ action: BrightnessSupport.VolumeKeyAction,
                                        target: BrightnessSupport.SpeakerTarget, fine: Bool, step: Int) {
         let mixer = AppVolumeMixer.shared
-        guard mixer.monitorOutput?.target == target else {
+        func discardClick() {
             if feedback?.step == step { feedback = nil }
-            return
         }
         func landed(_ result: AppVolumeMixer.OutputKeyResult) {
-            let applied = result == .applied && mixer.monitorOutput?.target == target
-            if applied { Self.showMonitorFeedback() }
+            guard result == .applied, mixer.monitorOutput?.target == target else { return discardClick() }
+            // Older steps can still update the display. Only the latest owns the click.
+            Self.showMonitorFeedback()
             guard feedback?.step == step else { return }
-            // Like macOS, the mute key clicks only when it unmutes.
-            if applied, action != .toggleMute || mixer.monitorOutput?.muted == false {
-                feedback?.applied = true
-            } else {
+            if action == .toggleMute && mixer.monitorOutput?.muted != false {
                 feedback = nil
+                return
             }
+            feedback?.applied = true
             playFeedbackIfReady()
         }
+
+        guard mixer.monitorOutput?.target == target else { return discardClick() }
         switch action {
-        case let .step(direction):
-            let settings = BrightnessService.shared.monitorVolumeKeySettings
-            mixer.requestOutputStep(level: {
-                settings.requestedLevel(from: $0, direction: direction, fine: fine)
-            }, raises: direction > 0, completion: landed)
         case .toggleMute:
             mixer.requestOutputMuteToggle(completion: landed)
+        case let .step(direction):
+            let settings = BrightnessService.shared.monitorVolumeKeySettings
+            let level = { (current: Double) in
+                settings.requestedLevel(from: current, direction: direction, fine: fine)
+            }
+            mixer.requestOutputStep(level: level, raises: direction > 0, completion: landed)
         }
     }
 
@@ -447,23 +442,25 @@ final class PreciseVolumeRollerService: ObservableObject {
     }
 
     private func playFeedbackIfReady() {
-        guard let feedback, feedback.applied, feedback.released else { return }
-        guard let target = feedback.monitorTarget else {
+        guard let pending = feedback, pending.released && pending.applied else { return }
+        let step = pending.step
+        let target = pending.monitorTarget
+        // Consume this step once, synchronously for local playback or after
+        // confirming a monitor. A later step keeps its own pending click.
+        let finish: (String?) -> Void = { [weak self] uid in
+            guard let self, self.feedback?.step == step else { return }
             self.feedback = nil
-            Self.playVolumeClick()
-            return
+            if let target {
+                guard let uid, AppVolumeMixer.shared.monitorOutput?.target == target else { return }
+                Self.playVolumeClick(on: uid)
+            } else {
+                Self.playVolumeClick()
+            }
         }
-        guard let device = target.deviceID, AppVolumeMixer.shared.monitorOutput?.target == target else {
-            self.feedback = nil
-            return
-        }
-        BrightnessService.shared.confirmDefaultOutputUID(for: device) { [weak self] uid in
-            guard let self, self.feedback?.step == feedback.step else { return }
-            self.feedback = nil
-            guard let uid, AppVolumeMixer.shared.monitorOutput?.target == target else { return }
-            // Keep playback on the confirmed device if the default changes again.
-            Self.playVolumeClick(on: uid)
-        }
+
+        guard let target, let device = target.deviceID,
+              AppVolumeMixer.shared.monitorOutput?.target == target else { return finish(nil) }
+        BrightnessService.shared.confirmDefaultOutputUID(for: device, completion: finish)
     }
 
     private static func postForwardedRelease(_ code: Int32, flags: CGEventFlags) {

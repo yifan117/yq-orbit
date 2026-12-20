@@ -504,21 +504,23 @@ final class AudioInputDeviceManager: ObservableObject {
     }
 
     private func updateVolumeListeners(for deviceID: AudioObjectID?) {
-        guard volumeDeviceID != deviceID else { return }
+        guard deviceID != volumeDeviceID else { return }
         removeVolumeListeners()
-        guard let deviceID else { return }
 
-        // The active device is also needed for explicit read-back when a
-        // driver cannot install notifications.
+        // Explicit read-back still needs the device when all registrations fail.
         volumeDeviceID = deviceID
-        let addresses = Self.mainInputVolumeAddresses() + Self.channelInputVolumeAddresses(for: deviceID)
-        for var address in addresses where Self.isSettable(deviceID, &address) {
-            guard AudioObjectAddPropertyListener(deviceID,
-                                                 &address,
-                                                 Self.volumeListenerCallback,
-                                                 listenerClient) == noErr else { continue }
-            volumeListenerAddresses.append(address)
-        }
+        guard let deviceID else { return }
+        let main = Self.mainInputVolumeAddresses()
+        let channels = Self.channelInputVolumeAddresses(for: deviceID)
+        for address in main { observeInputVolume(address, on: deviceID) }
+        for address in channels { observeInputVolume(address, on: deviceID) }
+    }
+
+    private func observeInputVolume(_ control: AudioObjectPropertyAddress, on device: AudioObjectID) {
+        var address = control
+        guard Self.isSettable(device, &address) else { return }
+        let status = AudioObjectAddPropertyListener(device, &address, Self.volumeListenerCallback, listenerClient)
+        if status == noErr { volumeListenerAddresses.append(address) }
     }
 
     private func removeVolumeListeners() {
