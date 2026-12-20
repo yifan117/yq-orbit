@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // Modified by YQ Software Solutions on 2026-12-20: Rebuild media sizing, rename expansion, profile transfers and file collision handling.
+// YQ modification 2026-12-20 — Validate oriented image dimensions and clear output visibility flags in one path lookup.
 
 import CoreGraphics
 import Darwin
@@ -754,15 +755,18 @@ enum MediaSupport {
     }
 
     static func imageDisplaySize(properties: [CFString: Any]) -> CGSize? {
-        guard let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
-              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
-              width.isFinite, height.isFinite, width > 0, height > 0,
-              width < Double(Int.max), height < Double(Int.max) else { return nil }
-        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-        if 5...8 ~= orientation {
-            return integralImageSize(width: CGFloat(height), height: CGFloat(width))
+        func dimension(_ key: CFString) -> CGFloat? {
+            guard let number = properties[key] as? NSNumber else { return nil }
+            let value = number.doubleValue
+            guard value > 0, value < Double(Int.max) else { return nil }
+            return CGFloat(value)
         }
-        return integralImageSize(width: CGFloat(width), height: CGFloat(height))
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let swapAxes = (5...8).contains(orientation)
+        guard let x = dimension(swapAxes ? kCGImagePropertyPixelHeight : kCGImagePropertyPixelWidth),
+              let y = dimension(swapAxes ? kCGImagePropertyPixelWidth : kCGImagePropertyPixelHeight)
+        else { return nil }
+        return integralImageSize(width: x, height: y)
     }
 
     static func imageRenderSizeIsSafe(_ size: CGSize,
@@ -911,17 +915,12 @@ enum MediaSupport {
         guard shouldForceVisibleOutput(outputURL),
               fileManager.fileExists(atPath: outputURL.path) else { return }
         try? (outputURL as NSURL).setResourceValue(false, forKey: .isHiddenKey)
-        var info = stat()
-        guard outputURL.withUnsafeFileSystemRepresentation({ path in
-            guard let path else { return false }
-            return lstat(path, &info) == 0
-        }) else { return }
-        let flags = UInt32(info.st_flags)
-        let visibleFlags = flags & ~UInt32(UF_HIDDEN)
-        guard visibleFlags != flags else { return }
         outputURL.withUnsafeFileSystemRepresentation { path in
-            guard let path else { return }
-            _ = chflags(path, visibleFlags)
+            var info = stat()
+            guard let path, lstat(path, &info) == 0 else { return }
+            let hidden = UInt32(UF_HIDDEN)
+            guard info.st_flags & hidden != 0 else { return }
+            _ = chflags(path, info.st_flags & ~hidden)
         }
     }
 

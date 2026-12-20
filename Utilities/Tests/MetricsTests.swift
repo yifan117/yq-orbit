@@ -177,6 +177,10 @@ struct MetricsTests {
                 RecorderFastGIFExportTests.run(suite)
                 OrbitTimelineRegressionTests.run(suite)
                 OrbitEffectsRegressionTests.run(suite)
+                OrbitMoviesRegressionTests.run(suite)
+                OrbitEditorsRegressionTests.run(suite)
+                OrbitSamplesRegressionTests.run(suite)
+                OrbitIngestRegressionTests.run(suite)
             }),
             ("command-bar", {
                 CommandBarFeatureTests.run(suite)

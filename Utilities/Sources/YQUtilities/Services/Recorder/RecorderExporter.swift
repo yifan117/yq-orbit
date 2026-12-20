@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Validate one export source, unify writer completion and stream gap frames on demand.
 
 import AVFoundation
 import CoreGraphics
@@ -50,26 +51,32 @@ final class RecorderExporter {
 
     // MARK: - Entry
 
+    private struct Source {
+        let asset: AVURLAsset
+        let track: AVAssetTrack
+        let size: CGSize
+        let frameRate: Int
+
+        static func load(_ url: URL, for edit: RecorderEditDocument) async -> Source? {
+            let movie = AVURLAsset(url: url)
+            guard let track = try? await movie.loadTracks(withMediaType: .video).first,
+                  let length = try? await movie.load(.duration),
+                  edit.trim(duration: length.seconds).duration > 0 else { return nil }
+            let dimensions = (try? await track.load(.naturalSize)) ?? .zero
+            let rotation = (try? await track.load(.preferredTransform)) ?? .identity
+            let size = RecorderSupport.videoGeometry(naturalSize: dimensions, preferredTransform: rotation).size
+            guard size.width > 0, size.height > 0 else { return nil }
+            let rate = await RecorderCaptureRate.frameRate(of: track)
+            return Source(asset: movie, track: track, size: size, frameRate: rate)
+        }
+    }
+
     func export(take: RecorderTakeStore.Take,
                 document: RecorderEditDocument,
                 output: Output,
                 to destination: URL,
                 progress: @escaping (Double) -> Void) async -> Failure? {
-        let asset = AVURLAsset(url: take.videoURL)
-        guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first,
-              let durationTime = try? await asset.load(.duration)
-        else { return .noVideo }
-
-        let duration = CMTimeGetSeconds(durationTime)
-        let trim = document.trim(duration: duration)
-        guard trim.duration > 0 else { return .noVideo }
-        let naturalSize = (try? await videoTrack.load(.naturalSize)) ?? .zero
-        let preferredTransform = (try? await videoTrack.load(.preferredTransform)) ?? .identity
-        let sourceSize = RecorderSupport.videoGeometry(
-            naturalSize: naturalSize,
-            preferredTransform: preferredTransform).size
-        guard sourceSize.width > 0, sourceSize.height > 0 else { return .noVideo }
-        let frameRate = await RecorderCaptureRate.frameRate(of: videoTrack)
+        guard let source = await Source.load(take.videoURL, for: document) else { return .noVideo }
 
         // The file is written beside the destination and only takes its place
         // once it is whole. Save as can be pointed at a recording that already
@@ -80,23 +87,11 @@ final class RecorderExporter {
         let failure: Failure?
         switch output {
         case .video:
-            failure = await exportVideo(asset: asset,
-                                        videoTrack: videoTrack,
-                                        pointerURL: take.pointerURL,
-                                        document: document,
-                                        trim: trim,
-                                        sourceSize: sourceSize,
-                                        frameRate: frameRate,
-                                        to: staged,
-                                        progress: progress)
+            failure = await exportVideo(source, pointerURL: take.pointerURL, document: document,
+                                        to: staged, progress: progress)
         case .gif:
-            failure = await exportGIF(asset: asset,
-                                      videoTrack: videoTrack,
-                                      pointerURL: take.pointerURL,
-                                      document: document,
-                                      sourceSize: sourceSize,
-                                      to: staged,
-                                      progress: progress)
+            failure = await exportGIF(asset: source.asset, videoTrack: source.track, pointerURL: take.pointerURL,
+                                      document: document, sourceSize: source.size, to: staged, progress: progress)
         }
         if let failure { return failure }
         // Finalizing the video or GIF can finish after a cancellation arrives.
@@ -118,88 +113,65 @@ final class RecorderExporter {
         guard RecorderTakeStore.shared.owns(take) else {
             return (nil, .invalidShareArtifact)
         }
-        let asset = AVURLAsset(url: take.videoURL)
-        guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first,
-              let durationTime = try? await asset.load(.duration)
-        else { return (nil, .noVideo) }
-
-        let duration = CMTimeGetSeconds(durationTime)
-        let trim = document.trim(duration: duration)
-        guard trim.duration > 0 else { return (nil, .noVideo) }
-        let naturalSize = (try? await videoTrack.load(.naturalSize)) ?? .zero
-        let preferredTransform = (try? await videoTrack.load(.preferredTransform)) ?? .identity
-        let sourceSize = RecorderSupport.videoGeometry(
-            naturalSize: naturalSize,
-            preferredTransform: preferredTransform).size
-        guard sourceSize.width > 0, sourceSize.height > 0 else {
-            return (nil, .noVideo)
-        }
-        let frameRate = await RecorderCaptureRate.frameRate(of: videoTrack)
+        guard let source = await Source.load(take.videoURL, for: document) else { return (nil, .noVideo) }
         guard let directory = Self.shareDirectory() else { return (nil, .writeFailed) }
         let destination = directory
             .appendingPathComponent(UUID().uuidString, isDirectory: false)
             .appendingPathExtension("mp4")
 
-        var bitRateScale = 1.0
+        var keep = false
+        defer { if !keep { try? FileManager.default.removeItem(at: destination) } }
+        var scale = 1.0
         for _ in 0..<3 {
             try? FileManager.default.removeItem(at: destination)
-            let failure = await exportVideo(asset: asset,
-                                            videoTrack: videoTrack,
-                                            pointerURL: take.pointerURL,
-                                            document: document,
-                                            trim: trim,
-                                            sourceSize: sourceSize,
-                                            frameRate: frameRate,
-                                            sharingBitRateScale: bitRateScale,
-                                            to: destination,
-                                            progress: progress)
-            if let failure {
-                try? FileManager.default.removeItem(at: destination)
-                return (nil, failure)
+            if let error = await exportVideo(source, pointerURL: take.pointerURL, document: document,
+                                             sharingBitRateScale: scale, to: destination, progress: progress) {
+                return (nil, error)
             }
             let bytes = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            if bytes <= RecordingSharingSupport.maximumUploadBytes {
-                guard await Self.isValidShareArtifact(destination, in: directory) else {
-                    try? FileManager.default.removeItem(at: destination)
-                    return (nil, .invalidShareArtifact)
-                }
-                progress(1)
-                return (ShareArtifact(fileURL: destination), nil)
+            if bytes > RecordingSharingSupport.maximumUploadBytes {
+                guard let retry = RecordingSharingSupport.retryScale(current: scale, actualBytes: bytes)
+                else { break }
+                scale = retry
+                continue
             }
-            guard let retry = RecordingSharingSupport.retryScale(current: bitRateScale,
-                                                                  actualBytes: bytes) else {
-                break
+            guard await Self.isValidShareArtifact(destination, in: directory) else {
+                return (nil, .invalidShareArtifact)
             }
-            bitRateScale = retry
+            keep = true
+            progress(1)
+            return (ShareArtifact(fileURL: destination), nil)
         }
-        try? FileManager.default.removeItem(at: destination)
         return (nil, .tooLargeForSharing)
     }
 
     // MARK: - Video
 
-    private func exportVideo(asset: AVURLAsset,
-                             videoTrack: AVAssetTrack,
+    private static func editedTimeline(_ asset: AVAsset, document: RecorderEditDocument,
+                                       duration: Double, audio: Bool) async
+        -> (result: RecorderComposition.Result, picture: AVAssetTrack)? {
+        let spans = document.keptRanges(duration: duration)
+        guard let result = await RecorderComposition.build(from: asset, ranges: spans,
+                                                           includesAudio: audio,
+                                                           playbackSpeed: document.exportTiming.speed),
+              let track = try? await result.asset.loadTracks(withMediaType: .video).first else { return nil }
+        return (result, track)
+    }
+
+    private func exportVideo(_ source: Source,
                              pointerURL: URL,
                              document: RecorderEditDocument,
-                             trim: RecorderSupport.Trim,
-                             sourceSize: CGSize,
-                             frameRate: Int,
                              sharingBitRateScale: Double? = nil,
                              to destination: URL,
                              progress: @escaping (Double) -> Void) async -> Failure? {
+        let asset = source.asset
+        let frameRate = source.frameRate
+        let sourceSize = source.size
         let duration = CMTimeGetSeconds((try? await asset.load(.duration)) ?? .zero)
         let track = RecorderPointerTrack.decoded(try? Data(contentsOf: pointerURL))
-        // The trim and the cuts become one continuous asset first, so the
-        // reader never has to know that a piece was taken out of the middle.
-        let ranges = document.keptRanges(duration: duration)
         let keepsAnyAudio = document.keepsSystemAudio || document.keepsMicrophone
-        guard let result = await RecorderComposition.build(from: asset,
-                                                           ranges: ranges,
-                                                           includesAudio: keepsAnyAudio,
-                                                           playbackSpeed: document.exportTiming.speed),
-              let timelineVideo = try? await result.asset.loadTracks(withMediaType: .video).first
-        else { return .readFailed }
+        guard let (result, timelineVideo) = await Self.editedTimeline(
+            asset, document: document, duration: duration, audio: keepsAnyAudio) else { return .readFailed }
         let timeline = result.asset
         let timelineDuration = (try? await timeline.load(.duration)) ?? .zero
         let audioTracks = (try? await timeline.loadTracks(withMediaType: .audio)) ?? []
@@ -210,25 +182,22 @@ final class RecorderExporter {
                                                     padding: padding,
                                                     aspect: document.resolvedAspect,
                                                     cropsToAspect: style.kind == .none)
-        let regularSize = RecorderSupport.evenSize(CGSize(
-            width: fullCanvas.width * document.resolvedQuality.outputScale,
-            height: fullCanvas.height * document.resolvedQuality.outputScale))
-        let sharingPlan = sharingBitRateScale.flatMap {
-            RecordingSharingSupport.encodingPlan(
-                duration: timelineDuration.seconds,
-                baseSize: regularSize,
-                sourceFrameRate: frameRate,
-                hasAudio: keepsAnyAudio && !audioTracks.isEmpty,
-                bitRateScale: $0)
-        }
-        if sharingBitRateScale != nil, sharingPlan == nil { return .tooLargeForSharing }
-        let outputFrameRate = sharingPlan?.frameRate
-            ?? RecorderSupport.exportFrameRate(captured: frameRate, quality: document.resolvedQuality)
+        let sharingPlan: RecordingSharingSupport.EncodingPlan?
+        let outputFrameRate: Int
         let outputScale: CGFloat
-        if let sharingPlan {
-            outputScale = min(1, min(sharingPlan.size.width / max(1, fullCanvas.width),
-                                     sharingPlan.size.height / max(1, fullCanvas.height)))
+        if let scale = sharingBitRateScale {
+            let size = RecorderSupport.outputSize(source: fullCanvas, quality: document.resolvedQuality)
+            guard let budget = RecordingSharingSupport.encodingPlan(
+                duration: timelineDuration.seconds, baseSize: size, sourceFrameRate: frameRate,
+                hasAudio: keepsAnyAudio && !audioTracks.isEmpty, bitRateScale: scale)
+            else { return .tooLargeForSharing }
+            sharingPlan = budget
+            outputFrameRate = budget.frameRate
+            outputScale = min(1, min(budget.size.width / max(1, fullCanvas.width),
+                                     budget.size.height / max(1, fullCanvas.height)))
         } else {
+            sharingPlan = nil
+            outputFrameRate = RecorderSupport.exportFrameRate(captured: frameRate, quality: document.resolvedQuality)
             outputScale = document.resolvedQuality.outputScale
         }
 
@@ -377,18 +346,14 @@ final class RecorderExporter {
             }
         }
 
-        if cancelled.isCancelled {
+        let wasCancelled = cancelled.isCancelled
+        let status = reader.status
+        guard !wasCancelled, status == .completed else {
             reader.cancelReading()
             writer.cancelWriting()
             try? FileManager.default.removeItem(at: destination)
-            return .cancelled
-        }
-        let readerStatus = reader.status
-        guard readerStatus == .completed else {
-            reader.cancelReading()
-            writer.cancelWriting()
-            try? FileManager.default.removeItem(at: destination)
-            return readerStatus == .failed ? .readFailed : .writeFailed
+            if wasCancelled { return .cancelled }
+            return status == .failed ? .readFailed : .writeFailed
         }
         progress(0.95)
         await writer.finishWriting()
@@ -450,29 +415,13 @@ final class RecorderExporter {
             nonisolated(unsafe) let serializedInput = input
             input.requestMediaDataWhenReady(on: queue) {
                 while serializedInput.isReadyForMoreMediaData {
-                    if cancelled.isCancelled {
-                        if finished.set() {
-                            serializedInput.markAsFinished()
-                            continuation.resume()
-                        }
+                    guard !cancelled.isCancelled, let sample = next(), serializedInput.append(sample) else {
+                        guard finished.set() else { return }
+                        serializedInput.markAsFinished()
+                        continuation.resume()
                         return
                     }
-                    guard let buffer = next() else {
-                        if finished.set() {
-                            serializedInput.markAsFinished()
-                            continuation.resume()
-                        }
-                        return
-                    }
-                    if serializedInput.append(buffer) {
-                        onAppended()
-                    } else {
-                        if finished.set() {
-                            serializedInput.markAsFinished()
-                            continuation.resume()
-                        }
-                        return
-                    }
+                    onAppended()
                 }
             }
         }
@@ -635,34 +584,25 @@ final class RecorderExporter {
 
     private static func isValidShareArtifact(_ url: URL, in directory: URL) async -> Bool {
         guard url.standardizedFileURL.deletingLastPathComponent() == directory.standardizedFileURL,
-              let values = try? url.resourceValues(
-                forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-              values.isRegularFile == true,
-              values.isSymbolicLink != true,
-              let bytes = values.fileSize,
-              bytes > 0,
-              bytes <= RecordingSharingSupport.maximumUploadBytes
-        else { return false }
+              RecordingSharingSupport.uploadSize(of: url) != nil else { return false }
 
         let asset = AVURLAsset(url: url)
-        guard let tracks = try? await asset.load(.tracks),
-              tracks.allSatisfy({ $0.mediaType == .video || $0.mediaType == .audio })
-        else { return false }
-        let video = tracks.filter { $0.mediaType == .video }
-        let audio = tracks.filter { $0.mediaType == .audio }
-        guard video.count == 1, audio.count <= 1,
-              let videoFormats = try? await video[0].load(.formatDescriptions),
-              !videoFormats.isEmpty,
-              videoFormats.allSatisfy({ CMFormatDescriptionGetMediaSubType($0)
-                == kCMVideoCodecType_H264 })
-        else { return false }
-        if let audioTrack = audio.first {
-            guard let audioFormats = try? await audioTrack.load(.formatDescriptions),
-                  !audioFormats.isEmpty,
-                  audioFormats.allSatisfy({ CMFormatDescriptionGetMediaSubType($0)
-                    == kAudioFormatMPEG4AAC })
-            else { return false }
+        guard let tracks = try? await asset.load(.tracks), (1...2).contains(tracks.count) else { return false }
+        var video: AVAssetTrack?
+        var audio: AVAssetTrack?
+        for track in tracks {
+            switch track.mediaType {
+            case .video where video == nil: video = track
+            case .audio where audio == nil: audio = track
+            default: return false
+            }
         }
+        func uses(_ track: AVAssetTrack, _ codec: FourCharCode) async -> Bool {
+            guard let formats = try? await track.load(.formatDescriptions), !formats.isEmpty else { return false }
+            return formats.allSatisfy { CMFormatDescriptionGetMediaSubType($0) == codec }
+        }
+        guard let video, await uses(video, kCMVideoCodecType_H264) else { return false }
+        if let audio { return await uses(audio, kAudioFormatMPEG4AAC) }
         return true
     }
 
@@ -680,17 +620,8 @@ final class RecorderExporter {
                            progress: @escaping (Double) -> Void) async -> Failure? {
         let fps = document.resolvedGIFFrameRate
         let duration = CMTimeGetSeconds((try? await asset.load(.duration)) ?? .zero)
-        // The GIF is the same finished video, sampled: the trim and the cuts
-        // become one continuous asset first, exactly as the video export does,
-        // so a piece taken out of the middle is genuinely absent here too and
-        // the composer is asked for frames on the clock it draws in.
-        let ranges = document.keptRanges(duration: duration)
-        guard let result = await RecorderComposition.build(from: asset,
-                                                           ranges: ranges,
-                                                           includesAudio: false,
-                                                           playbackSpeed: document.exportTiming.speed),
-              let timelineVideo = try? await result.asset.loadTracks(withMediaType: .video).first
-        else { return .readFailed }
+        guard let (result, timelineVideo) = await Self.editedTimeline(
+            asset, document: document, duration: duration, audio: false) else { return .readFailed }
         let timeline = result.asset
         let outputDuration = CMTimeGetSeconds((try? await timeline.load(.duration)) ?? .zero)
         let frameCount = RecorderSupport.gifFrameCount(duration: outputDuration, fps: fps)
@@ -746,69 +677,77 @@ final class RecorderExporter {
         let frameProgress = ProgressThrottle(progress)
         let canUseFastEncoder = canvas.width * canvas.height >= 512 * 512 && canReadDirectly
 
-        func write(useFastEncoder: Bool) async throws -> Failure? {
-            if cancelled.isCancelled { return .cancelled }
-            let workspace = try RecorderGIFWorkspace()
-            defer { workspace.discard() }
-            let writer = try RecorderGIFWriter(url: workspace.fileURL, fps: fps)
-            if useFastEncoder, let fast = RecorderFastGIFWriter(writer: writer, size: canvas,
-                    isCancelled: { [cancelled] in cancelled.isCancelled }) {
-                try await writeFastGIFFrames(fast, timeline: timeline, track: timelineVideo,
-                    composer: composer, canvas: canvas, timing: document.exportTiming,
-                    fps: fps, frameCount: frameCount, progress: frameProgress)
-            } else {
-                // Use the generator as well as ImageIO on fallback. It applies
-                // display geometry, preserves alpha and recovers individual
-                // images after damaged stretches that stop a sequential reader.
-                var previous: CGImage?
-                var missing = 0
-                for index in 0..<frameCount {
-                    if cancelled.isCancelled { return .cancelled }
-                    let seconds = Double(index) / Double(fps)
-                    let time = CMTime(seconds: seconds, preferredTimescale: 600)
-                    let decoded = try? await generator.image(at: time).image
-                    if let frame = decoded ?? previous {
-                        for outputIndex in (index - missing)...index {
-                            if cancelled.isCancelled { return .cancelled }
-                            if let renderContext, let composer {
-                                let editTime = document.exportTiming.sourceTime(forOutputTime: Double(outputIndex) / Double(fps))
-                                let rendered = composer.render(CIImage(cgImage: frame), at: editTime)
-                                guard let picture = renderContext.createCGImage(rendered, from: CGRect(origin: .zero, size: canvas))
-                                else { return .readFailed }
-                                try writer.append(picture)
-                            } else {
-                                try writer.append(frame)
-                            }
-                        }
-                        missing = 0
-                        previous = frame
-                    } else { missing += 1 }
-                    frameProgress.report(min(0.99, Double(index + 1) / Double(frameCount)))
-                }
-                guard previous != nil else { return .readFailed }
+        func fallback(_ writer: RecorderGIFWriter) async throws -> Failure? {
+            var recovery = GIFRecovery<CGImage>()
+            let bounds = CGRect(origin: .zero, size: canvas)
+            for index in 0..<frameCount {
                 if cancelled.isCancelled { return .cancelled }
-                try writer.finish()
+                let time = CMTime(seconds: Double(index) / Double(fps), preferredTimescale: 600)
+                let decoded = try? await generator.image(at: time).image
+                if let batch = recovery.receive(decoded, at: index) {
+                    for slot in batch.positions {
+                        if cancelled.isCancelled { return .cancelled }
+                        guard let renderContext, let composer else {
+                            try writer.append(batch.frame)
+                            continue
+                        }
+                        let seconds = document.exportTiming.sourceTime(forOutputTime: Double(slot) / Double(fps))
+                        let picture = composer.render(CIImage(cgImage: batch.frame), at: seconds)
+                        guard let image = renderContext.createCGImage(picture, from: bounds) else { return .readFailed }
+                        try writer.append(image)
+                    }
+                }
+                frameProgress.report(min(0.99, Double(index + 1) / Double(frameCount)))
             }
+            guard recovery.hasFrames else { return .readFailed }
             if cancelled.isCancelled { return .cancelled }
-            try FileManager.default.copyItem(at: workspace.fileURL, to: destination)
+            try writer.finish()
             return nil
         }
 
-        do {
+        // Each retry gets a fresh workspace, with progress shared across attempts.
+        for fast in canUseFastEncoder ? [true, false] : [false] {
+            if cancelled.isCancelled { return .cancelled }
             do {
-                if let failure = try await write(useFastEncoder: canUseFastEncoder) { return failure }
-            } catch RecorderFastGIFWriter.Failure.unavailable {
-                // The first attempt has released its workspace, decoder and
-                // buffers. The same throttle ignores lower progress on retry.
-                if let failure = try await write(useFastEncoder: false) { return failure }
+                let workspace = try RecorderGIFWorkspace()
+                defer { workspace.discard() }
+                let writer = try RecorderGIFWriter(url: workspace.fileURL, fps: fps)
+                if fast, let encoder = RecorderFastGIFWriter(writer: writer, size: canvas,
+                    isCancelled: { [cancelled] in cancelled.isCancelled }) {
+                    try await writeFastGIFFrames(encoder, timeline: timeline, track: timelineVideo,
+                                                  composer: composer, canvas: canvas, timing: document.exportTiming,
+                                                  fps: fps, frameCount: frameCount, progress: frameProgress)
+                } else if let failure = try await fallback(writer) {
+                    return failure
+                }
+                if cancelled.isCancelled { return .cancelled }
+                try FileManager.default.copyItem(at: workspace.fileURL, to: destination)
+            } catch RecorderFastGIFWriter.Failure.unavailable where fast {
+                continue
+            } catch RecorderFastGIFWriter.Failure.cancelled {
+                return .cancelled
+            } catch {
+                return .writeFailed
             }
-        } catch RecorderFastGIFWriter.Failure.cancelled {
-            return .cancelled
-        } catch {
-            return .writeFailed
+            progress(1)
+            return nil
         }
-        progress(1)
-        return nil
+        return .writeFailed
+    }
+
+    /// Fill leading holes with the first picture, then hold the latest
+    /// decoded picture. Each output position still receives its own edits.
+    struct GIFRecovery<Frame> {
+        private var held: Frame?
+        private var next = 0
+        var hasFrames: Bool { held != nil }
+
+        mutating func receive(_ decoded: Frame?, at index: Int) -> (frame: Frame, positions: Range<Int>)? {
+            if let decoded { held = decoded }
+            guard let held else { return nil }
+            defer { next = index + 1 }
+            return (held, next..<(index + 1))
+        }
     }
 
     private func writeFastGIFFrames(_ writer: RecorderFastGIFWriter, timeline: AVAsset, track: AVAssetTrack,
@@ -832,33 +771,37 @@ final class RecorderExporter {
         let imageTransform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: naturalSize.height)
             .concatenating(geometry.transform)
             .concatenating(CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: geometry.size.height))
-        var currentSample: CMSampleBuffer?
-        var nextSample = frames.copyNextSampleBuffer()
-        for index in 0..<frameCount {
-            let seconds = Double(index) / Double(fps)
-            let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        let resize = CGAffineTransform(scaleX: canvas.width / geometry.size.width,
+                                       y: canvas.height / geometry.size.height)
+        var held: CMSampleBuffer?
+        var ahead = frames.copyNextSampleBuffer()
+        func pixel(at time: CMTime) throws -> CVPixelBuffer {
+            while let candidate = ahead, candidate.presentationTimeStamp <= time {
+                held = candidate
+                ahead = frames.copyNextSampleBuffer()
+                if cancelled.isCancelled { throw RecorderFastGIFWriter.Failure.cancelled }
+            }
+            guard reader.status != .failed, let sample = held,
+                  sample.presentationTimeStamp + sample.duration > time,
+                  let pixel = sample.imageBuffer,
+                  CGFloat(CVPixelBufferGetWidth(pixel)) == naturalSize.width,
+                  CGFloat(CVPixelBufferGetHeight(pixel)) == naturalSize.height
+            else { throw RecorderFastGIFWriter.Failure.unavailable }
+            return pixel
+        }
+        for slot in 0..<frameCount {
             try autoreleasepool {
                 if cancelled.isCancelled { throw RecorderFastGIFWriter.Failure.cancelled }
-                while let sample = nextSample, CMSampleBufferGetPresentationTimeStamp(sample) <= time {
-                    currentSample = sample
-                    nextSample = frames.copyNextSampleBuffer()
-                    if cancelled.isCancelled { throw RecorderFastGIFWriter.Failure.cancelled }
-                }
-                guard reader.status != .failed, let sample = currentSample,
-                      CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(sample),
-                                CMSampleBufferGetDuration(sample)) > time,
-                      let pixel = CMSampleBufferGetImageBuffer(sample),
-                      CGSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel)) == naturalSize
-                else { throw RecorderFastGIFWriter.Failure.unavailable }
-                let source = CIImage(cvPixelBuffer: pixel).transformed(by: imageTransform)
-                let rendered = composer?.render(source, at: timing.sourceTime(forOutputTime: seconds))
-                    ?? source.transformed(by: CGAffineTransform(scaleX: canvas.width / geometry.size.width,
-                                                               y: canvas.height / geometry.size.height))
-                let sourceBytes = CVPixelBufferGetDataSize(pixel)
-                guard sourceBytes > 0 else { throw RecorderFastGIFWriter.Failure.unavailable }
-                try writer.append(rendered, sourceBytes: sourceBytes)
+                let seconds = Double(slot) / Double(fps)
+                let image = try pixel(at: CMTime(seconds: seconds, preferredTimescale: 600))
+                let source = CIImage(cvPixelBuffer: image).transformed(by: imageTransform)
+                let frame = composer?.render(source, at: timing.sourceTime(forOutputTime: seconds))
+                    ?? source.transformed(by: resize)
+                let bytes = CVPixelBufferGetDataSize(image)
+                guard bytes > 0 else { throw RecorderFastGIFWriter.Failure.unavailable }
+                try writer.append(frame, sourceBytes: bytes)
             }
-            progress.report(min(0.99, Double(index + 1) / Double(frameCount)))
+            progress.report(min(0.99, Double(slot + 1) / Double(frameCount)))
         }
         try writer.finish()
     }
@@ -918,7 +861,8 @@ private final class SteadyEnding: @unchecked Sendable {
     private let read: () -> CMSampleBuffer?
     private let readToTheEnd: () -> Bool
     private var last: (frame: CMSampleBuffer, place: Int64)?
-    private var waiting: [CMSampleBuffer] = []
+    private var gap: Range<Int64> = 0..<0
+    private var upcoming: (frame: CMSampleBuffer, place: Int64)?
     private var ended = false
 
     init(timeline: CMTime,
@@ -935,33 +879,34 @@ private final class SteadyEnding: @unchecked Sendable {
     }
 
     func next() -> CMSampleBuffer? {
-        if !waiting.isEmpty { return waiting.removeFirst() }
-        guard !ended else { return nil }
-        guard let frame = read() else {
-            ended = true
-            // Nothing closes a picture whose reader gave up halfway: that
-            // export fails, and its file is not kept.
-            if readToTheEnd() { repeatLast(before: frames) }
-            last = nil
-            return waiting.isEmpty ? nil : waiting.removeFirst()
-        }
-        let time = CMSampleBufferGetPresentationTimeStamp(frame)
-        guard time.isNumeric else { return frame }
-        let place = CMTimeConvertScale(time, timescale: scale, method: .roundHalfAwayFromZero).value
-        repeatLast(before: place)
-        last = (frame, place)
-        guard !waiting.isEmpty else { return frame }
-        waiting.append(frame)
-        return waiting.removeFirst()
-    }
-
-    private func repeatLast(before next: Int64) {
-        guard let last else { return }
-        for place in RecorderExporter.repeatedFrames(after: last.place, before: next, of: frames) {
-            guard let again = RecorderSampleTiming.retimed(last.frame,
-                                                           to: CMTime(value: place, timescale: scale))
-            else { continue }
-            waiting.append(again)
+        // Keep just the two frames bordering a rest. Materialize one
+        // retimed sample per pull, including at the end of the file.
+        while true {
+            if let previous = last, let position = gap.first {
+                gap = gap.dropFirst()
+                let time = CMTime(value: position, timescale: scale)
+                if let copy = RecorderSampleTiming.retimed(previous.frame, to: time) { return copy }
+                continue
+            }
+            if let upcoming {
+                last = upcoming
+                self.upcoming = nil
+                return upcoming.frame
+            }
+            guard !ended else { last = nil; return nil }
+            if let sample = read() {
+                let stamp = CMSampleBufferGetPresentationTimeStamp(sample)
+                guard stamp.isNumeric else { return sample }
+                let index = CMTimeConvertScale(stamp, timescale: scale, method: .roundHalfAwayFromZero).value
+                upcoming = (sample, index)
+            } else {
+                ended = true
+                guard readToTheEnd() else { last = nil; return nil }
+            }
+            if let previous = last {
+                gap = RecorderExporter.repeatedFrames(after: previous.place, before: upcoming?.place ?? frames,
+                                                       of: frames)
+            }
         }
     }
 }

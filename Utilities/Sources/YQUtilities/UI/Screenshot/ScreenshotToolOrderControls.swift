@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Separated shortcut validation from feedback and grouped keyboard context subscriptions.
 
 import AppKit
 import SwiftUI
@@ -178,33 +179,38 @@ struct ScreenshotToolOrderControls: View {
     /// binding in place and says who owns the key.
     private func assign(_ shortcut: GlobalShortcut?, to tool: ScreenshotSupport.Tool,
                         capsLockOn: Bool = false) {
-        let digit = shortcut.flatMap { ScreenshotSupport.Tool.shortcutDigit($0, capsLockOn: capsLockOn) }
-        if let shortcut, digit == nil, let rejection = ScreenshotSupport.Tool.bindingRejection(
-            for: shortcut, excluding: tool, bindingsRaw: bindingsRaw,
-            roleConflict: { GlobalShortcutRole.conflict(for: $0, excluding: nil) },
-            windowLayoutConflict: { WindowLayoutService.shared.shortcutConflictTitle($0) },
-            systemConflict: { $0.conflictsWithSystemShortcut }) {
-            let reason: String
-            switch rejection {
-            case .reserved:
-                reason = strings.toolShortcutReserved
-            case .tool(let other):
-                reason = String(format: l10n.s.shortcutConflictFormat, other.screenshotTitle(strings))
-            case .role(let role):
-                reason = String(format: l10n.s.shortcutConflictFormat, role.title(l10n.s))
-            case .windowLayout(let title):
-                reason = String(format: l10n.s.shortcutConflictFormat, title)
-            case .system:
-                reason = String(format: l10n.s.shortcutConflictFormat, "macOS")
+        typealias Tool = ScreenshotSupport.Tool
+        let digit = shortcut.flatMap { Tool.shortcutDigit($0, capsLockOn: capsLockOn) }
+        if let shortcut, digit == nil {
+            let conflict = Tool.bindingRejection(
+                for: shortcut, excluding: tool, bindingsRaw: bindingsRaw,
+                roleConflict: { GlobalShortcutRole.conflict(for: $0, excluding: nil) },
+                windowLayoutConflict: { WindowLayoutService.shared.shortcutConflictTitle($0) },
+                systemConflict: { $0.conflictsWithSystemShortcut })
+            if let conflict {
+                let title = tool.screenshotTitle(strings)
+                errorText = "\(title) · \(shortcut.displayString)\n\(explanation(for: conflict))"
+                return
             }
-            errorText = tool.screenshotTitle(strings) + " · " + shortcut.displayString + "\n" + reason
-            return
         }
-        let assignment = ScreenshotSupport.Tool.assigningBinding(
-            shortcut, digit: digit, to: tool, orderRaw: orderRaw, bindingsRaw: bindingsRaw)
-        orderRaw = assignment.orderRaw
-        bindingsRaw = assignment.bindingsRaw
+
+        let result = Tool.assigningBinding(shortcut, digit: digit, to: tool,
+                                           orderRaw: orderRaw, bindingsRaw: bindingsRaw)
+        orderRaw = result.orderRaw
+        bindingsRaw = result.bindingsRaw
         errorText = nil
+    }
+
+    private func explanation(for conflict: ScreenshotSupport.Tool.BindingRejection) -> String {
+        let owner: String
+        switch conflict {
+        case .reserved: return strings.toolShortcutReserved
+        case .system: owner = "macOS"
+        case .windowLayout(let title): owner = title
+        case .role(let role): owner = role.title(l10n.s)
+        case .tool(let other): owner = other.screenshotTitle(strings)
+        }
+        return String(format: l10n.s.shortcutConflictFormat, owner)
     }
 
     private func persist(_ order: [ScreenshotSupport.Tool]) {
@@ -226,12 +232,17 @@ final class ScreenshotShortcutContext: ObservableObject {
             self?.updateCapsLock(event.modifierFlags)
             return event
         }
-        observers.append(NotificationCenter.default.addObserver(
-            forName: GlobalShortcut.keyboardLayoutDidChange, object: nil, queue: .main
-        ) { [weak self] _ in self?.objectWillChange.send() })
-        observers.append(NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.updateCapsLock(NSEvent.modifierFlags) })
+        let notifications = [GlobalShortcut.keyboardLayoutDidChange, NSApplication.didBecomeActiveNotification]
+        guard observers.isEmpty else { return }
+        observers = notifications.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                if name == GlobalShortcut.keyboardLayoutDidChange {
+                    self?.objectWillChange.send()
+                } else {
+                    self?.updateCapsLock(NSEvent.modifierFlags)
+                }
+            }
+        }
     }
 
     private func updateCapsLock(_ flags: NSEvent.ModifierFlags) {

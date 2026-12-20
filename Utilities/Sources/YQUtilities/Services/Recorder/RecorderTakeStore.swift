@@ -279,31 +279,38 @@ final class RecorderTakeStore: @unchecked Sendable {
     }
 
     func saveAudio(_ take: Take, to destination: URL) async throws {
+        func outsideRecordings(_ directory: URL) -> Bool {
+            guard let root else { return false }
+            let base = root.resolvingSymlinksInPath().path
+            let path = directory.resolvingSymlinksInPath().path
+            if path.caseInsensitiveCompare(base) == .orderedSame { return false }
+            return !path.lowercased().hasPrefix(base.lowercased() + "/")
+        }
+
         let descriptor = try lease(take)
         defer { close(descriptor) }
         guard await audioStatus(take) == .audio else { throw CocoaError(.fileReadCorruptFile) }
-        let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath().path
-        guard let recordings = root?.resolvingSymlinksInPath().path,
-              owns(take), destination.isFileURL,
-              destination.pathExtension.lowercased() == take.videoURL.pathExtension,
-              parent.caseInsensitiveCompare(recordings) != .orderedSame,
-              !parent.lowercased().hasPrefix(recordings.lowercased() + "/")
-        else { throw CocoaError(.fileWriteInvalidFileName) }
+        let master = take.videoURL
+        guard owns(take), destination.isFileURL,
+              destination.pathExtension.lowercased() == master.pathExtension,
+              outsideRecordings(destination.deletingLastPathComponent()) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
 
-        let stagingFolder = RecorderSupport.stagingURL(for: destination)
-        try manager.createDirectory(at: stagingFolder, withIntermediateDirectories: false,
+        // Stage beside the destination so exclusive publication is a single
+        // rename even when the private recording lives on another volume.
+        let folder = RecorderSupport.stagingURL(for: destination)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false,
                                     attributes: [.posixPermissions: 0o700])
-        defer { try? manager.removeItem(at: stagingFolder) }
-        let staged = stagingFolder.appendingPathComponent(destination.lastPathComponent)
-        try manager.copyItem(at: take.videoURL, to: staged)
-        // Same-volume publication never clobbers an item that appeared after
-        // the caller picked its destination.
-        guard renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+        defer { try? manager.removeItem(at: folder) }
+        let copy = folder.appendingPathComponent(destination.lastPathComponent)
+        try manager.copyItem(at: master, to: copy)
+        if renamex_np(copy.path, destination.path, UInt32(RENAME_EXCL)) != 0 {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        // The published copy belongs to the user. If the original could not
-        // be removed, report failure and retain both copies.
-        try manager.removeItem(at: take.videoURL)
+
+        // Report a failed master removal without rolling back the saved copy.
+        try manager.removeItem(at: master)
         try? manager.removeItem(at: take.folder)
     }
 

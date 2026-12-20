@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Separate stream configuration from startup and share cancellation cleanup.
 
 import AVFoundation
 import AppKit
@@ -90,6 +91,65 @@ final class RecorderCaptureEngine: NSObject {
         }
         guard let filter = preparedFilter else { return .noContent }
 
+        let configuration = Self.configuration(for: region, frameRate: frameRate, capturesSystemAudio: capturesSystemAudio)
+        let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+        var outputs: [SCStreamOutputType] = []
+        if region != nil { outputs.append(.screen) }
+        if capturesSystemAudio { outputs.append(.audio) }
+        do {
+            for type in outputs { try stream.addStreamOutput(self, type: type, sampleHandlerQueue: queue) }
+            guard !isCancelled(), reserve(stream) else { return .streamFailed }
+            willStartCapture(CMClockGetTime(CMClockGetHostTimeClock()))
+            try await stream.startCapture()
+        } catch {
+            let failure = Self.failure(for: error)
+            await abandon(stream)
+            return failure
+        }
+        guard !isCancelled() else {
+            await abandon(stream)
+            return .streamFailed
+        }
+        let running = lifecycleLock.withLock { self.stream === stream && lifecycle.didStart() }
+        if running { return nil }
+        await drain(stream)
+        return .streamFailed
+    }
+
+    private func reserve(_ candidate: SCStream) -> Bool {
+        lifecycleLock.withLock {
+            guard stream == nil, lifecycle.beginStart() else { return false }
+            stream = candidate
+            return true
+        }
+    }
+
+    private func abandon(_ candidate: SCStream) async {
+        lifecycleLock.withLock {
+            lifecycle.stop()
+            if stream === candidate { stream = nil }
+        }
+        await drain(candidate)
+    }
+
+    func stop() async {
+        let active = lifecycleLock.withLock { () -> SCStream? in
+            lifecycle.stop()
+            defer { stream = nil }
+            return stream
+        }
+        await drain(active)
+    }
+
+    private func drain(_ active: SCStream?) async {
+        try? await active?.stopCapture()
+        // A callback already admitted by the lifecycle must reach the
+        // writer before the session enqueues its final barrier.
+        queue.sync {}
+    }
+
+    private static func configuration(for region: RecorderSupport.Region?, frameRate: Int,
+                                      capturesSystemAudio: Bool) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         if let region {
             configuration.width = Int(region.pixelRect.width)
@@ -114,7 +174,7 @@ final class RecorderCaptureEngine: NSObject {
             configuration.ignoreShadowsDisplay = true
             configuration.ignoreShadowsSingleWindow = true
             if region.windowID == nil {
-                configuration.sourceRect = Self.sourceRect(for: region)
+                configuration.sourceRect = region.displayPointRect
             }
         } else {
             // A legitimate display filter, but no screen output or video encoder.
@@ -131,72 +191,7 @@ final class RecorderCaptureEngine: NSObject {
             configuration.excludesCurrentProcessAudio = true
         }
 
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        do {
-            if region != nil {
-                try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-            }
-            if capturesSystemAudio {
-                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
-            }
-            guard !isCancelled() else { return .streamFailed }
-            let willStart = lifecycleLock.withLock { () -> Bool in
-                guard self.stream == nil, lifecycle.beginStart() else { return false }
-                self.stream = stream
-                return true
-            }
-            guard willStart else { return .streamFailed }
-            willStartCapture(CMClockGetTime(CMClockGetHostTimeClock()))
-            try await stream.startCapture()
-        } catch {
-            let failure = Self.failure(for: error)
-            lifecycleLock.withLock {
-                lifecycle.stop()
-                if self.stream === stream { self.stream = nil }
-            }
-            await stopAndDrain(stream)
-            return failure
-        }
-
-        if isCancelled() {
-            lifecycleLock.withLock {
-                lifecycle.stop()
-                if self.stream === stream { self.stream = nil }
-            }
-            await stopAndDrain(stream)
-            return .streamFailed
-        }
-
-        let didStart = lifecycleLock.withLock { () -> Bool in
-            guard self.stream === stream, lifecycle.didStart() else { return false }
-            return true
-        }
-        guard didStart else {
-            await stopAndDrain(stream)
-            return .streamFailed
-        }
-        return nil
-    }
-
-    /// Stops the stream and waits for it, so the writer can finish knowing no
-    /// further buffer is on its way.
-    func stop() async {
-        let stream = lifecycleLock.withLock { () -> SCStream? in
-            lifecycle.stop()
-            let stream = self.stream
-            self.stream = nil
-            return stream
-        }
-        if let stream { try? await stream.stopCapture() }
-        // A callback may already have passed its lifecycle check. Draining its
-        // serial queue makes it enqueue into the writer before the session's
-        // own writer barrier and finalization.
-        queue.sync {}
-    }
-
-    private func stopAndDrain(_ stream: SCStream) async {
-        try? await stream.stopCapture()
-        queue.sync {}
+        return configuration
     }
 
     // MARK: - Filter
@@ -224,18 +219,6 @@ final class RecorderCaptureEngine: NSObject {
                                excludingApplications: [ownApplication],
                                exceptingWindows: ordinaryWindows)
     }
-
-    /// The recorded area inside the display, in points with a top-left origin,
-    /// which is the space ScreenCaptureKit reads `sourceRect` in.
-    private static func sourceRect(for region: RecorderSupport.Region) -> CGRect {
-        let scale = region.scale > 0 ? region.scale : 1
-        return CGRect(x: region.pixelRect.origin.x / scale,
-                      y: region.pixelRect.origin.y / scale,
-                      width: region.pixelRect.width / scale,
-                      height: region.pixelRect.height / scale)
-    }
-
-    // MARK: - Errors
 
     private static func failure(for error: Error) -> RecorderFailure {
         let nsError = error as NSError

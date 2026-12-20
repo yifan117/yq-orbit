@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Adopted shared export actions while retaining hundredth-speed rounding on Done.
 
 import SwiftUI
 
@@ -86,18 +87,10 @@ struct RecorderExportSpeedControl: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack {
-                    Spacer()
-                    Button(FeatureStrings.recorder(l10n.language).cancelButton, role: .cancel) {
-                        isPresented = false
-                    }
-                    Button(FeatureStrings.screenshot(l10n.language).done) {
-                        var next = model.document
-                        next.exportSpeed = (draftSpeed * 100).rounded() / 100
-                        model.document = next
-                        isPresented = false
-                    }
-                    .keyboardShortcut(.defaultAction)
+                RecorderExportActions(presented: $isPresented,
+                                      cancel: FeatureStrings.recorder(l10n.language).cancelButton,
+                                      done: FeatureStrings.screenshot(l10n.language).done) {
+                    model.document.exportSpeed = (draftSpeed * 100).rounded() / 100
                 }
             }
             .padding(18)

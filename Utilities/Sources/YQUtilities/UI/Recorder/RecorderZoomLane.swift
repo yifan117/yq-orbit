@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Rebuilt lane drag transitions, streaming snap selection and block drawing.
 
 import AppKit
 import SwiftUI
@@ -59,14 +60,14 @@ struct RecorderZoomLane: NSViewRepresentable {
         private var items: [Item] { model?.laneItems(kind) ?? [] }
         private var selectedID: UUID? { model?.laneSelection(kind) }
 
-        private enum Mode {
+        private enum Interaction {
             case idle
-            case pressed(id: UUID?, at: CGPoint, edge: RecorderTimeline.Edge?)
-            case moving(id: UUID, grabOffset: Double)
-            case resizing(id: UUID, edge: RecorderTimeline.Edge)
+            case empty
+            case armed(UUID, origin: CGFloat, edge: RecorderTimeline.Edge?)
+            case dragging(UUID, edge: RecorderTimeline.Edge?, offset: Double)
         }
 
-        private var mode: Mode = .idle
+        private var interaction: Interaction = .idle
         private var hoverX: CGFloat?
         private var tracking: NSTrackingArea?
 
@@ -114,40 +115,43 @@ struct RecorderZoomLane: NSViewRepresentable {
             return CGRect(x: start, y: 2, width: max(6, end - start), height: bounds.height - 4)
         }
 
-        private func segment(at point: CGPoint) -> (segment: Item,
-                                                    edge: RecorderTimeline.Edge?)? {
-            for segment in items {
-                let frame = rect(for: segment)
-                let grab = min(Self.edgeHit, frame.width * 0.4)
-                guard frame.insetBy(dx: -2, dy: 0).contains(point) else { continue }
-                if point.x <= frame.minX + grab { return (segment, .start) }
-                if point.x >= frame.maxX - grab { return (segment, .end) }
-                return (segment, nil)
+        private func segment(at point: CGPoint) -> (segment: Item, edge: RecorderTimeline.Edge?)? {
+            // Earlier items have priority where the two-point hit areas overlap.
+            for item in items {
+                let box = rect(for: item)
+                if !box.insetBy(dx: -2, dy: 0).contains(point) { continue }
+                let reach = min(Self.edgeHit, box.width * 0.4)
+                let body = (box.minX + reach)...(box.maxX - reach)
+                switch point.x {
+                case ...body.lowerBound: return (item, .start)
+                case body.upperBound...: return (item, .end)
+                default: return (item, nil)
+                }
             }
             return nil
         }
 
-        /// The nearest thing worth landing on, in screen distance so it feels
-        /// the same whatever the recording's length.
         private func snapped(_ time: Double, ignoring id: UUID?) -> Double {
             guard let model else { return time }
-            var targets: [Double] = [0, duration, model.sourceTime]
-            targets.append(contentsOf: model.pointerTrack.clicks.filter(\.isDown).map(\.time))
-            for segment in items where segment.id != id {
-                targets.append(segment.start)
-                targets.append(segment.end)
+            // A strict improvement preserves priority on ties. Visit candidates
+            // directly so a long recording needs no temporary click array.
+            var radius = Double(Self.snapPoints / max(1, bounds.width)) * duration
+            var result = time
+            func consider(_ candidate: Double) {
+                let gap = abs(candidate - time)
+                guard gap < radius else { return }
+                result = candidate
+                radius = gap
             }
-            let tolerance = Double(Self.snapPoints / max(1, bounds.width)) * duration
-            var best = time
-            var bestDistance = tolerance
-            for target in targets {
-                let distance = abs(target - time)
-                if distance < bestDistance {
-                    bestDistance = distance
-                    best = target
-                }
+            consider(0)
+            consider(duration)
+            consider(model.sourceTime)
+            for click in model.pointerTrack.clicks where click.isDown { consider(click.time) }
+            for item in items where item.id != id {
+                consider(item.start)
+                consider(item.end)
             }
-            return best
+            return result
         }
 
         // MARK: - Mouse
@@ -175,58 +179,51 @@ struct RecorderZoomLane: NSViewRepresentable {
             window?.makeFirstResponder(self)
             let point = convert(event.locationInWindow, from: nil)
             if let hit = segment(at: point) {
-                model?.selectLaneItem(kind, id: hit.segment.id)
-                mode = .pressed(id: hit.segment.id, at: point, edge: hit.edge)
+                let id = hit.segment.id
+                model?.selectLaneItem(kind, id: id)
+                interaction = .armed(id, origin: point.x, edge: hit.edge)
             } else {
-                mode = .pressed(id: nil, at: point, edge: nil)
+                interaction = .empty
             }
             needsDisplay = true
         }
 
         override func mouseDragged(with event: NSEvent) {
             guard let model else { return }
-            let point = convert(event.locationInWindow, from: nil)
-            switch mode {
-            case .idle:
-                return
-            case .pressed(let id, let origin, let edge):
-                let travelled = abs(point.x - origin.x)
-                guard let id, let segment = items.first(where: { $0.id == id }) else { return }
-                if let edge, travelled >= Self.resizeThreshold {
-                    mode = .resizing(id: id, edge: edge)
-                } else if edge == nil, travelled >= Self.moveThreshold {
-                    NSCursor.closedHand.set()
-                    mode = .moving(id: id, grabOffset: time(for: origin.x) - segment.start)
-                } else {
-                    return
-                }
-                mouseDragged(with: event)
-            case .moving(let id, let offset):
-                let wanted = snapped(time(for: point.x) - offset, ignoring: id)
-                model.moveLaneItem(kind, id: id, to: wanted)
-            case .resizing(let id, let edge):
-                let wanted = snapped(time(for: point.x), ignoring: id)
-                model.resizeLaneItem(kind, id: id, edge: edge, to: wanted)
+            let x = convert(event.locationInWindow, from: nil).x
+            if case let .armed(id, origin, edge) = interaction {
+                let threshold = edge == nil ? Self.moveThreshold : Self.resizeThreshold
+                guard abs(x - origin) >= threshold,
+                      let item = items.first(where: { $0.id == id }) else { return }
+                let offset = edge == nil ? time(for: origin) - item.start : 0
+                if edge == nil { NSCursor.closedHand.set() }
+                interaction = .dragging(id, edge: edge, offset: offset)
+            }
+
+            // Apply the threshold-crossing event itself without replaying it.
+            guard case let .dragging(id, edge, offset) = interaction else { return }
+            let target = snapped(time(for: x) - offset, ignoring: id)
+            if let edge {
+                model.resizeLaneItem(kind, id: id, edge: edge, to: target)
+            } else {
+                model.moveLaneItem(kind, id: id, to: target)
             }
             needsDisplay = true
         }
 
         override func mouseUp(with event: NSEvent) {
-            let point = convert(event.locationInWindow, from: nil)
-            if case .pressed(let id, _, _) = mode, id == nil {
-                if selectedID != nil {
-                    // Something is selected: the first click on empty lane is
-                    // how you put it down, the way clicking away works
-                    // everywhere else. The next one adds.
-                    model?.selectLaneItem(kind, id: nil)
-                } else {
-                    // A click on empty lane is how a block is born, which is
-                    // the one thing the empty state has to teach.
-                    model?.addLaneItem(kind, at: snapped(time(for: point.x), ignoring: nil))
-                }
+            switch interaction {
+            case .empty where selectedID != nil:
+                model?.selectLaneItem(kind, id: nil)
+            case .empty:
+                let x = convert(event.locationInWindow, from: nil).x
+                model?.addLaneItem(kind, at: snapped(time(for: x), ignoring: nil))
+            case .dragging(_, edge: nil, offset: _):
+                NSCursor.openHand.set()
+            default:
+                break
             }
-            if case .moving = mode { NSCursor.openHand.set() }
-            mode = .idle
+            interaction = .idle
             model?.commitZoomEdit()
             needsDisplay = true
         }
@@ -275,54 +272,17 @@ struct RecorderZoomLane: NSViewRepresentable {
             }
 
             let accent: NSColor
+            let ramp: Double
             switch kind {
-            case .zoom: accent = NSColor(UtilityStyle.peach)
-            case .text: accent = .systemPurple
-            case .image: accent = .systemOrange
-            case .blur: accent = .systemTeal
+            case .zoom: (accent, ramp) = (NSColor(UtilityStyle.peach), RecorderMotion.zoomRampIn)
+            case .text: (accent, ramp) = (.systemPurple, RecorderTextOverlay.fade)
+            case .image: (accent, ramp) = (.systemOrange, RecorderImageOverlay.fade)
+            case .blur: (accent, ramp) = (.systemTeal, 0)
             }
-            for segment in segments {
-                let frame = rect(for: segment)
-                let path = CGPath(roundedRect: frame, cornerWidth: radius,
-                                  cornerHeight: radius, transform: nil)
-                context.addPath(path)
-                context.setFillColor(accent.withAlphaComponent(0.22).cgColor)
-                context.fillPath()
-
-                // The hold reads brighter than the two ramps, so a block shows
-                // its own easing without anything having to explain it. A blur
-                // has no ramp: it is either hiding something or it is not.
-                let ramp: Double
-                switch kind {
-                case .zoom: ramp = RecorderMotion.zoomRampIn
-                case .text: ramp = RecorderTextOverlay.fade
-                case .image: ramp = RecorderImageOverlay.fade
-                case .blur: ramp = 0
-                }
-                let rampIn = min(ramp, (segment.end - segment.start) / 2)
-                let holdStart = x(for: segment.start + rampIn)
-                let holdEnd = x(for: max(segment.start + rampIn, segment.end))
-                if holdEnd > holdStart {
-                    context.saveGState()
-                    context.addPath(path)
-                    context.clip()
-                    context.setFillColor(accent.withAlphaComponent(0.16).cgColor)
-                    context.fill(CGRect(x: holdStart, y: frame.minY,
-                                        width: holdEnd - holdStart, height: frame.height))
-                    context.restoreGState()
-                }
-
-                let selected = selectedID == segment.id
-                context.addPath(path)
-                context.setStrokeColor(accent.withAlphaComponent(selected ? 1 : 0.65).cgColor)
-                context.setLineWidth(selected ? 2 : 1)
-                context.strokePath()
-
-                if frame.width > 34 {
-                    drawHandle(context, at: frame.minX + 3.5, in: frame, accent: accent)
-                    drawHandle(context, at: frame.maxX - 5.5, in: frame, accent: accent)
-                }
-                drawLabel(segment, in: frame)
+            let selection = selectedID
+            for item in segments {
+                drawBlock(item, in: context, radius: radius, accent: accent,
+                          ramp: ramp, selected: item.id == selection)
             }
 
             if let hoverX {
@@ -332,6 +292,40 @@ struct RecorderZoomLane: NSViewRepresentable {
                 context.addLine(to: CGPoint(x: hoverX, y: bounds.height))
                 context.strokePath()
             }
+        }
+
+        private func drawBlock(_ item: Item, in context: CGContext, radius: CGFloat,
+                               accent: NSColor, ramp: Double, selected: Bool) {
+            let box = rect(for: item)
+            let contour = CGPath(roundedRect: box, cornerWidth: radius, cornerHeight: radius, transform: nil)
+            context.setFillColor(accent.withAlphaComponent(0.22).cgColor)
+            context.addPath(contour)
+            context.fillPath()
+
+            // The brighter portion follows the actual timing, even when a
+            // short block was widened to give the pointer a usable target.
+            let delay = min(ramp, (item.end - item.start) / 2)
+            let start = x(for: item.start + delay)
+            let end = x(for: item.end)
+            if start < end {
+                context.saveGState()
+                context.addPath(contour)
+                context.clip()
+                context.setFillColor(accent.withAlphaComponent(0.16).cgColor)
+                context.fill(CGRect(x: start, y: box.minY, width: end - start, height: box.height))
+                context.restoreGState()
+            }
+
+            context.setLineWidth(selected ? 2 : 1)
+            context.setStrokeColor(accent.withAlphaComponent(selected ? 1 : 0.65).cgColor)
+            context.addPath(contour)
+            context.strokePath()
+            if box.width > 34 {
+                for x in [box.minX + 3.5, box.maxX - 5.5] {
+                    drawHandle(context, at: x, in: box, accent: accent)
+                }
+            }
+            drawLabel(item, in: box)
         }
 
         private func drawHandle(_ context: CGContext,

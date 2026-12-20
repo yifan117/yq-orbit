@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Resolve metadata consistently and place audio against successful video edits.
 
 import AVFoundation
+
+private func trackIdentifier<Value>(_ track: AVAssetTrack,
+                                    decode: (String) -> Value?) async -> Value? {
+    guard let entries = try? await track.load(.metadata) else { return nil }
+    for entry in entries where entry.identifier == .quickTimeMetadataContentIdentifier {
+        if let text = try? await entry.load(.stringValue), let value = decode(text) { return value }
+    }
+    return nil
+}
 
 /// The two sound sources a take can carry. Their stable identifiers live in
 /// track metadata so new recordings never depend on track order.
@@ -22,32 +32,23 @@ enum RecorderAudioSource: String, CaseIterable, Hashable {
     }
 
     static func tracks(in asset: AVAsset) async -> [RecorderAudioSource: AVAssetTrack] {
-        let tracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
-        var result: [RecorderAudioSource: AVAssetTrack] = [:]
-        var unmatched: [AVAssetTrack] = []
-
+        guard let tracks = try? await asset.loadTracks(withMediaType: .audio) else { return [:] }
+        let tags = Dictionary(uniqueKeysWithValues: allCases.map { ($0.contentIdentifier, $0) })
+        var assigned = [Self: AVAssetTrack]()
+        var spare = [AVAssetTrack]()
         for track in tracks {
-            let metadata = (try? await track.load(.metadata)) ?? []
-            var source: RecorderAudioSource?
-            for item in metadata where item.identifier == .quickTimeMetadataContentIdentifier {
-                guard let value = try? await item.load(.stringValue) else { continue }
-                source = allCases.first { $0.contentIdentifier == value }
-                if source != nil { break }
+            let source = await trackIdentifier(track) { tags[$0] }
+            guard let source, assigned[source] == nil else {
+                spare.append(track)
+                continue
             }
-            if let source, result[source] == nil {
-                result[source] = track
-            } else {
-                unmatched.append(track)
-            }
+            assigned[source] = track
         }
-
-        // Takes from before track metadata existed carried only system sound.
-        // The fallback also keeps hand-authored files usable in the editor.
-        for source in allCases where result[source] == nil {
-            guard !unmatched.isEmpty else { break }
-            result[source] = unmatched.removeFirst()
-        }
-        return result
+        // A duplicate tag and an untagged track have equal priority. Preserve
+        // file order among both after all explicit assignments are settled.
+        let missing = allCases.filter { assigned[$0] == nil }
+        for (source, track) in zip(missing, spare) { assigned[source] = track }
+        return assigned
     }
 }
 
@@ -89,13 +90,7 @@ enum RecorderCaptureRate {
 
     /// The rate a take's video is drawn and saved at.
     static func frameRate(of track: AVAssetTrack) async -> Int {
-        var stored: Int?
-        let metadata = (try? await track.load(.metadata)) ?? []
-        for item in metadata where item.identifier == .quickTimeMetadataContentIdentifier {
-            guard let value = try? await item.load(.stringValue) else { continue }
-            stored = frameRate(named: value)
-            if stored != nil { break }
-        }
+        let stored = await trackIdentifier(track, decode: frameRate(named:))
         let nominal = (try? await track.load(.nominalFrameRate)) ?? 60
         return resolved(stored: stored, nominal: nominal)
     }
@@ -140,6 +135,13 @@ enum RecorderComposition {
         return mix
     }
 
+    static func audioSlice(window: CMTimeRange, track: CMTimeRange, output: CMTime)
+        -> (range: CMTimeRange, start: CMTime)? {
+        let audible = window.intersection(track)
+        guard audible.isValid, !audible.isEmpty else { return nil }
+        return (audible, output + (audible.start - window.start))
+    }
+
     static func build(from asset: AVAsset,
                       ranges: [ClosedRange<Double>],
                       includesAudio: Bool,
@@ -164,31 +166,21 @@ enum RecorderComposition {
             audio.append((source, from, sourceRange, track))
         }
 
+        // Only successfully inserted video advances the output clock.
+        // Audio gaps are measured from each accepted window independently.
         var cursor = CMTime.zero
-        for range in ranges {
-            let start = CMTime(seconds: range.lowerBound, preferredTimescale: 600)
-            let duration = CMTime(seconds: range.upperBound - range.lowerBound,
-                                  preferredTimescale: 600)
-            guard duration.seconds > 0 else { continue }
-            let window = CMTimeRange(start: start, duration: duration)
-            do {
-                try video.insertTimeRange(window, of: sourceVideo, at: cursor)
-            } catch {
-                // A range the source cannot serve is skipped rather than
-                // failing the whole export; the rest of the recording is still
-                // worth having.
-                continue
+        for interval in ranges {
+            let span = CMTime(seconds: interval.upperBound - interval.lowerBound, preferredTimescale: 600)
+            guard span.seconds > 0 else { continue }
+            let origin = CMTime(seconds: interval.lowerBound, preferredTimescale: 600)
+            let window = CMTimeRange(start: origin, duration: span)
+            guard (try? video.insertTimeRange(window, of: sourceVideo, at: cursor)) != nil else { continue }
+            for lane in audio {
+                guard let slice = audioSlice(window: window, track: lane.sourceRange, output: cursor)
+                else { continue }
+                try? lane.to.insertTimeRange(slice.range, of: lane.from, at: slice.start)
             }
-            for pair in audio {
-                let overlap = CMTimeRangeGetIntersection(window,
-                                                         otherRange: pair.sourceRange)
-                guard overlap.isValid, !overlap.isEmpty else { continue }
-                let offset = CMTimeSubtract(overlap.start, window.start)
-                try? pair.to.insertTimeRange(overlap,
-                                             of: pair.from,
-                                             at: CMTimeAdd(cursor, offset))
-            }
-            cursor = CMTimeAdd(cursor, duration)
+            cursor = cursor + span
         }
         guard cursor.seconds > 0 else { return nil }
         let timing = RecorderExportTiming(speed: playbackSpeed)
@@ -218,54 +210,55 @@ enum RecorderAudioWaveform {
                      track: AVAssetTrack,
                      duration: Double,
                      count: Int) -> [Float] {
-        guard duration > 0, count > 0,
-              let reader = try? AVAssetReader(asset: asset) else { return [] }
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+        guard duration > 0, count > 0, let reader = try? AVAssetReader(asset: asset) else { return [] }
+        let pcm: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
-            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMBitDepthKey: MemoryLayout<Float>.size * 8,
             AVLinearPCMIsFloatKey: true,
             AVLinearPCMIsNonInterleaved: false,
-            AVLinearPCMIsBigEndianKey: false,
-        ])
+            AVLinearPCMIsBigEndianKey: false
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: pcm)
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { return [] }
         reader.add(output)
         guard reader.startReading() else { return [] }
 
-        var peaks = Array(repeating: Float.zero, count: count)
+        var peaks = [Float](repeating: 0, count: count)
+        func accumulate(_ sample: CMSampleBuffer) {
+            guard let format = CMSampleBufferGetFormatDescription(sample),
+                  let stream = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee else { return }
+            let channels = max(1, Int(stream.mChannelsPerFrame))
+            let rate = max(1, stream.mSampleRate)
+            let origin = max(0, CMSampleBufferGetPresentationTimeStamp(sample).seconds)
+
+            // The reader delivers one interleaved buffer. Keep its storage alive
+            // for the entire scan, even when the underlying blocks are split.
+            try? sample.withAudioBufferList(blockBufferMemoryAllocator: nil, flags: []) { buffers, _ in
+                guard let audio = buffers.first, let data = audio.mData else { return }
+                let capacity = Int(audio.mDataByteSize) / MemoryLayout<Float>.stride
+                let frames = min(capacity / channels, CMSampleBufferGetNumSamples(sample))
+                let values = data.assumingMemoryBound(to: Float.self)
+                var offset = 0
+                for frame in 0..<frames {
+                    let seconds = origin + Double(frame) / rate
+                    let bin = min(count - 1, max(0, Int(seconds / duration * Double(count))))
+                    var magnitude: Float = 0
+                    for _ in 0..<channels {
+                        magnitude = max(magnitude, abs(values[offset]))
+                        offset += 1
+                    }
+                    peaks[bin] = max(peaks[bin], min(1, magnitude))
+                }
+            }
+        }
+
         while let sample = output.copyNextSampleBuffer() {
-            if Task.isCancelled {
+            guard !Task.isCancelled else {
                 reader.cancelReading()
                 return []
             }
-            guard let block = CMSampleBufferGetDataBuffer(sample),
-                  let format = CMSampleBufferGetFormatDescription(sample),
-                  let description = CMAudioFormatDescriptionGetStreamBasicDescription(format)
-            else { continue }
-            var lengthAtOffset = 0
-            var totalLength = 0
-            var bytes: UnsafeMutablePointer<Int8>?
-            guard CMBlockBufferGetDataPointer(block,
-                                              atOffset: 0,
-                                              lengthAtOffsetOut: &lengthAtOffset,
-                                              totalLengthOut: &totalLength,
-                                              dataPointerOut: &bytes) == kCMBlockBufferNoErr,
-                  let bytes else { continue }
-            let channels = max(1, Int(description.pointee.mChannelsPerFrame))
-            let frames = min(CMSampleBufferGetNumSamples(sample), totalLength / (4 * channels))
-            let sampleRate = max(1, description.pointee.mSampleRate)
-            let start = max(0, CMSampleBufferGetPresentationTimeStamp(sample).seconds)
-            bytes.withMemoryRebound(to: Float.self, capacity: frames * channels) { values in
-                for frame in 0..<frames {
-                    let time = start + Double(frame) / sampleRate
-                    let index = min(count - 1, max(0, Int(time / duration * Double(count))))
-                    var peak = peaks[index]
-                    for channel in 0..<channels {
-                        peak = max(peak, abs(values[frame * channels + channel]))
-                    }
-                    peaks[index] = min(1, peak)
-                }
-            }
+            accumulate(sample)
         }
         return peaks
     }

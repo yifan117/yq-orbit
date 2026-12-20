@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Unified link controls, standardised blur rectangles and separated cut gestures from filmstrip layout.
 
 import AVFoundation
 import AVKit
@@ -61,9 +62,10 @@ struct RecorderEditorView: View {
         .animation(.easeOut(duration: 0.18), value: model.lastExportedURL)
         .frame(minWidth: 940, minHeight: 560)
         .sheet(item: $sharedRecord) { record in
-            RecorderSharedLinkView(record: record,
-                                   strings: screenshotStrings,
-                                   close: { sharedRecord = nil })
+            EditorSharedLinkView(url: record.url, expiresAt: record.expiresAt, strings: screenshotStrings,
+                                 copy: { RecordingShareService.shared.copy(record.url) },
+                                 remove: { try await RecordingShareService.shared.delete(record) },
+                                 close: { sharedRecord = nil })
         }
     }
 
@@ -295,11 +297,9 @@ struct RecorderEditorView: View {
                 .gesture(
                     DragGesture(minimumDistance: 2)
                         .onChanged { value in
-                            blurDraft = CGRect(
-                                x: min(value.startLocation.x, value.location.x),
-                                y: min(value.startLocation.y, value.location.y),
-                                width: abs(value.location.x - value.startLocation.x),
-                                height: abs(value.location.y - value.startLocation.y))
+                            let delta = CGSize(width: value.location.x - value.startLocation.x,
+                                               height: value.location.y - value.startLocation.y)
+                            blurDraft = CGRect(origin: value.startLocation, size: delta).standardized
                         }
                         .onEnded { value in
                             blurDraft = nil
@@ -578,92 +578,6 @@ struct RecorderEditorView: View {
     }
 }
 
-private struct RecorderSharedLinkView: View {
-    let record: RecordingShareRecord
-    let strings: ScreenshotFeatureStrings
-    let close: () -> Void
-    @State private var deleting = false
-    @State private var showingDeleteError = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Label(strings.sharedLinksTitle, systemImage: "link")
-                    .font(.title3.weight(.semibold))
-                Spacer()
-                Button(strings.done, action: close)
-                    .keyboardShortcut(.defaultAction)
-            }
-
-            VStack(alignment: .leading, spacing: 7) {
-                Text(record.url.absoluteString)
-                    .font(.system(.body, design: .rounded))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                HStack(spacing: 4) {
-                    Text(strings.expiresLabel)
-                    Text(record.expiresAt, style: .relative)
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.055),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
-            }
-
-            HStack {
-                Spacer()
-                Button {
-                    if RecordingShareService.shared.copy(record.url) {
-                        QuickToolHUD.show(icon: "link", message: strings.sharedHUD)
-                    } else {
-                        NSSound.beep()
-                    }
-                } label: {
-                    Label(strings.copyLink, systemImage: "doc.on.doc")
-                }
-                .keyboardShortcut("c", modifiers: .command)
-                Button(role: .destructive) {
-                    deleteLink()
-                } label: {
-                    if deleting {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Label(strings.deleteLink, systemImage: "trash")
-                    }
-                }
-                .disabled(deleting)
-            }
-        }
-        .padding(20)
-        .frame(width: 480)
-        .alert(strings.deleteFailedHUD, isPresented: $showingDeleteError) {
-            Button(strings.done, role: .cancel) {}
-        }
-    }
-
-    private func deleteLink() {
-        deleting = true
-        Task { @MainActor in
-            do {
-                try await RecordingShareService.shared.delete(record)
-                QuickToolHUD.show(icon: "link", message: strings.linkDeletedHUD)
-                close()
-            } catch {
-                deleting = false
-                showingDeleteError = true
-            }
-        }
-    }
-}
-
 // MARK: - Audio timeline
 
 private struct RecorderAudioLane: View {
@@ -725,15 +639,16 @@ private struct RecorderAudioLane: View {
                 context.fill(line, with: .color(tint.opacity(0.35)))
                 return
             }
-            let step = size.width / CGFloat(peaks.count)
-            for (index, peak) in peaks.enumerated() {
-                let height = max(1, CGFloat(peak) * (size.height - 8))
-                let rect = CGRect(x: CGFloat(index) * step,
-                                  y: (size.height - height) / 2,
-                                  width: max(1, step * 0.68),
-                                  height: height)
-                context.fill(Path(roundedRect: rect, cornerRadius: 0.7),
-                             with: .color(tint.opacity(0.8)))
+            let spacing = size.width / CGFloat(peaks.count)
+            let width = max(1, spacing * 0.68)
+            let scale = size.height - 8
+            let paint = GraphicsContext.Shading.color(tint.opacity(0.8))
+            // Keep separate fills when bars overlap at small widths.
+            for i in peaks.indices {
+                let extent = max(1, CGFloat(peaks[i]) * scale)
+                let bar = CGRect(x: CGFloat(i) * spacing, y: (size.height - extent) / 2,
+                                 width: width, height: extent)
+                context.fill(Path(roundedRect: bar, cornerRadius: 0.7), with: paint)
             }
         }
     }
@@ -812,7 +727,24 @@ private struct Filmstrip: View {
     /// Whether the drag in progress is picking a stretch to cut rather than
     /// scrubbing. Decided on its first movement and kept, so letting go of
     /// Shift halfway through does not turn the pick into a scrub.
-    @State private var dragPicksCut: Bool?
+    private enum DragIntent { case scrub, cut }
+    @State private var intent: DragIntent?
+
+    private func scrub(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 2)
+            .onChanged { value in
+                if intent == nil {
+                    intent = NSEvent.modifierFlags.contains(.shift) ? .cut : .scrub
+                }
+                let end = seconds(at: value.location.x, width: width)
+                if intent == .cut {
+                    let start = seconds(at: value.startLocation.x, width: width)
+                    model.setCutSelection(start <= end ? start...end : end...start)
+                }
+                model.seek(to: end)
+            }
+            .onEnded { _ in intent = nil }
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -833,21 +765,7 @@ private struct Filmstrip: View {
                 thumbnails
                     .frame(width: width, height: height)
                     .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 2)
-                            .onChanged { value in
-                                let picksCut = dragPicksCut
-                                    ?? NSEvent.modifierFlags.contains(.shift)
-                                dragPicksCut = picksCut
-                                let to = seconds(at: value.location.x, width: width)
-                                if picksCut {
-                                    let from = seconds(at: value.startLocation.x, width: width)
-                                    model.setCutSelection(min(from, to)...max(from, to))
-                                }
-                                model.seek(to: to)
-                            }
-                            .onEnded { _ in dragPicksCut = nil }
-                    )
+                    .gesture(scrub(width: width))
                     .onTapGesture { location in
                         // A click goes to that moment and puts down any
                         // selection, the way clicking away works everywhere.
@@ -962,13 +880,16 @@ private struct Filmstrip: View {
     }
 
     private func position(_ seconds: Double, width: CGFloat) -> CGFloat {
-        guard model.duration > 0 else { return 0 }
-        return CGFloat(max(0, min(1, seconds / model.duration))) * width
+        Self.project(seconds, from: model.duration, to: width)
     }
 
     private func seconds(at x: CGFloat, width: CGFloat) -> Double {
-        guard width > 0 else { return 0 }
-        return Double(max(0, min(1, x / width))) * model.duration
+        Self.project(x, from: width, to: model.duration)
+    }
+
+    private static func project(_ value: Double, from input: Double, to output: Double) -> Double {
+        guard input > 0 else { return 0 }
+        return max(0, min(1, value / input)) * output
     }
 }
 

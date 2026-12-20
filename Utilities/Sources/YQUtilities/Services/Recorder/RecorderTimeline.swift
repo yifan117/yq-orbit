@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
 // YQ modification 2026-12-20 — Share trimmed intervals and zoom editing constraints.
+// YQ modification 2026-12-20 — Reuse the compiled time map for editor seeks through cut regions.
 
 import CoreGraphics
 import Foundation
@@ -172,13 +173,28 @@ enum RecorderTimeline {
         }
 
         func output(at source: Double) -> Double? {
-            var total = 0.0
-            for span in ranges {
-                if span.contains(source) { return total + (source - span.lowerBound) }
-                guard source > span.upperBound else { break }
-                total += span.upperBound - span.lowerBound
+            offset(for: source, snapping: false)
+        }
+
+        /// In a gap the editor jumps to the nearest surviving start. Prefer
+        /// the first start on ties, including when all distances overflow.
+        func seekOffset(for source: Double) -> Double? {
+            offset(for: source, snapping: true)
+        }
+
+        private func offset(for source: Double, snapping: Bool) -> Double? {
+            var nearest: (distance: Double, offset: Double)?
+            var elapsed = 0.0
+            for range in ranges {
+                let delta = source - range.lowerBound
+                if range.contains(source) { return elapsed + delta }
+                if snapping, nearest == nil || abs(delta) < (nearest?.distance ?? .infinity) {
+                    nearest = (abs(delta), elapsed)
+                }
+                if !(source > range.upperBound) { break }
+                elapsed += range.upperBound - range.lowerBound
             }
-            return nil
+            return nearest?.offset
         }
     }
 

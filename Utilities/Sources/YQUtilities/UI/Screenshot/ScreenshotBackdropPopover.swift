@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// Modified by YQ Software Solutions on 2026-12-20: Separated backdrop appearance from slider settings and shared image selection across pickers.
 
 import SwiftUI
 import UniformTypeIdentifiers
@@ -12,23 +13,30 @@ import UniformTypeIdentifiers
 /// cannot hold stored statics, so they live here.
 enum BackdropPickerAssets {
     static func previewColors(for style: ScreenshotSupport.BackdropStyle) -> [Color] {
-        let sanitized = style.sanitized()
-        switch sanitized.kind {
-        case .none:
-            return [.clear]
-        case .preset:
-            guard let id = sanitized.presetID,
-                  let preset = ScreenshotSupport.BackdropID(rawValue: id)
-            else { return [.clear] }
-            return preset.stops.map {
-                Color(.sRGB, red: $0.red, green: $0.green, blue: $0.blue, opacity: 1)
-            }
+        let look = style.sanitized()
+        let stops: [Color]
+        switch look.kind {
+        case .none: return [.clear]
+        case .image: return [Color(.sRGB, white: 0.5, opacity: 1)]
         case .solid, .gradient:
-            let colors = (sanitized.colors ?? []).map { BackdropPickerAssets.color($0) }
-            return colors.isEmpty ? [.clear] : colors
-        case .image:
-            return [Color(.sRGB, white: 0.5, opacity: 1)]
+            stops = (look.colors ?? []).map(color)
+        case .preset:
+            let preset = look.presetID.flatMap(ScreenshotSupport.BackdropID.init(rawValue:))
+            stops = preset?.stops.map {
+                Color(.sRGB, red: $0.red, green: $0.green, blue: $0.blue, opacity: 1)
+            } ?? []
         }
+        return stops.isEmpty ? [.clear] : stops
+    }
+
+    @MainActor
+    static func pickImage() -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image]
+        return panel.runModal() == .OK ? panel.url : nil
     }
 
     static func color(_ components: [Double]) -> Color {
@@ -335,14 +343,10 @@ struct ScreenshotBackdropPopover<Model: BackdropEditing>: View {
     }
 
     private func assignToActiveWell(_ components: [Double]) {
-        if customIsGradient {
-            if activeWell == 0 {
-                gradientStartComponents = components
-            } else {
-                gradientEndComponents = components
-            }
-        } else {
-            solidComponents = components
+        switch (customIsGradient, activeWell) {
+        case (false, _): solidComponents = components
+        case (true, 0): gradientStartComponents = components
+        case (true, _): gradientEndComponents = components
         }
         applyCustom()
     }
@@ -358,71 +362,23 @@ struct ScreenshotBackdropPopover<Model: BackdropEditing>: View {
 
     private var slidersSection: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Text(strings.backdropPaddingLabel)
-                    .font(.system(size: 12))
-                    // The column keeps the sliders aligned; the longest of
-                    // these words runs past 64 points in Turkish and Spanish,
-                    // so it gives a little rather than being cut.
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-                    .frame(width: 64, alignment: .leading)
-                    .foregroundStyle(model.showsBackdrop ? .secondary : .tertiary)
-                Slider(value: paddingBinding, in: 0...1)
-                    .controlSize(.small)
-                    .disabled(!model.showsBackdrop)
-            }
-            HStack(spacing: 8) {
-                Text(strings.backdropCornersLabel)
-                    .font(.system(size: 12))
-                    // The column keeps the sliders aligned; the longest of
-                    // these words runs past 64 points in Turkish and Spanish,
-                    // so it gives a little rather than being cut.
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-                    .frame(width: 64, alignment: .leading)
-                    .foregroundStyle(.secondary)
-                Slider(value: cornerBinding, in: 0...1)
-                    .controlSize(.small)
-            }
-            HStack(spacing: 8) {
-                Text(strings.backdropBlurLabel)
-                    .font(.system(size: 12))
-                    // The column keeps the sliders aligned; the longest of
-                    // these words runs past 64 points in Turkish and Spanish,
-                    // so it gives a little rather than being cut.
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-                    .frame(width: 64, alignment: .leading)
-                    .foregroundStyle(model.showsBackdrop ? .secondary : .tertiary)
-                Slider(value: blurBinding, in: 0...1)
-                    .controlSize(.small)
-                    .disabled(!model.showsBackdrop)
-            }
+            adjustment(strings.backdropPaddingLabel, $model.backdropStyle.padding, enabled: model.showsBackdrop)
+            adjustment(strings.backdropCornersLabel, $model.backdropStyle.cornerRadius, enabled: true)
+            adjustment(strings.backdropBlurLabel, $model.backdropStyle.blur, enabled: model.showsBackdrop)
         }
     }
 
-    private var paddingBinding: Binding<Double> {
-        Binding {
-            model.backdropStyle.padding
-        } set: { value in
-            model.backdropStyle.padding = value
-        }
-    }
-
-    private var cornerBinding: Binding<Double> {
-        Binding {
-            model.backdropStyle.cornerRadius
-        } set: { value in
-            model.backdropStyle.cornerRadius = value
-        }
-    }
-
-    private var blurBinding: Binding<Double> {
-        Binding {
-            model.backdropStyle.blur
-        } set: { value in
-            model.backdropStyle.blur = value
+    private func adjustment(_ title: String, _ value: Binding<Double>, enabled: Bool) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 12))
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+                .frame(width: 64, alignment: .leading)
+                .foregroundStyle(enabled ? .secondary : .tertiary)
+            Slider(value: value, in: 0...1)
+                .controlSize(.small)
+                .disabled(!enabled)
         }
     }
 
@@ -430,64 +386,42 @@ struct ScreenshotBackdropPopover<Model: BackdropEditing>: View {
 
     /// Applies a look while keeping the user's slider positions.
     private func apply(_ style: ScreenshotSupport.BackdropStyle) {
-        var applied = style
-        applied.padding = model.backdropStyle.padding
-        applied.cornerRadius = model.backdropStyle.cornerRadius
-        applied.blur = model.backdropStyle.blur
+        let next = Self.replacingLook(of: model.backdropStyle, with: style)
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-            model.backdropStyle = applied
+            model.backdropStyle = next
         }
     }
 
     private func applyCustom() {
-        if customIsGradient {
-            apply(ScreenshotSupport.BackdropStyle(
-                kind: .gradient,
-                colors: [gradientStartComponents, gradientEndComponents]))
-        } else {
-            apply(ScreenshotSupport.BackdropStyle(kind: .solid, colors: [solidComponents]))
-        }
+        let colors = customIsGradient ? [gradientStartComponents, gradientEndComponents] : [solidComponents]
+        apply(.init(kind: customIsGradient ? .gradient : .solid, colors: colors))
     }
 
     private func chooseImage() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.image]
-        if panel.runModal() == .OK, let url = panel.url {
-            apply(ScreenshotSupport.BackdropStyle(kind: .image, imagePath: url.path))
-        }
+        guard let url = BackdropPickerAssets.pickImage() else { return }
+        apply(.init(kind: .image, imagePath: url.path))
     }
 
     private func loadWallpapers() {
-        var seen = Set<String>()
-        wallpapers = NSScreen.screens.compactMap { screen in
-            guard let url = NSWorkspace.shared.desktopImageURL(for: screen),
-                  url.isFileURL,
-                  FileManager.default.fileExists(atPath: url.path),
-                  !seen.contains(url.path)
-            else { return nil }
-            seen.insert(url.path)
-            return url
+        var paths = Set<String>()
+        let files = NSScreen.screens.compactMap { NSWorkspace.shared.desktopImageURL(for: $0) }
+        wallpapers = files.filter {
+            $0.isFileURL && FileManager.default.fileExists(atPath: $0.path) && paths.insert($0.path).inserted
         }
     }
 
     private func seedCustomStates() {
         let style = model.backdropStyle.sanitized()
-        switch style.kind {
-        case .solid:
-            if let components = style.colors?.first {
-                solidComponents = components
-                customIsGradient = false
-            }
-        case .gradient:
-            if let colors = style.colors, colors.count == 2 {
-                gradientStartComponents = colors[0]
-                gradientEndComponents = colors[1]
-                customIsGradient = true
-            }
-        case .none, .preset, .image:
+        guard let colors = style.colors else { return }
+        switch (style.kind, colors.count) {
+        case (.solid, 1):
+            solidComponents = colors[0]
+            customIsGradient = false
+        case (.gradient, 2):
+            gradientStartComponents = colors[0]
+            gradientEndComponents = colors[1]
+            customIsGradient = true
+        default:
             break
         }
     }
@@ -497,11 +431,15 @@ struct ScreenshotBackdropPopover<Model: BackdropEditing>: View {
     /// Two styles look the same when everything but the sliders matches.
     static func sameLook(_ lhs: ScreenshotSupport.BackdropStyle,
                          _ rhs: ScreenshotSupport.BackdropStyle) -> Bool {
-        var left = lhs.sanitized()
-        var right = rhs.sanitized()
-        left.padding = 0; left.cornerRadius = 0; left.blur = 0
-        right.padding = 0; right.cornerRadius = 0; right.blur = 0
-        return left == right
+        let reference = lhs.sanitized()
+        return reference == replacingLook(of: reference, with: rhs.sanitized())
     }
 
+    private static func replacingLook(of current: ScreenshotSupport.BackdropStyle,
+                                      with look: ScreenshotSupport.BackdropStyle) -> ScreenshotSupport.BackdropStyle {
+        ScreenshotSupport.BackdropStyle(kind: look.kind, presetID: look.presetID,
+                                        colors: look.colors, imagePath: look.imagePath,
+                                        padding: current.padding, cornerRadius: current.cornerRadius,
+                                        blur: current.blur)
+    }
 }

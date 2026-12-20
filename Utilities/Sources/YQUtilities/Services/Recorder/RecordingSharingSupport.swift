@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Share local file eligibility and reconcile unexpired links by identifier.
 
 import CoreGraphics
 import Foundation
@@ -53,6 +54,25 @@ enum RecordingSharingSupport {
     static let maximumEdge: CGFloat = 1_920
     static let minimumVideoBitRate = 350_000
     static let audioBitRate = 128_000
+
+    /// Validate at export and again immediately before handing the file to
+    /// the transport. The path can refer to a different item between checks.
+    static func uploadSize(of file: URL) -> Int? {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
+        guard let info = try? file.resourceValues(forKeys: keys),
+              info.isRegularFile == true, info.isSymbolicLink != true,
+              let size = info.fileSize, (1...maximumUploadBytes).contains(size) else { return nil }
+        return size
+    }
+
+    static func activeRecords(_ records: [RecordingShareRecord], excluding removed: Set<String>,
+                              at now: Date) -> [RecordingShareRecord] {
+        let live = records.lazy.filter { $0.expiresAt > now && !removed.contains($0.id) }
+        let latest = Dictionary(live.map { ($0.id, $0) }, uniquingKeysWith: { first, next in
+            next.expiresAt > first.expiresAt ? next : first
+        })
+        return latest.values.sorted { $0.expiresAt < $1.expiresAt }
+    }
 
     static func endpoint(bundleIdentifier: String?, developerOverride: String?) -> URL {
         guard bundleIdentifier == developerBundleIdentifier,

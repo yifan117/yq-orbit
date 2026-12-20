@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Use shared file checks and reconcile the local link list before scheduling expiry.
 
 import AppKit
 import Foundation
@@ -55,20 +56,12 @@ final class RecordingShareService: ObservableObject {
     }
 
     func refresh(now: Date = Date()) {
-        guard let stored = try? loadRecords() else {
-            records = normalizedRecords(records, now: now)
-            scheduleExpiryRefresh(now: now)
-            return
+        let stored = try? loadRecords()
+        let active = normalizedRecords((stored ?? []) + records, now: now)
+        // Keep deletion markers until the on-disk list reflects the change.
+        if let stored, active == stored || (try? saveRecords(active)) != nil {
+            removedRecordIDs.removeAll()
         }
-        let active = normalizedRecords(stored + records, now: now)
-        if active != stored {
-            guard (try? saveRecords(active)) != nil else {
-                records = active
-                scheduleExpiryRefresh(now: now)
-                return
-            }
-        }
-        removedRecordIDs.removeAll()
         records = active
         scheduleExpiryRefresh(now: now)
     }
@@ -81,13 +74,7 @@ final class RecordingShareService: ObservableObject {
             throw RecordingShareError.unavailable
         }
         let file = artifact.fileURL
-        guard let values = try? file.resourceValues(
-            forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-              values.isRegularFile == true,
-              values.isSymbolicLink != true,
-              let bytes = values.fileSize,
-              bytes > 0,
-              bytes <= RecordingSharingSupport.maximumUploadBytes
+        guard let bytes = RecordingSharingSupport.uploadSize(of: file)
         else { throw RecordingShareError.invalidArtifact }
 
         let serviceEndpoint = endpoint
@@ -215,15 +202,7 @@ final class RecordingShareService: ObservableObject {
 
     private func normalizedRecords(_ candidates: [RecordingShareRecord],
                                    now: Date = Date()) -> [RecordingShareRecord] {
-        var byID: [String: RecordingShareRecord] = [:]
-        for record in candidates
-        where record.expiresAt > now && !removedRecordIDs.contains(record.id) {
-            if let existing = byID[record.id], existing.expiresAt >= record.expiresAt {
-                continue
-            }
-            byID[record.id] = record
-        }
-        return byID.values.sorted { $0.expiresAt < $1.expiresAt }
+        RecordingSharingSupport.activeRecords(candidates, excluding: removedRecordIDs, at: now)
     }
 
     private func scheduleExpiryRefresh(now: Date = Date()) {

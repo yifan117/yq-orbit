@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Share lane transactions, preview candidate cuts and seek through one time map.
 
 import AVFoundation
 import AppKit
@@ -275,17 +276,10 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     /// the nearest one that still exists, so the playhead can never sit in a
     /// place the video does not have.
     func seek(to seconds: Double) {
-        let trim = document.trim(duration: duration)
-        let cuts = RecorderTimeline.normalized(cuts: document.cuts, duration: duration)
-        if let output = RecorderTimeline.outputTime(forSource: seconds, trim: trim, cuts: cuts) {
-            seekOutput(to: output)
-            return
-        }
-        let ranges = RecorderTimeline.keptRanges(trim: trim, cuts: cuts)
-        guard let nearest = ranges.min(by: {
-            abs($0.lowerBound - seconds) < abs($1.lowerBound - seconds)
-        }) else { return }
-        seek(to: nearest.lowerBound)
+        let clock = RecorderTimeline.TimeMap(
+            trim: document.trim(duration: duration),
+            cuts: RecorderTimeline.normalized(cuts: document.cuts, duration: duration))
+        if let offset = clock.seekOffset(for: seconds) { seekOutput(to: offset) }
     }
 
     // MARK: - Editing
@@ -650,30 +644,24 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         cutSelection = lower...upper
     }
 
-    var canCutSelection: Bool {
-        guard let cutSelection else { return false }
-        // Never let a cut take the whole recording with it.
-        let trim = document.trim(duration: duration)
-        var proposed = document.cuts
-        proposed.append(RecorderTimeline.Cut(start: cutSelection.lowerBound,
-                                             end: cutSelection.upperBound))
-        let left = RecorderTimeline.outputDuration(
-            trim: trim,
-            cuts: RecorderTimeline.normalized(cuts: proposed, duration: duration))
-        return left >= RecorderTimeline.minimumSegment
+    private var pendingCut: (seam: Double, cuts: [RecorderTimeline.Cut])? {
+        guard let range = cutSelection else { return nil }
+        let cut = RecorderTimeline.Cut(start: range.lowerBound, end: range.upperBound)
+        let edits = RecorderTimeline.normalized(cuts: document.cuts + [cut], duration: duration)
+        let clock = RecorderTimeline.TimeMap(trim: document.trim(duration: duration), cuts: edits)
+        guard clock.duration >= RecorderTimeline.minimumSegment else { return nil }
+        return (cut.start, edits)
     }
 
+    var canCutSelection: Bool { pendingCut != nil }
+
     func cutSelectedRange() {
-        guard let range = cutSelection, canCutSelection else { return }
-        beginInteraction()
-        var next = document
-        next.cuts.append(RecorderTimeline.Cut(start: range.lowerBound, end: range.upperBound))
-        next.cuts = RecorderTimeline.normalized(cuts: next.cuts, duration: duration)
-        applyDuringInteraction(next)
+        guard let edit = pendingCut else { return }
+        revise { $0.cuts = edit.cuts }
         cutSelection = nil
         commitZoomEdit()
         rebuildComposition()
-        seek(to: range.lowerBound)
+        seek(to: edit.seam)
     }
 
     /// Puts back the cut a seam belongs to, for whoever cut one piece too many.
@@ -681,10 +669,7 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         guard let index = document.cuts.firstIndex(where: {
             time >= $0.start - 0.15 && time <= $0.end + 0.15
         }) else { return }
-        beginInteraction()
-        var next = document
-        next.cuts.remove(at: index)
-        applyDuringInteraction(next)
+        revise { $0.cuts.remove(at: index) }
         commitZoomEdit()
         rebuildComposition()
     }
@@ -768,57 +753,37 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
                                                             existing: document.zoomSegments,
                                                             duration: duration)
         else { return }
-        beginInteraction()
-        let segment = RecorderTimeline.ZoomSegment(
-            start: slot.start,
-            end: slot.end,
+        let zoom = RecorderTimeline.ZoomSegment(
+            start: slot.start, end: slot.end,
             amount: lastZoomAmount ?? RecorderSupport.sanitizedZoomAmount(document.zoomAmount))
-        var next = document
-        next.zoomSegments.append(segment)
-        next.zoomEnabled = true
-        next.zoomsGenerated = true
-        applyDuringInteraction(next)
-        selectLaneItem(.zoom, id: segment.id)
+        revise {
+            $0.zoomSegments.append(zoom)
+            $0.zoomEnabled = true
+            $0.zoomsGenerated = true
+        }
+        selectLaneItem(.zoom, id: zoom.id)
         commitZoomEdit()
     }
 
     func moveZoom(_ id: UUID, to start: Double) {
         guard let segment = zoom(id) else { return }
-        beginInteraction()
-        var next = document
-        let moved = RecorderTimeline.moved(segment,
-                                           to: start,
-                                           among: next.zoomSegments,
-                                           duration: duration)
-        next.zoomSegments = next.zoomSegments.map { $0.id == id ? moved : $0 }
-        applyDuringInteraction(next)
+        let result = RecorderTimeline.moved(segment, to: start, among: document.zoomSegments,
+                                             duration: duration)
+        edit(\.zoomSegments, id: id) { $0 = result }
     }
 
     func resizeZoom(_ id: UUID, edge: RecorderTimeline.Edge, to time: Double) {
         guard let segment = zoom(id) else { return }
-        beginInteraction()
-        var next = document
-        let resized = RecorderTimeline.resized(segment,
-                                               edge: edge,
-                                               to: time,
-                                               among: next.zoomSegments,
-                                               duration: duration)
-        next.zoomSegments = next.zoomSegments.map { $0.id == id ? resized : $0 }
-        applyDuringInteraction(next)
+        let result = RecorderTimeline.resized(segment, edge: edge, to: time,
+                                               among: document.zoomSegments, duration: duration)
+        edit(\.zoomSegments, id: id) { $0 = result }
     }
 
     func setSelectedZoomAmount(_ amount: Double) {
         guard let id = selectedZoomID else { return }
-        beginInteraction()
-        var next = document
-        next.zoomSegments = next.zoomSegments.map { segment -> RecorderTimeline.ZoomSegment in
-            guard segment.id == id else { return segment }
-            var copy = segment
-            copy.amount = RecorderSupport.sanitizedZoomAmount(amount)
-            return copy
-        }
-        lastZoomAmount = RecorderSupport.sanitizedZoomAmount(amount)
-        applyDuringInteraction(next)
+        let level = RecorderSupport.sanitizedZoomAmount(amount)
+        lastZoomAmount = level
+        edit(\.zoomSegments, id: id) { $0.amount = level }
     }
 
     /// Where a hand-aimed zoom looks. Nil puts it back on following the
@@ -828,12 +793,11 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         defer { if focus == nil { endAiming() } }
         beginInteraction()
         var next = document
-        next.zoomSegments = next.zoomSegments.map { segment -> RecorderTimeline.ZoomSegment in
-            guard segment.id == id else { return segment }
-            var copy = segment
-            copy.focusX = focus.map { min(1, max(0, Double($0.x))) }
-            copy.focusY = focus.map { min(1, max(0, Double($0.y))) }
-            return copy
+        let x = focus.map { min(1, max(0, Double($0.x))) }
+        let y = focus.map { min(1, max(0, Double($0.y))) }
+        for index in next.zoomSegments.indices where next.zoomSegments[index].id == id {
+            next.zoomSegments[index].focusX = x
+            next.zoomSegments[index].focusY = y
         }
         applyDuringInteraction(next)
         commitZoomEdit()
@@ -841,10 +805,7 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
 
     func removeSelectedZoom() {
         guard let id = selectedZoomID else { return }
-        beginInteraction()
-        var next = document
-        next.zoomSegments.removeAll { $0.id == id }
-        applyDuringInteraction(next)
+        revise { $0.zoomSegments.removeAll { $0.id == id } }
         selectedZoomID = nil
         commitZoomEdit()
     }
@@ -944,43 +905,56 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         return document.blurs.first { $0.id == selectedBlurID }
     }
 
+    // Publish one document per gesture update. A snapshot survives until
+    // commit, even when several updates land on the same block.
+    private func revise(_ change: (inout RecorderEditDocument) -> Void) {
+        beginInteraction()
+        var draft = document
+        change(&draft)
+        applyDuringInteraction(draft)
+    }
+
+    private func edit<Item: Identifiable>(_ lane: WritableKeyPath<RecorderEditDocument, [Item]>,
+                                          id: UUID, _ change: (inout Item) -> Void) where Item.ID == UUID {
+        revise { draft in
+            // A reopened document may contain duplicate IDs. Update them all.
+            for index in draft[keyPath: lane].indices where draft[keyPath: lane][index].id == id {
+                change(&draft[keyPath: lane][index])
+            }
+        }
+    }
+
+    private func insert<Block: RecorderTimelineBlock>(_ lane: WritableKeyPath<RecorderEditDocument, [Block]>,
+                                                       kind: RecorderZoomLane.Kind, at time: Double,
+                                                       make: (Double) -> Block) {
+        let latest = max(0, duration - RecorderTimeline.minimumSegment)
+        let block = make(max(0, min(time, latest)))
+        revise { $0[keyPath: lane].append(block) }
+        selectLaneItem(kind, id: block.id)
+        commitZoomEdit()
+    }
+
     func laneItems(_ kind: RecorderZoomLane.Kind) -> [RecorderZoomLane.Item] {
+        func items<Block: RecorderTimelineBlock>(_ blocks: [Block], glyph: String,
+                                                 label: (Block) -> String) -> [RecorderZoomLane.Item] {
+            blocks.map { .init(id: $0.id, start: $0.start, end: $0.end, label: label($0), glyph: glyph) }
+        }
         switch kind {
         case .zoom:
             return document.zoomSegments.map {
-                RecorderZoomLane.Item(id: $0.id,
-                                      start: $0.start,
-                                      end: $0.end,
-                                      label: String(format: "%.1f×", locale: MetricFormat.locale,
-                                                    $0.amount),
-                                      glyph: $0.followsPointer ? "\u{2197}" : "\u{25C9}")
+                let amount = String(format: "%.1f×", locale: MetricFormat.locale, $0.amount)
+                return .init(id: $0.id, start: $0.start, end: $0.end, label: amount,
+                             glyph: $0.followsPointer ? "\u{2197}" : "\u{25C9}")
             }
         case .text:
-            return document.texts.map {
-                RecorderZoomLane.Item(id: $0.id,
-                                      start: $0.start,
-                                      end: $0.end,
-                                      label: String($0.text.prefix(18)),
-                                      glyph: "T")
-            }
+            return items(document.texts, glyph: "T") { String($0.text.prefix(18)) }
         case .image:
-            return document.images.map {
-                RecorderZoomLane.Item(id: $0.id,
-                                      start: $0.start,
-                                      end: $0.end,
-                                      label: String(URL(fileURLWithPath: $0.path)
-                                        .deletingPathExtension().lastPathComponent.prefix(18)),
-                                      glyph: "\u{25A3}")
+            return items(document.images, glyph: "\u{25A3}") {
+                String(URL(fileURLWithPath: $0.path).deletingPathExtension().lastPathComponent.prefix(18))
             }
         case .blur:
             let label = FeatureStrings.recorder(L10n.shared.language).blurLaneLabel
-            return document.blurs.map {
-                RecorderZoomLane.Item(id: $0.id,
-                                      start: $0.start,
-                                      end: $0.end,
-                                      label: label,
-                                      glyph: "\u{25A6}")
-            }
+            return items(document.blurs, glyph: "\u{25A6}") { _ in label }
         }
     }
 
@@ -1036,23 +1010,17 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
 
     /// A block keeps its length wherever it is dropped, and never hangs off
     /// the end of the recording.
-    private func moveBlock<Block: RecorderTimelineBlock>(
+    private func moveBlock<Block: RecorderTimelineBlock & Identifiable>(
         _ blocks: WritableKeyPath<RecorderEditDocument, [Block]>,
         id: UUID,
-        to start: Double) {
+        to start: Double) where Block.ID == UUID {
         guard let block = document[keyPath: blocks].first(where: { $0.id == id }) else { return }
-        beginInteraction()
         let span = block.duration
-        let clamped = max(0, min(start, duration - span))
-        var next = document
-        next[keyPath: blocks] = next[keyPath: blocks].map { item -> Block in
-            guard item.id == id else { return item }
-            var copy = item
-            copy.start = clamped
-            copy.end = clamped + span
-            return copy
+        let origin = max(0, min(start, duration - span))
+        edit(blocks, id: id) {
+            $0.start = origin
+            $0.end = origin + span
         }
-        applyDuringInteraction(next)
     }
 
     func resizeLaneItem(_ kind: RecorderZoomLane.Kind,
@@ -1069,24 +1037,19 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
 
     /// Either end can be dragged past the other only until the block would
     /// stop being a block, which is what keeps a lane grabbable.
-    private func resizeBlock<Block: RecorderTimelineBlock>(
+    private func resizeBlock<Block: RecorderTimelineBlock & Identifiable>(
         _ blocks: WritableKeyPath<RecorderEditDocument, [Block]>,
         id: UUID,
         edge: RecorderTimeline.Edge,
-        to time: Double) {
+        to time: Double) where Block.ID == UUID {
         guard let block = document[keyPath: blocks].first(where: { $0.id == id }) else { return }
-        beginInteraction()
-        var next = document
-        next[keyPath: blocks] = next[keyPath: blocks].map { item -> Block in
-            guard item.id == id else { return item }
-            var copy = item
+        let minimum = RecorderTimeline.minimumSegment
+        edit(blocks, id: id) { item in
             switch edge {
-            case .start: copy.start = max(0, min(time, block.end - 0.4))
-            case .end: copy.end = min(duration, max(time, block.start + 0.4))
+            case .start: item.start = max(0, min(time, block.end - minimum))
+            case .end: item.end = min(duration, max(time, block.start + minimum))
             }
-            return copy
         }
-        applyDuringInteraction(next)
     }
 
     func removeSelectedLaneItem(_ kind: RecorderZoomLane.Kind) {
@@ -1102,38 +1065,20 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
 
     func addText(at time: Double) {
         guard duration > 0 else { return }
-        beginInteraction()
-        let start = max(0, min(time, max(0, duration - 0.4)))
-        let overlay = RecorderTextOverlay(
-            text: FeatureStrings.recorder(L10n.shared.language).textPlaceholder,
-            start: start,
-            end: min(duration, start + RecorderTextOverlay.defaultLength))
-        var next = document
-        next.texts.append(overlay)
-        applyDuringInteraction(next)
-        selectLaneItem(.text, id: overlay.id)
-        commitZoomEdit()
+        insert(\.texts, kind: .text, at: time) { start in
+            RecorderTextOverlay(text: FeatureStrings.recorder(L10n.shared.language).textPlaceholder,
+                                start: start, end: min(duration, start + RecorderTextOverlay.defaultLength))
+        }
     }
 
     func updateSelectedText(_ change: (inout RecorderTextOverlay) -> Void) {
         guard let id = selectedTextID else { return }
-        beginInteraction()
-        var next = document
-        next.texts = next.texts.map { item -> RecorderTextOverlay in
-            guard item.id == id else { return item }
-            var copy = item
-            change(&copy)
-            return copy
-        }
-        applyDuringInteraction(next)
+        edit(\.texts, id: id, change)
     }
 
     func removeSelectedText() {
         guard let id = selectedTextID else { return }
-        beginInteraction()
-        var next = document
-        next.texts.removeAll { $0.id == id }
-        applyDuringInteraction(next)
+        revise { $0.texts.removeAll { $0.id == id } }
         selectedTextID = nil
         commitZoomEdit()
     }
@@ -1163,14 +1108,9 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
                                  message: FeatureStrings.recorder(L10n.shared.language).imageImportFailed)
                 return
             }
-            self.beginInteraction()
-            let start = max(0, min(time, max(0, self.duration - 0.4)))
-            let overlay = RecorderImageOverlay(path: imported.path, start: start, end: self.duration)
-            var next = self.document
-            next.images.append(overlay)
-            self.applyDuringInteraction(next)
-            self.selectLaneItem(.image, id: overlay.id)
-            self.commitZoomEdit()
+            self.insert(\.images, kind: .image, at: time) { start in
+                RecorderImageOverlay(path: imported.path, start: start, end: self.duration)
+            }
         }
     }
 
@@ -1188,23 +1128,12 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
 
     func updateSelectedImage(_ change: (inout RecorderImageOverlay) -> Void) {
         guard let id = selectedImageID else { return }
-        beginInteraction()
-        var next = document
-        next.images = next.images.map { item -> RecorderImageOverlay in
-            guard item.id == id else { return item }
-            var copy = item
-            change(&copy)
-            return copy
-        }
-        applyDuringInteraction(next)
+        edit(\.images, id: id, change)
     }
 
     func removeSelectedImage() {
         guard let id = selectedImageID else { return }
-        beginInteraction()
-        var next = document
-        next.images.removeAll { $0.id == id }
-        applyDuringInteraction(next)
+        revise { $0.images.removeAll { $0.id == id } }
         selectedImageID = nil
         commitZoomEdit()
     }
@@ -1220,14 +1149,9 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
     /// back is worse than a blur that stayed a beat too long.
     func addBlur(at time: Double) {
         guard duration > 0 else { return }
-        beginInteraction()
-        let start = max(0, min(time, max(0, duration - 0.4)))
-        let region = RecorderBlurRegion(start: start, end: duration)
-        var next = document
-        next.blurs.append(region)
-        applyDuringInteraction(next)
-        selectLaneItem(.blur, id: region.id)
-        commitZoomEdit()
+        insert(\.blurs, kind: .blur, at: time) { start in
+            RecorderBlurRegion(start: start, end: duration)
+        }
         beginPickingBlurArea()
     }
 
@@ -1276,24 +1200,13 @@ final class RecorderEditorModel: ObservableObject, BackdropEditing {
         guard let id = selectedBlurID else { return }
         let level = ScreenshotSupport.BlurStrength.sanitized(strength)
         guard document.blurs.first(where: { $0.id == id })?.strength != level else { return }
-        beginInteraction()
-        var next = document
-        next.blurs = next.blurs.map { item -> RecorderBlurRegion in
-            guard item.id == id else { return item }
-            var copy = item
-            copy.strength = level
-            return copy
-        }
-        applyDuringInteraction(next)
+        edit(\.blurs, id: id) { $0.strength = level }
     }
 
     func removeSelectedBlur() {
         guard let id = selectedBlurID else { return }
         isPickingBlurArea = false
-        beginInteraction()
-        var next = document
-        next.blurs.removeAll { $0.id == id }
-        applyDuringInteraction(next)
+        revise { $0.blurs.removeAll { $0.id == id } }
         selectedBlurID = nil
         commitZoomEdit()
     }
@@ -1810,106 +1723,52 @@ final class RecorderEditorController: NSObject, NSWindowDelegate {
                     editorWindowNumber: window.windowNumber,
                     editorIsKey: window.isKeyWindow)
             else { return event }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if self.model.isExporting, Int(event.keyCode) != kVK_Escape { return event }
-            let editsText = window.firstResponder is NSTextView
-            if editsText,
-               !(flags == .command && Int(event.keyCode) == kVK_ANSI_S),
-               !(flags == [.command, .shift] && Int(event.keyCode) == kVK_ANSI_S) {
-                return event
-            }
-            if flags == .command {
-                switch Int(event.keyCode) {
-                case kVK_ANSI_S:
-                    self.save()
-                    return nil
-                case kVK_ANSI_Z:
-                    self.model.undo()
-                    return nil
-                case kVK_ANSI_C:
-                    self.copySelected()
-                    return nil
-                default:
-                    return event
-                }
-            }
-            if flags == [.command, .shift], Int(event.keyCode) == kVK_ANSI_Z {
-                self.model.redo()
-                return nil
-            }
-            if flags == [.command, .shift], Int(event.keyCode) == kVK_ANSI_S {
-                self.saveAs()
-                return nil
-            }
-            if flags == [.command, .option], Int(event.keyCode) == kVK_ANSI_C {
-                self.copyAndDelete()
-                return nil
-            }
-            guard flags.isEmpty else { return event }
-            switch Int(event.keyCode) {
-            case kVK_Space:
-                self.model.togglePlay()
-                return nil
-            case kVK_Delete, kVK_ForwardDelete:
-                // Delete means the thing that is selected, and only falls
-                // through to throwing the whole recording away when nothing
-                // is.
-                if self.model.cutSelection != nil {
-                    self.model.cutSelectedRange()
-                    return nil
-                }
-                if self.model.selectedZoomID != nil {
-                    self.model.removeSelectedZoom()
-                    return nil
-                }
-                if self.model.selectedTextID != nil {
-                    self.model.removeSelectedText()
-                    return nil
-                }
-                if self.model.selectedImageID != nil {
-                    self.model.removeSelectedImage()
-                    return nil
-                }
-                if self.model.selectedBlurID != nil {
-                    self.model.removeSelectedBlur()
-                    return nil
-                }
-                self.discard()
-                return nil
-            case kVK_Escape:
-                if self.model.isExporting {
-                    self.model.cancelExport()
-                    return nil
-                }
-                if self.model.isAimingZoom {
-                    self.model.endAiming()
-                    return nil
-                }
-                if self.model.isPickingBlurArea {
-                    self.model.endPickingBlurArea()
-                    return nil
-                }
-                if self.model.selectedZoomID != nil {
-                    self.model.selectZoom(nil)
-                    return nil
-                }
-                if self.model.selectedTextID != nil {
-                    self.model.selectLaneItem(.text, id: nil)
-                    return nil
-                }
-                if self.model.selectedImageID != nil {
-                    self.model.selectLaneItem(.image, id: nil)
-                    return nil
-                }
-                if self.model.selectedBlurID != nil {
-                    self.model.selectLaneItem(.blur, id: nil)
-                    return nil
-                }
-                return event
-            default:
-                return event
-            }
+            return self.handleKey(Int(event.keyCode),
+                                  flags: event.modifierFlags.intersection(.deviceIndependentFlagsMask),
+                                  editing: window.firstResponder is NSTextView) ? nil : event
         }
+    }
+
+    private func handleKey(_ key: Int, flags: NSEvent.ModifierFlags, editing: Bool) -> Bool {
+        guard !model.isExporting || key == kVK_Escape else { return false }
+        // Save commands remain available inside a caption field.
+        if key == kVK_ANSI_S {
+            if flags == .command { save(); return true }
+            if flags == [.command, .shift] { saveAs(); return true }
+        }
+        guard !editing else { return false }
+        if flags == .command && key == kVK_ANSI_Z { model.undo() }
+        else if flags == [.command, .shift] && key == kVK_ANSI_Z { model.redo() }
+        else if flags == .command && key == kVK_ANSI_C { copySelected() }
+        else if flags == [.command, .option] && key == kVK_ANSI_C { copyAndDelete() }
+        else if flags.isEmpty { return handlePlainKey(key) }
+        else { return false }
+        return true
+    }
+
+    private func handlePlainKey(_ key: Int) -> Bool {
+        func selection() -> RecorderZoomLane.Kind? {
+            let order: [RecorderZoomLane.Kind] = [.zoom, .text, .image, .blur]
+            return order.first { model.laneSelection($0) != nil }
+        }
+        switch key {
+        case kVK_Space:
+            model.togglePlay()
+        case kVK_Delete, kVK_ForwardDelete:
+            if model.cutSelection != nil { model.cutSelectedRange() }
+            else if let lane = selection() { model.removeSelectedLaneItem(lane) }
+            else { discard() }
+        case kVK_Escape:
+            if model.isExporting { model.cancelExport() }
+            else if model.isAimingZoom { model.endAiming() }
+            else if model.isPickingBlurArea { model.endPickingBlurArea() }
+            else if let lane = selection() {
+                if lane == .zoom { model.selectZoom(nil) }
+                else { model.selectLaneItem(lane, id: nil) }
+            } else { return false }
+        default: return false
+        }
+        return true
     }
 }
 

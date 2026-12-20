@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Vorssaint
+// YQ modification 2026-12-20 — Unify capture shutdown, pause accounting and axis constraints.
 
 import Accelerate
 import CoreGraphics
@@ -10,67 +11,42 @@ import Foundation
 /// Stop waits for start to leave its await points before closing the writer,
 /// so no late stream can append after the recording file was finalized.
 final class RecorderStartGate: @unchecked Sendable {
-    private enum Finalizer {
-        case startFailure
-        case stop
-    }
-
     private let lock = NSLock()
-    private var starting = false
-    private var cancelled = false
-    private var finalizer: Finalizer?
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    // A non-nil queue is the lifetime of a single begin/finish pair.
+    private var pending: [CheckedContinuation<Void, Never>]?
+    private var closed = false
 
     func begin() -> Bool {
         lock.withLock {
-            guard !cancelled, !starting else { return false }
-            starting = true
+            guard pending == nil, !closed else { return false }
+            pending = []
             return true
         }
     }
 
-    var isAuthorized: Bool {
-        lock.withLock { !cancelled }
-    }
+    var isAuthorized: Bool { lock.withLock { !closed } }
 
-    /// Start failure and Stop race for exactly one right to terminalize the
-    /// writer. Whichever arrives second must leave it alone.
-    func claimStartFailure() -> Bool {
-        lock.withLock {
-            guard finalizer == nil else { return false }
-            cancelled = true
-            finalizer = .startFailure
-            return true
-        }
-    }
+    func claimStartFailure() -> Bool { close() }
+    func cancelAndClaimStop() -> Bool { close() }
 
-    func cancelAndClaimStop() -> Bool {
+    // The winner owns the writer, but still has to wait for startup to drain.
+    private func close() -> Bool {
         lock.withLock {
-            cancelled = true
-            guard finalizer == nil else { return false }
-            finalizer = .stop
-            return true
+            defer { closed = true }
+            return !closed
         }
     }
 
     func finish() {
-        let continuations = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
-            guard starting else { return [] }
-            starting = false
-            defer { waiters.removeAll() }
-            return waiters
-        }
-        continuations.forEach { $0.resume() }
+        var drained: [CheckedContinuation<Void, Never>]?
+        lock.withLock { swap(&pending, &drained) }
+        drained?.forEach { $0.resume() }
     }
 
     func waitUntilFinished() async {
-        await withCheckedContinuation { continuation in
-            let resumeNow = lock.withLock { () -> Bool in
-                guard starting else { return true }
-                waiters.append(continuation)
-                return false
-            }
-            if resumeNow { continuation.resume() }
+        await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
+            let queued: Void? = lock.withLock { pending?.append(waiter) }
+            if queued == nil { waiter.resume() }
         }
     }
 }
@@ -112,74 +88,55 @@ struct RecorderCaptureLifecycle {
 /// the capture stream. Samples inside a pause are discarded; everything after
 /// it moves back by exactly the time that was left out.
 struct RecorderPauseTimeline {
-    private struct Interval {
-        let start: Double
-        let end: Double
-    }
+    // An open pause extends to infinity. Keep even zero-width pauses as
+    // boundaries because a buffer spanning a pause cannot be split here.
+    private var pauses: [Range<Double>] = []
 
-    private var intervals: [Interval] = []
-    private var pauseStart: Double?
-
-    var isPaused: Bool { pauseStart != nil }
+    var isPaused: Bool { pauses.last?.upperBound == .infinity }
 
     @discardableResult
     mutating func pause(at time: Double) -> Bool {
-        guard time.isFinite, pauseStart == nil else { return false }
-        pauseStart = time
+        guard !isPaused, time.isFinite else { return false }
+        pauses.append(time ..< .infinity)
         return true
     }
 
     @discardableResult
     mutating func resume(at time: Double) -> Bool {
-        guard time.isFinite, let start = pauseStart else { return false }
-        intervals.append(Interval(start: start, end: max(start, time)))
-        pauseStart = nil
+        guard isPaused, time.isFinite, let open = pauses.popLast() else { return false }
+        pauses.append(open.lowerBound ..< max(time, open.lowerBound))
         return true
     }
 
-    /// Time on the finished recording. While a pause is open this stays fixed
-    /// at the instant the pause began.
     func elapsed(since origin: Double, at time: Double) -> Double {
         guard origin.isFinite, time.isFinite, time > origin else { return 0 }
-        return max(0, time - origin - excludedDuration(from: origin, to: time))
+        return project(time, from: origin, checkingThrough: nil) ?? 0
     }
 
-    /// Maps a captured sample onto the compact recording timeline. An audio
-    /// buffer that crosses a pause boundary is dropped whole, avoiding overlap
-    /// with the first buffer after recording resumes.
     func sampleTime(start: Double, duration: Double, since origin: Double) -> Double? {
-        guard start.isFinite, duration.isFinite, origin.isFinite, start >= origin else { return nil }
-        let end = start + max(0, duration)
-        guard !overlapsPause(from: start, to: end) else { return nil }
-        return elapsed(since: origin, at: start)
+        guard start.isFinite, start >= origin, origin.isFinite, duration.isFinite else { return nil }
+        return project(start, from: origin, checkingThrough: start + max(0, duration))
     }
 
-    /// Maps pointer and typing events. Events that happened while paused do
-    /// not become edits, clicks or typing zooms later.
     func eventTime(_ time: Double, since origin: Double) -> Double? {
-        guard time.isFinite, origin.isFinite,
-              !overlapsPause(from: time, to: time)
-        else { return nil }
-        return elapsed(since: origin, at: time)
+        guard origin.isFinite, time.isFinite else { return nil }
+        return project(time, from: origin, checkingThrough: time)
     }
 
-    private func excludedDuration(from lower: Double, to upper: Double) -> Double {
-        let closed = intervals.reduce(0.0) { total, interval in
-            total + max(0, min(upper, interval.end) - max(lower, interval.start))
+    // One pass accounts for time already lost and optionally rejects an
+    // event or sample. The elapsed display freezes even during an open pause.
+    private func project(_ time: Double, from origin: Double, checkingThrough end: Double?) -> Double? {
+        var removed = 0.0
+        for pause in pauses {
+            if let end, time < pause.upperBound {
+                let hits = end > time ? end > pause.lowerBound : time >= pause.lowerBound
+                if hits { return nil }
+            }
+            let left = max(origin, pause.lowerBound)
+            let right = min(time, pause.upperBound)
+            if right > left { removed += right - left }
         }
-        guard let pauseStart else { return closed }
-        return closed + max(0, upper - max(lower, pauseStart))
-    }
-
-    private func overlapsPause(from start: Double, to end: Double) -> Bool {
-        let isInstant = end <= start
-        let overlaps: (Double, Double) -> Bool = { pauseStart, pauseEnd in
-            if isInstant { return start >= pauseStart && start < pauseEnd }
-            return start < pauseEnd && end > pauseStart
-        }
-        if intervals.contains(where: { overlaps($0.start, $0.end) }) { return true }
-        guard let pauseStart else { return false }
-        return isInstant ? start >= pauseStart : end > pauseStart
+        return time > origin ? max(0, time - origin - removed) : 0
     }
 }
 
@@ -279,6 +236,21 @@ enum RecorderSupport {
         let scale: CGFloat
 
         var pixelSize: CGSize { pixelRect.size }
+
+        /// The stream and the event sampler must use exactly the same
+        /// display-local rectangle, including the fallback for an absent scale.
+        var displayPointRect: CGRect {
+            let divisor = scale > 0 ? scale : 1
+            return CGRect(x: pixelRect.origin.x / divisor, y: pixelRect.origin.y / divisor,
+                          width: pixelRect.width / divisor, height: pixelRect.height / divisor)
+        }
+
+        func pointerPosition(_ point: CGPoint, displayOrigin: CGPoint) -> CGPoint? {
+            let rect = displayPointRect
+            guard point.x.isFinite, point.y.isFinite, rect.width > 0, rect.height > 0 else { return nil }
+            let origin = CGPoint(x: displayOrigin.x + rect.origin.x, y: displayOrigin.y + rect.origin.y)
+            return CGPoint(x: (point.x - origin.x) / rect.width, y: (point.y - origin.y) / rect.height)
+        }
     }
 
     /// Video encoders reject or silently adjust odd dimensions, so the picked
@@ -304,19 +276,18 @@ enum RecorderSupport {
               rect.origin.x.isFinite, rect.origin.y.isFinite
         else { return CGRect(origin: bounds.origin, size: evenSize(bounds.size)) }
 
-        let clamped = rect.intersection(bounds).isNull ? bounds : rect.intersection(bounds)
-        var origin = CGPoint(x: clamped.origin.x.rounded(.down),
-                             y: clamped.origin.y.rounded(.down))
-        var size = evenSize(clamped.size)
-        if origin.x + size.width > bounds.maxX {
-            origin.x = max(bounds.minX, (bounds.maxX - size.width).rounded(.down))
+        func axis(_ position: CGFloat, _ span: CGFloat, within low: CGFloat, _ high: CGFloat)
+            -> (start: CGFloat, length: CGFloat) {
+            let length = evenSide(span)
+            let pixel = position.rounded(.down)
+            let start = pixel + length > high ? max(low, (high - length).rounded(.down)) : pixel
+            return (start, evenSide(min(length, high - start)))
         }
-        if origin.y + size.height > bounds.maxY {
-            origin.y = max(bounds.minY, (bounds.maxY - size.height).rounded(.down))
-        }
-        size = evenSize(CGSize(width: min(size.width, bounds.maxX - origin.x),
-                               height: min(size.height, bounds.maxY - origin.y)))
-        return CGRect(origin: origin, size: size)
+        let overlap = rect.intersection(bounds)
+        let area = overlap.isNull ? bounds : overlap
+        let x = axis(area.origin.x, area.size.width, within: bounds.minX, bounds.maxX)
+        let y = axis(area.origin.y, area.size.height, within: bounds.minY, bounds.maxY)
+        return CGRect(x: x.start, y: y.start, width: x.length, height: y.length)
     }
 
     // MARK: - System audio source
@@ -546,35 +517,22 @@ enum RecorderSupport {
                            aspect: Aspect,
                            cropsToAspect: Bool = false) -> CGSize {
         guard source.width > 0, source.height > 0 else { return evenSize(source) }
-        let margin = min(0.35, max(0, padding))
-        let inner = 1 - 2 * margin
-        guard inner > 0.05 else { return evenSize(source) }
-        var width = source.width / inner
-        var height = source.height / inner
+        let fraction = contentFraction(padding)
+        var box = CGSize(width: source.width / fraction, height: source.height / fraction)
         if let ratio = aspect.ratio {
-            if cropsToAspect {
-                if width / height > ratio {
-                    width = height * ratio
-                } else {
-                    height = width / ratio
-                }
-            } else {
-                // A visible background grows the short side instead of
-                // cutting away the recording it is meant to frame.
-                if width / height < ratio {
-                    width = height * ratio
-                } else {
-                    height = width / ratio
-                }
-            }
+            let current = box.width / box.height
+            let constrainWidth = cropsToAspect ? current > ratio : current < ratio
+            if constrainWidth { box.width = box.height * ratio }
+            else { box.height = box.width / ratio }
         }
-        let longest = max(width, height)
-        if longest > maximumCanvasEdge {
-            let factor = maximumCanvasEdge / longest
-            width *= factor
-            height *= factor
-        }
-        return evenSize(CGSize(width: width, height: height))
+        let edge = max(box.width, box.height)
+        guard edge > maximumCanvasEdge else { return evenSize(box) }
+        let shrink = maximumCanvasEdge / edge
+        return evenSize(CGSize(width: box.width * shrink, height: box.height * shrink))
+    }
+
+    private static func contentFraction(_ padding: Double) -> CGFloat {
+        1 - 2 * min(0.35, max(0, padding))
     }
 
     /// Where the recording sits inside the canvas: centred and keeping its own
@@ -586,11 +544,10 @@ enum RecorderSupport {
                          fillsCanvas: Bool = false) -> CGRect {
         guard source.width > 0, source.height > 0, canvas.width > 0, canvas.height > 0
         else { return CGRect(origin: .zero, size: canvas) }
-        let margin = min(0.35, max(0, padding))
-        let available = CGSize(width: canvas.width * (1 - 2 * margin),
-                               height: canvas.height * (1 - 2 * margin))
-        let factors = (available.width / source.width, available.height / source.height)
-        let factor = fillsCanvas ? max(factors.0, factors.1) : min(factors.0, factors.1)
+        let fraction = contentFraction(padding)
+        let x = canvas.width * fraction / source.width
+        let y = canvas.height * fraction / source.height
+        let factor = fillsCanvas ? max(x, y) : min(x, y)
         let size = CGSize(width: (source.width * factor).rounded(),
                           height: (source.height * factor).rounded())
         return CGRect(x: ((canvas.width - size.width) / 2).rounded(),
